@@ -221,7 +221,15 @@ revision, written last, exactly as `avatars.policy` does today.
   the rules in force at its tick. A client that learns of a change late re-runs its prediction from
   that tick; the relay's samples correct it until then, as its reconcile always has. A change while
   the room runs takes effect half a second ahead (`rules_activation_tick`), so clients that hear of
-  it in time switch with the relay. Cosmetic sections (lights, looks) apply on arrival.
+  it in time switch with the relay. Cosmetic sections (lights, looks) apply on arrival. An admin
+  changes a running room's rules with `server.rules` (ARISRV_IDENTITY.md ID3): a `world:` block
+  that amends the rules in force (one controller's params or own policy, say), until the relay
+  restarts.
+- **Each controller may set its own policy** (`controllers: <id>: policy:`): its avatars' speed
+  cap, and their energy budget, battery, refill rates and ledger, over the room's `avatars:
+  policy:` key by key (`world_rules::policy_of`). The room's shared reserve, which every battery
+  refills from, is the room's alone (`avatars: shared_reserve:`, section 18.13). A person and a robot in one room each move and spend under their
+  own; the controllers section carries only the keys a controller sets.
 - **Each section carries its writer's epoch** (`section.h`), beside its revision. A restarted relay
   writes its sections again at revision 1, which a client that outlived the old relay already holds;
   the epoch tells them apart, and a new one replaces the old run's schedule. The room scene is
@@ -951,6 +959,10 @@ A car and an avatar never meet: the car's pose reaches clients beside the avatar
 stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the entity registry,
 `sim_world` as `nav@1`'s batch kernel) stands; what changes is where it runs.
 
+**In 2D.** A canvas game's world runs in the holon too, as a kernel the holon steps instead of a
+`SceneWorld`: [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) section 6 (`holon::attach_arena`,
+designed 2026-12-25).
+
 ### 18.1 The clock: 120 Hz everywhere
 
 - **One quantum, 1/120 s,** for every host and trainer: holons, scene worlds with or without
@@ -1131,14 +1143,56 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   world (feet and reserve kept), its intent's drive axes (`avatar_intent::steer`, `throttle`,
   `brake`, on the wire as `intent.steer` / `.throttle` / `.brake`; §18.6) replace the vehicle's
   command, and it is where the vehicle is; out, the person stands beside it and the vehicle goes
-  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles,
-  a person driven by a navigator.
+  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles.
+- **Built (2026-12-06): a person driven by a navigator.** A world document's people
+  (`world: avatars: start:`, `person_start`: archetype, name, count, team, color, driver
+  `nav@1` or `none`, policy, speed, at/heading, and a goal, a route with loop, or neither, which
+  wanders) are bodies the server owns. `WorldPeople` (world_people.h), which `SceneWorld` runs
+  beside its vehicles, is their navigator and nothing else: one `sim_world` on the kinematic arm
+  over the world's grid (water deeper than walker@2's swim_depth blocked), a person a small, slow
+  vehicle that turns about in place (0.35 m round, its own pace, 1.5 m/s^2, never backing up),
+  sized into the trained policy's regime (0.4 normalized units per metre). Each person walks a
+  grid A* route (grid_nav's `astar` and `simplify`), corner to corner, its navigator driving
+  between them and steering round the others, the participants and the cars; the step's
+  displacement over the navigator's tick is the velocity it wants, which `walker_velocity` holds
+  clear of the cars' boxes. Their bodies are the holon's, under pid `world_person_pid(id)`
+  (`~n<id>`), run as its participants are (the walker, the energy books, a respawn at its start
+  when one falls off, the cars' braking and contacts), with the intents their navigator gives;
+  `holon::people()` lists them and `participants()` no longer does. A program steers one by
+  writing `people.<name or n<id>>.goal` ("x, y"). The relay sends them as the room's people
+  (room_people.h: `conf.rooms.<room>.people.n<id>.{name, archetype, team, color, driver,
+  policy}`, which only the relay writes; their poses beside the vehicles' on the pose stream), and
+  `client_pump` registers each one as a peer: played out, a body its walker meets, never
+  predicted. traffic.ari has six of its own: over a minute no car touches one while moving, every
+  car drives, and they walk 79 m (median) round the blocks (`ServerDocumentTest`).
 - **Navigators avoid everything they don't drive.** `nav@1` takes every other entity as a foreign
   agent (position, velocity, radius), avatars included, and passes on the right
   (`sim_world::set_foreign_agents`, `WorldVehicles::set_avoid`). **As built (OW4):**
   `WorldVehicles::set_movers`, which a holon running the world fills with its avatars before
   each step; a car on `nav@1` swings 3.1 m past a person standing in its lane and drives on,
   where without avoiding it carries them 34 m down the road (`AriadneOneWorld`).
+- **Who is sent the entities' poses.** Every participant of the room (the roster) is a viewer of
+  the pose stream (`room_pose_relay`), sent the entities in its area of interest (section 18.7).
+  **Built (2026-12-25): watchers.** A host that only draws the room's vehicles, a `relay:`
+  document's with `entities: true` (ARIADNE.md section 9.8.3), is a viewer without being a
+  participant: its session writes its own `conf.rooms.<room>.participants.<pid>.watch.entities`
+  = "1" (`room_watch`) and never `presence`, so the roster never lists it and the server holon
+  never spawns it. arisrv lists the room's watchers (`room_watchers`, each only while a link
+  holds its pid) in its ~1 s link pass and hands them to `room_pose_relay::set_watchers`; a
+  watcher is sent the entities alone, no participant, on its connection (never a pose lane). A
+  connection that closes is forgotten at once (`room_pose_relay::forget`), so one back on its pid
+  starts with a keyframe; `room_departures` keeps a connected watcher's node, which holds its
+  leaf, and removes it after the grace once its connection has gone. The client writes the leaf
+  again on every join. `relay_session` plays the entities out (`entity_playout`, fed by the
+  entity-only `apply_pose_snapshot`) and arigl draws them with `room_view::update_entities`
+  (`relay_entities_view`). Tests: `RoomEntities.AWatcherIsSentEveryEntityAndNoParticipant`,
+  `RoomEntities.AWatcherAloneIsSent`, `RoomEntities.AWatcherNoLongerListedIsForgotten`,
+  `RoomEntities.AParticipantThatWatchesGetsOneStream`,
+  `HolonSyncTest.TheEntitiesAloneArePlayedOutFromTheStream`,
+  `HolonSyncTest.AWatcherIsListedApartFromTheRoster`,
+  `RoomRelayLoopbackTest.ARelaySessionWatchingPlaysOutTheServerWorldsVehicles`, and the ctests
+  `arisrv_vehicles_watch_arigl_grpc` and `_ws`. Not yet: following a vehicle by its callsign
+  from a viewport, and tags on the vehicles' nodes for a viewport's `show:` and `override:`.
 
 ### 18.5 Clients: the same world, predicted where it is yours
 
@@ -1542,7 +1596,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
   | Scheme | Actions (default keys) | Gamepad |
   |---|---|---|
-  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, jump A, mouse look on/off the right stick pressed, get in X (held) |
+  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, run Left Shift (held), jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, run LB (held), jump A, mouse look on/off the right stick pressed, get in X (held) |
   | car | throttle W/Up, reverse S/Down, brake Space, steer left A/Left, steer right D/Right (each ramps to the lock over 0.25 s), get out E (held) | steer on the left stick, throttle RT, brake LT, reverse LB, look around on the right stick, get out X (held) |
   | boat | the car's, with no brake | the car's, with reverse on LT |
 
@@ -1589,12 +1643,12 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW0 | This section. | S |
 | OW1 | **Built** (2026-11-19). **The clock.** 1/120 s quanta everywhere, the navigator's tick 7 quanta; the trained policies checked at it (§18.1: they hold). | M |
 | OW2 | **Built** (2026-11-19, server side). **The holon runs the document's world.** `SceneWorld` on the holon's clock; avatars as bodies in it; `room_statics` replaced by the scene's bodies; vehicles beside the avatars, colliding. A test: a car shoves an avatar, an avatar stops a car. | L |
-| OW3 | **Started** (2026-11-19: the table and drivers, server side). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
+| OW3 | **Started** (2026-11-19: the table and drivers, server side; 2026-12-06: people a navigator drives, on the relay and in its clients, §18.4). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
 | OW4 | **Built** (2026-11-19). **Navigators avoid avatars.** Every entity a navigator doesn't drive is a foreign agent to it. | S |
 | OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
 | OW7 | **Started** (2026-11-22, first part: a drawn host's world in a local server-role holon on a thread of its own, `world_worker`, arigl `--world-thread`; OW7a: the gym in a local server-role holon, with people, from Python too, a person hit a person's; OW7b: the traffic world hosting people among its cars, measured; OW7c: cars brake for people; OW7d: scripted people step around cars, and the live check, arisrv hosting traffic.ari with arigl clients over gRPC and WebSocket; §18.2). **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. The local half, the demos on a local server-role holon, is planned in §18.11 (OW7e to OW7k). | M |
-| OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. Not yet: a change while the relay runs. | S |
+| OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. A change while the relay runs (`server.sim-hz`) built 2026-12-04. | S |
 | OW9 | **Built** (2026-11-26 to 28, §18.10; OW9a: the room's water in the client's avatar world, replayed by tick; OW9b: a person's density, floating head-out; OW9c: walker@2, wading, swimming, diving, getting out; OW9d: drawn lying forward, the dive key, a live check; OW9e: a client draws the relay's generated world and its sea, on the relay's keyframe and clock). **Water: wading and swimming.** Today an avatar floats like a cork on the relay and walks on the bed in a client's prediction. OW9a: the same water in the client's avatar world; OW9b: a person's density, floating head-out; OW9c: walker@2, wading slower by depth, swimming at a swimmer's pace and cost, diving, climbing out; OW9d: the swimmer drawn, its controls, the live check. | M |
 
 **Open:**
@@ -1620,8 +1674,48 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   9 s): their remaining libm calls are nav's shared model's (nav/detail/dyn_bike.h, dyn_4w.h),
   whose `det::` would move the relay's trajectories at the last bit and wants the nav and GRL-SNAM
   parity owners' OK.
-- The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
-  world that does not need 120 Hz can run at 60 or less (§18.9).
+- **Measured (2026-12-04): the cost of 120 Hz with many vehicles, on the relay.** `relay_world_bench`
+  (src/cvc/tests/relay_world_bench.cpp; `relay_world_bench_smoke` keeps it from rotting) runs
+  arisrv's room step with no network, in its order: the server document's step, the server pump
+  (the holon, which steps the document's world: physics and the navigators' tick), then the
+  entities and the pose stream to every person as a viewer (20 ms round trip: a snapshot every
+  room step), each snapshot encoded as the transports send it. A fleet of Humvees on one plant
+  drives between rally points on a flat square; P people walk in it. The holon runs lockstep at the
+  room's 60 Hz (two quanta a room step at 120 Hz). arisrv logs the same split once a minute
+  (`[arisrv] room step: p50 p99 max | doc pump room | navigator`), and `WorldVehicles::
+  navigator_time()` counts the navigators' ticks.
+
+  Windows, Release, 20 hardware threads, 10 s measured after 2 s; the room step's mean and p99 in
+  ms against its 16.67 (the `room` column is the entities and the pose stream):
+
+  | plant, vehicles | people | 120 Hz mean / p99 | room | 60 Hz mean / p99 |
+  |---|---|---|---|---|
+  | kinematic 50 | 0 | 0.54 / 0.97 | 0.12 | 0.38 / 0.81 |
+  | kinematic 200 | 0 | 1.54 / 3.90 | 0.45 | 1.12 / 2.82 |
+  | kinematic 500 | 0 | 3.49 / 8.68 | 1.19 | 2.54 / 6.45 |
+  | kinematic 1000 | 0 | 7.11 / 18.05 | 2.52 | 4.54 / 10.55 |
+  | kinematic 50 | 64 | 10.46 / 15.97 | 4.87 | 8.41 / 13.20 |
+  | kinematic 200 | 64 | 16.82 / 25.40 | 11.06 | 14.04 / 21.64 |
+  | kinematic 500 | 64 | 35.49 / 50.31 | 28.24 | 37.84 / 70.57 |
+  | dynamic 50 / 200 / 500 | 0 | 1.24 / 3.90 / 7.76 | 0.1-0.8 | 1.71 / 5.85 / 16.46 |
+  | dynamic4w 50 | 0 | 3.97 / 6.08 | 0.32 | 7.78 / 42.45 |
+  | jolt 50 / 120 / 240 | 0 | 12.40 / 26.65 / 45.81 | 0.4-3.3 | 5.77 / 8.10 / 28.85 |
+
+  The kinematic rows ran at a core or more of the process's CPU; the box was shared with other
+  builds during the dynamic, dynamic4w and Jolt rows (0.3-0.8 cores), so those are upper bounds,
+  and the 60 Hz ones that read above 120 Hz's are that noise. What it shows:
+  - **Vehicles alone keep up:** 1000 kinematic vehicles are 43% of the room step at 120 Hz, 27% at
+    60 Hz; their navigators' tick, 7.5 ms at 1000, is the p99. Dynamic bicycles keep up to about
+    500. Jolt vehicles are the dearest (the FLEETS_AND_NIGHT_ROADMAP FL0 numbers: about 6 ms a
+    step at 240), so a world of them runs at 60 Hz (§18.9).
+  - **The viewers are the wall, not the vehicles:** 64 people add about 5 ms to the pump (their
+    avatars and intents) and, with 200 vehicles, 11 ms to the room step, nearly all of it the pose
+    stream's per-viewer encoding (each viewer's snapshot built from every entity: viewers times
+    entities, each step). 64 people and 200 kinematic vehicles fill the room step at 120 Hz.
+    The levers, in order: each viewer's area of interest for entities (built since: the next item,
+    which cuts the entities each viewer is sent), encoding each entity's quantized pose once a step rather than
+    once a viewer (pose_stream.cpp's per-viewer copies), and 60 Hz for a world that does not need
+    120.
 - **Built (2026-12-04): an area of interest for entities.** Each viewer is sent only the entities
   near it (`room_pose_relay::config::entity_enter_m`, `step_entity_interest`): one comes in at once
   within the radius, measured in plan from where the viewer is (its vehicle while it drives one),
@@ -1640,6 +1734,10 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
   Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
   many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
+  A watcher (section 18.4: a host that draws the room's vehicles without being in the room)
+  stands nowhere, so it has no area of interest and no distance tiers: it is sent every entity
+  at `entity_interval_ticks`, keyframed every `keyframe_ticks`, and costs the relay a viewer's
+  encoding of the whole table. arisrv has no cap on watchers yet.
 
 ### 18.8 World contents: a generated world is a bundle
 
@@ -1818,12 +1916,38 @@ compute are an issue." So a world's rate is a knob: the relay picks it, and its 
   - the untrained default: 0.522, then 0.517.
 
   Both are within the seeds' noise. No retraining.
-- **Not yet:**
-  - A rate change while a relay runs. It is a restart: the clients follow the new run's section.
-    In place it would be a world restart under a new epoch (§6, #1076) that every holon rebuilds
-    on.
-  - The scene swarm (`scene_swarm`) runs its own plant host and tick at 1/120 s and needs the
-    120 Hz clock: a scene with a swarm and a rate of its own is not supported yet.
+- **Built (2026-12-04): a rate change while a relay runs.** An admin's `server.sim-hz HZ` (rcon;
+  answers `{hz, from, restarted}`, `restarted` false at the rate it runs at; a rate that is not a
+  world's is `invalid`) is applied at the relay's next pass. A holon's rate is fixed when it is
+  built, so the relay builds it again (arisrv holds it behind a pointer):
+  - every avatar carried on where it stands, at rest, with its archetype and its reserve
+    (`carry_participants`, `restore_participants`, `holon::set_reserve`); a driver comes back on
+    foot; the room's shared reserve (section 18.13) at its level (`holon::set_shared_reserve`);
+  - the document's world restarted at the new rate (`AppRuntime::restart_world_at`,
+    `SceneWorld::restart(warnings, quantum)`): each physics step the same whole number of quanta,
+    the navigators' tick the whole steps nearest 0.06 s, the bodies and vehicles where the
+    document puts them, `sim.restarts` counting it;
+  - the new holon's clock carrying on from the old one's tick, so the pose stream, the tree's
+    poses and the clients' stamped intents stay in order (world time jumps, as `sim.restarts`
+    says);
+  - every viewer's pose stream restarted with a keyframe at the new cadences
+    (`room_pose_relay::restart`);
+  - the room's clock section rewritten, from which every client builds its holon again at the
+    new rate (`on_room_clock`, as for a relay restarted at another rate).
+
+  The relay logs `[arisrv] clock: 60 Hz (was 120; server.sim-hz): the world restarted, N avatar(s)
+  carried on, from tick T (ms)`. Tests: `AriadneOneWorld.AWorldRestartsAtANewRate`,
+  `HolonSyncTest.AServerHolonsParticipantsCarryIntoOneAtAnotherRate`,
+  `PoseStream.TheRelayRestartsEveryViewersStream`, ctest `arisrv_sim_hz`. Not yet: a document's own
+  verb for it, and a rate that outlives the relay (a restart takes `--sim-hz` or the document's
+  again); the area of interest's push interval still counts 120 Hz ticks.
+- **Built (2026-12-04): the scene swarm at its scene's rate.** `scene_swarm` keeps a clock on a
+  world's rate (a scene's `clock: hz`) instead of putting it on 1/120 s, builds its plant host on
+  that quantum (again when the scene's rate moves), and steps its navigator every
+  `sim_tick(quantum)` (4/60 s at 60 Hz). A clock on no world's rate still goes on 1/120 s. cvcGL
+  puts the scene's clock on its rate before its nodes are made, so a swarm in a scene without
+  physics gets it too. Tests: `AriadneSceneSwarm.StepsAtItsScenesRate`,
+  `AriadneSceneSwarm.AnOddClockGoesOnTheSuitesQuantum`.
 
 ### 18.10 Water: wading and swimming (OW9, designed 2026-11-26)
 
@@ -2007,8 +2131,8 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
   avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
   wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
   8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
-  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
-  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  poses, 0.78 mm at worst). The world's people (§18.4) are wave-makers by their pids too.
+  Not yet: a body only the relay knows (a scene's boat node, a crate) is missing from a client's
   mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
   late joiner's mirror starts empty (the relay's older waves are missing until they leave through
   the sponge); not run live.
@@ -2727,6 +2851,55 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - After `relay-close`, the user walks locally again from the last relayed pose.
     - **Size.** M, in cvcGL (AriRuntime and the conference session) and the `relay-open` verb.
       Nothing changes on the relay except honouring `spawn_near`.
+  - **As built (2026-12-19).**
+    - **The verb** (relay_links.h). `relay-open`'s `world: #t` hands the link to the host's
+      `world_link_host` (`set_world_link_host`: join, status, leave). A host with none refuses
+      it, as does a second world link or a call's. The link has no `relay_session`; its status
+      leaves are the host's, and closing it, its document loading again, or its state `ended`
+      hands the user back (once).
+    - **arigl** (main.cpp). The verb only asks: the hand-over runs at the next frame's pump,
+      outside the drain.
+      - Joining: refused unless a user walks alone (`local_walker`). The user's pose in the local
+        room is the `spawn_near` hint. Then `set_local_walk(never)`, and a second
+        `ConferenceSession` starts on the link's URL, room and token (`start(..., world_link)`).
+      - That session keeps its own clock (the document's scene drives the app's), seeds no
+        conference state, and is narrowed to its own room at once. The host joins the room as
+        the user.
+      - `joined` once the relay's pose for the user has come back. `ended` when the first dial
+        fails, or the link has been down 20 s (`kWorldGraceS`).
+      - When the room's `world_source` has the document's SHA-256, the document's world pauses
+        (`pause_world`) until the user is back.
+      - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
+        `walk_controls` let go, its replica of the room removed), the pause undone, and the user
+        made again in the local holon: where the relay had them when the worlds match
+        (`set_local_walk_start`), else at one of the document's spawns
+        (`set_local_walk_respawn`, which `local_user` takes as `at_spawn`: its old participant is
+        moved to `holon::spawn_for`'s point).
+      - The dial waits off the frame's thread: before the session starts, a detached thread asks
+        the relay's port (`cvc::tcp_answers`, state_identity.h, up to 8 s), and the user walks
+        locally meanwhile (the link says `connecting`). A relay that does not answer ends the link
+        with why, and no frame waited for it. The session then dials on the frame's thread as
+        before, to a relay that is there. A browser build dials at once (no socket to ask with).
+    - **The relay** (holon_sync.h). `write_spawn_near`/`read_spawn_near` under
+      `participants.<pid>.spawn_near`. `join_spawn` is server_pump's first placement: the hint
+      when `spawn_rules::near_ok` (`spawns: near:`, default true) and the room's `world_source`
+      SHA-256 match, else `spawn_for`. `holon::placed` grounds it.
+    - **Tests.**
+      - gtests `AriadneOneWorld.AJoinerFromTheSameWorldStartsWhereItWalked` (the same document's
+        hint honoured; another document's, none, or `near: false` take the spawn point) and
+        `SpawnsNearParses`.
+      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose, at a spawn
+        after `set_local_walk_respawn`, and where they left after neither.
+      - `StateIdentity.TcpAnswersSaysWhyATargetDoesNot`.
+      - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
+        relay's document and arigl's): walk locally, open the world link, the relay has the user
+        within a metre of where they stood, the document's world pauses, `relay-close` puts them
+        back where the relay had them.
+    - **Not yet.**
+      - With the same document, the document's own scene and vehicles are still drawn under the
+        room's (paused, so they hold still).
+      - A relay that takes the connection but does not answer its handshake still holds the
+        frame for the dial's 8 s; so does the session's own redial (3 s) while a link is down.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 
@@ -2779,14 +2952,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
     after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
-  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
-    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+  - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
+    MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    0.8 m/s. Its battery (the reserve) pays the draw, and refills from the room's shared reserve
+    as a person's does (section 18.13): the draw comes off both. A robot whose battery runs out
+    stands. The controller's `charge: 0` only shows the draw.
+  - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
+    policy, which would otherwise march in place.
+  - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
+    forward speeds up to 1 m/s, so that is its fastest walk, not a run. What it draws while asked
+    to run is its run line (`avatar_ledger::ran`), as a person's run is.
+  - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
+    or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
     runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
-    with the walker's box.
+    with the walker's box. That box books no energy (`avatar_kind::robot_stand_in`). The relay
+    publishes the robot's draw every half second (`participants.<pid>.energy.robot`), and the
+    Avatar window's Robot section shows it.
   - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
     the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
     server's root without starting the stride over: the robot goes back as it was predicted at the
@@ -2996,3 +3182,80 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
   - wasm: MuJoCo in ariglx-web waits on a cvcpkg `mujoco` wasm bundle without a clashing miniz
     (In a browser, above).
+
+### 18.13 The room's shared reserve: what every battery refills from (2026-12-22)
+
+Every avatar, a person or a robot, has a battery of its own: its reserve (`reserve_max`, 30 kJ by
+default), which its moving spends and a robot's motors draw on. Before this, a battery refilled
+from nowhere at one rate (`power_rest`, 300 W) whatever its avatar was doing. Now it refills from
+the room's shared reserve, at a rate set by what the avatar is doing.
+
+- **The refill, by state** (`avatar_energy_policy::refill_*`, each controller's own over the
+  room's). Once a tick, before the drives, each battery asks for its state's refill:
+
+  | State | When | Default |
+  |---|---|---|
+  | `rest` | moving under 0.1 m/s across the ground | 400 W |
+  | `walk` | up to 5% past its controller's walk_speed | 300 W |
+  | `run` | faster than that | 100 W |
+  | `exhausted` | the battery ran out and has not refilled `recover_fraction` (a quarter) since | 300 W |
+
+  The state comes from the body's velocity before the drive, not the intent, so a client's
+  replay after a reconcile reads the same state the server did. A robot (humanoid@1) is the
+  exception: its speed is its last command's, as the walker kept it. Its pelvis surges past its
+  walk speed within each stride, and only the relay runs one (a client's stand-in asks no
+  refill), so there is no replay to agree with. A document's `power_rest: W`
+  still reads, as every state's rate (each `refill_*` the same map leaves out).
+- **The shared reserve** (`avatar_shared_policy`; `world: avatars: shared_reserve:`). It holds
+  up to `capacity`, starts at `start` and regains `regen` of its own. Each tick it regains its
+  regen, then grants each battery what it asked while it holds that much. When it holds less, each
+  gets the same share of what it asked. What a battery could not hold (it was full) goes straight
+  back, so a room standing about draws nothing. Off (`enabled: false`), each battery refills from
+  nowhere at its state's rate. Its books balance to the joule: `level = start + regenerated -
+  spilled - given - lent + corrections` (`avatar_shared_reserve::residual`). Each battery's
+  ledger keeps its own (`refilled`, `overflow`; what it drew is `refilled - overflow`).
+- **The defaults, for an average room of several people** (4 to 8, mostly standing and talking,
+  sometimes walking, now and then a run):
+
+  | Key | Default | Why |
+  |---|---|---|
+  | `capacity` | 600 kJ | twenty full batteries |
+  | `start` | 600 kJ | a room opens full |
+  | `regen` | 1500 W | five people walking at 2 m/s (275 W each) forever |
+  | `refill_rest` | 400 W | an empty battery is back in 75 s standing (100 s before) |
+  | `refill_walk` | 300 W | as before: a walk at 2 m/s keeps its battery full, and an empty one walks at 2.09 m/s |
+  | `refill_run` | 100 W | a full battery runs 30 s at 4 m/s (37.5 s before) |
+  | `refill_exhausted` | 300 W | as before: an empty `rest` avatar slows to 2.09 m/s, an empty `stop` one waits 25 s for a quarter |
+
+  What they come to (a 70 kg person, the default walker@2):
+  - Standing about, a room draws nothing: every battery is full, and what it is granted goes back.
+  - Five people walking without a break draw what it regains. Six draw 148 W more, and empty it
+    in 68 minutes.
+  - Eight people running until empty and resting until full, over and over, draw some 2.5 kW
+    between them (33 kJ each per 105 s). That empties it in about ten minutes. After that each
+    gets an eighth of 1.5 kW, about 190 W, and slows to the walk that buys.
+  - A G1 under the same defaults: see docs/MUJOCO.md, "Energy".
+- **An admin changes it live.** Every key is in the room's rules, so `server.rules` (section 3,
+  ARISRV_IDENTITY.md ID3) changes it while the room runs, as it does the rest. Examples:
+  `avatars: { shared_reserve: { regen: 3000 } }`,
+  `avatars: { policy: { energy: { refill_run: 0 } } }` (no refill while running),
+  `controllers: { humanoid@1: { policy: { energy: { reserve_max: 120000 } } } }`.
+  A new capacity keeps the level (cut to fit); turning it on fills it to `start`.
+- **On the wire** (`room_rules.h`, `room_avatar.h`). The policy section carries the refills and
+  the shared reserve's policy (and `power_rest`, the walking refill, for a client from before
+  it). The relay publishes the reserve's level and the share its last refill gave under
+  `conf.rooms.<room>.avatars.shared_reserve`, when the share changes or the level moves by half a
+  percent. A client predicting its own avatar follows it (`avatar_world::set_shared_follower`):
+  its refills get the relay's share of what they ask, so its prediction refills as the relay's
+  does. A client from before this predicts every state at `power_rest`, and the relay's
+  published battery corrects it as before.
+- **The Avatar window** shows the battery and its refill now ("300 W walking, from the room's
+  reserve"), the room's reserve as a bar with what it regains, what the batteries ask and the
+  share they get, and in the ledger what the battery drew from the room.
+- **Tests.**
+  - `AvatarWorldSharedReserve.*` (holon_test.cpp): the refill by state, a full battery that
+    returns its grant, a short reserve shared evenly, the books balancing to the joule.
+  - `HolonEnergyTest.TheClientRefillsAsTheRelaysSharedReserveDoes`: a client's prediction
+    follows the relay's share.
+  - `WorldRulesTest.TheSharedReserveAndRefillsAreRules`, `RoomAvatarTest.*`, and
+    `arisrv_rules` (`e2_the_shared_reserve_and_refills_by_state`: an admin changes them live).

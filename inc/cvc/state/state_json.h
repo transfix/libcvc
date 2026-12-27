@@ -15,17 +15,29 @@
 //
 // The document is one level: an entry per node, keyed by its path relative to the node it
 // describes ("" for that node), in pre-order with children in name order, holding the node's
-// value, or "" for a node below it with neither a value nor children. Values only, not data().
-// It is written exactly as boost::property_tree::write_json() writes that one-level tree (the
-// format json() had), and read as read_json() followed by ptree(pt) would read it.
+// value, or "" for a node below it with neither a value nor children. Values, not data(). With
+// no typed node it is written exactly as boost::property_tree::write_json() writes that one-level
+// tree (the format json() had), and read as read_json() followed by ptree(pt) would read it.
+//
+// Type names. A node with a value whose type name is neither empty nor "std::string" (a typed
+// write: value<T>(), valueWithType()) is also listed in one last entry, kTypesKey, by type:
+//
+//   ".types": { "int": { "a": "", "a.b": "" }, "double": { "c": "" } }
+//
+// The reader gives each such value its type with valueWithType(). Every value in that entry is
+// "", which read_json() and ptree(pt), and readers before this one, skip: an older reader loads
+// the document's values as text and creates nothing for the entry. No node's path starts with
+// the separator, so the key can't be a node's.
 
 #ifndef CVC_STATE_STATE_JSON_H
 #define CVC_STATE_STATE_JSON_H
 
 #include <cstddef>
 #include <cvc/state/state.h>
+#include <map>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -67,6 +79,8 @@ public:
 
   // Visit the next node: its path relative to start ("" for start) and its value.
   visit next(std::string &path, std::string &value);
+  // The type name of the value next() last gave, read with it under the node's lock.
+  const std::string &type() const { return type_; }
 
   // Nodes visited so far.
   std::size_t visited() const { return visited_; }
@@ -76,7 +90,8 @@ private:
     std::vector<std::pair<state::state_ptr, std::string>> kids; // with their relative paths
     std::size_t next = 0;
   };
-  // Snapshot `n`'s value and children, whose paths are `rel`'s plus their names.
+  // Snapshot `n`'s value, its type name (into type_) and children, whose paths are `rel`'s plus
+  // their names.
   level open(state &n, const std::string &rel, std::string &value);
 
   state::state_ptr keep_;
@@ -84,7 +99,11 @@ private:
   bool started_ = false;
   std::vector<level> stack_;
   std::size_t visited_ = 0;
+  std::string type_;
 };
+
+// The key of a document's type names (above).
+inline constexpr const char *kStateJsonTypesKey = ".types";
 
 // The document of a subtree, written a slice at a time.
 class state_json_writer {
@@ -104,11 +123,15 @@ private:
   std::string out_ = "{\n";
   std::string path_, value_;
   bool any_ = false, done_ = false;
+  // Typed values' paths by type name, in visit order: the document's last entry.
+  std::map<std::string, std::vector<std::string>> types_;
 };
 
 // Load a document into a node, a slice at a time, as state::json(j) does. Every string, number,
 // true, false and null at any depth of the document is a value; one that is not empty is set
 // at its key relative to the target ("" inside an array: the target itself), in document order.
+// The top-level kStateJsonTypesKey entry is not: the first pass reads type names from it, and
+// the second sets each top-level value it names with valueWithType().
 // Numbers keep their text; true, false and null are those words. Objects and arrays only nest.
 // The whole document is checked first, so a malformed one sets nothing; errors are
 // boost::property_tree::json_parser_error, as read_json() throws them.
@@ -151,6 +174,8 @@ private:
   unsigned scan_hex_quad();
   void scan_scalar(std::string &out);
   void emit(const std::string &text);
+  // Inside the top-level kStateJsonTypesKey entry.
+  bool in_types() const;
   want after_value() const { return stack_.empty() ? want::end : want::comma_or_end; }
 
   state::state_ptr keep_;
@@ -162,6 +187,8 @@ private:
   std::vector<frame> stack_;
   std::size_t pos_ = 0, line_ = 1, scanned_ = 0;
   std::size_t values_ = 0, bytes_ = 0, applied_ = 0;
+  // The document's type names by path, from the first pass.
+  std::unordered_map<std::string, std::string> types_;
   // emit()'s pins: the nodes a write holds until it is done, kept here so the reader's writes
   // allocate nothing once it has grown (state_json.cpp's write_pins).
   std::vector<state::state_ptr> pins_;

@@ -51,7 +51,9 @@
 // --confine, and --ns when it started it in namespaces of its own: ari-sandbox is then their PID
 // namespace's init, which forks the process that runs (become_namespace_init), and that process
 // confines itself at its warm-up's end; its Hello names landlock when Landlock, not an empty root,
-// confines its files.
+// confines its files. On macOS (SH17e-4) --confine has it apply its sandbox profile there; on
+// OpenBSD its pledge and an empty unveil, on FreeBSD capability mode (SH17e-5), which the shell
+// does not ask for until a BSD CI job runs them.
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -849,7 +851,9 @@ int main(int argc, char **argv) {
   if (confinement.files == "landlock")
     hello.capabilities.emplace_back(ca::kSandboxLandlockCapability);
 #if !defined(_WIN32)
-  if (!confinement.files.empty()) // Linux: past RLIMIT_DATA an allocation fails (4.7)
+  // Linux: past RLIMIT_DATA an allocation fails (4.7); macOS kills by its footprint first, but an
+  // allocation the system refuses says the same.
+  if (!confinement.files.empty())
     std::set_new_handler(out_of_memory);
 #endif
   if (!transport.send_hello(hello))

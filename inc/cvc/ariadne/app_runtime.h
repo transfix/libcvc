@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -45,6 +46,13 @@ struct LoadResult;  // the loaded document (loader.h)
 class ScriptEngine; // a scripting host's language engine (script_engine.h)
 class ScriptLane;
 struct world_rules; // what a world's avatars move under (world_rules.h)
+
+// docs/ARIADNE.md §13: whether a load warning says only that this host lacks an entry the
+// document (or one of its modules) listed as optional in requires: ("optional requirement NAME
+// is not available on this host"; a leading "ari: " is allowed). `ari test` and `arigl test`
+// report such a warning as a note and do not fail the document on it: the document said it copes,
+// and (has? NAME) tells its programs.
+bool is_optional_requirement_warning(std::string_view warning);
 
 class AppRuntime {
 public:
@@ -251,16 +259,18 @@ public:
 
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): keep what the document's saved: block names across
   // runs in `store` (saved_settings.h), under its meta.name: the leaves under those keys, and its
-  // applications' remembered answers, budgets and settings pages, each under its principal and its
-  // document. Off (null, the default) unless called, and nothing is kept for a document without a
-  // saved: block; ari run and arigl call it unless --no-saved-settings. Call before load().
+  // applications' remembered answers, budgets, settings pages and own saved: keys
+  // (transfix/libcvc#2030), each under its principal and its document. Off (null, the default)
+  // unless called, and nothing is kept for a document without a saved: block; ari run and arigl
+  // call it unless --no-saved-settings. Call before load().
   //
   // load() writes the kept leaves back after the document's state: and before its init:, and each
-  // application's record goes back as it opens (its answers before they are read, its budget and
-  // values before its init:). What changes is written back, the whole text in one step, at most
-  // four times a second from drain(), and when this runtime goes. What the store refuses (a file
-  // another user owns, or others can write) is posted to the feed, and nothing is read from it or
-  // written over it.
+  // application's record goes back as it opens (its answers before they are read, its budget,
+  // values and saved: keys' leaves before its init:). While a document's settings are kept, the
+  // saved.mounted capability holds. What changes is written back, the whole text in one step, at
+  // most four times a second from drain(), and when this runtime goes. What the store refuses (a
+  // file another user owns, or others can write) is posted to the feed, and nothing is read from it
+  // or written over it.
   void set_settings_store(std::shared_ptr<SettingsStore> store);
   // Write what changed since the last write now. "" or what went wrong (also posted).
   std::string save_settings();
@@ -286,9 +296,12 @@ public:
   // such a document (arisrvx check) asks here. False before a load, and when load() threw.
   bool init_failed() const;
 
-  // The last load()ed document's tests: block, name -> program in document order (`ari test`
-  // runs each with runtime().run_program).
-  const std::vector<std::pair<std::string, std::string>> &tests() const;
+  // The last load()ed document's tests: block, in document order (`ari test` runs each with
+  // runtime().run_program, under its own step cap when it has one).
+  const std::vector<TestSpec> &tests() const;
+  // Its tests: cases written as a list of input steps (docs/ARIADNE.md §13), by name. Each has an
+  // empty program in tests(): `ari test` plays the script in its place.
+  const std::map<std::string, InputScript> &test_inputs() const;
 
   // Mount a programmatically-built widget tree instead of a file. Applied next frame. Host thread,
   // outside a pump (Runtime::set_root).
@@ -349,6 +362,12 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
+  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
+  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
+  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
+  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
+  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -438,6 +457,12 @@ public:
   // Problems warn (take_warnings). False when there was no world to rebuild (the clock and the
   // counter still restart).
   bool restart_world();
+  // The same at another rate (HZ, a world's rate; ARIADNE_WORLDS.md section 18.9): the world clock
+  // put on HZ's quantum (sim_clock_config, keeping its speed; at tick 0), then the world rebuilt
+  // on it (SceneWorld::restart at that quantum: its physics steps and the vehicles' navigator tick
+  // whole quanta of it). False for a rate that is not a world's (the world is left as it was), or
+  // no world to rebuild.
+  bool restart_world_at(double hz);
   // Pause or run the scene's clock through its pause key (<prefix>.sim.paused by default), as a
   // document's pause button does. Paused, it runs only the steps step_world asks for, so N
   // requests run the same N steps however fast the host drains (a gym, a test). Nothing happens
@@ -586,6 +611,8 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
+  std::function<void(const std::string &)> printListener_; // set_print_listener
+  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
@@ -606,11 +633,12 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
-  bool initFailed_ = false;                                // init_failed
-  std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
-  std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
-  std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
-  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
+  bool initFailed_ = false;                        // init_failed
+  std::vector<TestSpec> tests_;                    // the document's tests: block
+  std::map<std::string, InputScript> test_inputs_; // ... its scripted cases (§13)
+  std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
+  std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs

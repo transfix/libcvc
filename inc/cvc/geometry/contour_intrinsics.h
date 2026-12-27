@@ -60,7 +60,8 @@ void register_contour_intrinsics(std::shared_ptr<state_exec::environment> env,
                                  state_exec::intrinsics_context &ictx, cvc::app &app);
 
 // Add them to the app's action-intrinsic providers, under the key "cvc.contours" (a second call
-// replaces the first), and register the tables.
+// replaces the first) and of kind `any` (STATE_EXEC_THREADED.md 4.9, so an isolated document keeps
+// an `any` group), and register the tables.
 void install_contour_intrinsics(cvc::app &app);
 
 } // namespace cvc

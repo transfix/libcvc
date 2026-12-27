@@ -65,7 +65,8 @@ const std::vector<value_t> *list_of(const value_t &v) {
 }
 
 // A list <- takes for a place whose operands it evaluates (assign_forms.cpp plan_assign): (ref seg
-// ...), (nth xs i) or (get-attr d k). Any other list is refused before anything is evaluated.
+// ...), (at x i ...), (nth xs i) or (get-attr d k). Any other list is refused before anything is
+// evaluated.
 bool is_place_form(const value_t &v) {
   const auto *l = list_of(v);
   const symbol *head = l && !l->empty() ? symbol_of((*l)[0]) : nullptr;
@@ -73,6 +74,8 @@ bool is_place_form(const value_t &v) {
     return false;
   if (head->name == "ref")
     return l->size() > 1;
+  if (head->name == "at")
+    return l->size() > 2;
   return (head->name == "nth" || head->name == "get-attr") && l->size() == 3;
 }
 

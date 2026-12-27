@@ -110,9 +110,9 @@ functions: |
           (set at (string.substring c skip (- (- (string.length c) skip) 6)))
           (set s (state-get (str-concat at ".scope")))
           (if (is-null s)
-            #f
+            nil
             (append found (dict "scope" s "name" (state-get (str-concat at ".name"))))))
-        #f))
+        nil))
     found)
   ; The application a process with scope SCOPE belongs to: the deepest of APPS (processes-scopes)
   ; whose scope holds it; else the document's name for its own rows, else the scope.
@@ -126,7 +126,7 @@ functions: |
         (begin
           (set best (get-attr a "name"))
           (set best-len (string.length s)))
-        #f))
+        nil))
     (if (>= best-len 0) best
       (if (= scope "")
         (if (or (is-null (state-get "ariadne.name")) (= (state-get "ariadne.name") "")) "document"
@@ -166,7 +166,7 @@ functions: |
       (begin
         (for e (string.split s ";")
           (set kv (string.split e "="))
-          (if (= (length kv) 2) (set-attr d (nth kv 0) (float (nth kv 1))) #f))
+          (if (= (length kv) 2) (set-attr d (nth kv 0) (float (nth kv 1))) nil))
         d)))
   ; Process R's waits, memory (its bytes; -1 when it has ended), run time (its elapsed_time: the
   ; seconds the scheduler ran it; -1 when (inspect) gives none) and cpu from (inspect), into R. Its
@@ -212,7 +212,7 @@ functions: |
                         "memory" (int (processes-n (str-concat b "memory")))
                         "max_memory" (int (processes-n (str-concat b "max_memory")))
                         "held" (if (= (processes-text (str-concat b "held")) "1") "yes" ""))))
-        #f))
+        nil))
     (set shares (processes-sorted shares (str-concat rows ".apps.sort")))
     (for k (range 0 (length shares))
       (set a (nth shares k))
@@ -255,7 +255,7 @@ functions: |
         (set sample (list))
         (for i (range 0 n)
           (set r (nth all i))
-          (if deep #f (processes-inspect r prev dt))
+          (if deep nil (processes-inspect r prev dt))
           (set row (str-concat rows "." (str i) "."))
           (state-set (str-concat row "pid") (str (get-attr r "pid")))
           (state-set (str-concat row "scope") (get-attr r "scope"))
@@ -271,7 +271,7 @@ functions: |
         ; the rows written.
         (for i (range 0 (if deep (length all) n))
           (set r (nth all i))
-          (if (< (get-attr r "run") 0) #f
+          (if (< (get-attr r "run") 0) nil
             (append sample (str-concat (str (get-attr r "pid")) "=" (str (get-attr r "run"))))))
         (state-set (str-concat rows ".sample") (string.join sample ";"))
         (state-set (str-concat rows ".sample_at") (str now))
@@ -283,7 +283,7 @@ functions: |
         #t)))
   (defun processes-kill-pid (rows pid)
     (state-set (str-concat rows ".at") "0")
-    (if (or (is-null pid) (= pid "")) #f (kill (int pid))))
+    (if (or (is-null pid) (= pid "")) nil (kill (int pid))))
   (defun processes-kill (rows i)
     (processes-kill-pid rows (state-get (str-concat rows "." (str i) ".pid"))))
 

@@ -1,0 +1,15 @@
+# The print check (tests/print_escape_test.sh; the ariadne-stdio design, F1): a document prints an
+# OSC 2 sequence, which retitles a terminal, from init: (before the screen) and from on_tick:
+# (while the screen is the UI's). Neither may reach the terminal as a control sequence.
+meta:
+  name: Ariadne print check
+  min_libcvc: 3.7.5
+windows:
+  - window: Print
+    children:
+      - text: "printed"
+        bind: (state-get "printed")
+init: (begin (state-set "printed" "no") (print "\x1b]2;init-title\x07"))
+on_tick: |
+  (if (= (state-get "printed") "no")
+      (begin (print "\x1b]2;tick-title\x07") (state-set "printed" "yes")))

@@ -110,7 +110,7 @@ inline std::string number(double d) {
 /// that starts with `@` reads as a state reference, so such a symbol can only be made at run time.
 inline bool needs_bars(std::string_view name) {
   if (name.empty() || name == "nil" || name == "true" || name == "false" || name[0] == '#' ||
-      name[0] == '@')
+      name[0] == '@' || (name[0] == '~' && name.size() > 1)) // ~x reads as (~ x)
     return true;
   const char c0 = name[0];
   if (c0 >= '0' && c0 <= '9')

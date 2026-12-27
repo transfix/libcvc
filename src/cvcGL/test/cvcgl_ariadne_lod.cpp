@@ -36,33 +36,65 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/bind.h> // read_or
+#include <cvc/ariadne/data.h> // DataStore: a rung's cvcpkg:// package
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/LodGraphicsNode.h>
+#include <cvc/gl/LodGroupNode.h>
 #include <cvc/gl/LodPyramidCache.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/image/image.h>
+#include <cvc/net/http_client.h> // a registry in memory (section 7)
 #include <cvc/state/state.h>
+#include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/utility/archive.h>        // pack_tar, gzip
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
-#include <unistd.h> // getpid
+#include <thread>
 #include <vector>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkShaderProperty.h>
 #include <vtkTexture.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#define CVC_GETPID() ::_getpid()
+#else
+#include <unistd.h>
+#define CVC_GETPID() ::getpid()
+#endif
+
+namespace {
+// pi: MSVC's <cmath> has no M_PI unless _USE_MATH_DEFINES comes before it.
+constexpr double kPi = 3.14159265358979323846;
+
+// An environment variable set for the test (unset when null).
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value)
+    ::setenv(name, value, 1);
+  else
+    ::unsetenv(name);
+#endif
+}
+} // namespace
 
 using cvc::ariadne::Scene;
 using cvc::ariadne::SceneNode;
@@ -103,9 +135,9 @@ void write_uv_sphere(const std::string &path, int nlon, int nlat) {
        "property float ny\nproperty float nz\nproperty float s\nproperty float t\nelement face "
     << faces.size() << "\nproperty list uchar int vertex_indices\nend_header\n";
   for (int j = 0; j <= nlat; ++j) {
-    const double lat = M_PI / 2 - M_PI * j / nlat;
+    const double lat = kPi / 2 - kPi * j / nlat;
     for (int i = 0; i <= nlon; ++i) {
-      const double lon = -M_PI + 2 * M_PI * i / nlon;
+      const double lon = -kPi + 2 * kPi * i / nlon;
       const double x = std::cos(lat) * std::cos(lon), y = std::cos(lat) * std::sin(lon),
                    z = std::sin(lat);
       f << x << ' ' << y << ' ' << z << ' ' << x << ' ' << y << ' ' << z << ' ' << double(i) / nlon
@@ -210,12 +242,51 @@ double differing(const std::vector<unsigned char> &a, const std::vector<unsigned
   return n ? double(d) / n : 1.0;
 }
 
+// A registry and download server in memory for cvcpkg://cy-pca/scene-tiny (as ariadne_data_test's),
+// whose download waits until the test lets it go, so a fetch in flight can be seen.
+class GatedRegistry : public cvc::net::HttpClient {
+public:
+  std::string archive, sha;
+  std::atomic<bool> open{false};
+  std::atomic<int> missing{0}; // asks for a package it does not have
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    cvc::net::HttpResponse r;
+    r.ok = true;
+    if (req.url.find("/v1/packages/scene-tiny/latest") != std::string::npos) {
+      r.status = 200;
+      r.body =
+          std::string(R"({"name": "scene-tiny", "version": "1.0.0+cvc.1", "sha256": ")") + sha +
+          R"(", "size_bytes": )" + std::to_string(archive.size()) +
+          R"(, "archive_url": "/v1/download/scene-tiny-1.0.0+cvc.1-any-noarch-none-none.tar.zst"})";
+    } else if (req.url.find("/v1/download/scene-tiny-") != std::string::npos) {
+      for (int i = 0; i < 1000 && !open; ++i) // at most 10 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      r.status = 200;
+      r.body = archive;
+    } else {
+      if (req.url.find("/v1/packages/missing-pkg/") != std::string::npos)
+        ++missing;
+      r.status = 404;
+    }
+    return r;
+  }
+};
+class ToGated : public cvc::net::HttpClient {
+public:
+  explicit ToGated(GatedRegistry &r) : r_(r) {}
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override { return r_.send(req); }
+
+private:
+  GatedRegistry &r_;
+};
+
 } // namespace
 
 int main() {
   cvc::app app;
+  const std::string tag = std::to_string(CVC_GETPID());
   const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + std::to_string(::getpid()));
+      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + tag);
   std::filesystem::create_directories(dir);
   const std::string mesh = (dir / "sphere.ply").string();
   const std::string tex = (dir / "checker.png").string();
@@ -405,7 +476,7 @@ int main() {
         "worldScale is the transform's scale");
     cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
     v.viewport_h_px = 800;
-    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
     bool finer = false, never_coarser = true;
     for (double d = 5.0; d < 5000.0; d *= 1.25) {
       v.eye[0] = d + 10.0; // outside both
@@ -536,6 +607,284 @@ int main() {
       chk(full > 0 && drawn * 4 < full, "far off, the ladders draw under a quarter of the "
                                         "triangles");
     }
+  }
+
+  std::printf(
+      "== 6. lod: { rungs }: a quadtree of subtrees, each rung made when first chosen ==\n");
+  {
+    // tile: rung 0 its four quarters (q0 a ladder of its own: rung 0 four eighths, rung 1 itself),
+    // rung 1 itself whole, rung 2 nothing. Each quarter a small textured sphere.
+    auto ball = [&](const std::string &id, float x, float y, float r) {
+      SceneNode n = sphere_node(id, mesh, tex, false);
+      n.has_transform = true;
+      n.position[0] = x;
+      n.position[1] = y;
+      n.scale[0] = n.scale[1] = n.scale[2] = r;
+      return n;
+    };
+    SceneNode tile;
+    tile.id = "tile";
+    tile.type = "group";
+    tile.lod_errors = {0.0, 0.02, 2.0};
+    SceneNode q0;
+    q0.id = "q0";
+    q0.type = "group";
+    q0.lod_errors = {0.0, 0.01};
+    q0.has_transform = true;
+    q0.position[0] = -0.5f;
+    q0.position[1] = -0.5f;
+    q0.lod_rung = 0;
+    for (int i = 0; i < 4; ++i) {
+      SceneNode e =
+          ball("e" + std::to_string(i), (i % 2) * 0.5f - 0.25f, (i / 2) * 0.5f - 0.25f, 0.2f);
+      e.lod_rung = 0;
+      q0.children.push_back(e);
+    }
+    SceneNode q0self = ball("q0self", 0.0f, 0.0f, 0.45f);
+    q0self.lod_rung = 1;
+    q0.children.push_back(q0self);
+    tile.children.push_back(q0);
+    for (int i = 1; i < 4; ++i) {
+      SceneNode q =
+          ball("q" + std::to_string(i), (i % 2) * 1.0f - 0.5f, (i / 2) * 1.0f - 0.5f, 0.45f);
+      q.lod_rung = 0;
+      if (i == 1)
+        q.visible_default = false; // its own visible: false, kept through every switch
+      tile.children.push_back(q);
+    }
+    SceneNode whole = ball("whole", 0.0f, 0.0f, 0.95f);
+    whole.lod_rung = 1;
+    tile.children.push_back(whole);
+    SceneNode always; // no rung: always drawn
+    always.id = "always";
+    always.type = "group";
+    tile.children.push_back(always);
+
+    gla::RealizeOptions opts;
+    opts.lod_select = true; // no cache: no mesh ladders, only this one
+    SceneGraph sg(app, "lodtree");
+    sg.setDiagnosticChromeVisible(false);
+    Scene scene;
+    scene.nodes.push_back(tile);
+    std::vector<std::string> warnings;
+    auto realized = gla::realize_scene(sg, scene, "lodtree", &warnings, opts);
+    auto g = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg.getGraphics("tile"));
+    auto attached = [](const std::shared_ptr<cvc::gl::GraphicsNode> &parent,
+                       const std::string &id) {
+      if (!parent)
+        return false;
+      for (const auto &c : parent->getGraphicsChildren())
+        if (c->getName() == id)
+          return true;
+      return false;
+    };
+    chk(g && warnings.empty(), "the tile is a LodGroupNode");
+    if (g) {
+      chk(g->rungCount() == 3 && g->rungRealized(1) && !g->rungRealized(0) &&
+              g->selectedRung() == 1,
+          "at first its coarsest rung with nodes is made and drawn, the finer one not made");
+      chk(attached(g, "whole") && !attached(g, "q2") && attached(g, "always"),
+          "the whole tile is drawn, its quarters do not exist yet, a child of no rung is there");
+      SceneRenderer sr(sg, 320, 240, /*offscreen=*/true);
+      auto look = [&](double ex, double ey, double ez) {
+        sr.setCamera(ex, ey, ez, ex, ey, 0, 0, 1, 0, 40.0, 0.01, 2000.0);
+        for (int i = 0; i < 3; ++i)
+          gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+      };
+      look(-0.5, -0.5, 0.8); // close over q0
+      auto q0n = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(
+          g->rungNodes(0).empty() ? nullptr : g->rungNodes(0)[0]);
+      chk(g->selectedRung() == 0 && g->rungRealized(0) && attached(g, "q2") &&
+              !attached(g, "whole"),
+          "near, the quarters are made and drawn and the whole tile is put away");
+      chk(q0n && q0n->getName() == "q0" && q0n->selectedRung() == 0 && attached(q0n, "e3"),
+          "q0, a ladder of its own made with its rung, draws its eighths this close");
+      bool q1hidden = false;
+      for (const auto &c : g->getGraphicsChildren())
+        if (c->getName() == "q1")
+          q1hidden = !c->isVisible();
+      chk(q1hidden, "q1's own visible: false holds in a rung");
+      std::shared_ptr<GeometryNode> e3;
+      if (q0n)
+        for (const auto &c : q0n->getGraphicsChildren())
+          if (c->getName() == "e3")
+            e3 = std::dynamic_pointer_cast<GeometryNode>(c);
+      chk(e3 && e3->hasTexture(), "a rung made late reads its texture then");
+      look(0.0, 0.0, 60.0); // back off
+      chk(g->selectedRung() == 1 && attached(g, "whole") && !attached(g, "q2") &&
+              g->rungRealized(0),
+          "further, the whole tile again; the quarters kept, put away");
+      look(0.0, 0.0, 1500.0); // far off
+      chk(g->selectedRung() == 2 && !attached(g, "whole") && !attached(g, "q0") &&
+              attached(g, "always"),
+          "far off, its empty rung: nothing of it drawn but the child of no rung");
+      look(-0.5, -0.5, 0.8); // and back
+      bool q1still = false;
+      for (const auto &c : g->getGraphicsChildren())
+        if (c->getName() == "q1")
+          q1still = !c->isVisible();
+      chk(g->selectedRung() == 0 && q1still, "near again: the quarters come back as they were");
+      chk(read_int(app, g->stateName("lod.rung"), -9) == 0 &&
+              read_int(app, g->stateName("lod.rungs"), -9) == 3,
+          "its lod.rung and lod.rungs keys say what it draws");
+    }
+  }
+
+  std::printf(
+      "== 7. a rung's cvcpkg:// texture: it waits for its package, then draws with it ==\n");
+  {
+    const std::string cache = (dir / "cache").string();
+    set_env("CVC_DATA_CACHE", cache.c_str());
+    set_env("CVCPKG_URL", "https://registry.test/");
+    std::ifstream png(tex, std::ios::binary);
+    const std::string png_bytes((std::istreambuf_iterator<char>(png)),
+                                std::istreambuf_iterator<char>());
+    auto registry = std::make_unique<GatedRegistry>(); // outlives the app and its loads
+    registry->archive =
+        cvc::archive::gzip(cvc::archive::pack_tar({{"share/tiles/fine.png", png_bytes}}));
+    registry->sha =
+        cvc::sha256_hex(reinterpret_cast<const unsigned char *>(registry->archive.data()),
+                        registry->archive.size());
+    {
+      cvc::app app2;
+      cvc::net::set_http_client(app2, std::make_unique<ToGated>(*registry));
+      cvc::ariadne::DataStore::of(app2)->set_network(nullptr);
+      SceneNode tile;
+      tile.id = "tile";
+      tile.type = "group";
+      tile.lod_errors = {0.0, 0.05};
+      SceneNode fine =
+          sphere_node("fine", mesh, "cvcpkg://cy-pca/scene-tiny/share/tiles/fine.png", false);
+      fine.lod_rung = 0;
+      tile.children.push_back(fine);
+      SceneNode coarse = sphere_node("coarse", mesh, tex, false);
+      coarse.lod_rung = 1;
+      tile.children.push_back(coarse);
+      gla::RealizeOptions opts;
+      opts.lod_select = true;
+      SceneGraph sg(app2, "lodpkg");
+      sg.setDiagnosticChromeVisible(false);
+      Scene scene;
+      scene.nodes.push_back(tile);
+      auto realized = gla::realize_scene(sg, scene, "lodpkg", nullptr, opts);
+      auto g = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg.getGraphics("tile"));
+      SceneRenderer sr(sg, 320, 240, /*offscreen=*/true);
+      sr.setCamera(1.6, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 2000.0);
+      for (int i = 0; i < 5; ++i)
+        gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+      chk(g && g->selectedRung() == 1 && !g->rungRealized(0),
+          "near, while its package is being fetched, the finer rung waits and the coarser draws");
+      registry->open = true;
+      for (int i = 0; i < 500 && g && g->selectedRung() != 0; ++i) {
+        gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      std::shared_ptr<GeometryNode> f;
+      if (g)
+        for (const auto &c : g->getGraphicsChildren())
+          if (c->getName() == "fine")
+            f = std::dynamic_pointer_cast<GeometryNode>(c);
+      chk(g && g->selectedRung() == 0 && f && f->hasTexture(),
+          "once it is in, the finer rung is made and drawn, wearing the package's texture");
+
+      // A package the registry does not have: asked for once, not every frame, and its rung gives
+      // way to the finest coarser one that can be drawn (here its own tile, not the empty group
+      // made at first).
+      SceneNode lad;
+      lad.id = "lad";
+      lad.type = "group";
+      lad.lod_errors = {0.0, 0.05, 50.0};
+      SceneNode gone =
+          sphere_node("gone", mesh, "cvcpkg://cy-pca/missing-pkg/share/x/fine.png", false);
+      gone.lod_rung = 0;
+      lad.children.push_back(gone);
+      SceneNode own = sphere_node("own", mesh, tex, false);
+      own.lod_rung = 1;
+      lad.children.push_back(own);
+      SceneNode none;
+      none.id = "none";
+      none.type = "group";
+      none.lod_rung = 2;
+      lad.children.push_back(none);
+      SceneGraph sg3(app2, "lodgone");
+      Scene s3;
+      s3.nodes.push_back(lad);
+      auto r3 = gla::realize_scene(sg3, s3, "lodgone", nullptr, opts);
+      auto l = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg3.getGraphics("lad"));
+      SceneRenderer sr3(sg3, 320, 240, /*offscreen=*/true);
+      sr3.setCamera(1.6, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 2000.0);
+      for (int i = 0; i < 60; ++i) {
+        gla::tick_scene(r3, sr3.renderer(), 1.0 / 60);
+        if (i % 10 == 0)
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      chk(l && l->selectedRung() == 1 && l->rungRealized(1) && !l->rungRealized(0),
+          "its package failed: the ladder draws its own tile, the finest rung it can");
+      chk(registry->missing.load() >= 1 && registry->missing.load() <= 2,
+          "the missing package was asked for " + std::to_string(registry->missing.load()) +
+              " time(s) in 60 frames, not every frame");
+    }
+    set_env("CVC_DATA_CACHE", nullptr);
+    set_env("CVCPKG_URL", nullptr);
+  }
+
+  std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
+              "for ==\n");
+  {
+    SceneGraph sg(app, "lodframe");
+    auto g = sg.getGraphicsRoot()->addGraphicsChild<cvc::gl::LodGroupNode>("thin");
+    g->setRungErrors({0.0, 0.01});
+    g->setBounds(cvc::bounding_box(-10, -0.1, -0.1, 10, 0.1, 0.1)); // a thin box ...
+    g->setRotation(0, 0, 45); // ... turned: its world box is wide
+    sg.processEvents();
+    cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
+    v.viewport_h_px = 800;
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
+    const double c = std::cos(kPi / 4), sn = std::sin(kPi / 4);
+    auto at = [&](double x, double y) { // a point of the box's own frame, in the world
+      v.eye[0] = c * x - sn * y;
+      v.eye[1] = sn * x + c * y;
+      v.eye[2] = 0.0;
+    };
+    at(0.0, 8.0); // 8 off its side: inside a sphere round its world box, far from the box itself
+    chk(g->want(v) == 1, "8 units off a thin box's side it wants its coarse rung");
+    at(9.5, 0.3);
+    chk(g->want(v) == 0, "just off its end it wants its finest");
+    chk(g->drawn(), "shown and in the graph: drawn");
+    g->setVisible(false);
+    chk(!g->drawn(), "hidden: not drawn, so not chosen for");
+    g->setVisible(true);
+    auto inner = g->addGraphicsChild<cvc::gl::LodGroupNode>("inner");
+    chk(inner->drawn(), "a ladder under it: drawn");
+    g->removeGraphicsChild(inner); // as a rung put away
+    chk(!inner->drawn(), "put away (no parent up to the root): not drawn");
+
+    // In a realized scene: a hidden ladder makes nothing when the camera comes near.
+    SceneNode tile;
+    tile.id = "hid";
+    tile.type = "group";
+    tile.visible_default = false;
+    tile.lod_errors = {0.0, 0.05};
+    SceneNode fine = sphere_node("fine", mesh, tex, false);
+    fine.lod_rung = 0;
+    tile.children.push_back(fine);
+    SceneNode coarse = sphere_node("coarse", mesh, tex, false);
+    coarse.lod_rung = 1;
+    tile.children.push_back(coarse);
+    gla::RealizeOptions opts;
+    opts.lod_select = true;
+    SceneGraph sg2(app, "lodhidden");
+    Scene scene;
+    scene.nodes.push_back(tile);
+    auto realized = gla::realize_scene(sg2, scene, "lodhidden", nullptr, opts);
+    sg2.processEvents();
+    auto h = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg2.getGraphics("hid"));
+    SceneRenderer sr(sg2, 160, 120, /*offscreen=*/true);
+    sr.setCamera(1.3, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 100.0);
+    for (int i = 0; i < 3; ++i)
+      gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+    chk(h && h->selectedRung() == 1 && !h->rungRealized(0),
+        "a hidden ladder, the camera near: its finer rung is not made");
   }
 
   std::filesystem::remove_all(dir);

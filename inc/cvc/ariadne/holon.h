@@ -227,8 +227,19 @@ public:
   // it is applied again; 0 otherwise. The pose subtree a departed peer leaves behind in the room
   // tree carries a tick no newer, so the host (client_pump) can tell it from a pose for its rejoin.
   std::uint64_t left_tick(const std::string &pid) const;
-  // Every registered pid, in pid order.
+  // Every registered pid, in pid order: the participants, not the world's people (people()).
   std::vector<std::string> participants() const;
+  // SERVER with a world attached: the world's people (WorldPeople, ARIADNE_WORLDS.md section 18.4,
+  // OW3), each a body in the world under pid world_person_pid(id), in pid order. The holon runs
+  // them as it runs its participants (their drives, the energy books, a respawn when one falls off
+  // the world, the cars' braking and contacts), with the intents their navigator gives: their
+  // bodies come and go with the world's people (SceneWorld::people), at their starts, on the
+  // ground there, and go back to them when their navigator puts them back (a new ground, a
+  // restart). They are no one's: a pid's own functions (state, energy, display_pose, ...) answer
+  // for them, and set_intent is overruled by their navigator at the next step.
+  std::vector<std::string> people() const;
+  // (On a client, the people a host registered under their pids, as client_pump registers the
+  // room's people: peers it plays out, never predicts.)
 
   // Whether `pid`'s pose is real: it was added with pose_known, or a sample has arrived since.
   // False for an unknown pid.
@@ -254,9 +265,11 @@ public:
   // reconcile. The holon keeps an intent with only its non-finite parts fixed and applies the
   // policy's parts at each step, under the policy in force at that step's tick: an intent proposed
   // before a policy change and stepped after it is held to the new one, on the relay and in a
-  // client's prediction and replay alike.
+  // client's prediction and replay alike. The policy is the avatar's controller's
+  // (world_rules::policy_of): this one is the room's person's; each participant's intent is held
+  // to its own person's.
   avatar_intent sanitize_intent(const avatar_intent &in) const;
-  // SERVER: how many intents the veto has changed.
+  // SERVER: how many intents the veto has changed (each under its participant's policy).
   std::uint64_t vetoes() const noexcept { return _vetoes; }
 
   // SERVER OVERRIDES (§5h): the authority acts on an avatar at will, and the result
@@ -314,6 +327,9 @@ public:
   const spawn_rules &avatar_spawns() const noexcept { return _avatar_spawns; }
   // Where the next avatar starts, or where PID comes back: as above, its feet on the ground.
   cvc::physics::body_state spawn_for(const std::string &pid);
+  // An avatar's start at (X, Y), facing HEADING degrees from +x, its feet on the ground there as
+  // spawn_for's: where a joiner from the same world asked to start (spawn_near, holon_sync.h).
+  cvc::physics::body_state placed(double x, double y, double heading) const;
   // SERVER with physics: the height of the first static surface straight down from (x, y, Z_FROM)
   // -- a terrain, a building, a floor; never a body with mass (an avatar, a dynamic vehicle) or one
   // in motion. A kinematic body standing still counts as ground (the physics world tells static
@@ -323,11 +339,14 @@ public:
   // GENERIC ENTITIES (ARIADNE_WORLDS.md section 18.4). Every thing that moves in the holon's world,
   // one table: each participant's person, and the attached world's entities (its vehicles, boats).
   struct entity {
-    std::string id;         // "p:<pid>" for a participant's person, "e<id>" for a world entity
-    std::string kind;       // "person", or the entity's archetype
-    std::string controller; // what turns an intent into forces: "walker@1", or its plant
+    // "p:<pid>" for a participant's person, "n<id>" for one of the world's people (people()),
+    // "e<id>" for a world entity
+    std::string id;
+    std::string kind;       // "person" (a world person's: its archetype), or the entity's archetype
+    std::string controller; // what turns an intent into forces: its walker, or its plant
     // Who supplies the intent: "participant:<pid>", or the entity's own controller as its spec
-    // names it (nav@1, external, none); a person no one drives is its participant's.
+    // names it (nav@1, external, none); a person no one drives is its participant's; a world
+    // person's is its driver (nav@1, none).
     std::string driver;
     std::string owner;    // "server", or the participant's pid
     std::string policy;   // nav@1's policy (a .cvcnav), "" the default
@@ -430,6 +449,9 @@ public:
   void set_physics(const world_physics &p, const section_stamp &stamp = {});
   void set_archetypes(const std::vector<avatar_archetype> &a, const section_stamp &stamp = {});
   void set_policy(const avatar_policy &p, const section_stamp &stamp = {});
+  // The policy section with the room's shared reserve it carries (room_rules.h).
+  void set_policy(const avatar_policy &p, const avatar_shared_policy &shared,
+                  const section_stamp &stamp = {});
   void set_controllers(const std::vector<avatar_controller> &c, const section_stamp &stamp = {});
   // The stamp of the version of WHICH last taken (a pump compares it to the tree's).
   const section_stamp &rules_stamp(rules_section which) const noexcept {
@@ -438,8 +460,9 @@ public:
   // The rules in force at TICK, and now (at the holon's tick).
   const world_rules &rules_at(std::uint64_t tick) const;
   const world_rules &rules() const { return rules_at(_clock.tick()); }
-  // In force now: the energy policy every avatar spends under, and the room's person's body and
+  // In force now: the room's energy policy (avatars: policy:), and the room's person's body and
   // controller (world_rules::avatar), every avatar's until its participant picks another person.
+  // An avatar spends under its controller's (energy_policy(pid)).
   const avatar_energy_policy &energy_policy() const { return rules().policy.energy; }
   const avatar_body &body() const { return rules().avatar().body; }
   const avatar_controller &controller() const { return rules().controller(); }
@@ -447,6 +470,10 @@ public:
   // server, take_archetype on a client), else the room's person's (body(), controller()).
   const avatar_body &avatar_body_of(const std::string &pid) const;
   const avatar_controller &controller_of(const std::string &pid) const;
+  // And the policy it moves and spends under: its controller's, over the room's
+  // (world_rules::policy_of).
+  avatar_policy policy_of(const std::string &pid) const;
+  avatar_energy_policy energy_policy(const std::string &pid) const { return policy_of(pid).energy; }
   // The policy section with only its energy budget replaced, at once (a host with no room tree).
   void set_energy_policy(const avatar_energy_policy &p, std::uint64_t revision = 0);
   std::uint64_t energy_policy_revision() const noexcept {
@@ -455,6 +482,20 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // SERVER: PID's reserve set to JOULES (a holon built again carries its avatars' reserves on:
+  // restart_server_holon). False for a pid with no avatar in the world (none, or driving).
+  bool set_reserve(const std::string &pid, double joules);
+  // With physics: the room's shared reserve (ARIADNE_WORLDS.md section 18.13), the one every
+  // battery refills from. The server runs it; a client's follows the server's
+  // (apply_shared_reserve). False without physics.
+  bool shared_reserve(avatar_shared_reserve &out) const;
+  // CLIENT: the server's shared reserve as of SERVER_TICK: its level, and the share of each
+  // battery's ask its refills give (our prediction's refills get the same). A tick no newer than
+  // the last one applied is a no-op. Ignored on a server or without physics.
+  void apply_shared_reserve(std::uint64_t server_tick, double level, double share);
+  // SERVER: the room's shared reserve set to JOULES (held to its capacity), as set_reserve sets a
+  // battery's (a holon built again carries it on). False without physics or with it off.
+  bool set_shared_reserve(double joules);
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
@@ -661,6 +702,10 @@ public:
 private:
   struct participant {
     bool local = false;
+    // SERVER: one of the attached world's people (WorldPeople's id; 0: a participant), and the
+    // epoch of its start it was last put at.
+    std::uint64_t person = 0;
+    std::uint64_t person_epoch = 0;
     // SERVER with a world attached: the world entity it drives (0: none), its person's feet and
     // reserve while it is out of the world, and the vehicle's state as of the last step.
     std::uint64_t drives = 0;
@@ -835,11 +880,12 @@ private:
   // dive or rise, kept from -1 to 1 rather than dropped.
   static avatar_intent finite_intent(const avatar_intent &in);
   static avatar_intent veto(const avatar_intent &in, const avatar_policy &p, bool dives = false);
-  // Without physics: an avatar with BODY standing at `feet` under the rules at `tick` moves as `in`
-  // asks plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
-  // client's prediction, at the tick's time.
-  avatar_intent blown(const avatar_intent &in, const avatar_body &body,
-                      const cvc::physics::vec3 &feet, std::uint64_t tick);
+  // Without physics: P's avatar standing at `feet` under the rules at `tick` moves as `in` asks
+  // plus its drift in the rules' wind (avatar_wind_drift, on its person's body against its
+  // controller's force_max), the same on the server and in a client's prediction, at the tick's
+  // time.
+  avatar_intent blown(const avatar_intent &in, const participant &p, const cvc::physics::vec3 &feet,
+                      std::uint64_t tick);
 
   // CLIENT: a clock reading (apply_authoritative): slew or seek the replica toward SERVER_TICK.
   void read_clock(std::uint64_t server_tick);
@@ -872,6 +918,8 @@ private:
   // reach any more (older than a replay goes back) are dropped.
   std::map<std::uint64_t, world_rules> _rules;
   std::array<section_stamp, 4> _stamps{}; // by rules_section: the version of each last taken
+  std::uint64_t _shared_tick = 0;         // the server's shared reserve last applied (a client's)
+  bool _have_shared_tick = false;
   std::uint64_t _rules_gen = 0;           // bumped by every change to _rules
   bool _have_epoch = false;               // _epoch holds the run of the sections last taken
   std::uint64_t _epoch = 0;
@@ -905,6 +953,11 @@ private:
   std::uint64_t _scene_ground = 0;          // ... its ground_rev when everyone last spawned
   const void *_scene_world = nullptr;       // ... its physics world when the avatars went in
   void scene_step();                        // SERVER with a world attached: the due steps
+  // ... the world's people's bodies, as its people are now (people()), and the WorldPeople
+  // revision they were made from.
+  void sync_people();
+  std::uint64_t _people_rev = ~std::uint64_t{0};
+  void drop_people();                       // ... all of them gone (another world, none)
   void update_rides();                      // ... each driver's ride, from its vehicle
   void get_out(const std::string &pid, participant &p); // ... its person back beside it
 
@@ -928,6 +981,10 @@ private:
   static const avatar_archetype &person_of(const participant &p, const world_rules &r);
   // Whether P's intent may dive under R (veto's DIVES): with physics, a walker@2 person's.
   bool dives(const participant &p, const world_rules &r) const;
+  // The policy P moves and spends under in R: its person's controller's (world_rules::policy_of).
+  static avatar_policy policy_of(const participant &p, const world_rules &r) {
+    return r.policy_of(r.controller_of(person_of(p, r)));
+  }
   std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
   // The points read off the attached world's ground when the document gives none for the world on
   // (made again when ground_rev or the world on changes).
@@ -941,6 +998,12 @@ private:
   std::size_t _spawn_cursor = 0; // ... round_robin's next point
   std::uint64_t _spawned = 0;    // ... the ring's next step
 };
+
+// The pid of the world's person ID (holon::people(), WorldPeople's id): "~n<id>". A participant's
+// pid never starts with '~'.
+std::string world_person_pid(std::uint64_t id);
+// Whether PID is one of the world's people's, and its id (ID untouched otherwise).
+bool world_person_id(const std::string &pid, std::uint64_t &id);
 
 } // namespace ariadne
 } // namespace cvc

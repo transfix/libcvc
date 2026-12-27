@@ -2,7 +2,8 @@
 // a window closed with its X is not drawn, and clicking its item in the Windows menu (mouse events
 // through ImGui, as a user would) opens it again, in its place among the windows with no pos:, and
 // in front. Picking an open window brings it to the front, and so does maximizing one. A document
-// with a closable window and no menubar gets a menubar for it.
+// with a closable window and no menubar gets a menubar for it. A window raised without the focus
+// (raise_next_window) comes in front and leaves the keys where they were.
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/widget.h>
@@ -30,9 +31,19 @@ void chk(bool ok, const std::string &what) {
 
 #ifdef CVC_ENABLE_IMGUI
 // The ImGui backend, noting where it drew each menu title (while its menu is closed: an open menu's
-// last item is its popup) and each menu item, so the test can click them.
+// last item is its popup) and each menu item, so the test can click them. `lift` is a window's id
+// to raise once without the focus, as the core does behind a sheet (ARIADNE_SHELL.md 4.12).
 struct RecordingBackend : cvc::gl::ImGuiBackend {
   std::map<std::string, ImVec2> at;
+  std::string lift;
+  bool begin_window(const char *title, const char *id, const ari::Size &size, float border,
+                    bool *p_open) override {
+    if (!lift.empty() && lift == id) {
+      raise_next_window();
+      lift.clear();
+    }
+    return ImGuiBackend::begin_window(title, id, size, border, p_open);
+  }
   void mark(const char *label) {
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
     at[label] = ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
@@ -181,6 +192,20 @@ int main() {
     s.frame(ImVec2(990.0f, 690.0f), false);
     s.frame(ImVec2(990.0f, 690.0f), false);
     chk(a && b && in_front(a, b) && GImGui->NavWindow == a, "maximized, Alpha is in front");
+  }
+  {
+    // Raised without the focus: in front of the window that has the keys, which keeps them.
+    Session s(ari::group({panel("Alpha", "alpha"), panel("Beta", "beta")}));
+    cvc::state::instance(s.app)("ui.tree.alpha.raise").value(std::string("1"));
+    s.frame(ImVec2(990.0f, 690.0f), false);
+    s.frame(ImVec2(990.0f, 690.0f), false);
+    const ImGuiWindow *a = window_of("alpha"), *b = window_of("beta");
+    chk(a && b && in_front(a, b) && GImGui->NavWindow == a, "Alpha in front, with the keys");
+    s.be.lift = "beta";
+    s.frame(ImVec2(990.0f, 690.0f), false);
+    s.frame(ImVec2(990.0f, 690.0f), false);
+    chk(a && b && in_front(b, a), "Beta, raised without the focus, comes in front of Alpha");
+    chk(GImGui->NavWindow == a, "and Alpha keeps the keys");
   }
   {
     // No menubar in the document, but a closable window: the Windows menu brings its own bar.

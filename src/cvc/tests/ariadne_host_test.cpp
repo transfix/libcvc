@@ -148,6 +148,19 @@ TEST(AriadneHostCli, RuntimeFlagsComeBeforeTheDocumentAndTheRestIsItsOwn) {
   EXPECT_NE(misplaced_flag_note("ari", o.doc_args).find("'--fps'"), std::string::npos);
 }
 
+// §13 --input FILE (or - for stdin): snapshot's scripted input. The host checks the command.
+TEST(AriadneHostCli, InputNamesAScript) {
+  const char *ok[] = {"ari", "snapshot", "--input", "steps.yaml", "d.ari"};
+  const HostOptions o = parse_host_args(5, ok);
+  EXPECT_TRUE(o.error.empty()) << o.error;
+  EXPECT_EQ(o.input, "steps.yaml");
+  EXPECT_EQ(o.doc, "d.ari");
+  const char *stdin_[] = {"ari", "snapshot", "--input", "-", "d.ari"};
+  EXPECT_EQ(parse_host_args(5, stdin_).input, "-");
+  const char *missing[] = {"ari", "snapshot", "--input"};
+  EXPECT_NE(parse_host_args(3, missing).error.find("--input needs a value"), std::string::npos);
+}
+
 TEST(AriadneHostCli, SettleIsSecondsAboveZero) {
   const char *ok[] = {"ari", "snapshot", "--settle", "2.5", "d.ari"};
   const HostOptions o = parse_host_args(5, ok);
@@ -232,6 +245,33 @@ TEST(AriadneHostCli, ActionTimeIsSecondsFromZero) {
               std::string::npos)
         << bad;
   }
+}
+
+// ari test's --max-steps: a program's step cap, 0 for none; unset (below 0) means the app's
+// default (ariadne.limits.action_max_steps, 5000).
+TEST(AriadneHostCli, MaxStepsIsAWholeNumberFromZero) {
+  const char *none[] = {"ari", "test", "a.ari"};
+  EXPECT_LT(parse_host_args(3, none).max_steps, 0); // the app's default
+  for (const auto &[text, steps] : {std::pair<const char *, std::int64_t>{"50000", 50000},
+                                    {"0", 0},
+                                    {"5000000000", 5000000000LL}}) {
+    const char *argv[] = {"ari", "test", "--max-steps", text, "a.ari"};
+    const HostOptions o = parse_host_args(5, argv);
+    EXPECT_TRUE(o.error.empty()) << o.error;
+    EXPECT_EQ(o.max_steps, steps) << text;
+    EXPECT_EQ(o.doc, "a.ari");
+  }
+  const char *joined[] = {"ari", "test", "--max-steps=7", "a.ari"};
+  EXPECT_EQ(parse_host_args(4, joined).max_steps, 7);
+  for (const char *bad : {"-1", "lots", "1e5", "2.5"}) {
+    const char *argv[] = {"ari", "test", "--max-steps", bad, "a.ari"};
+    EXPECT_NE(
+        parse_host_args(5, argv).error.find("--max-steps needs a whole number of steps, 0 or more"),
+        std::string::npos)
+        << bad;
+  }
+  const char *empty[] = {"ari", "test", "--max-steps", "", "a.ari"};
+  EXPECT_FALSE(parse_host_args(5, empty).error.empty()); // the option parser's own refusal
 }
 
 TEST(AriadneHostCli, InfoTakesNoDocument) {
@@ -1600,7 +1640,7 @@ TEST(AriadneTests, AppRuntimeKeepsTheTestsBlock) {
   set_test_run(app, true); // §13 in a test run, the free-head preflight covers a test's program too
   const std::vector<std::string> warnings = art.load(doc.string());
   ASSERT_EQ(art.tests().size(), 2u);
-  EXPECT_EQ(art.tests()[1].first, "two");
+  EXPECT_EQ(art.tests()[1].name, "two");
   bool named = false;
   for (const std::string &w : warnings)
     named = named || w.find("test 'two' calls (nope ...)") != std::string::npos;
@@ -2322,6 +2362,133 @@ TEST(AriadneLiveWarnings, LogFileAndNotice) {
   EXPECT_NE(nowhere.error().find("--log "), std::string::npos);
 }
 
+// ── a program's print under a full-screen UI (the ariadne-stdio design, F1, IO-Q10) ─────────────
+
+// With a print listener, a resident's print goes to the listener at the drain, in order, the
+// line as print makes it, and nothing of it to stdout: under `ari run` stdout is the screen, and
+// an OSC 2 there retitles the user's terminal. With the listener taken away, an action's print
+// writes to stdout again.
+TEST(AriadneLivePrints, TheListenerTakesEveryLineAndStdoutNone) {
+  REQUIRE_YAML();
+  const fs::path doc =
+      write(test_dir("live_print"), "p.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "on_tick: |\n"
+            "  (if (not (state-exists \"done\"))\n"
+            "      (begin (print \"\\x1b]2;pwned\\x07\") (print \"two\" (list 1 2))\n"
+            "             (state-set \"done\" 1)))\n"
+            "root:\n  - text: p\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.lp");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  testing::internal::CaptureStdout();
+  const bool both = drain_until(art, [&] { return heard.size() >= 2; });
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(out.find("pwned"), std::string::npos) << out;
+  ASSERT_TRUE(both) << heard.size() << " line(s); stdout: " << out;
+  EXPECT_NE(heard[0].find("\x1b]2;pwned\x07"), std::string::npos) << heard[0]; // raw: the host
+  EXPECT_NE(heard[1].find("(1 2)"), std::string::npos) << heard[1];            // decides
+  EXPECT_EQ(heard.size(), 2u);
+
+  art.set_print_listener(nullptr);
+  testing::internal::CaptureStdout();
+  art.run_program("(begin (print \"back\") (state-set \"done2\" 1))");
+  const bool back = drain_until(art, [&] { return val(app, "ui.docs.lp.done2") == "1"; });
+  const std::string after = testing::internal::GetCapturedStdout();
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  ASSERT_TRUE(back) << "stdout: " << after << "; warnings: " << warned;
+  EXPECT_NE(after.find("back"), std::string::npos) << after;
+  EXPECT_EQ(heard.size(), 2u);
+}
+
+// The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
+// more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
+// with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
+// a slow (Debug) build slices the loop across frames, and a drain with a listener at each would
+// take the lines a few hundred at a time.
+TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
+  REQUIRE_YAML();
+  const std::size_t extra = 5, total = Runtime::kPrintLines + extra;
+  const fs::path doc = write(test_dir("live_print_flood"), "f.ari",
+                             "meta: {min_libcvc: 3.4.0}\n"
+                             "on_tick: |\n"
+                             "  (if (not (state-exists \"done\"))\n"
+                             "      (begin (set i 0)\n"
+                             "             (while (< i " +
+                                 std::to_string(total) +
+                                 ") (begin (print i) (set i (+ i 1))))\n"
+                                 "             (state-set \"done\" 1) (state-set \"flooded\" 1)))\n"
+                                 "root:\n  - text: f\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.pf");
+  art.set_backend(be);
+  std::vector<std::string> heard, warned;
+  art.set_warning_listener([&](const std::string &w) { warned.push_back(w); });
+  art.runtime().set_print_capture(true);
+  art.load(doc.string());
+  // `flooded`, not `done`: reading a key makes it, and the program's guard tests that it exists.
+  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }));
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.drain();
+  ASSERT_EQ(heard.size(), Runtime::kPrintLines);
+  EXPECT_EQ(heard.front(), std::to_string(extra));
+  EXPECT_EQ(heard.back(), std::to_string(total - 1));
+  EXPECT_TRUE(any_has(warned, std::to_string(extra) + " print lines dropped")) << warned.size();
+  art.set_print_listener(nullptr);
+  art.set_warning_listener(nullptr);
+}
+
+// A host's LiveWarnings takes the lines: escaped and labelled in the log, counted, and, where
+// they went to neither the log alone nor stderr live, the newest held for the exit's summary.
+TEST(AriadneLivePrints, LiveWarningsLogsHoldsAndCountsThem) {
+  const fs::path dir = test_dir("live_print_log");
+  const fs::path log = dir / "run.log";
+  {
+    LiveWarnings live("ari", log.string(), /*stderr_when_not_a_terminal=*/false);
+    ASSERT_EQ(live.error(), "");
+    live.print("\"\x1b]2;pwned\x07\"");
+    live.print("plain");
+    EXPECT_EQ(live.prints(), 2u);
+    EXPECT_EQ(live.count(), 0u); // a line printed is not a warning
+    testing::internal::CaptureStderr();
+    live.summarize({});
+    std::string err = testing::internal::GetCapturedStderr();
+    err.erase(std::remove(err.begin(), err.end(), '\r'), err.end());
+    EXPECT_EQ(err.find('\x1b'), std::string::npos) << err;
+    EXPECT_NE(err.find("ari: print: \"\\x1b]2;pwned\\x07\""), std::string::npos) << err;
+    EXPECT_NE(err.find("ari: print: plain"), std::string::npos) << err;
+    EXPECT_NE(err.find("2 lines printed while the document ran"), std::string::npos) << err;
+  }
+  std::ifstream in(log);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(in, line);)
+    lines.push_back(line);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_NE(lines[0].find(" ari: print: \"\\x1b]2;pwned\\x07\""), std::string::npos) << lines[0];
+  EXPECT_NE(lines[1].find(" ari: print: plain"), std::string::npos) << lines[1];
+
+  // Held: the newest kHeldPrints, and the summary says how many it no longer has.
+  LiveWarnings held("ari", "", false);
+  for (std::size_t i = 0; i < LiveWarnings::kHeldPrints + 3; ++i)
+    held.print(std::to_string(i));
+  testing::internal::CaptureStderr();
+  held.summarize({});
+  std::string err = testing::internal::GetCapturedStderr();
+  err.erase(std::remove(err.begin(), err.end(), '\r'), err.end());
+  EXPECT_EQ(err.find("ari: print: 2\n"), std::string::npos) << err;
+  EXPECT_NE(err.find("ari: print: 3\n"), std::string::npos) << err;
+  EXPECT_NE(err.find("ari: print: " + std::to_string(LiveWarnings::kHeldPrints + 2) + "\n"),
+            std::string::npos);
+  EXPECT_NE(err.find("the first 3 not kept"), std::string::npos) << err;
+}
+
 // ── §7.6 a module's own requires: ───────────────────────────────────────────────────────────────
 
 namespace {
@@ -2588,4 +2755,204 @@ TEST(AriadneRouterHost, S2b6_AHostPostToGroupZeroReachesAnIsolatedDocument) {
     g0.drain_ingress();
     EXPECT_EQ(g0.total_pending_messages(), 0u) << "the post stayed in group 0";
   }
+}
+
+// §13 scripted input (input_script.h): a script's steps as the YAML gives them, the keys they name,
+// and a player that delivers them a frame at a time to whatever host plays it.
+namespace {
+bool have_yaml_scripts() {
+  InputScript s;
+  std::string error;
+  return parse_input_script("[]", s, error);
+}
+} // namespace
+
+TEST(AriadneInputScript, KeysByName) {
+  TermEvent e;
+  ASSERT_TRUE(parse_key("Tab", e));
+  EXPECT_EQ(e.kind, TermEvent::Kind::Key);
+  EXPECT_EQ(e.key, "Tab");
+  ASSERT_TRUE(parse_key("shift+f10", e)); // names and modifiers in any case
+  EXPECT_EQ(e.key, "F10");
+  EXPECT_TRUE(e.shift);
+  ASSERT_TRUE(parse_key("Enter", e));
+  EXPECT_EQ(e.key, "Return");
+  ASSERT_TRUE(parse_key("Ctrl+s", e)); // a chord is named upper-case, as translate() names it
+  EXPECT_EQ(e.key, "S");
+  EXPECT_TRUE(e.ctrl);
+  ASSERT_TRUE(parse_key("Alt+x", e));
+  EXPECT_EQ(e.key, "X");
+  EXPECT_TRUE(e.alt);
+  ASSERT_TRUE(parse_key("a", e)); // one character is text
+  EXPECT_EQ(e.kind, TermEvent::Kind::Text);
+  EXPECT_EQ(e.text, "a");
+  ASSERT_TRUE(parse_key("Space", e));
+  EXPECT_EQ(e.text, " ");
+  ASSERT_TRUE(parse_key("Ctrl+Space", e));
+  EXPECT_EQ(e.key, "Space");
+  ASSERT_TRUE(parse_key("+", e)); // "+" alone is the key itself
+  EXPECT_EQ(e.text, "+");
+  for (const char *bad : {"Entr", "F13", "F0", "Ctrl+1", "Hyper+a", "ab", "Shift+"})
+    EXPECT_FALSE(parse_key(bad, e)) << bad;
+}
+
+TEST(AriadneInputScript, ParsesEveryKindOfStep) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- key: [Tab, Shift+F10]\n"
+                                 "- type: \"ab\\n\"\n"
+                                 "- click: {text: OK, button: right, timeout: 2}\n"
+                                 "- hover: [3, 4]\n"
+                                 "- wheel: {at: list, up: 2}\n"
+                                 "- wait: 3\n"
+                                 "- wait: (= 1 1)\n"
+                                 "- wait: {gone: Busy}\n"
+                                 "- wait: {id: ok}\n"
+                                 "- run: (print 1)\n"
+                                 "- click: ok\n",
+                                 s, error))
+      << error;
+  ASSERT_EQ(s.steps.size(), 11u);
+  using K = InputStep::Kind;
+  using U = InputStep::Until;
+  using By = InputTarget::By;
+  const std::vector<InputStep> &st = s.steps;
+  EXPECT_EQ(st[0].kind, K::Key);
+  ASSERT_EQ(st[0].events.size(), 2u); // one step, a key a frame
+  EXPECT_EQ(st[0].events[1].key, "F10");
+  EXPECT_EQ(st[0].text, "key: [Tab, Shift+F10]");
+  EXPECT_EQ(st[1].kind, K::Type);
+  ASSERT_EQ(st[1].events.size(), 3u);
+  EXPECT_EQ(st[1].events[1].text, "b");
+  EXPECT_EQ(st[1].events[2].key, "Return"); // a newline is Return
+  EXPECT_EQ(st[2].kind, K::Click);
+  EXPECT_EQ(st[2].target.by, By::Text);
+  EXPECT_EQ(st[2].target.what, "OK");
+  EXPECT_EQ(st[2].button, 3);
+  EXPECT_DOUBLE_EQ(st[2].timeout, 2.0);
+  EXPECT_EQ(st[3].kind, K::Hover);
+  EXPECT_EQ(st[3].target.by, By::Cell);
+  EXPECT_EQ(st[3].target.x, 3);
+  EXPECT_EQ(st[3].target.y, 4);
+  EXPECT_EQ(st[4].kind, K::Wheel);
+  EXPECT_EQ(st[4].target.what, "list");
+  EXPECT_EQ(st[4].wheel, 2);
+  EXPECT_EQ(st[5].until, U::Frames);
+  EXPECT_EQ(st[5].frames, 3);
+  EXPECT_EQ(st[6].until, U::Expr);
+  EXPECT_EQ(st[6].source, "(= 1 1)");
+  EXPECT_EQ(st[7].until, U::Gone);
+  EXPECT_EQ(st[7].target.what, "Busy");
+  EXPECT_EQ(st[8].until, U::Widget);
+  EXPECT_EQ(st[8].target.by, By::Id);
+  EXPECT_EQ(st[9].kind, K::Run);
+  EXPECT_EQ(st[9].source, "(print 1)");
+  EXPECT_EQ(st[10].target.by, By::Id); // a bare target is an id
+  EXPECT_EQ(st[10].button, 1);
+
+  EXPECT_TRUE(parse_input_script("", s, error)) << "an empty script plays nothing";
+  EXPECT_TRUE(s.steps.empty());
+}
+
+TEST(AriadneInputScript, SaysWhichStepIsWrongAndWhy) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  struct Case {
+    const char *yaml;
+    const char *says;
+  };
+  const Case cases[] = {
+      {"- key: Entr\n", "step 1: 'Entr' is not a key"},
+      {"- key: Tab\n- press: Tab\n", "step 2: 'press' is not a step: key, type, click"},
+      {"- {key: Tab, type: a}\n", "step 1: a step is a map of one key: "},
+      {"- click: {text: a, id: b}\n", "step 1: a target has one of id:, text: or cell:"},
+      {"- click: {id: b, button: fourth}\n", "step 1: button: is left, middle or right"},
+      {"- hover: {id: b, button: left}\n", "step 1: 'button' is not one of its keys"},
+      {"- click: [1]\n", "step 1: a cell is [column, row]"},
+      {"- wait: {frames: -1}\n", "step 1: frames: is a whole number from 0"},
+      {"- wait: {id: b, timeout: 0}\n", "step 1: timeout: is seconds, more than 0"},
+      {"key: Tab\n", "a script is a list of steps"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.yaml);
+    InputScript s;
+    std::string error;
+    EXPECT_FALSE(parse_input_script(c.yaml, s, error));
+    EXPECT_NE(error.find(c.says), std::string::npos) << error;
+  }
+}
+
+TEST(AriadneInputScript, PlaysAStepAFrame) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- key: [Tab, Return]\n"
+                                 "- wait: 2\n"
+                                 "- click: ok\n"
+                                 "- wait: (ready)\n",
+                                 s, error))
+      << error;
+  std::vector<TermEvent> got;
+  bool shown = false, ready = false;
+  InputHost h;
+  h.deliver = [&](const TermEvent &e) { got.push_back(e); };
+  h.locate = [&](const InputTarget &t, int &x, int &y) {
+    EXPECT_EQ(t.what, "ok");
+    x = 5;
+    y = 6;
+    return shown;
+  };
+  h.predicate = [&](const std::string &e) {
+    EXPECT_EQ(e, "(ready)");
+    return ready;
+  };
+  InputPlayer p(std::move(s), std::move(h));
+  using St = InputPlayer::State;
+  EXPECT_EQ(p.advance(), St::Running); // Tab
+  ASSERT_EQ(got.size(), 1u);
+  EXPECT_EQ(got[0].key, "Tab");
+  EXPECT_EQ(p.advance(), St::Running); // Return, in the next frame
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(p.step(), 1u);
+  EXPECT_EQ(p.advance(), St::Running); // two frames go by
+  EXPECT_EQ(p.advance(), St::Running);
+  EXPECT_EQ(p.advance(), St::Running); // ... and the click waits for its target
+  EXPECT_EQ(p.step(), 2u);
+  EXPECT_EQ(got.size(), 2u);
+  shown = true;
+  EXPECT_EQ(p.advance(), St::Running); // a press and a release where it is
+  ASSERT_EQ(got.size(), 4u);
+  EXPECT_EQ(got[2].mouse, TermEvent::Mouse::Press);
+  EXPECT_EQ(got[3].mouse, TermEvent::Mouse::Release);
+  EXPECT_EQ(got[3].x, 5);
+  EXPECT_EQ(got[3].y, 6);
+  EXPECT_EQ(p.advance(), St::Running);
+  ready = true;
+  EXPECT_EQ(p.advance(), St::Done);
+  EXPECT_EQ(p.where(), "after the last step");
+}
+
+TEST(AriadneInputScript, AStepThatNeverHappensFails) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- wait: {text: Saved, timeout: 0.05}\n", s, error)) << error;
+  InputHost h;
+  h.deliver = [](const TermEvent &) {};
+  h.locate = [](const InputTarget &, int &, int &) { return false; };
+  InputPlayer p(std::move(s), std::move(h));
+  EXPECT_EQ(p.advance(), InputPlayer::State::Running);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(p.advance(), InputPlayer::State::Failed);
+  EXPECT_EQ(p.failure(),
+            "step 1, wait: {text: Saved, timeout: 0.05}: not on the screen after 0.05 s");
+
+  ASSERT_TRUE(parse_input_script("- key: Tab\n", s, error)) << error;
+  InputPlayer none(std::move(s), InputHost{}); // a host with no deliver, as arigl test is
+  EXPECT_EQ(none.advance(), InputPlayer::State::Failed);
+  EXPECT_EQ(none.failure(), "step 1, key: Tab: this host takes no scripted input");
 }

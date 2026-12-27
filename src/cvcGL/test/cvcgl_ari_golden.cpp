@@ -42,6 +42,7 @@
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/conference/room_media.h> // an output for audio.out
+#include <cvc/ariadne/sandbox_process.h>       // sandbox_processes_confined
 #include <cvc/core/app.h>
 #include <cvc/core/sliced_task.h>
 #include <cvc/gl/CameraController.h>
@@ -113,6 +114,9 @@ struct PointerStep {
 struct GoldenCase {
   const char *name;
   std::vector<PointerStep> pointer;
+  // Another document's golden this one draws (and is never written over from it): the same
+  // documents drawn another way, which must not change a pixel.
+  const char *picture = nullptr;
 };
 const GoldenCase kCases[] = {
     // Click "File" on the menu bar: the dropdown opens on the press and stays open.
@@ -126,6 +130,20 @@ const GoldenCase kCases[] = {
     // Right-click the card (button 1, ImGui's right): its menu opens on the release and stays open.
     {"context_menu",
      {{1, 60.0f, 109.0f, -1, false}, {2, 60.0f, 109.0f, 1, true}, {3, 60.0f, 109.0f, 1, false}}},
+    // SH17d-8 (ARIADNE_SHELL_SH17.md 4.6): the same two applications, each in a process of its own
+    // (processes: own), where their scenes' sources are read and their data decoded; the shell
+    // draws them as it does when they run in its own process.
+    {"scene_windows_own", {}, "scene_windows"},
+    {"main_view_own", {}, "main_view"},
+};
+
+// Documents drawn here that live beside their other backends' goldens, by their path from the
+// golden folder; each one's picture is <golden folder>/<name>.png, as any other document's.
+const char *const kSharedDocuments[] = {
+    // CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): rich text as every backend draws it; FTXUI's and
+    // tvision's goldens are beside it. With the pinned font alone, bold and italic are synthesized
+    // and the CJK, emoji and Devanagari are boxes, the font having none of them.
+    "../../../ari/tests/rich_text_conformance.ari",
 };
 
 const GoldenCase *findCase(const std::string &name) {
@@ -326,6 +344,35 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 #endif
     rt.step(kDt);
   }
+  // A mounted application that runs in a process of its own (SH17) opens when its process answers,
+  // some frames after the load: step on until each mount is open or refused. A document
+  // whose mounts run in its own process takes no frames here; the ceiling is a hang guard.
+  {
+    cvc::ariadne::Runtime &shell = rt.app_runtime().runtime();
+    const auto opening = [&] {
+      for (const cvc::ariadne::Runtime::MountState &m : shell.mounts())
+        if (!m.mounted && m.refused.empty())
+          return true;
+      return false;
+    };
+    const auto start = std::chrono::steady_clock::now();
+    int openFrames = 0;
+    while (opening() && std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      rt.step(kDt);
+      ++openFrames;
+    }
+    // Its scene is realized from the frame after it opened: the frames a load has, again.
+    if (openFrames > 0)
+      for (int f = 0; f < frames; ++f, ++openFrames)
+        rt.step(kDt);
+    check(!opening(), name + ": its mounted applications have opened",
+          std::to_string(openFrames) + " frames more");
+    if (gc && gc->picture)
+      for (const cvc::ariadne::Runtime::MountState &m : shell.mounts())
+        check(shell.sandbox_process(m.scope) != nullptr,
+              name + ": " + m.as + " runs in a process of its own");
+  }
   // A picture still loading (an image:, a menu item's icon, fetched on the app's pool) changes the
   // frame when it lands: step on until none is (Runtime::media_stale). A document with none takes
   // no frames here; the ceiling is a hang guard.
@@ -408,6 +455,28 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
     check(settledFrames >= 3, name + ": its volren raycasts have finished",
           std::to_string(volrenFrames) + " frames more");
   }
+  // An application in a process of its own (SH17) goes on writing for some frames after it opened:
+  // its replica's last frames, its windows' places and focus. Step on until ImGui draws the same UI
+  // kMinFrames frames running, so the capture and the frame after it see one UI. A slow machine
+  // only takes more frames here; a document whose applications run in its own process takes none.
+  // The ceiling is a hang guard.
+  int quietFrames = 0;
+  if (gc && gc->picture) {
+    const auto start = std::chrono::steady_clock::now();
+    DrawFingerprint last = drawFingerprint(ui);
+    int same = 0;
+    while (same < kMinFrames &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      rt.step(kDt);
+      ++quietFrames;
+      const DrawFingerprint now = drawFingerprint(ui);
+      same = now.sameUi(last) ? same + 1 : 0;
+      last = now;
+    }
+    check(same >= kMinFrames, name + ": its UI has stopped changing",
+          std::to_string(quietFrames) + " frames more");
+  }
   // The capture, then one frame more, which must draw the same pixels. A UI that is still changing
   // fails here. The one other way two frames differ is the rasterizer: ImGui handed GL exactly the
   // same UI (the same fingerprint) and some pixels still moved. macOS CI's Apple Software Renderer
@@ -442,8 +511,9 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   const std::string renderer = glRenderer(view);
   const bool llvmpipe = renderer.find("llvmpipe") != std::string::npos;
-  std::printf("  %d frames at %dx%d on %s\n", frames + workFrames + volrenFrames + 2 + rasterFrames,
-              kWidth, kHeight, renderer.empty() ? "(unknown renderer)" : renderer.c_str());
+  std::printf("  %d frames at %dx%d on %s\n",
+              frames + workFrames + volrenFrames + quietFrames + 2 + rasterFrames, kWidth, kHeight,
+              renderer.empty() ? "(unknown renderer)" : renderer.c_str());
 
   check(!actual.empty() && actual.w == kWidth && actual.h == kHeight,
         name + ": captured a " + std::to_string(kWidth) + "x" + std::to_string(kHeight) + " frame");
@@ -475,10 +545,25 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   // Which golden, and how strictly.
   const std::string variant = goldenVariant();
-  const fs::path reference = goldenDir / (name + ".png");
-  const fs::path platform = goldenDir / (name + "." + variant + ".png");
+  const std::string picture = gc && gc->picture ? gc->picture : name;
+  const fs::path reference = goldenDir / (picture + ".png");
+  const fs::path platform = goldenDir / (picture + "." + variant + ".png");
   fs::path golden = reference;
   const Tolerance tol = kTolerance;
+  if (update && picture != name) {
+    std::printf("  draws %s's golden, which it does not write\n", picture.c_str());
+    update = false;
+  }
+  // SH17-Q9: where this platform does not confine the processes the shell starts, an application
+  // in one is badged "not isolated" in its windows' titles, which the picture drawn in the shell's
+  // process is not. All of the above ran; the picture is compared where the platform confines its
+  // processes (SH17e: Windows now, Linux and macOS as their confinement lands).
+  if (picture != name && !cvc::ariadne::sandbox_processes_confined()) {
+    std::printf("  not compared with %s's golden: this platform does not confine the processes the "
+                "shell starts, so their windows' titles say not isolated\n",
+                picture.c_str());
+    return true;
+  }
   if (update) {
     if (!variant.empty()) {
       golden = platform;
@@ -540,6 +625,11 @@ int main(int argc, char **argv) {
       docs.push_back(e.path());
   std::sort(docs.begin(), docs.end());
   check(!docs.empty(), "found .ari documents in " + goldenDir.string());
+  for (const char *shared : kSharedDocuments) {
+    const fs::path doc = (goldenDir / shared).lexically_normal();
+    if (check(fs::exists(doc), "the shared document is present", doc.string()))
+      docs.push_back(doc);
+  }
   for (const GoldenCase &c : kCases) // a pointer script whose document is gone is a stale entry
     check(fs::exists(goldenDir / (std::string(c.name) + ".ari")),
           std::string("the pointer script '") + c.name + "' has its document");

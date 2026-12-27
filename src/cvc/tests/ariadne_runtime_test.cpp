@@ -44,7 +44,14 @@
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
+#include <cvc/core/text.h>          // CV9 a terminal's cells, by grapheme cluster
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
+#include <cvc/geometry/contour_intrinsics.h> // their providers' kind, in an isolated document
+#include <cvc/geometry/contours.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/skeleton.h>
+#include <cvc/geometry/skeleton_intrinsics.h>
+#include <cvc/geometry/tet_complex.h>
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
 #include <cvc/net/browser.h>        // OIDC: a fake browser, a browser page
@@ -66,6 +73,10 @@
 #include <cvc/state/state_exec/types.h> // value_t
 #include <cvc/tf/model.h>               // §10 tf_editor: the model the widget edits
 #include <cvc/tf/overlays.h>            // §10 tf_editor: the layers published beside it
+#include <cvc/volume/point_class_intrinsics.h> // their provider's kind, in an isolated document
+#include <cvc/volume/segmentation.h>
+#include <cvc/volume/segmentation_intrinsics.h>
+#include <cvc/volume/volume.h>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -2517,6 +2528,207 @@ TEST(AriadneIsolatedDocs, AHostVerbRegisteredWhileItRunsBindsAtTheNextLoad) {
   EXPECT_EQ(calls, 1);
 }
 
+// The contours and point-classes providers are `any` (td 4.9's provider table): an app that
+// installs them still isolates a document in an `any` group. Registered without a kind they were
+// host_only, and host_only_bindings put every isolated document of such an app in a host group.
+// Their natives, the pinned read of a state path included, run on whichever thread pumps the group,
+// and their bodies run where a spawned child's env is built, a worker in some frames.
+TEST(AriadneIsolatedDocs, ContoursAndPointClassesKeepAnAnyGroup) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // the group alternates between threads
+  cvc::app app;
+  isolate_documents(app, 2);
+  cvc::install_contour_intrinsics(app);
+  cvc::install_point_class_intrinsics(app);
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  std::mutex mu;
+  std::set<std::thread::id> threads;
+  register_action_intrinsics(
+      app,
+      [&](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "shapes-probe", [&](std::span<const se::value_t>) {
+          std::lock_guard<std::mutex> lock(mu);
+          threads.insert(std::this_thread::get_id());
+          return se::value_t{};
+        });
+      },
+      se::provider_affinity::any);
+  cvc::contour_stack stack;
+  stack.add(2, "axon", {0, 0, 1, 0, 1, 1, 0, 1});
+  stack.add(3, "axon", {0, 0, 1, 0, 0.5, 1});
+  cvc::state::instance(app)("docs.shapes.stack").data(boost::any(stack));
+  Runtime rt(app, "docs.shapes");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  rt.set_root(group({text("shapes")}));
+  rt.set_tick_program(R"S((begin (shapes-probe)
+      (state-set "polygons" (get-attr (contours.info "stack") "polygons"))
+      (state-data-set "pc" (point-classes.add nil "seeds" 3 4 5))
+      (state-set "points" (get-attr (point-classes.info "pc") "points"))
+      (state-set "radius" (get-attr (params.defaults "point-classes.class") "radius"))
+      (spawn "(begin (shapes-probe) (state-set \"child\" (get-attr (point-classes.info \"pc\") \"points\")))")))S");
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolation_reason(), "");
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::any);
+  for (int frame = 0; frame < 20; ++frame)
+    isolated_frame(app, rt);
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::any);
+  EXPECT_EQ(isolated_value(app, "docs.shapes.polygons"), "2");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.points"), "1");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.radius"), "1");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.child"), "1");
+  const unsigned workers = app.exec_pool().threads();
+  std::lock_guard<std::mutex> lock(mu);
+  std::printf("pool threads %u; the tick and its children ran on %zu thread(s)\n", workers,
+              threads.size());
+  if (workers > 0) // a worker pumped the group in some frames: the tick ran there
+    EXPECT_TRUE(std::any_of(threads.begin(), threads.end(),
+                            [&](std::thread::id t) { return t != frame_thread; }));
+}
+
+namespace {
+
+// n^3 voxels: two Gaussian bumps along x over a gentle ramp (segmentation_intrinsics_test's), so
+// segment.critical-points has a maximum to seed in each.
+cvc::volume two_bumps(cvc::app &app, int n) {
+  cvc::volume v(app, cvc::dimension(n, n, n), cvc::Float);
+  float *d = reinterpret_cast<float *>(v.data_ptr());
+  const double s = n / 6.0, c = n / 2.0, a = n / 4.0, b = 3 * n / 4.0;
+  for (int k = 0; k < n; ++k)
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) {
+        const double r2 = (j - c) * (j - c) + (k - c) * (k - c);
+        const double f = std::exp(-((i - a) * (i - a) + r2) / (2 * s * s)) +
+                         std::exp(-((i - b) * (i - b) + r2) / (2 * s * s));
+        d[(std::size_t(k) * n + j) * n + i] = float(f + 0.5 + 0.001 * i);
+      }
+  return v;
+}
+
+// A capsule's surface along x, as a geometry of points (skeleton_intrinsics_test's): its skeleton
+// is one strand.
+cvc::geometry capsule_points(cvc::app &app, int nring, int nalong) {
+  const double pi = 3.14159265358979323846, length = 8.0, r = 1.0;
+  cvc::geometry g(app);
+  const auto add = [&](double x, double y, double z) {
+    g.points().push_back(cvc::geometry::point_t{{x, y, z}});
+  };
+  for (int i = 0; i <= nalong; ++i)
+    for (int k = 0; k < nring; ++k) {
+      const double t = 2 * pi * (k + 0.37 * (i % 3)) / nring;
+      add(length * i / nalong, r * std::cos(t), r * std::sin(t));
+    }
+  const int ncap = nring / 4;
+  for (int side = 0; side < 2; ++side)
+    for (int i = 1; i <= ncap; ++i) {
+      const double t = (pi / 2) * i / (ncap + 0.5);
+      const int nr = std::max(1, int(std::lround(nring * std::cos(t))));
+      for (int k = 0; k < nr; ++k) {
+        const double u = 2 * pi * (k + 0.21 * i) / nr;
+        add(side == 0 ? -r * std::sin(t) : length + r * std::sin(t), r * std::cos(t) * std::cos(u),
+            r * std::cos(t) * std::sin(u));
+      }
+    }
+  return g;
+}
+
+} // namespace
+
+// The skeleton and segmentation providers stay host_only (td 4.9's provider table): their job
+// forms start the job's sliced task on group 0's scheduler from the calling step, which a worker
+// pumping an `any` group may not do. So an app that installs either one isolates a document in a
+// host group, which only the frame's thread pumps, and the forms work there: the tick parks on its
+// group's host while the task runs in group 0, whose on_done settles the call across the two
+// groups; -start publishes its keys under the document; job.cancel answers. Before the audit the
+// two registered without a kind, which placed the document the same way.
+TEST(AriadneIsolatedDocs, SkeletonAndSegmentationKeepAHostGroup) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  isolate_documents(app, 2);
+  cvc::add_skeleton_intrinsics(app);
+  cvc::install_segmentation_intrinsics(app);
+  cvc::install_point_class_intrinsics(app); // point-classes.points, to count the seeds
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  std::mutex mu;
+  std::set<std::thread::id> threads;
+  register_action_intrinsics(
+      app,
+      [&](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "jobs-probe", [&](std::span<const se::value_t>) {
+          std::lock_guard<std::mutex> lock(mu);
+          threads.insert(std::this_thread::get_id());
+          return se::value_t{};
+        });
+      },
+      se::provider_affinity::any);
+  cvc::state &root = cvc::state::instance(app);
+  const cvc::volume vol = two_bumps(app, 16);
+  root("docs.jobs.volume").data(boost::any(vol));
+  const std::size_t features = cvc::critical_point_seeds(vol).classes.at(0).size();
+  // skeleton.compute needs Shewchuk's predicates (CVC_WITH_SHEWCHUK): without them only the
+  // placement and the segmentation forms are checked.
+  const bool skeletons = cvc::tet_complex_available();
+  std::int64_t polylines = -1;
+  if (skeletons) {
+    const cvc::geometry pts = capsule_points(app, 12, 24);
+    root("docs.jobs.points").data(boost::any(pts));
+    polylines = cvc::skeletonize(pts).polylines;
+  }
+  Runtime rt(app, "docs.jobs");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  rt.set_root(group({text("jobs")}));
+  // Once: the -start form, job.cancel, the waiting form, then (with skeletons) the -async form.
+  std::string tick = R"S((begin (jobs-probe)
+      (if (state-get "started") #f
+          (begin (state-set "started" "1")
+            (state-set "cpid" (segment.critical-points-start "volume" nil "cpjob"))
+            (state-set "cancelled" (if (job.cancel -1) "yes" "no"))
+            (state-set "features"
+                       (length (point-classes.points (segment.critical-points "volume") "feature"))))S";
+  if (skeletons)
+    tick += R"S(
+            (state-set "polylines"
+                       (get-attr (await (skeleton.compute-async "points")) "polylines")))S";
+  tick += ")))";
+  rt.set_tick_program(tick);
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolation_reason(), "");
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::host);
+  const auto done = [&] {
+    return !isolated_value(app, "docs.jobs.features").empty() &&
+           (!skeletons || !isolated_value(app, "docs.jobs.polylines").empty()) &&
+           isolated_value(app, "docs.jobs.cpjob.busy") == "0";
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!done() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(120)) {
+    isolated_frame(app, rt);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::host);
+  for (const std::string &w : rt.take_reactive_warnings())
+    ADD_FAILURE() << w; // the tick resident stopped
+  EXPECT_FALSE(isolated_value(app, "docs.jobs.cpid").empty());
+  EXPECT_EQ(isolated_value(app, "docs.jobs.cancelled"), "no");
+  EXPECT_EQ(isolated_value(app, "docs.jobs.features"), std::to_string(features));
+  EXPECT_EQ(isolated_value(app, "docs.jobs.cpjob.busy"), "0")
+      << "status: " << isolated_value(app, "docs.jobs.cpjob.status");
+  EXPECT_FALSE(root("docs.jobs.cpjob.result").data().empty())
+      << "status: " << isolated_value(app, "docs.jobs.cpjob.status");
+  if (skeletons)
+    EXPECT_EQ(isolated_value(app, "docs.jobs.polylines"), std::to_string(polylines));
+  std::printf("skeleton.compute %s\n",
+              skeletons ? "checked" : "not checked: built without CVC_WITH_SHEWCHUK");
+  std::lock_guard<std::mutex> lock(mu);
+  EXPECT_FALSE(threads.empty()) << "the tick never ran";
+  for (const std::thread::id t : threads)
+    EXPECT_EQ(t, frame_thread) << "a worker pumped the document's host group";
+}
+
 // S2a.5 (S2-Q4): the teardown of a document whose group is attached (Ariadne never attaches one,
 // S2-Q6, but a host may) is not refused as a held group's: it waits for a worker's pump instead
 // (detach_begin), and the group leaves the pool.
@@ -3677,6 +3889,42 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
   EXPECT_EQ(cvc::state::instance(app)("ui.cycles.made").value(), "64");
 }
 
+// docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
+// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+TEST(AriadneInit, ADocumentWrittenInClewRuns) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  const LoadResult r = load_string(app, R"(
+meta: { name: Counter, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun bump (n)
+    @count <- + n 1
+init: |
+  @count <- 0
+root:
+  - button: Add
+    on: !clew bump @count
+  - text: ""
+    bind: (str @count)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_NE(r.root.functions, nullptr);
+  ASSERT_EQ(r.root.children.size(), 2u);
+  const std::string &on = r.root.children[0].on;
+  EXPECT_EQ(on, "(bump @count)");
+  const std::string prelude = r.root.functions->prelude;
+  std::vector<std::string> errs;
+  ASSERT_TRUE(run_init(app, "ui.counter", prelude + r.init_script, &errs))
+      << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "0");
+  for (int i = 0; i < 2; ++i)
+    ASSERT_TRUE(run_init(app, "ui.counter", prelude + on, &errs))
+        << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "2");
+}
+
 // --- custom widget: the backend novel-primitive escape (Backend::custom_widget) ---
 
 TEST(AriadneRuntime, CustomWidgetBackendEscapeBindsState) {
@@ -3984,6 +4232,44 @@ TEST(AriadneMountScope, ReadOnlyLinkHoleDoesNotWriteParent) {
   mb.slider_int_ret.value = 8;
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.globals.level").value(), "3"); // parent untouched
+}
+
+// A channels: grant is read-only with mode ro, and with a map that names no mode (§8): the module
+// receives on it but may not send on it. One with mode rw, or the scalar form, takes its sends.
+TEST(AriadneMountScope, ReadOnlyChannelGrantTakesNoSendFromTheModule) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  namespace fs = std::filesystem;
+  const TempPath dir("ariadne_channel_ro_e2e");
+  fs::create_directories(dir);
+  const fs::path frag = dir / "panel.ari";
+  // Each send's outcome, kept in the module's own state.
+  std::ofstream(frag) << "init: |\n"
+                         "  (defun try-send (ch)\n"
+                         "    (try (begin (msg-send ch \"x\") \"sent\")\n"
+                         "         (catch (PermissionError e) \"refused\")))\n"
+                         "  (state-set \"ro\" (try-send \"risk\"))\n"
+                         "  (state-set \"nomode\" (try-send \"feed\"))\n"
+                         "  (state-set \"rw\" (try-send \"done\"))\n"
+                         "root:\n  - text: panel\n";
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  LoadResult lr =
+      load_string(app, "windows:\n  - window: W\n    children:\n      - load: " + frag.string() +
+                           "\n        as: rf\n        channels:\n"
+                           "          risk: { to: risk, mode: ro }\n"
+                           "          feed: { to: feed }\n"
+                           "          done: nav.done\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  rt.set_root(std::move(lr.root));
+  rt.render();
+  rt.render();
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root("ui.demo.includes.rf.ro").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.nomode").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.rw").value(), "sent");
 }
 
 TEST(AriadneMountScope, ReconcileTearsDownStaleHoles) {
@@ -4318,7 +4604,7 @@ TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
   Runtime rt(app, "ui.demo");
   MockBackend mb;
   rt.set_backend(&mb);
-  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- @n 10)", nullptr));
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
   Widget w = text("shown");
   w.visible_when = "(> (ref \"n\") 5)";
@@ -4343,7 +4629,7 @@ TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
   Widget local = text("local");
   local.visible_when = "(begin (<- k 7) (> k 5))";
   Widget write = text("write");
-  write.visible_when = "(<- \"x\" 1)";
+  write.visible_when = "(<- @x 1)";
   Widget outer = text("outer");
   outer.visible_when = "(begin (<<- k 1) t)";
   rt.set_root(group({local, write, outer}));
@@ -5740,11 +6026,13 @@ public:
   std::string last_method;
   std::string last_body;
   std::vector<std::string> last_headers;
+  std::size_t last_max_bytes = 0;
   cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
     last_url = req.url;
     last_method = req.method;
     last_body = req.body;
     last_headers = req.headers;
+    last_max_bytes = req.max_bytes;
     ++calls;
     return resp_;
   }
@@ -6117,6 +6405,49 @@ TEST(AriadneNetIntrinsics, HttpGetTransparentReturnsDictNoMsgRecv) {
   EXPECT_EQ(cvc::state::instance(app)("r.status").value(), "200");
   EXPECT_EQ(node_data_string(app, "r.body"), "hi"); // the dict flowed into `set r` transparently
   EXPECT_EQ(fake->calls.load(), 1);                 // one transparent fetch, one transfer
+}
+
+// (http-get URL (dict "max_bytes" N)): the request's body cap, never above the host's own; a cap
+// that is not a positive integer is an error at the call (#1993; the transport's refusal is
+// net_http_client_test's).
+TEST(AriadneNetIntrinsics, MaxBytesCapsTheReplyItAsksFor) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  auto *fake = new CannedHttpClient(http_ok(200, "hi", {"Content-Type: text/plain"}));
+  cvc::net::set_http_client(app, std::unique_ptr<cvc::net::HttpClient>(fake));
+  register_net_intrinsics(app);
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  int runs = 0;
+  const auto run = [&](const std::string &opts) {
+    const std::string done = "r.done" + std::to_string(++runs);
+    rt.set_root(group({button("Go", "(begin"
+                                    "  (state-set \"r.err\" \"\")"
+                                    "  (try (http-get \"http://ex/x\" " +
+                                        opts +
+                                        ")"
+                                        "       (catch (e) (state-set \"r.err\" (get-attr e "
+                                        "\"message\"))))"
+                                        "  (state-set \"" +
+                                        done + "\" \"1\"))")}));
+    mb.button_click = true;
+    rt.render();
+    rt.drain();
+    mb.button_click = false;
+    EXPECT_TRUE(pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }));
+    return cvc::state::instance(app)("r.err").value();
+  };
+  EXPECT_EQ(run("(dict \"max_bytes\" 16384)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 16384u);
+  EXPECT_EQ(run("(dict \"max_bytes\" 999999999999)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "never above the host's cap";
+  EXPECT_EQ(run("(dict)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "without it, the host's";
+  EXPECT_NE(run("(dict \"max_bytes\" 0)").find("'max_bytes' option must be 1 or more"),
+            std::string::npos);
+  EXPECT_NE(run("(dict \"max_bytes\" \"16k\")").find("must be an integer"), std::string::npos);
 }
 
 // The ws-* verbs (docs/ARIADNE.md §10.5) against a localhost echo server: connect through a
@@ -14575,6 +14906,81 @@ TEST(AriadneRichTextLayout, APictureIsOnePieceAndTheStylesParse) {
   EXPECT_EQ(parse_text_style("sparkly bold"), text_style::bold); // an unknown word is skipped
 }
 
+// ---- CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): by grapheme cluster, whatever the bytes ----
+
+namespace {
+// A terminal's measure: cells by cluster, as the FTXUI backend's.
+float term_cells(const std::string &t, unsigned) {
+  int n = 0;
+  for (std::size_t a = 0; a < t.size();) {
+    const std::size_t b = cvc::text::next_grapheme(t, a);
+    n += cvc::text::grapheme_width(t.substr(a, b - a));
+    a = b;
+  }
+  return static_cast<float>(n);
+}
+const std::string kFamily = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                            "\xF0\x9F\x91\xA7"; // man ZWJ woman ZWJ girl: one emoji
+const std::string kAcute = "\xCC\x81";          // U+0301
+} // namespace
+
+TEST(AriadneRichTextLayout, AClusterIsMeasuredAndCutWhole) {
+  // Three families, no space between: each two cells, so a line three cells wide holds one.
+  const RichLayout l =
+      layout_rich_text({rich_run(kFamily + kFamily + kFamily)}, 3.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{kFamily, kFamily, kFamily}));
+  EXPECT_FLOAT_EQ(l.width, 2.0f);
+  // An accented e is one cell, its accent never on a line without it.
+  const std::string e = "e" + kAcute;
+  const RichLayout acc = layout_rich_text({rich_run(e + e + e)}, 2.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(acc), (std::vector<std::string>{e + e, e}));
+  // max_lines' ellipsis takes whole clusters off too.
+  const RichLayout cut = layout_rich_text({rich_run(kFamily + kFamily + " more")}, 4.0f, 1,
+                                          term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(cut), (std::vector<std::string>{kFamily + "|~"}));
+}
+
+TEST(AriadneRichTextLayout, AClusterSplitBetweenRunsStaysWithItsFirstRun) {
+  // The accent in a bold run of its own, and an emoji sequence whose second half is italic: each
+  // is one cluster, so it is measured once and drawn in the style its first character has.
+  const std::string man_zwj = "\xF0\x9F\x91\xA8\xE2\x80\x8D", woman = "\xF0\x9F\x91\xA9";
+  const RichLayout l =
+      layout_rich_text({rich_run("cafe"), rich_run(kAcute + " ok", text_style::bold),
+                        rich_run(" " + man_zwj), rich_run(woman + "!", text_style::italic)},
+                       0.0f, 0, term_cells, rich_picture);
+  ASSERT_EQ(l.lines.size(), 1u);
+  const std::vector<RichPiece> &p = l.lines[0].pieces;
+  ASSERT_EQ(p.size(), 4u);
+  EXPECT_EQ(p[0].text, "cafe" + kAcute);
+  EXPECT_EQ(p[0].run, 0u);
+  EXPECT_FLOAT_EQ(p[0].w, 4.0f);
+  EXPECT_EQ(p[1].text, " ok");
+  EXPECT_EQ(p[2].text, " " + man_zwj + woman);
+  EXPECT_FLOAT_EQ(p[2].w, 3.0f); // a space, then one emoji
+  EXPECT_EQ(p[3].text, "!");
+  EXPECT_EQ(p[3].run, 3u);
+  EXPECT_FLOAT_EQ(l.width, 11.0f);
+}
+
+TEST(AriadneRichTextLayout, MalformedBytesAreReplacementCharactersAndALoneCrBreaks) {
+  const std::string bad = "\xFF", replacement = "\xEF\xBF\xBD"; // U+FFFD
+  const RichLayout l = layout_rich_text({rich_run("a" + bad + "b one\rtwo\r\nthree")}, 0.0f, 0,
+                                        term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"a" + replacement + "b one", "two", "three"}));
+}
+
+TEST(AriadneRichTextLayout, ZeroWidthClustersBeforeAnEllipsisAreTakenOffInOnePass) {
+  // 50,000 zero-width spaces after "abcde" fill no cell; the ellipsis has to take them all off,
+  // then the e. Found one at a time from the piece's start, that was quadratic.
+  std::string zw;
+  for (int i = 0; i < 50000; ++i)
+    zw += "\xE2\x80\x8B";
+  const RichLayout l =
+      layout_rich_text({rich_run("abcde" + zw + " more")}, 5.0f, 1, term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"abcd|~"}));
+  EXPECT_TRUE(l.cut);
+}
+
 TEST(AriadneRichText, LiteralRunsReachTheBackendStyledWithTheirLinks) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
@@ -15093,7 +15499,7 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
   st("ui.doc.insp.draft").value(std::string("lots"));
   ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
-  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
+  EXPECT_EQ(sval(app, "ui.doc.r"), "false") << "#f, the bool false";
   EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
       << sval(app, "ui.doc.insp.error");
   EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");
@@ -15275,6 +15681,66 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   // Clear empties the scrollback.
   ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
   EXPECT_EQ(log(), "");
+}
+
+// The exec console's dialect box: "sexp" at first, and a pick of "clew" reads the next entries as
+// clew's lines and indented blocks (docs/CLEW.md). Each entry keeps the dialect it was read in, a
+// clew syntax error is reported at once, and "sexp" again reads s-expressions.
+TEST(AriadneComponents, ExecConsoleReadsEntriesInItsDialect) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  EXPECT_NE(std::find(be.log.begin(), be.log.end(), "combo:dialect=0"), be.log.end())
+      << "the dialect box shows sexp";
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // s-expressions at first.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.1.dialect"), "sexp");
+  // Pick clew in the box.
+  be.combo_ret = IndexEdit{/*changed*/ true, /*committed*/ true, /*index*/ 1};
+  rt.render();
+  be.combo_ret = IndexEdit{};
+  EXPECT_EQ(sval(app, "ui.doc.con.dialect"), "clew");
+  // Lines, an infix <-, and an indented block.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"x <- 2\nif (> x 1)\n  + x 3\n  0\")"), "");
+  EXPECT_TRUE(logged("[2] = 5")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.2.dialect"), "clew");
+  EXPECT_NE(log().find("[2] > x <- 2\n      if (> x 1)\n        + x 3"), std::string::npos)
+      << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"state-set \\\"y\\\" \\\"hi\\\"\n"
+                           "state-get \\\"y\\\" ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[3] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.y"), "hi");
+  // A clew syntax error at once, with no process: a dedent to a column no open block uses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"list 1\n    2\n  3\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  EXPECT_NE(log().find("matches no open block"), std::string::npos) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.4.pid"), "");
+  // sexp again.
+  cvc::state::instance(app)("ui.doc.con.dialect").value("sexp");
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(* 2 (+ 1 2))\")"), "");
+  EXPECT_TRUE(logged("[5] = 6")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.5.dialect"), "sexp");
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
 }
 
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per
@@ -20804,4 +21270,232 @@ TEST(AriadneIsolatedDocs, F2_ASandboxCannotSetOrGetPriorityAcrossGroups) {
   EXPECT_EQ(info->priority, before->priority) << "the sandbox changed the target's priority";
   EXPECT_EQ(info->status, se::process_status::waiting);
   EXPECT_EQ(target_how, "pending");
+}
+
+// ===========================================================================
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3, 6.1): a document's channels: capacity and full policy
+// hold for its programs, and the action lane's time cap bounds a sender parked on a full `wait`
+// channel.
+// ===========================================================================
+
+namespace {
+
+// (why r): a msg-send reply's reason, or "ok" when it has none (its status is the state bus's).
+const std::string kWhy =
+    "(defun why (r) (try (get-attr r \"reason\") (catch (KeyError e) \"ok\")))";
+
+// Run `program` as an action and drain until it ends: "" when it finished, else why not.
+std::string run_to_end(AppRuntime &art, const std::string &program, int seconds = 20) {
+  bool ended = false;
+  std::string how = "timed out";
+  art.run_program("(begin " + kWhy + " " + program + ")", [&](const std::string &h) {
+    ended = true;
+    how = h;
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (!ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    if (!ended)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return how;
+}
+
+std::string flow_value(cvc::app &app, const std::string &path) {
+  return cvc::state::instance(app)(path).value();
+}
+
+const char *kFlowDoc = "meta: {min_libcvc: 3.4.0}\n"
+                       "channels:\n"
+                       "  - channel: jobs\n"
+                       "    capacity: 1\n"
+                       "    full: refuse\n"
+                       "  - channel: pipe\n"
+                       "    capacity: 1\n"
+                       "    full: wait\n"
+                       "  - channel: bus\n"
+                       "    global: true\n"
+                       "    capacity: 4B\n"
+                       "    full: refuse\n"
+                       "  - free\n"
+                       "root:\n  - text: flow\n";
+
+} // namespace
+
+TEST(AriadneChannelFlow, ADocumentsCapacityAndFullPolicyHoldForItsPrograms) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.flow");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "jobs" "1")
+    (state-set "jobs" (get-attr (msg-send "jobs" "2") "reason"))
+    (msg-send "free" "1")
+    (state-set "free" (why (msg-send "free" "2")))
+    (msg-send "/bus" "abcd")
+    (state-set "bus" (get-attr (msg-send "/bus" "e") "reason"))
+    (let ((s (msg-stats "jobs")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "capacity")
+                                            (get-attr s "full") (get-attr s "refused")))))
+    (state-set "free_declared" (if (get-attr (msg-stats "free") "declared") "yes" "no"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.jobs"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.bus"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.stats"), R"([true,1,"refuse",1])");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free_declared"), "no");
+}
+
+TEST(AriadneChannelFlow, AnActionParkedOnAFullWaitChannelGoesOnOnceAnotherReceives) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_wait.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(10.0);
+  AppRuntime art(app, "ui.docs.flowwait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "pipe" "1")
+    (state-set "second" (why (msg-send "pipe" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (set a (get-attr (msg-recv "pipe") "payload"))
+    (set b (get-attr (msg-recv "pipe") "payload"))
+    (state-set "got" (str-concat a b))))"),
+            "");
+  for (int i = 0; i < 500 && !sender_ended; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.got"), "12");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.second"), "ok");
+}
+
+TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_cap.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.flowcap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  // D3 (a default Joe can override): the wait ends the action as its time cap ends one, which a
+  // try around the send can't catch.
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "pipe" "1")
+    (try (msg-send "pipe" "2") (catch (TimeoutError e) "caught"))
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
+}
+
+namespace {
+
+const char *kHostFedDoc = "meta: {min_libcvc: 3.4.0}\n"
+                          "channels:\n"
+                          "  - channel: events\n"
+                          "    capacity: 2\n"
+                          "    full: drop\n"
+                          "root:\n  - text: fed\n";
+
+// The host posts five messages to the document's `events` channel, at the scheduler that keeps
+// it, before any program of the document uses it; then a program reads its stats and receives
+// the first (a host's post is the message itself, with no envelope).
+void post_five_then_read(cvc::app &app, AppRuntime &art, const std::string &prefix) {
+  namespace se = cvc::state_exec;
+  se::exec_group *const g = art.runtime().isolated_group();
+  se::async_scheduler &home = g ? g->sched() : app.exec_scheduler();
+  for (int i = 1; i <= 5; ++i)
+    home.post_message(prefix + ".channels.events", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (let ((s (msg-stats "events")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "queued")
+                                            (get-attr s "dropped")))))
+    (state-set "first" (msg-recv "events"))))"),
+            "");
+}
+
+} // namespace
+
+// A document's policy holds from its load, for a channel its programs only receive on: the host's
+// posts past its capacity are dropped and counted there, not queued under the undeclared rule.
+TEST(AriadneChannelFlow, APolicyHoldsFromTheLoadForAChannelOnlyReceivedOn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.fed");
+  art.load(doc.string());
+  post_five_then_read(app, art, "ui.docs.fed");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.first"), "1");
+}
+
+// The same in a document with a group of its own: its placement, decided after the load, moves its
+// policies to that group, which keeps its channels.
+TEST(AriadneChannelFlow, APolicyHoldsAtTheGroupTheDocumentIsPlacedIn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed_iso.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  isolate_documents(app, 2);
+  AppRuntime art(app, "ui.docs.fediso");
+  art.load(doc.string());
+  art.drain();
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  post_five_then_read(app, art, "ui.docs.fediso");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.first"), "1");
+}
+
+// Unloading a document releases its channels' state in the scheduler that outlives it (group 0):
+// its policies, ends and counts go with it. A global channel's is the app's, and stays.
+TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  namespace se = cvc::state_exec;
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_gone.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  const std::string jobs = "ui.docs.flowgone.channels.jobs";
+  const std::string pipe = "ui.docs.flowgone.channels.pipe";
+  {
+    AppRuntime art(app, "ui.docs.flowgone");
+    art.load(doc.string());
+    EXPECT_EQ(run_to_end(art, R"((msg-close "pipe" "gone" "left"))"), "");
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(jobs).declared) << "declared at the load";
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(pipe).closed);
+  }
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
+  EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
 }

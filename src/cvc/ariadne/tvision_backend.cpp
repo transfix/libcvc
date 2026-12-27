@@ -910,7 +910,17 @@ void ContentView::draw() {
           std::swap(fg, bg);
         const ushort style =
             (c.bold ? slBold : 0) | (c.italic ? slItalic : 0) | (c.underlined ? slUnderline : 0);
-        b.moveStr(static_cast<ushort>(x), c.ch, TColorAttr(fg, bg, style));
+        // A cell holds a grapheme cluster (§5.20), wide ones followed by the cells they spill
+        // into. tvision measures it by code point, which can make it wider (emoji joined by ZWJ:
+        // two cells, six by code point) or longer than a tvision cell holds (15 bytes), so it
+        // draws within the cells the layout gave it and no further: what fits of it, the row
+        // after it where the layout put it.
+        int cells = 1;
+        while (x + cells < size.x && x + cells < static_cast<int>(row.size()) &&
+               row[static_cast<std::size_t>(x + cells)].ch.empty())
+          ++cells;
+        b.moveStr(static_cast<ushort>(x), c.ch, TColorAttr(fg, bg, style),
+                  static_cast<ushort>(cells));
       }
     }
     writeLine(0, static_cast<short>(y), static_cast<short>(size.x), 1, b);

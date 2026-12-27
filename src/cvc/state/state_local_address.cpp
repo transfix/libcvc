@@ -13,17 +13,19 @@
   Lesser General Public License for more details.
 */
 
-// local_address_toward, valid_reported_address, split_target, unmapped_address and address_group
-// (state_identity.h). A file of its own: Asio's Winsock headers must not meet state_identity.cpp's
-// <windows.h>.
+// local_address_toward, valid_reported_address, split_target, tcp_answers, unmapped_address and
+// address_group (state_identity.h). A file of its own: Asio's Winsock headers must not meet
+// state_identity.cpp's <windows.h>.
 
 #include <cctype>
 #include <cstring>
 #include <cvc/state/state_identity.h>
 #include <string>
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__) // no sockets to ask, nor Boost.Asio
+#include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ip/udp.hpp>
 #endif
 
@@ -66,6 +68,54 @@ bool split_target(std::string t, std::string &host, std::string &port) {
       return false;
   }
   return !host.empty();
+}
+
+std::string tcp_answers(const std::string &target, std::chrono::milliseconds timeout) {
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+  (void)target;
+  (void)timeout;
+  return std::string();
+#else
+  std::string host, port;
+  if (!split_target(target, host, port))
+    return "'" + target + "' names no host and port";
+  if (port.empty())
+    port = target.rfind("wss://", 0) == 0 ? "443" : target.rfind("ws://", 0) == 0 ? "80" : "";
+  if (port.empty())
+    return "'" + target + "' names no port";
+  const std::string where = host + ":" + port;
+  try {
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::resolver resolver(io);
+    boost::asio::ip::tcp::socket socket(io);
+    bool done = false;
+    boost::system::error_code result;
+    resolver.async_resolve(
+        host, port,
+        [&](const boost::system::error_code &ec,
+            const boost::asio::ip::tcp::resolver::results_type &endpoints) {
+          if (ec) {
+            result = ec;
+            done = true;
+            return;
+          }
+          boost::asio::async_connect(
+              socket, endpoints,
+              [&](const boost::system::error_code &e, const boost::asio::ip::tcp::endpoint &) {
+                result = e;
+                done = true;
+              });
+        });
+    io.run_for(timeout);
+    if (!done)
+      return where + " did not answer within " + std::to_string(timeout.count()) + " ms";
+    if (result)
+      return where + ": " + result.message();
+    return std::string();
+  } catch (const std::exception &e) {
+    return where + ": " + e.what();
+  }
+#endif
 }
 
 std::string unmapped_address(const std::string &address) {

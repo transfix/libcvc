@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/ariadne/files.h>
 #include <cvc/core/app.h>
@@ -1205,6 +1206,8 @@ TEST(AriadneRoomStreams, TheVerbsSayWhatIsWrong) {
     (state-set "refused" (try (room-stream-open "nobody") (catch (RuntimeError e) (get-attr e "code"))))
     (state-set "unknown" (try (room-stream-send "rs:00000000000000000000000000000000" "x")
                            (catch (RuntimeError e) (get-attr e "code"))))
+    (state-set "origin" (try (room-stream-send "rs:00000000000000000000000000000000" "x")
+                          (catch (RuntimeError e) (get-attr e "origin"))))
     (state-set "status" (if (room-stream-status "rs:nope") "some" "nil"))
     (state-set "code" (try (room-stream-close "rs:00" "nonsense") (catch (ValueError e) "ValueError")))
     (state-set "opt" (try (room-stream-open "bob" nil (dict "colour" 1)) (catch (ValueError e) "ValueError")))
@@ -1213,6 +1216,7 @@ TEST(AriadneRoomStreams, TheVerbsSayWhatIsWrong) {
   EXPECT_EQ(a.how, "ok");
   EXPECT_EQ(val(a.app, "ui.a.refused"), "refused") << "after its one retry";
   EXPECT_EQ(val(a.app, "ui.a.unknown"), "unknown");
+  EXPECT_EQ(val(a.app, "ui.a.origin"), "builtin") << "a built-in's, not the verb's name";
   EXPECT_EQ(val(a.app, "ui.a.status"), "nil");
   EXPECT_EQ(val(a.app, "ui.a.code"), "ValueError");
   EXPECT_EQ(val(a.app, "ui.a.opt"), "ValueError");
@@ -1232,4 +1236,25 @@ TEST(AriadneRoomStreams, TheVerbsSayWhatIsWrong) {
   }));
   EXPECT_EQ(how, "ok");
   EXPECT_EQ(val(lone, "ui.l.code"), "unavailable");
+}
+
+// An exception a relay verb raises has an origin ARIADNE_SPEC.md 11.3 lists, not the verb's name:
+// "builtin" for a plain verb's, "async" for an async verb's, in init: too, where those block.
+TEST(AriadneRoomStreams, InInitTheRelayVerbsRaiseWithTheLanguagesOrigins) {
+  cvc::app lone;
+  conf::register_room_stream_intrinsics(lone);
+  conf::register_room_call_intrinsics(lone);
+  std::vector<std::string> errs;
+  ASSERT_TRUE(cvc::ariadne::run_init(lone, "ui.l", R"((begin
+    (state-set "open" (try (room-stream-open "bob") (catch (RuntimeError e) (get-attr e "origin"))))
+    (state-set "send" (try (room-stream-send "rs:00000000000000000000000000000000" "x")
+                        (catch (RuntimeError e) (get-attr e "origin"))))
+    (state-set "call" (try (room-call "f") (catch (RuntimeError e) (get-attr e "origin"))))
+    (state-set "code" (try (room-call "f") (catch (RuntimeError e) (get-attr e "code"))))))",
+                                     &errs))
+      << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(val(lone, "ui.l.code"), "unavailable") << "no relay joined";
+  EXPECT_EQ(val(lone, "ui.l.send"), "builtin");
+  EXPECT_EQ(val(lone, "ui.l.open"), "async");
+  EXPECT_EQ(val(lone, "ui.l.call"), "async");
 }

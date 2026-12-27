@@ -1,30 +1,12 @@
 // Rich text layout (§5.20) — see the header.
 #include <cctype>
 #include <cvc/ariadne/rich_text.h>
+#include <cvc/core/text.h> // grapheme clusters, U+FFFD for a malformed byte
 
 namespace cvc {
 namespace ariadne {
 
 namespace {
-
-// The byte after the UTF-8 sequence starting at `i` (a stray continuation byte is one byte).
-std::size_t next_glyph(const std::string &s, std::size_t i) {
-  if (i >= s.size())
-    return s.size();
-  ++i;
-  while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-    ++i;
-  return i;
-}
-// The start of the UTF-8 sequence that ends at `i` (exclusive).
-std::size_t prev_glyph(const std::string &s, std::size_t i) {
-  if (i == 0)
-    return 0;
-  --i;
-  while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-    --i;
-  return i;
-}
 
 bool is_space(char c) { return c == ' ' || c == '\t'; }
 
@@ -35,6 +17,10 @@ struct Token {
   std::string text;
   bool image = false;
   float w = 0.0f;
+  // A word's last cluster: where it starts in `text` (npos until asked), and how wide the text
+  // before it is. A run that goes on with that cluster joins it here (layout_rich_text).
+  std::size_t tail = std::string::npos;
+  float head_w = 0.0f;
 };
 
 class Liner {
@@ -97,7 +83,9 @@ public:
   }
 
 private:
-  // Cut `l` back until `ellipsis` fits after it, its trailing spaces too, then add it.
+  // Cut `l` back until `ellipsis` fits after it, its trailing spaces too, then add it. A piece is
+  // cut by whole clusters, found once a pass: a line can hold any number of clusters that take no
+  // room (zero-width spaces), and finding each one's start from the piece's would be quadratic.
   void end_in(RichLine &l, const std::string &ellipsis) {
     const float ew = measure(ellipsis, RichPiece::kEllipsisRun);
     const auto trailing_space = [](const RichPiece &p) {
@@ -113,10 +101,25 @@ private:
         l.pieces.pop_back();
         continue;
       }
-      p.text.erase(prev_glyph(p.text, p.text.size()));
-      const float w = p.text.empty() ? 0.0f : measure(p.text, p.run);
-      l.width = p.x + w;
-      p.w = w;
+      std::vector<std::size_t> starts; // each cluster's first byte
+      for (std::size_t a = 0; a < p.text.size(); a = cvc::text::next_grapheme(p.text, a))
+        starts.push_back(a);
+      // Drop clusters from the end while the line is still over, or ends in a space. The width
+      // left is estimated by taking each cluster's off; the piece is measured once at the end.
+      std::size_t keep = starts.size(), end = p.text.size();
+      float w = p.w;
+      while (keep > 0) {
+        const std::size_t a = starts[keep - 1];
+        const bool space = end - a == 1 && is_space(p.text[a]);
+        if (!(wraps() && p.x + w + ew > width_) && !space)
+          break;
+        w -= measure(p.text.substr(a, end - a), p.run);
+        end = a;
+        --keep;
+      }
+      p.text.resize(end);
+      p.w = p.text.empty() ? 0.0f : measure(p.text, p.run);
+      l.width = p.x + p.w;
       if (p.text.empty())
         l.pieces.pop_back();
     }
@@ -149,23 +152,48 @@ RichLayout layout_rich_text(const std::vector<TextRun> &runs, float width, int m
     if (!run.image.empty()) {
       Token t;
       t.run = r;
-      t.text = run.text;
+      t.text = cvc::text::to_valid_utf8(run.text); // what a terminal draws in its place
       t.image = true;
       t.w = image_width ? image_width(run) : 0.0f;
       toks.push_back(std::move(t));
       continue;
     }
-    const std::string &s = run.text;
-    for (std::size_t i = 0; i < s.size();) {
+    // Malformed UTF-8 is drawn as U+FFFD, so every piece is well formed.
+    const std::string s = cvc::text::to_valid_utf8(run.text);
+    std::size_t i = 0;
+    // A cluster that runs on from the run before (an accent in a run of its own, an emoji's ZWJ
+    // sequence split between styles) stays whole: its rest joins that run's last word, in that
+    // run's style, so it is measured and cut as one.
+    if (!toks.empty() && toks.back().kind == Token::Kind::Word && !toks.back().image &&
+        !s.empty()) {
+      Token &last = toks.back();
+      const unsigned style = runs[last.run].style;
+      if (last.tail == std::string::npos) {
+        last.tail = 0;
+        for (std::size_t a = 0; a < last.text.size(); a = cvc::text::next_grapheme(last.text, a))
+          last.tail = a;
+        last.head_w =
+            measure && last.tail > 0 ? measure(last.text.substr(0, last.tail), style) : 0.0f;
+      }
+      const std::string cluster = last.text.substr(last.tail) + s;
+      const std::size_t b = cvc::text::next_grapheme(cluster, 0);
+      if (b > last.text.size() - last.tail) {
+        i = b - (last.text.size() - last.tail);
+        last.text += s.substr(0, i);
+        last.w = last.head_w + (measure ? measure(last.text.substr(last.tail), style) : 0.0f);
+      }
+    }
+    for (; i < s.size();) {
       Token t;
       t.run = r;
       std::size_t j = i;
-      if (s[i] == '\n') {
-        t.kind = Token::Kind::Newline;
-        j = i + 1;
-      } else if (s[i] == '\r') { // a CRLF's CR: nothing
+      if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') { // a CRLF's CR: nothing
         i = i + 1;
         continue;
+      }
+      if (s[i] == '\n' || s[i] == '\r') { // a lone CR breaks the line too (never overprints)
+        t.kind = Token::Kind::Newline;
+        j = i + 1;
       } else if (is_space(s[i])) {
         t.kind = Token::Kind::Space;
         while (j < s.size() && is_space(s[j]))
@@ -224,9 +252,9 @@ RichLayout layout_rich_text(const std::vector<TextRun> &runs, float width, int m
         ok = l.place(p.run, p.text, p.w, p.image);
         continue;
       }
-      // Wider than a whole line: cut between characters.
+      // Wider than a whole line: cut between characters (grapheme clusters, never inside one).
       for (std::size_t a = 0; ok && a < p.text.size();) {
-        const std::size_t b = next_glyph(p.text, a);
+        const std::size_t b = cvc::text::next_grapheme(p.text, a);
         const std::string g = p.text.substr(a, b - a);
         const float gw = l.measure(g, p.run);
         if (!l.line_empty() && l.x() + gw > l.width())

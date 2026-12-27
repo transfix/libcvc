@@ -1,0 +1,102 @@
+# scripted_input.ari — `ari test`'s scripted input (docs/ARIADNE.md §13), for the
+# ari_scripted_input test. The menu bar's File menu opens a dialog (a modal window) whose card has an
+# on_click:, with a field and a button that closes it; the document's on_key: takes the keys no
+# widget uses. Its tests reach all of that as a person would, by keys and by the pointer, with no
+# terminal: each step's events go where a terminal's go, to the UI first and then to on_key:.
+
+meta:
+  name: Scripted input
+  author: cvc
+  min_libcvc: 4.0.19
+
+init: |
+  (state-set "ui.log" "nothing yet")
+  (state-set "ui.cards" 0)
+  (state-set "ui.name" "")
+  (state-set "tree.ask.open" 0)
+
+# A key the UI does not use comes here, as `ari run` forwards it.
+on_key: |
+  (if (= (get-attr event "key") "F5")
+      (state-set "ui.log" "F5 reached on_key"))
+
+menubar:
+  - menu: File
+    id: file
+    items:
+      - menu_item: Open dialog
+        id: open_dialog
+        on: (state-set "tree.ask.open" 1)
+      - menu_item: Quit
+        on: quit
+
+windows:
+  - window: Main
+    id: main
+    pos: [16, 32]
+    size: [480, auto]
+    children:
+      - text: log
+        bind: ui.log
+  - window: Ask
+    id: ask
+    modal: true
+    closable: true
+    children:
+      - group:
+        id: card
+        on_click: (state-set "ui.cards" (+ 1 (int (state-get "ui.cards"))))
+        children:
+          - text: A card to click
+      - input_text: Name
+        id: name
+        bind: ui.name
+      - button: OK
+        id: ok
+        on: |
+          (state-set "ui.log" (string.join (list "hello" (state-get "ui.name")) " "))
+          (state-set "tree.ask.open" 0)
+
+tests:
+  # By keys: F10 opens the bar's first menu with its first item lit, Return runs it, and the
+  # dialog opens. Tab reaches the card first (the windows behind a modal one take no focus), and
+  # Return fires its on_click:. Tab to the field, type, Return keeps the text; Tab, Return presses
+  # OK.
+  by_keys:
+    - wait: {text: "log: nothing yet"}
+    - key: F10
+    - wait: {text: Open dialog}
+    - key: Return
+    - wait: {id: card}
+    - key: [Tab, Return]
+    - wait: (= (int (state-get "ui.cards")) 1)
+    - key: Tab
+    - type: Ada
+    - key: Return
+    - wait: (= (state-get "ui.name") "Ada")
+    - key: [Tab, Return]
+    - wait: (= (state-get "ui.log") "hello Ada")
+    - wait: {gone: A card to click}
+
+  # By the pointer: the menu by its id (its title), the item by its id, the card and the button by
+  # theirs, the field by its label's text.
+  by_pointer:
+    - run: (state-set "ui.name" "")
+    - click: file
+    - click: open_dialog
+    - wait: {id: card}
+    - click: card
+    - wait: (= (int (state-get "ui.cards")) 2)
+    - click: name
+    - type: Grace
+    - key: Return
+    - wait: (= (state-get "ui.name") "Grace")
+    - click: ok
+    - wait: (= (state-get "ui.log") "hello Grace")
+    - wait: {gone: A card to click}
+    - run: (assert (= (int (state-get "ui.cards")) 2) "the card was clicked once each way")
+
+  # A key no widget takes reaches the document's on_key:, as `ari run` forwards it.
+  on_key:
+    - key: F5
+    - wait: (= (state-get "ui.log") "F5 reached on_key")

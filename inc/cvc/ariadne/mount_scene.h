@@ -35,6 +35,9 @@ struct MountScene {
   Value world;
   bool has_world = false;
   std::string dir;
+  // Its requires: lists gl.scene as optional: on a host that draws no scene it opens without its
+  // scene, and the warning that entry gets already says so (no second one: AppRuntime).
+  bool scene_optional = false;
   bool has_scene() const { return scene.any() || !scenes.empty(); }
 };
 

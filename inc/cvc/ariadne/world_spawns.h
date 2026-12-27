@@ -17,7 +17,8 @@
 #define __CVC_ARIADNE_WORLD_SPAWNS_H__
 
 #include <cstdint>
-#include <cvc/ariadne/world_rules.h> // spawn_point, spawn_rules
+#include <cvc/ariadne/world_inputs.h> // world_input_name: kSpawnInputs
+#include <cvc/ariadne/world_rules.h>  // spawn_point, spawn_rules
 #include <cvc/nav/plant_types.h>     // plant_medium
 #include <functional>
 #include <map>
@@ -70,6 +71,16 @@ struct spawn_need {
   cvc::nav::plant_medium medium = cvc::nav::plant_medium::land;
   double draft = 0.0;
   double half_length = 0.0;
+};
+
+// The spawn points' inputs (world_inputs.h), under the spawns key: what spawn_points and the
+// scene's pick write and WorldSpawns reads. Its other keys (status, ids, count, summary, world,
+// rev, points.*, suggestions.*) are the world's.
+inline constexpr std::string_view kSpawnInputs[] = {
+    "policy",          "scope",          "tool",          "heading",
+    "tag.team",        "tag.archetype",  "suggest.count", "suggest.spacing",
+    "suggest.request", "accept.request", "clear.request", "pick.seq",
+    "pick.hit",        "pick.phase",     "pick.x",        "pick.y",
 };
 
 class WorldSpawns {

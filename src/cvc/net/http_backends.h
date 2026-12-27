@@ -27,6 +27,9 @@ std::unique_ptr<HttpClient> make_backend(const HttpClientOptions &options, std::
 // the WebSocket client (ws_client.cpp) alike. Defined in http_client_curl.cpp, so only under
 // CVC_NET_HAVE_CURL, which the WebSocket client's libcurl backend also needs.
 void curl_global_init_once();
+// The error of a reply whose body passed HttpRequest::max_bytes (every backend's), defined in
+// http_client.cpp.
+std::string body_too_long(std::size_t max_bytes);
 
 } // namespace detail
 } // namespace net

@@ -295,7 +295,9 @@ section left open, as CR2a settled it:
 - **The room and chat verbs** take a link's handle as ROOM, and on a `relay:` document its room's
   name. On a call link, `room-join` writes no presence. Chat on a room's name is read-only: posting
   takes `room-join`.
-- In arigl's conference mode a document has no `relay-open`; CR2b adds it there.
+- In arigl's conference mode a document has `relay-open` too (§3.2). The conference holds the
+  `relay:` link; once a document opens a link of its own, the conference sends only its own
+  participant.
 
 ### 3.2 Media on a link
 
@@ -628,10 +630,10 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
     document left behind don't block a ring.
   - The 4 is the app's tree setting `ariadne.limits.audio_tones`, 1 to 64, read on every new tone.
     Anything else keeps 4, 0 included: there is no "no limit".
-  - The host sets it, or the parent document in its `state:` block,
-    `/ariadne.limits.audio_tones: 8` (a leading `/` is the app root there, §7.1). A sandboxed
-    document's app-root seeds are left out, and a program's writes stay in its own subtree, so a
-    mounted application can't raise it.
+  - The host sets it, or a document in its `state:` block, `/ariadne.limits.audio_tones: 8` (a
+    leading `/` is the app root there, §7.1), a mounted one included. A sandboxed document's
+    (`file:` or `remote:`) app-root seeds are left out, and a program's writes stay in its own
+    subtree, so a sandboxed application can't raise it.
 - **The tiles:** you first, then the others in pid order, at most 8 (a 9th and more are counted
   under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
   never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",

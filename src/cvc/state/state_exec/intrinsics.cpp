@@ -122,6 +122,21 @@ std::string atomic_scalar(const value_t &v, const char *name) {
   return coerce_state_string(v);
 }
 
+// The text an atomic native compares or stores for `v`, whose atomic_scalar is `text`, on a node of
+// type `type` (cvc::state::value_form, worked out under the node's mutex). A bool takes the form
+// the node's type keeps it in when that type takes it, as typed <- writes it: 1 or 0 on a bool
+// node, which so stays a bool. Anything else, and a bool on a node whose type doesn't take it, is
+// `text`, which atomic_value_type makes text when it doesn't fit the type.
+std::string atomic_text(const value_t &v, const std::string &text, const std::string &type) {
+  if (!std::holds_alternative<bool>(v.v))
+    return text;
+  try {
+    return typed_value_text(type, text);
+  } catch (const std::exception &) { // not of the type: the node becomes text
+    return text;
+  }
+}
+
 void require_root(const intrinsics_context *ctx, const char *name) {
   if (!ctx->root)
     throw std::runtime_error(std::string(name) + ": no state root bound");
@@ -283,7 +298,8 @@ state_ptr atomic_node(intrinsics_context *ctx, const std::string &path, chain_pi
 // `new` succeeds without writing), else #f. An absent node matches only a nil (or "") expected, and
 // is made only then.
 // Like state-swap and state-incr, a changed node keeps a type the new value still fits
-// (atomic_value_type); otherwise it becomes text.
+// (atomic_value_type); otherwise it becomes text. A bool `expected` or `new` is compared and stored
+// in the node's type's form (atomic_text): #t matches a bool node's 1, and #f stores its 0.
 value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 3, "state-cas");
   require_root(ctx, "state-cas");
@@ -294,18 +310,28 @@ value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> ar
     return value_t(false);
   chain_pins pins(ctx->pin_scratch);
   return value_t(
-      atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired, atomic_value_type));
+      atomic_node(ctx, path, pins)
+          ->compareAndSetValue(
+              [&](const std::string &type) { return atomic_text(args[1], expected, type); },
+              [&](const std::string &type) { return atomic_text(args[2], desired, type); },
+              atomic_value_type));
 }
 
 // (state-swap path new): the value it replaced, nil when the node was absent or "".
-// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text.
+// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text. A
+// bool is stored in the node's type's form (atomic_text): #t on a bool node stores 1, and the node
+// stays a bool.
 value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 2, "state-swap");
   require_root(ctx, "state-swap");
   const auto &path = as_string(args[0], "state-swap");
   const std::string desired = atomic_scalar(args[1], "state-swap");
   chain_pins pins(ctx->pin_scratch);
-  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired, atomic_value_type);
+  std::string old =
+      atomic_node(ctx, path, pins)
+          ->exchangeValue(
+              [&](const std::string &type) { return atomic_text(args[1], desired, type); },
+              atomic_value_type);
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 
@@ -1190,19 +1216,27 @@ value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
       [place = std::move(place)](value_t copy) mutable { return place(std::move(copy)); });
 }
 
-value_t intrinsic_fork(intrinsics_context *ctx, std::span<const value_t> args) {
+value_t intrinsic_fork(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 0, "fork");
   require_sched(ctx, "fork");
   // The running process forks (td B28): its context's pid only when no step runs (a host's
   // context, as pycvc's and Ariadne's, has a placeholder pid).
   int pid = ctx->sched->current_pid();
-  if (pid < 0)
+  const bool stepping = pid >= 0;
+  if (!stepping)
     pid = ctx->pid;
   // Inside with-lock the child would run in sections it doesn't hold (design 5.11). The mirror is
   // read directly: asking for the home would make one for a scheduler that never locked.
   if (const process_ptr &p = ctx->sched->current_process(); p && detail::lock_home::holds_locks(*p))
     throw dsl_error("LockError", "fork: not inside with-lock", "dsl",
                     {{"reason", value_t(std::string("fork"))}});
+  // Inside a data job's step (a native's job calling fork on the native stack, as a host's script
+  // slice can, or a generator's body): the running process's top frame waits on that job, which
+  // a child could not finish, so the child would finish the call with 0 and run the rest of the
+  // program a second time. The schedulers refuse it too (fork returns -1); this says why.
+  if (const exec_context *cx = args.context(); stepping && cx && cx->data_jobs > 0)
+    throw dsl_error("RuntimeError", "fork: not inside a native function's data job", "dsl",
+                    {{"reason", value_t(std::string("data-job"))}});
   int child = ctx->sched->fork(pid);
   if (child >= 0 && ctx->on_child)
     ctx->on_child(child);
@@ -1841,8 +1875,20 @@ value_t intrinsic_state_sweep(intrinsics_context *ctx, std::span<const value_t> 
 // following — a §12 mount plants a transparent link at <root_path>.channels.<name> (wire_holes), so
 // a sender and a granted receiver resolve to ONE absolute key via the SAME resolveLink() state uses
 // (no parallel registry, no async_scheduler change). Every msg-* intrinsic resolves once at entry.
-std::string resolve_channel(intrinsics_context *ctx, const std::string &channel) {
+// `granted_read_only`, when given, says whether the key came through a grant the mount made
+// read-only (`mode: ro`, the map form's default, so the link is not writable): the document may
+// receive on such a channel, never send on it (msg-send refuses).
+std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
+                            bool *granted_read_only = nullptr) {
+  if (granted_read_only)
+    *granted_read_only = false;
   const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
+  // IO-1: `<key>#send` is where a sender parked on a full channel waits (channel_flow.h): the
+  // scheduler's own, so no program may send, receive, count or close on it.
+  if (detail::is_send_wait_key(key))
+    throw dsl_error("ValueError", "msg-*: '" + channel +
+                                      "' is the key a sender parked on a full channel waits on "
+                                      "(it ends in #send), which only the scheduler uses");
   // Only a private-by-prefix channel (not a '#'-runtime channel, not a '/'-global, non-empty root)
   // can carry a planted grant link; if one is planted, follow it to the granted target's key.
   if (ctx && ctx->root && !ctx->root_path.empty() && channel.find('#') == std::string::npos &&
@@ -1856,8 +1902,11 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel)
       // receiver and the sender agree on one key. Single hop (the §12 mount-grant model).
       if (n->isLink() && n->linkMode() == cvc::state::link_mode::transparent) {
         const std::string tgt = n->linkTarget();
-        if (!tgt.empty())
+        if (!tgt.empty()) {
+          if (granted_read_only)
+            *granted_read_only = !n->linkWritable(); // wire_holes: setLinkWritable(rw)
           return tgt; // granted: resolve to the parent/shared channel key
+        }
       }
     }
   }
@@ -1897,22 +1946,68 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
                            "' (add it to the channels: block, or relax lint.channels)");
 }
 
-value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> args) {
+// IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
+// capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
+// A document that declares none costs one empty() check.
+void declare_flow(intrinsics_context *ctx, const std::string &key) {
+  if (!ctx->channels || ctx->channels->flow.empty())
+    return;
+  for (const auto &[k, policy] : ctx->channels->flow)
+    if (k == key) {
+      ctx->sched->declare_channel(key, policy);
+      return;
+    }
+}
+
+// {status "error" path reason <why>}: a send a channel refused (IO-1: closed or full), or the
+// key's home did (ingress full). `path` is the channel as the program named it.
+value_t refused_send(const std::string &path, const char *why) {
+  return make_dict({{"status", value_t(std::string("error"))},
+                    {"path", value_t(path)},
+                    {"reason", value_t(std::string(why))}});
+}
+
+value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   expect_min(args, 2, "msg-send");
   require_root(ctx, "msg-send");
   auto &path = as_string(args[0], "msg-send");
   // §12 runtime enforcement (strict policy → throw if undeclared)
   enforce_channel_policy(ctx, path, "msg-send");
+  // A channel the mount granted read-only is the document's to receive on, not to send on: refused
+  // before anything is sent on either bus or counted (ARIADNE.md §8).
+  bool granted_read_only = false;
+  const std::string key = resolve_channel(ctx, path, &granted_read_only);
+  if (granted_read_only)
+    throw dsl_error("PermissionError", "msg-send: the channel '" + path +
+                                           "' was granted read-only (mode: ro): this document "
+                                           "may receive on it, not send on it");
   auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
   const bool binary = is_bytes_value(args[1]);
   std::string content_type = binary ? "application/octet-stream" : "text/plain";
   if (args.size() > 2)
     content_type = as_string(args[2], "msg-send");
-  // The node, made when absent so we can send to it, held with its chain across sendMessage
-  // (which reads its fullName()).
-  chain_pins pins(ctx->pin_scratch);
-  const state_ptr node = make_node(ctx, path, pins.get());
-  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
+  // IO-1: a channel with a policy or an end answers first. Closed or full (refuse) is refused
+  // before anything is sent on either bus or counted; full (wait) parks the sender below, once
+  // its message is made. A key with neither is open, after one check.
+  send_gate gate = send_gate::open;
+  if (ctx->sched) {
+    declare_flow(ctx, key);
+    gate = ctx->sched->check_send(key, payload.size());
+    if (gate == send_gate::closed)
+      return refused_send(path, "closed");
+    if (gate == send_gate::full)
+      return refused_send(path, "full");
+  }
+  int park_pid = -1;
+  if (gate == send_gate::park) {
+    park_pid = ctx->sched->current_pid();
+    if (park_pid < 0 || !can_await(args.context()))
+      throw dsl_error("RuntimeError",
+                      "msg-send: the channel '" + path +
+                          "' is full and waits for room (full: wait), and a send here can't "
+                          "wait (in a generator's body, a native function's call, or a lane "
+                          "that never parks)");
+  }
   // Update message counters on the currently executing process.
   process *proc = nullptr;
   if (ctx->sched && ctx->sched->current_process())
@@ -1926,6 +2021,61 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     ctx->proc->message_count++;
     ctx->proc->message_bytes += payload.size();
   }
+  if (park_pid >= 0) {
+    // IO-1: parked behind the room a receive makes. Its message goes on the state bus only once
+    // it is admitted (admit, below), so a bus subscriber never sees one a close, a kill or the
+    // time limit drops. Its msg-send returns {status, path} once the message is queued, or
+    // closed at a close; with a time limit it waits at most what is left of it, and its process
+    // then ends time_limit_exceeded (the action lane's cap, 6.1).
+    //
+    // The node is made now, as a send makes it, and held with its chain and the context's root
+    // until the admission, which may come in another process's step (a data job holds its pins
+    // the same way).
+    auto pins = std::make_shared<cvc::pin_vector>(root_chain(ctx));
+    const state_ptr node = make_node(ctx, path, pins.get());
+    value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                  {"path", value_t(path)},
+                                  {"content_type", value_t(content_type)},
+                                  {"payload", args[1]}}); // original value_t, binary preserved
+    value_t reply =
+        make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
+    send_admit_fn admit = [node, pins, content_type, binary](value_t &msg, value_t &ack) {
+      std::string status = "error";
+      std::string resolved;
+      try {
+        const value_t *body = field(msg, "payload");
+        const std::string &text = body ? as_string_or_bytes(*body, "msg-send") : std::string();
+        const auto result = node->sendMessage(text, content_type, /*hop_budget=*/64, binary);
+        status = result.status == cvc::state::send_message_result::status_kind::delivered
+                     ? "delivered"
+                     : "error";
+        resolved = result.resolved_path;
+      } catch (const std::exception &) {
+        // The state bus's send failed (an allocation): the scheduler's message still goes, as a
+        // send whose state-bus status is "error" does.
+      }
+      if (!resolved.empty()) {
+        set_field(msg, "path", value_t(resolved));
+        set_field(ack, "path", value_t(resolved));
+      }
+      set_field(msg, "status", value_t(status));
+      set_field(ack, "status", value_t(status));
+    };
+    process *proc_now =
+        ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
+    const std::optional<double> left =
+        proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
+    if (!ctx->sched->park_sender(park_pid, key, std::move(envelope), std::move(reply), left,
+                                 std::move(admit)))
+      throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
+    request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
+    return nil_value();
+  }
+  // The node, made when absent so we can send to it, held with its chain across sendMessage
+  // (which reads its fullName()).
+  chain_pins pins(ctx->pin_scratch);
+  const state_ptr node = make_node(ctx, path, pins.get());
+  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
   const std::string status_str =
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
@@ -1943,8 +2093,7 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
-    refused = ctx->sched->deliver_to_receivers(resolve_channel(ctx, path),
-                                               make_dict(std::move(env_entries))) == -1;
+    refused = ctx->sched->deliver_to_receivers(key, make_dict(std::move(env_entries))) == -1;
   }
 
   // Return value to the SENDER: {status, path} — unchanged contract (callers/tests rely on this),
@@ -1985,7 +2134,7 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   else if (ctx->proc)
     proc = ctx->proc.get();
 
-  return park_on_channel(ctx->sched, proc, pid, ch);
+  return park_on_channel(ctx->sched, proc, pid, ch, "msg-recv");
 }
 
 value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -1995,6 +2144,76 @@ value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> 
   enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
   const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
   return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
+}
+
+// (msg-close ch [code [reason]]) (IO-1, channel_flow.h): end the channel with room-stream-close's
+// code (done unless given) and reason. Receivers drain what is queued; then msg-recv gives nil
+// after done, and raises RuntimeError with the code and reason after any other code. Every
+// process parked on it wakes, and a later send returns {status "error" reason "closed"}. #t when
+// it was open, #f when it was closed already.
+value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> args) {
+  if (args.empty() || args.size() > 3)
+    throw dsl_error("TypeError",
+                    "msg-close: expected 1 to 3 arguments, got " + std::to_string(args.size()));
+  require_sched(ctx, "msg-close");
+  const std::string &raw = as_string(args[0], "msg-close");
+  enforce_channel_policy(ctx, raw, "msg-close");
+  bool granted_read_only = false;
+  const std::string key = resolve_channel(ctx, raw, &granted_read_only);
+  if (granted_read_only)
+    throw dsl_error("PermissionError", "msg-close: the channel '" + raw +
+                                           "' was granted read-only (mode: ro): this document "
+                                           "may receive on it, not close it");
+  if (key.find('#') != std::string::npos)
+    throw dsl_error("ValueError", "msg-close: '" + raw +
+                                      "' is a runtime channel (it has a '#'), which can't be "
+                                      "closed");
+  const std::string code = args.size() > 1 ? as_string(args[1], "msg-close") : "done";
+  if (!is_channel_close_code(code))
+    throw dsl_error("ValueError", "msg-close: the code '" + code +
+                                      "' is not one of done, refused, flow, gone, limit, error");
+  const std::string reason = args.size() > 2 ? as_string(args[2], "msg-close") : std::string();
+  declare_flow(ctx, key);
+  const int r = ctx->sched->close_channel(key, code, reason);
+  if (r < 0)
+    throw dsl_error("RuntimeError", "msg-close: the channel '" + raw +
+                                        "' is kept by another group (its home), so it can't be "
+                                        "closed from here");
+  return value_t(r == 1);
+}
+
+// (msg-stats ch) (IO-1): {queued bytes capacity unit full declared closed code reason}, and
+// {sent dropped refused waited senders} once the channel has a policy or an end; only
+// {queued remote #t} for a key another group keeps.
+value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "msg-stats");
+  require_sched(ctx, "msg-stats");
+  const std::string &raw = as_string(args[0], "msg-stats");
+  enforce_channel_policy(ctx, raw, "msg-stats");
+  const std::string key = resolve_channel(ctx, raw);
+  declare_flow(ctx, key);
+  const channel_stats st = ctx->sched->get_channel_stats(key);
+  const auto count = [](std::uint64_t n) { return value_t(static_cast<int64_t>(n)); };
+  if (st.remote) // its policy and end are at its home: only its queue is known here
+    return make_dict({{"queued", count(st.queued)}, {"remote", value_t(true)}});
+  std::vector<std::pair<std::string, value_t>> out;
+  out.emplace_back("queued", count(st.queued));
+  out.emplace_back("bytes", count(st.bytes));
+  out.emplace_back("capacity", count(st.policy.capacity));
+  out.emplace_back("unit", value_t(std::string(st.policy.bytes ? "bytes" : "messages")));
+  out.emplace_back("full", value_t(std::string(to_string(st.policy.full))));
+  out.emplace_back("declared", value_t(st.declared));
+  out.emplace_back("closed", value_t(st.closed));
+  out.emplace_back("code", st.closed ? value_t(st.end.code) : value_t());
+  out.emplace_back("reason", st.closed ? value_t(st.end.reason) : value_t());
+  if (st.state) {
+    out.emplace_back("sent", count(st.sent));
+    out.emplace_back("dropped", count(st.dropped));
+    out.emplace_back("refused", count(st.refused));
+    out.emplace_back("waited", count(st.waited));
+    out.emplace_back("senders", count(st.senders));
+  }
+  return make_dict(std::move(out));
 }
 
 } // anonymous namespace
@@ -2078,6 +2297,8 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("msg-send", intrinsic_msg_send);
   reg("msg-recv", intrinsic_msg_recv);
   reg("msg-pending", intrinsic_msg_pending);
+  reg("msg-close", intrinsic_msg_close); // IO-1
+  reg("msg-stats", intrinsic_msg_stats); // IO-1
 
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
@@ -2307,6 +2528,11 @@ std::optional<std::string> future_channel_of(const value_t &v) {
 }
 
 value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch) {
+  return park_on_channel(sched, proc, pid, ch, nullptr);
+}
+
+value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch,
+                        const char *verb) {
   // A message that arrived before the park is returned without suspending: first the process inbox,
   // then the scheduler's per-channel pending queue.
   if (proc && !proc->inbox.empty()) {
@@ -2316,6 +2542,13 @@ value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std
   }
   if (const std::optional<value_t> pending = sched->pop_pending_message(ch))
     return *pending;
+  // IO-1: a closed channel, drained, gives nil after done and raises after any other code.
+  if (verb)
+    if (const channel_end *end = sched->channel_closed(ch)) {
+      if (end->code == "done")
+        return nil_value();
+      throw dsl_exception(channel_closed_error(verb, *end));
+    }
 
   // A park needs an ENCLOSING frame to receive the value deliver_to_receivers patches in. During
   // the native call the apply frame is on top of the stack; size 1 means it is the ONLY frame — a

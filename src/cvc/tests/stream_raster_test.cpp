@@ -457,8 +457,12 @@ TEST(StreamRaster, DocumentPaintsAPictureFromItsBytes) {
   const std::uint8_t px[16] = {200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255, 9, 9, 9, 0};
   std::copy(px, px + 16, img.data());
   cvc::write_image(app, img, png.string(), 100);
-  std::ifstream in(png, std::ios::binary);
-  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string bytes;
+  {
+    // Closed before the end's fs::remove: Windows removes no file that is open.
+    std::ifstream in(png, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
   ASSERT_GT(bytes.size(), 8u);
   cvc::state &root = cvc::state::instance(app);
   root("doc.png").value(bytes);

@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cvc/state/state_exec/activation.h> // poll_state, Call::State
 #include <functional>
 #include <memory>
 #include <span>
@@ -111,12 +112,13 @@ public:
 // A call of an export, run a slice at a time.
 class Call {
 public:
-  enum class State {
-    done,    // it returned: result()
-    sliced,  // the slice's gas ran out: poll again
-    waiting, // in an async import whose PendingImport isn't done: poll once it is
-    trapped  // trap()
-  };
+  // How a poll ended: the poll_state every slice-at-a-time runner reports
+  // (cvc/state/state_exec/activation.h, W-1). Here:
+  //   done: it returned, result();
+  //   sliced: the slice's gas ran out: poll again;
+  //   waiting: in an async import whose PendingImport isn't done: poll once it is;
+  //   trapped: trap().
+  using State = ::cvc::state_exec::poll_state;
   virtual ~Call() = default;
   // Run until the call returns, `gas` more is used, or an async import waits.
   virtual State poll(std::uint64_t gas) = 0;

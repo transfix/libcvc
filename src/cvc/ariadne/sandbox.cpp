@@ -76,6 +76,11 @@ constexpr std::string_view kConfined[] = {"inspect", "kill", "pause", "ps", "res
 constexpr std::string_view kMp4Brands[] = {"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7",
                                            "iso8", "iso9", "mp41", "mp42", "avc1", "dash", "M4V "};
 
+// The models are those that name no other file: a .glb, a .ply and an .stl read from their bytes
+// (read_model_from_memory, untrusted: no texture file is opened), an .off by libcvc's own reader.
+// Not an .obj, a .gltf, a .dae or an .fbx: each can name another file (an .obj its materials'
+// .mtl, a .gltf its buffers), which a read from memory still opens, from the disk, wherever the
+// name points (Assimp's MemoryIOSystem passes any other name to the file system).
 constexpr SandboxFormat kFormats[] = {
     {".ari", "an Ariadne document", {""}},
     {".aria", "an Ariadne archive", {""}},
@@ -84,6 +89,8 @@ constexpr SandboxFormat kFormats[] = {
     {".jpeg", "a JPEG picture", {"bytes", ""}},
     {".glb", "a glTF model", {"mesh", ""}},
     {".off", "an OFF model", {"mesh", ""}},
+    {".ply", "a PLY model", {"mesh", ""}},
+    {".stl", "an STL model", {"mesh", ""}},
     {".rawiv", "a RawIV volume", {"volume", ""}},
     {".mrc", "an MRC volume", {"volume", ""}},
     {".contour", "contours", {"contours", ""}},

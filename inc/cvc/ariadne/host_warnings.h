@@ -13,11 +13,15 @@
 //   - notice(): the line a full-screen UI shows for a few seconds (FtxuiBackend's RunOptions).
 // At exit, summarize() prints every warning of the run to stderr, or, when they already went there,
 // how many there were.
+//
+// The lines a document's programs print while the screen is the UI's go the same way (print(), the
+// ariadne-stdio design, IO-Q10), escaped, never over the frame.
 #pragma once
 
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -50,12 +54,23 @@ public:
   // How many warnings operator() has seen.
   std::size_t count() const { return count_; }
 
+  // A line a program printed while a full-screen UI owns the terminal (the ariadne-stdio design,
+  // IO-Q10), as AppRuntime::set_print_listener hands it: to the log file as
+  // "<runtime>: print: <line>"; to stderr as it comes when stderr is not a terminal (as a warning
+  // goes); else held, the newest kHeldPrints, for summarize() to print once the screen is gone.
+  // Escaped everywhere (cvc::state_exec::escape_controls): the log is read on a terminal too.
+  static constexpr std::size_t kHeldPrints = 200;
+  void print(const std::string &line);
+  // How many lines print() has seen.
+  std::size_t prints() const { return prints_; }
+
   // At exit, `rest` being AppRuntime::take_warnings(): each one to stderr as
   // "<runtime>: warning: ...", or, when they went to stderr as they came, one line counting them.
+  // Before them, the lines print() held, and a line counting every line printed.
   void summarize(const std::vector<std::string> &rest) const;
 
 private:
-  void write_log(const std::string &warning);
+  void write_log(const char *kind, const std::string &text); // "<time> <runtime>: <kind>: <text>"
 
   std::string runtime_;
   std::string logPath_;
@@ -65,6 +80,8 @@ private:
   std::size_t count_ = 0;
   std::string latest_;
   std::chrono::steady_clock::time_point latestAt_{};
+  std::size_t prints_ = 0;
+  std::deque<std::string> heldPrints_; // print()'s newest lines, for summarize()
 };
 
 } // namespace ariadne

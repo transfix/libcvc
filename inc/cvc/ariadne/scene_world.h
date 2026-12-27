@@ -80,6 +80,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cvc/ariadne/world_inputs.h> // world_input_name: kPhysicsInputs, kSceneWorldInputs
 #include <cvc/core/world_clock.h>
 #include <cvc/physics/field.h>
 #include <cvc/physics/types.h>
@@ -121,12 +122,14 @@ struct ScenePhysics;
 struct SceneWorldSpec;
 struct SceneColliders;
 struct vehicle_archetype;
+struct person_start;
 struct spawn_rules;
 
 // The world's telemetry rate by default (`<stats>.telemetry_hz`): how many times a second of world
 // time its lines and its vehicles' keys are written (SceneWorld::follow).
 inline constexpr double kSceneTelemetryHz = 10.0;
 class WorldVehicles;
+class WorldPeople;
 class BoatRuntime;
 class WaterRuntime;
 struct SceneWaterKeyframe;
@@ -196,6 +199,14 @@ struct SceneWorldBody {
   // bodies of a node's colliders (a generated world's, a dataset's). A water node's wake reads it.
   std::shared_ptr<const physics::body_desc> desc;
 };
+
+// The physics world's inputs (world_inputs.h), under its stats key (the mount's physics): whether
+// it steps, how often it publishes, and whether it publishes the state's hash. Its stats.* are
+// the world's.
+inline constexpr std::string_view kPhysicsInputs[] = {"enabled", "telemetry_hz", "hash"};
+// The worlds' input, under scene.world: which world is on (a menu or the Source combo writes it).
+// The rest (sources, id, digest, node, kind, on.*, grid.*, ready, status, rev) is the world's.
+inline constexpr std::string_view kSceneWorldInputs[] = {"source"};
 
 class SceneWorld {
 public:
@@ -354,6 +365,11 @@ public:
   // now. The next follow() anchors on the clock again (sim.restart resets the clock to tick 0).
   // Problems warn, naming the node.
   void restart(std::vector<std::string> *warnings = nullptr);
+  // ... at another clock QUANTUM (a world's rate changed while it runs, ARIADNE_WORLDS.md section
+  // 18.9): each physics step the same whole number of quanta as build() made it, now of QUANTUM,
+  // and the vehicles' navigator tick again the whole steps nearest its 0.06 s. QUANTUM <= 0 keeps
+  // the world's own.
+  void restart(std::vector<std::string> *warnings, double quantum);
 
   // The telemetry, all of it, written now (as a frame that steps at the telemetry rate does).
   void publish_stats();
@@ -429,6 +445,18 @@ public:
   // The vehicles (null before bind_vehicles, or without archetypes).
   WorldVehicles *vehicles();
   const WorldVehicles *vehicles() const;
+
+  // Take on the people the world starts with (Scene::person_starts, the document's world: avatars:
+  // start:; ARIADNE_WORLDS.md section 18.4, OW3): a WorldPeople, their navigator, walking on the
+  // world on's grid as the vehicles drive on it (water deeper than `swim_depth` m blocked), round
+  // its vehicles, its navigator's tick before each step. Their bodies are a holon's
+  // (holon::attach_world), which runs them as it runs its participants. from_scene does this
+  // itself; a renderer that build()s the world calls it. No starts: nothing (null).
+  void bind_people(const std::vector<person_start> &starts, double swim_depth = 1.2,
+                   std::vector<std::string> *warnings = nullptr);
+  // The people (null before bind_people, or without starts).
+  WorldPeople *people();
+  const WorldPeople *people() const;
 
   // Take on the scene's boat nodes (type: boat, at any depth; scene_boat.h): a BoatRuntime each,
   // its keys under `bind_prefix`. Each boat goes in at a sync() once its water's grid (the water

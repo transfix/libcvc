@@ -34,8 +34,14 @@ namespace ariadne {
 // reverse and steering: neither can strafe). Getting in switches the participant to its
 // vehicle's scheme, getting out back to walking.
 //
-//   walk   forward, backward, strafe_left, strafe_right, jump, dive, mouse_look (toggles it),
-//          interact, look_left, look_right, look_up, look_down
+//   walk   forward, backward, strafe_left, strafe_right, run, jump, dive, mouse_look (toggles
+//          it), interact, look_left, look_right, look_up, look_down
+//
+// run (Left Shift, LB on a gamepad), held, makes the walk keys and stick ask the controller's
+// run_speed in place of its walk_speed (controller_run_speed, world_rules.h): a person runs (4 m/s
+// by default; swimming, it sprints), a G1 (humanoid@1) walks as fast as its policy tracks, its
+// max_vx. Running costs more per metre (avatar_energy_policy::run_cost) and has a ledger line of
+// its own (avatar_ledger::ran).
 //
 // A person swims with the walk scheme (walker@2, ARIADNE_WORLDS.md section 18.10): the walk keys
 // swim, jump is a stroke up (surfacing, climbing out), and dive (C or Left Ctrl, the left stick
@@ -56,9 +62,9 @@ namespace ariadne {
 //   sticks   LeftX, LeftY, RightX, RightY: -1 to 1, Y down; a binding takes one half of an axis
 //            by its sign, "LeftY-" the left stick pushed forward, "LeftX+" pushed right
 //
-// By default a gamepad walks on the left stick and looks around on the right, jumps on A, dives on
-// the left stick pressed and gets in and out on X held; driving, the left stick steers, RT is the
-// throttle, LT the brake (a boat's reverse), LB a car's reverse.
+// By default a gamepad walks on the left stick and looks around on the right, runs on LB held,
+// jumps on A, dives on the left stick pressed and gets in and out on X held; driving, the left
+// stick steers, RT is the throttle, LT the brake (a boat's reverse), LB a car's reverse.
 //
 // A host keeps each scheme's bindings in its state so the Controls window can change them
 // (arigl: <viewer>.avatar.keys.<action> for walk, as before, and

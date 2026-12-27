@@ -803,8 +803,9 @@ TEST(AriadneDataOpen, MisuseIsAnErrorAndASandboxedCallerOpensOnlyListedFormats) 
   p.principal = "file:" + path_utf8(d.dir.path / "mod");
   p.host_verbs = {"data-open"};
   ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
-  const std::string stl = picked_files(d.app).add(memory_file_source("shape.stl", "solid x"));
-  const std::string refused = d.run("(data-open \"s\" " + lit(stl) + ")");
+  // An .obj is not one (it can name other files: ARIADNE_SHELL.md 4.12); .ply and .stl are.
+  const std::string obj = picked_files(d.app).add(memory_file_source("shape.obj", "v 0 0 0\n"));
+  const std::string refused = d.run("(data-open \"s\" " + lit(obj) + ")");
   EXPECT_NE(refused.find("data-open:"), std::string::npos) << refused;
   EXPECT_TRUE(DataStore::of(d.app)->resolve("ui.doc.data.s").empty());
   const std::string ok =

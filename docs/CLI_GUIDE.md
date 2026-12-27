@@ -507,6 +507,24 @@ cvc exec --dialect clew -e '+ 1 2 3'         # → 6
 cvc exec --print sexp -f pipeline.clew       # (let ((pi 3.14159) (r 5)) (* pi r r))
 ```
 
+### State and Errors
+
+A script has the state intrinsics an Ariadne program has: `@path` reads a node, `(<- @path v)`
+writes one, and `state-ref`, `state-set` and the rest
+([STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). The tree is this `cvc`
+process's own, so what a script writes is gone when it ends.
+
+```bash
+cvc exec -e '(<- @t.x 5) (+ @t.x 1)'        # → 6
+```
+
+An error the script doesn't catch ends it: the error goes to stderr as `cvc exec: Class: message`
+and the exit status is 1. So does a limit that kills it (below).
+
+```bash
+cvc exec -e '(no-such-function 1)'          # cvc exec: NameError: unknown function ... ; exit 1
+```
+
 ### Resource Limits
 
 ```bash

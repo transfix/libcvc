@@ -26,7 +26,7 @@ init: |
   (state-set "own.f" (type-of (get-attr (score 1.5 "t") "doubled")))
 on_tick: |
   (if (= (state-get "own.done") "1")
-      #f
+      nil
       (begin
         (state-set "own.done" "1")
         (let ((l (later 4)))

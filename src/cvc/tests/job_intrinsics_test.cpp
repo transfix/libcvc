@@ -19,6 +19,8 @@
 // run. Runs natively and under node (the ports lane).
 
 #include <atomic>
+#include <boost/any.hpp>
+#include <boost/weak_ptr.hpp> // JobCall: the read's hold on its node
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +43,7 @@
 #include <cvc/volume/contour_tree_params.h>
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_jobs.h>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
@@ -498,6 +501,46 @@ TEST(JobIntrinsicsAriadne, AnActionStartsAJobUnderTheDefaultLimits) {
             static_cast<std::int64_t>(cvc::compute_contour_tree(vol).nodes.size()));
   std::cout << "[ T10 ] -start from an on: action: " << frames << " frames, " << frames_busy
             << " while busy, " << progress_seen.size() << " progress values\n";
+}
+
+// A payload that runs a hook each time it is copied: inside state::data(), under the node's lock.
+struct copy_hook {
+  std::shared_ptr<std::function<void()>> on_copy;
+  copy_hook() = default;
+  copy_hook(const copy_hook &o) : on_copy(o.on_copy) {
+    if (on_copy && *on_copy)
+      (*on_copy)();
+  }
+  copy_hook &operator=(const copy_hook &) = default;
+};
+
+// A state path's node is held while its data is read (job_call::input_any; STATE_EXEC_THREADED.md
+// 4.8), as state-get's read holds it: an op's call, contours.info or a point-classes.* verb may run
+// on a worker pumping an isolated document's group, where another group's state-delete must not
+// free the node under it. The payload's copy, made inside the read, sees the node owned by the read
+// as well as by the tree.
+TEST(JobCall, APathsNodeIsHeldWhileItsDataIsRead) {
+  cvc::app app;
+  se::intrinsics_context ictx;
+  ictx.root = &cvc::state::instance(app);
+  copy_hook payload;
+  payload.on_copy = std::make_shared<std::function<void()>>();
+  app.root()("doc.held").data(boost::any(payload));
+  const boost::weak_ptr<cvc::state> node = app.root().findDescendantShared("doc.held");
+  ASSERT_FALSE(node.expired());
+  const long tree_only = node.use_count(); // the parent's child map
+  long during_read = -1;
+  *payload.on_copy = [&] { // the first copy is data()'s; any later one is the result's
+    if (during_read < 0)
+      during_read = node.use_count();
+  };
+  const cvc::job_call call(app, ictx, "test.op", {se::value_t(std::string("doc.held"))},
+                           se::value_t());
+  const boost::any got = call.input_any(0);
+  *payload.on_copy = nullptr;
+  EXPECT_NE(boost::any_cast<copy_hook>(&got), nullptr);
+  EXPECT_EQ(during_read, tree_only + 1) << "the read held no pin on the node it read";
+  EXPECT_EQ(node.use_count(), tree_only) << "the read kept its pin";
 }
 
 } // namespace

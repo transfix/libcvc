@@ -4,6 +4,8 @@
 // does in classic text, and the classic path (parse() and parse_all() without the clew dialect)
 // never runs any of this.
 
+#include "infix.h"
+
 #include <cvc/state/state_exec/parser.h>
 #include <string>
 #include <utility>
@@ -142,6 +144,7 @@ std::optional<value_t> clew_reader::start_line() {
 std::optional<value_t> clew_reader::close_line() {
   line l = std::move(_open.back());
   _open.pop_back();
+  infix_line(l);
   // Rule 3's line of one item and no block is that item, no list of its own: what the line holds
   // goes after it, in the block it joins or among the forms.
   // So does a comment after the last item of a line with no block: it follows the line's value.
@@ -177,7 +180,8 @@ void clew_reader::place(std::size_t index, const std::vector<value_t> *container
 }
 
 // What the parser skipped between items is placed by the lines open around it. A blank line goes
-// before the next line, wherever that starts. A comment after an item goes after the innermost
+// before the next line, wherever that starts, or before the next comment on a line of its own,
+// wherever that goes. A comment after an item goes after the innermost
 // line's last item. A comment on a line of its own goes in the block of the innermost line it is
 // right of, after that block's lines so far (the one still open among them), or else among the
 // forms. So a comment indented under a block's last line stays in that block, at its end.
@@ -196,17 +200,57 @@ void clew_reader::place_skipped_trivia() {
       l.trivia.push_back({_trivia_seen, u32(l.items.size()), false, true});
       continue;
     }
+    // The blank lines before it go where it goes, before it: at a block's end too.
     std::size_t d = _open.size();
     while (d > 0 && _open[d - 1].column >= t.column)
       --d;
     if (d > 0) {
       line &l = _open[d - 1];
-      l.trivia.push_back(
-          {_trivia_seen, u32(l.block.size() + (d < _open.size() ? 1 : 0)), true, false});
+      const std::uint32_t pos = u32(l.block.size() + (d < _open.size() ? 1 : 0));
+      for (std::size_t i : _before_next_line)
+        l.trivia.push_back({i, pos, true, false});
+      l.trivia.push_back({_trivia_seen, pos, true, false});
     } else {
-      place(_trivia_seen, nullptr, _top_read + (_open.empty() ? 0 : 1), false);
+      const std::size_t before = _top_read + (_open.empty() ? 0 : 1);
+      for (std::size_t i : _before_next_line)
+        place(i, nullptr, before, false);
+      place(_trivia_seen, nullptr, before, false);
     }
+    _before_next_line.clear();
   }
+}
+
+// Rule 7 (STATE_EXEC_GRAMMAR.md, "Infix"): a binary operator right after the head makes the line,
+// or a `<-` line's R, one infix expression; an operator further on makes the items after the head
+// one, the head's only argument. The items are rewritten to what they read as, so the rules after
+// this one see one item where the expression was, and a comment after it follows it.
+void clew_reader::infix_line(line &l) {
+  const std::size_t begin =
+      l.items.size() >= 2 && (is_symbol(l.items[1], "<-") || is_symbol(l.items[1], "<<-")) ? 2 : 0;
+  const std::size_t end = l.items.size();
+  const auto fail = [&](const std::string &msg, std::size_t i) {
+    error(msg, l.item_at[i].first, l.item_at[i].second);
+  };
+  const infix::shape shape = infix::shape_of(l.items, begin, end, fail);
+  if (shape == infix::shape::none)
+    return;
+  if (shape == infix::shape::whole && !l.block.empty())
+    error("a line that is an infix expression has no block: to write one over lines, put it in { }",
+          l.item_at[begin].first, l.item_at[begin].second);
+  const std::size_t from = shape == infix::shape::whole ? begin : begin + 1;
+  value_t v = infix::read(
+      l.items, from, end, _opts.max_depth,
+      [&](const value_t &list, std::size_t first, std::size_t) {
+        if (_opts.coverage) // a call made of items starts where its first item does
+          _spans.push_back({list_of(list), l.item_at[first].first, l.item_at[first].second});
+      },
+      fail);
+  l.items.erase(l.items.begin() + static_cast<std::ptrdiff_t>(from + 1), l.items.end());
+  l.items[from] = std::move(v);
+  l.item_at.erase(l.item_at.begin() + static_cast<std::ptrdiff_t>(from + 1), l.item_at.end());
+  for (line_trivia &e : l.trivia)
+    if (!e.block && e.pos > from + 1)
+      e.pos = u32(from + 1);
 }
 
 value_t clew_reader::make_line_list(std::vector<value_t> elements, std::uint32_t line_no,

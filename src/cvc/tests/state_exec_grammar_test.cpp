@@ -6,7 +6,9 @@
 //   P2   parser built from the grammar, numbers included;
 //   P3   Unicode source rules + strict escapes;
 //   P4   octal escapes, C escapes, raw strings;
-//   T1-6 state references (`@path`), in the hand-written parser ahead of P2.
+//   T1-6 state references (`@path`), in the hand-written parser ahead of P2;
+//   S1   the clew sugar (indexing, groups, ~x, { } path segments, 0x/0o/0b integers, `017` an
+//        error), in the hand-written parser ahead of P2.
 // Cases for landed phases (kLanded) must hold. Cases for pending phases must still DIFFER, so
 // the table stays an exact list of what each phase changes; add a phase to kLanded in the PR that
 // lands it. The doc's EBNF is checked for closure, and every production must have a case.
@@ -32,7 +34,7 @@ namespace dump = cvc::state_exec::grammar_dump;
 namespace {
 
 // Phases whose cases must hold. Add a phase here in the PR that lands it.
-const std::set<std::string> kLanded = {"P0", "P1b", "T1-6"};
+const std::set<std::string> kLanded = {"P0", "P1b", "T1-6", "S1", "S2"};
 
 enum class mode { all, one }; // parse_all() or parse()
 
@@ -74,10 +76,10 @@ const std::vector<grammar_case> &cases() {
        R"(b"ab\x00\xff\x0a")"},
       {"P0", "byte_string", mode::all, "b\"\xC3\xA9\"", R"(b"\xc3\xa9")"},
       {"P0", "byte_string symbol", mode::all, "b (b) b\"\"", "b\n(b)\nb\"\""},
-      {"P0", "boolean", mode::all, "#t true", "#t\n#t"},
-      {"P0", "nil", mode::all, "#f false nil", "nil\nnil\nnil"},
-      {"P0", "number integer dec_digits sign", mode::all, "42 -7 007 -9223372036854775808",
-       "42\n-7\n7\n-9223372036854775808"},
+      {"P0", "boolean", mode::all, "#t true #f false", "#t\n#t\n#f\n#f"},
+      {"P0", "nil", mode::all, "nil", "nil"},
+      {"P0", "number integer dec_integer sign", mode::all, "42 -7 0 -9223372036854775808",
+       "42\n-7\n0\n-9223372036854775808"},
       {"P0", "decimal_float exponent", mode::all, "1.5 .5 1. 1e3 -2.5E-3",
        "1.5\n0.5\n1.0\n1000.0\n-0.0025"},
       {"P0", "atom token constituent symbol", mode::all,
@@ -96,25 +98,73 @@ const std::vector<grammar_case> &cases() {
       {"T1-6", "state_ref", mode::all, "@ x", "!error 1:1"},
       {"T1-6", "state_ref", mode::all, "(f @)", "!error 1:4"},
 
+      // --- S1: the clew sugar (Joe, 2026-12-20) ---------------------------------------------
+      {"S1", "datum primary index part", mode::all, "row[0] cfg[\"w\"] raster[x, y] m[i][j]",
+       "(at row 0)\n(at cfg \"w\")\n(at raster x y)\n(at (at m i) j)"},
+      {"S1", "index part", mode::all, "row[+ i 1] row[(+ i 1)] r[\n i ,\n j\n] (f a[0])",
+       "(at row (+ i 1))\n(at row (+ i 1))\n(at r i j)\n(f (at a 0))"},
+      {"S1", "index quoted state_ref", mode::all, "'x[0] @t.rows[0] @(f)[1] \"ab\"[0]",
+       "(at (quote x) 0)\n(at (ref \"t.rows\") 0)\n(at (ref (f)) 1)\n(at \"ab\" 0)"},
+      {"S1", "index", mode::all, "row [0]", "!error 1:5"},
+      {"S1", "index", mode::all, "[a]", "!error 1:1"},
+      {"S1", "index part", mode::all, "a[]", "!error 1:3"},
+      {"S1", "index part", mode::all, "a[1,]", "!error 1:5"},
+      {"S1", "index", mode::all, "a[1", "!error"},
+      {"S1", "index list", mode::all, "(a[1)", "!error 1:5"},
+      {"S1", "index list", mode::all, "(a 1])", "!error 1:5"},
+      {"S1", "delimiter", mode::all, "a,b", "!error 1:2"},
+      {"S1", "group part", mode::all, "{f x} {x} {\n g\n 1 } {x}[0]", "(f x)\nx\n(g 1)\n(at x 0)"},
+      {"S1", "group", mode::all, "{}", "!error 1:2"},
+      {"S1", "group", mode::all, "a}", "!error 1:2"},
+      {"S1", "group", mode::all, "{a", "!error"},
+      {"S1", "tilde", mode::all, "~x ~(f a) ~x[0] ~~y ~ x a~b",
+       "(~ x)\n(~ (f a))\n(~ (at x 0))\n(~ (~ y))\n~\nx\na~b"},
+      {"S1", "state_ref path group", mode::all,
+       "@t.row.{i} @a.b.{i}.c.d @{p} @t.{@cur.k}.v @a.{+ i 1}.{j}",
+       "(ref \"t.row\" i)\n(ref \"a.b\" i \"c.d\")\n(ref p)\n(ref \"t\" (ref \"cur.k\") \"v\")\n"
+       "(ref \"a\" (+ i 1) j)"},
+      {"S1", "path", mode::all, "@a{i}", "!error 1:3"},
+      {"S1", "path", mode::all, "@a.{i}x", "!error"},
+      {"S1", "path", mode::all, "@a.{i}.", "!error"},
+      {"S1", "path group", mode::all, "a.{i}", "!error 1:3"},
+      {"S1", "token constituent symbol", mode::all, "a|b << >> & ^ == &&",
+       "|a\\|b|\n<<\n>>\n&\n^\n==\n&&"},
+      {"S1", "radix_integer hex_digits", mode::all, "0x1F 0X1f 0xff", "31\n31\n255"},
+      {"S1", "radix_integer oct_digits bin_digits sign", mode::all, "0o17 0b101 -0x10 +0b1",
+       "15\n5\n-16\n1"},
+      {"S1", "radix_integer", mode::all, "0xFFFFFFFFFFFFFFFF -0x8000000000000000",
+       "-1\n-9223372036854775808"},
+      {"S1", "radix_integer", mode::all, "0x10000000000000000", "!error 1:1"},
+      {"S1", "radix_integer", mode::all, "-0x8000000000000001", "!error 1:1"},
+      {"S1", "radix_prefixed", mode::all, "0xZZ", "!error 1:1"},
+      {"S1", "radix_prefixed", mode::all, "0x", "!error 1:1"},
+      {"S1", "radix_prefixed", mode::all, "0b102", "!error 1:1"},
+      {"S1", "leading_zero", mode::all, "007", "!error 1:1"},
+      {"S1", "leading_zero", mode::all, "(a -017)", "!error 1:4"},
+
+      // --- S2: infix in [ ] and { } parts (rule 7; Joe, 2026-12-20) ---------------------------
+      {"S2", "index group part", mode::all,
+       "row[i + 1] raster[x + 1, y * w] {a + b * c} @t.{i * 2}.v {f x - 1}",
+       "(at row (+ i 1))\n(at raster (+ x 1) (* y w))\n(+ a (* b c))\n(ref \"t\" (* i 2) \"v\")\n"
+       "(f (- x 1))"},
+      {"S2", "group part", mode::all, "{n & 1 == 1} {- x} {+ a b} {a && b || c}",
+       "(== (& n 1) 1)\n(- x)\n(+ a b)\n(|\\|\\|| (&& a b) c)"},
+      {"S2", "list", mode::all, "(a + b)", "(a + b)"},
+      {"S2", "group part", mode::all, "{a == b == c}", "!error 1:13"},
+      {"S2", "index part", mode::all, "row[i +]", "!error 1:8"},
+      {"S2", "group part", mode::all, "{f a b + c}", "!error 1:11"},
+
       // --- P2: parser built from the grammar, numbers included -----------------------------
       {"P2", "program", mode::all, "a)", "!error"},
-      {"P2", "reserved", mode::all, "[a]", "!error"},
-      {"P2", "reserved", mode::all, "a,b", "!error"},
       {"P2", "reserved", mode::all, "`a", "!error"},
-      {"P2", "reserved", mode::all, "{}", "!error"},
-      {"P2", "reserved", mode::all, "a|b", "!error"},
       {"P2", "reserved", mode::all, "a\\b", "!error"},
       {"P2", "single_datum", mode::one, "1 2", "!error"},
       {"P2", "quoted", mode::all, "'", "!error"},
       {"P1b", "list", mode::all, nest(100001), "!error"},
       {"P2", "line_end line_comment", mode::all, "; c\r1", "1"},
-      {"P2", "radix_integer hex_digits", mode::all, "0x1F 0X1f #x1F #X1f 0xFF_FF",
-       "31\n31\n31\n31\n65535"},
-      {"P2", "radix_integer oct_digits bin_digits sign", mode::all,
-       "0o17 #o17 0b101 #b101 -0x10 +0b1", "15\n15\n5\n5\n-16\n1"},
-      {"P2", "radix_prefixed", mode::all, "0xZZ", "!error"},
+      {"P2", "radix_integer hex_digits", mode::all, "#x1F #X1f 0xFF_FF", "31\n31\n65535"},
+      {"P2", "radix_integer oct_digits bin_digits", mode::all, "#o17 #b101", "15\n5"},
       {"P2", "radix_prefixed", mode::all, "#bar", "!error"},
-      {"P2", "radix_prefixed", mode::all, "0x", "!error"},
       {"P2", "integer sign", mode::all, "+5", "5"},
       {"P2", "dec_digits", mode::all, "1_000", "1000"},
       {"P2", "integer", mode::all, "9223372036854775808", "!error"},

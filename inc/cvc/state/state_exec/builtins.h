@@ -12,6 +12,7 @@
 
 #include <cvc/state/state_exec/types.h>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace cvc {
@@ -157,6 +158,29 @@ inline constexpr int64_t kRandomTokenMaxBytes = 256;
 /// @name I/O
 /// @{
 value_t builtin_print(call_args args);
+
+/// Where a print line goes: the line, without its newline.
+using print_sink = std::function<void(std::string line)>;
+
+/// A `print` native that makes its line as builtin_print does (the same rendering, and the same
+/// data job for a compound argument) and hands it to `sink` in place of stdout. A host binds it
+/// over the builtin by name in a program's environment (builtins::register_fn) to take the
+/// program's lines elsewhere: Ariadne's print capture, while a full-screen UI owns stdout.
+native_fn make_print(print_sink sink);
+
+/// builtin_print's writer: `line` and a newline to stdout, in one write holding stdout's lock.
+/// When stdout is a terminal and `raw` is false, the line is escaped first (escape_controls), so a
+/// program's text never drives the terminal (the ariadne-stdio design's S3). To a pipe or a file
+/// it goes as it is.
+void print_to_stdout(std::string line, bool raw = false);
+
+/// `text` with each control character written as \xNN, two lowercase hex digits a byte: the C0
+/// controls except tab and newline (and a carriage return just before a newline), DEL, the C1
+/// controls (U+0080 to U+009F, both bytes of their UTF-8), and each byte that is not part of
+/// well-formed UTF-8 (utf8::decode). Everything else is kept, printable text in any script
+/// included, so ESC, BEL, CSI, OSC and DCS reach a terminal as text. A backslash is kept as it
+/// is, so the result is for reading, not for reading back.
+std::string escape_controls(std::string_view text);
 /// @}
 
 /// @name Logic

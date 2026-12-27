@@ -25,6 +25,7 @@
 #include <cvc/ariadne/scene_weather.h> // WeatherFriction: the rain's friction
 #include <cvc/ariadne/scene_wind.h>
 #include <cvc/ariadne/scene_world.h>
+#include <cvc/ariadne/world_people.h>
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/app.h>
 #include <cvc/core/clock_follower.h>
@@ -54,6 +55,18 @@ namespace ariadne {
 namespace ph = cvc::physics;
 
 namespace {
+
+// SH17d-8b an input of the physics world's (kPhysicsInputs) or the worlds' (kSceneWorldInputs),
+// named at compile time: a pattern its list lacks does not compile. Each one's key below `under`.
+consteval world_input_name physics_input(std::string_view pattern) {
+  return world_input_name(kPhysicsInputs, pattern);
+}
+consteval world_input_name scene_world_input(std::string_view pattern) {
+  return world_input_name(kSceneWorldInputs, pattern);
+}
+std::string input_key(const std::string &under, const world_input_name &in) {
+  return under + cvc::state::SEPARATOR + world_input_key(in);
+}
 
 void warn(std::vector<std::string> *w, const std::string &m) {
   if (w)
@@ -482,6 +495,8 @@ struct SceneWorld::impl {
   std::unique_ptr<WorldVehicles> vehicles;
   std::shared_ptr<const cvc::nav::world_grid> ground_grid;
   bool ground_given = false;
+  // The people (bind_people), on the same grid.
+  std::unique_ptr<WorldPeople> people;
   // The scene's wind (bind_wind): its keys' root, the base its profile is over, the wind its field
   // was made for and the field (invalid: none in the world).
   bool wind_bound = false;
@@ -647,6 +662,7 @@ struct SceneWorld::impl {
   // How the world was built, for restart(): its config, its materials in order, and each body in
   // the order build() made it (a node's own, or a tracked node's colliders: its index).
   ph::world_config cfg;
+  double quanta_per_step = 1.0; // the clock's quanta in each physics step (cfg.fixed_dt's)
   std::vector<ph::material> materials;
   struct entry {
     int tracked = -1; // a tracked node's index, or -1 for a node's own body
@@ -879,9 +895,9 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   out->_impl->clock = clock;
   if (!stats_key.empty()) {
     out->_impl->stats = stats_key + ".stats";
-    out->_impl->enabled_key = stats_key + ".enabled";
-    out->_impl->hash_key = stats_key + ".hash";
-    out->_impl->rate_key = stats_key + ".telemetry_hz";
+    out->_impl->enabled_key = input_key(stats_key, physics_input("enabled"));
+    out->_impl->hash_key = input_key(stats_key, physics_input("hash"));
+    out->_impl->rate_key = input_key(stats_key, physics_input("telemetry_hz"));
     cvc::state &rate = cvc::state::instance(app)(out->_impl->rate_key);
     if (rate.value().empty())
       rate.value(num(kSceneTelemetryHz));
@@ -892,6 +908,7 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   try {
     out->_impl->world = std::make_unique<ph::world>(cfg);
     out->_impl->cfg = cfg;
+    out->_impl->quanta_per_step = steps;
   } catch (const std::exception &e) {
     warn(warnings, std::string("ari: physics: ") + e.what());
     return nullptr;
@@ -1126,6 +1143,12 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   return out;
 }
 
+void SceneWorld::restart(std::vector<std::string> *warnings, double quantum) {
+  if (quantum > 0.0)
+    _impl->cfg.fixed_dt = _impl->quanta_per_step * quantum;
+  restart(warnings);
+}
+
 void SceneWorld::restart(std::vector<std::string> *warnings) {
   impl &d = *_impl;
   // The same world object, built afresh: a view holding it keeps a valid reference.
@@ -1166,6 +1189,8 @@ void SceneWorld::restart(std::vector<std::string> *warnings) {
     d.vehicles->world_reset(d.ground_bodies());
     d.vehicles->publish();
   }
+  if (d.people) // and the people, each back at its start (its holon puts its body there)
+    d.people->world_reset();
   for (const auto &b : d.boats) // so did the boats: each goes in again at the next sync
     b->world_gone();
   for (const auto &wf : d.weathers) // and its materials, dry: the friction again at the next step
@@ -1354,6 +1379,9 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
       out->vehicles()->set_poses_key(resolve_bind(bind_prefix, scene.vehicle_poses));
       out->vehicles()->spawn_starts(scene.vehicle_starts, warnings);
     }
+    out->bind_people(scene.person_starts, avatar_swim{}.swim_depth, warnings);
+    if (WorldPeople *people = out->people())
+      people->set_keys(&app, resolve_bind(bind_prefix, "people"));
     out->bind_wind(scene, bind_prefix);
     out->bind_weather(scene, bind_prefix);
   }
@@ -1495,7 +1523,7 @@ void SceneWorld::sync(const cvc::world_clock &clock, std::vector<std::string> *w
   }
   if (!d.world_key.empty() && d.app) {
     // The source key: another world's name switches to it.
-    const std::string source = d.world_key + cvc::state::SEPARATOR + "source";
+    const std::string source = input_key(d.world_key, scene_world_input("source"));
     if (d.world_source.path() != source || d.world_source.context() != d.app)
       d.world_source = cvc::state_key(*d.app, source);
     cvc::state *k = d.world_source.find();
@@ -1528,19 +1556,26 @@ void SceneWorld::sync(const cvc::world_clock &clock, std::vector<std::string> *w
       d.apply(t, warnings);
   }
   publish_worlds(false);
-  if (d.vehicles) {
+  if (d.vehicles || d.people) {
     // The ground: the grid of the world on (its first node that has one), and its bodies. A new
-    // grid (a switch, a Regenerate, a reload) places the vehicles again.
+    // grid (a switch, a Regenerate, a reload) places the vehicles again, and the people.
     std::shared_ptr<const cvc::nav::world_grid> g;
     std::shared_ptr<const cvc::world::world_geometry> made; // its roads, for the spawn points
-    std::vector<ph::body_id> ground = d.ground_bodies();
     ground_of_world_on(g, made);
-    if (g != d.ground_grid || !d.ground_given) {
-      d.ground_grid = g;
-      d.ground_given = true;
-      d.vehicles->set_ground(g, std::move(ground), d.on, std::move(made));
+    if (d.vehicles) {
+      std::vector<ph::body_id> ground = d.ground_bodies();
+      if (g != d.ground_grid || !d.ground_given) {
+        d.ground_grid = g;
+        d.ground_given = true;
+        d.vehicles->set_ground(g, std::move(ground), d.on, std::move(made));
+      }
+      d.vehicles->poll();
     }
-    d.vehicles->poll();
+    if (d.people) {
+      d.people->set_vehicles(d.vehicles.get());
+      d.people->set_ground(g); // nothing when it is the grid they have
+      d.people->poll();        // a program's goals for them
+    }
   }
   // The boats: each in once its water's grid is ready, then its keys.
   for (const auto &b : d.boats) {
@@ -1611,7 +1646,7 @@ void SceneWorld::bind_worlds(const Scene &scene, const std::string &world_key,
   std::string want;
   if (d.app && !world_key.empty())
     if (cvc::state *k = cvc::state::instance(*d.app).findDescendant(
-            world_key + cvc::state::SEPARATOR + "source"))
+            input_key(world_key, scene_world_input("source"))))
       want = k->value();
   if (!d.find_world(want)) {
     if (!scene.world.source.empty() && !d.find_world(scene.world.source))
@@ -1629,6 +1664,8 @@ void SceneWorld::bind_vehicles(const std::vector<vehicle_archetype> &archetypes,
                                const std::string &vehicles_key, const std::string &entities_key,
                                const spawn_rules &spawns, const std::string &spawns_key) {
   impl &d = *_impl;
+  if (d.people)
+    d.people->set_vehicles(nullptr); // the ones it walked round go
   d.vehicles.reset();
   d.ground_grid.reset();
   d.ground_given = false;
@@ -1636,7 +1673,23 @@ void SceneWorld::bind_vehicles(const std::vector<vehicle_archetype> &archetypes,
     return;
   d.vehicles = std::make_unique<WorldVehicles>(d.app, *d.world, archetypes, vehicles_key,
                                                entities_key, spawns, spawns_key);
+  if (d.people)
+    d.people->set_vehicles(d.vehicles.get());
 }
+
+void SceneWorld::bind_people(const std::vector<person_start> &starts, double swim_depth,
+                             std::vector<std::string> *warnings) {
+  impl &d = *_impl;
+  d.people.reset();
+  if (starts.empty())
+    return;
+  d.people = std::make_unique<WorldPeople>(d.world->config().fixed_dt, swim_depth);
+  d.people->set_vehicles(d.vehicles.get());
+  d.people->spawn_starts(starts, warnings);
+}
+
+WorldPeople *SceneWorld::people() { return _impl->people.get(); }
+const WorldPeople *SceneWorld::people() const { return _impl->people.get(); }
 
 void SceneWorld::bind_boats(const Scene &scene, const std::string &bind_prefix,
                             std::vector<std::string> *warnings) {
@@ -2263,6 +2316,8 @@ std::uint64_t SceneWorld::follow(const cvc::world_clock &clock,
     d.wake_in_fronts(tick, clock.fixed_dt());
     if (d.vehicles)
       d.vehicles->before_step(tick); // the navigators' tick notes the clock tick it ran on
+    if (d.people)
+      d.people->before_step(); // theirs, after the cars' (whose poses it walks round)
     for (const auto &b : d.boats)
       b->before_step();
     for (const auto &wf : d.weathers)

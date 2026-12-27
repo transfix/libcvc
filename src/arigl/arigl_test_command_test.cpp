@@ -131,6 +131,62 @@ TEST(AriglTest, CoverageCountsTheSceneNodeBuilt) {
   EXPECT_GT(window, 0u) << "its window was drawn";
 }
 
+// --mounted runs the document as a shell's application, sandboxed by its file: principal
+// (ARIADNE_SHELL.md 4.12): a scene of .ply and .stl files beside it opens, as ariadne-components'
+// earth (its globe, cirrus shell and sphere are .ply files), and a .ply outside its directory
+// refuses the mount, named. Alone or mounted, an optional entry the host lacks is a note.
+TEST(AriglTest, AMountedDocumentsPlyAndStlScene) {
+  REQUIRE_ARIGL();
+  TempDir dir;
+  fs::create_directories(dir.path / "app" / "earth");
+  fs::create_directories(dir.path / "private");
+  const std::string ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n"
+                          "property float y\nproperty float z\nelement face 1\n"
+                          "property list uchar int vertex_indices\nend_header\n"
+                          "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  dir.write("app/earth/globe.ply", ply);
+  dir.write("app/earth/tri.stl", "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n"
+                                 "vertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n");
+  dir.write("private/out.ply", ply);
+  const std::string head = "meta: {min_libcvc: 4.0.0}\n"
+                           "requires:\n"
+                           "  - gl.scene\n"
+                           "  - { name: no-such-verb, optional: true }\n"
+                           "root:\n"
+                           "  - text: hi\n"
+                           "scene:\n"
+                           "  nodes:\n";
+  const fs::path in = dir.write("app/in.ari", head + "    - node: globe\n"
+                                                     "      type: geometry\n"
+                                                     "      source: { file: earth/globe.ply }\n"
+                                                     "    - node: tri\n"
+                                                     "      type: geometry\n"
+                                                     "      source: { file: earth/tri.stl }\n"
+                                                     "tests:\n"
+                                                     "  opens: (assert (has? \"gl.scene\"))\n");
+  for (const char *how : {"", "--mounted "}) {
+    SCOPED_TRACE(how);
+    const AriRun r = arigl(std::string("test --width 320 --height 240 ") + how + quoted(in));
+    EXPECT_EQ(r.status, 0) << r.output;
+    EXPECT_TRUE(has(r, "ok   " + in.string() + " (1 test, ")) << r.output;
+    // Mounted, the note names the module: "no-such-verb (module 'includes.doc') is not ...".
+    EXPECT_TRUE(has(r, "     note: optional requirement no-such-verb ")) << r.output;
+    EXPECT_TRUE(has(r, " is not available on this host")) << r.output;
+  }
+  const fs::path out =
+      dir.write("app/out.ari", head + "    - node: globe\n"
+                                      "      type: geometry\n"
+                                      "      source: { file: ../private/out.ply }\n"
+                                      "tests:\n"
+                                      "  opens: (assert true)\n");
+  const AriRun refused = arigl("test --width 320 --height 240 --mounted " + quoted(out));
+  EXPECT_EQ(refused.status, 1) << refused.output;
+  EXPECT_TRUE(has(refused, "not mounted: ")) << refused.output;
+  EXPECT_TRUE(has(refused, "its scene's 'globe': '../private/out.ply' is outside its own "
+                           "directory"))
+      << refused.output;
+}
+
 TEST(AriglTest, AFailingTestFailsTheRun) {
   REQUIRE_ARIGL();
   TempDir dir;

@@ -5,8 +5,10 @@
 # The poses are F2Dock's pose table, which the app loaded as data (a `data:` entry decodes a `.out`
 # as: dock_results, at `poses`; its runs name the file <name>_out.txt, which needs `as:` spelled
 # out). This window loads no file and holds no copy of the table: it reads the dataset on the state
-# tree (data.{data}.poses) through mol.dock-poses, a page of rows at a time, and follows it — a new
-# table in the same dataset is picked up on the next tick.
+# tree (data.{data}.poses) through mol.dock-poses, a page of rows at a time, and follows it: a new
+# table is picked up on the next tick, whether the dataset loaded again, a program put one there
+# (data-put), or data.{data} now names another dataset. Until then the page stays where you moved
+# it.
 #
 # A row's click selects its rank; Show, or a double-click, puts the ligand under that pose in the
 # result dataset (mol.apply-pose: x' = M x + t), where a scene's molecule node draws it beside the
@@ -44,7 +46,8 @@
 #                      compute_seconds, total_seconds, best_rank, best_rmsd, good_peaks
 #   shown.{rank, atoms, n}   the pose put in RESULT last, how many atoms it moved, and how many
 #                      poses have been shown: an app with scene nodes of its own follows shown.n
-#   source             what the page was filled from ("<data>|<count>"), so a new table is noticed
+#   source             the table the page was filled from: the dataset data.{data} names and its
+#                      rev ("<store node>|<rev>"), so a new table is noticed
 #   error              the last failure's message
 #
 # Use it:
@@ -69,6 +72,21 @@ functions: |
     (if (> n 0) n 200))
   ; Where the run's table is: the dataset's decoded poses.
   (defun dock-source (data) (str-concat "data." data ".poses"))
+  ; The dataset data.DATA is: the store node a document's data.<name> links to, else the node.
+  (defun dock-dataset (data)
+    (set path (str-concat "data." data))
+    (set info (state-info path))
+    (set link (if (is-null info) "" (dock-text (get-attr info "link"))))
+    (if (= link "") path link))
+  ; Which table the dataset holds: the dataset and its rev, which each load of it and each
+  ; data-put into it raises, as a scene's data node follows it ("" while it holds no table). Not
+  ; the item's value, which is a label: a decoder's pose count, or the item's name after a
+  ; data-put, and two runs of 54 poses read the same.
+  (defun dock-table (data)
+    (if (= (dock-text (state-get (dock-source data))) "")
+        ""
+        (str-concat (dock-dataset data) "|"
+                    (dock-text (state-get (str-concat "data." data ".rev"))))))
 
   ; The statistics under JOB.stats.*, and the line the window says.
   (defun dock-results-stats (job r)
@@ -91,9 +109,11 @@ functions: |
                                   (dock-text (get-attr s "best_rank")))))))
 
   ; Fill the page from the dataset: JOB.poses, the statistics, and the count. The table itself is
-  ; never copied: mol.dock-poses reads the dataset's own data.
+  ; never copied: mol.dock-poses reads the dataset's own data. A table that cannot be read is
+  ; tried once, not on every tick: Reload tries it again.
   (defun dock-results-page (job data)
     (set path (dock-source data))
+    (dock-put job "source" (dock-table data))
     (try
       (begin
         (set r (mol.dock-results path))
@@ -103,42 +123,41 @@ functions: |
         (dock-results-stats job r)
         (set size (dock-page-size job))
         (set start (dock-num (dock-get job "start")))
-        (if (>= start count) (set start 0) #f)
-        (if (< start 0) (set start 0) #f)
+        (if (>= start count) (set start 0) nil)
+        (if (< start 0) (set start 0) nil)
         (dock-put job "start" (str start))
         (state-set-tree (str-concat job ".poses") (mol.dock-poses path start size))
-        (dock-put job "error" "")
-        (dock-put job "source" (str-concat data "|" (dock-text count))))
+        (dock-put job "error" ""))
       (catch (Exception e)
         (state-set-tree (str-concat job ".poses") (list))
         (dock-put job "count" "0")
         (dock-put job "error" (get-attr e "message"))
-        (dock-put job "source" "")
         (dock-say job (str-concat "no poses: " (get-attr e "message"))))))
 
-  ; From on_tick: fill the page when the dataset's table is not the one the page was filled from
-  ; (a run loaded, or another table in the same dataset). Cheap: one state read a tick.
+  ; From on_tick: fill the page, from its first row, when the dataset holds another table than the
+  ; one the page was filled from (a run loaded, a table put there, another dataset named). Paging
+  ; and Show leave the table as it was, so the page stays. Cheap: four state reads a tick.
   (defun dock-results-step (job data)
-    (set seen (dock-get job "source"))
-    (set now (str-concat data "|" (or (state-get (dock-source data)) "")))
-    (if (and (!= now seen) (!= (or (state-get (dock-source data)) "") ""))
+    (set now (dock-table data))
+    (if (and (!= now "") (!= now (dock-get job "source")))
       (begin
         (dock-put job "start" "0")
         (dock-results-page job data))
-      #f))
+      nil))
 
   ; The next page (DELTA 1) or the one before (-1).
   (defun dock-results-more (job data delta)
     (set size (dock-page-size job))
     (set start (+ (dock-num (dock-get job "start")) (* delta size)))
     (set count (dock-num (dock-get job "count")))
-    (if (< start 0) (set start 0) #f)
-    (if (>= start count) (set start (- count (% count size))) #f)
+    (if (< start 0) (set start 0) nil)
+    (if (>= start count) (set start (- count (% count size))) nil)
     (dock-put job "start" (str start))
     (dock-results-page job data))
 
   ; Put the ligand under the pose of RANK in RESULT (data-put), and say what was shown. With no
-  ; result dataset it only writes JOB.shown.*, which an app with slots of its own follows.
+  ; result dataset it only writes JOB.shown.*, which an app with slots of its own follows. RESULT
+  ; may be the run's own dataset: the put raises its rev but leaves its table, so the page stays.
   (defun dock-results-show (job data ligand result rank)
     (if (or (is-null rank) (= rank ""))
       (dock-say job "no pose is selected")
@@ -149,7 +168,10 @@ functions: |
             (dock-say job (str-concat "no pose of rank " (dock-text rank)))
             (begin
               (set posed (mol.apply-pose (str-concat "data." ligand ".molecule") pose))
-              (if (= result "") #f (data-put result "molecule" (get-attr posed "molecule")))
+              (set same (and (!= result "") (= (dock-dataset result) (dock-dataset data))
+                             (= (dock-get job "source") (dock-table data))))
+              (if (= result "") nil (data-put result "molecule" (get-attr posed "molecule")))
+              (if same (dock-put job "source" (dock-table data)) nil)
               (dock-put job "shown.rank" (dock-text rank))
               (dock-put job "shown.atoms" (dock-text (get-attr posed "atoms")))
               (dock-put job "shown.n" (str (+ 1 (dock-num (dock-get job "shown.n")))))

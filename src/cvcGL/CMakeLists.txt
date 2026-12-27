@@ -1219,6 +1219,14 @@ add_test(NAME cvcgl_imgui_grid_slider COMMAND cvcgl_imgui_grid_slider)
 add_executable(cvcgl_imgui_windows_menu test/cvcgl_imgui_windows_menu.cpp)
 target_link_libraries(cvcgl_imgui_windows_menu PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_windows_menu COMMAND cvcgl_imgui_windows_menu)
+# request.open (docs/roadmap/ARIADNE_SHELL.md 4.12): an application already open comes to the
+# front when another asks for it, and behind the opening sheet it is raised without the keys,
+# clicked through ImGui's own input. No window, no GL.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_app_open_front test/cvcgl_imgui_app_open_front.cpp)
+  target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
+  add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a
@@ -1312,9 +1320,12 @@ add_executable(cvcgl_imgui_settings test/cvcgl_imgui_settings.cpp)
 target_link_libraries(cvcgl_imgui_settings PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_settings COMMAND cvcgl_imgui_settings)
 # The overlay's fonts: DejaVu Sans Mono's symbols under the UI font, and Twemoji's colour emoji
-# where ImGui has 32-bit characters and FreeType (the cvcpkg imgui 1.92.9+cvc.4). No window, no GL.
+# where ImGui has 32-bit characters and FreeType (the cvcpkg imgui 1.92.9+cvc.4); the UI font's
+# bold and italic faces found beside it (from copies of the bundled font). No window, no GL.
 add_executable(cvcgl_imgui_fonts test/cvcgl_imgui_fonts.cpp)
 target_link_libraries(cvcgl_imgui_fonts PRIVATE cvcGL)
+target_compile_definitions(cvcgl_imgui_fonts PRIVATE
+  CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 if(CVC_IMGUI_FREETYPE)
   target_compile_definitions(cvcgl_imgui_fonts PRIVATE CVC_IMGUI_FREETYPE)
 endif()
@@ -1466,6 +1477,10 @@ if(NOT EMSCRIPTEN)
   # libcvc-debug jobs, 2026-12-02). Its own budget, as cvcgl_ariadne_volume_restyle's, so only a
   # real hang fails.
   set_tests_properties(cvcgl_ari_golden PROPERTIES TIMEOUT 1200)
+  # scene_windows_own and main_view_own run their applications in ari-sandbox (SH17d-8).
+  if(TARGET ari-sandbox)
+    add_dependencies(cvcgl_ari_golden ari-sandbox)
+  endif()
 endif()
 
 # The nicotina golden's picture (docs/roadmap/ARIADNE_SHELL.md 4.12, SH15): the real shell, offscreen

@@ -388,6 +388,12 @@ std::string joined_of(cvc::app &app, const std::string &room_id, const std::stri
       join_path({room_participant_path(room_id, pid).c_str(), "presence", "joined"}));
   return pr ? pr->value() : std::string();
 }
+// Whether PID's watch.entities in ROOM-ID is "1" (room_watch).
+bool watching(cvc::app &app, const std::string &room_id, const std::string &pid) {
+  cvc::state *w = app.root().findDescendant(
+      join_path({room_participant_path(room_id, pid).c_str(), "watch", "entities"}));
+  return w && w->value() == "1";
+}
 } // namespace
 
 std::vector<std::string> room_departures::reap(cvc::app &app, const std::string &room_id,
@@ -409,8 +415,11 @@ std::vector<std::string> room_departures::reap(cvc::app &app, const std::string 
   std::vector<std::string> out;
   for (auto it = _left.begin(); it != _left.end();) {
     const std::string &pid = it->first;
-    if (joined_of(app, room_id, pid) == "1") {
-      it = _left.erase(it); // back: its next departure starts a new wait
+    // Back, or a watcher back on its connection (it never joins, so its node would otherwise be
+    // removed under it, watch leaf and all): its next departure starts a new wait.
+    if (joined_of(app, room_id, pid) == "1" ||
+        (connected.count(pid) != 0 && watching(app, room_id, pid))) {
+      it = _left.erase(it);
       continue;
     }
     away &a = it->second;
@@ -492,6 +501,33 @@ std::vector<room_participant> room_roster(cvc::app &app, const std::string &room
     if (cvc::state *nm = app.root().findDescendant(join_path({full.c_str(), "profile", "name"})))
       rp.name = nm->value();
     out.push_back(std::move(rp));
+  }
+  return out;
+}
+
+void room_watch(cvc::app &app, const std::string &room_id, const std::string &pid, bool on) {
+  // Only this participant's own subtree, as room_join: room_write_gate admits the leaf.
+  const std::string sp = room_participant_path(room_id, pid);
+  set_replicated(app, join_path({sp.c_str(), "watch", "entities"}), on ? "1" : "0");
+}
+
+std::vector<std::string> room_watchers(cvc::app &app, const std::string &room_id) {
+  std::vector<std::string> out;
+  const std::string pp = participants_path(room_id);
+  cvc::state *parts = app.root().findDescendant(pp);
+  if (!parts)
+    return out;
+  // The pids are the immediate children: one segment below pp (children() is a deep walk by full
+  // path, as room_roster reads it).
+  const std::string prefix = pp + cvc::state::SEPARATOR;
+  for (const std::string &full : parts->children()) {
+    if (full.rfind(prefix, 0) != 0)
+      continue;
+    const std::string pid = full.substr(prefix.size());
+    if (pid.find(cvc::state::SEPARATOR) != std::string::npos)
+      continue;
+    if (watching(app, room_id, pid) && joined_of(app, room_id, pid) != "1")
+      out.push_back(pid);
   }
   return out;
 }
@@ -1145,12 +1181,25 @@ void register_room_intrinsics(cvc::app &app) {
               *cat, read_avatar_choice(app, rh->room_id, rh->self_pid), rh->self_pid);
           const avatar_color_option *c = cat->find_color(look.color_id);
           const avatar_accessory_option *a = cat->find_accessory(look.accessory_id);
+          // Stamina: the reserve against its own controller's full reserve (an archetype's
+          // controller may set its own, world_rules::policy_of).
           std::string stamina;
           avatar_policy policy;
           double reserve = 0.0;
           std::uint64_t reserve_tick = 0;
-          if (read_avatar_policy(app, rh->room_id, policy) && policy.energy.enabled &&
-              policy.energy.reserve_max > 0.0 &&
+          const bool have_policy = read_avatar_policy(app, rh->room_id, policy);
+          if (have_policy) {
+            const world_rules rules = read_room_rules(app, rh->room_id);
+            const cvc::ariadne::archetype_status st =
+                cvc::ariadne::read_archetype_status(app, rh->room_id, rh->self_pid);
+            const std::string id =
+                st.answered && st.ok
+                    ? st.archetype
+                    : cvc::ariadne::read_requested_archetype(app, rh->room_id, rh->self_pid);
+            const avatar_archetype *mine = rules.find_avatar(id);
+            policy = rules.policy_of(mine && mine->vehicle.empty() ? *mine : rules.avatar());
+          }
+          if (have_policy && policy.energy.enabled && policy.energy.reserve_max > 0.0 &&
               read_avatar_reserve(app, rh->room_id, rh->self_pid, reserve, reserve_tick))
             stamina = std::to_string(
                 static_cast<long>(std::floor(100.0 * reserve / policy.energy.reserve_max + 0.5)));
