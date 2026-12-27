@@ -757,6 +757,9 @@ double edge_texture(const Shot &s, const Camera &c, double edge) {
 // 90 m up toward a low sun's glint and from 1 km: the waves go on across the near grid's edge.
 // Its normal used to fade out with its height toward the edge, leaving a flat, rough band there
 // against the far grid's waves (in front of the edge a tenth to a third of the texture behind it).
+// And at adaptive quality's last tier, where the far grid's middle cascade is gone by about near
+// (wFarK): once the near grid kept its waves to the edge, they stepped off there (2.7 times the
+// texture behind it).
 void handover(cvc::app &app, const char *mapper) {
   std::printf("== the near grid's edge (%s mapper) ==\n", mapper);
   constexpr int w = 512, h = 384;
@@ -764,11 +767,12 @@ void handover(cvc::app &app, const char *mapper) {
   // ring (4 cells)
   const double q = 4.0 * 800.0 / 191.0, edge = q * std::ceil(400.0 / q);
   struct View {
-    const char *what;
+    const char *what, *tag, *quality;
     double up, ahead, sunEl;
   };
-  for (const View &v : {View{"90 m up toward a low sun's glint", 90.0, 600.0, 10.0},
-                        View{"1 km up", 1000.0, 500.0, 25.0}}) {
+  for (const View &v : {View{"90 m up toward a low sun's glint", "m", "0", 90.0, 600.0, 10.0},
+                        View{"1 km up", "k", "0", 1000.0, 500.0, 25.0},
+                        View{"90 m up at quality tier 4", "t", "4", 90.0, 600.0, 10.0}}) {
     Frame f;
     f.sunAz = 0.0; // toward -y, ahead
     f.sunEl = v.sunEl;
@@ -777,15 +781,17 @@ void handover(cvc::app &app, const char *mapper) {
     for (auto &[k, val] : scene.nodes.front().props.entries)
       if (k == "cells")
         val = scalar("192");
+      else if (k == "quality")
+        val = scalar(v.quality);
     const Camera c{{0.0, 0.0, v.up}, {0.0, -v.ahead, 0.0}, {0, 0, 1}, 1.0, 30000.0};
     const Shot s = shoot(
-        app, std::string("nfe_") + mapper + (v.up > 500.0 ? "k" : "m"), scene, {{c, 6}},
+        app, std::string("nfe_") + mapper + v.tag, scene, {{c, 6}},
         [](SceneGraph &, SceneRenderer &) {}, w, h);
     if (!s.drawn) {
       std::printf("     (skipped: this build did not rasterise)\n");
       return;
     }
-    dump(s, std::string("edge_") + (v.up > 500.0 ? "k" : "m"));
+    dump(s, std::string("edge_") + v.tag);
     const double k = edge_texture(s, c, edge);
     std::printf("     %s: in front of the edge %.2f of the texture behind it\n", v.what, k);
     chk(k > 0.7 && k < 1.5, std::string(v.what) + ": the waves go on across the near grid's edge");

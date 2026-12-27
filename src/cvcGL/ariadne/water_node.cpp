@@ -319,10 +319,14 @@ const char *const kWaterCommonFuncs =
     // the long one and the swell by 10 near, both nearer at adaptive quality's lower tiers
     // (uFarReach); the short one is never in its normal. What fades goes to the sun's lobe
     // (oUnresolvedMss). The near grid's normal takes them toward its edge, so the two match there.
+    // Each fade is at least a quarter of near long, so one that ends by about near (the middle
+    // cascade at tier 4, or at tiers 2 and 3 scaled down: where a browser runs) starts inside the
+    // near grid as its waves' height fades, rather than stepping off just past its edge.
     "vec3 wFarK(float dist){\n"
     "  float r = max(uFarReach, 0.1);\n"
-    "  return vec3(1.0 - smoothstep(uNearHalf, max(10.0*r, 1.01)*uNearHalf, dist),\n"
-    "              1.0 - smoothstep(uNearHalf, max(3.0*r, 1.01)*uNearHalf, dist), 0.0);\n"
+    "  vec2 e = max(vec2(10.0, 3.0)*r, vec2(1.01))*uNearHalf;\n"
+    "  vec2 s = min(vec2(uNearHalf), e - 0.25*uNearHalf);\n"
+    "  return vec3(1.0 - smoothstep(s.x, e.x, dist), 1.0 - smoothstep(s.y, e.y, dist), 0.0);\n"
     "}\n"
     // What is left of the near grid's own detail (its displacement, its short cascade, its foam's
     // detail) at edge, the larger of |x| and |y| over uNearHalf from its origin: all of it within
