@@ -1189,6 +1189,25 @@ answers an application's request to take the main window over. A host draws what
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
 
+#### `appearance:`
+
+**Schema:** `$defs/appearance`. **When:** load step 7; resolved again, before a frame is drawn,
+when a leaf of its `bind:` subtree changes, the system's mode changes or the theme catalogue
+changes.
+
+The look the document is drawn in: `theme:` (an installed theme's id; `default` when none is
+given), `mode:` (`dark`, `light` or `system`; with none, the theme's first variant, dark for every
+built-in), `terminal:` (`own` or `theme`), `scale:` (0.5 to 3), and overrides of single `colors:`,
+`metrics:` and `fonts:`. With `bind:`, each field is a leaf of that state subtree and the literal
+fields are its defaults. A literal `theme:` may also name a theme document by URI, relative to the
+document or `cvc://`, never `http(s)`; it applies only while the subtree names no theme. A theme
+that cannot be used is drawn as `default`, and the reason is mirrored. The look is mirrored under
+`ariadne.appearance`: `theme`, `variant`, `system`, `status`, `error`, `roles.<role>`,
+`contrast.<pair>`, `honours.*` and the installed `themes.<i>.*`. Only the outermost document's
+counts: a fragment's warns and is ignored. A host's `--appearance` draws any document in a theme for
+one run, without the user's overrides. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md)
+section 4.
+
 #### `theme:`
 
 **Schema:** `$defs/theme`. **When:** never by the loader: `read_ui_theme` reads it.
@@ -4624,7 +4643,9 @@ keep the built-in.
 - A generator is used once: a value it has given is not given again.
 - An exception raised in a generator's body ends the generator and is raised where it was
   advanced.
-- A generator's body may not use `with-lock`.
+- A generator's body may not use `with-lock`. Its `(fork)` is a `RuntimeError` with `reason`
+  `"data-job"`: the call advancing the generator waits on the body, so a child could not finish
+  it.
 
 #### Objects, apply and send
 
@@ -5108,7 +5129,9 @@ Each reads and writes one node with no other write between: not another program,
   possibly on another thread, and has no document resources there (its `stream-open` and
   `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
   values only by messages and through the state tree.
-- `fork` inside `with-lock` is a `LockError`.
+- `fork` inside `with-lock` is a `LockError`. `fork` in a generator's body, or inside a native
+  function's data job (a host's script slice calling it, say), is a `RuntimeError` with `reason`
+  `"data-job"`. Neither makes a child.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
 - In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes

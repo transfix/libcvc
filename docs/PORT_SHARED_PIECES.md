@@ -141,7 +141,9 @@ That gives the three forms of §1.6, plus `job.cancel`:
   Killing the waiting process, or the task's own process, cancels the job.
 - **Hosts:** every host should get the ops through the app's provider list, which P0a builds
   (§1.3). Until then, a host registers them itself; the tests use Ariadne's
-  `register_action_intrinsics`.
+  `register_action_intrinsics`. Such a provider is `host_only` (STATE_EXEC_THREADED.md 4.9): the
+  forms start their task on the app's scheduler from the calling step, which a pool worker may not
+  do, so an isolated document of an app that has them runs on the host thread.
 
 ## The T7 harness (`src/cvc/tests/resumable_harness.h`)
 
