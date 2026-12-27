@@ -95,8 +95,9 @@ public:
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
-    // at TrueColor, and tvision draws each colour as the nearest the terminal has.
-    enum class Palette { Auto, TrueColor, Colors256, Colors16 };
+    // at TrueColor, and tvision draws each colour as the nearest the terminal has. Mono is a
+    // terminal with no colour (FTXUI's Palette1): attributes only, pictures as text.
+    enum class Palette { Auto, TrueColor, Colors256, Colors16, Mono };
     Palette palette = Palette::Auto;
   };
 
@@ -306,6 +307,14 @@ public:
   // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
   // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
   void draw_main_window(const MainWindowDraw &mw) override;
+  // docs/roadmap/ARIADNE_THEMES.md 5.4 the look in a terminal: under `terminal: own` its few fixed
+  // colours (links, code runs, the tray's tones, the notice, a lit card) from the variant's `ansi`,
+  // under `terminal: theme` the roles at the terminal's depth; the frame styles under both. In the
+  // browser (ari.html) the page's terminal takes its palette too (5.3).
+  void apply_ui_look(const UiLook &look) override;
+  // 5.1: every colour at truecolour, the nearest of 256, the variant's 16, none in mono; the frame
+  // styles; the terminal's font; the system's mode from the host (OSC 11), but in mono.
+  UiLookSupport ui_look_support() const override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;
@@ -510,6 +519,12 @@ public:
     // few seconds (LiveWarnings::notice, host_warnings.h). The tvision desktop shows it in its
     // status line.
     std::function<std::string()> notice;
+
+    // docs/roadmap/ARIADNE_THEMES.md 4.4 the system's dark or light, asked every iteration:
+    // "dark", "light", or "" when the host cannot tell (the runtime keeps what it had). A look
+    // under `mode: system` follows it. ari asks the terminal once, at the start (OSC 11, then
+    // $COLORFGBG, term_appearance.h), and in the browser the page's prefers-color-scheme.
+    std::function<std::string()> system_appearance;
   };
 
   // Why run() returned.

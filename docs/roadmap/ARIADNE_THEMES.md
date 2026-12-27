@@ -491,7 +491,7 @@ Under `<prefix>.ariadne.appearance`, written by the runtime only when something 
 | `arigl`, `ariglx` (an SDL3 window) | `SDL_GetSystemTheme()`, read each frame (`AriRuntime::frame`) | SDL keeps it current (`SDL_EVENT_SYSTEM_THEME_CHANGED`) |
 | `arigl` over a VTK window | the same call where SDL's video is initialised; where it is not, or SDL cannot tell, the host tells nothing and the runtime keeps `""` | the same |
 | `arigl-web`, `ari.html` | `matchMedia('(prefers-color-scheme: dark)')`, made once and its `matches` read each frame | `matches` follows the system |
-| `ari` (FTXUI, tvision) | the terminal's background colour by the OSC 11 query, dark under 0.5 L; with no answer within 100 ms, `COLORFGBG`; else `""` | at start only |
+| `ari` (FTXUI, tvision) | the terminal's background colour by the OSC 11 query, dark under 0.5 L; with no answer within 100 ms, `COLORFGBG`; else `""` (`term_appearance.h`; on Windows `COLORFGBG` alone) | at start only |
 
 A host hands the answer to the Runtime (`AppRuntime::set_system_appearance`), which mirrors it and,
 under `mode: system`, resolves again.
@@ -576,7 +576,9 @@ The backend keeps a `TermLook`, the roles as `fx::Color` at the terminal's depth
   `border`, a title `title` or `title_active`, and the main window's backdrop `background` under
   `show: theme`. At truecolour the roles' own colours; at 256 the nearest; at 16 the variant's
   `ansi`. A pair whose two colours become one at that depth (section 9's check) falls back to the
-  terminal's own colours and inverse for that pair.
+  terminal's own colours and inverse for that pair. A pair with one side the terminal's own and the
+  other set (a dark variant's `bright_white` text over a `default` surface) draws the own side as
+  its nearest at the depth, so it reads on a terminal whose own colours are not the variant's.
 - **Mono** keeps today's attributes; nothing is coloured.
 - **Frames** take `frame` and `frame_focused` (3.8) in place of the fixed `ROUNDED` and `HEAVY`.
 
@@ -1006,12 +1008,17 @@ missing family keeping the font around it; `ariadne_loader_test`'s `FontParses`,
 each warning; `cvcgl_ari_golden` pins the monospace font as it pins the UI font.
 
 **TH4, terminals.** FTXUI's `TermLook`, `terminal: own` and `theme`, the depths, the frames;
-tvision's `App::getPalette`; `ari.html`'s xterm.js theme; OSC 11 and `COLORFGBG`. Tests: FTXUI's
-`render_to_string` of the gallery with its colours at truecolour, 256, 16 and mono, for `default`
-under `own` (today's output, byte for byte) and for `high_contrast` and `slate` under `theme`;
-tvision's `ari snapshot` of the same; the OSC 11 answer's forms (`rgb:` with 2 and 4 hex digits a
-channel) and its timeout; `COLORFGBG`'s forms; in the lane that tests `ari.html`, the terminal's
-theme follows the look.
+tvision's `App::getPalette`; `ari.html`'s xterm.js theme; OSC 11 and `COLORFGBG`
+(`term_appearance.h`). Tests: FTXUI's `render_to_string` of the gallery
+(`src/ari/tests/appearance_terminal.ari`, with a tray, a link, a code run and a disabled button)
+with its colours at truecolour, 256, 16 and mono, a control focused and the File menu open, for
+`default` under `own` (today's output, byte for byte: its goldens were written by the backend
+before TH4) and for `high_contrast` and `slate` under `theme`; tvision's application palette,
+entry by entry, from the roles (`ari snapshot` lays out with FTXUI whichever desktop runs, so
+tvision has no snapshot of its own); the OSC 11 answer's forms (`rgb:` with 2 and 4 hex digits a
+channel) and its timeout; `COLORFGBG`'s forms; the palette made from the roles and the page's
+JSON; in the lane that tests `ari.html`, the wasm `ari` hands the page the look
+(`src/ari/tests/look-shim.cjs` stands in for the page under node).
 
 **TH5, the Appearance section.** `shell.ari`'s section (section 6), its `shares:` entries and the
 slot's `ask:` (Q9), *Revert*, the contrast and `honours` lines, *Install a theme from a file...*

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/fmt.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/term_appearance.h>
 #include <cvc/ariadne/ui_theme.h>
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
@@ -1168,6 +1169,78 @@ TEST(UiThemeTerminal, AnsiDerivation) {
             (TermColor{TermColor::Kind::index, nearest_xterm(xterm_color(237), 16), {}}));
 }
 
+// 5.3 a terminal whose colours the shell sets (ari.html's xterm.js): the variant's own palette
+// when it gives one, else one made from the roles, every colour opaque.
+TEST(UiThemeTerminal, APaletteFromTheRoles) {
+  UiTheme t;
+  t.id = "t";
+  t.dark = UiThemeVariant{};
+  t.dark->colors = four("#0f1419", "#171e26", "#d9e1ea", "#6aaef0");
+  const UiLook look = resolve_ui_look(t, UiMode::dark, {}, {});
+  const UiTerminalColors p = ui_term_palette(look);
+  EXPECT_FALSE(p.has_palette);
+  EXPECT_EQ(p.foreground, look.role(UiRole::text));
+  EXPECT_EQ(p.background, look.role(UiRole::surface));
+  EXPECT_EQ(p.cursor.hex(), look.role(UiRole::accent).hex());
+  EXPECT_EQ(p.palette[0], look.role(UiRole::surface)); // dark: black is the surface
+  EXPECT_EQ(p.palette[15], look.role(UiRole::text));   // and bright white the text
+  EXPECT_EQ(p.palette[1].hex(), look.role(UiRole::error).hex());
+  EXPECT_EQ(p.palette[4].hex(), look.role(UiRole::info).hex());
+  EXPECT_EQ(p.palette[6].hex(), look.role(UiRole::link).hex());
+  EXPECT_EQ(p.palette[5], xterm_color(5));
+  for (std::size_t i = 0; i < 16; ++i)
+    EXPECT_EQ(p.palette[i].a, 255) << i;
+  // black, bright black, white, bright white: darker to lighter
+  EXPECT_LT(ui_luminance(p.palette[0]), ui_luminance(p.palette[8]));
+  EXPECT_LT(ui_luminance(p.palette[8]), ui_luminance(p.palette[7]));
+  EXPECT_LT(ui_luminance(p.palette[7]), ui_luminance(p.palette[15]));
+  for (std::size_t i = 1; i <= 6; ++i) // each bright colour toward the light end
+    EXPECT_GT(ui_luminance(p.palette[i + 8]), ui_luminance(p.palette[i])) << i;
+  // light: black is the text, white the surface
+  t.light = t.dark;
+  t.light->colors = four("#f4f6f8", "#ffffff", "#1b1f24", "#0a62c9");
+  const UiTerminalColors q = ui_term_palette(resolve_ui_look(t, UiMode::light, {}, {}));
+  EXPECT_EQ(q.palette[0].hex(), "#1b1f24");
+  EXPECT_EQ(q.palette[15].hex(), "#ffffff");
+  // a variant's own palette is kept as it is
+  t.dark->terminal.has_palette = true;
+  t.dark->terminal.foreground = UiColor{1, 2, 3, 255};
+  t.dark->terminal.palette[1] = UiColor{200, 0, 0, 255};
+  const UiTerminalColors own = ui_term_palette(resolve_ui_look(t, UiMode::dark, {}, {}));
+  EXPECT_TRUE(own.has_palette);
+  EXPECT_EQ(own.foreground, (UiColor{1, 2, 3, 255}));
+  EXPECT_EQ(own.palette[1], (UiColor{200, 0, 0, 255}));
+}
+
+// 5.3 what ari.html's page takes (Module.ariadneLook): `default` keeps the page's own colours;
+// another theme gives xterm.js's theme and the page's variables.
+TEST(UiThemeTerminal, ThePagesLook) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  serve_builtins(app);
+  const UiThemeRead d = read_builtin(app, "default");
+  ASSERT_TRUE(d.ok) << d.error;
+  EXPECT_EQ(ui_page_look_json(resolve_ui_look(d.theme, UiMode::dark, {}, {})),
+            "{\"variant\":\"dark\",\"native\":true}");
+  const UiThemeRead s = read_builtin(app, "slate");
+  ASSERT_TRUE(s.ok) << s.error;
+  const UiLook look = resolve_ui_look(s.theme, UiMode::light, {}, {});
+  const std::string j = ui_page_look_json(look);
+  const UiTerminalColors p = ui_term_palette(look);
+  const std::string head =
+      "{\"variant\":\"light\",\"theme\":{\"foreground\":\"" + p.foreground.hex() + "\"";
+  EXPECT_EQ(j.rfind(head, 0), 0u) << j;
+  for (const char *k :
+       {"\"background\"", "\"cursor\"", "\"selectionBackground\"", "\"black\"", "\"brightWhite\"",
+        "\"--bg\"", "\"--fg\"", "\"--dim\"", "\"--line\"", "\"--accent\"", "\"--bad\""})
+    EXPECT_NE(j.find(k), std::string::npos) << k << " in " << j;
+  EXPECT_NE(j.find(std::string("\"red\":\"") + p.palette[1].hex() + "\""), std::string::npos) << j;
+  EXPECT_NE(j.find(std::string("\"--fg\":\"") + look.role(UiRole::text).hex() + "\""),
+            std::string::npos)
+      << j;
+  EXPECT_EQ(j.back(), '}');
+}
+
 TEST(UiThemeTerminal, APairThatCollapsesFallsBackToInverse) {
   UiTheme t;
   t.id = "t";
@@ -1189,6 +1262,15 @@ TEST(UiThemeTerminal, APairThatCollapsesFallsBackToInverse) {
   EXPECT_EQ(ui_term_shown(text.bg, false, true), hex("#000000"));
   EXPECT_EQ(ui_term_shown(text.fg, true, false), hex("#000000"));
   EXPECT_EQ(ui_term_shown(text.bg, false, false), hex("#ffffff"));
+  // A set colour over the terminal's own: the own side is drawn as its nearest of the 16, so a
+  // dark variant's bright white text stays on black on a light terminal.
+  t.dark->terminal.ansi[UiRole::text] = TermColor{TermColor::Kind::index, 15, {}};
+  const UiLook l2 = resolve_ui_look(t, UiMode::dark, {}, {});
+  const TermPair mixed = ui_term_pair(l2, UiRole::text, UiRole::surface, TermDepth::c16);
+  EXPECT_FALSE(mixed.inverse);
+  EXPECT_EQ(mixed.fg, (TermColor{TermColor::Kind::index, 15, {}}));
+  EXPECT_EQ(mixed.bg, (TermColor{TermColor::Kind::index, nearest_xterm(hex("#171e26"), 16), {}}));
+  EXPECT_EQ(mixed.bg.index, 0);
 }
 
 // ---- 10. two apps on two threads ----------------------------------------------------------------
@@ -1231,4 +1313,105 @@ TEST(UiThemeApps, TwoAppsResolveDifferentThemesOnTwoThreads) {
     t2.join();
     EXPECT_EQ(wrong.load(), 0) << "order " << order;
   }
+}
+
+// ---- a terminal's dark or light (ARIADNE_THEMES.md 4.4, TH4) -----------------------------------
+
+// OSC 11's answer in its forms: 2 and 4 hex digits a channel (and 1 and 3, scaled as XParseColor
+// scales them), ended by BEL or ST, among other replies; one that is not a colour is none.
+TEST(TermAppearance, AnOsc11AnswersForms) {
+  const auto rgb = [](std::string_view reply) {
+    const std::optional<UiColor> c = parse_osc11_reply(reply);
+    return c ? c->hex() : std::string("none");
+  };
+  EXPECT_EQ(rgb("\x1b]11;rgb:ffff/ffff/ffff\x07"), "#ffffff");
+  EXPECT_EQ(rgb("\x1b]11;rgb:00/00/00\x1b\\"), "#000000");
+  EXPECT_EQ(rgb("\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\"), "#1e1e2e");
+  EXPECT_EQ(rgb("\x1b]11;rgb:1e/1e/2e\x07"), "#1e1e2e");
+  EXPECT_EQ(rgb("\x1b]11;rgb:f/8/0\x07"), "#ff8800");
+  EXPECT_EQ(rgb("\x1b]11;rgb:fff/800/000\x07"), "#ff8000");
+  EXPECT_EQ(rgb("\x1b]11;rgba:ffff/0000/0000/ffff\x07"), "#ff0000");
+  EXPECT_EQ(rgb("\x1b]11;#102030\x07"), "#102030");
+  // Among the DA1 reply and a key typed meanwhile.
+  EXPECT_EQ(rgb("x\x1b]11;rgb:2020/3030/4040\x1b\\\x1b[?62;4c"), "#203040");
+  EXPECT_EQ(rgb("\x1b[?62;4c"), "none");
+  EXPECT_EQ(rgb("\x1b]11;rgb:zz/00/00\x07"), "none");
+  EXPECT_EQ(rgb("\x1b]11;rgb:00/00\x07"), "none");
+  EXPECT_EQ(rgb("\x1b]11;rgb:00000/0/0\x07"), "none");
+  EXPECT_EQ(rgb("\x1b]11;rgb:ff/ff/ff"), "none") << "not ended yet";
+  EXPECT_EQ(rgb("\x1b]10;rgb:ff/ff/ff\x07"), "none") << "the foreground's, not the background's";
+}
+
+// Dark under 0.5 L (OKLab): #5e5e5e is about 0.48, #777777 about 0.57.
+TEST(TermAppearance, DarkUnderHalfL) {
+  EXPECT_EQ(background_appearance(UiColor{0, 0, 0, 255}), "dark");
+  EXPECT_EQ(background_appearance(UiColor{0x5e, 0x5e, 0x5e, 255}), "dark");
+  EXPECT_EQ(background_appearance(UiColor{0x77, 0x77, 0x77, 255}), "light");
+  EXPECT_EQ(background_appearance(UiColor{255, 255, 255, 255}), "light");
+  EXPECT_EQ(background_appearance(UiColor{0x1e, 0x1e, 0x2e, 255}), "dark");
+  EXPECT_EQ(background_appearance(UiColor{0xfd, 0xf6, 0xe3, 255}), "light"); // a cream
+}
+
+// $COLORFGBG: its last field is the background, 0 to 6 and 8 dark, 7 and 9 to 15 light.
+TEST(TermAppearance, ColorFgBgForms) {
+  EXPECT_EQ(colorfgbg_appearance("15;0"), "dark");
+  EXPECT_EQ(colorfgbg_appearance("0;15"), "light");
+  EXPECT_EQ(colorfgbg_appearance("15;default;0"), "dark");
+  EXPECT_EQ(colorfgbg_appearance("0;default;7"), "light");
+  EXPECT_EQ(colorfgbg_appearance("7;8"), "dark");
+  EXPECT_EQ(colorfgbg_appearance("0;11"), "light");
+  EXPECT_EQ(colorfgbg_appearance("default;default"), "");
+  EXPECT_EQ(colorfgbg_appearance(""), "");
+  EXPECT_EQ(colorfgbg_appearance("15"), "");
+  EXPECT_EQ(colorfgbg_appearance("15;16"), "");
+  EXPECT_EQ(colorfgbg_appearance("15;x"), "");
+  EXPECT_EQ(colorfgbg_appearance("15;"), "");
+}
+
+// The exchange: the answer as it comes, in pieces; a terminal that answers only DA1 (no OSC 11),
+// at once; one that never answers, once the time is up and not long after; one that cannot be
+// written to, without waiting.
+TEST(TermAppearance, TheQueryAndItsTimeout) {
+  using clock = std::chrono::steady_clock;
+  std::vector<std::string> pieces;
+  std::string sent;
+  TermExchange term;
+  term.write = [&sent](const std::string &q) {
+    sent += q;
+    return true;
+  };
+  term.read = [&pieces](int ms) {
+    if (pieces.empty()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      return std::string();
+    }
+    std::string p = pieces.front();
+    pieces.erase(pieces.begin());
+    return p;
+  };
+  pieces = {"\x1b]11;rgb:fdfd/f6f6/", "e3e3\x1b\\", "\x1b[?62;22c"};
+  std::optional<UiColor> c = query_background(term, 100);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(c->hex(), "#fdf6e3");
+  EXPECT_EQ(sent, background_query());
+  EXPECT_EQ(sent, "\x1b]11;?\x1b\\\x1b[c");
+
+  pieces = {"\x1b[?1;2c"};
+  auto t0 = clock::now();
+  EXPECT_FALSE(query_background(term, 2000).has_value());
+  EXPECT_LT(clock::now() - t0, std::chrono::milliseconds(1000)) << "the DA1 reply ends it";
+
+  pieces.clear();
+  t0 = clock::now();
+  EXPECT_FALSE(query_background(term, 100).has_value());
+  const auto took = clock::now() - t0;
+  EXPECT_GE(took, std::chrono::milliseconds(90));
+  EXPECT_LT(took, std::chrono::milliseconds(1500));
+
+  TermExchange broken = term;
+  broken.write = [](const std::string &) { return false; };
+  pieces.clear();
+  t0 = clock::now();
+  EXPECT_FALSE(query_background(broken, 2000).has_value());
+  EXPECT_LT(clock::now() - t0, std::chrono::milliseconds(1000));
 }

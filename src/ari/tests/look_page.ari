@@ -1,0 +1,20 @@
+# The page's look (docs/roadmap/ARIADNE_THEMES.md 5.3, TH4): run under node with look-shim.cjs
+# (ci.yml), the wasm ari hands the page slate's light variant, xterm.js's theme and the page's
+# variables, as ari.html's Module.ariadneLook takes them.
+
+meta:
+  name: The page's look
+  description: slate, light, for the wasm ari's check that the page takes the look
+  min_libcvc: 4.0.22
+
+appearance:
+  bind: look
+  theme: slate
+  mode: light
+  terminal: theme
+
+windows:
+  - window: The page's look
+    id: look_page
+    children:
+      - text: The terminal takes the theme's colours.

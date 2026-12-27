@@ -1,0 +1,51 @@
+# appearance_terminal.ari: the appearance gallery (components/appearance_gallery.ari) as a terminal
+# draws it (docs/roadmap/ARIADNE_THEMES.md 5.4, TH4), beside a window of what a terminal colours
+# whatever the look: a menu bar with a menu and the tray's three tones, a rich text's link and code
+# run, a disabled item. The look is the one its bound subtree names (`look`, under the document's
+# state: {theme, mode, terminal}). ariadne_ftxui_test draws it at truecolour, 256, 16 and mono
+# for default under `own` and for high_contrast and slate under `theme`, each compared with its
+# golden in appearance_terminal/ (CVC_UPDATE_GOLDEN=1 writes them).
+
+meta:
+  name: Appearance in a terminal
+  description: The appearance gallery, and what a terminal colours whatever the look
+  min_libcvc: 4.0.22
+
+requires: [text.runs]
+import: cvc://components/appearance_gallery.ari
+
+appearance:
+  bind: look
+  theme: default
+  mode: dark
+  terminal: own
+
+menubar:
+  - menu: File
+    items:
+      - menu_item: Open
+        on: '(state-set "tterm.opened" "1")'
+  - tray_icon: info
+    badge: "3"
+  - tray_icon: warning
+    badge: "2"
+    tone: warn
+  - tray_icon: error
+    badge: "1"
+    tone: error
+
+windows:
+  - include: appearance_gallery
+  - window: In a terminal
+    id: tterm_more
+    pos: [400, 16]
+    children:
+      - text: a link and a code run
+        runs:
+          - "see "
+          - {text: "the guide", href: "/guide"}
+          - " or type "
+          - {text: "ari run", style: code}
+      - button: A disabled button
+        enabled_when: (= (state-get "tterm.never") "1")
+        on: '(state-set "tterm.pressed" "1")'

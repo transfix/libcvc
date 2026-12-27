@@ -15,9 +15,11 @@
 //     after the event that asked for it has finished, so no view is deleted under its own feet.
 
 #include <algorithm> // min: a context popup kept on the desktop
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/appearance.h> // UiLookSupport (ARIADNE_THEMES.md 5.1)
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <map>
@@ -433,9 +435,15 @@ public:
   void getEvent(TEvent &ev) override;
   void handleEvent(TEvent &ev) override;
   void idle() override;
+  // docs/roadmap/ARIADNE_THEMES.md 5.5: the look's palette under `terminal: theme`, else
+  // tvision's own (its colour or monochrome one).
+  TPalette &getPalette() const override;
 
 private:
   Host &host_;
+  mutable TPalette themed_{"", 0};
+  mutable long themed_serial_ = -1; // the look themed_ was built from
+  long drawn_serial_ = 0;           // the look the desktop was last drawn with
 };
 
 struct Host {
@@ -841,6 +849,27 @@ const FtxuiBackend::HostedTrayIcon *TrayView::at(TPoint global) {
   return nullptr;
 }
 
+// docs/roadmap/ARIADNE_THEMES.md 5.5: whether the desktop draws with the look's roles (`terminal:
+// theme`, on a terminal with colour) or tvision's own palette.
+bool themed(const TvisionBackend &be) {
+  return be.ui_look().terminal_theme && TProgram::appPalette != apMonochrome;
+}
+
+TColor role_rgb(const UiLook &look, UiRole r) {
+  const UiColor c = ui_opaque_roles(look.roles)[static_cast<std::size_t>(r)];
+  return TColorRGB(c.r, c.g, c.b);
+}
+
+// 5.5: tvision's application palette from the look's roles, in RGB; tvision draws each as the
+// nearest the terminal has.
+TPalette theme_app_palette(const UiLook &look) {
+  const TvisionBackend::PaletteRoles roles = TvisionBackend::app_palette_roles();
+  std::array<TColorAttr, 135> p{};
+  for (std::size_t i = 0; i < p.size(); ++i)
+    p[i] = TColorAttr(role_rgb(look, roles[i].first), role_rgb(look, roles[i].second));
+  return TPalette(p.data(), static_cast<ushort>(p.size()));
+}
+
 void TrayView::draw() {
   const TColorAttr normal = TProgram::menuBar ? TProgram::menuBar->getColor(1) : getColor(1);
   TDrawBuffer b;
@@ -850,9 +879,17 @@ void TrayView::draw() {
     b.moveStr(static_cast<ushort>(x + 1), t.glyph, normal);
     x += 1 + strwidth(t.glyph);
     if (!t.badge.empty()) {
-      const TColorAttr badge = t.tone >= 2   ? TColorAttr(TColorBIOS(0xF), TColorBIOS(0x4), slBold)
-                               : t.tone == 1 ? TColorAttr(TColorBIOS(0x0), TColorBIOS(0xE), slBold)
-                                             : TColorAttr(TColorBIOS(0xF), TColorBIOS(0x1), slBold);
+      // The tones (5.5): the look's under `terminal: theme`, tvision's BIOS colours under `own`.
+      const UiLook &look = host_.be.ui_look();
+      const bool th = themed(host_.be);
+      const auto tone = [&](UiRole fg, UiRole bg, int bfg, int bbg) {
+        return th ? TColorAttr(role_rgb(look, fg), role_rgb(look, bg), slBold)
+                  : TColorAttr(TColorBIOS(static_cast<uchar>(bfg)),
+                               TColorBIOS(static_cast<uchar>(bbg)), slBold);
+      };
+      const TColorAttr badge = t.tone >= 2   ? tone(UiRole::on_error, UiRole::error, 0xF, 0x4)
+                               : t.tone == 1 ? tone(UiRole::on_warning, UiRole::warning, 0x0, 0xE)
+                                             : tone(UiRole::on_info, UiRole::info, 0xF, 0x1);
       b.moveStr(static_cast<ushort>(x), t.badge, badge);
       x += strwidth(t.badge);
     }
@@ -1041,8 +1078,21 @@ void App::handleEvent(TEvent &ev) {
     host_.sync(/*may_popup=*/true);
 }
 
+TPalette &App::getPalette() const {
+  if (!themed(host_.be))
+    return TApplication::getPalette();
+  if (themed_serial_ != host_.be.ui_look_serial()) {
+    themed_ = theme_app_palette(host_.be.ui_look());
+    themed_serial_ = host_.be.ui_look_serial();
+  }
+  return themed_;
+}
+
 void App::idle() {
   TApplication::idle();
+  if (host_.opts.system_appearance) // 4.4 a look under mode: system follows the host's word
+    if (const std::string s = host_.opts.system_appearance(); !s.empty())
+      host_.rt.set_system_appearance(s);
   if (host_.opts.take_signal)
     for (std::string sig = host_.opts.take_signal(); !sig.empty(); sig = host_.opts.take_signal())
       if (!host_.rt.post_signal(sig, "os"))
@@ -1056,6 +1106,10 @@ void App::idle() {
   const auto period = std::chrono::milliseconds(1000 / std::max(1, host_.opts.fps));
   if (host_.dirty || std::chrono::steady_clock::now() - host_.last_sync >= period)
     host_.sync(); // the redraw tick, so state changed off the UI shows
+  if (drawn_serial_ != host_.be.ui_look_serial()) { // 5.5 a new look: the whole desktop again
+    drawn_serial_ = host_.be.ui_look_serial();
+    redraw();
+  }
 }
 
 } // namespace
@@ -1088,6 +1142,14 @@ TvisionBackend::run_desktop(Runtime &rt, const RunOptions &opts, const std::func
 
 bool TvisionBackend::available() { return true; }
 
+void TvisionBackend::apply_ui_look(const UiLook &look) {
+  look_ = look;
+  if (TProgram::appPalette == apMonochrome)
+    look_.terminal_theme = false; // 5.5 a mono terminal keeps its own colours, bodies and all
+  FtxuiBackend::apply_ui_look(look_);
+  ++look_serial_;
+}
+
 bool TvisionBackend::set_clipboard(cvc::app &, const std::string &text) {
   return clipboard_copy(text);
 }
@@ -1113,11 +1175,92 @@ FtxuiBackend::RunExit TvisionBackend::run_desktop(Runtime &, const RunOptions &,
 
 bool TvisionBackend::available() { return false; }
 
+void TvisionBackend::apply_ui_look(const UiLook &look) {
+  look_ = look;
+  FtxuiBackend::apply_ui_look(look);
+  ++look_serial_;
+}
+
 bool TvisionBackend::set_clipboard(cvc::app &, const std::string &) { return false; }
 bool TvisionBackend::clipboard_copy(const std::string &) { return false; }
 bool TvisionBackend::clipboard_request() { return false; }
 
 #endif
+
+// docs/roadmap/ARIADNE_THEMES.md 5.5 / appendix B: the roles of tvision's application palette
+// (cpAppColor's 135 entries, tvision/app.h), in its groups' order.
+TvisionBackend::PaletteRoles TvisionBackend::app_palette_roles() {
+  using R = UiRole;
+  TvisionBackend::PaletteRoles p{};
+  const auto set = [&p](int i, R fg, R bg) { p[static_cast<std::size_t>(i - 1)] = {fg, bg}; };
+  set(1, R::text, R::background); // the desktop (the main window's backdrop covers it)
+  // 2-7 the menu bar and menus, and the status line (cpStatusLine names the same six): normal,
+  // disabled, shortcut; the selected item's three.
+  set(2, R::text, R::raised);
+  set(3, R::muted, R::raised);
+  set(4, R::accent, R::raised);
+  set(5, R::on_accent, R::accent);
+  set(6, R::muted, R::accent);
+  set(7, R::on_accent, R::accent);
+  // The window kinds (blue, cyan and gray at 8, 16 and 24) and the help window (128) alike: the
+  // frame passive and active, its icons, the scroll bar's page and controls, the scroller's text
+  // and its selected text, a reserved entry.
+  for (const int w : {8, 16, 24, 128}) {
+    set(w, R::muted, R::title);
+    set(w + 1, R::text, R::title_active);
+    set(w + 2, R::accent, R::title_active);
+    set(w + 3, R::muted, R::control);
+    set(w + 4, R::text, R::control);
+    set(w + 5, R::text, R::surface);
+    set(w + 6, R::text, R::selection);
+    set(w + 7, R::text, R::surface);
+  }
+  set(134, R::link, R::surface);    // a help keyword
+  set(135, R::on_accent, R::focus); // the selected keyword
+  // The dialog kinds (gray, blue and cyan at 32, 64 and 96) alike, in TDialog's order.
+  for (const int d : {32, 64, 96}) {
+    set(d, R::muted, R::title);             // frame, passive
+    set(d + 1, R::text, R::title_active);   // frame, active
+    set(d + 2, R::accent, R::title_active); // frame icons
+    set(d + 3, R::muted, R::control);       // scroll bar page
+    set(d + 4, R::text, R::control);        // scroll bar controls
+    set(d + 5, R::text, R::surface);        // static text
+    set(d + 6, R::text, R::surface);        // label
+    set(d + 7, R::accent, R::surface);      // label, selected
+    set(d + 8, R::accent, R::surface);      // label, shortcut
+    set(d + 9, R::on_accent, R::accent);    // button
+    set(d + 10, R::on_accent, R::accent);   // button, default
+    set(d + 11, R::on_accent, R::focus);    // button, selected
+    set(d + 12, R::muted, R::control);      // button, disabled
+    set(d + 13, R::on_accent, R::accent);   // button, shortcut
+    set(d + 14, R::border, R::surface);     // button, shadow
+    set(d + 15, R::text, R::surface);       // cluster
+    set(d + 16, R::on_accent, R::focus);    // cluster, selected
+    set(d + 17, R::accent, R::surface);     // cluster, shortcut
+    set(d + 18, R::text, R::control);       // input line
+    set(d + 19, R::text, R::selection);     // input line, selected
+    set(d + 20, R::accent, R::control);     // input line, arrows
+    set(d + 21, R::on_accent, R::accent);   // history button
+    set(d + 22, R::accent, R::surface);     // history sides
+    set(d + 23, R::muted, R::control);      // history bar page
+    set(d + 24, R::text, R::control);       // history bar icons
+    set(d + 25, R::text, R::surface);       // list
+    set(d + 26, R::on_accent, R::focus);    // list, focused
+    set(d + 27, R::text, R::selection);     // list, selected
+    set(d + 28, R::border, R::surface);     // list divider
+    set(d + 29, R::text, R::raised);        // information pane
+    set(d + 30, R::muted, R::surface);      // cluster, disabled
+    set(d + 31, R::text, R::surface);       // reserved
+  }
+  return p;
+}
+
+UiLookSupport TvisionBackend::ui_look_support() const {
+  UiLookSupport s;
+  s.colors = UiLookSupport::Colors::all;
+  s.system_mode = true;
+  return s;
+}
 
 } // namespace ariadne
 } // namespace cvc

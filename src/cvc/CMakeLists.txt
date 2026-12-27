@@ -1999,6 +1999,9 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
 # the mirror.
 list(APPEND SOURCE_FILES ariadne/appearance.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/appearance.h)
+# A terminal's dark or light for `mode: system` (ARIADNE_THEMES.md 4.4, TH4): OSC 11, $COLORFGBG.
+list(APPEND SOURCE_FILES ariadne/term_appearance.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/term_appearance.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)

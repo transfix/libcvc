@@ -1679,6 +1679,23 @@ jobs:
               || { echo "::error::the wasm ari snapshot is missing '$want'"; exit 1; }
           done
 
+      - name: The page takes the document's look (TH4)
+        # docs/roadmap/ARIADNE_THEMES.md 5.3: what ari.html's Module.ariadneLook is handed, seen
+        # through tests/look-shim.cjs (node's stand-in for the page). tests/look_page.ari runs
+        # slate's light variant, so the page gets xterm.js's theme and its CSS variables.
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          timeout 120 "$node" --require ./src/ari/tests/look-shim.cjs build-wasm/bin/ari.js \
+            snapshot --width 80 --height 12 /tests/look_page.ari 2> look.txt
+          cat look.txt
+          grep -F 'ari-look: ' look.txt | tail -1 > last-look.txt
+          for want in '{"variant":"light","theme":{"foreground":"' '"brightWhite":"' \
+                      '"selectionBackground":"' '"css":{"--bg":"' '"--bad":"'; do
+            grep -qF "$want" last-look.txt \
+              || { echo "::error::the page's look is missing '$want'"; exit 1; }
+          done
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens
