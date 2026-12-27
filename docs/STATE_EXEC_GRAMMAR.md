@@ -499,6 +499,9 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 - With `parse_options::coverage` set, the list `@` makes starts at the `@`.
 - `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
   so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- @n 1)` it is `1`.
+- Where a form wants a path, `@x` is that path and nothing is read: as the place of `<-`, and as
+  `with-lock`'s `KEY` or an element of a `(list ...)` `KEY`
+  ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1).
 - A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
   script fails when it runs instead of reading another path.
 - Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its

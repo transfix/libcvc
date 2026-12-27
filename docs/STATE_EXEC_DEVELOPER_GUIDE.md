@@ -3078,7 +3078,9 @@ empty key, or one with `#`, is a `ValueError`. A key with a leading `/` is app-g
 exactly where a `/` channel is: when the program's channel policy enforces, only a key equal to
 or under a declared global, else `PermissionError`. `KEY` may be a list: every key at once, or
 none (keys under one another collapse to the outer one). Two keys conflict on segment boundaries:
-`a.b` overlaps `a` and `a.b.c`, not `a.bc`.
+`a.b` overlaps `a` and `a.b.c`, not `a.bc`. A `KEY` written `@a.b` or `(ref seg ...)`, alone or
+as an element of a `(list ...)` `KEY`, is the path it names, not the node's value:
+`(with-lock @inventory ...)` is `(with-lock "inventory" ...)`, and the node need not exist.
 
 **Waiting.** Requests are granted in arrival order among those that conflict; non-conflicting
 ones pass freely. A section nested in one the program already holds is granted at once when the

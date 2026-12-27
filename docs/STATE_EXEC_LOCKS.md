@@ -271,6 +271,13 @@ character, `parser.cpp:402`). The body starts at the first form that is not an o
 An unknown option, an option given twice, or `:else` without `:if-available` raises `ValueError`.
 
 **`KEY`** is evaluated: a string, or a list of strings for a multi-key request.
+- **A state path.** A `KEY` written as a state path, `@a.b`, `@t.{i}` or `(ref seg ...)`, is the
+  path it names: its segments are evaluated and joined with `.`, and the node is not read, so it
+  need not exist. `(with-lock @accounts.bob ...)` is `(with-lock "accounts.bob" ...)`. So is such
+  an element of a `(list ...)` `KEY`: `(with-lock (list @accounts.alice @accounts.bob) ...)`. An
+  `@path` anywhere else reads its node as usual: a segment (`(ref "t" @i)` reads `i`), `:timeout`,
+  or an argument of any other call, so `(with-lock (car (list @a)) ...)` locks the key that the
+  node `a` holds.
 - **Segments.** A key is split on `.`, segments trimmed and empty ones dropped, as the tree does
   (`state.cpp:1058-1100`). `""`, `"."` and any key containing `#` raise `ValueError`.
 - **Scope.** A key is relative to the caller's chroot (`root_path + "." + key`), with no `channels`

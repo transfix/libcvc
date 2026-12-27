@@ -280,6 +280,46 @@ void join_path_args(std::vector<value_t> &args, std::size_t segments, const char
   args[0] = std::move(path);
 }
 
+// A ref frame's extra_strs[0] when the form is a with-lock KEY's path (lock_key_place): applying
+// it gives the joined path and calls nothing. Not a name a program can bind or call.
+constexpr const char *kLockKeyPath = "%lock-key-path";
+
+// Whether the top frame's ref form is a with-lock KEY's path (STATE_EXEC_LOCKS.md 4.1): KEY
+// itself, `@a.b` or `(ref seg ...)`, or such an element of a `(list ...)` KEY. Then it names the
+// path to lock and its node isn't read. The frame below is the lock form evaluating KEY
+// (lock_enter at index 0, KEY in extra_lists[0][0]) and KEY is this form; or the frame below is
+// KEY's call of `list`, evaluating its arguments, and the one below that the lock form. A ref
+// anywhere else, a segment of one of these or an argument of any other call, reads its node.
+bool lock_key_place(const evaluator_state &state) {
+  const std::size_t n = state.stack.size();
+  const auto key_of = [&](std::size_t i) -> const std::vector<value_t> * {
+    const eval_frame &f = state.stack[i];
+    if (f.phase != eval_phase::lock_enter || f.index != 0 || f.extra_lists.size() != 1 ||
+        f.extra_lists[0].empty())
+      return nullptr;
+    const auto *key = std::get_if<list_ptr>(&f.extra_lists[0][0].v);
+    return key && *key ? key->get() : nullptr;
+  };
+  const auto *form = n >= 2 ? std::get_if<list_ptr>(&state.stack[n - 1].expr.v) : nullptr;
+  if (!form || !*form)
+    return false;
+  if (const std::vector<value_t> *key = key_of(n - 2))
+    return key == form->get();
+  if (n < 3 || state.stack[n - 2].phase != eval_phase::eval_args)
+    return false;
+  const std::vector<value_t> *key = key_of(n - 3);
+  const auto *call = std::get_if<list_ptr>(&state.stack[n - 2].expr.v);
+  if (!key || key->empty() || !call || call->get() != key)
+    return false;
+  const auto *head = std::get_if<symbol>(&(*key)[0].v);
+  if (!head || head->name != "list")
+    return false;
+  for (std::size_t i = 1; i < key->size(); ++i)
+    if (const auto *e = std::get_if<list_ptr>(&(*key)[i].v); e && e->get() == form->get())
+      return true;
+  return false;
+}
+
 // The state's result becomes `result`; the old one, in a slicing step, goes to its backlog.
 void set_result(exec_context &ctx, evaluator_state &state, value_t &&result) {
   value_t old = std::exchange(state.result, std::move(result));
@@ -1532,6 +1572,18 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   }
   case detail::special_form::ref: { // (ref seg ...): (state-ref PATH)
     detail::check_ref(args);
+    if (lock_key_place(state)) [[unlikely]] {
+      // A with-lock KEY's path: its segments are evaluated and joined (step_apply), and the node
+      // isn't read.
+      frame.callee = nullptr;
+      set_one_string(ctx(), frame.extra_strs, kLockKeyPath);
+      fill_values(ctx(), frame.extra_vals, args);
+      make_room(ctx(), frame.results, args.size());
+      frame.phase = eval_phase::eval_args;
+      frame.index = 0;
+      push_frame(state, frame.extra_vals[0], env); // last: the stack may move `frame`
+      return;
+    }
     begin_form_call(state, frame, detail::kStateRef, args, nullptr);
     return;
   }
@@ -1853,9 +1905,14 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
       sf != detail::special_form::none) [[unlikely]] {
     name = &frame.extra_strs.at(0);
     site = form_call_site(*name);
-    if (sf == detail::special_form::ref)
+    if (sf == detail::special_form::ref) {
       join_path_args(evaled, evaled.size(), "ref");
-    else if (*name == detail::kStatePut)
+      if (*name == kLockKeyPath) { // a with-lock KEY's path (step_init): the path, not the node
+        value_t path = std::move(evaled[0]);
+        hand_up(ctx(), state, std::move(path));
+        return;
+      }
+    } else if (*name == detail::kStatePut)
       join_path_args(evaled, evaled.size() - 1, "<-");
   }
 
