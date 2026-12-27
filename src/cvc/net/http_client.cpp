@@ -151,10 +151,33 @@ std::string resolve_reference(const std::string &base, const std::string &ref) {
   return origin + path.substr(0, path.rfind('/') + 1) + ref;
 }
 
+// Whether a request (or a hop) to `url` may be made under `policy` through a transport that
+// does or does not check addresses: false with `why` when it may not; else `refusal` is the check
+// for each address it connects to, set when `allow https://*` alone admits it (and empty
+// otherwise).
+bool admit(const std::string &url, const NetPolicy &policy, bool checks_addresses,
+           std::function<std::string(const std::string &)> &refusal, std::string &why) {
+  bool public_only = false;
+  if (!policy.allows_request(url, &why, &public_only))
+    return false;
+  refusal = nullptr;
+  if (!public_only)
+    return true;
+  const Origin o = *parse_origin(url);
+  if (!checks_addresses) {
+    why = o.str() + " is allowed only by https://*, which this transport cannot honour: it does "
+                    "not check the addresses it connects to";
+    return false;
+  }
+  refusal = [o](const std::string &address) { return request_address_refusal(o, address); };
+  return true;
+}
+
 // After `r`, the reply to hop `hops` of a policy-checked request `req` (follow: the caller's
 // follow_redirects): true with `req` turned into the next hop's request, or false with `r` the
 // answer (an error now, where the redirect may not be followed).
-bool next_hop(HttpRequest &req, HttpResponse &r, long hops, bool follow, const NetPolicy &policy) {
+bool next_hop(HttpRequest &req, HttpResponse &r, long hops, bool follow, const NetPolicy &policy,
+              bool checks_addresses) {
   if (!follow || !r.ok || !redirect_status(r.status))
     return false;
   const std::string location = response_header(r.headers, "Location");
@@ -167,10 +190,12 @@ bool next_hop(HttpRequest &req, HttpResponse &r, long hops, bool follow, const N
   }
   const std::string next = resolve_reference(req.url, location);
   std::string why;
-  if (!policy.allows_url(next, &why)) {
+  std::function<std::string(const std::string &)> refusal;
+  if (!admit(next, policy, checks_addresses, refusal, why)) {
     r = refused(next, "a redirect from " + req.url + ": " + why);
     return false;
   }
+  req.address_refusal = std::move(refusal); // the hop's own check, if it needs one
   if (parse_origin(next) != parse_origin(req.url))
     std::erase_if(req.headers, [](const std::string &h) {
       return header_named(h, "Authorization") || header_named(h, "Cookie") ||
@@ -221,7 +246,7 @@ private:
     current_.reset();
     if (!done_)
       return; // aborted
-    if (next_hop(req_, r, hops_, follow_, *policy_)) {
+    if (next_hop(req_, r, hops_, follow_, *policy_, client_->checks_addresses())) {
       ++hops_;
       hop();
       return;
@@ -252,6 +277,12 @@ std::shared_ptr<HttpTransfer> HttpClient::start(const HttpRequest &req, HttpDone
 
 std::shared_ptr<HttpClient> http_client(cvc::app &app) { return current_client(app); }
 
+namespace detail {
+std::string body_too_long(std::size_t max_bytes) {
+  return "cvc::net: the body is longer than max_bytes (" + std::to_string(max_bytes) + " bytes)";
+}
+} // namespace detail
+
 HttpResponse send(HttpClient &client, const HttpRequest &in) {
   HttpRequest req = in; // a working copy we may normalize
   HttpResponse err;
@@ -266,7 +297,7 @@ HttpResponse send(HttpClient &client, const HttpRequest &in, const NetPolicy &po
   if (!normalize(req, err))
     return err;
   std::string why;
-  if (!policy.allows_url(req.url, &why))
+  if (!admit(req.url, policy, client.checks_addresses(), req.address_refusal, why))
     return refused(req.url, why);
   if (client.follows_redirects_itself())
     return client.send(req);
@@ -274,7 +305,7 @@ HttpResponse send(HttpClient &client, const HttpRequest &in, const NetPolicy &po
   req.follow_redirects = false; // every hop comes back here to be checked
   for (long hops = 0;; ++hops) {
     HttpResponse r = client.send(req);
-    if (!next_hop(req, r, hops, follow, policy))
+    if (!next_hop(req, r, hops, follow, policy, client.checks_addresses()))
       return r;
   }
 }
@@ -303,14 +334,15 @@ std::shared_ptr<HttpTransfer> start(cvc::app &app, const HttpRequest &in,
   HttpRequest req = in;
   HttpResponse err;
   std::string why;
-  if (!normalize(req, err) || !policy->allows_url(req.url, &why)) {
+  std::shared_ptr<HttpClient> client = current_client(app);
+  if (!normalize(req, err) ||
+      !admit(req.url, *policy, client->checks_addresses(), req.address_refusal, why)) {
     if (err.error.empty())
       err = refused(req.url, why);
     if (done)
       done(std::move(err));
     return nullptr;
   }
-  std::shared_ptr<HttpClient> client = current_client(app);
   if (client->follows_redirects_itself())
     return client->start(req, std::move(done));
   auto t = std::make_shared<PolicyTransfer>(std::move(client), std::move(req), std::move(policy),

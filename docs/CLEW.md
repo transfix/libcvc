@@ -448,9 +448,16 @@ Converting a text keeps its comments where they were among the forms:
 - A list with a comment in it is never written on one line, and an assignment with one in it is
   written `t <-` with the value on the next line.
 
+Converting a text also keeps each literal as it was written. A number keeps its base and digits:
+`0xFF`, `0o17`, `0b1010`, `1.50`, `1e3` and `1000000.0` stay so, and don't become `255`, `15`,
+`10`, `1.5`, `1000.0` and `1e+06`. `#t` and `true` stay as they were, and so do `#f`, `false` and
+`nil`. A string keeps its escapes (`"\x41"` doesn't become `"A"`), and one written over two lines
+stays over two lines. Only a path's text is the path's: `(ref "a.b")` is written `@a.b`. An `.ari`
+document's clew runs as s-expressions written the same way.
+
 The converter checks what it writes: the result must read back, in its dialect, as the same forms
-with the same comments in the same order. If it doesn't, the converter fails rather than drop a
-comment. That happens only for a comment more than 64 blocks deep, where the printer writes lists
+with the same comments in the same order, each literal written as it was. If it doesn't, the
+converter fails rather than drop a comment or change a literal. That happens only for a comment more than 64 blocks deep, where the printer writes lists
 on one line. Converting the result back gives the same text, once blank lines are counted as one.
 
 `ari fmt` does the same for `.ari` documents, in place:

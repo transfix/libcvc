@@ -80,9 +80,11 @@ bool parse_canvas_gradient(std::string_view s, CanvasGradient &out, std::string 
 // The colour at t along it (the first and last colours outside them).
 CanvasColor canvas_gradient_color(const CanvasGradient &g, float t);
 
+// Off is `none` (no paint). Not `None`: X11 <X11/X.h> defines `None` as a macro, and widget.h,
+// which X11 translation units include, includes this header (BorderShow in widget.h says the same).
 struct CanvasPaint {
-  enum class Kind { None, Color, Gradient };
-  Kind kind = Kind::None;
+  enum class Kind { Off, Color, Gradient };
+  Kind kind = Kind::Off;
   CanvasColor color;
   CanvasGradient gradient;
 };
@@ -138,7 +140,8 @@ enum class CanvasKind {
 enum class CanvasCap { Butt, Round, Square };
 enum class CanvasJoin { Miter, Round, Bevel };
 enum class CanvasRule { NonZero, EvenOdd };
-enum class CanvasHitMode { Auto, Box, None, Whole };
+// Off is `hit: none` (Off, not None, as CanvasPaint says why).
+enum class CanvasHitMode { Auto, Box, Off, Whole };
 enum class CanvasAnchor { Start, Middle, End };
 enum class CanvasBaseline { Top, Middle, Bottom };
 
@@ -427,6 +430,10 @@ private:
 std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims,
                                             const CanvasAffine &view_map);
 
+// A hash of everything a backend draws from the primitives (CanvasSpec::revision): equal for equal
+// primitives, and never 0. A backend keeps what it made from them while it stays.
+std::uint64_t canvas_geometry_hash(const std::vector<CanvasPrim> &prims);
+
 // ── hit testing (section 3.7) ───────────────────────────────────────────────────────────────────
 
 struct CanvasHit {
@@ -459,11 +466,16 @@ using CanvasImageLookup =
 // top first) over `background`: fills under their rule with an exact coverage at each pixel
 // (16 sub-scanlines, exact across), hairlines one px wide, pictures sampled at their nearest
 // texel. Texts are left to the caller (a terminal draws them as cells). w and h are clamped to
-// 1..4096; past a budget of work the rest is left out, with one warning in `*warns`.
+// 1..4096 (canvas_raster_side); past a budget of work (edges visited a sub-scanline, pixels
+// composited: 2^27, or `max_work` when it is less, a frame's worth for a UI thread) the rest is
+// left out, with one warning in `*warns`.
 std::vector<std::uint8_t> rasterize_canvas(const std::vector<CanvasPrim> &prims, int w, int h,
                                            const CanvasColor &background,
                                            const CanvasImageLookup &images = {},
-                                           std::vector<std::string> *warns = nullptr);
+                                           std::vector<std::string> *warns = nullptr,
+                                           std::size_t max_work = 0);
+// The largest side rasterize_canvas draws, px.
+constexpr int canvas_raster_side = 4096;
 
 // ── pieces, for tests and the rasterizer ────────────────────────────────────────────────────────
 

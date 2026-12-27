@@ -53,7 +53,9 @@ struct Confinement {
 // deny-default sandbox profile (sandbox_init), which leaves it its descriptors, its memory, its
 // threads, the clock, signals to itself and sysctl reads, and refuses files, the network,
 // processes, Mach services and IOKit; where that profile were refused, the named pure-computation
-// profile. False, with `why`, when a part cannot be applied.
+// profile. OpenBSD, when requested (SH17e-5, untested): an empty unveil, locked, then
+// pledge("stdio"); FreeBSD: Capsicum's capability mode (cap_enter). False, with `why`, when a part
+// cannot be applied.
 bool confine_self(Confinement &c, std::string &why);
 
 #if defined(CVC_SH17_PROBES)

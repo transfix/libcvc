@@ -1062,6 +1062,40 @@ TEST_F(BuiltinsTest, RandomTokenRejectsBadArguments) {
             "ValueError");
 }
 
+// ─── booleans: #f is the bool false, nil no value; (bool x) converts as C does ──
+
+TEST(BoolBuiltin, FalseIsNotNilAndBoolConvertsAsC) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
+  const auto is = [&](const std::string &program, bool want) {
+    const value_t v = run(program);
+    ASSERT_TRUE(std::holds_alternative<bool>(v.v)) << program << " is " << to_string(v);
+    EXPECT_EQ(std::get<bool>(v.v), want) << program;
+  };
+  // false and #f are the bool false; nil is not false, though a condition takes both as false.
+  is("#f", false);
+  is("false", false);
+  is("(= #f false)", true);
+  is("(= #f nil)", false);
+  is("(is-null #f)", false);
+  is("(is-null nil)", true);
+  EXPECT_EQ(std::get<int64_t>(run("(if #f 1 2)").v), 2);
+  EXPECT_EQ(std::get<int64_t>(run("(if nil 1 2)").v), 2);
+  is("(not #f)", true);
+  is("(not nil)", true);
+  // (bool x): false for nil, false, 0, 0.0, "", b"", an empty list and an empty dict.
+  for (const char *x :
+       {"nil", "#f", "false", "0", "0.0", "-0.0", "\"\"", "b\"\"", "(list)", "(dict)"})
+    is(std::string("(bool ") + x + ")", false);
+  for (const char *x : {"#t", "1", "-1", "0.5", "nan", "\"0\"", "\"false\"", "b\"\\x00\"",
+                        "(list nil)", "(dict \"k\" nil)", "'x", "bool"})
+    is(std::string("(bool ") + x + ")", true);
+  EXPECT_THROW(run("(bool)"), std::exception);
+  EXPECT_THROW(run("(bool 1 2)"), std::exception);
+  // JSON keeps them apart too: #f is false, nil null.
+  EXPECT_EQ(std::get<std::string>(run("(json-encode (list #f nil #t))").v), "[false,null,true]");
+}
+
 // ─── parse: DSL text as code (SDK-9, the exec console's "evaluate this string") ──
 
 TEST(ParseBuiltin, TextIsCodeThatEvalRuns) {

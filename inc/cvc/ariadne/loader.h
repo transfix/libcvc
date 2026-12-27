@@ -121,7 +121,11 @@ struct ChannelDecl {
   std::size_t capacity = 0;
   bool capacity_bytes = false;
   std::string full;
-  bool has_flow() const { return capacity != 0 || !full.empty(); }
+  // IO-1b (ARIADNE_STDIO.md 5.5.1): `tee:`, the channels that each get a copy of every message
+  // this one takes, each written as a program names a channel (`x`, or `/x` for a declared
+  // global). At most 8; empty when not written.
+  std::vector<std::string> tee;
+  bool has_flow() const { return capacity != 0 || !full.empty() || !tee.empty(); }
 };
 
 // §12 lint / correctness policy (a document-level `lint:` block — part of a broader lint effort,
@@ -242,7 +246,9 @@ struct LoadResult {
   // The `saved:` block (docs/roadmap/ARIADNE_SHELL.md 4.13, saved_settings.h): the state keys,
   // relative to the document, whose leaves are kept across runs, with its applications' records.
   // `has_saved_block` records presence (an empty list keeps the applications' records alone).
-  // Only the outermost document's counts; AppRuntime keeps them where its host's store says.
+  // Only the outermost document's counts here (a mounts: entry's are its wrapper's
+  // Widget::saved, kept with its record, transfix/libcvc#2030); AppRuntime keeps them where its
+  // host's store says.
   std::vector<std::string> saved;
   bool has_saved_block = false;
   // Custom top-level blocks (register_ari_block), keyed by block name — whatever the

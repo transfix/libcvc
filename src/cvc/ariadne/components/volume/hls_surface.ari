@@ -116,7 +116,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun hls-surface-seed (job)
     (set v (state-get (str-concat job ".params.iterations")))
-    (if (or (is-null v) (= v "")) (hls-surface-defaults job) #f))
+    (if (or (is-null v) (= v "")) (hls-surface-defaults job) nil))
   ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
   (defun hls-surface-run (job source item)
     (hls-surface-seed job)
@@ -149,8 +149,8 @@ functions: |
             (set n (get-attr r "dims"))
             (state-set (str-concat job ".info.dims")
                        (str-concat (str (nth n 0)) " x " (str (nth n 1)) " x " (str (nth n 2)))))
-          #f))
-      #f))
+          nil))
+      nil))
   ; From on_tick: NODE's first isosurface at the level of the run JOB last took in, once a run.
   ; The model (docs/TRANSFER_FUNCTIONS.md) is the renderer's: until it has seeded it this waits.
   ; Its domain becomes the run's range, so the isocontour sits at (isovalue - min) / (max - min);
@@ -168,16 +168,16 @@ functions: |
         (set iso (float (state-get (str-concat job ".info.isovalue"))))
         (set lo (float (state-get (str-concat job ".info.min"))))
         (set hi (float (state-get (str-concat job ".info.max"))))
-        (if (not (< lo hi)) (begin (set lo (- iso 1.0)) (set hi (+ iso 1.0))) #f)
+        (if (not (< lo hi)) (begin (set lo (- iso 1.0)) (set hi (+ iso 1.0))) nil)
         (set m (json-parse cur))
         (set isos (get-attr m "isocontours"))
         (if (or (is-null isos) (= (length isos) 0))
           (begin (set isos (list (dict "id" "hls"))) (set-attr m "isocontours" isos))
-          #f)
+          nil)
         (set-attr (nth isos 0) "at" (/ (- iso lo) (- hi lo)))
         (set-attr m "domain" (list lo hi))
         (state-set tf (json-encode m)))
-      #f))
+      nil))
 
 units:
   hls_surface:

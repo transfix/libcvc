@@ -98,9 +98,9 @@ functions: |
   (defun mol-surface-seed (job)
     (if (= (or (state-get (str-concat job ".seeded")) "") "")
         (begin (mol-surface-defaults job) (state-set (str-concat job ".seeded") "1"))
-        #f)
+        nil)
     (set f (state-get (str-concat job ".field")))
-    (if (or (is-null f) (= f "")) (state-set (str-concat job ".field") "ses") #f))
+    (if (or (is-null f) (= f "")) (state-set (str-concat job ".field") "ses") nil))
   ; JOB.<under>.* as the dict an op takes.
   (defun mol-surface-dict (job under fields)
     (set p (dict))
@@ -110,7 +110,7 @@ functions: |
   ; The surface's parameters: an SES's level is its probe radius, a blur's JOB.params.isovalue.
   (defun mol-surface-level (job)
     (set p (mol-surface-dict job "params" (mol-surface-surface-fields)))
-    (if (= (state-get (str-concat job ".field")) "blur") #f
+    (if (= (state-get (str-concat job ".field")) "blur") nil
         (set-attr p "isovalue" (state-get (str-concat job ".ses.probe_radius"))))
     p)
   ; Start the field of data.SOURCE.ITEM with JOB's parameters: its keys under JOB, its pid
@@ -159,7 +159,7 @@ functions: |
               (begin
                 (set field (state-data-get (str-concat job ".field_data")))
                 (data-put result "surface" (get-attr r "mesh"))
-                (if (is-null field) #f (data-put result "field" field))
+                (if (is-null field) nil (data-put result "field" field))
                 (state-set (str-concat job ".info.field") (state-get (str-concat job ".field")))
                 (state-set (str-concat job ".info.isovalue") (str (get-attr r "isovalue")))
                 (state-set (str-concat job ".info.triangles") (str (get-attr r "triangles")))
@@ -167,9 +167,9 @@ functions: |
                            (str (mol-surface-round (get-attr r "area") 10)))
                 (state-set (str-concat job ".info.volume")
                            (str (mol-surface-round (get-attr r "volume") 10))))
-              #f)
+              nil)
             (state-set (str-concat job ".stage") ""))))
-      #f))
+      nil))
 
 units:
   surface:

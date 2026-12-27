@@ -63,6 +63,10 @@
 // refuses each (sandbox_check). macOS holds no data limit, so the launcher reads its footprint four
 // times a second and kills it past its cap plus its base.
 //
+// On OpenBSD and FreeBSD (SH17e-5) ari-sandbox can confine itself after its warm-up:
+// pledge("stdio") with an empty unveil; Capsicum's capability mode. The launcher does not ask it
+// to until a BSD CI job runs the probes, so there it runs unconfined and confined() is false.
+//
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
 // protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf"), read and written by a

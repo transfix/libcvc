@@ -77,7 +77,7 @@ functions: |
     (set cap (int (exec-console-num (str-concat c ".max_lines") 500)))
     (if (> (length lines) cap)
       (set log (string.join (slice lines (- (length lines) cap)) "\n"))
-      #f)
+      nil)
     (state-set key log))
   ; SOURCE's lines as the scrollback shows them after "[N] > ": each line after the first indented.
   (defun exec-console-echo (source)
@@ -146,35 +146,35 @@ functions: |
             (set status (exec-console-text (str-concat run ".status")))
             (if (= status "running")
               (begin (state-set (str-concat run ".status") "killed") (set status "killed"))
-              #f))
-          #f))
-      #f)
+              nil))
+          nil))
+      nil)
     (if (= status "done")
       (exec-console-say c (str-concat "[" n "] = " (exec-console-text (str-concat run ".value"))))
       (if (= status "error")
         (exec-console-say c (str-concat "[" n "] ! " (exec-console-text (str-concat run ".error"))))
         (if (= status "killed")
           (exec-console-say c (str-concat "[" n "] killed"))
-          #f)))
+          nil)))
     (not (= status "running")))
   (defun exec-console-step (c)
     (set pending (exec-console-text (str-concat c ".pending")))
     (if (= pending "")
-      #f
+      nil
       (begin
         (set left (list))
         (for n (string.split pending " ")
-          (if (exec-console-report c n) #f (append left n)))
+          (if (exec-console-report c n) nil (append left n)))
         (state-set (str-concat c ".pending") (string.join left " "))))
     (processes-step (str-concat c ".procs")))
   (defun exec-console-signal (c verb)
     (set pid (exec-console-text (str-concat c ".proc")))
     (if (= pid "")
-      #f
+      nil
       (begin
         (set r (if (= verb "pause") (pause (int pid))
                  (if (= verb "resume") (resume (int pid)) (kill (int pid)))))
-        (if r #f (exec-console-say c (str-concat "(" verb " " pid ": refused)")))
+        (if r nil (exec-console-say c (str-concat "(" verb " " pid ": refused)")))
         (state-set (str-concat c ".procs.at") "0")  ; poll again at the next step
         r)))
   (defun exec-console-clear (c)
