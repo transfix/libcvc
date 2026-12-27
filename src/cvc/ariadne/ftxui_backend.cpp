@@ -52,6 +52,7 @@
 #include <vector>
 
 #ifdef CVC_ARIADNE_FTXUI
+#include <cvc/ariadne/canvas.h>          // CV3 a canvas's raster and texts
 #include <cvc/ariadne/rich_text.h>       // §5.20 layout_rich_text
 #include <cvc/core/text.h>               // §5.20 a rich text's cells, by grapheme cluster
 #include <ftxui/component/component.hpp> // Renderer, CatchEvent
@@ -848,13 +849,14 @@ struct PixelGfx {
   int cols = 0, rows = 0;
   int cell_w = 0, cell_h = 0; // the raster's pixels per cell (Sixel)
   std::vector<KittyTile> tiles;
+  int tile_cells = gfx::kKittyMaxCells; // a Kitty tile's columns and rows, at most
   bool drawn = false;
   fx::Box box{};                      // where its node was laid out (may reach past the screen)
   std::vector<unsigned char> visible; // Sixel: cols x rows, the cells nothing covers
   int screen_h = 0;
 
   const KittyTile &tile(int c, int r) const {
-    const int k = gfx::kKittyMaxCells, across = (cols + k - 1) / k;
+    const int k = tile_cells, across = (cols + k - 1) / k;
     return tiles[static_cast<std::size_t>((r / k) * across + c / k)];
   }
   const unsigned char *cell_rgb(int c, int r) const { // Kitty: cell (c, r); Sixel: half-row r
@@ -989,6 +991,120 @@ std::uint64_t hash_pixels(const unsigned char *p, int w, int h, std::size_t stri
   }
   return x;
 }
+
+// CV3 the colour a canvas's text has when it gives none (FtxuiBackend::text_rgb, canvas_pack's
+// 254 grey): drawn in the terminal's own colour, which no RGB names.
+constexpr std::uint32_t kCanvasDefaultText = 0xFEFEFEu;
+// The most columns and rows a canvas takes: its cells' sums and texts are made for each, and int
+// products of a cell and a raster side stay small.
+constexpr int kCanvasMaxCells = 1024;
+
+// CV3 a canvas as the terminal draws it (FtxuiBackend::canvas): made when what it shows changed,
+// drawn by CanvasNode each frame until then.
+struct CanvasDraw {
+  int cols = 0, rows = 0;
+  // Half-blocks: each cell's glyph (null: nothing of the canvas there, what is under it shows) and
+  // colours.
+  struct Half {
+    const char *glyph = nullptr;
+    fx::Color fg, bg;
+  };
+  std::vector<Half> half;
+  // Kitty / Sixel / iTerm2 (the walk's PixelGfx draws the pixels): the cells nothing was drawn in,
+  // left as they are (no placeholder, no bitmap), so the terminal's background shows.
+  std::vector<unsigned char> clear;
+  // A text's cell, upright: a grapheme cluster ("" for a cell a wide one spills into).
+  struct Text {
+    int col = 0, row = 0;
+    std::string glyph;
+    // Its colour, or (own_fg false: a text in the default colour over no picture) the colour of
+    // what it is drawn in (a filled group's black or white, the terminal's own).
+    bool own_fg = false;
+    fx::Color fg = fx::Color::Default;
+    bool has_bg = false; // over the picture: its colour there
+    fx::Color bg;
+    unsigned style = 0; // text_style bits
+    bool link = false;
+    float hit_x = 0.0f, hit_y = 0.0f; // where it is hit, the box's px: its own line's middle
+  };
+  std::vector<Text> texts;
+  std::vector<int> text_at; // cols x rows: the index in texts of the cell's text, -1 none
+};
+
+class CanvasNode : public fx::Node {
+public:
+  // `min_cols`: the width it asks the layout for, its cells' unless fill: set them from the room
+  // the layout gave it (then size:'s, so that room is never last frame's width fed back).
+  CanvasNode(std::shared_ptr<const CanvasDraw> d, std::shared_ptr<PixelGfx> g, int min_cols)
+      : d_(std::move(d)), g_(std::move(g)), min_cols_(min_cols) {}
+
+  void ComputeRequirement() override {
+    requirement_ = fx::Requirement{};
+    requirement_.min_x = min_cols_;
+    requirement_.min_y = d_->rows;
+  }
+
+  void Render(fx::Screen &screen) override {
+    const CanvasDraw &d = *d_;
+    if (g_) {
+      g_->drawn = true;
+      g_->box = box_;
+    }
+    for (int r = 0; r < d.rows && box_.y_min + r <= box_.y_max; ++r)
+      for (int c = 0; c < d.cols && box_.x_min + c <= box_.x_max; ++c) {
+        const std::size_t i = static_cast<std::size_t>(r) * d.cols + c;
+        if (g_) {
+          if (d.clear[i])
+            continue;
+          fx::Cell &cell = screen.CellAt(box_.x_min + c, box_.y_min + r);
+          cell = fx::Cell();
+          const PixelGfx &g = *g_;
+          if (g.mode == ImageMode::Kitty) {
+            const KittyTile &t = g.tile(c, r);
+            const unsigned char *p = g.cell_rgb(c, r);
+            cell.character = gfx::kitty_placeholder(r - t.r0, c - t.c0);
+            cell.foreground_color = id_color(t.id);
+            cell.background_color = fx::Color::RGB(p[0], p[1], p[2]);
+          } else {
+            const unsigned char *top = g.cell_rgb(c, 2 * r), *bot = g.cell_rgb(c, 2 * r + 1);
+            cell.character = "\xe2\x96\x80"; // ▀
+            cell.foreground_color = fx::Color::RGB(top[0], top[1], top[2]);
+            cell.background_color = fx::Color::RGB(bot[0], bot[1], bot[2]);
+          }
+          continue;
+        }
+        const CanvasDraw::Half &h = d.half[i];
+        if (!h.glyph)
+          continue;
+        fx::Cell &cell = screen.CellAt(box_.x_min + c, box_.y_min + r);
+        cell.character = h.glyph;
+        cell.foreground_color = h.fg;
+        cell.background_color = h.bg;
+      }
+    for (const CanvasDraw::Text &t : d.texts) {
+      const int x = box_.x_min + t.col, y = box_.y_min + t.row;
+      if (x > box_.x_max || y > box_.y_max)
+        continue;
+      fx::Cell &cell = screen.CellAt(x, y);
+      cell.character = t.glyph;
+      if (t.own_fg)
+        cell.foreground_color = t.fg;
+      if (t.has_bg)
+        cell.background_color = t.bg;
+      cell.bold = (t.style & text_style::bold) != 0;
+      cell.italic = (t.style & text_style::italic) != 0;
+      cell.underlined = t.link;
+      cell.inverted = false;
+      if (t.style & text_style::code)
+        cell.background_color = fx::Color::Palette256::Grey23;
+    }
+  }
+
+private:
+  std::shared_ptr<const CanvasDraw> d_;
+  std::shared_ptr<PixelGfx> g_;
+  int min_cols_ = 1;
+};
 
 } // namespace
 
@@ -1366,6 +1482,9 @@ struct FtxuiBackend::Impl {
     cvc::image scaled_alpha; // alpha resampled to the same grid
     long gen = 0;      // bumped by each set_image
     PixCache px;       // the pixel modes' resampling
+    // CV3 its pixels as straight RGBA8 (rasterize_canvas's), made when a canvas first draws it.
+    std::vector<std::uint8_t> straight;
+    long straight_gen = -1;
   };
   // A grid's track sizes in cells, kept across frames: `fixed` tracks hold `size` (seeded or
   // dragged); the rest lay out naturally.
@@ -1476,6 +1595,51 @@ struct FtxuiBackend::Impl {
     int cols = 0, rows = 0;
   };
   std::unordered_map<std::string, Banner> banners;
+
+  // ---- canvases (CV3) --------------------------------------------------------------------------
+
+  // What a canvas's picture was made from: rasterized again only when it changes.
+  struct CanvasSig {
+    std::uint64_t revision = 0;             // CanvasSpec::revision: the primitives' hash
+    double map[6] = {0, 0, 0, 0, 0, 0};     // canvas units to the raster's px
+    int rw = 0, rh = 0, cols = 0, rows = 0; // the raster, the cells
+    ImageMode mode = ImageMode::Auto;
+    float row_px = 0.0f;                                // a row's px (texts' rows)
+    std::vector<std::pair<std::string, long>> pictures; // each picture's name and gen (-1 none)
+    bool has_bg = false, bg_fill = false;
+    std::string bg_image;
+    long bg_gen = -1;
+    ImageFit bg_fit = ImageFit::Cover;
+    float bg_opacity = 1.0f;
+    float fill[3] = {0, 0, 0};
+    bool operator==(const CanvasSig &) const = default;
+  };
+  struct CanvasPic {
+    CanvasSig sig;
+    std::shared_ptr<const CanvasDraw> draw;
+    Picture pic;                      // the pixel modes' picture; gen moves only when its pixels do
+    std::uint64_t hash = 0;           // of pic's pixels
+    float box_w = 0.0f, box_h = 0.0f; // the box it was drawn in, px
+    long used = 0;                    // the walk that last drew it
+    bool gesture = false;             // the button went down on its cells and is held
+  };
+  std::unordered_map<std::string, CanvasPic> canvases;
+  std::uint64_t canvas_rasters = 0; // rasterizations (a test's counter)
+  // A walk only an event drives (feed): its tree is never drawn, so a canvas changed since the last
+  // drawn walk keeps the picture it has until the next one.
+  bool feeding = false;
+  // Whether the last drawn walk saw a terminal without colour (FTXUI's Palette1; -1: none drawn
+  // yet). A walk only an event drives builds the tree that walk drew, so it asks this, not FTXUI:
+  // a headless draw sets FTXUI's palette for its walk only (PaletteScope; tvision's full colour),
+  // and under NO_COLOR a press would otherwise meet a canvas's text form, not the cells it hit.
+  int drawn_mono = -1;
+  struct Feeding {
+    Impl &m;
+    explicit Feeding(Impl &i) : m(i) { m.feeding = true; }
+    ~Feeding() { m.feeding = false; }
+    Feeding(const Feeding &) = delete;
+    Feeding &operator=(const Feeding &) = delete;
+  };
 
   // ---- pixel graphics (Kitty / Sixel) ----------------------------------------------------------
 
@@ -1748,9 +1912,11 @@ struct FtxuiBackend::Impl {
 
   // Lay picture `p` out as a pixel-mode image of cols x rows cells, recorded for this walk.
   // `keep_shape`: a picture (draw_image) is cut to the box's shape rather than stretched to it; the
-  // backdrop is stretched over the screen.
+  // backdrop is stretched over the screen. `tile`: a Kitty tile's columns and rows at most; a
+  // canvas's are small, so a sprite that moved sends only the tiles it touched.
   std::shared_ptr<PixelGfx> pixel_image(const std::string &key, const Picture &p, PixCache &pc,
-                                        int cols, int rows, ImageMode md, bool keep_shape = false) {
+                                        int cols, int rows, ImageMode md, bool keep_shape = false,
+                                        int tile = gfx::kKittyMaxCells) {
     int w = 0, h = 0;
     raster_size(cols, rows, md, w, h);
     if (pc.gen != p.gen || pc.raster.width() != w || pc.raster.height() != h) {
@@ -1775,8 +1941,9 @@ struct FtxuiBackend::Impl {
     g->rows = rows;
     g->cell_w = cell_w();
     g->cell_h = cell_h();
+    g->tile_cells = std::clamp(tile, 1, gfx::kKittyMaxCells);
     if (md == ImageMode::Kitty) {
-      const int k = gfx::kKittyMaxCells;
+      const int k = g->tile_cells;
       for (int r0 = 0; r0 < rows; r0 += k)
         for (int c0 = 0; c0 < cols; c0 += k) {
           KittyTile t;
@@ -1795,6 +1962,299 @@ struct FtxuiBackend::Impl {
     }
     gfx_walk.push_back(g);
     return g;
+  }
+
+  // ---- canvases (CV3) --------------------------------------------------------------------------
+
+  // A canvas row's px: a column is cell_px_w px, and a row as many as keep a px square on the
+  // screen (16 on a nominal 8 x 16 cell, more on a narrower one), so a circle stays round.
+  float canvas_row_px() const {
+    return static_cast<float>(cell_h()) * static_cast<float>(opt.cell_px_w) /
+           static_cast<float>(std::max(1, cell_w()));
+  }
+
+  // A canvas that fills (CanvasSpec::fill): the room of the window it is in, measured on the frame
+  // before as a filling table's is. Down: from where it starts in the window's body to the view's
+  // bottom, less what the body has after it, `share` of that; only a window with a height of its
+  // own has room (one that fits its content has none, and the authored height stays). Across: the
+  // width the layout gave it (a body's, a grid column's share), cut at the view's right edge, in a
+  // window with a width of its own; then `ask` is the width it asks the layout for: the authored
+  // one cut at that edge, which never follows the width it filled (no feedback). True when it set
+  // the width.
+  bool canvas_fill(const std::string &id, double share, int &cols, int &rows, int &ask) const {
+    const std::string win = wins.empty() ? std::string() : wins.back();
+    const auto wi = windows.find(win);
+    const auto at = [&](const std::string &k) -> const fx::Box * {
+      const auto it = boxes.find(k);
+      return it == boxes.end() ? nullptr : &it->second;
+    };
+    const fx::Box *o = at("cvo|" + id), *body = at("wbody|" + win), *view = at("wview|" + win);
+    if (wi == windows.end() || !o || !body || !view)
+      return false; // not laid out yet, or not in a window: the authored size
+    const Win &w = wi->second;
+    if ((opt.hosted || w.maximized || w.h > 0) && w.content_h > 0) {
+      const int top = o->y_min - body->y_min;
+      const int below = (body->y_min + w.content_h - 1) - o->y_max;
+      const int room = (view->y_max - view->y_min + 1) - top - std::max(0, below);
+      rows = std::max(1, static_cast<int>(std::floor(room * std::min(share, 1.0))));
+    }
+    if (!(opt.hosted || w.maximized || w.w > 0))
+      return false;
+    ask = std::max(1, std::min(cols, view->x_max - o->x_min + 1));
+    cols = std::max(1, std::min(o->x_max, view->x_max) - o->x_min + 1);
+    return true;
+  }
+
+  // Picture `name` as straight RGBA8, for the rasterizer: made from its RGB (over black) and alpha
+  // once each time it is published again.
+  const std::uint8_t *straight_pixels(const std::string &name, int &w, int &h) {
+    const auto it = images.find(name);
+    if (it == images.end() || it->second.rgb.empty())
+      return nullptr;
+    Picture &p = it->second;
+    w = p.rgb.width();
+    h = p.rgb.height();
+    if (p.straight_gen != p.gen) {
+      const std::size_t n = static_cast<std::size_t>(w) * h;
+      p.straight.resize(n * 4);
+      const unsigned char *c = std::as_const(p.rgb).data();
+      const unsigned char *a = p.alpha.empty() ? nullptr : std::as_const(p.alpha).data();
+      for (std::size_t i = 0; i < n; ++i) {
+        const unsigned k = a ? a[i] : 255u;
+        for (int j = 0; j < 3; ++j)
+          p.straight[4 * i + j] = static_cast<std::uint8_t>(
+              k == 0 ? 0u : std::min(255u, (c[3 * i + j] * 255u + k / 2) / k));
+        p.straight[4 * i + 3] = static_cast<std::uint8_t>(k);
+      }
+      p.straight_gen = p.gen;
+    }
+    return p.straight.data();
+  }
+
+  // Rasterize canvas `spec` into `cv` (its picture, its cells, its texts as cells), as `sig` says:
+  // the primitives mapped by `to_raster` into sig.rw x sig.rh px, their texts placed by `to_box`
+  // in the box's px (a column cell_px_w px, a row sig.row_px).
+  // Returns the rasterizer's warning, if it had one.
+  std::string make_canvas(CanvasPic &cv, CanvasSig sig, const CanvasSpec &spec,
+                          const CanvasAffine &to_box, const CanvasAffine &to_raster) {
+    ++canvas_rasters;
+    const int cols = sig.cols, rows = sig.rows, rw = sig.rw, rh = sig.rh;
+    const bool px = pixel_mode(sig.mode);
+    std::vector<CanvasPrim> prims;
+    if (spec.prims)
+      prims = canvas_prims_in_box(*spec.prims, to_raster);
+    // The background (§10.2): its colour under everything, its picture as the first primitive.
+    CanvasColor under{0.0f, 0.0f, 0.0f, 0.0f};
+    if (sig.has_bg && sig.bg_fill)
+      under = CanvasColor{sig.fill[0], sig.fill[1], sig.fill[2], sig.bg_opacity};
+    if (!sig.bg_image.empty()) {
+      CanvasImage im;
+      im.image = "\x1F" + sig.bg_image; // a published name, not a shape's src
+      const float q[8] = {0.0f, 0.0f, float(rw), 0.0f, float(rw), float(rh), 0.0f, float(rh)};
+      std::copy(q, q + 8, im.quad);
+      im.opacity = sig.bg_opacity;
+      im.fit = sig.bg_fit == ImageFit::Contain ? CanvasFit::Contain
+               : sig.bg_fit == ImageFit::Fill  ? CanvasFit::Fill
+                                               : CanvasFit::Cover;
+      CanvasPrim bp;
+      bp.what = std::move(im);
+      prims.insert(prims.begin(), std::move(bp));
+    }
+    const auto lookup = [&](const std::string &src, int &w, int &h, const std::uint8_t *&out) {
+      std::string name;
+      if (!src.empty() && src[0] == '\x1F') {
+        name = src.substr(1);
+      } else {
+        const auto it = spec.pictures.find(src);
+        if (it == spec.pictures.end() || it->second.empty())
+          return false;
+        name = it->second;
+      }
+      out = straight_pixels(name, w, h);
+      return out != nullptr;
+    };
+    // A frame's worth of work at most: the walk runs on the UI thread.
+    std::vector<std::string> warns;
+    const std::vector<std::uint8_t> rgba =
+        rasterize_canvas(prims, rw, rh, under, lookup, &warns, std::size_t(1) << 24);
+
+    auto d = std::make_shared<CanvasDraw>();
+    d->cols = cols;
+    d->rows = rows;
+    const std::size_t ncells = static_cast<std::size_t>(cols) * rows;
+    // Each cell's pixels: their colour weighted by alpha, alpha summed, the most opaque.
+    std::vector<float> sum(ncells * 3, 0.0f), wsum(ncells, 0.0f);
+    std::vector<unsigned char> most(ncells, 0);
+    std::vector<int> col_of(static_cast<std::size_t>(rw));
+    for (int x = 0; x < rw; ++x)
+      col_of[static_cast<std::size_t>(x)] = std::min(cols - 1, x * cols / rw);
+    for (int y = 0; y < rh; ++y) {
+      const std::size_t row = static_cast<std::size_t>(std::min(rows - 1, y * rows / rh)) * cols;
+      const std::uint8_t *p = rgba.data() + static_cast<std::size_t>(y) * rw * 4;
+      for (int x = 0; x < rw; ++x, p += 4) {
+        if (p[3] == 0)
+          continue;
+        const std::size_t i = row + col_of[static_cast<std::size_t>(x)];
+        const float a = p[3] / 255.0f;
+        sum[3 * i] += p[0] * a;
+        sum[3 * i + 1] += p[1] * a;
+        sum[3 * i + 2] += p[2] * a;
+        wsum[i] += a;
+        most[i] = std::max(most[i], p[3]);
+      }
+    }
+    // A pixel at least a quarter opaque is drawn, in its own colour: a terminal has no colour to
+    // blend a translucent one with.
+    constexpr unsigned char kSolid = 64;
+    std::vector<unsigned char> drawn(ncells, 0);
+    if (px) {
+      d->clear.assign(ncells, 1);
+      for (std::size_t i = 0; i < ncells; ++i) {
+        d->clear[i] = most[i] >= kSolid ? 0 : 1;
+        drawn[i] = d->clear[i] ? 0 : 1;
+      }
+      // The picture the pixel modes send: RGB over black. A new gen only when its pixels moved,
+      // so an equal picture is neither sent again (Kitty) nor encoded again (Sixel).
+      cvc::image rgb(rw, rh, cvc::image::pixel_format::RGB, cvc::image::data_type::u8);
+      unsigned char *o = rgb.data();
+      const std::size_t n = static_cast<std::size_t>(rw) * rh;
+      for (std::size_t k = 0; k < n; ++k) {
+        const unsigned a = rgba[4 * k + 3];
+        for (int j = 0; j < 3; ++j)
+          o[3 * k + j] = static_cast<unsigned char>((rgba[4 * k + j] * a + 127u) / 255u);
+      }
+      const std::uint64_t h =
+          hash_pixels(std::as_const(rgb).data(), rw, rh, rgb.row_stride_bytes());
+      if (h != cv.hash || cv.pic.rgb.width() != rw || cv.pic.rgb.height() != rh) {
+        cv.pic.rgb = rgb;
+        cv.pic.gen = ++image_gen;
+        cv.hash = h;
+      }
+    } else {
+      d->half.resize(ncells);
+      cv.pic = Picture{};
+      cv.hash = 0;
+      const auto pixel = [&](int c, int y) {
+        const int x = std::min(rw - 1, c * rw / cols);
+        return rgba.data() + (static_cast<std::size_t>(std::min(rh - 1, y)) * rw + x) * 4;
+      };
+      for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) {
+          const std::uint8_t *top = pixel(c, (2 * r) * rh / (2 * rows));
+          const std::uint8_t *bot = pixel(c, (2 * r + 1) * rh / (2 * rows));
+          const bool t = top[3] >= kSolid, b = bot[3] >= kSolid;
+          if (!t && !b)
+            continue;
+          const std::size_t i = static_cast<std::size_t>(r) * cols + c;
+          CanvasDraw::Half &h = d->half[i];
+          drawn[i] = 1;
+          const std::uint8_t *f = t ? top : bot;
+          h.glyph = t ? "\xe2\x96\x80" : "\xe2\x96\x84"; // ▀ ▄
+          h.fg = fx::Color::RGB(f[0], f[1], f[2]);
+          h.bg = t && b ? fx::Color::RGB(bot[0], bot[1], bot[2]) : fx::Color::Default;
+        }
+    }
+    canvas_text_cells(*d, spec, to_box, sig.row_px, drawn, sum, wsum);
+    cv.draw = std::move(d);
+    cv.sig = std::move(sig);
+    return warns.empty() ? std::string() : warns.front();
+  }
+
+  // A canvas's texts (CanvasText) as cells over its picture, upright, as the core laid them out in
+  // the box's px: a piece's column from its left edge, each line on the row its middle falls in
+  // (the next free one, where two lines would share a row). A cell the picture drew in takes its
+  // colour there as background; a text in the default colour (text_rgb) takes the terminal's own,
+  // or black or white over the picture.
+  void canvas_text_cells(CanvasDraw &d, const CanvasSpec &spec, const CanvasAffine &to_box,
+                         float row_px, const std::vector<unsigned char> &drawn,
+                         const std::vector<float> &sum, const std::vector<float> &wsum) const {
+    d.text_at.assign(static_cast<std::size_t>(d.cols) * d.rows, -1);
+    if (!spec.prims)
+      return;
+    const float cpw = static_cast<float>(opt.cell_px_w);
+    for (const CanvasPrim &p : *spec.prims) {
+      const auto *t = std::get_if<CanvasText>(&p.what);
+      if (!t || t->pieces.empty())
+        continue;
+      double ax = 0, ay = 0;
+      to_box.apply(t->x, t->y, ax, ay);
+      const double left = ax + t->box_x, top = ay + t->box_y;
+      int row = -1, last_row = INT_MIN;
+      float line = -1e30f;
+      double middle = 0.0; // the line's middle, the box's px: where its cells are hit
+      for (const CanvasTextPiece &k : t->pieces) {
+        if (k.line_y != line) { // a new line
+          line = k.line_y;
+          middle = top + k.line_y + k.line_h / 2.0;
+          row = static_cast<int>(std::floor(middle / row_px));
+          if (row <= last_row)
+            row = last_row + 1;
+          last_row = row;
+        }
+        if (row < 0 || row >= d.rows || ((k.rgba >> 24) & 0xFFu) == 0)
+          continue;
+        const bool fallback = (k.rgba & 0xFFFFFFu) == kCanvasDefaultText;
+        const bool code = (k.style & text_style::code) != 0;
+        int col = static_cast<int>(std::lround((left + k.x) / cpw));
+        const int col0 = col; // the piece's first cell: a cell's hit is its share of the piece
+        std::size_t prev = SIZE_MAX; // the text cell the last cluster went in
+        for (std::size_t i = 0; i < k.text.size();) {
+          const std::size_t j = cvc::text::next_grapheme(k.text, i);
+          std::string g = k.text.substr(i, j - i);
+          i = j;
+          if (g == "\t")
+            g = " ";
+          const int gw = cvc::text::grapheme_width(g);
+          if (gw <= 0) { // a lone mark: with the cluster before it; a control: nothing
+            if (prev != SIZE_MAX && cvc::text::joins_previous(g)) {
+              std::string &pg = d.texts[prev].glyph;
+              if ((fx::string_width(pg + g) == 2) == (fx::string_width(pg) == 2))
+                pg += g;
+            }
+            continue;
+          }
+          if (col < 0 || col + gw > d.cols) {
+            col += gw;
+            prev = SIZE_MAX;
+            continue;
+          }
+          const std::vector<std::string> cells = ftxui_cells(g, gw);
+          for (int c = 0; c < gw; ++c) {
+            CanvasDraw::Text cell;
+            cell.col = col + c;
+            cell.row = row;
+            cell.glyph = cells[static_cast<std::size_t>(c)];
+            cell.style = k.style;
+            cell.link = k.link >= 0;
+            cell.hit_x = static_cast<float>(left + k.x + (cell.col - col0 + 0.5) * cpw);
+            cell.hit_y = static_cast<float>(middle);
+            const std::size_t at = static_cast<std::size_t>(row) * d.cols + cell.col;
+            cell.has_bg = drawn[at] != 0 && wsum[at] > 0.0f;
+            unsigned char bg[3] = {0, 0, 0};
+            if (cell.has_bg) {
+              for (int q = 0; q < 3; ++q)
+                bg[q] = static_cast<unsigned char>(
+                    std::clamp(sum[3 * at + q] / wsum[at], 0.0f, 255.0f));
+              cell.bg = fx::Color::RGB(bg[0], bg[1], bg[2]);
+            }
+            // Code is on its own dark grey, whatever is under it: white there.
+            if (!fallback)
+              cell.fg = fx::Color::RGB(k.rgba & 0xFF, (k.rgba >> 8) & 0xFF, (k.rgba >> 16) & 0xFF);
+            else if (code)
+              cell.fg = fx::Color::White;
+            else if (cell.has_bg)
+              cell.fg =
+                  (bg[0] * 3 + bg[1] * 6 + bg[2]) / 10 > 140 ? fx::Color::Black : fx::Color::White;
+            cell.own_fg = !fallback || code || cell.has_bg;
+            if (c == 0)
+              prev = d.texts.size();
+            d.text_at[at] = static_cast<int>(d.texts.size());
+            d.texts.push_back(std::move(cell));
+          }
+          col += gw;
+        }
+      }
+    }
   }
 
   // The bytes that bring the terminal up to date with the frame last drawn (take_graphics).
@@ -3023,6 +3483,8 @@ Capabilities FtxuiBackend::capabilities() const {
 
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
+  if (!m.feeding)
+    m.drawn_mono = fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1 ? 1 : 0;
   m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
   m.stack.clear();
   m.stack.emplace_back(); // the root list
@@ -3095,6 +3557,9 @@ void FtxuiBackend::end_frame() {
   m.gfx_walk.clear();
   m.settle();
   ++m.walks;
+  if ((m.walks & 63) == 0) // CV3 canvases no longer drawn
+    for (auto it = m.canvases.begin(); it != m.canvases.end();)
+      it = m.walks - it->second.used > 300 ? m.canvases.erase(it) : std::next(it);
 }
 
 // ---- menus
@@ -5603,6 +6068,154 @@ HeatmapEvent FtxuiBackend::heatmap(const char *label, const HeatmapSpec &spec) {
   return ev;
 }
 
+// ---- canvas (CV3)
+// ------------------------------------------------------------------------------------
+
+// The canvas as a picture of its box's cells, rasterized by the core's coverage rasterizer when
+// what it shows changed: half-blocks, or Kitty / Sixel / iTerm2 pixels; its texts as cells over
+// it. The box's px: a column cell_px_w, a row canvas_row_px. A mono terminal, or `terminal: text`,
+// keeps the text form.
+CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
+  Impl &m = *m_;
+  if (spec.terminal == CanvasTerminal::Text || image_mode() == ImageMode::Mono)
+    return Backend::canvas(label, spec);
+  const std::string id = m.uid(std::string("cv|") + (label ? label : ""));
+  const float cpw = static_cast<float>(m.opt.cell_px_w), rpx = m.canvas_row_px();
+  int cols = std::max(1, static_cast<int>(std::lround(spec.w / cpw)));
+  int rows = std::max(1, static_cast<int>(std::lround(spec.h / rpx)));
+  int ask = cols; // the width it asks the layout for (canvas_fill)
+  const bool across = spec.fill > 0.0 && m.canvas_fill(id, spec.fill, cols, rows, ask);
+  // No terminal is wider or taller: a larger box keeps its view, drawn smaller. Sixel's picture is
+  // sent at the cells' own px, so its cells stay within the rasterizer's side.
+  const ImageMode md = m.mode();
+  int max_cols = kCanvasMaxCells, max_rows = kCanvasMaxCells;
+  if (md == ImageMode::Sixel) {
+    max_cols = std::min(max_cols, std::max(1, canvas_raster_side / m.cell_w()));
+    max_rows = std::min(max_rows, std::max(1, canvas_raster_side / m.cell_h()));
+  }
+  cols = std::min(cols, max_cols);
+  rows = std::min(rows, max_rows);
+  // The width it asks the layout for: while fill: sets its width from the room the layout gave
+  // it, size:'s cut at the view's edge, so that room is never last frame's width fed back.
+  const int min_cols = across ? std::min(ask, max_cols) : cols;
+  const float box_w = static_cast<float>(cols) * cpw, box_h = static_cast<float>(rows) * rpx;
+  int rw = 0, rh = 0;
+  m.raster_size(cols, rows, md, rw, rh);
+  if (rw > canvas_raster_side || rh > canvas_raster_side) { // the rasterizer's largest, aspect kept
+    const double k = std::min(double(canvas_raster_side) / rw, double(canvas_raster_side) / rh);
+    rw = std::clamp(static_cast<int>(rw * k), 1, canvas_raster_side);
+    rh = std::clamp(static_cast<int>(rh * k), 1, canvas_raster_side);
+  }
+  // Canvas units to the box's px, and on to the raster's.
+  const CanvasAffine to_box = spec.map_for(box_w, box_h);
+  const double sx = rw / static_cast<double>(box_w), sy = rh / static_cast<double>(box_h);
+  const CanvasAffine to_raster{to_box.a * sx, to_box.b * sy, to_box.c * sx,
+                               to_box.d * sy, to_box.e * sx, to_box.f * sy};
+
+  // What it shows: drawn again only when that changed, and only in a walk that is drawn.
+  Impl::CanvasSig sig;
+  sig.revision = spec.revision;
+  const double map[6] = {to_raster.a, to_raster.b, to_raster.c,
+                         to_raster.d, to_raster.e, to_raster.f};
+  std::copy(map, map + 6, sig.map);
+  sig.rw = rw;
+  sig.rh = rh;
+  sig.cols = cols;
+  sig.rows = rows;
+  sig.mode = md;
+  sig.row_px = rpx;
+  for (const auto &[src, name] : spec.pictures) {
+    const auto it = name.empty() ? m.images.end() : m.images.find(name);
+    sig.pictures.emplace_back(src + '\x1F' + name, it == m.images.end() ? -1L : it->second.gen);
+  }
+  std::sort(sig.pictures.begin(), sig.pictures.end());
+  if (spec.has_background) {
+    const Backdrop &bd = spec.background;
+    sig.has_bg = true;
+    sig.bg_fill = bd.has_fill;
+    std::copy(bd.fill, bd.fill + 3, sig.fill);
+    sig.bg_opacity = bd.opacity;
+    sig.bg_fit = bd.fit;
+    if (!bd.image.empty() && bd.terminal != BackdropTerminal::Off) {
+      sig.bg_image = bd.image;
+      const auto it = m.images.find(bd.image);
+      sig.bg_gen = it == m.images.end() ? -1L : it->second.gen;
+    }
+  }
+  Impl::CanvasPic &cv = m.canvases[id];
+  cv.used = m.walks;
+  CanvasEvent ev;
+  if (!cv.draw || (!(cv.sig == sig) && !m.feeding))
+    ev.warning = m.make_canvas(cv, std::move(sig), spec, to_box, to_raster);
+  ev.box_w = box_w;
+  ev.box_h = box_h;
+
+  // The pointer, in the box's px from its top left (a cell's middle, or on a text's cell the middle
+  // of the line drawn there, which may be shorter than a row): over its cells, a press on them (a
+  // click, and the start of a drag), the drag while the button stays down (even out of the box),
+  // the release. A context menu opened on it counts as over it, where it opened. The leaf's box
+  // takes its label and the width its container gives it: a press there is not on the canvas.
+  const fx::Box &shown = m.boxes["cvp|" + id];  // what shows (a scrolled window cuts it)
+  const fx::Box &origin = m.boxes["cvo|" + id]; // where it is laid out
+  if (!m.is_disabled()) {
+    const int cx = m.ptr_x - origin.x_min, cy = m.ptr_y - origin.y_min;
+    const bool in_cells = cx >= 0 && cy >= 0 && cx < cv.draw->cols && cy < cv.draw->rows &&
+                          inside(shown, m.ptr_x, m.ptr_y);
+    ev.x = (static_cast<float>(cx) + 0.5f) * cpw;
+    ev.y = (static_cast<float>(cy) + 0.5f) * rpx;
+    if (in_cells) {
+      const std::vector<int> &at = cv.draw->text_at;
+      const std::size_t i = static_cast<std::size_t>(cy) * cv.draw->cols + cx;
+      if (i < at.size() && at[i] >= 0) {
+        const CanvasDraw::Text &t = cv.draw->texts[static_cast<std::size_t>(at[i])];
+        ev.x = t.hit_x;
+        ev.y = t.hit_y;
+      }
+    }
+    const bool on = m.hovered == id || m.press_id == id || m.active == id || m.menu_asked_on(id);
+    ev.hovered = on && in_cells;
+    if (m.press_id == id) { // a gesture: a press on its cells, until the release
+      cv.gesture = in_cells;
+      ev.clicked = cv.gesture;
+      ev.drag_started = cv.gesture;
+    }
+    if ((m.active == id || m.press_id == id || m.release_id == id) && cv.gesture) {
+      ev.button = 1;
+      ev.dx = static_cast<float>(m.ptr_x - m.press_x) * cpw;
+      ev.dy = static_cast<float>(m.ptr_y - m.press_y) * rpx;
+      ev.dragging = m.moved && m.active == id;
+      ev.drag_ended = m.release_id == id;
+    }
+  }
+
+  // The picture as made (an event's walk may keep an older one): small Kitty tiles, so a sprite
+  // that moved sends only the tiles it touched.
+  std::shared_ptr<PixelGfx> g;
+  if (Impl::pixel_mode(cv.sig.mode))
+    g = m.pixel_image(id, cv.pic, cv.pic.px, cv.sig.cols, cv.sig.rows, cv.sig.mode, false, 16);
+  fx::Element pic = std::make_shared<CanvasNode>(cv.draw, std::move(g), min_cols) |
+                    fx::reflect(m.boxes["cvp|" + id]) | layout_box(m.boxes["cvo|" + id]);
+  if (label && *label)
+    pic = fx::vbox({fx::text(label), std::move(pic)});
+  m.leaf(id, false, std::move(pic));
+  return ev;
+}
+
+// A text's width in a terminal: its cells (rich_cells), cell_px_w px each, whatever its size; a
+// line is a canvas row.
+std::array<float, 2> FtxuiBackend::measure_text(const std::string &text, float) const {
+  return {rich_cells(text, 0u) * static_cast<float>(m_->opt.cell_px_w), m_->canvas_row_px()};
+}
+
+// So that a line at the default line height (1.2) is one row.
+float FtxuiBackend::canvas_text_size() const { return m_->canvas_row_px() / 1.2f; }
+
+void FtxuiBackend::text_rgb(float rgb[3]) const {
+  rgb[0] = rgb[1] = rgb[2] = 254.0f / 255.0f; // kCanvasDefaultText: the terminal's own colour
+}
+
+std::uint64_t FtxuiBackend::canvas_rasters() const { return m_->canvas_rasters; }
+
 // ---- images
 // --------------------------------------------------------------------------------------
 
@@ -5639,6 +6252,7 @@ void FtxuiBackend::set_image(const std::string &name, const cvc::image &img) {
   }
   p.scaled = cvc::image();
   p.scaled_alpha = cvc::image();
+  p.straight.clear(); // CV3 made again when a canvas draws it
   p.gen = ++m_->image_gen;
   if (name == m_->background)
     m_->background_scaled = cvc::image(); // a new frame for the backdrop: resample it next draw
@@ -5700,8 +6314,10 @@ FtxuiBackend::Options::ImageColor FtxuiBackend::image_mode() const {
   const ImageMode md = m_->mode();
   if (md != ImageMode::Auto)
     return md;
-  return fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1 ? ImageMode::Mono
-                                                                       : ImageMode::Color;
+  const bool mono = m_->feeding && m_->drawn_mono >= 0
+                        ? m_->drawn_mono == 1
+                        : fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1;
+  return mono ? ImageMode::Mono : ImageMode::Color;
 }
 
 int FtxuiBackend::cell_pixel_width() const { return m_->cell_w(); }
@@ -5945,7 +6561,10 @@ bool FtxuiBackend::feed(Runtime &rt, const TermEvent &ev) {
   m.ev_live = ev.kind != TermEvent::Kind::Mouse;
   m.consumed = false;
   m.route(ev);
-  rt.render(); // the walk in which the target widget reports its edit
+  {
+    const Impl::Feeding feeding(m);
+    rt.render(); // the walk in which the target widget reports its edit
+  }
   // The wheel no text_view took scrolls the window it was over, where its body overflows.
   if (m.wheel_turned) {
     if (!m.wheel_taken && m.scroll_window(m.wheel_win, m.wheel_dir))
@@ -6156,14 +6775,20 @@ void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
   m.ev_live = false;
   m.consumed = false;
   m.press_id = item_id; // the walk's activated() takes it as a press
-  rt.render();
+  {
+    const Impl::Feeding feeding(m);
+    rt.render();
+  }
   m.end_event();
 }
 
 void FtxuiBackend::close_window(Runtime &rt, const std::string &id) {
   Impl &m = *m_;
   m.close_win = id;
-  rt.render();
+  {
+    const Impl::Feeding feeding(m);
+    rt.render();
+  }
   m.end_event();
 }
 
@@ -6435,6 +7060,7 @@ FtxuiBackend::run_loop(Runtime &rt, const RunOptions &opts, const std::function<
   const auto period = std::chrono::milliseconds(1000 / std::max(1, opts.fps));
   const bool bitmaps = m.mode() == ImageMode::Sixel || m.mode() == ImageMode::Iterm;
   while (!loop.HasQuitted()) {
+    const clock::time_point frame_start = clock::now();
     // A repaint goes out between synchronized-output marks, so a terminal that has them shows it
     // whole. Sixel / iTerm2 bitmaps go inside: the repaint just covered the ones it replaces. Kitty
     // images go after: a big one would overflow the terminal's synchronized-update buffer, and a
@@ -6470,7 +7096,11 @@ FtxuiBackend::run_loop(Runtime &rt, const RunOptions &opts, const std::function<
     if (loop.HasQuitted())
       break;
     screen.PostEvent(fx::Event::Custom); // redraw, so state changed off the UI shows
-    wait_frame(period);
+    // What is left of the frame's period: a frame that took long (a canvas drawn again) still
+    // comes at the rate asked for. At least a millisecond: the browser needs the turn (wait_frame).
+    const auto spent =
+        std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - frame_start);
+    wait_frame(std::max(std::chrono::milliseconds(1), period - spent));
   }
   if (!loop.HasQuitted())
     loop.RunOnce(); // let a pending Exit() take effect before the terminal is restored
@@ -6614,6 +7244,15 @@ void FtxuiBackend::text_value_colored(const char *, const std::string &, const f
 void FtxuiBackend::begin_text_color(const float[3]) {}
 void FtxuiBackend::end_text_color() {}
 HeatmapEvent FtxuiBackend::heatmap(const char *, const HeatmapSpec &) { return {}; }
+CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
+  return Backend::canvas(label, spec);
+}
+std::array<float, 2> FtxuiBackend::measure_text(const std::string &text, float size_px) const {
+  return Backend::measure_text(text, size_px);
+}
+float FtxuiBackend::canvas_text_size() const { return Backend::canvas_text_size(); }
+void FtxuiBackend::text_rgb(float rgb[3]) const { Backend::text_rgb(rgb); }
+std::uint64_t FtxuiBackend::canvas_rasters() const { return 0; }
 bool FtxuiBackend::table_header(const std::string &, int, bool) { return false; }
 TableRowEvent FtxuiBackend::begin_table_row(const char *, int, const TableRowOptions &) {
   return {};

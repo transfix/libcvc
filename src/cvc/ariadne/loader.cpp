@@ -35,6 +35,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
 #include <cvc/state/state_exec/types.h>
@@ -7122,6 +7123,49 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
       ctx.warn("ari: channels entry declares a channel with no name — ignored");
       continue;
     }
+    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns, and the
+    // entry's whole policy is left out (a good half alone would be a policy the author didn't
+    // write); the channel is still declared, with none.
+    if (e.IsMap()) {
+      bool bad = false;
+      if (const YAML::Node cap = e["capacity"]; cap && cap.IsScalar()) {
+        std::size_t n = 0;
+        bool bytes = false;
+        std::string why;
+        if (cvc::state_exec::parse_channel_capacity(cap.Scalar(), n, bytes, why)) {
+          d.capacity = n;
+          d.capacity_bytes = bytes;
+        } else {
+          ctx.warn("ari: channels: '" + d.name + "' capacity '" + cap.Scalar() + "' " + why +
+                   " — the channel's capacity and full are ignored");
+          bad = true;
+        }
+      } else if (cap) {
+        ctx.warn("ari: channels: '" + d.name +
+                 "' capacity is not a number — the channel's capacity and full are ignored");
+        bad = true;
+      }
+      if (const YAML::Node full = e["full"]; full && full.IsScalar()) {
+        if (cvc::state_exec::parse_channel_full(full.Scalar())) {
+          d.full = full.Scalar();
+        } else {
+          ctx.warn("ari: channels: '" + d.name + "' full '" + full.Scalar() +
+                   "' is not one of drop, refuse, wait — the channel's capacity and full are "
+                   "ignored");
+          bad = true;
+        }
+      } else if (full) {
+        ctx.warn("ari: channels: '" + d.name +
+                 "' full is not drop, refuse or wait — the channel's capacity and full are "
+                 "ignored");
+        bad = true;
+      }
+      if (bad) {
+        d.capacity = 0;
+        d.capacity_bytes = false;
+        d.full.clear();
+      }
+    }
     if (std::any_of(out.begin(), out.end(),
                     [&](const ChannelDecl &x) { return x.name == d.name; })) {
       ctx.warn("ari: channels declares '" + d.name + "' more than once — later entry ignored");
@@ -7510,7 +7554,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
     const std::vector<value_t> &lst = **lp;
     if (!lst.empty()) {
       if (const auto *head = std::get_if<symbol>(&lst[0].v)) {
-        if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending") &&
+        if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+             head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
           if (const auto *s = std::get_if<std::string>(&lst[1].v))
             out.push_back(*s);

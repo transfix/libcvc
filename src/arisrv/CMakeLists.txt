@@ -153,6 +153,26 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@--bind-writes@@off@@${_srv_listen}"
                    -DSTATUS=2 "-DEXPECT1=publishes namespaces, which needs bound writes"
                    -P "${_srv_tests}/run_arisrv.cmake")
+  # The server document's network (--net-allow, --net-policy): off unless given, the allowlist's
+  # origins only when given, and an error without a --doc or with an origin that does not parse.
+  add_test(NAME arisrv_net_allow_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@--net-allow@@https://cvcpkg.org@@${_srv_listen}"
+                   -DSTATUS=5 "-DEXPECT1=asked to stop \\(quit 5\\)"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_off_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@${_srv_listen}" -DSTATUS=6
+                   "-DEXPECT1=asked to stop \\(quit 6\\)" -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_allow_needs_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--net-allow@@https://cvcpkg.org@@${_srv_listen}" -DSTATUS=2
+                   "-DEXPECT1=--net-allow and --net-policy are the --doc's network"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_allow_bad_origin
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@--net-allow@@ftp://cvcpkg.org@@${_srv_listen}"
+                   -DSTATUS=2 "-DEXPECT1=arisrv: --net-allow: " -P "${_srv_tests}/run_arisrv.cmake")
   # Clients' guests (client_guests:, G4) need the WebAssembly engine, which only arisrvx carries.
   add_test(NAME arisrv_doc_client_guests_need_arisrvx
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
@@ -214,7 +234,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set_tests_properties(arisrv_doc_echo arisrv_doc_quit_code arisrv_doc_publish_conf
                        arisrv_doc_needs_bound_writes arisrv_world_from_doc arisrv_world_doc_and_scene
                        arisrv_set_after_world arisrv_rules_from_doc arisrv_rules_flags_override
-                       arisrv_rules_unknown_kernel PROPERTIES
+                       arisrv_rules_unknown_kernel arisrv_net_allow_doc arisrv_net_off_doc
+                       arisrv_net_allow_needs_doc arisrv_net_allow_bad_origin PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 90)
   # A host that is not the relay ignores a server: block, and says so; a document that requires
   # the relay does not run there, and the error says where it does.
