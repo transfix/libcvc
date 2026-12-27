@@ -25,6 +25,10 @@ the spec past line 5305 (spec 6126-6127 is master's 6155-6156), in the guide pas
 ARIADNE_CANVAS.md past line 990. Its own (cv6) citations are at 3667be5c4, #2086's head that day,
 which writes a front application's picture status (8.5); the rest's stay at c6e784bc0.*
 
+*Settled 2026-12-26: Joe took the recommended answer, (a), for every one of Q1 to Q15 ("Start
+CV10, take all (a)") and said to start, so BK1 and BK2 may begin. BK0's exit item, clearing the
+name, is done and recorded under BK0.*
+
 ## 1. Why
 
 Joe asked for the canvas plan's example game to be a multiplayer one (2026-12-25):
@@ -188,8 +192,8 @@ ball with a dark rim on a dark field.
 The title appears only in the example's `meta.name`, its file and directory names
 (`canvas_tierwall.ari`, `tierwall/`, `tierwall_server.ari`, `tierwall_sandboxed.ari`,
 `arigl_web_tierwall.mjs`) and its gallery and catalog entries. Ids and state paths are `arena_*`
-and `arena.*`, so a rename touches only BK4's and BK5's files. The name has been checked by web
-search only (Q1); BK0 clears it.
+and `arena.*`, so a rename touches only BK4's and BK5's files. BK0 cleared the name on 2026-12-26
+(section 15, BK0).
 
 ### 3.2 The field
 
@@ -1590,6 +1594,10 @@ BK0 amends `docs/roadmap/ARIADNE_CANVAS.md`:
 Each has a recommendation, (a), and the design above is written to it, except Q16, which Joe has
 decided and which is recorded with his answer.
 
+*Settled 2026-12-26: Joe took (a) for every one of Q1 to Q15. Q15 stays conditional: it applies
+only if BK3b's test 9 finds that a sandboxed child cannot host the arena, and then BK3b grows to
+give the child what it lacks.*
+
 - **Q1. The name.** One web search a name, on 2026-12-25, dropped three: *Bulwark*, the winning
   draft's title, which a published game already carries; *Lanekeep*, another draft's, which a
   published game's title nearly matches; and *Linehold*, which a game listing carries. The
@@ -1680,13 +1688,27 @@ needs BK5. Every phase that adds state proves it with two
 `cvc::app`s, in both orders and on threads (canvas 693-699), and passes the allowlist ratchet
 (`ci.yml:225-238`). Every `.ari` added passes `ariadne_fmt_test`. The spec's and schema's entries
 move in with the code that reads them (canvas 8). No phase starts until Joe settles the questions
-it rests on (section 14), and BK1 starts only when Joe says to.
+it rests on (section 14), and BK1 starts only when Joe says to. Joe settled Q1 to Q15 and said to
+start on 2026-12-26.
 
 **BK0, this design** (docs only). `docs/roadmap/ARIADNE_CANVAS_CV10.md` and section 12's
 amendments to the canvas plan; a line in WORLDS §18 pointing at section 6. Exit item: **the name
 cleared.** The chosen name is searched in the main game stores and in trademark registers, and the
 results are recorded in the PR; a clash sends Q1 back to Joe. A docs PR, merged once llm-gate
 passes.
+
+*Done 2026-12-26 for **Tierwall**.*
+- *No registered mark:* the USPTO's trademark search (live and dead marks) and WIPO's Global Brand
+  Database (78.4 million records from 90 offices, the EUIPO's and the UK's among them) hold no mark
+  containing the word.
+- *No game:* Steam, itch.io and Google Play list no game or app of that name, and a web search
+  found none. Apple's App Store has no public search and was covered only by the web search.
+- *Searches checked:* each search was first run with a word that has many hits: "breakout" found
+  197 USPTO marks, 532 in WIPO's database and 50 Steam games.
+- *Two unregistered uses outside games:* tierwall.com, a subscription-billing service for software
+  companies, and a bike rack sold as TierWall. Neither is a game or a registered mark, so the name
+  is treated as clear. If Joe wants one of Q1's other names, the rename touches only BK4's and
+  BK5's files (3.1).
 
 **BK1, the kernel** (GL-free; no host). `inc/cvc/ariadne/arena.h`,
 `src/cvc/ariadne/arena_step.cpp`, `arena_levels.cpp`, `arena_codec.cpp`, on the exact-math list
