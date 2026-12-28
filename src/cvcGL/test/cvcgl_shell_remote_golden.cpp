@@ -212,6 +212,9 @@ int run(const fs::path &goldenDir, const fs::path &outDir) {
   tree(p + "includes.feed.tree.Feed.geometry").value("16,40,420,300");
   tree(p + "includes.orrery.tree.ariadne_scene.geometry").value("460,40,480,360");
   tree(p + "includes.orrery.tree.Orrery.geometry").value("16,440,420,200");
+  // ARIADNE_SHELL_SH17.md SH17e-6: each application in the shell's process, as SH15 checks it;
+  // SH17g runs this golden with each in a process of its own.
+  tree(p + "shell.settings.processes.own").value("0");
   const std::vector<std::string> warnings =
       rt.load((src / "cvc" / "ariadne" / "components" / "shell.ari").string());
   for (const std::string &w : warnings)

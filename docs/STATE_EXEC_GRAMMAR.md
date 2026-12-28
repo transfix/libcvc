@@ -552,6 +552,13 @@ parser, so they work in clew too, inside parentheses or not.
   `[ ]` or `{ }` before they close.
 - **Comments.** A comment inside `[ ]` or `{ }` reads as usual, but a conversion that keeps
   comments (`convert_source`, `ari fmt`) refuses it: the printer writes these on one line.
+- **Template placeholders.** An `.ari` template fills in its placeholders in the text before the
+  text is read, so `(shell-open {i})` runs as `(shell-open 3)`, and a `{i}` left unfilled is the
+  group, `i`. A converter (`convert_source`, `clew_to_sexp`, `ari fmt`) reads a `{name}` that
+  stands alone as a placeholder (`parse_options::placeholders`) and writes it back as `{name}`, so
+  converting a template keeps it. A name is a letter or `_`, then letters, digits, `_`, `-` or
+  `.`; a group with more in it (`{a + b}`, `{g x}`), or one with a token right after it, is a
+  group.
 - **The C operators.** `<<`, `>>`, `&`, `|`, `^` and `~` are names for `shift-left`,
   `shift-right`, `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for the
   special forms `and` and `or`. In parentheses they are prefix calls, as any call is:

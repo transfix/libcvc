@@ -64,6 +64,18 @@ consteval world_input_name physics_input(std::string_view pattern) {
 consteval world_input_name scene_world_input(std::string_view pattern) {
   return world_input_name(kSceneWorldInputs, pattern);
 }
+
+// ARIADNE_SPEC.md `body:` the pose a document gives a node's kinematic body: its leaves under
+// <physics>.bodies.<node>.pose, in this order (node_pose_from).
+constexpr world_input_name kNodePose[] = {
+    physics_input("bodies.{node}.pose.x"),     physics_input("bodies.{node}.pose.y"),
+    physics_input("bodies.{node}.pose.z"),     physics_input("bodies.{node}.pose.heading"),
+    physics_input("bodies.{node}.pose.pitch"), physics_input("bodies.{node}.pose.roll"),
+    physics_input("bodies.{node}.pose.t"),     physics_input("bodies.{node}.pose.matrix")};
+constexpr std::size_t kNodePoseLeaves = std::size(kNodePose);
+// m: a pose farther than this from where the body is drawn is taken at once, and pushes nothing
+// (a pose entity's default, WorldVehicles::pose_jump).
+constexpr double kNodePoseJump = 20.0;
 std::string input_key(const std::string &under, const world_input_name &in) {
   return under + cvc::state::SEPARATOR + world_input_key(in);
 }
@@ -144,6 +156,75 @@ ph::vec3 rotate(const ph::quat &q, const ph::vec3 &v) {
 }
 
 bool near_one(double s) { return std::fabs(s - 1.0) < 1e-6; }
+
+// A rotation's heading, pitch and roll (R = Rz Ry Rx, as pose_quat makes it).
+void angles_of(const ph::quat &q, entity_pose &p) {
+  const double r00 = 1.0 - 2.0 * (q.y * q.y + q.z * q.z), r10 = 2.0 * (q.x * q.y + q.w * q.z);
+  const double r20 = 2.0 * (q.x * q.z - q.w * q.y), r21 = 2.0 * (q.y * q.z + q.w * q.x);
+  const double r22 = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+  p.pitch = std::asin(std::clamp(-r20, -1.0, 1.0));
+  p.heading = std::atan2(r10, r00);
+  p.roll = std::atan2(r21, r22);
+}
+
+// A number, the whole text of it: false for anything else.
+bool pose_number(const std::string &t, double &out) {
+  if (t.empty())
+    return false;
+  char *end = nullptr;
+  const double x = std::strtod(t.c_str(), &end);
+  if (end != t.c_str() + t.size())
+    return false;
+  out = x;
+  return true;
+}
+
+// The pose a node's pose leaves say (kNodePose's order): `matrix`, 16 numbers row-major (its
+// rotation and translation; a scale in it is divided out), when it is one; else x, y and z, all
+// three needed, and the angles in rad, 0 when not given. `t` its time (s), when given. A value
+// that is not a number counts as not given. False: no pose.
+bool node_pose_from(const std::array<std::string, kNodePoseLeaves> &v, entity_pose &out) {
+  entity_pose p;
+  std::vector<double> m;
+  std::string tok;
+  bool numbers = !v[7].empty();
+  for (const char ch : v[7] + " ") {
+    if (ch == ',' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+      double x = 0.0;
+      if (!tok.empty() && !pose_number(tok, x))
+        numbers = false;
+      else if (!tok.empty())
+        m.push_back(x);
+      tok.clear();
+    } else {
+      tok += ch;
+    }
+  }
+  if (numbers && m.size() == 16) {
+    ph::vec3 t;
+    ph::quat q;
+    double s[3];
+    bool skewed = false, mirrored = false;
+    decompose(m.data(), t, q, s, skewed, mirrored);
+    p.x = t.x;
+    p.y = t.y;
+    p.z = t.z;
+    angles_of(q, p);
+  } else {
+    if (!pose_number(v[0], p.x) || !pose_number(v[1], p.y) || !pose_number(v[2], p.z))
+      return false;
+    pose_number(v[3], p.heading);
+    pose_number(v[4], p.pitch);
+    pose_number(v[5], p.roll);
+  }
+  pose_number(v[6], p.time);
+  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+      !std::isfinite(p.heading) || !std::isfinite(p.pitch) || !std::isfinite(p.roll) ||
+      std::isinf(p.time))
+    return false;
+  out = p;
+  return true;
+}
 
 // 17 significant digits, as an ostream at precision(17) writes them (%g), without the stream.
 std::string num(double v) {
@@ -671,6 +752,19 @@ struct SceneWorld::impl {
   };
   std::vector<entry> entries;
 
+  // ARIADNE_SPEC.md `body:` each node's kinematic body a document may pose: one for each such body
+  // build() made on a node whose id is a key segment, when the world has a stats key.
+  struct posed_node {
+    std::string node;
+    cvc::state_key pose; // <stats_key>.bodies.<node>.pose
+    std::string seen;    // its leaves as last read
+    pose_track track;    // the poses it was given (as its node's origin)
+    entity_pose drawn;   // its node's pose at the end of the last step
+    bool moving = false; // its body was moved over the last step (it has a velocity)
+  };
+  std::vector<posed_node> posed;
+  void pose_nodes();
+
   // A water node's one field with a wake (field::wake, C5) is set in place: it keeps its id and the
   // wake its waves under the new sea. Without a wake a node's fields are made again, as always.
   bool set_in_place(tracked &t, std::vector<std::string> *w) {
@@ -1140,7 +1234,97 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
       h = {std::min(h[0], zr[0]), std::max(h[1], zr[1])};
     }
   }
+  if (!stats_key.empty())
+    for (const SceneWorldBody &b : out->_impl->bodies)
+      if (b.desc && b.desc->motion == ph::motion_type::kinematic &&
+          cvc::state::isValidStateName(b.node)) {
+        impl::posed_node n;
+        n.node = b.node;
+        const std::string x = world_input_key(kNodePose[0], {b.node}); // bodies.<node>.pose.x
+        n.pose = cvc::state_key(app, stats_key + cvc::state::SEPARATOR + x.substr(0, x.rfind('.')));
+        out->_impl->posed.push_back(std::move(n));
+      }
   return out;
+}
+
+// Before each step: each posed node's keys (a change, from what they read last, is a new pose),
+// then its body on its way to where it is at the step's end, as a pose entity's chassis moves
+// (WorldVehicles): along the way, so it pushes what it passes; at once for a jump; and held still
+// where its last pose put it. A node out of the world (its world off) takes its keys afresh when
+// it is back.
+void SceneWorld::impl::pose_nodes() {
+  const double dt = world->config().fixed_dt;
+  const std::uint64_t now = world->tick();
+  for (posed_node &n : posed) {
+    const SceneWorldBody *b = nullptr;
+    if (!off.count(n.node))
+      for (const SceneWorldBody &x : bodies)
+        if (x.node == n.node && x.desc) {
+          b = &x;
+          break;
+        }
+    if (!b) {
+      n.track = pose_track{};
+      n.seen.clear();
+      n.moving = false;
+      continue;
+    }
+    // The body's centre in the node's frame (body_from_visual's translation, negated).
+    const ph::vec3 centre{-b->body_from_visual[3], -b->body_from_visual[7],
+                          -b->body_from_visual[11]};
+    std::array<std::string, kNodePoseLeaves> v;
+    std::string sig;
+    if (cvc::state *base = n.pose.find())
+      for (std::size_t j = 0; j < kNodePoseLeaves; ++j) {
+        const std::string_view pat = kNodePose[j].pattern();
+        if (cvc::state *leaf = base->findDescendant(std::string(pat.substr(pat.rfind('.') + 1))))
+          v[j] = leaf->value();
+        sig += v[j] + "|";
+      }
+    if (sig != n.seen) {
+      n.seen = sig;
+      entity_pose p;
+      if (node_pose_from(v, p)) {
+        if (!n.track.has_pose) { // where it is now: where the document put it, or its velocity
+          const ph::body_state s = world->state(b->id);
+          n.drawn = entity_pose{};
+          angles_of(s.rotation, n.drawn);
+          const ph::vec3 o = s.position - rotate(s.rotation, centre);
+          n.drawn.x = o.x;
+          n.drawn.y = o.y;
+          n.drawn.z = o.z;
+          n.moving = true; // stopped exactly where its first pose is, if it is there already
+        }
+        n.track.take(p, &n.drawn, now, kNodePoseJump);
+      }
+    }
+    if (!n.track.has_pose)
+      continue;
+    const entity_pose p = n.track.at(now + 1, dt);
+    const ph::quat q = pose_quat(p.heading, p.pitch, p.roll);
+    const ph::vec3 at = ph::vec3{p.x, p.y, p.z} + rotate(q, centre);
+    const double dx = p.x - n.drawn.x, dy = p.y - n.drawn.y, dz = p.z - n.drawn.z;
+    const bool still = dx == 0.0 && dy == 0.0 && dz == 0.0 && p.heading == n.drawn.heading &&
+                       p.pitch == n.drawn.pitch && p.roll == n.drawn.roll;
+    try {
+      if (still && !n.moving) {
+        // at rest where it is
+      } else if (still || std::sqrt(dx * dx + dy * dy + dz * dz) > kNodePoseJump) {
+        ph::body_state s; // there now, with no velocity
+        s.position = at;
+        s.rotation = q;
+        world->set_state(b->id, s);
+        n.moving = false;
+      } else {
+        world->move_kinematic(b->id, at, q);
+        n.moving = true;
+      }
+    } catch (const std::exception &ex) {
+      if (!deferred) // a holon's worker steps a deferred world: its warnings are not kept here
+        warn(&warnings, "ari: scene node '" + n.node + "': body: its pose: " + ex.what());
+    }
+    n.drawn = p;
+  }
 }
 
 void SceneWorld::restart(std::vector<std::string> *warnings, double quantum) {
@@ -1176,6 +1360,11 @@ void SceneWorld::restart(std::vector<std::string> *warnings) {
       continue;
     }
     d.bodies.push_back(b);
+  }
+  for (impl::posed_node &n : d.posed) { // each takes its keys afresh, from where it starts again
+    n.track = pose_track{};
+    n.seen.clear();
+    n.moving = false;
   }
   d.follower.reset(); // the next follow() anchors on the clock again
   d.last = ph::step_report{};
@@ -2314,6 +2503,8 @@ std::uint64_t SceneWorld::follow(const cvc::world_clock &clock,
     if (gust)
       sync_wind();
     d.wake_in_fronts(tick, clock.fixed_dt());
+    if (!d.posed.empty())
+      d.pose_nodes(); // the nodes' kinematic bodies on their way to the poses the document gave
     if (d.vehicles)
       d.vehicles->before_step(tick); // the navigators' tick notes the clock tick it ran on
     if (d.people)
@@ -2388,6 +2579,7 @@ struct SceneWorld::saved_state::data {
   cvc::clock_follower follower{1, 0, 0};
   double clock_offset = 0.0, field_time = 0.0;
   ph::step_report last;
+  std::vector<SceneWorld::impl::posed_node> posed; // the posed nodes' poses (their keys not kept)
 };
 
 std::uint64_t SceneWorld::saved_state::clock_tick() const {
@@ -2428,6 +2620,7 @@ SceneWorld::saved_state SceneWorld::save_state() const {
   x->clock_offset = d.clock_offset;
   x->field_time = d.world->field_time();
   x->last = d.last;
+  x->posed = d.posed;
   saved_state s;
   s.d_ = std::move(x);
   return s;
@@ -2447,11 +2640,24 @@ void SceneWorld::restore_state(const saved_state &s) {
   if (d.follower->period() != x.follower.period() || d.follower->phase() != x.follower.phase())
     throw std::runtime_error("SceneWorld::restore_state: the saved world follows its clock "
                              "with another period or phase");
+  if (x.posed.size() != d.posed.size() ||
+      !std::equal(
+          x.posed.begin(), x.posed.end(), d.posed.begin(),
+          [](const impl::posed_node &a, const impl::posed_node &b) { return a.node == b.node; }))
+    throw std::runtime_error("SceneWorld::restore_state: the saved world poses other nodes");
   if (d.vehicles)
     d.vehicles->restore_state(x.vehicles);
   else
     d.world->restore(x.physics);
   d.world->set_field_time(x.field_time);
+  for (std::size_t i = 0; i < d.posed.size(); ++i) { // each its own key, the saved poses
+    impl::posed_node &n = d.posed[i];
+    const impl::posed_node &k = x.posed[i];
+    n.seen = k.seen;
+    n.track = k.track;
+    n.drawn = k.drawn;
+    n.moving = k.moving;
+  }
   d.follower = x.follower;
   d.clock_offset = x.clock_offset;
   d.last = x.last;
