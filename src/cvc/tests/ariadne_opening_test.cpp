@@ -1139,14 +1139,18 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   ASSERT_TRUE(opened()) << screen;
   draw();
   EXPECT_EQ(screen.find("Open Keys?"), std::string::npos) << "answered\n" << screen;
-  // The settings page.
+  // The settings page, tall enough for all of it (80 x 56 cells, as a user's resize leaves it), so
+  // no row scrolls out of sight or loses its last column to the scrollbar.
+  be.set_window_geometry("settings", 1, 2, 80, 56, /*user_sized=*/true);
   put(app, "ui.shell.tree.settings.open", "1");
   put(app, "ui.shell.tree.settings.raise", "1");
   draw();
   draw();
-  for (const char *want : {"Opening documents", "Any file or link", "Only catalog applications",
-                           "Ask before opening documents from files or the network",
-                           "Refuse unsigned documents", "Trusted publishers"})
+  for (const char *want :
+       {"Opening documents", "Any file or link", "Only catalog applications",
+        "Ask before opening documents from files or the network", "Refuse unsigned documents",
+        "Trusted publishers", "Sandboxed documents", "Where this computer can isolate it",
+        "Refuse documents that would run not isolated"})
     EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
 }
 

@@ -4054,7 +4054,7 @@ data:                                    # the app loads the data
     automatic: none
     opacity: 0.6                         # cvc::volume_grid_segment_view_params' fields
     mesh: { smoothing: 8 }               # cvc::class_surface_params' fields
-  request: segment                       # one request, run once the volume is there
+  request: segment                       # one request, run once its volume, points, session are in
   objects:                               # the contour objects it starts with
     - { name: axon, color: [0.2, 0.8, 0.3], interpolation: spline, samples: 5 }
   contours: { data: traced }             # contours the app holds (item: contours), or { state }
@@ -4077,7 +4077,7 @@ seeds its key only while the key is empty:
 | `classes`, `classes.<i>.{name,color,radius,variable,timestep,points}`, `classes.current` | the point classes as rows a `list:` binds (`color` is `r,g,b`; `points` is written). Editing, adding or removing a row edits the classes; `current` is the class a click marks |
 | `pick.*`, `pointer.*` | written by slice views (a viewport's `pick:` and `pointer:`, §5.18): each new pick is a step of a gesture under `tool`, the pointer fills the probe |
 | `cursor.{i,j,k,x,y,z,value,inside}`, `selection.count`, `status`, `info.*` | published: the probe, the selection's size, what the last request or gesture did (or that it waits for a volume), the volume's dims, range, spacing and `source` (the key it is at) |
-| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane), `segment` (the Segmentation tab's run, below), `stop` (ends what runs: a segmentation, keeping the last result, and a tile); the contours': `tile`, `stop_tile`, `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours |
+| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane), `segment` (the Segmentation tab's run, below), `stop` (ends what runs: a segmentation, keeping the last result, and a tile); the contours': `tile`, `stop_tile`, `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours. A request waits, kept as written (`status` says what for), for the volume, then (all but `stop`) for the points and the session the node names: until data come in at their keys (taken or refused), or a `data:` entry's load ends without them (failed, or ready with no such output). So a document's `request: segment` runs with the seeds it names, however late their dataset lands |
 | `busy`, `stoppable`, `progress`, `phase`, `status`, `stats.work_ms`, `pid` | the job keys ([`job_keys.h`](../inc/cvc/core/job_keys.h); [VOLROVER-LIBRARY-PORTS-ROADMAP.md](roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md) §1.9), while a `segment` runs (a tile's are under `tile.*`) |
 | `segment.*`, `segment.mesh.*` | the Segmentation tab's parameters: `cvc::seeded_segmentation_params` (`t_low`, `t_high`, `gamma`, `automatic`, ...; `variable` and `timestep` written as `source.var` and `time` when a run starts), `cvc::volume_grid_segment_view_params` (`show`, `opacity`, `show_surfaces`, `surface_opacity`, `make_surfaces`, `live`) and `cvc::class_surface_params` under `mesh` (`smoothing`, `close`, ...); every field in [PORT_PARAMETERS.md](PORT_PARAMETERS.md). `t_low`'s and `t_high`'s `min` and `max` properties are the volume's range, or 0 and 255 with `normalized_thresholds` |
 | `segment.rows`, `segment.rows.<i>.{name,color,visible,voxels,triangles}`, `segment.info.*`, `segment.warnings` | the last result's classes as rows (editing `color` or `visible` recolours or hides that class's labels and surface), and what it labelled |
@@ -5759,8 +5759,9 @@ own command line's argument (§5.6, *A mounted document's own command line*): a 
 mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
-`AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
-`net` in `requires:`.
+`AriRuntime.enable_net_allow([...])` in Python). A relay's server document is no different:
+`arisrv --doc server.ari --net-allow https://cvcpkg.org` (arisrvx too) turns it on for that
+document only. A document that loads from the network lists `net` in `requires:`.
 
 **cvcpkg packages.** For a `cvcpkg://` source the host:
 1. asks the registry (`CVCPKG_URL`, else `https://cvcpkg.org`) for the package's newest
@@ -9075,9 +9076,23 @@ literal fields are the defaults for the leaves its `bind:` subtree does not hold
 opens:
 
 ```
-processes.own    1: such a document runs with a process of its own (off by default)
-processes.max    the most such processes at once (16); past it, a document is refused, naming it
+processes.own                1: such a document runs with a process of its own; 0: in the
+                             shell's; confined (the default): 1 where the platform confines the
+                             processes the shell starts, 0 elsewhere
+processes.refuse_unconfined  1: such a document that would run not isolated is refused (off by
+                             default)
+processes.max                the most such processes at once (16); past it, a document is
+                             refused, naming it
 ```
+
+The shell's Settings window shows them under *Sandboxed documents*: *Run each in a process of its
+own* (*Where this computer can isolate it*, *Always*, *Never*), *Refuse documents that would run not
+isolated*, and the limit. `confined` is a value of its own, not the platform's answer written down,
+so a platform whose confinement arrives turns it on. The earlier Settings had a checkbox here,
+which wrote its default, `0`, the first time it was drawn, so a kept `0` was nobody's choice: the
+first load with kept settings reads a kept `0` as `confined`, once, and keeps the mark
+`processes.own_migrated` beside it, so a `0` chosen after that (*Never*) stays. That only ever
+moves toward isolation. A value the host sets before the load (`--set`) is the host's.
 
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
@@ -9195,16 +9210,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
   each process it starts ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.7, SH17e): a
   token that opens no file, socket or other process, a job that holds one process and no
-  clipboard, and no code made at run time; an application whose process plays media
-  (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
-  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
-  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
-  Landlock refuses it every file. The shell checks that before the application's first byte
-  reaches the process, so entries there have no badge; a process that fails the check stops the
-  application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
-  application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  clipboard, no code made at run time and no win32k system calls, for a process that plays media
+  (`ari-sandbox-media`) as for any other. On Linux (x86-64 and aarch64) a seccomp filter lets it
+  read and write what it was given, allocate memory it cannot run, make threads and signal itself,
+  and nothing more; it starts in namespaces of its own with an empty root where the kernel makes
+  them, and otherwise Landlock refuses it every file. The shell checks that before the application's
+  first byte reaches the process, so entries there have no badge; a process that fails the check
+  stops the application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use
+  the application's memory cap beyond what it used as it started; past that it stops, *killed: out
+  of memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
@@ -9213,9 +9227,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   memory limit of its own, so the shell reads the process's memory four times a second and stops
   it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
   running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
-  Elsewhere no platform confines the process yet, so every entry with a process of its own
-  says so: from its first process, from each one it gets when opened again,
-  and, for one moved out, from its move. `own` stays off by default until then.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own says
+  so: from its first process, from each one it gets when opened again, and, for one moved out,
+  from its move. `own`'s default, `confined`, follows that: on where the platform confines the
+  process as above, off elsewhere ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
+  SH17-Q10, SH17e-6).
+- **Refused instead.** With `refuse_unconfined` on, a document that would run not isolated is
+  refused, in its entry's `error` and the feed's *Not opened* notice, saying why and naming the
+  setting (*... and the shell refuses documents that would run not isolated (its Refuse documents
+  that would run not isolated setting)*). It is refused before its process starts where this shell
+  starts none (*this shell starts no process of its own for it*) or the platform confines none
+  (*this platform does not confine the processes the shell starts*), and at its process's `Hello`
+  where that process is not confined (*its process is not confined (ari-sandbox)*): either
+  way before any of it runs. It is read when a document opens; one already running keeps running.
+  With `own` 0 a document runs in the shell's process unbadged, as chosen, and is not refused.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -10998,6 +11023,7 @@ relay:
   ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
   subscribe: [cyprov]                 # the published namespaces to mirror
   optional: true                      # runs without the relay too (default false)
+  entities: true                      # draws the room's vehicles (default false)
 ```
 
 - **With a token** (`env:NAME`, `file:PATH`), the host joins at the document's load, before its
@@ -11046,6 +11072,37 @@ relay:
   means).
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **The room's entities** (`entities: true`). A host that draws a 3D view (`arigl` in a window,
+  its offscreen `snapshot` and `test`, and `arigl-web`) draws the vehicles the relay's own
+  document runs (`arisrv --doc` with a `world:`, ARIADNE_WORLDS.md section 18.4), moving as the
+  relay drives them, without joining the room: the host is in no one's roster and has no avatar.
+  - The session marks itself a watcher of the room (its participant's `watch.entities` leaf), and
+    the relay sends it every entity's pose on the pose stream, the same stream a conference
+    client gets. It writes the leaf again on every join, so a reconnect or a relay that restarted
+    sends them again; while the link is down the vehicles are not drawn.
+  - Each is drawn as a conference client draws it: the model its look names, from this host's
+    own copy, or a box in its colour when the host has no copy. A vehicle is the node
+    `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
+    `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
+    main view only.
+  - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
+    the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
+    not). There is no area of interest for a watcher yet.
+  - Nothing is drawn beside `arigl`'s conference mode (the block is not joined there; the
+    conference draws the room), nor while a world link (`relay-open ... world: #t`) is up, which
+    draws the same vehicles in its own view; the block's view comes back when the link closes.
+    A link to the block's own room shares its replica of the room, which goes as the link closes:
+    the block's session then dials its relay again for the room (`relay: dialing again for room
+    <room>'s tree ...`), and the vehicles return after the new join.
+  - A host that draws no 3D view (`ari`, `arix`, `arigl` in a terminal) says once
+    `relay: entities: this host draws no entities` and joins as before. Only the document's own
+    block draws them: a mounted application's block with `entities:` joins and says
+    `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
+    `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
+  - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
+  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
+    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
+    cannot single them out.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -12921,9 +12978,12 @@ Measured in CI (2026-10-20):
   finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
   have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
   The 20 helices and 2 sheets are the same.
+- canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
+  They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
+  lines and dashes, and of the turned text. The shapes' insides are within 2.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
-  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features` and
+  `canvas` have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
@@ -13255,7 +13315,7 @@ tests:
   segments: |
     (set g "graphics.root.children.grid.grid.")
     (while (!= (state-get "data.ball.status") "ready") (sleep 0.02))
-    (state-set (str-concat g "request") "segment")      ; held until the volume is there
+    (state-set (str-concat g "request") "segment")      ; held until the volume and seeds are in
     (while (or (!= (state-get (str-concat g "request")) "")
                (!= (state-get (str-concat g "busy")) "0"))
       (sleep 0.02))
