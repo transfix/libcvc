@@ -590,6 +590,27 @@ TEST(MujocoRobotSettings, RefusesBadSettings) {
   EXPECT_THROW(mujoco_robot{with(s)}, cvc::physics_error);
   s.angle = -0.3; // a negative angle is fine
   EXPECT_NO_THROW(mujoco_robot{with(s)});
+  // A payload rides on a body the model has, under a name it doesn't, with a mass.
+  const auto carrying = [&](mujoco_payload p) {
+    mujoco_robot_options oo = o;
+    oo.payloads = {p};
+    return oo;
+  };
+  mujoco_payload p = g1_battery();
+  p.body = "no_such_body";
+  EXPECT_THROW(mujoco_robot{carrying(p)}, cvc::physics_error);
+  p = g1_battery();
+  p.name = "pelvis";
+  EXPECT_THROW(mujoco_robot{carrying(p)}, cvc::physics_error);
+  p = g1_battery();
+  p.mass = 0.0;
+  EXPECT_THROW(mujoco_robot{carrying(p)}, cvc::physics_error);
+  p = g1_battery();
+  p.half.y = -0.1;
+  EXPECT_THROW(mujoco_robot{carrying(p)}, cvc::physics_error);
+  p = g1_battery();
+  p.half = {}; // a point mass is fine
+  EXPECT_NO_THROW(mujoco_robot{carrying(p)});
 }
 
 // --- the walker ---------------------------------------------------------------------------------
@@ -650,7 +671,8 @@ TEST(G1Walker, DrawsWhatAG1Draws) {
     g1.step(250);
     EXPECT_EQ(g1.energy().total(), b.total());
   }
-  std::printf("g1 mass %.1f kg (the model's)\n", g1_walker(g1_on(nullptr)).robot().mass());
+  std::printf("g1 mass %.1f kg (the model's and its battery's)\n",
+              g1_walker(g1_on(nullptr)).robot().mass());
   EXPECT_NEAR(runs[0].watts, 135.0, 5.0) << "the idle draw is fitted to 135 W standing";
   EXPECT_GT(runs[1].watts, runs[0].watts + 20.0) << "marching in place costs more than standing";
   EXPECT_GT(runs[2].watts, runs[1].watts) << "walking costs more than marching";
@@ -758,6 +780,32 @@ TEST(G1Walker, WalksOffFromStandingAndStandsAgain) {
 }
 
 // mjchar's tracking grid: 10 s each, the heading-frame velocity averaged over the last 6 s.
+// The G1 weighs what Unitree gives (35 kg) with its battery in the torso (g1_battery), which the
+// Menagerie's 33.341142 kg model leaves out; a battery of 0 kg leaves the model as it is. The
+// battery rides with the torso (a body welded there) and touches nothing. The gait tests here
+// (standing, walking, the 1 m/s run, turning, pushes, height fields, random commands) all carry it.
+TEST(G1Walker, WeighsWhatAG1WithItsBatteryWeighs) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(nullptr));
+  EXPECT_NEAR(g1.robot().mass(), 35.0, 1e-9);
+  const int battery = g1.robot().body("battery"), torso = g1.robot().body("torso_link");
+  ASSERT_GE(battery, 0);
+  ASSERT_GE(torso, 0);
+  const vec3 d = g1.robot().body_position(battery) - g1.robot().body_position(torso);
+  EXPECT_NEAR(std::sqrt(dot(d, d)), std::hypot(0.03, 0.15), 1e-6) << "where g1_battery() puts it";
+  g1_walker_options bare = g1_on(nullptr);
+  bare.battery.mass = 0.0;
+  g1_walker plain(bare);
+  EXPECT_NEAR(plain.robot().mass(), 35.0 - g1_battery().mass, 1e-9);
+  EXPECT_LT(plain.robot().body("battery"), 0);
+  // It stands on it: 5 s at rest, and the pelvis where the bare model's is (the policy's stance).
+  g1.step(250);
+  plain.step(250);
+  ASSERT_FALSE(g1.fallen());
+  EXPECT_TRUE(g1.standing());
+  EXPECT_NEAR(g1.pelvis_position().z, plain.pelvis_position().z, 0.02);
+}
+
 TEST(G1Walker, TracksSteadyCommands) {
   NEED_WALKER();
   const vec3 grid[] = {{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0},  {1.0, 0.0, 0.0}, {-0.5, 0.0, 0.0},
