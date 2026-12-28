@@ -1279,6 +1279,7 @@ struct LoadOutcome {
   std::string error;
   std::string canonical;
   bool has_scene = false;
+  bool theme_document = false;                    // it is a UI theme (theme: and meta: alone)
   std::vector<TestSpec> tests;                    // the fragment's tests:
   std::map<std::string, InputScript> test_inputs; // ... and their scripts (§13)
 };
@@ -4703,6 +4704,19 @@ std::string default_mount_id(const std::string &uri) {
   return s.empty() ? "mount" : s;
 }
 
+// docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15) whether `doc` is a UI theme by its top-level keys: a
+// theme: block, and nothing beside it but meta:, x- keys and dsl:, which is no block.
+bool theme_document_keys(const YAML::Node &doc) {
+  if (!doc.IsMap() || !doc["theme"])
+    return false;
+  for (const auto &kv : doc) {
+    const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (k != "meta" && k != "theme" && k != "dsl" && k.rfind("x-", 0) != 0)
+      return false;
+  }
+  return true;
+}
+
 // §12 the fragment `load: <uri>` names, read: its URI, its canonical identity, and its YAML with
 // the mount's `args:` substituted, checked against the schema. False (with a warning) when it is
 // not mounted: no URI, not resolved, a cycle, past the depth or count caps, or YAML that does not
@@ -4766,6 +4780,8 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   drop_repeated_keys(ctx, frag, res.canonical);
   if (outcome && frag.IsMap() && (frag["scene"] || frag["scenes"]))
     outcome->has_scene = true;
+  if (outcome)
+    outcome->theme_document = theme_document_keys(frag);
   // Args substitute into the cloned fragment before parse (same single-pass rule as include:).
   std::map<std::string, std::string> args;
   const YAML::Node a = n["args"];
@@ -8404,6 +8420,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     expand_load(ctx, site, wrapper, &outcome);
     r.canonical = outcome.canonical;
     r.has_scene = outcome.has_scene;
+    r.theme_document = outcome.theme_document;
     r.tests = std::move(outcome.tests);
     r.test_inputs = std::move(outcome.test_inputs);
     r.warnings = std::move(ctx.warnings);

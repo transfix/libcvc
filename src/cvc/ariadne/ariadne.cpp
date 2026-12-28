@@ -28,9 +28,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/appearance.h> // docs/roadmap/ARIADNE_THEMES.md: the look, and installing one
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/color_value.h> // §10.2 parse_color_text
 #include <cvc/ariadne/data.h>     // ARIADNE_SHELL.md 4.3 a mount's datasets, bound as it opens
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 the runtime layer of document coverage
@@ -4311,7 +4313,18 @@ struct Runtime::Impl {
     std::chrono::steady_clock::time_point stamps_checked{};
     std::optional<UiLook> look;                 // the look last handed to the backend
     std::map<std::string, std::string> written; // each mirrored leaf's text as last written
+    std::uint64_t rev = 0;                      // counts the changes of the mirror
+    bool changed = false;                       // a leaf was written since `rev` last moved
   } appearance_;
+  // (appearance-install) runs on its program's thread: where it installs, and whether the
+  // catalogue is to be read again at the next frame.
+  struct ThemeInstalls {
+    std::mutex m;
+    std::optional<UiThemeFolders> folders; // set_ui_theme_folders; the defaults until then
+    std::atomic<bool> changed{false};
+  };
+  std::shared_ptr<ThemeInstalls> theme_installs_ = std::make_shared<ThemeInstalls>();
+  bool offer_theme(MountSlot &slot, const MountResult &r);
   void update_appearance();
   const UiThemeCatalogue &ui_catalogue();
   UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
@@ -6867,7 +6880,10 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string dflt = w.sdef.empty() ? std::string("1,1,1") : w.sdef;
     const std::string cur = read_or_seed<std::string>(app, path, dflt);
     float rgb[3] = {1.0f, 1.0f, 1.0f};
-    parse_rgb3(cur, rgb); // leaves the 1,1,1 default on a parse failure
+    // §10.2's other forms too: #rrggbb, as the look's mirror has it. rgb stays 1,1,1 when neither
+    // reads it.
+    if (!parse_rgb3(cur, rgb))
+      parse_color_text(cur, rgb);
     const ColorEdit e = w.fmt == "hex" ? b.color_hex(label, rgb) : b.color(label, rgb);
     if (!e.drawn) {
       b.text_value(label, cur); // a backend with no colour widget -> show the "r,g,b" value
@@ -6943,7 +6959,11 @@ void Runtime::Impl::emit_node(const Widget &w) {
   case Kind::Button: {
     // §5.27 a picture in place of the label, and the chosen one of a row drawn pressed in. A plain
     // button goes the way it always has.
+    // Its label may be computed, as an action menu_item:'s is.
     bool hit = false;
+    const std::string computed = is_expr(w.label) ? eval_text_or_literal(w.label) : std::string();
+    if (is_expr(w.label))
+      label = computed.c_str();
     if (w.button_icon.empty() && w.selected.empty()) {
       hit = tinted([&] { return b.button(label); });
     } else {
@@ -10077,6 +10097,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   slot.stamps = std::move(r.source_stamps);
   if (!r.ok)
     return refuse_mount(slot, r.error.empty() ? "it could not be loaded" : r.error);
+  if (offer_theme(slot, r)) // docs/roadmap/ARIADNE_THEMES.md 6
+    return;
   // 4.12 (SH14) opened by its slot's opening:: refused when unsigned and the shell refuses those,
   // or held back by the sheet, before any of its programs runs, its init: included.
   slot.sheet = MountSlot::Sheet{};
@@ -12332,6 +12354,10 @@ void Runtime::Impl::sync_settings_holes(const std::string &parent, const std::st
     }
   for (const SettingsHole &h : want) {
     try {
+      // A key the parent shares and nobody has set yet: it is there from now, so a write through
+      // the hole has somewhere to go.
+      if (h.writable)
+        tree(h.target);
       cvc::state &node = tree(resolve_bind(sub, "host.settings." + h.name));
       node.linkTo(h.target, cvc::state::link_mode::transparent);
       node.setLinkWritable(h.writable); // access.settings writes the parent's key; .read cannot
@@ -13989,11 +14015,20 @@ UiThemeRead Runtime::Impl::ui_theme_named(const std::string &want, bool from_use
   return r;
 }
 
+namespace {
+std::string fmt_scale(float v) {
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%g", static_cast<double>(v));
+  return buf;
+}
+} // namespace
+
 void Runtime::Impl::mirror_appearance(const std::string &leaf, const std::string &text) {
   const auto it = appearance_.written.find(leaf);
   if (it != appearance_.written.end() && it->second == text)
     return; // written only when it changes
   appearance_.written[leaf] = text;
+  appearance_.changed = true;
   write<std::string>(app, resolve_bind(prefix, "ariadne.appearance." + leaf), text);
 }
 
@@ -14028,6 +14063,11 @@ void Runtime::Impl::update_appearance() {
           break;
         }
     }
+  }
+  if (theme_installs_->changed.exchange(false)) { // (appearance-install) put one in
+    a.catalogue.reset();
+    a.theme_key.clear();
+    a.dirty = true;
   }
   if (!a.dirty)
     return;
@@ -14097,7 +14137,18 @@ void Runtime::Impl::update_appearance() {
   mirror_appearance("system", a.system);
   mirror_appearance("status", a.theme.ok ? "ready" : "failed");
   mirror_appearance("error", a.theme.ok ? std::string() : a.theme.error);
+  // What the user is told of the look drawn: a base that is not installed, what the contrast floor
+  // changed (4.2).
+  std::string notice;
+  for (const std::vector<std::string> *ws : {&a.theme.warnings, &look.warnings})
+    for (const std::string &w : *ws)
+      notice += (notice.empty() ? "" : "; ") + w;
+  mirror_appearance("notice", notice);
   mirror_appearance("terminal", c.terminal_theme ? "theme" : "own");
+  mirror_appearance("scale", c.scale ? fmt_scale(*c.scale) : std::string());
+  // Whether a theme can be installed here (7.3): a browser keeps no themes folder.
+  mirror_appearance("installs",
+                    (a.folders ? a.folders->user : default_ui_themes_dir()).empty() ? "no" : "yes");
   for (const auto &[leaf, text] : ui_look_mirror(look))
     mirror_appearance(leaf, text);
   for (const auto &[leaf, text] : ui_support_mirror(backend->ui_look_support()))
@@ -14117,6 +14168,40 @@ void Runtime::Impl::update_appearance() {
       gone.push_back(leaf);
   for (const std::string &leaf : gone)
     mirror_appearance(leaf, std::string());
+  // Last, so a program that sees it move reads the rest as it is now.
+  if (a.changed) {
+    a.changed = false;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.appearance.rev"),
+                       std::to_string(++a.rev));
+  }
+}
+
+// Section 6 (Q15) a theme document opened as an application is not one: it is offered for
+// installing, at ariadne.appearance.offer (its path), and its entry goes, nothing of it mounted.
+// Only the document that shows a look is offered one, and only a file on this machine: anywhere
+// else the entry is refused, saying what it is. True when `r` was a theme document.
+bool Runtime::Impl::offer_theme(MountSlot &slot, const MountResult &r) {
+  if (!r.theme_document)
+    return false;
+  if (!slot.source.url.empty()) {
+    refuse_mount(slot, "it is a theme, not an application: save the file, then install it from "
+                       "the Appearance settings");
+    return true;
+  }
+  if (!root.appearance || slot.parent_scope != prefix) {
+    refuse_mount(slot, "it is a theme, not an application");
+    return true;
+  }
+  write<std::string>(app, resolve_bind(prefix, "ariadne.appearance.offer"), r.canonical);
+  slot.wrapper.reset();
+  slot.account.reset();
+  slot.refused = "it is a theme: offered for installing";
+  try { // its entry goes, as a cancelled sheet's does; the next frame closes the slot
+    if (cvc::state *node = cvc::state::instance(app).findDescendant(slot.slot_key))
+      node->removeChild(slot.as);
+  } catch (const std::exception &) {
+  }
+  return true;
 }
 
 void Runtime::Impl::release_front(const std::string &sub) {
@@ -14747,6 +14832,51 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
                               {"name", se::value_t(info.meta.name)},
                               {"description", se::value_t(info.meta.description)},
                               {"icons", se::make_list(std::move(icons))}});
+      });
+  // docs/roadmap/ARIADNE_THEMES.md 7.3 (appearance-install SRC [REPLACE]): check the theme document
+  // SRC, a path or a (file-pick) handle, and copy it into the user's themes folder: {ok id name
+  // error exists base notes}. The outermost document's alone: an application changes the look only
+  // through what is shared with it (Q9), and never makes the shell take a file.
+  se::builtins::register_fn(
+      env, "appearance-install",
+      [on_app, own, at = theme_installs_](std::span<const se::value_t> args) -> se::value_t {
+        if (!own)
+          throw se::dsl_error("PermissionError",
+                              "appearance-install: only the outermost document installs a theme "
+                              "(docs/roadmap/ARIADNE_THEMES.md 7.3)");
+        if (args.empty() || args.size() > 2)
+          throw se::dsl_error("TypeError",
+                              "appearance-install: expected (appearance-install SRC [REPLACE])");
+        const auto *src = std::get_if<std::string>(&args[0].v);
+        if (!src)
+          throw se::dsl_error("TypeError", "appearance-install: SRC is a path or a file's handle");
+        const bool replace = args.size() > 1 && args[1].is_truthy();
+        std::string from = *src;
+        UiThemeInstall r;
+        if (const std::shared_ptr<FileSource> picked = picked_files(*on_app).find(from)) {
+          from = picked->local_path();
+          if (from.empty())
+            r.error = picked->name() + " is not a file on this machine's disk";
+        }
+        UiThemeFolders folders;
+        {
+          std::lock_guard<std::mutex> lock(at->m);
+          folders = at->folders ? *at->folders : default_ui_theme_folders();
+        }
+        if (r.error.empty())
+          r = install_ui_theme(*on_app, from, folders, replace);
+        if (r.ok)
+          at->changed.store(true);
+        std::vector<se::value_t> notes;
+        for (const std::string &n : r.notes)
+          notes.push_back(se::value_t(n));
+        return se::make_dict({{"ok", se::value_t(r.ok)},
+                              {"id", se::value_t(r.id)},
+                              {"name", se::value_t(r.name)},
+                              {"error", se::value_t(r.error)},
+                              {"exists", se::value_t(r.exists)},
+                              {"base", se::value_t(r.missing_base)},
+                              {"notes", se::make_list(std::move(notes))}});
       });
   // ARIADNE_SHELL.md 4.14 the main window:
   //   (app-request-view "main"|"window")  an application asks to take over the main window
@@ -18366,6 +18496,10 @@ void Runtime::set_appearance_override(const std::string &theme) {
   }
 }
 void Runtime::set_ui_theme_folders(UiThemeFolders folders) {
+  {
+    std::lock_guard<std::mutex> lock(m_->theme_installs_->m);
+    m_->theme_installs_->folders = folders;
+  }
   m_->appearance_.folders = std::move(folders);
   refresh_ui_themes();
 }

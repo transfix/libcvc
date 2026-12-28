@@ -482,7 +482,15 @@ Under `<prefix>.ariadne.appearance`, written by the runtime only when something 
 - `roles.<role>`: each resolved colour as `#rrggbb`, so the section, and a document that computes
   colours, can read them;
 - `honours.{colors, metrics, fonts, main_window}`: what this host does with them (5.1);
-- `contrast.<pair>`: the ratios section 9 checks, for the section's contrast lines.
+- `contrast.<pair>`: the ratios section 9 checks, for the section's contrast lines, and
+  `contrast.<pair>.under`, the ratio a pair should reach while it does not, else `""` (TH5);
+- `metrics.<name>`: each metric the look sets, `""` where the host keeps its own; `scale`, the UI
+  size chosen; `terminal`; `installs`, `yes` where a theme can be installed (7.3); `notice`, what is
+  not drawn as the theme or the user has it (a base not installed, the contrast floor) (TH5);
+- `rev`: a count, written after every other leaf when any of them changed, so a program watches one
+  key (TH5);
+- `offer`: the path of a theme document opened as an application (6), until the document takes it
+  (TH5).
 
 ### 4.4 Following the system
 
@@ -637,6 +645,26 @@ backend draws:
 The section and the *Main window* section stay separate: one is the UI's look, the other what lies
 behind it. `show: theme` is the one link between them.
 
+**As built (TH5).** The section is a component of its own,
+`cvc://components/appearance_settings.ari`, which `shell.ari` includes, so any document with an
+`appearance: { bind: }` can have it.
+
+- Its controls are bound to keys of its own (`shell.appearance.*`, not saved), which its step fills
+  from the mirror, and each writes its leaf only when the user changes it. A control bound to the
+  leaf itself would write its default there as it is first drawn, and the theme would never show
+  through. A colour picker writes `r,g,b`, so a `colors.<role>` leaf takes that as well as
+  `#rrggbb`.
+- *Revert* returns the theme only (`shell.appearance.before`), as above: the mode, the size and the
+  overrides stay.
+- Each theme's swatch is its first variant as it is drawn, its base's colours and the derived ones
+  included, so `warning` and `error` always have one.
+- Two things the section needed are any document's now: a `button:`'s label may be an expression,
+  as a `menu_item:`'s may (spec §10.3), and a key a parent shares that nobody has set yet can be
+  written through its hole, so an application's first colour is taken.
+- The section makes the Settings window longer than a terminal, or than the window's own 560 px, so
+  *Main window* and the pages after it are reached by scrolling.
+- Left to their phases: the fonts' rows (TH7), *Use the theme's background* (TH8), *Get* (7.2).
+
 ## 7. Premade themes, and more
 
 ### 7.1 Built in
@@ -687,6 +715,14 @@ Three ways (Q8):
   media. A theme from a loose file carries no fonts (Q5); its fonts are left out and the section
   says so. A theme whose base is not installed installs, and the section names the base it lacks
   (Q17).
+  **As built (TH5):** `(appearance-install SRC [REPLACE])`, `SRC` a path or a `file-pick` handle,
+  for the outermost document alone. The copy holds the theme document and the media it names,
+  nothing else from beside it, at most 256 MB. It is made beside the themes folder, read there, and
+  moved into place whole. An id that is installed already is kept unless `REPLACE`, which the
+  section offers as *Replace*. Fonts are left out when the theme is read from the user's folder or
+  `$CVC_THEME_PATH`, so one put there by hand has none either. A browser keeps no themes folder, so
+  the section says it cannot install one. An application whose own `mounts:` opens a theme document,
+  and a theme opened from a link, are refused with the reason.
 - **A package.** `cvcpkg install ui-theme-<id>`, or *Get* on the section; found under the prefix's
   `share/cvc-themes/`.
 - **An application** changes the look only through `shares:` (Q9, section 10): it writes
@@ -819,7 +855,9 @@ later (13).
   cannot make the shell parse a file. The contrast floor (4.2) holds against its writes. Since
   SH9's `ask:` takes bare tokens, an application allowed `access.settings` would reach any setting
   the shell shares later; TH5 either builds a named ask (`{access.settings: [appearance_colors]}`)
-  or keeps `shares:` to these three names, and says which.
+  or keeps `shares:` to these three names, and says which. **As built (TH5):** `shares:` keeps to
+  these three names, and `shell.ari` says so where it lists them. A named ask would not be enough on
+  its own: the answer a user has kept names the token, not the names it covered.
 - **No document sets the look but the outermost** (Q11).
 
 ## 11. Persistence and scope

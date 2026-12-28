@@ -1142,8 +1142,10 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   // The settings page.
   put(app, "ui.shell.tree.settings.open", "1");
   put(app, "ui.shell.tree.settings.raise", "1");
-  draw();
-  draw();
+  // Maximized on a tall screen: the page is below the look's and the main window's.
+  put(app, "ui.shell.tree.settings.maximized", "1");
+  be.render_to_string(rt, 120, 120);
+  screen = be.render_to_string(rt, 120, 120);
   for (const char *want : {"Opening documents", "Any file or link", "Only catalog applications",
                            "Ask before opening documents from files or the network",
                            "Refuse unsigned documents", "Trusted publishers"})

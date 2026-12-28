@@ -637,6 +637,28 @@ TEST(AriadneRuntime, RadiosButtonsAndMenuItemsTakeTheirColor) {
   EXPECT_TRUE(rt.take_reactive_warnings().empty());
 }
 
+// A button's label may be an expression, computed each frame, as an action menu_item:'s may: under
+// repeat:, each row's own. One that fails is shown as written.
+TEST(AriadneRuntime, AButtonsLabelMayBeComputed) {
+  cvc::app app;
+  Runtime rt(app, "");
+  ColorBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &st = cvc::state::instance(app);
+  st("name.0").value("Slate");
+  st("name.1").value("Sand");
+  Widget rows = group({button("(state-get \"name.{i}\")", "pick")});
+  rows.repeat = "2";
+  rt.set_root(group({rows, button("(no-such-verb) Go", "go")}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("button:Slate"));
+  EXPECT_TRUE(mb.saw("button:Sand"));
+  EXPECT_TRUE(mb.saw("button:(no-such-verb) Go"));
+  st("name.1").value("Dune");
+  rt.render();
+  EXPECT_TRUE(mb.saw("button:Dune")) << "computed each frame";
+}
+
 // §5.26 a group's fill: a grid's cell says it is one (the backend fills the whole cell); a fill
 // from a key under repeat:, from an expression that gives none (no backdrop that frame), and
 // written in the document.

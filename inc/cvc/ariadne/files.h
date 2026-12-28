@@ -47,6 +47,9 @@ public:
   virtual void read(std::uint64_t offset, std::size_t length, ReadDone done) = 0;
   // Whether read() answers after it returns (a browser's File).
   virtual bool reads_async() const { return false; }
+  // Where it is on this machine's disk, for the host's own use; "" when it is not (a browser's
+  // File, bytes in memory). No program is given it: a handle's path stays the user's.
+  virtual std::string local_path() const { return std::string(); }
 };
 
 // A file on disk, as a native picker gives it. Its size is taken now, and a read finds the file

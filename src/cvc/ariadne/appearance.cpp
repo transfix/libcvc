@@ -1,13 +1,18 @@
 // The user's choice of look (docs/roadmap/ARIADNE_THEMES.md section 4, TH2; appearance.h).
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/appearance.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/color_value.h>    // parse_color_text
+#include <cvc/ariadne/main_window.h>    // main_window_source
 #include <cvc/ariadne/saved_settings.h> // default_settings_dir
+#include <cvc/ariadne/uri.h>            // parse_uri
 #include <cvc/core/process.h>           // self_path
 #include <exception>
 #include <filesystem>
@@ -63,6 +68,28 @@ std::vector<std::string> split_path_list(const char *v) {
     a = b + 1;
   }
   return out;
+}
+
+// "r,g,b", each 0 to 1: what a colour picker writes to its key.
+bool picked_color(const std::string &t, UiColor &out) {
+  float f[3];
+  if (t.find(',') == std::string::npos || !parse_color_text(t, f))
+    return false;
+  const auto u8 = [](float v) { return static_cast<std::uint8_t>(std::lround(v * 255.0f)); };
+  out = UiColor{u8(f[0]), u8(f[1]), u8(f[2]), 255};
+  return true;
+}
+
+// A metric's number, or its pair, as set_ui_metric reads it; "" for none.
+std::string metric_text(const std::optional<float> &v) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%g", v ? static_cast<double>(*v) : 0.0);
+  return v ? std::string(buf) : std::string();
+}
+std::string metric_text(const std::optional<std::array<float, 2>> &v) {
+  return v ? metric_text(std::optional<float>((*v)[0])) + "," +
+                 metric_text(std::optional<float>((*v)[1]))
+           : std::string();
 }
 
 std::string two_places(double v) {
@@ -142,10 +169,10 @@ AppearanceChoice appearance_from_leaves(const AppearanceLeafFn &bound,
   });
   for (std::size_t i = 0; i < kUiRoleCount; ++i) {
     const UiRole r = static_cast<UiRole>(i);
-    each(std::string("colors.") + ui_role_name(r), "a colour (#rrggbb or #rrggbbaa)",
+    each(std::string("colors.") + ui_role_name(r), "a colour (#rrggbb, #rrggbbaa or r,g,b)",
          [&](const std::string &t) {
            UiColor col;
-           if (!parse_ui_color(t, col))
+           if (!parse_ui_color(t, col) && !picked_color(t, col))
              return false;
            c.overrides.colors[r] = col;
            return true;
@@ -263,12 +290,45 @@ UiThemeEntry entry_of(UiThemeRead read, const std::string &source) {
   e.thumbnail = t.thumbnail;
   e.dark = t.dark.has_value();
   e.light = t.light.has_value();
-  if (const UiThemeVariant *v = t.variant(t.first_variant()))
-    for (UiRole r : kUiRequiredRoles)
-      if (const auto &c = v->colors[static_cast<std::size_t>(r)])
-        e.swatch[r] = *c;
   e.read = std::move(read);
   return e;
+}
+
+// The roles a theme's row shows (section 6).
+constexpr UiRole kSwatchRoles[] = {UiRole::background, UiRole::surface, UiRole::text,
+                                   UiRole::accent,     UiRole::warning, UiRole::error};
+
+// Each theme's swatch: its first variant as it is drawn, once every base is known.
+void fill_swatches(cvc::app &app, UiThemeCatalogue &cat) {
+  const UiThemeLookup lookup = cat.lookup();
+  for (UiThemeEntry &e : cat.themes) {
+    const UiThemeRead r = e.base.empty() ? e.read : resolve_ui_theme_bases(app, e.read, lookup);
+    if (!r.ok)
+      continue;
+    const UiMode mode = r.theme.first_variant() == UiVariant::dark ? UiMode::dark : UiMode::light;
+    const std::array<UiColor, kUiRoleCount> o =
+        ui_opaque_roles(resolve_ui_look(r.theme, mode, {}, {}).roles);
+    for (UiRole role : kSwatchRoles)
+      e.swatch[role] = o[static_cast<std::size_t>(role)];
+  }
+}
+
+// A theme from a loose file carries no font files (Q5, section 10): the ones it names are left
+// out, wherever it names them. Whether it named any.
+bool drop_font_files(UiTheme &t) {
+  bool any = false;
+  const auto drop = [&](UiFonts &f) {
+    for (UiFont *x : {&f.ui, &f.mono})
+      for (std::string *p : {&x->regular, &x->bold, &x->italic, &x->bold_italic, &x->file}) {
+        any = any || !p->empty();
+        p->clear();
+      }
+  };
+  drop(t.fonts);
+  for (std::optional<UiThemeVariant> *v : {&t.dark, &t.light})
+    if (*v)
+      drop((*v)->fonts);
+  return any;
 }
 
 void add(UiThemeCatalogue &cat, UiThemeEntry e) {
@@ -299,6 +359,8 @@ void scan_folder(cvc::app &app, const std::string &dir, const std::string &sourc
       cat.warnings.push_back("themes: " + p.string() + " skipped: " + r.error);
       continue;
     }
+    if (source != "package")
+      drop_font_files(r.theme);
     add(cat, entry_of(std::move(r), source));
   }
 }
@@ -331,7 +393,143 @@ UiThemeCatalogue scan_ui_themes(cvc::app &app, const UiThemeFolders &folders) {
   // read. The built-ins come last in the search, so put them first in the list the user sees.
   std::stable_partition(cat.themes.begin(), cat.themes.end(),
                         [](const UiThemeEntry &e) { return e.source == "builtin"; });
+  fill_swatches(app, cat);
   return cat;
+}
+
+// ---- installing a theme from a file -------------------------------------------------------------
+
+namespace {
+// The media a theme names, each an absolute path inside its directory (read_ui_theme checked it).
+std::vector<std::string> media_of(const UiTheme &t) {
+  std::set<std::string> out;
+  if (!t.thumbnail.empty())
+    out.insert(t.thumbnail);
+  for (const std::optional<UiThemeVariant> *v : {&t.dark, &t.light})
+    if (*v)
+      for (const char *leaf : {"image.src", "video.src"})
+        if (const auto it = (*v)->main_window.find(leaf);
+            it != (*v)->main_window.end() && !it->second.empty())
+          out.insert(it->second);
+  return {out.begin(), out.end()};
+}
+
+// A folder of its own beside the themes folder, on its disk, removed with whatever is left in it.
+struct Staging {
+  fs::path dir;
+  explicit Staging(const fs::path &themes) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir = themes.parent_path() /
+          (themes.filename().string() + ".new-" + std::to_string(static_cast<std::int64_t>(now)));
+  }
+  ~Staging() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+} // namespace
+
+UiThemeInstall install_ui_theme(cvc::app &app, const std::string &source,
+                                const UiThemeFolders &folders, bool replace) {
+  UiThemeInstall out;
+  const auto failed = [&out](std::string why) {
+    out.ok = false;
+    out.error = std::move(why);
+    return out;
+  };
+  if (folders.user.empty())
+    return failed("this host keeps no themes folder");
+  std::string from = main_window_source(source); // as it was typed or pasted: "C:\My themes\a.ari"
+  if (from.empty())
+    return failed("name a theme document (a .ari file)");
+  if (from.rfind("file://", 0) == 0)
+    from.erase(0, 7);
+  std::error_code ec;
+  if (from.find("://") == std::string::npos && fs::is_directory(from, ec))
+    from = (fs::path(from) / "theme.ari").string();
+  const UiThemeRead read = read_ui_theme(app, from);
+  if (!read.ok)
+    return failed(read.error);
+  const UiTheme &theme = read.theme;
+  const fs::path file(parse_uri(theme.uri).path);
+  out.id = theme.id;
+  out.name = theme.name.empty() ? theme.id : theme.name;
+
+  const fs::path root(folders.user);
+  const fs::path alone = root / (theme.id + ".ari"), folder = root / theme.id;
+  for (const fs::path &p : {alone, folder / "theme.ari"})
+    if (fs::equivalent(p, file, ec))
+      return failed(out.name + " is installed already, from this file");
+  const bool there = fs::exists(alone, ec) || fs::exists(folder, ec);
+  if (there && !replace) {
+    out.exists = true;
+    return failed(out.name + " is installed already");
+  }
+
+  // Its media, at the same places under the copy's directory.
+  const fs::path dir = file.parent_path();
+  std::vector<std::pair<fs::path, fs::path>> media; // from, relative to
+  std::uint64_t bytes = 0;
+  for (const std::string &m : media_of(theme)) {
+    const fs::path rel = fs::path(m).lexically_relative(dir.lexically_normal());
+    if (!fs::is_regular_file(m, ec)) {
+      out.notes.push_back(rel.generic_string() + " is not there: the theme is drawn without it");
+      continue;
+    }
+    bytes += fs::file_size(m, ec);
+    media.emplace_back(m, rel);
+  }
+  if (bytes > kUiThemeMaxMediaBytes)
+    return failed("its pictures and videos are over " +
+                  std::to_string(kUiThemeMaxMediaBytes / (1024 * 1024)) + " MB");
+
+  // Copied beside the themes folder, checked there, and moved into place whole.
+  const Staging staging(root);
+  const fs::path staged = staging.dir / (media.empty() ? theme.id + ".ari" : theme.id);
+  const fs::path doc = media.empty() ? staged : staged / "theme.ari";
+  try {
+    fs::create_directories(doc.parent_path());
+    fs::copy_file(file, doc);
+    for (const auto &[m, rel] : media) {
+      fs::create_directories((staged / rel).parent_path());
+      fs::copy_file(m, staged / rel, fs::copy_options::overwrite_existing);
+    }
+  } catch (const fs::filesystem_error &e) {
+    return failed(std::string("it could not be copied: ") + e.code().message());
+  }
+  UiThemeRead copy = read_ui_theme(app, doc.string());
+  if (!copy.ok)
+    return failed(copy.error);
+  if (!copy.theme.base.empty()) {
+    const UiThemeCatalogue have = scan_ui_themes(app, folders);
+    if (!have.find(copy.theme.base)) {
+      out.missing_base = copy.theme.base; // it installs, and is drawn without it until it is there
+    } else if (UiThemeRead on = resolve_ui_theme_bases(app, copy, have.lookup()); !on.ok) {
+      return failed(on.error);
+    }
+  }
+  if (drop_font_files(copy.theme))
+    out.notes.push_back("its font files are left out: a theme from a file carries none");
+
+  const fs::path old = staging.dir / "old";
+  std::vector<std::pair<fs::path, fs::path>> moved; // what was there, kept until the new one is in
+  try {
+    fs::create_directories(root);
+    fs::create_directories(old);
+    for (const fs::path &p : {alone, folder})
+      if (fs::exists(p)) {
+        fs::rename(p, old / p.filename());
+        moved.emplace_back(p, old / p.filename());
+      }
+    fs::rename(staged, root / staged.filename());
+  } catch (const fs::filesystem_error &e) {
+    for (const auto &[was, kept] : moved)
+      fs::rename(kept, was, ec);
+    return failed(std::string("it could not be put in ") + folders.user + ": " +
+                  e.code().message());
+  }
+  out.ok = true;
+  return out;
 }
 
 // ---- what a backend honours ---------------------------------------------------------------------
@@ -376,15 +574,32 @@ MirrorLeaves ui_look_mirror(const UiLook &look) {
     out.emplace_back(std::string("roles.") + ui_role_name(static_cast<UiRole>(i)), o[i].hex());
   // Section 9's text pairs and the focus ring.
   const auto at = [&](UiRole r) { return o[static_cast<std::size_t>(r)]; };
-  const auto pair = [&](const char *name, UiRole fg, UiRole bg) {
-    out.emplace_back(std::string("contrast.") + name, two_places(ui_contrast(at(fg), at(bg))));
+  // high_contrast is held to AAA, every other theme to AA (Q13).
+  const bool aaa = look.theme == "high_contrast";
+  const auto pair = [&](const char *name, UiRole fg, UiRole bg, double need) {
+    const double ratio = ui_contrast(at(fg), at(bg));
+    out.emplace_back(std::string("contrast.") + name, two_places(ratio));
+    out.emplace_back(std::string("contrast.") + name + ".under",
+                     ratio < need ? metric_text(static_cast<float>(need)) : std::string());
   };
-  pair("text_on_surface", UiRole::text, UiRole::surface);
-  pair("muted_on_surface", UiRole::muted, UiRole::surface);
-  pair("link_on_surface", UiRole::link, UiRole::surface);
-  pair("text_on_selection", UiRole::text, UiRole::selection);
-  pair("on_accent_on_accent", UiRole::on_accent, UiRole::accent);
-  pair("focus_against_surface", UiRole::focus, UiRole::surface);
+  const double text = aaa ? 7.0 : 4.5, edge = aaa ? 4.5 : 3.0;
+  pair("text_on_surface", UiRole::text, UiRole::surface, text);
+  pair("muted_on_surface", UiRole::muted, UiRole::surface, text);
+  pair("link_on_surface", UiRole::link, UiRole::surface, text);
+  pair("text_on_selection", UiRole::text, UiRole::selection, text);
+  pair("on_accent_on_accent", UiRole::on_accent, UiRole::accent, text);
+  pair("focus_against_surface", UiRole::focus, UiRole::surface, edge);
+  const UiMetrics &m = look.metrics;
+  out.emplace_back("metrics.window_rounding", metric_text(m.window_rounding));
+  out.emplace_back("metrics.control_rounding", metric_text(m.control_rounding));
+  out.emplace_back("metrics.window_border", metric_text(m.window_border));
+  out.emplace_back("metrics.control_border", metric_text(m.control_border));
+  out.emplace_back("metrics.indent", metric_text(m.indent));
+  out.emplace_back("metrics.scrollbar", metric_text(m.scrollbar));
+  out.emplace_back("metrics.window_padding", metric_text(m.window_padding));
+  out.emplace_back("metrics.control_padding", metric_text(m.control_padding));
+  out.emplace_back("metrics.spacing", metric_text(m.spacing));
+  out.emplace_back("metrics.inner_spacing", metric_text(m.inner_spacing));
   return out;
 }
 
@@ -400,7 +615,7 @@ MirrorLeaves ui_catalogue_mirror(const UiThemeCatalogue &catalogue) {
     out.emplace_back(at + "variants", e.dark && e.light ? "dark,light" : e.dark ? "dark" : "light");
     out.emplace_back(at + "base", e.base);
     out.emplace_back(at + "source", e.source);
-    for (UiRole r : kUiRequiredRoles) {
+    for (UiRole r : kSwatchRoles) {
       const auto it = e.swatch.find(r);
       out.emplace_back(at + "swatch." + ui_role_name(r),
                        it == e.swatch.end() ? std::string() : it->second.hex());

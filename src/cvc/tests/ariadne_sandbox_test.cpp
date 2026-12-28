@@ -256,6 +256,8 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
       << "its own gate: request.main_window and the user (ARIADNE_SHELL_SH18b.md)";
   EXPECT_TRUE(sandbox_safe_verb("app-put-back-main-window"))
       << "the document's own; a mount's call raises";
+  EXPECT_TRUE(sandbox_safe_verb("appearance-install"))
+      << "the document's own; a mount's call raises (ARIADNE_THEMES.md 6)";
   EXPECT_TRUE(sandbox_safe_verb("app-open")) << "its shell answers it, under request.open (SH14)";
   EXPECT_TRUE(sandbox_safe_verb("app-info")) << "its shell answers it, under request.open (SH14)";
   for (const char *grant : {"clipboard-set", "open-url", "file-pick", "http-upload", "quit",

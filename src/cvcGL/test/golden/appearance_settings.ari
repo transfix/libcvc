@@ -1,0 +1,38 @@
+# appearance_settings.ari — golden: the shell's Appearance section
+# (components/appearance_settings.ari, docs/roadmap/ARIADNE_THEMES.md 6, TH5) in ImGui, in slate:
+# the built-in themes with their swatches, the mode, the size, the contrast and the installer; and
+# again with Customise open, its accent the user's own and so with a Reset beside it. The window
+# corners are the user's own too, drawn at 3 px.
+
+meta: { name: "golden appearance settings", min_libcvc: 4.0.22 }
+
+import: cvc://components/appearance_settings.ari
+state:
+  gs.settings.theme: slate
+  gs.settings.colors.accent: "#c07030"
+  gs.settings.metrics.window_rounding: "3"
+  gs.custom.customise: 1
+
+appearance: { bind: gs.settings }
+
+on_tick: |
+  (appearance-step "gs.look" "gs.settings" (state-get "tree.settings.open"))
+  (appearance-step "gs.custom" "gs.settings" (state-get "tree.custom.open"))
+
+windows:
+  - window: Settings
+    id: settings
+    closable: true
+    pos: [10, 40]
+    size: [462, 670]
+    children:
+      - include: appearance_settings
+        args: { at: gs.look, to: gs.settings }
+  - window: Customise
+    id: custom
+    closable: true
+    pos: [484, 40]
+    size: [466, 670]
+    children:
+      - include: appearance_settings
+        args: { id: custom_settings, at: gs.custom, to: gs.settings }

@@ -1,0 +1,510 @@
+# appearance_settings.ari — the UI's look as settings a user changes (docs/roadmap/ARIADNE_THEMES.md
+# 6, TH5): the shell's Appearance section, for any document that lets its user choose a look. It
+# lists the installed themes to pick from, and sets the mode, the UI's size, what a terminal's
+# colours are, a colour or a size of one's own over the theme's, and installs a theme from a file.
+#
+# The document binds its look to the keys the section writes, and steps it every tick:
+#     import: cvc://components/appearance_settings.ari
+#     appearance: { bind: app.settings.appearance }
+#     saved: [app.settings]
+#     on_tick: (appearance-step "app.look" "app.settings.appearance" (state-get "tree.settings.open"))
+#     windows:
+#       - window: Settings
+#         id: settings
+#         children:
+#           - include: appearance_settings
+#             args: { at: app.look, to: app.settings.appearance }
+#
+# Args:
+#   to  the keys the document's appearance: is bound to, which the section writes: theme, mode,
+#       terminal, scale, colors.<role>, metrics.<name>. Only what the user chose is there, so what
+#       they leave alone follows the theme
+#   at  the section's own keys, which are not saved: what each control shows (the user's choice,
+#       else the theme's), the theme to go back to, the path to install, the lines of text
+#   id  the group's id (appearance_settings)
+#
+# (appearance-step AT TO OPEN) is one step: it fills AT when the look changed
+# (ariadne.appearance.rev), and when OPEN, the key of the window it stands in, turns 1 it keeps the
+# theme then in use, which Revert returns to. It returns #t when a theme document was opened as an
+# application (ariadne.appearance.offer): the section then offers it for installing, and the
+# document shows its window.
+#
+# A theme is installed by (appearance-install SRC [REPLACE]), which only the outermost document may
+# call.
+
+meta:
+  name: Appearance settings
+  description: The section of a Settings window that chooses the UI's look
+  min_libcvc: 4.0.22
+
+functions: |
+  (defun appearance-text (v)
+    (if (is-null v) "" (if (is-string v) v (str v))))
+  (defun appearance-key (key) (appearance-text (state-get key)))
+  (defun appearance-look (leaf) (appearance-key (str-concat "ariadne.appearance." leaf)))
+  (defun appearance-write (key text)
+    (if (= (appearance-key key) text) nil (state-set key text)))
+  ; Both numbers of the metric pair TEXT ("8,4"), or "" for each.
+  (defun appearance-pair (text)
+    (set parts (string.split text ","))
+    (if (= (length parts) 2) parts (list "" "")))
+  (defun appearance-roles ()
+    (list "background" "surface" "raised" "text" "muted" "accent" "selection" "focus" "link"
+          "warning" "error"))
+  (defun appearance-metrics ()
+    (list "window_rounding" "control_rounding" "window_border" "control_border" "indent"
+          "scrollbar"))
+  (defun appearance-metric-pairs ()
+    (list "window_padding" "control_padding" "spacing" "inner_spacing"))
+
+  ; What the section shows, from the look in use and what the user chose.
+  (defun appearance-sync (at to)
+    (set theme (appearance-look "theme"))
+    (set both "")
+    (for i (range 0 (int (appearance-number (appearance-look "themes.count"))))
+      (if (and (= (appearance-look (str-concat "themes." (str i) ".id")) theme)
+               (= (appearance-look (str-concat "themes." (str i) ".variants")) "dark,light"))
+        (set both "1")
+        nil))
+    (appearance-write (str-concat at ".themes")
+                      (str (int (appearance-number (appearance-look "themes.count")))))
+    (appearance-write (str-concat at ".both") both)
+    (appearance-write (str-concat at ".changed")
+      (if (or (not (= (appearance-key (str-concat at ".shown")) "1"))
+              (= (appearance-key (str-concat at ".before")) (appearance-key (str-concat to ".theme"))))
+        "" "1"))
+    (set mode (appearance-key (str-concat to ".mode")))
+    (appearance-write (str-concat at ".mode") (if (= mode "") (appearance-look "variant") mode))
+    (set system (appearance-look "system"))
+    (appearance-write (str-concat at ".system")
+                      (if (= system "")
+                        "This host cannot tell whether the system is dark or light."
+                        (str-concat "The system is " system ".")))
+    (appearance-write (str-concat at ".terminal") (appearance-look "terminal"))
+    (set scale (appearance-look "scale"))
+    (appearance-write (str-concat at ".size")
+                      (if (= scale "") "100" (str (int (+ (* (float scale) 100) 0.5)))))
+    (appearance-mine at to ".scale")
+    (for role (appearance-roles)
+      (set leaf (str-concat ".colors." role))
+      (set mine (appearance-mine at to leaf))
+      (appearance-write (str-concat at leaf)
+                        (if (= mine "") (appearance-look (str-concat "roles." role)) mine)))
+    (for name (appearance-metrics)
+      (set leaf (str-concat ".metrics." name))
+      (set mine (appearance-mine at to leaf))
+      (set v (if (= mine "") (appearance-look (str-concat "metrics." name)) mine))
+      (appearance-write (str-concat at leaf) (if (= v "") "0" v)))
+    (for name (appearance-metric-pairs)
+      (set leaf (str-concat ".metrics." name))
+      (set mine (appearance-mine at to leaf))
+      (set two (appearance-pair
+                 (if (= mine "") (appearance-look (str-concat "metrics." name)) mine)))
+      (appearance-write (str-concat at leaf ".x") (if (= (nth two 0) "") "0" (nth two 0)))
+      (appearance-write (str-concat at leaf ".y") (if (= (nth two 1) "") "0" (nth two 1))))
+    (appearance-contrast at "text_on_surface" "Text on windows")
+    (appearance-contrast at "muted_on_surface" "Muted text on windows")
+    (appearance-contrast at "link_on_surface" "Links on windows")
+    (appearance-contrast at "text_on_selection" "Text on a selection")
+    (appearance-contrast at "on_accent_on_accent" "Text on the accent")
+    (appearance-contrast at "focus_against_surface" "The focus against windows")
+    (set colors (appearance-look "honours.colors"))
+    (appearance-write (str-concat at ".host")
+      (if (= colors "256") "This terminal shows 256 colours: the theme's nearest ones are used."
+        (if (= colors "ansi") "This terminal shows 16 colours: the theme's nearest ones are used."
+          (if (= colors "none") "This host draws no colour." "")))))
+  ; What the user chose for LEAF, "" for nothing, and whether they did (its Reset shows).
+  (defun appearance-mine (at to leaf)
+    (set mine (appearance-key (str-concat to leaf)))
+    (appearance-write (str-concat at ".mine" leaf) (if (= mine "") "" "1"))
+    mine)
+  (defun appearance-number (text)
+    (if (= text "") 0 (float text)))
+  (defun appearance-contrast (at pair label)
+    (set leaf (str-concat "contrast." pair))
+    (set ratio (appearance-look leaf))
+    (set under (appearance-look (str-concat leaf ".under")))
+    (appearance-write (str-concat at "." leaf)
+      (if (= ratio "") ""
+        (str-concat label ": " ratio ":1"
+                    (if (= under "") "" (str-concat " (too low: under " under ":1)"))))))
+
+  ; The running applications that may change the look: those that hold access.settings.
+  (defun appearance-apps (at)
+    (set names "")
+    (for c (state-child-names "ariadne.apps")
+      (set app (str-concat "ariadne.apps." c "."))
+      (if (string.contains (str-concat "," (appearance-key (str-concat app "grants")) ",")
+                           ",access.settings,")
+        (set names (str-concat names (if (= names "") "" ", ")
+                               (appearance-key (str-concat app "name"))))
+        nil))
+    (appearance-write (str-concat at ".apps") names))
+
+  (defun appearance-step (at to open)
+    (set offered #f)
+    (set offer (appearance-look "offer"))
+    (if (= offer "")
+      nil
+      (begin
+        (state-set "ariadne.appearance.offer" "")
+        (state-set (str-concat at ".path") offer)
+        (state-set (str-concat at ".offered") "1")
+        (state-set (str-concat at ".exists") "")
+        (state-set (str-concat at ".result") "")
+        (set offered #t)))
+    (if (= (appearance-text open) "1")
+      (begin
+        (if (= (appearance-key (str-concat at ".shown")) "1")
+          nil
+          (begin
+            (state-set (str-concat at ".shown") "1")
+            (state-set (str-concat at ".before") (appearance-key (str-concat to ".theme")))
+            (appearance-again at)))
+        (if (< (- (time-now) (appearance-number (appearance-key (str-concat at ".apps_at")))) 0.5)
+          nil
+          (begin
+            (state-set (str-concat at ".apps_at") (str (time-now)))
+            (appearance-apps at))))
+      (appearance-write (str-concat at ".shown") ""))
+    (set rev (appearance-look "rev"))
+    (if (= rev (appearance-key (str-concat at ".rev")))
+      nil
+      (begin
+        (state-set (str-concat at ".rev") rev)
+        (appearance-sync at to)))
+    offered)
+
+  ; What the controls do. Each writes only what the user chose, and has the next step read the look
+  ; again (AT.rev), in case what they chose is what was drawn.
+  (defun appearance-again (at) (state-set (str-concat at ".rev") "-"))
+  (defun appearance-put (at to leaf)
+    (state-set (str-concat to "." leaf) (appearance-key (str-concat at "." leaf)))
+    (appearance-again at))
+  (defun appearance-put-pair (at to leaf)
+    (state-set (str-concat to "." leaf)
+               (str-concat (appearance-key (str-concat at "." leaf ".x")) ","
+                           (appearance-key (str-concat at "." leaf ".y"))))
+    (appearance-again at))
+  (defun appearance-put-size (at to)
+    (state-set (str-concat to ".scale")
+               (str (/ (appearance-number (appearance-key (str-concat at ".size"))) 100.0)))
+    (appearance-again at))
+  (defun appearance-reset (at to leaf)
+    (state-delete (str-concat to "." leaf))
+    (appearance-again at))
+  ; Every colour and size of one's own, whoever set it. The keys under TO.colors and TO.metrics go,
+  ; not those two nodes: a document may share them (shares:).
+  (defun appearance-reset-all (at to)
+    (for of (list "colors" "metrics")
+      (for c (state-child-names (str-concat to "." of))
+        (state-delete (str-concat to "." of "." c))))
+    (appearance-again at))
+  (defun appearance-revert (at to)
+    (set before (appearance-key (str-concat at ".before")))
+    (if (= before "")
+      (state-delete (str-concat to ".theme"))
+      (state-set (str-concat to ".theme") before))
+    (appearance-again at))
+
+  ; Install the theme document SRC, a path or a (file-pick) handle; REPLACE puts it in the place of
+  ; one of its id.
+  (defun appearance-take (at src replace)
+    (set r (appearance-install src replace))
+    (state-set (str-concat at ".source") src)
+    (state-set (str-concat at ".exists") (if (get-attr r "exists") "1" ""))
+    (if (get-attr r "ok")
+      (begin
+        (set said (str-concat "Installed " (get-attr r "name") ": pick it above."))
+        (for note (get-attr r "notes")
+          (set said (str-concat said " " note ".")))
+        (set base (get-attr r "base"))
+        (if (= base "") nil
+          (set said (str-concat said " It is built on the theme " base
+                                ", which is not installed: it goes without it until it is.")))
+        (state-set (str-concat at ".path") "")
+        (state-set (str-concat at ".offered") "")
+        (state-set (str-concat at ".source") "")
+        (file-forget src)
+        (state-set (str-concat at ".result") said))
+      (state-set (str-concat at ".result") (str-concat "Not installed: " (get-attr r "error") ".")))
+    (get-attr r "ok"))
+  (defun appearance-browse (at)
+    (set picked (file-pick (dict "accept" (list ".ari") "title" "Install a theme")))
+    (if (= (length picked) 0)
+      nil
+      (begin
+        (file-forget (appearance-key (str-concat at ".source")))
+        (state-set (str-concat at ".path") (get-attr (nth picked 0) "name"))
+        (appearance-take at (get-attr (nth picked 0) "handle") #f))))
+
+units:
+  # A colour of the user's own over the theme's, and Reset while they have one.
+  appearance_color:
+    args: { at: app.look, to: app.settings.appearance, role: accent, label: Accent }
+    group: "{label}"
+    id: "{role}_color"
+    layout: { kind: horizontal }
+    children:
+      - color: "{label}"
+        bind: "{at}.colors.{role}"
+        on: (appearance-put "{at}" "{to}" "colors.{role}")
+      - button: Reset
+        id: "{role}_reset"
+        visible_when: '(= (state-get "{at}.mine.colors.{role}") "1")'
+        on: (appearance-reset "{at}" "{to}" "colors.{role}")
+        tooltip: "The theme's own colour"
+
+  # A size of the user's own over the theme's, in pixels at a UI size of 100 %.
+  appearance_metric:
+    args: { at: app.look, to: app.settings.appearance, name: spacing, label: Spacing, lo: 0, hi: 16 }
+    group: "{label}"
+    id: "{name}_metric"
+    layout: { kind: horizontal }
+    children:
+      - slider_float: "{label}"
+        bind: "{at}.metrics.{name}"
+        lo: "{lo}"
+        hi: "{hi}"
+        fmt: "%.0f"
+        commit: release
+        on: (appearance-put "{at}" "{to}" "metrics.{name}")
+      - button: Reset
+        id: "{name}_reset"
+        visible_when: '(= (state-get "{at}.mine.metrics.{name}") "1")'
+        on: (appearance-reset "{at}" "{to}" "metrics.{name}")
+        tooltip: "The theme's own size"
+
+  # A size with two numbers: across and down.
+  appearance_metric_pair:
+    args: { at: app.look, to: app.settings.appearance, name: spacing, label: Spacing, hi_x: 24, hi_y: 16 }
+    group: "{label}"
+    id: "{name}_metric"
+    children:
+      - slider_float: "{label}, across"
+        bind: "{at}.metrics.{name}.x"
+        lo: 0
+        hi: "{hi_x}"
+        fmt: "%.0f"
+        commit: release
+        on: (appearance-put-pair "{at}" "{to}" "metrics.{name}")
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - slider_float: "{label}, down"
+            bind: "{at}.metrics.{name}.y"
+            lo: 0
+            hi: "{hi_y}"
+            fmt: "%.0f"
+            commit: release
+            on: (appearance-put-pair "{at}" "{to}" "metrics.{name}")
+          - button: Reset
+            id: "{name}_reset"
+            visible_when: '(= (state-get "{at}.mine.metrics.{name}") "1")'
+            on: (appearance-reset "{at}" "{to}" "metrics.{name}")
+            tooltip: "The theme's own size"
+
+  appearance_settings:
+    args: { id: appearance_settings, at: app.look, to: app.settings.appearance }
+    type: group
+    id: "{id}"
+    children:
+      - text: Theme
+      # Why the theme chosen is not the one drawn (it is no longer installed, it cannot be read),
+      # and what is not as the theme or the user has it (its base is missing, the contrast floor).
+      - text: ""
+        bind: ariadne.appearance.error
+        visible_when: '(not (= (if (is-null (state-get "ariadne.appearance.error")) "" (state-get "ariadne.appearance.error")) ""))'
+      - text: ""
+        bind: ariadne.appearance.notice
+        visible_when: '(not (= (if (is-null (state-get "ariadne.appearance.notice")) "" (state-get "ariadne.appearance.notice")) ""))'
+      # A row per installed theme: its name, its colours, its picture when it has one.
+      - type: group
+        id: "{id}_themes"
+        repeat: '(if (is-null (state-get "{at}.themes")) 0 (int (state-get "{at}.themes")))'
+        layout: { kind: grid, col_widths: [150, 170, 90] }
+        children:
+          - button: '(state-get "ariadne.appearance.themes.{i}.name")'
+            id: "theme_{i}"
+            selected: '(= (state-get "ariadne.appearance.theme") (state-get "ariadne.appearance.themes.{i}.id"))'
+            on: (begin (state-set "{to}.theme" (state-get "ariadne.appearance.themes.{i}.id")) (appearance-again "{at}"))
+            tooltip: '(state-get "ariadne.appearance.themes.{i}.description")'
+          - type: group
+            id: "swatches_{i}"
+            layout: { kind: horizontal }
+            children:
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.background" } }
+                children: [ { text: "  " } ]
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.surface" } }
+                children: [ { text: "  " } ]
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.text" } }
+                children: [ { text: "  " } ]
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.accent" } }
+                children: [ { text: "  " } ]
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.warning" } }
+                children: [ { text: "  " } ]
+              - type: group
+                background: { color: { bind: "ariadne.appearance.themes.{i}.swatch.error" } }
+                children: [ { text: "  " } ]
+          - type: group
+            id: "picture_{i}"
+            children:
+              - image: ""
+                bind: '(str-concat "file://" (state-get "ariadne.appearance.themes.{i}.thumbnail"))'
+                size: [80, 45]
+                fit: cover
+                visible_when: '(not (= (if (is-null (state-get "ariadne.appearance.themes.{i}.thumbnail")) "" (state-get "ariadne.appearance.themes.{i}.thumbnail")) ""))'
+      - button: Revert
+        id: "{id}_revert"
+        visible_when: '(= (state-get "{at}.changed") "1")'
+        on: (appearance-revert "{at}" "{to}")
+        tooltip: "The theme in use when these settings were opened"
+      - type: group
+        id: "{id}_mode"
+        visible_when: '(= (state-get "{at}.both") "1")'
+        children:
+          - radio: Mode
+            bind: "{at}.mode"
+            options: [Dark, Light, Follow the system]
+            values: [dark, light, system]
+            on: (appearance-put "{at}" "{to}" "mode")
+          - text: ""
+            bind: "{at}.system"
+            visible_when: '(= (state-get "{at}.mode") "system")'
+      # Where the host draws in pixels; a terminal's size is the terminal's.
+      - type: group
+        id: "{id}_size"
+        layout: { kind: horizontal }
+        visible_when: '(= (state-get "ariadne.appearance.honours.metrics") "all")'
+        children:
+          - slider_int: UI size (%)
+            bind: "{at}.size"
+            lo: 50
+            hi: 300
+            def: 100
+            commit: release
+            on: (appearance-put-size "{at}" "{to}")
+          - button: Reset
+            id: "{id}_size_reset"
+            visible_when: '(= (state-get "{at}.mine.scale") "1")'
+            on: (appearance-reset "{at}" "{to}" "scale")
+            tooltip: "The size this host starts with"
+      - radio: In a terminal
+        bind: "{at}.terminal"
+        options: [Use the terminal's colours, Use the theme's colours]
+        values: [own, theme]
+        def: own
+        on: (appearance-put "{at}" "{to}" "terminal")
+      - text: ""
+        bind: "{at}.host"
+        visible_when: '(not (= (if (is-null (state-get "{at}.host")) "" (state-get "{at}.host")) ""))'
+      - checkbox: Customise
+        bind: "{at}.customise"
+        tooltip: "Colours and sizes of your own over the theme's"
+      - type: group
+        id: "{id}_customise"
+        visible_when: '(= (state-get "{at}.customise") "1")'
+        children:
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: background, label: Background }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: surface, label: Windows }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: raised, label: Raised }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: text, label: Text }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: muted, label: Muted text }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: accent, label: Accent }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: selection, label: Selection }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: focus, label: Focus }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: link, label: Links }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: warning, label: Warning }
+          - include: appearance_color
+            args: { at: "{at}", to: "{to}", role: error, label: Error }
+          - text: "Sizes apply in the graphical shell: a terminal keeps its own."
+            visible_when: '(not (= (state-get "ariadne.appearance.honours.metrics") "all"))'
+          - type: group
+            id: "{id}_metrics"
+            visible_when: '(= (state-get "ariadne.appearance.honours.metrics") "all")'
+            children:
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: window_rounding, label: Window corners, hi: 16 }
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: control_rounding, label: Control corners, hi: 12 }
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: window_border, label: Window border, hi: 3 }
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: control_border, label: Control border, hi: 3 }
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: indent, label: Indent, hi: 48 }
+              - include: appearance_metric
+                args: { at: "{at}", to: "{to}", name: scrollbar, label: Scrollbar, lo: 6, hi: 32 }
+              - include: appearance_metric_pair
+                args: { at: "{at}", to: "{to}", name: window_padding, label: Window padding, hi_x: 32, hi_y: 32 }
+              - include: appearance_metric_pair
+                args: { at: "{at}", to: "{to}", name: control_padding, label: Control padding }
+              - include: appearance_metric_pair
+                args: { at: "{at}", to: "{to}", name: spacing, label: Spacing }
+              - include: appearance_metric_pair
+                args: { at: "{at}", to: "{to}", name: inner_spacing, label: Inner spacing, hi_x: 16 }
+          - button: Reset all
+            id: "{id}_reset_all"
+            on: (appearance-reset-all "{at}" "{to}")
+            tooltip: "Every colour and size as the theme has it, whoever changed it"
+      # Section 9's ratios, each marked when it is under what it should be.
+      - text: Contrast
+      - text: ""
+        bind: "{at}.contrast.text_on_surface"
+      - text: ""
+        bind: "{at}.contrast.muted_on_surface"
+      - text: ""
+        bind: "{at}.contrast.link_on_surface"
+      - text: ""
+        bind: "{at}.contrast.text_on_selection"
+      - text: ""
+        bind: "{at}.contrast.on_accent_on_accent"
+      - text: ""
+        bind: "{at}.contrast.focus_against_surface"
+      # The applications the user allowed to change the look (access.settings).
+      - text: "May change the colours, the sizes and the mode"
+        bind: "{at}.apps"
+        visible_when: '(not (= (if (is-null (state-get "{at}.apps")) "" (state-get "{at}.apps")) ""))'
+      - text: Install a theme from a file
+      - text: "This host keeps no themes folder, so it cannot install one."
+        visible_when: '(= (state-get "ariadne.appearance.installs") "no")'
+      - type: group
+        id: "{id}_install"
+        visible_when: '(= (state-get "ariadne.appearance.installs") "yes")'
+        children:
+          - text: "A theme was opened. Install it to use it."
+            visible_when: '(= (state-get "{at}.offered") "1")'
+          - input_text: Theme document (a file)
+            bind: "{at}.path"
+          - type: group
+            layout: { kind: horizontal }
+            children:
+              - button: Install
+                id: "{id}_do_install"
+                on: '(appearance-take "{at}" (appearance-key "{at}.path") #f)'
+              - button: Browse...
+                id: "{id}_browse"
+                on: (appearance-browse "{at}")
+              - button: Replace
+                id: "{id}_replace"
+                visible_when: '(= (state-get "{at}.exists") "1")'
+                on: '(appearance-take "{at}" (appearance-key "{at}.source") #t)'
+                tooltip: "Put this one in the place of the installed one"
+          - text: ""
+            bind: "{at}.result"
+            visible_when: '(not (= (if (is-null (state-get "{at}.result")) "" (state-get "{at}.result")) ""))'

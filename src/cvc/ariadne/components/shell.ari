@@ -80,7 +80,7 @@ args:
 data:
   catalog: { uri: { arg: catalog }, as: json }
 
-import: cvc://components/dev/processes.ari
+import: [cvc://components/dev/processes.ari, cvc://components/appearance_settings.ari]
 
 # What the main window shows while no application has taken it over, read each frame from
 # shell.settings.main_window (these are its defaults), and which application has (front:).
@@ -89,6 +89,19 @@ main_window:
   show: scene
   override: ask
 front: shell.front
+
+# The UI's look, as the user has it in Settings > Appearance (docs/roadmap/ARIADNE_THEMES.md 6):
+# shell.settings.appearance.{theme mode terminal scale colors.<role> metrics.<name>}.
+appearance: { bind: shell.settings.appearance }
+
+# What an application the user allows access.settings may change (ARIADNE_SHELL.md 4.8): the look's
+# colours, sizes and mode, never its fonts or media. These three alone: an application allowed them
+# is allowed every name listed here, a later one included, without being asked again.
+shares:
+  settings:
+    appearance_colors: shell.settings.appearance.colors
+    appearance_metrics: shell.settings.appearance.metrics
+    appearance_mode: shell.settings.appearance.mode
 
 # What the shell keeps across runs (ARIADNE_SHELL.md 4.13): its settings, and with them each
 # application's remembered answers (Remember), its budget and its own pages' values, under its
@@ -327,6 +340,10 @@ on_tick: |
   (shell-index)
   (shell-status)
   (processes-step "processes")
+  ; a theme document opened here is offered for installing, in Settings
+  (if (appearance-step "shell.appearance" "shell.settings.appearance" (state-get "tree.settings.open"))
+    (begin (state-set "tree.settings.open" 1) (state-set "tree.settings.raise" "1"))
+    nil)
 
 # ARIADNE_SHELL.md 4.9 (SH19) the applications' menus are submenus of Apps, each with what its
 # document's bar holds, its nested applications, and its commands; the bar keeps Apps, Settings and
@@ -407,13 +424,16 @@ windows:
           - text: ""
             bind: shell.catalog.{i}.state
   - include: processes
-  # The shell's settings (ARIADNE_SHELL.md 4.14): the main window, whether applications may take
-  # it over, and the pages the running applications add.
+  # The shell's settings (ARIADNE_SHELL.md 4.14): the UI's look, the main window, whether
+  # applications may take it over, and the pages the running applications add.
   - window: Settings
     id: settings
     closable: true
     size: [480, 560]
     children:
+      - include: appearance_settings
+        args: { id: appearance, at: shell.appearance, to: shell.settings.appearance }
+      - separator
       - text: Main window
       - radio: Shows
         bind: shell.settings.main_window.show
@@ -572,11 +592,12 @@ root:
     # request.open, so one may ask this shell to open a document beside it (4.12: each request is
     # taken only within a second of its own input, and opens as any document from a file or a link
     # does, below). What the user is asked for: keys and the pointer while it has the focus, its
-    # items in this shell's menus and right-click menus, more network origins than its own. A
+    # items in this shell's menus and right-click menus, more network origins than its own, and the
+    # settings it shares (shares:, above). A
     # catalog application is asked in a dialog; a document from a file or the network on its sheet.
     grants:
       grant: [extend.tray, extend.settings, request.main_view, request.main_window, request.open]
-      ask: [delegate.keys, delegate.pointer, extend.menubar, extend.context_menu, net.origin]
+      ask: [delegate.keys, delegate.pointer, extend.menubar, extend.context_menu, net.origin, access.settings]
     # How a document from a file or the network opens (4.12, 4.13): at once in the sandbox, with
     # its badge in its windows' titles and its menu; its sheet first only when it asks for more
     # than the sandbox gives, or when Settings says to ask first. Settings > Opening documents.
