@@ -362,7 +362,8 @@ TEST(ArenaRetime, ATimeAtItsMostStaysWithinTheRule) {
   const auto rules_at = [](int hz) {
     arena::rules r;
     r.hz = hz;
-    r.level_banner_s = r.game_over_s = r.countdown_s = r.rescue_s = r.relayout_max_s = 1.0125;
+    r.level_banner_s = r.countdown_s = r.rescue_s = r.relayout_max_s = 1.0125;
+    r.game_over_s = 3.0125; // not the other banner's: each keeps within its own
     r.autolaunch_s = r.unstick_s = r.hold_s = 1.0125;
     std::string why;
     EXPECT_TRUE(arena::build_rules(r, &why)) << why;
