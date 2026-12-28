@@ -162,6 +162,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/data_job.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
+  ../../inc/cvc/state/state_exec/process_snapshot.h
   ../../inc/cvc/state/state_exec/memory_tracker.h
   ../../inc/cvc/state/state_exec/scheduler_base.h
   ../../inc/cvc/state/state_exec/scheduler.h
@@ -519,6 +520,9 @@ set(SOURCE_FILES
   state/state_exec/lock_manager.cpp
   state/state_exec/lock_home.cpp
   state/state_exec/lock_intrinsics.cpp
+  state/state_exec/process_snapshot.cpp
+  state/state_exec/snapshot_intrinsics.cpp
+  state/state_exec/snapshot_intrinsics.h
   state/state_exec/priority.cpp
   core/world_clock.cpp
   core/world_clock_binding.cpp
