@@ -29,6 +29,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/snapshot_digest.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
 #include <map>
@@ -688,9 +689,13 @@ struct SandboxPrograms::Impl {
       return true;
     const std::string all = std::move(m.bytes);
     moving.erase(id);
-    std::string refused;
+    // 4.14 the checksum of what came, against the shell's, before anything is restored.
+    const se::value_t manifest = field(msg, "manifest");
+    std::string refused = se::check_snapshot_digest(
+        text(field(msg, "digest")), se::snapshot_digest({all, se::encode_cbor(manifest)}));
     try {
-      refused = adopt(id, all, field(msg, "manifest"));
+      if (refused.empty())
+        refused = adopt(id, all, manifest);
     } catch (const std::exception &e) {
       refused = e.what();
     }

@@ -64,6 +64,8 @@
 //   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
 //   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
 //   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
+//   --test-corrupt-adopt           flip a byte of each moved family's snapshot as it comes, so its
+//                                  checksum (4.14) refuses it
 //   --test-keep-token              (SH17e) do not confine itself (on Windows it keeps the warm-up's
 //                                  token): the shell's check refuses it
 // and its players' feed is a scripted one (SH17d-7b), whose bytes are its script: "test-feed" and
@@ -412,7 +414,7 @@ int main(int argc, char **argv) {
   bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
-  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
+  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false, corrupt_adopt = false;
   [[maybe_unused]] long slow_adopt_ms = 0;
   [[maybe_unused]] bool keep_token = false;
   ari_sandbox::Confinement confinement;
@@ -454,6 +456,8 @@ int main(int argc, char **argv) {
         refuse_adopt = true;
       else if (a == "--test-ignore-adopt")
         ignore_adopt = true;
+      else if (a == "--test-corrupt-adopt")
+        corrupt_adopt = true;
       else if (a == "--test-slow-adopt" && has)
         slow_adopt_ms = std::stol(argv[++i]);
       else if (a == "--test-keep-token")
@@ -679,6 +683,17 @@ int main(int argc, char **argv) {
       }
       if (kind == "adopt" && slow_adopt_ms > 0 && !ca::sandbox_field(msg, "manifest").is_nil())
         std::this_thread::sleep_for(std::chrono::milliseconds(slow_adopt_ms));
+      if (kind == "adopt" && corrupt_adopt) { // 4.14 a byte that changed on the way
+        se::value_t copy = msg;
+        if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d) {
+          auto entries = **d;
+          for (auto &[k, v] : entries)
+            if (auto *b = std::get_if<se::bytes_value>(&v.v); k == "bytes" && b && !b->data.empty())
+              b->data[b->data.size() / 2] ^= 0x01;
+          copy = se::make_dict(std::move(entries));
+        }
+        return replica->programs->on_control(kind, copy, why);
+      }
 #endif
       return replica->programs->on_control(kind, msg, why);
     }

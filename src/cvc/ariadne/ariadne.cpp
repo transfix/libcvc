@@ -80,6 +80,7 @@
 #include <cvc/state/state_exec/parser.h> // parse, parse_error
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/snapshot_digest.h> // 4.14, 4.15: a move's checksum
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
 #include <deque>
@@ -11596,7 +11597,10 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     manifest.push_back(se::make_dict(std::move(f)));
   }
   describe_scope(*m.link, sub);
-  // The snapshot in parts, the manifest with the last.
+  // The snapshot in parts, the manifest and the checksum of both with the last (4.14): the process
+  // computes it again over what it got and refuses the move, restoring nothing, when they differ.
+  se::value_t manifest_value = se::make_list(std::move(manifest));
+  const std::string digest = se::snapshot_digest({bytes, se::encode_cbor(manifest_value)});
   const std::size_t parts =
       std::max<std::size_t>(1, (bytes.size() + kMovePartBytes - 1) / kMovePartBytes);
   for (std::size_t i = 0; i < parts; ++i) {
@@ -11608,8 +11612,10 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
         {"parts", se::value_t(static_cast<std::int64_t>(parts))},
         {"bytes", se::value_t(se::bytes_value{
                       from < bytes.size() ? bytes.substr(from, kMovePartBytes) : std::string()})}};
-    if (i + 1 == parts)
-      f.emplace_back("manifest", se::make_list(std::move(manifest)));
+    if (i + 1 == parts) {
+      f.emplace_back("manifest", std::move(manifest_value));
+      f.emplace_back("digest", se::value_t(digest));
+    }
     link_send(*m.link, se::make_dict(std::move(f)));
   }
   for (const int pid : pids)

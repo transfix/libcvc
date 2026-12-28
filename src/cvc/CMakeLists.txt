@@ -158,6 +158,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/async_evaluator.h
   ../../inc/cvc/state/state_exec/async_stackless_evaluator.h
   ../../inc/cvc/state/state_exec/state_value_codec.h
+  ../../inc/cvc/state/state_exec/snapshot_digest.h
   ../../inc/cvc/state/state_exec/data_job.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
@@ -487,6 +488,7 @@ set(SOURCE_FILES
   state/state_exec/async_stackless_evaluator.cpp
   state/state_exec/state_value_codec.cpp
   state/state_exec/value_cbor.cpp
+  state/state_exec/snapshot_digest.cpp
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp

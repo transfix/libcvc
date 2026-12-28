@@ -63,6 +63,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/snapshot_digest.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -647,6 +648,27 @@ TEST_F(Move, AFailureLeavesTheInProcessFamilyRunning) {
   EXPECT_FALSE(s.get("result").empty());
 }
 
+// A byte of the snapshot changed on its way (the process's hook flips one as it comes): the
+// checksum the process computes over what came is not the shell's, so it restores nothing and
+// refuses the move, saying both; the shell thaws its copies and the family runs on here.
+TEST_F(Move, AChecksumMismatchRefusesItAndTheFamilyRunsOnHere) {
+  Shell s(dir, {}, {"--test-corrupt-adopt"});
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r = s.start(kCounting);
+  s.pump_for(50ms);
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+  const std::string why = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(why, "its process refused it: checksum mismatch: sent sha256:")) << why;
+  EXPECT_TRUE(contains(why, ", got sha256:")) << why;
+  EXPECT_FALSE(s.process());
+  EXPECT_FALSE(r->ended) << "it was frozen, not stopped";
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 60000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_FALSE(s.get("result").empty());
+}
+
 // Its process never answers: after 5 s the shell rolls back, and the family runs on here.
 TEST_F(Move, NoAnswerIn5sRollsItBack) {
   Shell s(dir, {}, {"--test-ignore-adopt"});
@@ -1026,6 +1048,21 @@ TEST_F(Move, ABinaryFromAnotherBuildFallsBackForAnOpenAndAMove) {
 }
 
 // The snapshot's bytes: a subtree crosses as it is; a host object refuses it, naming its type.
+// The checksum (snapshot_digest.h): SHA-256 over the parts, each with its length, so a part's
+// bytes cannot slide into the next; a mismatch says both digests, shortened.
+TEST(MoveSnapshot, TheChecksumCoversEachPartAndItsLength) {
+  const std::string one = se::snapshot_digest(std::string_view("abc"));
+  EXPECT_EQ(one, "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_EQ(se::snapshot_digest({"ab", "c"}), se::snapshot_digest({"ab", "c"}));
+  EXPECT_NE(se::snapshot_digest({"ab", "c"}), se::snapshot_digest({"a", "bc"}));
+  EXPECT_NE(se::snapshot_digest({"abc"}), one) << "a part carries its length";
+  EXPECT_EQ(se::check_snapshot_digest(one, one), "");
+  EXPECT_EQ(se::check_snapshot_digest(one, se::snapshot_digest(std::string_view("abd"))),
+            "checksum mismatch: sent sha256:ba7816bf8f01, got sha256:a52d159f2626");
+  EXPECT_EQ(se::check_snapshot_digest("", one), "checksum missing");
+  EXPECT_EQ(se::short_digest("not one"), "not one");
+}
+
 TEST(MoveSnapshot, ASubtreeCrossesAndAHostObjectDoesNot) {
   cvc::app app;
   cvc::state &t = cvc::state::instance(app);
