@@ -2066,6 +2066,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_players.h)
 # forwarder. It needs no pipe of its own.
 list(APPEND SOURCE_FILES ariadne/sandbox_move.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_move.h)
+# SH17h: moving a running application to another ari (4.15): the TCP port (native) or the relay's
+# streams, and the handshake that proves the sender.
+list(APPEND SOURCE_FILES ariadne/ari_move.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ari_move.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
