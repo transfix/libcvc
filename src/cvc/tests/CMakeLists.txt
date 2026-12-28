@@ -12,6 +12,8 @@ add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 # UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
 add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2).
+add_executable(ariadne_appearance_test ariadne_appearance_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 # ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
@@ -29,6 +31,10 @@ else()
   set_source_files_properties(ariadne_scene_world_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 add_executable(ariadne_scene_quality_test ariadne_scene_quality_test.cpp)
+# The camera rig (camera_rig.h) and pose binding (physics/pose_binding.h) cvcGL shares with a
+# renderer of its own.
+add_executable(ariadne_camera_rig_test ariadne_camera_rig_test.cpp)
+add_executable(physics_pose_binding_test physics_pose_binding_test.cpp)
 # A document's swarm of navigating vehicles, run headless (scene_swarm.h).
 add_executable(ariadne_scene_swarm_test ariadne_scene_swarm_test.cpp)
 add_executable(ariadne_server_document_test ariadne_server_document_test.cpp)
@@ -592,6 +598,7 @@ set(TEST_TARGETS
   ariadne_loader_test
   ariadne_schema_test
   ariadne_ui_theme_test
+  ariadne_appearance_test
   ariadne_doc_coverage_test
   ariadne_fmt_test
   ariadne_doc_fetch_test
@@ -599,6 +606,8 @@ set(TEST_TARGETS
   ariadne_runtime_test
   ariadne_scene_world_test
   ariadne_scene_quality_test
+  ariadne_camera_rig_test
+  physics_pose_binding_test
   ariadne_scene_swarm_test
   ariadne_server_document_test
   ariadne_bind_test
@@ -1111,6 +1120,14 @@ target_link_libraries(ariadne_ui_theme_test
 )
 target_compile_definitions(ariadne_ui_theme_test
   PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(ariadne_appearance_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_appearance_test
+  PRIVATE CVC_APPEARANCE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -1134,6 +1151,20 @@ target_link_libraries(ariadne_runtime_test
 )
 
 target_link_libraries(ariadne_scene_world_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_camera_rig_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(physics_pose_binding_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3941,6 +3972,7 @@ cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_ui_theme_test)
+cvc_discover_tests(ariadne_appearance_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
@@ -3951,6 +3983,8 @@ cvc_discover_tests(ariadne_runtime_test)
 # the scene's wind runs as long: 900 s each, as the segmentation action test has.
 cvc_discover_tests(ariadne_scene_world_test PROPERTIES TIMEOUT 900)
 cvc_discover_tests(ariadne_scene_quality_test)
+cvc_discover_tests(ariadne_camera_rig_test)
+cvc_discover_tests(physics_pose_binding_test)
 cvc_discover_tests(ariadne_scene_swarm_test)
 cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)

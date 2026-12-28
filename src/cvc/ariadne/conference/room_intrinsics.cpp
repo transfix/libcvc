@@ -388,6 +388,12 @@ std::string joined_of(cvc::app &app, const std::string &room_id, const std::stri
       join_path({room_participant_path(room_id, pid).c_str(), "presence", "joined"}));
   return pr ? pr->value() : std::string();
 }
+// Whether PID's watch.entities in ROOM-ID is "1" (room_watch).
+bool watching(cvc::app &app, const std::string &room_id, const std::string &pid) {
+  cvc::state *w = app.root().findDescendant(
+      join_path({room_participant_path(room_id, pid).c_str(), "watch", "entities"}));
+  return w && w->value() == "1";
+}
 } // namespace
 
 std::vector<std::string> room_departures::reap(cvc::app &app, const std::string &room_id,
@@ -409,8 +415,11 @@ std::vector<std::string> room_departures::reap(cvc::app &app, const std::string 
   std::vector<std::string> out;
   for (auto it = _left.begin(); it != _left.end();) {
     const std::string &pid = it->first;
-    if (joined_of(app, room_id, pid) == "1") {
-      it = _left.erase(it); // back: its next departure starts a new wait
+    // Back, or a watcher back on its connection (it never joins, so its node would otherwise be
+    // removed under it, watch leaf and all): its next departure starts a new wait.
+    if (joined_of(app, room_id, pid) == "1" ||
+        (connected.count(pid) != 0 && watching(app, room_id, pid))) {
+      it = _left.erase(it);
       continue;
     }
     away &a = it->second;
@@ -492,6 +501,33 @@ std::vector<room_participant> room_roster(cvc::app &app, const std::string &room
     if (cvc::state *nm = app.root().findDescendant(join_path({full.c_str(), "profile", "name"})))
       rp.name = nm->value();
     out.push_back(std::move(rp));
+  }
+  return out;
+}
+
+void room_watch(cvc::app &app, const std::string &room_id, const std::string &pid, bool on) {
+  // Only this participant's own subtree, as room_join: room_write_gate admits the leaf.
+  const std::string sp = room_participant_path(room_id, pid);
+  set_replicated(app, join_path({sp.c_str(), "watch", "entities"}), on ? "1" : "0");
+}
+
+std::vector<std::string> room_watchers(cvc::app &app, const std::string &room_id) {
+  std::vector<std::string> out;
+  const std::string pp = participants_path(room_id);
+  cvc::state *parts = app.root().findDescendant(pp);
+  if (!parts)
+    return out;
+  // The pids are the immediate children: one segment below pp (children() is a deep walk by full
+  // path, as room_roster reads it).
+  const std::string prefix = pp + cvc::state::SEPARATOR;
+  for (const std::string &full : parts->children()) {
+    if (full.rfind(prefix, 0) != 0)
+      continue;
+    const std::string pid = full.substr(prefix.size());
+    if (pid.find(cvc::state::SEPARATOR) != std::string::npos)
+      continue;
+    if (watching(app, room_id, pid) && joined_of(app, room_id, pid) != "1")
+      out.push_back(pid);
   }
   return out;
 }

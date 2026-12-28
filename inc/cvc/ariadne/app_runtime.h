@@ -272,6 +272,17 @@ public:
   // file another user owns, or others can write) is posted to the feed, and nothing is read from it
   // or written over it.
   void set_settings_store(std::shared_ptr<SettingsStore> store);
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  // The system's mode as the host tells it (4.4): "dark", "light", or "" when it cannot
+  // (Runtime::set_system_appearance).
+  void set_system_appearance(const std::string &mode);
+  // --appearance: `default`, an installed theme's id, or a theme document's path (relative to the
+  // working directory) or URI, drawn this run in place of the user's theme and without their
+  // overrides; their settings are left as they are (Runtime::set_appearance_override). "" draws
+  // theirs. A theme document given to load() as the document is drawn this way too, in the
+  // appearance gallery (cvc://components/appearance_gallery.ari, Q15).
+  void set_appearance(const std::string &theme);
   // Write what changed since the last write now. "" or what went wrong (also posted).
   std::string save_settings();
   // Where the document's settings are kept: a path or localStorage['...']; "" when nothing is.
@@ -471,6 +482,9 @@ public:
 
 private:
   void ensure_intrinsics(); // lazily install the verbs' providers (rt_.add_program_intrinsics)
+  // ARIADNE_THEMES.md 3.1 (Q15): when the file at `path` is a theme document, the appearance
+  // gallery's path, with the theme set as this run's look; else "".
+  std::string theme_gallery_for(const std::string &path);
 
   cvc::app &app_;
   std::string prefix_;

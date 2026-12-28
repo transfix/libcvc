@@ -105,7 +105,12 @@ jobs:
   # (a job's `if:` can't see `matrix`, and a step's runs on the lane's runner), so the lane list
   # is made here, on a Linux runner, and build-recipe takes it as its matrix.
   plan:
-    runs-on: ubuntu-latest
+    # This repository's self-hosted Linux runners, as llm-gate: the job runs only the script below,
+    # checking nothing out, and on the account's hosted runners it queued about 3 hours
+    # (2026-12-20) before the lanes it plans could even queue. A pull request from a fork keeps a
+    # hosted runner, and so does the scheduled run: its look at master's caches needs `gh cache`
+    # and jq, which catx-03-libcvc's gh 2.4 and image lack.
+    runs-on: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux", "X64"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     # actions: read for the scheduled run's look at master's compiler caches.
     permissions:

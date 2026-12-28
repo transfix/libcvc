@@ -361,8 +361,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
   `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
   anything else `run`. Any other value warns and means `run`.
-- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
-  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`
+  is a flag or `confined`, the default: on where the reader's platform confines the processes it
+  starts, off elsewhere. `refuse_unconfined:`, a flag, off by default, refuses an entry that would
+  run not isolated (below). `max:`, 0 to 127 (16 by default), is the most such processes at once.
   With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
   the written field is only the default for a leaf that holds no such value. It applies to an
   entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
@@ -448,6 +450,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - With `refuse_unconfined` on, an entry that would be badged *not isolated* is refused instead,
+    its `error` saying why: before its process starts where the reader starts none or its platform
+    confines none, and when its process answers where that process is not confined. Nothing of
+    its document runs. An entry with `own` off is not badged, so not refused.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
     process; a field that cannot be read keeps its default.
 
@@ -1202,6 +1208,25 @@ state subtree and the literal fields are its defaults; `override:` (`never`, `as
 answers an application's request to take the main window over. A host draws what its capabilities
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
+
+#### `appearance:`
+
+**Schema:** `$defs/appearance`. **When:** load step 7; resolved again, before a frame is drawn,
+when a leaf of its `bind:` subtree changes, the system's mode changes or the theme catalogue
+changes.
+
+The look the document is drawn in: `theme:` (an installed theme's id; `default` when none is
+given), `mode:` (`dark`, `light` or `system`; with none, the theme's first variant, dark for every
+built-in), `terminal:` (`own` or `theme`), `scale:` (0.5 to 3), and overrides of single `colors:`,
+`metrics:` and `fonts:`. With `bind:`, each field is a leaf of that state subtree and the literal
+fields are its defaults. A literal `theme:` may also name a theme document by URI, relative to the
+document or `cvc://`, never `http(s)`; it applies only while the subtree names no theme. A theme
+that cannot be used is drawn as `default`, and the reason is mirrored. The look is mirrored under
+`ariadne.appearance`: `theme`, `variant`, `system`, `status`, `error`, `roles.<role>`,
+`contrast.<pair>`, `honours.*` and the installed `themes.<i>.*`. Only the outermost document's
+counts: a fragment's warns and is ignored. A host's `--appearance` draws any document in a theme for
+one run, without the user's overrides. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md)
+section 4.
 
 #### `theme:`
 
@@ -4638,7 +4663,9 @@ keep the built-in.
 - A generator is used once: a value it has given is not given again.
 - An exception raised in a generator's body ends the generator and is raised where it was
   advanced.
-- A generator's body may not use `with-lock`.
+- A generator's body may not use `with-lock`. Its `(fork)` is a `RuntimeError` with `reason`
+  `"data-job"`: the call advancing the generator waits on the body, so a child could not finish
+  it.
 
 #### Objects, apply and send
 
@@ -5177,7 +5204,9 @@ document's own processes have none yet.
   possibly on another thread, and has no document resources there (its `stream-open` and
   `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
   values only by messages and through the state tree.
-- `fork` inside `with-lock` is a `LockError`.
+- `fork` inside `with-lock` is a `LockError`. `fork` in a generator's body, or inside a native
+  function's data job (a host's script slice calling it, say), is a `RuntimeError` with `reason`
+  `"data-job"`. Neither makes a child.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
 - In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes
@@ -5393,7 +5422,7 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
   `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
 - `code` is nil when a signal ended the program; `signal` names it.
 
-**Guide:** §10.10.
+**Guide:** §10.11.
 
 #### Data
 
