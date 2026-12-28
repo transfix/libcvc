@@ -2006,6 +2006,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
 # roles, their derivation, the look resolved, contrast, the terminal mappings.
 list(APPEND SOURCE_FILES ariadne/ui_theme.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2): appearance: leaves, the theme catalogue,
+# the mirror.
+list(APPEND SOURCE_FILES ariadne/appearance.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/appearance.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
@@ -3671,6 +3675,15 @@ install(FILES ${PROJECT_BINARY_DIR}/inc/cvc/ariadne/sandbox_build.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cvc/ariadne
   COMPONENT libcvc
 )
+# ARIADNE_SHELL_SH17.md 5.7 (SH17e-6) the shell's sandbox test hooks: SandboxOptions::
+# platform_confines, which stands for a platform a test does not run on, is honoured only in a
+# build with the tests; any other build takes the platform's own answer
+# (sandbox_processes_confined()), so no caller can say a platform confines when it does not. On the
+# one file that reads it, so turning the tests on rebuilds no more.
+if(CVC_BUILD_TESTS)
+  set_property(SOURCE ariadne/ariadne.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               CVC_SANDBOX_TEST_HOOKS=1)
+endif()
 
 # ARIADNE_SHELL_SH17.md 4.2, 4.7 (SH17a) win32k lockdown (SH17e) needs a sandbox process that loads
 # neither user32 nor gdi32. ari-sandbox links libcvc, and libcvc reaches them only through these:

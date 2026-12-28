@@ -126,6 +126,8 @@ struct HostOptions {
   // across runs (AppRuntime::set_settings_store), and where ("" = the user's config dir).
   bool saved_settings = true;
   std::string settings_dir;
+  // --appearance THEME: the look this run draws in (AppRuntime::set_appearance), "" = the user's.
+  std::string appearance;
   NetHostConfig net;                    // --net, --net-allow, --net-policy, --credential-store
   ProcHostConfig proc; // --proc-allow, --proc-policy, --proc-env, --proc-allow-any, the limits
   std::string media_play;               // --media-play auto|always|never; "" = auto (§5.13)

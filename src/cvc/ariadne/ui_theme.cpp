@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/ui_theme.h>
@@ -379,9 +380,7 @@ const char *term_depth_name(TermDepth d) {
   return "";
 }
 
-namespace {
-// Each role as it is seen: composited over what lies behind it (section 9).
-std::array<UiColor, kUiRoleCount> opaque_roles(const std::array<UiColor, kUiRoleCount> &r) {
+std::array<UiColor, kUiRoleCount> ui_opaque_roles(const std::array<UiColor, kUiRoleCount> &r) {
   std::array<UiColor, kUiRoleCount> o{};
   const auto at = [&](UiRole x) { return r[idx(x)]; };
   const UiColor bg = ui_over(at(UiRole::background), kBlack);
@@ -400,6 +399,7 @@ std::array<UiColor, kUiRoleCount> opaque_roles(const std::array<UiColor, kUiRole
   return o;
 }
 
+namespace {
 bool own_terminal_role(UiRole r) {
   return r == UiRole::text || r == UiRole::surface || r == UiRole::raised ||
          r == UiRole::background;
@@ -408,7 +408,7 @@ bool own_terminal_role(UiRole r) {
 
 std::array<TermColor, kUiRoleCount> ui_term_ansi(const std::array<UiColor, kUiRoleCount> &roles,
                                                  const std::map<UiRole, TermColor> &given) {
-  const std::array<UiColor, kUiRoleCount> o = opaque_roles(roles);
+  const std::array<UiColor, kUiRoleCount> o = ui_opaque_roles(roles);
   std::array<TermColor, kUiRoleCount> out{};
   for (std::size_t i = 0; i < kUiRoleCount; ++i) {
     const UiRole r = static_cast<UiRole>(i);
@@ -423,7 +423,7 @@ std::array<TermColor, kUiRoleCount> ui_term_ansi(const std::array<UiColor, kUiRo
 }
 
 TermColor ui_term_color(const UiLook &look, UiRole role, TermDepth d) {
-  const UiColor c = opaque_roles(look.roles)[idx(role)];
+  const UiColor c = ui_opaque_roles(look.roles)[idx(role)];
   switch (d) {
   case TermDepth::truecolor:
     return TermColor{TermColor::Kind::rgb, 0, c};
@@ -470,7 +470,7 @@ std::vector<UiContrastShortfall> check_ui_contrast(const UiLook &look, TermDepth
   if (d == TermDepth::mono)
     return out;
   const bool dark = look.variant == UiVariant::dark;
-  const std::array<UiColor, kUiRoleCount> o = opaque_roles(look.roles);
+  const std::array<UiColor, kUiRoleCount> o = ui_opaque_roles(look.roles);
   // The ratio of `a` over `b` as drawn at this depth. `fill`: a terminal draws `a` as a background
   // (a button, a field), else as text or a line. A text pair that becomes one colour there is
   // drawn inverse (5.4) and passes: 0 here. Anything else that does is not seen: 1.
@@ -556,6 +556,80 @@ std::vector<std::string> builtin_ui_theme_ids() {
 bool is_builtin_ui_theme(std::string_view id) {
   return std::any_of(std::begin(kBuiltinIds), std::end(kBuiltinIds),
                      [&](const char *b) { return id == b; });
+}
+
+namespace {
+// Section 3.4's metrics and their clamps: one number each, or a pair (x, y).
+struct MetricOne {
+  const char *key;
+  std::optional<float> UiMetrics::*field;
+  float lo, hi;
+};
+struct MetricTwo {
+  const char *key;
+  std::optional<std::array<float, 2>> UiMetrics::*field;
+  float hi0, hi1;
+};
+constexpr MetricOne kMetricOne[] = {{"window_rounding", &UiMetrics::window_rounding, 0, 16},
+                                    {"control_rounding", &UiMetrics::control_rounding, 0, 12},
+                                    {"window_border", &UiMetrics::window_border, 0, 3},
+                                    {"control_border", &UiMetrics::control_border, 0, 3},
+                                    {"indent", &UiMetrics::indent, 0, 48},
+                                    {"scrollbar", &UiMetrics::scrollbar, 6, 32}};
+constexpr MetricTwo kMetricTwo[] = {{"window_padding", &UiMetrics::window_padding, 32, 32},
+                                    {"control_padding", &UiMetrics::control_padding, 24, 16},
+                                    {"spacing", &UiMetrics::spacing, 24, 16},
+                                    {"inner_spacing", &UiMetrics::inner_spacing, 16, 16}};
+
+std::optional<float> number_of(std::string_view t) {
+  t = trim(t);
+  if (t.empty())
+    return std::nullopt;
+  const std::string s(t);
+  char *end = nullptr;
+  const double v = std::strtod(s.c_str(), &end);
+  if (end != s.c_str() + s.size() || !std::isfinite(v))
+    return std::nullopt;
+  return static_cast<float>(v);
+}
+} // namespace
+
+bool set_ui_metric(UiMetrics &m, std::string_view name, std::string_view text) {
+  for (const MetricOne &o : kMetricOne)
+    if (name == o.key) {
+      const auto v = number_of(text);
+      if (!v)
+        return false;
+      m.*o.field = std::clamp(*v, o.lo, o.hi);
+      return true;
+    }
+  for (const MetricTwo &t : kMetricTwo)
+    if (name == t.key) {
+      // "8,4", "8 4" or "[8, 4]".
+      std::string s(text);
+      for (char &c : s)
+        if (c == '[' || c == ']' || c == ',')
+          c = ' ';
+      const std::string_view sv = trim(s);
+      const std::size_t gap = sv.find(' ');
+      if (gap == std::string_view::npos)
+        return false;
+      const auto x = number_of(sv.substr(0, gap)), y = number_of(sv.substr(gap + 1));
+      if (!x || !y)
+        return false;
+      m.*t.field = std::array<float, 2>{std::clamp(*x, 0.0f, t.hi0), std::clamp(*y, 0.0f, t.hi1)};
+      return true;
+    }
+  return false;
+}
+
+std::vector<std::string> ui_metric_names() {
+  std::vector<std::string> out;
+  for (const MetricOne &o : kMetricOne)
+    out.emplace_back(o.key);
+  for (const MetricTwo &t : kMetricTwo)
+    out.emplace_back(t.key);
+  return out;
 }
 
 namespace {
@@ -858,7 +932,7 @@ UiLook resolve_ui_look(const UiTheme &theme, UiMode mode, const UiOverrides &ove
   // theme's own is (4.2), and what derives from it is derived again. A theme's own value is its
   // own, under the floor or not: the Appearance section shows its ratios (section 9).
   const auto under = [&](const std::array<UiColor, kUiRoleCount> &r, UiRole fg) {
-    const std::array<UiColor, kUiRoleCount> o = opaque_roles(r);
+    const std::array<UiColor, kUiRoleCount> o = ui_opaque_roles(r);
     return ui_contrast(ui_over(r[idx(fg)], o[idx(UiRole::surface)]), o[idx(UiRole::surface)]) < 3.0;
   };
   constexpr UiRole kFloor[] = {UiRole::text, UiRole::muted, UiRole::link};
@@ -1048,37 +1122,17 @@ struct Reader {
   void metrics(const YAML::Node &n, UiMetrics &m, const std::string &where) {
     if (!n.IsMap())
       return warn(where + " is not a map; skipped");
-    struct One {
-      const char *key;
-      std::optional<float> UiMetrics::*field;
-      float lo, hi;
-    };
-    struct Two {
-      const char *key;
-      std::optional<std::array<float, 2>> UiMetrics::*field;
-      float hi0, hi1;
-    };
-    constexpr One kOne[] = {{"window_rounding", &UiMetrics::window_rounding, 0, 16},
-                            {"control_rounding", &UiMetrics::control_rounding, 0, 12},
-                            {"window_border", &UiMetrics::window_border, 0, 3},
-                            {"control_border", &UiMetrics::control_border, 0, 3},
-                            {"indent", &UiMetrics::indent, 0, 48},
-                            {"scrollbar", &UiMetrics::scrollbar, 6, 32}};
-    constexpr Two kTwo[] = {{"window_padding", &UiMetrics::window_padding, 32, 32},
-                            {"control_padding", &UiMetrics::control_padding, 24, 16},
-                            {"spacing", &UiMetrics::spacing, 24, 16},
-                            {"inner_spacing", &UiMetrics::inner_spacing, 16, 16}};
     for (const auto &kv : n) {
       const std::string key = text_of(kv.first);
       const std::string at = where + "." + key;
       bool known = false;
-      for (const One &o : kOne)
+      for (const MetricOne &o : kMetricOne)
         if (key == o.key) {
           known = true;
           if (const auto v = number(kv.second, at))
             m.*o.field = std::clamp(static_cast<float>(*v), o.lo, o.hi);
         }
-      for (const Two &t : kTwo)
+      for (const MetricTwo &t : kMetricTwo)
         if (key == t.key) {
           known = true;
           if (!kv.second.IsSequence() || kv.second.size() != 2) {
