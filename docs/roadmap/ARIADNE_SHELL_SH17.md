@@ -1185,10 +1185,15 @@ sandboxed applications are running in process.
 5. **Restore it in the sandbox process.**
    1. The shell starts the sandbox process and sends the snapshot as chunks, with the mount's
       state.
-   2. The sandbox process restores the family frozen, with the same pids. Those pids fall outside
+   2. The shell's offer carries the SHA-256 checksum of what it sends: the snapshot's parts and
+      the manifest, each behind its length (`snapshot_digest`, `state_exec/snapshot_digest.h`).
+      The sandbox process computes it again over what came, before it restores anything. On a
+      mismatch it refuses the move (*checksum mismatch: sent sha256:…, got sha256:…*), and the
+      shell thaws its copies.
+   3. The sandbox process restores the family frozen, with the same pids. Those pids fall outside
       its own range (4.4), so they cannot collide, and its pid source carries on past them. Their
       natives come from environments its program host builds for each process (MC.7).
-   3. It acknowledges.
+   4. It acknowledges.
 6. **Finish, or roll back.**
    - On the acknowledgement, the shell kills its copies and routes the mount out of process. The
      sandbox process thaws the family.
@@ -1196,6 +1201,64 @@ sandboxed applications are running in process.
      its own copies.
 
    The family never runs on both sides at once. This is td 4.20's rule, applied to a whole family.
+
+### 4.15 Moving a running application to another ari (SH17h)
+
+4.14 moves an application into a process the shell starts. SH17h moves it into another `ari` that
+is already running: on the same machine, on another one, or in a browser page. The family, its
+freeze, its eligibility and its snapshot are 4.14's. What differs is where it goes, who may send
+it, and that the target opens the document itself.
+
+1. **The link.** The two ari exchange frames, each the CBOR of a map behind its length
+   (`ari_move.h`). There are two links:
+   - a TCP port: the target listens (`--accept-moves 127.0.0.1:7781`), and the source dials it
+     (`--move-to 127.0.0.1:7781`). Native only: a browser page cannot listen.
+   - the relay: both join one with `--relay`. The target publishes the name it accepts moves as
+     in its participant subtree (`ari.moves`); the source finds the participant by that name and
+     opens two relay byte streams (`room_streams.h`; tags `ari.move` and `ari.move.back`, which
+     programs cannot use). This is how a browser page moves an application, either way.
+2. **The proof.** Accepting a move runs another process's program here, so it is off unless
+   `--accept-moves` is given, and that needs a way to prove the sender. The target sends a
+   32-byte random challenge. The sender answers with either or both of:
+   - an HMAC-SHA256 of the challenge and both names, keyed by a shared token
+     (`--move-token FILE`). The token never crosses the link.
+   - an Ed25519 signature of the same, by a key the target trusts (`--move-key SPEC` on the
+     sender, `--move-trust KEY|FILE` on the target). `ari move-key` prints the public key.
+
+   A proof that checks neither way is refused before anything is sent.
+3. **The offer.** The source freezes and snapshots as 4.14 does. It sends the document's URI, its
+   entry (args, argv, grants), the subtree's state, the family, and a manifest saying what each
+   member is (the resident, an action, a child) and its scope. It sends the SHA-256 checksum of
+   all of it first, then the bytes in parts of at most 1 MiB, 64 MiB in all. The checksum is
+   sealed to the proof: an HMAC by the token, or a signature by the key, over the challenge, both
+   names and the checksum. Without the seal, one on the way could change the bytes and send the
+   checksum of what it changed.
+4. **The target's check.** The target computes the checksum again over what came. On a mismatch,
+   or a seal that does not check, it refuses the move and restores nothing; the source thaws its
+   family, which runs on there.
+   Otherwise it opens the document from the same URI in its own shell slot, under an entry of its
+   own (the same id when free), with the moved state in place and its `init:` marked as run.
+   - Its principal is what the target decides from the URI. A `file:` or `remote:` document stays
+     sandboxed, and holds no more than the target's slot grants. The source's catalog flag does
+     not cross.
+   - The target refuses a document whose `on_tick:` or `functions:` differ from what the source
+     ran: the moved resident would run another program.
+   - It restores the family with new pids (`family_pids::remap`), and answers with the pid map.
+5. **Finish, or roll back.**
+   - On the answer, the source kills its copies, sends the messages that came on the family's
+     keys since the snapshot, and sends a thaw. A program the source started there (an action)
+     ends at the source saying it moved. A `(kill pid)` at the source for an old pid goes on to
+     the target, by its new pid. The application's entry and state at the source go.
+   - On a refusal, a closed link, or no answer within 15 s, the source thaws its family.
+
+   The family never runs on both sides at once.
+6. **The whole document.** `(document-move)`, or the document's own menu item, moves the
+   document at the top of the source into the target's shell as an application. Its key, pointer
+   and signal residents stay at the source, which quits once the target says it runs it. Its
+   `argv` crosses as the entry's argv; what the source mirrored under `ariadne.` does not.
+
+The source starts a move from the application's menu (*Move to ari at ADDR*, when it was started
+with `--move-to`), or with `(app-move AS [TO])` from the shell's programs.
 
 ## 5. Phases
 
@@ -1211,6 +1274,7 @@ programs or drawing, as section 1 of the shell doc requires.
 | SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`, which makes `SandboxProcess::confined()` true there and takes off the *not isolated* badge that every entry with a process of its own has until then (4.7); the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
 | SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
 | SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
+| SH17h | Moving a running application, or the whole document, to another ari (4.15): the link (a TCP port, or the relay's streams, which a browser page uses), the proof (a token's HMAC, a trusted Ed25519 key), the checksum, the adoption in the target's shell slot | an application moved mid-run ends there as an unmoved one does (result, step count), nothing of it left at the source; its resident ticks on there, its `init:` not run again; a checksum mismatch is refused and it runs on at the source; a wrong token, an untrusted key, a target that does not accept moves, and no answer each leave it running at the source; a `file:` document stays sandboxed there; the whole document moves and the source quits; through a relay between two `ari` processes; moves are off by default |
 
 **Order.**
 
@@ -1218,6 +1282,7 @@ programs or drawing, as section 1 of the shell doc requires.
 - SH17e needs SH17d.
 - SH17f needs SH17c and section 6's MC.0 to MC.8.
 - SH17g needs SH15 and SH17e.
+- SH17h needs SH17f.
 
 SH17 as a whole stays off the golden's critical path (decision 13).
 
@@ -1239,6 +1304,7 @@ SH6 own, with the same rule.
 | SH17e | 12-18 (three platforms, each with CI probes) |
 | SH17f | 5-7, after section 6 |
 | SH17g | 2-3 |
+| SH17h | 5-7 |
 
 ### 5.1 As built in SH17a
 
@@ -3415,6 +3481,82 @@ release's `publish-cvcpkg.yml`.
   `prlimit`).
 - 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
   the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
+
+### 5.8 As built in SH17h
+
+SH17h is one PR, after SH17f's checksum (`snapshot_digest`, 5.6). It adds no scheduler API: the
+family's freeze, snapshot and restore are SH17f's, with `family_pids::remap` on the target.
+
+**Where it is.**
+
+- `inc/cvc/ariadne/ari_move.h` and `src/cvc/ariadne/ari_move.cpp`: the address
+  (`MoveAddress`: `HOST:PORT` or `relay:NAME`), the credentials (`read_move_token`,
+  `read_move_seed`, `read_move_trust`, `move_public_key`), the frames (`encode_move_frame`,
+  `MoveFrameReader`, at most `kAriMoveFrameMax`, 1 MiB and 64 KiB), the links (`MoveLink`: TCP,
+  native only; the relay's two byte streams), the handshake and the seal (`MoveChannel`), and
+  `MoveHost`, which ari makes from its flags and installs on the app (`move_host`).
+- The shell's side is in `ariadne.cpp`: `AriMoveOut` and `AriMoveIn`, a move each way under way;
+  `AriAway`, a family that moved, for the `(kill pid)`s that follow it; `can_ari_move`,
+  `begin_ari_move`, `step_ari_moves`, `try_ari_move`, `finish_ari_move`, `roll_back_ari_move`,
+  `step_ari_move_in`, `prepare_adoption`, `adopt_family` and `drop_adoption`. Each frame's step
+  runs before `reconcile_mounts`; a mount a move closed replans the Windows menu first, since the
+  frame's plan still points at it.
+- `sandbox_move.h`: `encode_move_snapshot` and `move_state_refusal` skip the top-level children
+  a whole-document move does not carry (`argv`, `args`, `ariadne`).
+- `room_streams.h`: `reserve_tag`, which keeps a tag from programs, and `take_offer(tag)`.
+- `src/ari/main.cpp`: the flags (`--accept-moves`, `--move-to`, `--move-token`, `--move-key`,
+  `--move-trust`, `--move-name`), `ari move-key`, and the lines ari prints (*accepting moves at
+  ADDR*, *move key HEX*). `ari test` takes them too, after `--relay`.
+- `src/ari/web/ari-web.js`: `"device_identity": true` keeps a device key in the page's storage, as
+  arigl's page does, for `--move-key device`.
+
+**The relay.** arisrv lets two participants stream to each other only when both are present in
+the room (its roster). A `MoveHost` on a relay writes its own `presence.joined`, as a document's
+`(room-join)` does, so an ari whose document never joins still can. The target's name is
+`ari.moves` in its participant subtree; the source looks it up there each try. arisrv allows 60
+stream opens a minute.
+
+**Running it.** Two native ari on one machine, over TCP:
+
+```sh
+ari run --accept-moves 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+ari run --move-to 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+```
+
+Through a relay, the target gives `--relay URL --accept-moves relay:NAME` and the source `--relay
+URL --move-to relay:NAME`. A browser page gives the same flags in its config, with
+`"device_identity": true` and `--move-key device`; the other side trusts the key the page prints
+(*move key HEX*). What each prints is in ARIADNE.md §6.8.
+
+**Tests.**
+
+- `ariadne_ari_move_test`: two ari in one process, each its own `cvc::app`, `Runtime` and move
+  host, over loopback TCP. An application moved mid-run ends as an unmoved one does; its resident
+  ticks on there; a corrupted transfer is refused and it runs on at the source; a wrong token, a
+  target that did not opt in, and one that never answers (15 s) each leave it running at the
+  source; a document from a file stays sandboxed there; the whole document moves into a shell;
+  moving is off by default. The frames, the HMAC (RFC 4231's case 2), the handshake by token and
+  by key, and the seal run over an in-memory link.
+- `ari_move_test` (`src/ari`): arisrv and two `ari test` processes; one moves an application to
+  the other through the relay, and the target checks its state and that it ticks on.
+- `ariadne_sandbox_move_test`: the checksum's parts and lengths, and SH17f's move refusing a
+  mismatch.
+
+**Left for later.**
+
+- Nothing is encrypted. The proof and the seal say who sent the bytes and that they came whole;
+  anyone on the link can read them. Between machines, tunnel the port over SSH or use a `wss://`
+  or `grpcs://` relay.
+- A browser page moves only through the relay: it cannot listen. Native to native through the
+  relay is tested; a page at either end is built by CI's wasm job but not run against a native ari
+  by a test.
+- An application in a process of its own (SH17f) does not move to another ari; it moves back
+  first, when SH17f can do that.
+- The target needs a `mounts:` slot to open it in (a shell).
+- What 4.14 refuses still refuses: a stream it holds, data it stored under the mount, a call or a
+  lock in flight. A whole-document move leaves its key, pointer and signal residents at the
+  source, which quits once the target runs it.
+- A move is one application at a time, to one target at a time.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
