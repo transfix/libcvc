@@ -42,12 +42,25 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// windows.h first
+#include <aclapi.h>
+#include <sddl.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace ca = cvc::ariadne;
 namespace se = cvc::state_exec;
@@ -698,4 +711,127 @@ TEST(AriMoveHandshake, TheOffersSealBindsItsChecksumToTheProof) {
   ASSERT_EQ(k.receiver->phase(), ca::MoveChannel::Phase::ready) << k.receiver->why();
   EXPECT_TRUE(k.receiver->seal_ok(sealed(*k.sender, digest), digest));
   EXPECT_FALSE(k.receiver->seal_ok(sealed(*k.sender, digest), other));
+}
+
+// The token an accepting ari makes for --move-token FILE: 256 random bits in hex, in a file only
+// the user may read from the moment it exists. A token file others may read is refused, as the
+// credential store's is (private_file.h).
+struct AriMoveToken : AriMove {};
+
+#if defined(_WIN32)
+// The SID of the user this process runs as, in SDDL's text.
+std::wstring me_sid() {
+  HANDLE token = nullptr;
+  if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+    return std::wstring();
+  DWORD n = 0;
+  ::GetTokenInformation(token, TokenUser, nullptr, 0, &n);
+  std::vector<BYTE> buf(n);
+  std::wstring out;
+  LPWSTR text = nullptr;
+  if (n > 0 && ::GetTokenInformation(token, TokenUser, buf.data(), n, &n) &&
+      ::ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(buf.data())->User.Sid, &text)) {
+    out = text;
+    ::LocalFree(text);
+  }
+  ::CloseHandle(token);
+  return out;
+}
+// The file's access list, in SDDL's text ("D:P(A;;FA;;;SY)...").
+std::wstring access_list(const fs::path &p) {
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                              nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS)
+    return std::wstring();
+  LPWSTR text = nullptr;
+  std::wstring out;
+  if (::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+          sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr)) {
+    out = text;
+    ::LocalFree(text);
+  }
+  ::LocalFree(sd);
+  return out;
+}
+// Give the file an access list of `sddl`, nothing inherited.
+bool set_access_list(const fs::path &p, const std::wstring &sddl) {
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
+                                                              nullptr))
+    return false;
+  BOOL present = FALSE, defaulted = FALSE;
+  PACL dacl = nullptr;
+  const bool ok =
+      ::GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present &&
+      ::SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+  ::LocalFree(sd);
+  return ok;
+}
+std::size_t count_of(const std::wstring &s, const std::wstring &part) {
+  std::size_t n = 0;
+  for (std::size_t at = s.find(part); at != std::wstring::npos; at = s.find(part, at + 1))
+    ++n;
+  return n;
+}
+#endif
+
+TEST_F(AriMoveToken, AnAcceptingAriMakesItForTheUserAlone) {
+  const fs::path file = dir / "keys" / "move.token"; // its folder is made too
+  std::string token;
+  ASSERT_EQ(ca::read_move_token(file.string(), true, token), "");
+  ASSERT_EQ(token.size(), 64u);
+  EXPECT_EQ(token.find_first_not_of("0123456789abcdef"), std::string::npos) << token;
+  {
+    std::ifstream in(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(text, token + "\n");
+  }
+#if defined(_WIN32)
+  const std::wstring acl = access_list(file);
+  const std::wstring me = me_sid();
+  ASSERT_FALSE(me.empty());
+  EXPECT_EQ(acl.rfind(L"D:P", 0), 0u) << "its own list, nothing inherited";
+  EXPECT_EQ(count_of(acl, L"(A;"), 2u) << "the user and SYSTEM, no one else";
+  EXPECT_EQ(count_of(acl, L";;;SY)"), 1u);
+  EXPECT_EQ(count_of(acl, L";;;" + me + L")"), 1u);
+#else
+  struct stat st {};
+  ASSERT_EQ(::stat(file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600u);
+#endif
+  // The sender, or the target started again, reads the same one: none is made over it.
+  std::string again;
+  EXPECT_EQ(ca::read_move_token(file.string(), true, again), "");
+  EXPECT_EQ(again, token);
+  std::string other;
+  ASSERT_EQ(ca::read_move_token((dir / "other.token").string(), true, other), "");
+  EXPECT_NE(other, token);
+}
+
+TEST_F(AriMoveToken, ATokenFileOthersMayReadIsRefused) {
+  const fs::path file = dir / "move.token";
+  std::ofstream(file) << std::string(64, 'a') << "\n";
+#if defined(_WIN32)
+  ASSERT_TRUE(set_access_list(file, L"D:P(A;;FA;;;" + me_sid() + L")(A;;FR;;;BU)"));
+  const std::string open = "may be read by another account";
+#else
+  ASSERT_EQ(::chmod(file.c_str(), 0644), 0);
+  const std::string open = "is open to other users";
+#endif
+  std::string token;
+  for (const bool accepting : {true, false}) {
+    const std::string why = ca::read_move_token(file.string(), accepting, token);
+    EXPECT_TRUE(contains(why, "--move-token: the file")) << why;
+    EXPECT_TRUE(contains(why, open)) << why;
+  }
+  // Made the user's alone, it is read.
+#if defined(_WIN32)
+  ASSERT_TRUE(set_access_list(file, L"D:P(A;;FA;;;" + me_sid() + L")"));
+#else
+  ASSERT_EQ(::chmod(file.c_str(), 0600), 0);
+#endif
+  EXPECT_EQ(ca::read_move_token(file.string(), false, token), "");
+  EXPECT_EQ(token, std::string(64, 'a'));
 }

@@ -12,6 +12,8 @@
 // ARIADNE_SHELL_SH17.md 4.15). The TCP link runs a reader and a writer thread per connection; the
 // relay link is pumped on the frame thread. The handshake is the channel's, on the frame thread.
 
+#include "../net/private_file.h" // the token file: made and read owner-only
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -42,6 +44,10 @@
 #include <boost/asio.hpp>
 #if defined(_WIN32)
 #include <process.h> // _getpid
+#include <windows.h>
+// windows.h first
+#include <bcrypt.h> // BCryptGenRandom, without OpenSSL
+#pragma comment(lib, "bcrypt.lib")
 #else
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -68,11 +74,31 @@ std::string trimmed(std::string s) {
   return s.substr(i);
 }
 
-std::string random_bytes(std::size_t n) {
+// A cryptographic random source, for a token and a challenge: OpenSSL's, else the OS's
+// (BCryptGenRandom, /dev/urandom). Empty when neither answers: nothing is made from a weaker one.
+std::string strong_random(std::size_t n) {
   std::string out = cvc::device_random_bytes(n);
   if (out.size() == n)
     return out;
-  std::random_device rd; // a build without OpenSSL: the OS's source through the library's
+  out.assign(n, '\0');
+#if defined(_WIN32)
+  if (BCRYPT_SUCCESS(::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(out.data()),
+                                       static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    return out;
+#elif !defined(__wasi__)
+  std::ifstream in("/dev/urandom", std::ios::binary); // a browser's is crypto.getRandomValues
+  if (in.read(out.data(), static_cast<std::streamsize>(n)))
+    return out;
+#endif
+  return std::string();
+}
+
+// An id's bytes, which only need to differ: the strong source, else the library's.
+std::string id_bytes(std::size_t n) {
+  std::string out = strong_random(n);
+  if (out.size() == n)
+    return out;
+  std::random_device rd;
   out.resize(n);
   for (char &c : out)
     c = static_cast<char>(rd() & 0xff);
@@ -110,7 +136,9 @@ std::string text(const se::value_t &v) {
   return std::string();
 }
 
-std::string read_spec(const std::string &spec, std::string &out, bool &missing) {
+// What a spec names: env:VAR's value, or the first line of file:PATH (or PATH). A secret's file
+// (a token, a seed) must be the user's alone (private_file::check_readable_by_owner_only).
+std::string read_spec(const std::string &spec, std::string &out, bool &missing, bool secret) {
   missing = false;
   if (spec.rfind("env:", 0) == 0) {
     const char *v = std::getenv(spec.substr(4).c_str());
@@ -125,6 +153,9 @@ std::string read_spec(const std::string &spec, std::string &out, bool &missing) 
     missing = true;
     return "no file " + path;
   }
+  if (std::string why; secret && !cvc::net::private_file::check_readable_by_owner_only(
+                                     fs::u8path(path), "the file", &why))
+    return why;
   std::ifstream in(fs::u8path(path), std::ios::binary);
   if (!in)
     return "cannot read " + path;
@@ -230,24 +261,27 @@ std::string move_unhex(const std::string &hex) {
 
 std::string read_move_token(const std::string &spec, bool create, std::string &token) {
   bool missing = false;
-  std::string why = read_spec(spec, token, missing);
+  std::string why = read_spec(spec, token, missing, true);
   if (why.empty() || !missing || !create)
     return why.empty() ? std::string() : "--move-token: " + why;
   const std::string path = spec.rfind("file:", 0) == 0 ? spec.substr(5) : spec;
-  token = move_hex(random_bytes(32));
-  std::error_code ec;
-  if (const fs::path dir = fs::u8path(path).parent_path(); !dir.empty())
-    fs::create_directories(dir, ec);
-  {
-    std::ofstream out(fs::u8path(path), std::ios::binary | std::ios::trunc);
-    if (!out)
-      return "--move-token: cannot write " + path;
-    out << token << "\n";
-  }
-#if defined(CVC_ARI_MOVE_TCP) && !defined(_WIN32)
-  ::chmod(path.c_str(), 0600); // its owner's alone (a Windows profile's ACL already is)
-#endif
-  return std::string();
+  // 256 bits from a cryptographic source, in a file nobody else may read from the moment it
+  // exists (private_file::create_new).
+  const std::string bytes = strong_random(32);
+  if (bytes.size() != 32)
+    return "--move-token: this build has no cryptographic random source to make a token with; "
+           "write 64 hex digits of your own to " +
+           path;
+  token = move_hex(bytes);
+  bool existed = false;
+  if (cvc::net::private_file::create_new(fs::u8path(path), token + "\n", "the token file", &why,
+                                         &existed))
+    return std::string();
+  if (existed) // another ari made it first: take that one
+    return (why = read_spec(spec, token, missing, true)).empty() ? std::string()
+                                                                 : "--move-token: " + why;
+  token.clear();
+  return "--move-token: " + why;
 }
 
 std::string read_move_seed(const std::string &spec, std::string &seed) {
@@ -258,7 +292,7 @@ std::string read_move_seed(const std::string &spec, std::string &seed) {
   }
   std::string hex;
   bool missing = false;
-  if (std::string why = read_spec(spec, hex, missing); !why.empty())
+  if (std::string why = read_spec(spec, hex, missing, true); !why.empty())
     return "--move-key: " + why;
   seed = move_unhex(hex);
   return seed.size() == 32 ? std::string() : "--move-key: not 64 hex digits (a 32-byte seed)";
@@ -840,7 +874,11 @@ struct MoveChannel::Impl {
         refuse("this ari does not accept moves");
         return;
       }
-      nonce = random_bytes(32);
+      nonce = strong_random(32);
+      if (nonce.size() != 32) {
+        refuse("this ari has no cryptographic random source for a challenge");
+        return;
+      }
       link->send(se::make_dict({{"k", se::value_t("challenge")},
                                 {"nonce", se::value_t(se::bytes_value{nonce})},
                                 {"to", se::value_t(self)}}));
@@ -1138,7 +1176,7 @@ std::unique_ptr<MoveChannel> MoveHost::dial(const std::string &to, std::string &
   }
   auto s = std::make_shared<RelayState>();
   s->client = client;
-  s->id = move_hex(random_bytes(12));
+  s->id = move_hex(id_bytes(12));
   s->peer_pid = pid;
   s->peer_text = to + " (pid " + pid + ")";
   open_out(s, kAriMoveTag);

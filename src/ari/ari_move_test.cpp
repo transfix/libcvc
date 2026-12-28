@@ -194,6 +194,8 @@ TEST(AriMoveRelay, AnApplicationMovesToAnotherAriThroughTheRelay) {
   WsaInit wsa;
   TempDir dir;
   const fs::path token = dir.write("move.token", "a token both ari read, never sent\n");
+  // A token file must be the user's alone: ari refuses one that others may read.
+  fs::permissions(token, fs::perms::owner_read | fs::perms::owner_write);
   const fs::path boxed = dir.write("boxed.ari", kTicking);
   const fs::path target = dir.write(
       "target.ari",
