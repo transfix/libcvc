@@ -12042,9 +12042,14 @@ void Runtime::Impl::step_ari_moves() {
       }
     const std::string why =
         sub.empty() ? "no application '" + as + "' is open here" : begin_ari_move(sub, to);
-    if (!why.empty())
-      ari_note(name + " was not moved to ari at " + (to.empty() ? "--move-to" : to) + ": " + why, 1,
-               sub.empty() ? prefix : sub);
+    if (!why.empty()) {
+      // Where it was to go: the verb's TO, else --move-to's address, as begin_ari_move took it.
+      const std::shared_ptr<MoveHost> h = to.empty() ? move_host(app) : nullptr;
+      const std::string at = !to.empty()                     ? to
+                             : h && !h->options().to.empty() ? h->options().to
+                                                             : std::string("--move-to");
+      ari_note(name + " was not moved to ari at " + at + ": " + why, 1, sub.empty() ? prefix : sub);
+    }
   }
   const std::shared_ptr<MoveHost> host = move_host(app);
   if (!host)
