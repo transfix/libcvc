@@ -9216,12 +9216,26 @@ processes.max    the most such processes at once (16); past it, a document is re
   applications to a native ari named `desk`, and the one that takes them:
 
   ```json
-  {"flags": ["--relay", "wss://relay.example/ws", "--move-to", "relay:desk",
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--move-to", "relay:desk",
              "--move-key", "device"],
    "device_identity": true}
-  {"flags": ["--relay", "wss://relay.example/ws", "--accept-moves", "relay:page",
-             "--move-trust", "<the native ari's move key>"]}
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--accept-moves", "relay:page",
+             "--move-trust", "<the native ari's move key>"],
+   "device_identity": true}
   ```
+
+  Both ends of a relay stream must agree on encrypting it. An ari with a device key, built with
+  libsodium, opens and takes only end-to-end encrypted streams; one built without it opens and
+  takes only plain ones. A page has a device key only with `"device_identity": true`. So against
+  a native ari built with libsodium the page needs it, and against one built without, the page
+  must leave it out and prove itself another way (`--move-key env:VAR` or `--move-token
+  env:VAR`, with the value in the config's `env`). Otherwise the stream is refused before the
+  move starts (*this host cannot open an end-to-end encrypted stream (no device key)*, or *this
+  host takes only end-to-end encrypted streams*), and the application runs on at the source.
+  Both ari open the moved application from the same URI, so a page's applications come from
+  links: `https://` on the page's own origin (another origin needs CORS), or `http://` on
+  localhost for a test. A page opens a link with `--net`; a native ari needs `--net` or
+  `--net-allow ORIGIN` too, or it refuses the move (*this host's network is off*).
 
   The move starts from the menu, or with `(app-move AS [TO])` from the shell's programs;
   `(document-move [TO])` moves the whole document at the top into the target's shell, and ari
@@ -9235,13 +9249,14 @@ processes.max    the most such processes at once (16); past it, a document is re
   &lt;to&gt;: it refused it: checksum mismatch: …*). So it does when the proof does not check,
   when the target does not accept moves, and when it does not answer in 15 s. The checksum is
   sealed to the proof (the token's HMAC, or the key's signature), so bytes changed on the way
-  cannot come with a checksum of their own. ari encrypts nothing it sends: between machines,
-  tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. For testing on one machine or a
-  LAN you trust, `--move-insecure` on both ari moves with no token or key. The target then takes a
-  move from anyone who reaches it. Both warn at start (*warning: --move-insecure: anyone who
-  reaches ADDR can move a program here to run …*) and on each move (*… may move an application
-  here with no proof of who it is*). The checksum is still checked. A target without the flag
-  refuses such a move (*it was not started with --move-insecure*). The target opens
+  cannot come with a checksum of their own. Over a TCP port ari encrypts nothing it sends (relay
+  streams are encrypted end to end only between two ari with device keys, as above): between
+  machines, tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. For testing on one
+  machine or a LAN you trust, `--move-insecure` on both ari moves with no token or key. The target
+  then takes a move from anyone who reaches it. Both warn at start (*warning: --move-insecure:
+  anyone who reaches ADDR can move a program here to run …*) and on each move (*… may move an
+  application here with no proof of who it is*). The checksum is still checked. A target without
+  the flag refuses such a move (*it was not started with --move-insecure*). The target opens
   the document from the same URI in a slot of its own shell, with the moved state and its
   `init:` not run again; what it runs as is the target's to decide from that URI, so a document
   from a file or the network stays sandboxed there, with no more than the target's slot grants.

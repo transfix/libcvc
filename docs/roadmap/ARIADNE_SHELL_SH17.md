@@ -3507,6 +3507,10 @@ family's freeze, snapshot and restore are SH17f's, with `family_pids::remap` on 
 - `sandbox_move.h`: `encode_move_snapshot` and `move_state_refusal` skip the top-level children
   a whole-document move does not carry (`argv`, `args`, `ariadne`).
 - `room_streams.h`: `reserve_tag`, which keeps a tag from programs, and `take_offer(tag)`.
+- `app_runtime.cpp`: a browser build without threads fetches a link in place
+  (`start_link_fetch`), its `send()` yielding to the page until each reply is in, instead of on a
+  thread it cannot start. Before, a page opened no application from a link (*thread constructor
+  failed: Not supported*), so it could neither move one nor take one in.
 - `src/ari/main.cpp`: the flags (`--accept-moves`, `--move-to`, `--move-token`, `--move-key`,
   `--move-trust`, `--move-name`), `ari move-key`, and the lines ari prints (*accepting moves at
   ADDR*, *move key HEX*). `ari test` takes them too, after `--relay`.
@@ -3534,8 +3538,11 @@ always.
 **The relay.** arisrv lets two participants stream to each other only when both are present in
 the room (its roster). A `MoveHost` on a relay writes its own `presence.joined`, as a document's
 `(room-join)` does, so an ari whose document never joins still can. The target's name is
-`ari.moves` in its participant subtree; the source looks it up there each try. arisrv allows 60
-stream opens a minute.
+`ari.moves` in its participant subtree; the source looks it up there each try, among the
+participants present now. One that left without a word (killed, crashed, a closed tab) keeps its
+subtree, the name with it, for arisrv's `--leave-grace-s` (5 minutes), marked
+`presence.joined` "0"; the source passes over it, so a new ari can take the name at once. Two
+present under one name are refused, not picked between. arisrv allows 60 stream opens a minute.
 
 **Running it.** Two native ari on one machine, over TCP:
 
@@ -3547,7 +3554,11 @@ ari run --move-to 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
 Through a relay, the target gives `--relay URL --accept-moves relay:NAME` and the source `--relay
 URL --move-to relay:NAME`. A browser page gives the same flags in its config, with
 `"device_identity": true` and `--move-key device`; the other side trusts the key the page prints
-(*move key HEX*). What each prints is in ARIADNE.md §6.8.
+(*move key HEX*). Its relay streams are then end-to-end encrypted, which only an ari built with
+libsodium takes; against one built without, the page leaves `"device_identity"` out and proves
+itself with `--move-key env:VAR` or a token. Both open the application from the same URI, so a
+page's applications come from links (`--net` on the page; `--net` or `--net-allow` on a native
+ari). What each prints, and these rules, are in ARIADNE.md §6.8.
 
 **Tests.**
 
@@ -3562,21 +3573,37 @@ URL --move-to relay:NAME`. A browser page gives the same flags in its config, wi
   refused. Two ari with `--move-insecure` move an application with no token, and a corrupted
   transfer between them is still refused.
 - `ari_move_test` (`src/ari`): arisrv and two `ari test` processes; one moves an application to
-  the other through the relay, and the target checks its state and that it ticks on.
+  the other through the relay, and the target checks its state and that it ticks on. Then again
+  after a first target took the name and was killed: the move goes to the target present now.
+  (Relay pids are random, so before the source looked at presence this failed only when the
+  killed one's pid came first.)
 - `ariadne_sandbox_move_test`: the checksum's parts and lengths, and SH17f's move refusing a
   mismatch.
+- By hand, 2026-12-28, Windows: the browser build (`ari.html`, single-threaded, WebSocket relay
+  client) in Chromium against a native `ari test` through arisrv on loopback, the application
+  opened from an `http://127.0.0.1` link. Page to native, from the application's menu (*Move to
+  ari at relay:desk*), and native to page with `(app-move)`: insecure both ways; by key both ways
+  (the page's `--move-key env:VAR`; the native ari's device key, which the page trusts); a key
+  the target does not trust (refused, it runs on in the page); and a corrupted transfer into the
+  page (refused, nothing restored, it runs on at the native ari). Each time the moved application
+  kept its count and ticked on, its `init:` not run again.
 
 **Left for later.**
 
-- Nothing is encrypted. The proof and the seal say who sent the bytes and that they came whole;
-  anyone on the link can read them. Between machines, tunnel the port over SSH or use a `wss://`
-  or `grpcs://` relay. With `--move-insecure` not even who sent them is known.
+- ari encrypts nothing itself. The proof and the seal say who sent the bytes and that they came
+  whole; anyone on a TCP link can read them. Relay streams are end-to-end encrypted only when both
+  ari have a device key and libsodium (RELAY_STREAMS.md section 2.2). Between machines, tunnel the
+  port over SSH or use a `wss://` or `grpcs://` relay. With `--move-insecure` not even who sent
+  them is known.
+- The target writes the moved state, then opens the document; when the open fails (a link it
+  cannot fetch, say) it drops the state again and refuses. A program there can see the state for
+  that moment.
 - A token file a user wrote themselves is checked when read, not fixed: the error says how
   (`chmod 600`). On Windows the check reads the access list as it is: an inherited list that
   grants another account read access fails it.
 - A browser page moves only through the relay: it cannot listen. Native to native through the
-  relay is tested; a page at either end is built by CI's wasm job but not run against a native ari
-  by a test.
+  relay is tested; a page at either end was checked by hand (above) but is not run against a
+  native ari by an automated test.
 - An application in a process of its own (SH17f) does not move to another ari; it moves back
   first, when SH17f can do that.
 - The target needs a `mounts:` slot to open it in (a shell).
