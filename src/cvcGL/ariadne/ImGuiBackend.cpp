@@ -2812,7 +2812,12 @@ void ImGuiBackend::set_tooltip_styled(const char *text, const ariadne::TooltipOp
     st.image_size = ImVec2(static_cast<float>(it->second.img.width()) * k,
                            static_cast<float>(it->second.img.height()) * k);
     int W = 0, H = 0;
-    if (glad_glGenTextures != nullptr)
+#ifdef __EMSCRIPTEN__
+    const bool gl_loaded = true; // WebGL's entry points are functions, in every context
+#else
+    const bool gl_loaded = glad_glGenTextures != nullptr; // glad fills them in with a context
+#endif
+    if (gl_loaded)
       st.image = static_cast<ImTextureID>(
           static_cast<std::intptr_t>(image_texture(o.image.c_str(), W, H)));
   }
