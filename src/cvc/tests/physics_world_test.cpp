@@ -2003,8 +2003,10 @@ TEST(PhysicsWorldOutside, AnOutsideContactNeedsNoBodyOfTheWorld) {
   w.add_outside_contact(crate, body_id{}, {20.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {-0.5, 0.0, 0.0});
   w.step();
   EXPECT_NEAR(w.state(crate).linear_velocity.x, 2.0, 2e-3); // less a step of damping
-  ASSERT_EQ(w.contacts().size(), 1u);
-  const contact_event &e = w.contacts()[0];
+  // contacts() returns a copy: hold it, not a reference into a temporary.
+  const std::vector<contact_event> events = w.contacts();
+  ASSERT_EQ(events.size(), 1u);
+  const contact_event &e = events[0];
   EXPECT_TRUE(e.outside);
   EXPECT_EQ(e.body_a, crate);
   EXPECT_FALSE(e.body_b.valid());
