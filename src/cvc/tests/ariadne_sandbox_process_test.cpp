@@ -1064,15 +1064,23 @@ struct OwnProcessShell : ::testing::Test {
   }
   // The shell, with its processes: setting `own` (and `max`, when not 0).
   void start(bool own = true, ca::SandboxOptions o = test_options(), int max = 0) {
+    start_leaf(own ? "1" : "0", o, max);
+  }
+  // The same, with `own` as the leaf holds it: 1, 0, confined, or nullptr for none (its default).
+  void start_leaf(const char *own, ca::SandboxOptions o = test_options(), int max = 0) {
     const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
     art = std::make_unique<ca::AppRuntime>(app, "ui.shell", scene.get());
     art->set_backend(be);
     art->runtime().set_sandbox_options(o);
     cvc::state &tree = cvc::state::instance(app);
-    tree("ui.shell.settings.processes.own").value(own ? "1" : "0");
+    if (own)
+      tree("ui.shell.settings.processes.own").value(own);
     if (max > 0)
       tree("ui.shell.settings.processes.max").value(std::to_string(max));
     art->load(shell.string());
+  }
+  void set(const std::string &leaf, const std::string &v) {
+    cvc::state::instance(app)("ui.shell.settings.processes." + leaf).value(v);
   }
   ca::Runtime &rt() { return art->runtime(); }
   template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
@@ -1132,8 +1140,12 @@ root:
   - mounts: apps
     processes: { bind: s.processes, own: true, max: 4 }
   - mounts: more
-    processes: { own: maybe, max: lots, colour: blue }
+    processes: { own: maybe, refuse_unconfined: often, max: lots, colour: blue }
   - mounts: none
+  - mounts: confined
+    processes: { own: confined, refuse_unconfined: true }
+  - mounts: never
+    processes: { own: false }
 )");
   ASSERT_TRUE(r.ok) << r.error;
   std::map<std::string, const ca::Widget *> slots;
@@ -1146,23 +1158,35 @@ root:
     for (const ca::Widget &c : w->children)
       todo.push_back(&c);
   }
-  ASSERT_EQ(slots.size(), 3u);
+  ASSERT_EQ(slots.size(), 5u);
+  using Own = ca::ProcessesSpec::Own;
   const ca::ProcessesSpec *a = slots["apps"]->mounts->processes.get();
   ASSERT_NE(a, nullptr);
   EXPECT_EQ(a->bind, "s.processes");
-  EXPECT_TRUE(a->own);
+  EXPECT_EQ(a->own, Own::on);
+  EXPECT_FALSE(a->refuse_unconfined) << "off by default";
   EXPECT_EQ(a->max, 4);
   const ca::ProcessesSpec *b = slots["more"]->mounts->processes.get();
   ASSERT_NE(b, nullptr) << "a bad block keeps the defaults";
-  EXPECT_FALSE(b->own);
+  EXPECT_EQ(b->own, Own::confined) << "SH17e-6: on by default where the platform confines it";
+  EXPECT_FALSE(b->refuse_unconfined);
   EXPECT_EQ(b->max, 16);
   EXPECT_EQ(slots["none"]->mounts->processes, nullptr) << "no block: every document in process";
+  const ca::ProcessesSpec *c = slots["confined"]->mounts->processes.get();
+  ASSERT_NE(c, nullptr);
+  EXPECT_EQ(c->own, Own::confined);
+  EXPECT_TRUE(c->refuse_unconfined);
+  ASSERT_NE(slots["never"]->mounts->processes, nullptr);
+  EXPECT_EQ(slots["never"]->mounts->processes->own, Own::off);
   std::string warnings;
   for (const std::string &w : r.warnings)
     warnings += w + "\n";
-  EXPECT_TRUE(contains(warnings, "processes: own: is true or false")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: own: is true, false or confined")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: refuse_unconfined: is true or false")) << warnings;
   EXPECT_TRUE(contains(warnings, "processes: max: is a whole number")) << warnings;
-  EXPECT_TRUE(contains(warnings, "processes: 'colour' is not one of bind, own, max")) << warnings;
+  EXPECT_TRUE(
+      contains(warnings, "processes: 'colour' is not one of bind, own, refuse_unconfined, max"))
+      << warnings;
 }
 
 // The schema (ari.v1.schema.json, with #1663's rules) takes the block as the loader does, and
@@ -1178,6 +1202,8 @@ root:
     processes: { bind: s.processes, own: true, max: 4 }
   - mounts: more
     processes: { own: false }
+  - mounts: most
+    processes: { own: confined, refuse_unconfined: true }
 )");
   std::string issues;
   for (const ca::SchemaIssue &i : good.issues)
@@ -1187,13 +1213,14 @@ root:
       ca::validate_string(app, R"(meta: { name: S, min_libcvc: "0.0.0" }
 root:
   - mounts: apps
-    processes: { own: maybe, max: 200, colour: blue }
+    processes: { own: maybe, refuse_unconfined: often, max: 200, colour: blue }
 )");
   ASSERT_TRUE(bad.checked) << bad.error;
   std::set<std::string> pointers;
   for (const ca::SchemaIssue &i : bad.issues)
     pointers.insert(i.pointer);
-  for (const char *p : {"/root/0/processes/own", "/root/0/processes/max"})
+  for (const char *p :
+       {"/root/0/processes/own", "/root/0/processes/refuse_unconfined", "/root/0/processes/max"})
     EXPECT_TRUE(pointers.count(p)) << p << " in" << [&] {
       std::string s;
       for (const std::string &q : pointers)
@@ -1203,12 +1230,153 @@ root:
   EXPECT_FALSE(bad.ok());
 }
 
-TEST_F(OwnProcessShell, TheSettingIsOffByDefault) {
+TEST_F(OwnProcessShell, OffItRunsInThisProcess) {
   start(false);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   EXPECT_EQ(open("boxed", doc), "open") << "in this process, at once";
   EXPECT_EQ(key("boxed", "ran"), "1");
   EXPECT_EQ(process("boxed"), nullptr);
+}
+
+// SH17e-6 (SH17-Q10): own is on by default where the platform confines the processes the shell
+// starts. SandboxOptions::platform_confines stands for that platform where this one is not; its
+// processes are still this platform's (confine off: unconfined, so badged on every platform).
+TEST_F(OwnProcessShell, ItsOwnIsOnByDefaultWhereThePlatformConfinesItsProcesses) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = true;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("boxed", doc), "starting") << "no own leaf: its own process";
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  ASSERT_TRUE(process("boxed"));
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated") << "its process is unconfined";
+  // `confined`, the leaf's third value, is the default written down; 0 and 1 are kept as chosen.
+  set("own", "confined");
+  EXPECT_EQ(open("again", write_doc(dir, "apps/again.ari", boxed_doc("Again"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("again") == "open"; })) << error("again");
+  EXPECT_TRUE(process("again"));
+  set("own", "0");
+  EXPECT_EQ(open("here", write_doc(dir, "apps/here.ari", boxed_doc("Here"))), "open");
+  EXPECT_EQ(process("here"), nullptr) << "0 keeps it in this process";
+  EXPECT_EQ(val(app, "ui.shell.apps.here.badge"), "");
+}
+
+// SH17e-6: where the platform confines none, own is off by default: such a document runs in this
+// process, unbadged as before SH17e, and a document runs in a process of its own (badged not
+// isolated) only where own says 1. A shell that starts no process at all is the same.
+TEST_F(OwnProcessShell, ItsOwnIsOffByDefaultWhereThePlatformConfinesNone) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = false;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "open")
+      << "no own leaf: in this process, at once";
+  EXPECT_EQ(key("boxed", "ran"), "1");
+  EXPECT_EQ(process("boxed"), nullptr);
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
+  set("own", "confined");
+  EXPECT_EQ(open("same", write_doc(dir, "apps/same.ari", boxed_doc("Same"))), "open");
+  EXPECT_EQ(process("same"), nullptr);
+  set("own", "1");
+  EXPECT_EQ(open("own", write_doc(dir, "apps/own.ari", boxed_doc("Own"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("own") == "open"; })) << error("own");
+  EXPECT_TRUE(process("own"));
+  EXPECT_EQ(val(app, "ui.shell.apps.own.badge"), "not isolated");
+}
+
+// SH17e-6 (SH17-Q9): with refuse_unconfined, a document that would run not isolated is refused
+// instead, saying why and which setting refused it, before any of it runs. Here the platform
+// confines none (as the stand-in above), and the shell, in the second half, starts no process.
+// With own 0 nothing is badged, so nothing is refused; with the setting off it opens badged.
+TEST_F(OwnProcessShell, ADocumentThatWouldRunNotIsolatedIsRefusedWhereTheSettingSaysSo) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = false;
+  o.confine = false;
+  start_leaf("1", o);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "refused");
+  EXPECT_NE(error("boxed").find("this platform does not confine the processes the shell starts, "
+                                "and the shell refuses documents that would run not isolated "
+                                "(its Refuse documents that would run not isolated setting)"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_EQ(process("boxed"), nullptr) << "no process was started for it";
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it ran";
+  EXPECT_TRUE(posted(app, "Not opened: "));
+  set("own", "0");
+  EXPECT_EQ(open("here", write_doc(dir, "apps/here.ari", boxed_doc("Here"))), "open")
+      << "own off: in this process, as chosen";
+  set("own", "1");
+  set("refuse_unconfined", "0");
+  EXPECT_EQ(open("badged", write_doc(dir, "apps/badged.ari", boxed_doc("Badged"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("badged") == "open"; })) << error("badged");
+  EXPECT_EQ(val(app, "ui.shell.apps.badged.badge"), "not isolated");
+}
+
+TEST_F(OwnProcessShell, ADocumentIsRefusedWhenTheShellStartsNoProcessForIt) {
+  ca::SandboxOptions o = test_options();
+  o.available = false; // as a build without protobuf is
+  start_leaf(nullptr, o);
+  EXPECT_EQ(open("plain", write_doc(dir, "apps/plain.ari", boxed_doc("Plain"))), "open");
+  EXPECT_EQ(val(app, "ui.shell.apps.plain.badge"), "") << "own off by default: unbadged";
+  set("own", "1");
+  EXPECT_EQ(open("badged", write_doc(dir, "apps/badged.ari", boxed_doc("Badged"))), "open");
+  EXPECT_EQ(val(app, "ui.shell.apps.badged.badge"), "not isolated") << "in this process";
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "refused");
+  EXPECT_NE(error("boxed").find("this shell starts no process of its own for it, and the shell "
+                                "refuses documents that would run not isolated"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_TRUE(key("boxed", "ran").empty());
+}
+
+// SH17e-6: the platform confines its processes, so the document's process is started, but the one
+// that answers is not confined (as ari-sandbox-media is on Windows; here confine is off): in a slot
+// that refuses such documents it is closed at its Hello and the document refused, naming its
+// binary, before any of it runs. The shell applies none of its process's state, and shows none of
+// its windows, before the refusal (coordinator 2026-12-19): nothing of it reached the tree.
+TEST_F(OwnProcessShell, AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = true;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "starting")
+      << "its process starts: the platform confines them";
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "refused"; })) << status("boxed");
+  const std::string stem = test_options().binary.stem().string();
+  EXPECT_NE(error("boxed").find("its process is not confined (" + stem +
+                                "), and the shell refuses documents that would run not isolated"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_EQ(process("boxed"), nullptr) << "its process was closed";
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it ran";
+  pump_for(300ms); // and nothing of it comes after the refusal
+  cvc::state *under = cvc::state::instance(app).findDescendant("ui.shell.includes.boxed");
+  EXPECT_TRUE(!under || under->numChildren() == 0)
+      << "nothing of its process's state reached the tree: "
+      << ::testing::PrintToString(under ? under->children() : std::vector<std::string>{});
+  for (const std::string &t : be.titles)
+    EXPECT_EQ(t.find("Boxed"), std::string::npos) << "a window of it was shown: " << t;
+  EXPECT_EQ(status("boxed"), "refused");
+}
+
+// SH17e-6 on a platform that confines its processes: the default starts its own process, which
+// the OS confines, so it is not badged, and the setting that refuses documents that would run not
+// isolated lets it open.
+TEST_F(OwnProcessShell, WhereThePlatformConfinesItsProcessesTheDefaultOpensItConfined) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e): the stand-ins above "
+                    "cover it";
+  start_leaf(nullptr);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  ASSERT_TRUE(process("boxed"));
+  EXPECT_TRUE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
 }
 
 TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {

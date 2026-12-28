@@ -32,6 +32,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/state/state.h>
@@ -435,6 +436,36 @@ TEST_F(AriMove, AChecksumMismatchRefusesItAndItRunsOnHere) {
   EXPECT_FALSE(src.get("includes.boxed.result").empty());
   EXPECT_EQ(dst.get("apps.boxed.uri"), "") << "the target opened nothing";
   EXPECT_EQ(dst.processes_in("includes.boxed"), 0u);
+}
+
+// SH17e-6 (SH17-Q9) a target whose shell refuses documents that would run not isolated refuses
+// one moving in that would run so there (here its shell starts no process of its own), as it
+// refuses one opening there, before any of it runs there: the move is refused, and it runs on here.
+TEST_F(AriMove, AShellThatRefusesUnconfinedDocumentsRefusesOneMovingInThatWouldRunSo) {
+  Ari src(dir / "src"), dst(dir / "dst");
+  ASSERT_EQ(dst.host(accepting_opts()), "");
+  ASSERT_EQ(src.host(sending_opts(dst.accepting())), "");
+  ca::SandboxOptions o;
+  o.available = false; // as a build without protobuf is
+  dst.rt().set_sandbox_options(o);
+  cvc::state &t = cvc::state::instance(dst.app);
+  t(dst.prefix + ".settings.processes.own").value("1");
+  t(dst.prefix + ".settings.processes.refuse_unconfined").value("1");
+  src.load();
+  dst.load();
+  ASSERT_TRUE(src.open()) << src.status();
+  const std::shared_ptr<Ending> r = src.start(kCounting);
+  pump_for({&src, &dst}, 50ms);
+  src.run_own("(app-move \"boxed\")");
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return posted(src.app, "was not moved") != ""; }));
+  const std::string why = posted(src.app, "was not moved");
+  EXPECT_TRUE(contains(why, "it did not open here: this shell starts no process of its own for "
+                            "it, and the shell refuses documents that would run not isolated"))
+      << why;
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return r->ended; }));
+  EXPECT_EQ(r->how, "") << "it ran on here";
+  EXPECT_FALSE(src.get("includes.boxed.result").empty());
+  EXPECT_EQ(dst.processes_in("includes.boxed"), 0u) << "nothing of it ran there";
 }
 
 // A sender whose token is not the target's is refused at the handshake, before anything is sent.

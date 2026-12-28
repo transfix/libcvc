@@ -474,6 +474,67 @@ TEST(SavedSettingsRuntime, OnlyTheSavedKeysComeBackAndASetWins) {
   EXPECT_EQ(text.find("evil"), std::string::npos) << "and dropped from what is kept\n" << text;
 }
 
+// ARIADNE_SHELL_SH17.md 5.7 (SH17e-6; coordinator 2026-12-19): a processes: own kept as 0 with no
+// mark beside it was the earlier checkbox's default, which it wrote the first time Settings drew
+// it: it reads confined once, and the mark is kept beside it, so a 0 chosen after the mark stays 0.
+// A kept 0 the host set over before the load (--set) is the host's; a store that has kept nothing
+// yet is marked at once.
+const char *const kProcessesShellDoc = R"(meta: { name: Test Shell, min_libcvc: "0.0.0" }
+saved: [shell.settings]
+root:
+  - mounts: shell.apps
+    processes: { bind: shell.settings.processes }
+)";
+
+TEST(SavedSettingsRuntime, AKeptOwnOfZeroReadsConfinedOnceAndAZeroChosenAfterItStays) {
+  TempDir dir("ariadne_saved_settings_own");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kProcessesShellDoc);
+  const std::string own = "ui.shell.shell.settings.processes.own";
+  const std::string mark = "ui.shell.shell.settings.processes.own_migrated";
+  SavedSettings kept;
+  kept.leaves["shell.settings.processes.own"] = "0"; // the earlier checkbox's, drawn once
+  kept.leaves["shell.settings.processes.max"] = "16";
+  std::string error;
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  ASSERT_TRUE(store->write("Test Shell", write_saved_settings(kept), &error)) << error;
+  {
+    ShellRun run(doc, store);
+    EXPECT_EQ(run.warned(), "");
+    EXPECT_EQ(peek(run.app, own), "confined") << "a kept 0 with no mark reads as its default";
+    EXPECT_EQ(peek(run.app, mark), "1");
+    put(run.app, own, "0"); // Never, chosen after the mark
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  {
+    ShellRun run(doc, store);
+    EXPECT_EQ(peek(run.app, own), "0") << "a 0 chosen after the mark stays";
+    EXPECT_EQ(peek(run.app, mark), "1");
+  }
+  {
+    const std::shared_ptr<SettingsStore> host = memory_settings_store();
+    ASSERT_TRUE(host->write("Test Shell", write_saved_settings(kept), &error)) << error;
+    cvc::app app;
+    NullBackend be;
+    AppRuntime art(app, "ui.shell");
+    art.set_backend(be);
+    art.set_settings_store(host);
+    put(app, own, "0"); // --set, before the load
+    art.load(doc.string());
+    EXPECT_EQ(peek(app, own), "0") << "the host's";
+    EXPECT_EQ(peek(app, mark), "") << "and not marked: the next run decides";
+  }
+  const std::shared_ptr<SettingsStore> fresh = memory_settings_store();
+  {
+    ShellRun run(doc, fresh);
+    EXPECT_EQ(peek(run.app, own), "") << "nothing kept: its default";
+    EXPECT_EQ(peek(run.app, mark), "1") << "marked at the first load";
+    put(run.app, own, "0");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  ShellRun run(doc, fresh);
+  EXPECT_EQ(peek(run.app, own), "0");
+}
+
 // What is kept stays small enough to be read again, whatever an application writes: a value past
 // kSavedValueMax is not kept, and a text past kSavedTextMax is not written (the last one stays).
 TEST(SavedSettingsRuntime, WhatIsKeptStaysSmallEnoughToReadBack) {
