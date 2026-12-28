@@ -1883,7 +1883,7 @@ jobs:
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
                    inc/cvc/gl/ariadne/ImGuiBackend.h src/cvcGL/ariadne/canvas_imgui.cpp \
-                   src/cvcGL/ariadne/imgui_text.h src/cvcGL/ImGuiVtxSplit.cpp \
+                   inc/cvc/core/text.h src/cvcGL/ImGuiVtxSplit.cpp \
                    inc/cvc/gl/ImGuiVtxSplit.h inc/cvc/ariadne/canvas.h src/cvc/ariadne/canvas.cpp \
                    src/cvc/ariadne/canvas_emit.cpp src/cvc/ariadne/components/shell.ari \
                    examples/ariadne/documents/apps/counter.ari \

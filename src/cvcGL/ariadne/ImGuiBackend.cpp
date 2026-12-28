@@ -34,8 +34,6 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
-#include "imgui_text.h"             // for_each_drawable
-
 #include <cstdint>
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: a stable per-key slot in the window's storage
@@ -77,7 +75,16 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
-using imgui_text::for_each_drawable; // imgui_text.h, shared with canvas_imgui.cpp
+// §5.20 a rich text's characters as `face` draws them, with no shaping engine
+// (cvc::text::for_each_drawable, which canvas_imgui.cpp's texts use too).
+template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
+  cvc::text::for_each_drawable(
+      t,
+      [face](char32_t cp) {
+        return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+      },
+      emit);
+}
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
 // tablet or a laptop's window is well over). CSS px are the display's pixels over its pixel ratio.
