@@ -255,9 +255,17 @@ per-activation caps (`action_max_steps`, `action_max_time` and `action_max_memor
 | time cap | tree setting `ariadne.limits.action_max_time` | `0.1 s` by default; `0` = no limit |
 | memory budget | tree setting `ariadne.limits.action_max_memory` | `4 MiB` by default; `0` = no limit |
 
-The settings are read on every submission, from the app's tree: they are the host's, outside any
-document's prefix, so a document can't raise its own. A missing or unparsable value keeps the
-default.
+The settings are read on every submission. At the app's root they are the outermost document's
+caps: the host's, or that document's own `state:` (`/ariadne.limits.action_max_steps: 0`). A
+mounted document runs under its outer document's caps (`Runtime::Impl::action_caps`): the outer
+document gives it others with its entry's leaves `limits.action_max_steps`, `limits.action_max_time`
+and `limits.action_max_memory`, and lets it set its own, up to a most, with
+`limits.own_max.<cap>`: the mounted document's own `ariadne.limits.<cap>` (in its `state:`, or
+written by its programs) then counts, held to that most (§6.8). No cap is ever more than the outer
+document's, so a document cannot give a mount of its own, or itself mounted again, more than it
+has. A fragment's or a mounted document's `/ariadne.limits.action_max_*` seed is written in its own
+scope, never at the root, and a `load:` fragment's actions run under its document's caps. A missing
+or unparsable value keeps the default.
 
 The step and time caps cover the action's async calls (§10.1; developer guide, "Async
 Functions"): a call's run time and CPU time count against the time cap, and its CPU time as steps
@@ -1157,7 +1165,8 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks and its widgets',
+menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -2257,11 +2266,16 @@ it drifts with as `sky.drift_az` (degrees) and `sky.drift_speed` (m/s).
 
 The sun is the light rig's key once the scene has one (`lighting.key_azimuth` /
 `key_elevation`, the Stage lighting panel), followed live: a new sun relights the cloud maps and
-re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. A
-`water` node listed in `receivers:` takes the shade too: its sunlight and glints dim under a cloud.
+re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. On a
+turned deck or a tangent plane the sun is the scene's light instead (below, "The sea and the
+clouds in another frame"). A `water` node listed in `receivers:` takes the shade too: its sunlight
+and glints dim under a cloud. A receiver need not share the deck's frame: it reads the shade, the
+rain and the fog at its own fragments' places on the deck's plane, the fog over the metres from
+the eye.
 
 Storms (OCEAN-AND-WEATHER-ROADMAP.md §9 F2, O18). `sky.storms` holds storm discs, `"x y r
-intensity"` entries split by `;` in world metres, as a `weather` node writes them. Each cell takes
+intensity"` entries split by `;` in metres on the deck's plane (the world's, on an untransformed
+deck: "The sea and the clouds in another frame", below), as a `weather` node writes them. Each cell takes
 the discs' field over it: a stormy cell gathers cloud, is held besides the `coverage` (which is the
 fair weather's), and its shade and far opacity deepen (up to 2.5 and 1.8 times). Its near volume
 thickens and darkens with it. The far clouds and the receivers read up to four discs as uniforms:
@@ -2411,7 +2425,8 @@ turns it off, and `weather.wetness` publishes the wetness it last applied.
 
 **Water.** `water` draws everything below `level` on a ground (`ground:` a `generated_world` or
 any height-field node; `world:` is the scene world the water is in, as on any node, not its
-ground) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
+ground), or with no `ground:` the open sea (below, "The sea and the clouds in another frame"), as
+the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
 three wave cascades for the wind (`wind_speed`, `wind_dir`, `fetch`), and a swell
 (`swell_height` m, 0 for none; `swell_period`, `swell_dir`) carried by the shore layer, which
 refracts it over the bottom, shoals it, and breaks it on the beaches that face it; a quarter of it
@@ -2508,6 +2523,101 @@ receivers. Each wave's front runs up to the shore layer's runup and drains back,
 with a lace of foam under it, the sand dark and glossy behind it until it dries. The physics sea
 carries the same swash, so a body on the sand is lifted by the film drawn there. `swash: 0` leaves
 it out of both.
+
+**The sea and the clouds in another frame.** `water` and `cloud_sky` work in metres on a flat
+plane, z up: the waves' tiles, the clouds' cells, the wind, the fog and every distance they read
+are metres. Where that plane is in the scene is the node's ([`node_frame.h`](../src/cvcGL/ariadne/node_frame.h)),
+so a scene whose frame and units are not theirs can still have them: a globe in units of its
+radius, a map in kilometres, a deck of a ship that rolls.
+
+```yaml
+- node: earth                      # a WGS 84 globe at the origin, z up the pole, its unit the
+  type: group                      #   equatorial radius (turned by the date, as its parents say)
+  children:
+    - node: sea
+      type: water                  # no ground: the open sea
+      metres_per_unit: 6378137
+      anchor: tangent              # the plane tangent to the globe under the camera
+      radii: [1, 1, 0.99664718933525]
+    - node: sky
+      type: cloud_sky
+      metres_per_unit: 6378137
+      anchor: tangent
+      radii: [1, 1, 0.99664718933525]
+      area: 6000                   # m of deck round the camera's sub-point
+      base: 2500
+      top: 3100
+      receivers: [sea]
+```
+
+- **The node's frame.** Each draws under its group, which takes the node's `transform:` (and its
+  parents') as any node does: moved, turned so that its z is not the world's, scaled. Its meshes,
+  volumes and slices are under the group's `frame` child, in the plane's metres. Every frame the
+  camera's eye and focal point, the view (the receivers' view-to-plane matrix, the swash's), the
+  sun, the wake's window and the spray's grid are taken into those metres. The group carries the
+  node's id, so a `visible:` or a live transform reaches all of it (a cloud_sky's near volumes are
+  `<id>_near0` ... under it, its far slices `<id>_far`).
+- **`metres_per_unit`** (1): the metres in one of the node's units. The plane's metres are drawn at
+  1 / `metres_per_unit` of them, so a scene in kilometres says 1000 and a globe whose unit is its
+  radius says 6378137. The props stay in metres (`level`, `near`, `outer`, `depth`, `base`, `top`,
+  `area`, `extent`, `far_reach`), as do the live keys, so a `metres_per_unit` scales every one of
+  them and no clamp is in the node's units. A near cloud's volume keeps its opacity a metre at any
+  scale (VolumeNode's `setOpacityUnitScale`).
+- **`anchor`** says where the plane's origin is:
+  - `none` (the default): at the node's origin, the plane its z = 0.
+  - `camera`: on that plane, following the camera's foot on it. It moves once the foot is
+    `anchor_step` metres (500) from it, so the patch stays under the camera and its coordinates
+    stay small enough for the GPU's float precision anywhere on a large plane.
+  - `tangent`: the node's origin is a body's centre and `radii` its ellipsoid, in the node's units
+    (one number is a sphere; a WGS 84 globe in units of its equatorial radius is
+    `[1, 1, 0.99664718933525]`). The sea and the deck are laid on that ellipsoid round the camera's
+    sub-point (its nearest point, so the normal there points at the camera). Their coordinates are
+    metres east (x) and north (y) of that point on the plane tangent there, which moves as
+    `camera` does. The surface lies `bend(x, y)` below the plane: the ellipsoid's second fundamental
+    form there (half its curvature east, 1 / 2N on a spheroid, half its curvature north, 1 / 2M, and
+    its twist), so the surface and its normal are the ellipsoid's to second order in the distance.
+    On the earth that is within a millimetre out to 40 km and a few centimetres at 100 km. It keeps
+    float precision where the ellipsoid's own equation, 6378 km out, cannot.
+    - The sea: the still level is `level` metres over the ellipsoid. Each wave's height is along
+      the ellipsoid's normal there and its sideways move along the surface, so the waves wrap the
+      globe and its horizon is the globe's. The shading's normal is the ellipsoid's, tilted by the
+      waves.
+    - The deck: `base` and `top` are heights over the ellipsoid, so the deck is two curved shells.
+      Each near volume sits on them where its cloud is, turned to the normal there; a cloud's few
+      hundred metres are flat to a millimetre. The far slices and the receivers' shade measure
+      every height over the ellipsoid, and a ray's run through the shells is a parabola's. Far
+      clouds sink toward the horizon as on a globe.
+    - The FFT tiles a plane, and no tiling of a plane wraps an ellipsoid without seams, so the
+      waves are only ever drawn round the camera, in that chart. Its east and north turn by under
+      a hundredth of a degree from one anchor to the next, and the anchor moves every
+      `anchor_step` metres.
+- **The pattern stays on the plane.** The waves' tiles, their noise, the foam and the clouds' cells
+  are drawn at the plane's own coordinate, which the anchor carries: on `camera` it is the node's
+  plane itself; on `tangent` the camera's ground track, east and north carried from each anchor to
+  the next. So nothing swims as the anchor moves. The cascades' offsets are wrapped into their tiles
+  and the noise's every 65 km (in double precision, so the GPU keeps 4 mm at worst); the noise is
+  the unanchored sea's within 32 km of the plane's origin and changes once in each 65 km past it.
+- **The sun.** The water's is the scene's first directional light, taken into the plane. The deck's
+  is the rig's key (`lighting.key_azimuth` / `key_elevation`), else `sun_az` / `sun_el`, while the
+  node's axes are the world's; on a turned node or a tangent plane it is the scene's first
+  directional light (else that world sun) in the plane, and its maps are lit again once it has
+  moved half a degree there, as the camera crosses a globe or the day goes by.
+- **The open sea.** A `water` with no `ground:` is still water `depth` metres deep everywhere (1000:
+  deep, the waves unfaded), its far grid `outer` metres (6000) each way round the camera, moving
+  with it. There is no coast: no shore layer, swash or lee, and the spray's weights are the deep
+  sea's. `anchor:` is for the open sea: a water on a ground keeps its coast where the ground is (so
+  give the ground and the water the same transform), and an anchor there warns and is dropped.
+- **What stays in the world's metres.** `body:` (the physics sea, the wake and the hulls) wants a
+  water in the world's metres: on a ground, untransformed, unanchored and `metres_per_unit: 1`; on
+  any other it warns and the sea is drawn without them. A deck's `sky.storms`, `sky.rain` and
+  `sky.flash` are metres on its plane (with `anchor: tangent`, along the ground track from the first
+  anchor). An anchored deck covers `area` round the camera's foot, not its `ground:`'s extent, and
+  does not read the ground's relief (`orographic`); the ground still takes its shade.
+- `sea_frame.ari` is a tilted plane in kilometres with an open sea and a deck, both `anchor:
+  camera`. `cvcgl_ariadne_node_frame` checks the anchors by their numbers, then draws each case
+  against its twin in its own frame (turned, moved and in kilometres; anchored and not; a WGS 84
+  tangent plane against a flat one) under both poly-data mappers, VTK's and WebGL2's low-memory
+  one, and requires the pictures to match.
 
 **Boats.** `type: boat` is a boat on the water: a hull, a propeller and a rudder or an outboard in
 the scene's physics world, afloat on a `water` node's sea (OCEAN-AND-WEATHER-ROADMAP.md D6;
@@ -2898,8 +3008,25 @@ scene:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
 - **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
-  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
-  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
+  contacts never change them, and it pushes the dynamic bodies it meets. A document poses one by
+  writing its node's pose under the physics key: `physics.bodies.<node>.pose.x`, `.y` and `.z`
+  (m, all three), `.heading`, `.pitch` and `.roll` (rad, R = Rz Ry Rx, 0 when not given), or
+  `.matrix` (16 numbers, row-major, its scale divided out) in their place, and `.t` (s) to time
+  it. The world reads them before each step (`SceneWorld::impl::pose_nodes`,
+  [`scene_world.cpp`](../src/cvc/ariadne/scene_world.cpp)) and moves the body as a pose entity's
+  chassis moves (below): to an untimed pose by the end of the next step, pushing what it passes;
+  to a timed one along the way, over the span since the last timed pose; at once past 20 m; and
+  then holds it still. Only a node whose id is a key segment can be posed, and a pose stops its
+  start velocity. The keys are inputs (`kPhysicsInputs`), so an application in a process of its
+  own may write them while its world runs.
+
+  ```yaml
+  - button: Lift
+    on: |
+      (state-set "physics.bodies.lift.pose.x" 0)
+      (state-set "physics.bodies.lift.pose.y" 0)
+      (state-set "physics.bodies.lift.pose.z" 3)
+  ```
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -7969,7 +8096,7 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
   ```yaml
   saved: [favorites]
   init: |
-    (if (has? "saved.mounted") #f
+    (if (has? "saved.mounted") nil
         (state-set "note" "Favorites last until you close the app."))
   ```
 
@@ -8870,6 +8997,10 @@ shell.apps.<id>.catalog           1: one of the document's catalog, run as `loca
 shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
 shell.apps.<id>.budget.time
 shell.apps.<id>.budget.memory
+shell.apps.<id>.limits.action_max_steps   its actions' caps, when not the slot's document's
+shell.apps.<id>.limits.action_max_time      own (§2.2; never more than those)
+shell.apps.<id>.limits.action_max_memory
+shell.apps.<id>.limits.own_max.<cap>      the most it may set that cap to itself (§2.2)
 shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
 shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
 shell.apps.<id>.argv              its command line (§5.6)
@@ -13109,9 +13240,9 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
 allows, and `0` lifts it.
 
-The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
-document cannot raise for its actions. A test that needs more (a long computation checked in one
-go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §2.2). A test that
+needs more (a long computation checked in one go, where an app would spread it over its ticks)
+says so itself, with the map form of its entry:
 its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
 
 ```yaml
