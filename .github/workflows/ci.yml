@@ -1416,9 +1416,11 @@ jobs:
           fi
           # The Go2 lab: the checkpoint format against torch, the stand-in trot, pushes, energy and
           # nav on Go2s (docs/MUJOCO.md, "The Go2 lab"); the converter against its fixtures.
-          build-mj/bin/physics_legged_test 2>&1 | tee legged_test.txt
+          # MeasurePushLimits is the opt-in push table (CVC_LEGGED_MEASURE=1); nothing else may skip.
+          build-mj/bin/physics_legged_test --gtest_filter='-Go2Lab.MeasurePushLimits' 2>&1 \
+            | tee legged_test.txt
           test "${PIPESTATUS[0]}" -eq 0
-          if grep '^\[  SKIPPED \]' legged_test.txt | grep -qv MeasurePushLimits; then
+          if grep -q '^\[  SKIPPED \]' legged_test.txt; then
             echo "::error::Go2 lab tests skipped in the lane that builds MuJoCo"; exit 1
           fi
           "$MJ_DEPS/bin/python3.12" tools/legged_policies/test_convert_policy.py
