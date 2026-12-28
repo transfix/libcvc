@@ -342,6 +342,7 @@ TEST(RoomIntrinsics, ARejoinWritesAgainWhatItPublished) {
   aA.root()(pa + "voice.talking").value(std::string("0"));
   aA.root()(pa + "intent.move.x").value(std::string("1"));
   aA.root()(pa + "net.rtt_ms").value(std::string("40"));
+  aA.root()(pa + "arena.pause").value(std::string("3:on")); // asked once (room_arena.h)
   aB.root()(pa + "pose.x").value(std::string("2")); // the relay's
   aB.root()(pa + "streams.cam.ready").value(std::string("1"));
   tp.pump_all();

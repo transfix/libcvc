@@ -44,6 +44,7 @@ namespace cvc {
 namespace ariadne {
 
 class SceneWorld;
+class arena_world;
 
 // ----------------
 // cvc::ariadne::holon (H1 slice 3)
@@ -256,6 +257,11 @@ public:
   void set_intent(const std::string &pid, const avatar_intent &in);
   // PID's intent now (the last set_intent, or the queued one in force); false for an unknown pid.
   bool intent(const std::string &pid, avatar_intent &out) const;
+  // SERVER: the same with its stamp (queue_intent's; 0 for set_intent's). False, too, for a
+  // participant none of whose intents has taken effect in this holon.
+  bool intent(const std::string &pid, avatar_intent &out, std::uint64_t &stamp) const;
+  // SERVER: forget PID's intents, the one in force and the queued ones, as if it had proposed none.
+  void drop_intents(const std::string &pid);
 
   // The server's VETO over a proposed intent (§5h propose -> veto -> override), under the policy
   // in force now: a non-finite move is no move, a non-finite yaw faces +X, the vertical is dropped
@@ -309,6 +315,22 @@ public:
   // then as it was. WORLD must outlive the holon, or be detached first.
   bool attach_world(SceneWorld *world, std::string *why = nullptr);
   SceneWorld *attached_world() const noexcept { return _scene; }
+
+  // ONE ARENA (ARIADNE_CANVAS_CV10.md 6.3, BK3a). SERVER, with physics or without: run ARENA, a
+  // game whose rules are its own, in place of the avatars' world. Each quantum steps it once, with
+  // the intent in force at that tick (queue_intent) of everyone it has seated; nothing else is
+  // stepped, no participant has a body, and state() is where it stood when the arena came, or was
+  // added since, until override_state moves it. The arena takes this
+  // holon's tick and rate and keeps its game, so a holon built again goes on with it. The quantum
+  // must be a rate it runs at (arena_world::rate_runs). server_pump reads and writes its leaves
+  // (conference/room_arena.h) in place of the avatars'.
+  //
+  // Null detaches: everyone is back in the avatars' world, at a spawn point; the room's arena
+  // leaves stay as they were (conference::clear_room_arena removes them). False (with WHY) on a
+  // client, with a world attached, or at another rate; the holon is then as it was. ARENA must
+  // outlive the holon, or be detached first.
+  bool attach_arena(arena_world *arena, std::string *why = nullptr);
+  arena_world *attached_arena() const noexcept { return _arena; }
 
   // SERVER: where avatars start and come back (ARISRV_SCENES.md, SC1). The points of SPAWNS that
   // serve avatars -- archetype "", "avatar" or one of the rules' avatar archetype ids, and world
@@ -729,8 +751,16 @@ private:
     std::uint64_t obstacle_key = 0;
     avatar_sim sim;       // server authoritative integrator
     avatar_intent intent; // latest intent (server input / client-local input)
-    // SERVER: stamped intents waiting for their tick (queue_intent), in tick order.
-    std::deque<std::pair<std::uint64_t, avatar_intent>> queued;
+    // SERVER: stamped intents waiting for their tick (queue_intent), in tick order: the tick each
+    // takes effect at, and the stamp it came with.
+    struct queued_intent {
+      std::uint64_t at = 0;
+      avatar_intent in;
+      std::uint64_t stamp = 0;
+    };
+    std::deque<queued_intent> queued;
+    bool have_intent = false;       // SERVER: one of its intents has taken effect
+    std::uint64_t intent_stamp = 0; // ... and `intent`'s stamp (0: set_intent's)
     bool have_stamp = false;      // a stamped intent has been queued (last_stamp is meaningful)
     std::uint64_t last_stamp = 0; // the stamp queued last (re-queueing it is a no-op)
     // CLIENT: the newest sample tick seen for this participant. A host re-reads an unchanged pose
@@ -949,6 +979,10 @@ private:
   std::size_t _avatar_water_index = 0;                 // 0: _water; i: _water_after[i - 1]
   bool _water_trimmed = false; // _water_after lost its oldest: _water is older than any kept
   void avatar_water_for(std::uint64_t tick);
+  // SERVER: PID's queued intents up to TICK take effect.
+  static void take_queued(participant &p, std::uint64_t tick);
+  arena_world *_arena = nullptr; // SERVER: the arena attached (attach_arena)
+  void arena_step(std::uint64_t first_tick, int steps);
   SceneWorld *_scene = nullptr;             // SERVER: the world attached (attach_world)
   std::uint64_t _scene_ground = 0;          // ... its ground_rev when everyone last spawned
   const void *_scene_world = nullptr;       // ... its physics world when the avatars went in

@@ -295,6 +295,7 @@ add_executable(physics_world_test physics_world_test.cpp)
 add_executable(avatar_sim_test avatar_sim_test.cpp)
 add_executable(holon_test holon_test.cpp)
 add_executable(holon_sync_test holon_sync_test.cpp)
+add_executable(arena_world_test arena_world_test.cpp)
 add_executable(pose_stream_test pose_stream_test.cpp)
 add_executable(state_link_stats_test state_link_stats_test.cpp)
 add_executable(room_scene_test room_scene_test.cpp)
@@ -735,6 +736,7 @@ set(TEST_TARGETS
   avatar_sim_test
   holon_test
   holon_sync_test
+  arena_world_test
   pose_stream_test
   state_link_stats_test
   room_scene_test
@@ -3034,6 +3036,16 @@ target_link_libraries(holon_sync_test
     GTest::gtest_main
 )
 
+target_link_libraries(arena_world_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+# It reads arena.h, to know every tick count in the kernel's state.
+target_compile_definitions(arena_world_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+
 target_link_libraries(pose_stream_test
   PRIVATE
     cvc
@@ -3749,6 +3761,7 @@ target_compile_features(physics_world_test PRIVATE cxx_std_17)
 target_compile_features(avatar_sim_test PRIVATE cxx_std_17)
 target_compile_features(holon_test PRIVATE cxx_std_17)
 target_compile_features(holon_sync_test PRIVATE cxx_std_17)
+target_compile_features(arena_world_test PRIVATE cxx_std_20)
 target_compile_features(pose_stream_test PRIVATE cxx_std_17)
 target_compile_features(state_link_stats_test PRIVATE cxx_std_17)
 target_compile_features(room_scene_test PRIVATE cxx_std_17)
@@ -4490,6 +4503,7 @@ cvc_discover_tests(physics_world_test)
 cvc_discover_tests(avatar_sim_test)
 cvc_discover_tests(holon_test)
 cvc_discover_tests(holon_sync_test)
+cvc_discover_tests(arena_world_test)
 cvc_discover_tests(pose_stream_test)
 cvc_discover_tests(state_link_stats_test)
 cvc_discover_tests(room_scene_test)
