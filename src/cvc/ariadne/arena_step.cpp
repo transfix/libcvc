@@ -1213,6 +1213,18 @@ bool finite_all(std::initializer_list<double> values) {
   return true;
 }
 
+// retime_state's tick count: `left` ticks at from_hz as ticks at to_hz.
+std::uint32_t retimed(std::uint32_t left, int from_hz, int to_hz, std::uint32_t most) {
+  if (left == 0)
+    return 0;
+  const auto from = static_cast<std::uint64_t>(from_hz);
+  std::uint64_t n =
+      (static_cast<std::uint64_t>(left) * static_cast<std::uint64_t>(to_hz) + from / 2) / from;
+  if (n < 1)
+    n = 1;
+  return n < most ? static_cast<std::uint32_t>(n) : most;
+}
+
 // The cos and sin pair of a turn: c > 0, s >= 0, of unit length within 1e-12 (rules 2.2).
 bool unit_pair(double c, double s) {
   if (!(c > 0.0) || !(s >= 0.0))
@@ -1348,6 +1360,38 @@ state initial_state(const rules &r, std::uint64_t tick) {
   events discarded;
   stepper(r, s, discarded).make_initial();
   return s;
+}
+
+void retime_state(const rules &from, const rules &to, state &s, std::uint64_t tick) {
+  if (!from.built || !to.built)
+    return;
+  const auto left = [&](std::uint32_t n, std::uint32_t most) {
+    return retimed(n, from.hz, to.hz, most);
+  };
+  for (int q = 1; q <= kSeats; ++q) {
+    seat &t = s.seats[q - 1];
+    if (t.mode == seat_mode::held) {
+      const std::uint64_t held = t.hold_until > s.tick ? t.hold_until - s.tick : 0;
+      const std::uint32_t kept =
+          held < from.hold_ticks ? static_cast<std::uint32_t>(held) : from.hold_ticks;
+      const std::uint32_t n = left(kept, to.hold_ticks);
+      t.hold_until = tick > kU64Max - n ? kU64Max : tick + n;
+    }
+    if (t.stamp > tick)
+      t.stamp = tick;
+    t.autolaunch_left = left(t.autolaunch_left, to.autolaunch_ticks);
+  }
+  for (int i = 0; i < kMaxBalls; ++i)
+    s.balls[i].unstick_left = left(s.balls[i].unstick_left, to.unstick_ticks);
+  s.phase_left =
+      left(s.phase_left, s.ph == phase::game_over ? to.game_over_ticks : to.level_banner_ticks);
+  s.countdown_left = left(s.countdown_left, to.countdown_ticks);
+  s.rescue_left = left(s.rescue_left, to.rescue_ticks);
+  s.relayout_left = left(s.relayout_left, to.relayout_max_ticks);
+  for (log_entry &e : s.log)
+    if (e.tick > tick)
+      e.tick = tick;
+  s.tick = tick;
 }
 
 // max(prev, min(prev * level_gain, level_cap_share * ball_max)) from ball_speed, by repeated

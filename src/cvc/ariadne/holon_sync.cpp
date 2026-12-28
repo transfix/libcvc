@@ -17,7 +17,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cvc/ariadne/arena_world.h>                // the pump of a room with an arena
 #include <cvc/ariadne/bind.h>                       // resolve_bind
+#include <cvc/ariadne/conference/room_arena.h>      // ... and its leaves
 #include <cvc/ariadne/conference/room_avatar.h>     // each reserve
 #include <cvc/ariadne/conference/room_entities.h>   // entity pids, the entities section
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path, room_roster
@@ -644,8 +646,58 @@ cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &
   return h.spawn_for(pid);
 }
 
+namespace {
+// server_pump's frame for a holon that runs GAME (holon::attach_arena): who is in the room, what
+// they ask of the game and their intents; the steps; and the game's leaves. No participant has an
+// avatar, so the room's scene, its rules, the poses, the vehicles and the reserves have no part.
+void arena_pump(holon &h, arena_world &game, cvc::app &app, const std::string &room, double wall_dt,
+                bool advance) {
+  std::vector<conference::room_participant> roster = conference::room_roster(app, room);
+  std::sort(roster.begin(), roster.end(),
+            [](const auto &a, const auto &b) { return a.pid < b.pid; }); // the order events go in
+  std::vector<arena_world::attendee> here;
+  here.reserve(roster.size());
+  std::set<std::string> present;
+  for (const conference::room_participant &p : roster) {
+    present.insert(p.pid);
+    if (!h.has_participant(p.pid))
+      h.add_participant(p.pid, /*local=*/false, {});
+    arena_world::attendee a;
+    a.pid = p.pid;
+    avatar_intent in;
+    std::uint64_t stamp = 0;
+    if (read_intent(app, room, p.pid, in, &stamp)) {
+      a.proposed = arena_world::proposal_of(in, stamp);
+      if (!game.leftover(p.pid, a.proposed)) {
+        if (stamp == 0)
+          h.set_intent(p.pid, in);
+        else
+          h.queue_intent(p.pid, in, stamp);
+      }
+    }
+    a.seat = conference::read_arena_seat_request(app, room, p.pid);
+    a.pause = conference::read_arena_pause_request(app, room, p.pid);
+    here.push_back(std::move(a));
+  }
+  for (const std::string &pid : h.participants())
+    if (!present.count(pid))
+      h.remove_participant(pid);
+  std::vector<std::string> stalled;
+  game.attend(here, &stalled);
+  for (const std::string &pid : stalled)
+    h.drop_intents(pid); // or the axis it left full would come back with it
+  if (advance)
+    h.advance(wall_dt);
+  conference::write_room_arena(app, room, game);
+}
+} // namespace
+
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
                  double pose_heartbeat_s, bool advance) {
+  if (arena_world *game = h.attached_arena()) {
+    arena_pump(h, *game, app, room, wall_dt, advance);
+    return;
+  }
   sync_statics(h, app, room);
   sync_rules(h, app, room);
   // The present participants, straight from the replicated room tree.

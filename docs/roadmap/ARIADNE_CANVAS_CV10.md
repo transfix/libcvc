@@ -1,6 +1,7 @@
 # Ariadne canvas CV10: Tierwall, a co-operative brick-breaker in four lanes (designed 2026-12-25)
 
-*Design, 2026-12-25, at master 62bfc9350. Nothing here is built. This design replaces CV10 of the
+*Design, 2026-12-25, at master 62bfc9350. What is built so far is under "As built" in section 15,
+phase by phase, with where it differs from the text above it. This design replaces CV10 of the
 canvas plan (canvas 1167-1173), an example game that was to be `canvas_sparks.ari`, and keeps
 CV10's bar. Section 14 asks Joe fifteen questions, each with options and a recommended answer, (a);
 the design is written to the recommended answers and changes with his. Section 13 records what the
@@ -790,13 +791,15 @@ The arena is not a `SceneWorld`. BK3a adds a second, narrower seam (N6):
   writes no poses and no pose-stream entries. It turns roster changes, request leaves and stalls
   into **control events** stamped at the tick it picks (7.9); the kernel alone owns seats, holds,
   re-layout, pause and the bots.
-- **Rebuilds.** `carry_participants` and `restore_participants` (`holon_sync.h:193-206`) carry
-  the arena's state over a holon rebuild as they carry bodies.
+- **Rebuilds.** The host owns the arena, and it outlives the holon: over a rebuild the new holon
+  takes it on (`attach_arena`) with its game, at the new holon's tick and rate, every running time
+  keeping its seconds (`arena::retime_state`). `carry_participants` and `restore_participants`
+  (`holon_sync.h`) carry the participants, as they do without one.
 - **Unchanged:** the clock, lead, skew and stamped queue (`holon.h:51-64, 91-128, 284-291,
   532-538`).
 - **Physics.** The arena never needs it. The local arena holon is built with physics off, so
-  builds without Jolt run it; the relay's room holon keeps its configuration, where Jolt's own
-  step for a small world took 0.01 ms (`docs/roadmap/OCEAN-AND-WEATHER-ROADMAP.md:493-494`).
+  builds without Jolt run it; the relay's room holon keeps its configuration, but its physics
+  does not step while an arena is attached (BK3a).
 - **Precedent.** The holon already steps a model outside Jolt: humanoid@1 runs MuJoCo and keeps a
   proxy box (WORLDS 2902-2914).
 
@@ -822,7 +825,7 @@ relay key.
 | `participants.<pid>.arena.pause` | the participant | `"<seq>:on"` or `"<seq>:off"` |
 | `arena.seats.s1` to `s4` | the relay | the pid seated, `bot`, `held:<pid>:<tick>`, or empty |
 | `arena.lanes` | the relay | the seat in each lane slot, bottom first, such as `"4,3"` |
-| `arena.answers.<pid>` | the relay | `"<seq>:s<n>"`, `"<seq>:watch"` or `"<seq>:full"` |
+| `arena.answers.<pid>` | the relay | `"<seq>:s<n>"`, `"<seq>:watch"`, `"<seq>:full"` or `"<seq>:refused"` |
 
 - **Answers** come once, from the kernel state at the event's tick, and the change enters the next
   snapshot.
@@ -850,17 +853,19 @@ rejoin and takes the seat back.
 
 ### 6.6 State down
 
-The relay writes `conf.rooms.<room>.arena.snap` every snapshot tick, all leaves in one batch:
+The relay writes `conf.rooms.<room>.arena.snap` every snapshot tick, the leaves one after another
+in this order:
 
 | Leaf | Holds |
 |---|---|
+| `epoch` | the relay's run (`section_epoch`), so that a `rev` from another run is told apart |
 | `tick` | the tick T the snapshot is of |
-| `dyn` | the encoded dynamic state at T: paddles, balls (with touch masks and colours), score, lives, level, phase, timers, seats, holds and lanes, each seat's input in force, each seat's last applied intent stamp, and the control events applied since the last snapshot |
+| `dyn` | the encoded dynamic state at T: paddles, balls (with touch masks and colours), score, lives, level, phase, timers, seats, holds and lanes, each seat's input in force, each seat's last applied intent stamp, and the last 16 control events applied |
 | `bricks` | each cell a nibble, with T |
 | `rev` | a change counter, written last; writes reach clients in order, so a client watches `rev` (guide 10607-10609) |
 
 - **The period** is `round(hz / 30)` ticks, 30 Hz at every allowed rate (6.7).
-- **Bricks** are written only on snapshot ticks, in the same batch as `dyn` and before `rev`. A
+- **Bricks** are written only on snapshot ticks, after `dyn` and before `rev`. A
   client restores a snapshot only when the ticks in `dyn` and `bricks` are equal, so it never
   pairs states the relay never had.
 - **The codec** (`arena_codec.cpp`, N1) works in memory; doubles travel as the 16 hex digits of
@@ -1785,8 +1790,8 @@ ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorde
   - only joiners answered "full" wait, sorted by pid and capped at 12, and a `watch` frees a
     seated player's seat at once, with no hold (A26);
   - `dyn` carries a ring of the last 16 applied control events, never cleared, with a total
-    count, not 6.6's "applied since the last snapshot": `arena_world` must send only the
-    entries newer than the previous snapshot (A34);
+    count, not 6.6's "applied since the last snapshot" (A34). BK3a sends the ring whole: it is in
+    the state's hash, which a client compares;
   - `inputs.tick` must be the state's tick + 1, asserted in debug builds (A39);
   - `bot_gain` is 2.0 (A8);
   - the speed-up timer of 3.8 and 7.9 does not exist: a ball speeds up by `ball_gain` every
@@ -1856,6 +1861,54 @@ Tests, `arena_world_test.cpp`, against the kernel with no document:
 6. `world_worker`'s arena constructor runs in a build without Jolt.
 7. Two apps, each with its holon and arena, on two threads, in both orders.
 8. Existing holon tests and the plant gate unchanged (no arena attached, no change).
+
+*As built, BK3a (2026-12-27):*
+- *Files:* `inc/cvc/ariadne/arena_world.h` and `src/cvc/ariadne/arena_world.cpp`, the game under a
+  holon, which reads and writes no tree; `inc/cvc/ariadne/conference/room_arena.h` and
+  `src/cvc/ariadne/conference/room_arena.cpp`, the room's leaves, both ways; the arena branches of
+  `holon.cpp`, `holon_sync.cpp` and `world_worker.cpp`; `arena::retime_state` in the kernel;
+  `arena_world_test.cpp`.
+- *Who owns it.* The host, not the holon: `arena_world::make(options, &why)`, then
+  `holon::attach_arena(game, &why)`, which gives it the holon's tick and rate and refuses a client,
+  a holon with a world, and a rate other than 60, 120 or 240. `take_clock` builds the rules again
+  at another rate and moves every running time by its seconds, so `carry_participants` and
+  `restore_participants` (6.3) carry no arena state: the arena is simply attached to the new holon.
+- *With one attached* the holon steps nothing else: no body, no pose, no statics, no vehicles, no
+  pose-stream entry (`room_pose_relay::step` sends nothing). `state()` answers with where a
+  participant stood when the arena came, or was added since. Detaching puts everyone back in the
+  avatars' world. The room's arena leaves stay as they were, for the next holon to go on with; a
+  host whose game is over for good removes them (`clear_room_arena`), and then `rev` starts from 1
+  again.
+- *When an event happens.* `server_pump` compares the room with the last pump's; what changed is
+  applied at the next tick stepped, at most 16 events a tick (the kernel's log), the rest at the
+  ticks after. While somebody waits, a join behind the watch that frees a seat is for the next tick
+  too: the kernel serves its list after the events, and the joiner would go before everyone on it.
+  Only that participant is put off: a return to a held seat, and somebody else's leave, are not.
+  Answers are written from the state after that tick, so one who asked at the tick a hold ended is
+  told its seat.
+- *A seat needs a request.* Being in the room seats nobody. A request is served once, by its
+  `<seq>:<word>`, compared for difference and not for order. Back within the hold, a participant
+  has its seat again without asking, by proposing (a stall) or by being in the room (a leave).
+  Back later, it asks again. What its leaves hold as it comes back is old: the pause request is not
+  served, and the intent is ignored until it proposes another: until its stamp changes, as the
+  stamp is written last.
+- *`refused`* is a fourth answer: a word that is neither `play` nor `watch`, or a pid of more than
+  the kernel's 63 bytes.
+- *Waiting:* somebody answered `full` waits until they have a seat or ask to watch, over an absence
+  too. The kernel's list holds 12 and is served in pid order; the thirteenth, or one who was away,
+  goes on it when there is room, at its pid's place.
+- *Stalls* are judged at each pump: `stall_s` since a player last proposed anew (a new stamp is
+  enough), asked for something or was seated. A host may turn them off (`options::stalls`), and a
+  game played alone must: it writes intents only when they change, with no stamp.
+  A seat's input is dropped when its player leaves, stalls or gives it up, so nobody who takes it
+  steers with it.
+- *Snapshots* are the state at ticks that are multiples of `round(hz / 30)`; a frame that passes
+  several writes the newest once. `read_arena_snapshot` refuses a `dyn` and `bricks` of two ticks.
+- *Physics-free:* `world_worker(arena_world &, leader, options)` runs in any build, threaded or
+  not. CI's wasm guests, built without Jolt, run `arena_world_test`.
+- *Not in BK3a:* the client role (BK6); whatever tells the room which rules it runs, and arisrv's
+  refusal of a rate no arena runs at while one is attached (BK6: today `attach_arena` says no and
+  the room has no game).
 
 **BK3b, the arena host, played alone** (core; window canvas). `inc/cvc/ariadne/arena_host.h` and
 `.cpp` on the app: resolvers, intents, the latch, the heartbeat, the local room, the bridge; the

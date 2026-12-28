@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cvc/ariadne/arena_world.h>
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_pose_relay.h>
 #include <cvc/ariadne/holon.h>
@@ -17,6 +18,7 @@
 #include <cvc/state/state_transport.h>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -428,6 +430,34 @@ TEST(PoseStream, TheRelayRestartsEveryViewersStream) {
     EXPECT_EQ(snap.base_seq, 0u) << viewer << ": a keyframe";
     EXPECT_EQ(snap.entries.size(), 2u) << viewer << ": everyone, named";
   }
+}
+
+// A holon that runs an arena (holon::attach_arena) has no poses to send: its players are where the
+// game says (conference/room_arena.h). Once the arena is gone the stream is back.
+TEST(PoseStream, NobodyIsSentAPoseWhileAnArenaRuns) {
+  cvc::ariadne::holon server(cvc::ariadne::holon_role::server);
+  server.add_participant("a", false, walking(0, 0, 0, 0));
+  server.add_participant("b", false, walking(2, 0, 0, 0));
+  std::string why;
+  const std::unique_ptr<cvc::ariadne::arena_world> game = cvc::ariadne::arena_world::make({}, &why);
+  ASSERT_NE(game, nullptr) << why;
+  capture_transport tp;
+  tp.connected = {"a", "b"};
+  cvc::ariadne::conference::room_pose_relay relay;
+  relay.add_transport(&tp);
+  std::uint64_t step = 0;
+  const auto sent = [&](int steps) {
+    tp.sent.clear();
+    for (int i = 0; i < steps; ++i) {
+      server.advance(2 * server.clock().fixed_dt());
+      relay.step(server, step++, nullptr);
+    }
+    return tp.sent.size();
+  };
+  ASSERT_TRUE(server.attach_arena(game.get(), &why)) << why;
+  EXPECT_EQ(sent(30), 0u);
+  ASSERT_TRUE(server.attach_arena(nullptr));
+  EXPECT_GT(sent(30), 0u);
 }
 
 TEST(PoseStream, AClientAppliesItsSnapshotsToItsHolon) {

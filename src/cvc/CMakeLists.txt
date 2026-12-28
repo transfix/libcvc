@@ -789,11 +789,13 @@ endforeach()
 # ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
 # So does the Tierwall arena's kernel, its levels and its snapshot codec (ARIADNE_CANVAS_CV10.md
 # 7.8, BK1): arena_gate_test checks every step's hash against its trace, natively and as wasm.
+# arena_world.cpp turns an intent's steer into the kernel's axis: a client must get the same one.
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
                             ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
                             ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp
-                            ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp)
+                            ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp
+                            ariadne/arena_world.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -2030,6 +2032,11 @@ if(NOT MSVC)
   set_source_files_properties(ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
+# The arena under a holon (ARIADNE_CANVAS_CV10.md 6.3, BK3a): a room's participants as the kernel's
+# inputs and events, and its leaves in the room tree.
+list(APPEND SOURCE_FILES ariadne/arena_world.cpp ariadne/conference/room_arena.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/arena_world.h
+                          ../../inc/cvc/ariadne/conference/room_arena.h)
 # A document's settings kept across runs (ARIADNE_SHELL.md 4.13, saved:): the format, the
 # owner-only file natively and localStorage in the browser.
 list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
@@ -3968,6 +3975,13 @@ else()
     target_link_libraries(call_frame_test PRIVATE cvc GTest::gtest GTest::gtest_main)
     target_compile_features(call_frame_test PRIVATE cxx_std_20)
     target_link_options(call_frame_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
+    # The arena under a holon and under world_worker (ARIADNE_CANVAS_CV10.md, BK3a) in a build
+    # with neither Jolt nor threads. Natively, CTest's arena_world_test.
+    add_executable(arena_world_test tests/arena_world_test.cpp)
+    target_link_libraries(arena_world_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(arena_world_test PRIVATE cxx_std_20)
+    target_link_options(arena_world_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
       -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()

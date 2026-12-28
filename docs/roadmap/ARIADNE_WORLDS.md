@@ -961,7 +961,7 @@ stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the e
 
 **In 2D.** A canvas game's world runs in the holon too, as a kernel the holon steps instead of a
 `SceneWorld`: [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) section 6 (`holon::attach_arena`,
-designed 2026-12-25).
+designed 2026-12-25, in the core since BK3a).
 
 ### 18.1 The clock: 120 Hz everywhere
 

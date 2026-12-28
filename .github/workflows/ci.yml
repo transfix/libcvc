@@ -737,6 +737,7 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
                    src/cvc/tests/relay_stream_e2ee_test.cpp src/cvc/tests/call_frame_test.cpp \
+                   src/cvc/tests/arena_world_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -801,7 +802,8 @@ jobs:
             || { echo "::error::the wasm configure did not find libsodium"; exit 1; }
           grep -q "cvc::state: device keys ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test -j"$(nproc)"
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test \
+            arena_world_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -836,6 +838,20 @@ jobs:
           echo "$out"
           if grep -q "SKIPPED" <<<"$out"; then
             echo "::error::call_frame_test skipped in the wasm build"
+            exit 1
+          fi
+
+      # docs/roadmap/ARIADNE_CANVAS_CV10.md section 15 (BK3a): a game's arena under a holon and
+      # under world_worker, in a build without Jolt and without threads, as a page runs it.
+      - name: The arena under a holon, without Jolt (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/arena_world_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::arena_world_test skipped in the wasm build"
             exit 1
           fi
 
@@ -3359,6 +3375,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
+              arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
           # Jolt is built without RTTI, as are the two libcvc files that subclass its classes
           # (src/cvc/CMakeLists.txt), so that typeinfo exists nowhere and libcvc.so fails to
@@ -3430,6 +3448,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
+              arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
           # clang's TSan (S1-Q9), with the runner's preinstalled clang. clang links its TSan
           # runtime into each executable, and run.sh preloads the shared one, libclang_rt.tsan,
           # into the interpreter. Its lines are Stage 1a's, 1b's, 2a's and 2b's only, and of
@@ -3491,7 +3511,7 @@ jobs:
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
         volume_grid_contour_intrinsics_test volume_filter_test hls_surface_test
-        hls_surface_intrinsics_test
+        hls_surface_intrinsics_test arena_world_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py

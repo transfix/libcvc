@@ -124,7 +124,8 @@ void room_leave(cvc::app &app, const std::string &room_id, const std::string &pi
 // the node (room_reassert): each leaf's path below the node, and its value. Left out: the keys the
 // relay writes there (room_write_gate's: pose, energy, device, net.relay, profile.name, ...), its
 // presence (room_join writes that), its net readings (measured again), and what must not be sent
-// twice: its intent (the relay zeroes a departed participant's) and a drive request.
+// twice: its intent (the relay zeroes a departed participant's), a drive request and what it asked
+// of the room's arena (room_arena.h).
 using room_own_leaves = std::map<std::string, std::string>;
 room_own_leaves room_own_state(cvc::app &app, const std::string &room_id, const std::string &pid);
 

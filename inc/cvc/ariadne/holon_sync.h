@@ -235,6 +235,11 @@ std::vector<avatar_static> room_statics(cvc::app &app, const std::string &room);
 // client_pump's 10 s leftover window: a returning peer's leftover pose is told from a new one by
 // its tick being at most that far below the newest one seen before it left.
 // Each participant's reserve (room_avatar.h) is written either way: no snapshot carries it.
+// With an arena attached (holon::attach_arena) it runs the arena's room in place of the avatars':
+// it takes the roster, the intents, and the seat and pause requests, and writes the arena's leaves
+// (conference/room_arena.h), and no pose, reserve or vehicle. A player who proposes nothing new, a
+// new stamp included, and asks for nothing for the rules' stall_s loses its seat to a bot, unless
+// the arena is told not to look (arena_world::options::stalls).
 // ADVANCE false leaves the stepping to the holon's owner (OW7e: a drawn host's local holon, which
 // its world_worker steps, on a thread or on the frame): the pump then only reads the roster and the
 // intents in and writes what the holon holds now out.
