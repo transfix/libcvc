@@ -9,4 +9,4 @@ server:
 on_tick: |
   (if (= (state-get "svc.selftest") "writes-queued")
       (state-set "svc.doc_saw" (state-get "svc.items"))
-      #f)
+      nil)

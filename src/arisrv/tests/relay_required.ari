@@ -1,0 +1,31 @@
+# A relay: block that is not optional (relay_session.h; ARIADNE.md §9.8.3): the document needs
+# its relay. The ctests run it with `ari test` (src/arisrv/CMakeLists.txt):
+# - arisrv_relay_required_no_url: no URL and no --relay fails the load ("relay: names no url").
+# - arisrv_relay_required_unreachable: --relay to a port nothing listens on fails the load
+#   ("relay: could not reach ...").
+# - arisrv_relay_required_joined: a room token's join (CVC_ARIADNE_ROOM_TOKEN) is made at the
+#   load, so relay.status is "joined" before init: runs (transfix/libcvc#2031).
+# - arisrv_relay_required_credential: a credential's join (--relay-credential) is begun at the
+#   load and made from the frames, so relay.status is "dialing" before init:, a relay coming.
+# Once joined, the relay (stock arisrv, which runs no functions) answers a call itself.
+meta: { name: a relay the document needs, min_libcvc: 4.0.21 }
+relay: { room: ctest }
+init: |
+  (let ((s (state-get "relay.status")))
+    (assert (not (is-null s)) "relay.status is set before init:")
+    (print (str-concat "relay_required: at init relay.status " s))
+    (assert (or (= s "joined") (= s "dialing")) s))
+on_tick: |
+  (if (and (= (state-get "relay.status") "joined") (not (= (state-get "t.called") "1")))
+      (begin
+        (state-set "t.called" "1")
+        (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
+                      (catch (RuntimeError e) (list (get-attr e "code") (get-attr e "message"))))))
+          (assert (= (nth m 0) "unavailable") m)
+          (assert (string.contains (nth m 1) "arisrvx --python") m)
+          (print (str-concat "relay_required: joined, relay.joins " (state-get "relay.joins")
+                             ", and the relay answered the call"))
+          (quit 0)))
+      #f)
+root:
+  - text: '(str (state-get "relay.status"))'

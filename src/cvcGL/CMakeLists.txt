@@ -1219,6 +1219,14 @@ add_test(NAME cvcgl_imgui_grid_slider COMMAND cvcgl_imgui_grid_slider)
 add_executable(cvcgl_imgui_windows_menu test/cvcgl_imgui_windows_menu.cpp)
 target_link_libraries(cvcgl_imgui_windows_menu PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_windows_menu COMMAND cvcgl_imgui_windows_menu)
+# request.open (docs/roadmap/ARIADNE_SHELL.md 4.12): an application already open comes to the
+# front when another asks for it, and behind the opening sheet it is raised without the keys,
+# clicked through ImGui's own input. No window, no GL.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_app_open_front test/cvcgl_imgui_app_open_front.cpp)
+  target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
+  add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a

@@ -52,7 +52,7 @@ on_tick: |
         (if (not (get-attr r "ok"))
             (begin (t-say (str-concat "FAILED: the document's own link: " (str (get-attr r "error"))))
                    (quit 1))
-            #f)
+            nil)
         (state-set "includes.sharer.host_link"
                    (relay-open (state-get "args.url") (dict "room" "ctest" "name" "host")))
         (state-set "includes.sharer.go" "1")

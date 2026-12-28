@@ -239,6 +239,7 @@ EM_JS(void, arigl_tell_page_ui, (const char *json), { Module.ariadneUi(UTF8ToStr
 #include <cvc/gl/StageLighting.h>
 #include <cvc/gl/TouchGestures.h>
 #include <cvc/gl/ariadne/AriRuntime.h>
+#include <cvc/gl/ariadne/relay_entities_view.h> // a relay: block's entities: the room's vehicles
 #include <cvc/gl/ariadne/walk_controls.h> // keys -> intent, the camera on the user (OW7f)
 #ifdef CVC_ARIADNE_PYTHON
 #include "python_engine.h" // ariglx: the embedded Python (src/ariadne_python)
@@ -583,6 +584,23 @@ attach_document_relay(cvc::app &app, ari::AppRuntime &rt, const ari::HostOptions
     // (relay-open), and the conference sends only its own participant once one is open.
     cvc::ariadne::conference::attach_relay_links(app, rt, {}, std::move(narrow_conference));
   return relay;
+}
+
+// A host that does not draw the room's entities (arigl in a terminal) says once, the first frame
+// its relay: block asks for them (entities: true), that it draws none: the session never watches
+// them. The hook is copied before each call (AppRuntime::drain), so what it has said is held by a
+// shared flag.
+void note_no_entities(ari::AppRuntime &rt,
+                      const std::shared_ptr<cvc::ariadne::conference::relay_session> &relay) {
+  rt.add_frame_hook([weak = std::weak_ptr<cvc::ariadne::conference::relay_session>(relay),
+                     said = std::make_shared<bool>(false)] {
+    if (*said)
+      return;
+    if (const auto s = weak.lock(); s && s->entities_asked()) {
+      *said = true;
+      std::fprintf(stderr, "relay: entities: this host draws no entities\n");
+    }
+  });
 }
 
 // The app's one audio output (room_media.h): every voice, the conference's and each relay link's,
@@ -2161,6 +2179,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // check): the owner-only file natively, localStorage in the browser.
   if (o.command == "run" && o.saved_settings)
     rt.app_runtime().set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.app_runtime().set_appearance(o.appearance);
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   gla::register_window_widgets(rt.backend(), app);
@@ -2201,6 +2221,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                                            [&conf] { conf.narrow_to_own_room(); });
   if (!relay)
     return 2;
+  // The room's entities, for a relay: block with entities: true (relay_entities_view.h). Declared
+  // after `relay`, so it goes first, before the session, the view, the scene and the overlay it
+  // draws into. Not beside a conference: the block is not joined there, and the conference's own
+  // room view draws the room.
+  const std::shared_ptr<gla::relay_entities_view> relay_entities =
+      conf.active ? nullptr : gla::relay_entities_view::attach(rt, view, ui, relay);
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.app_runtime().register_quit(); // on: quit and (quit [code]): the exit status is the code
@@ -2318,6 +2344,14 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // Where the user asked to start, and whether the relay has placed them (said once).
     cvc::ariadne::spawn_hint asked;
     bool placed = false;
+    // The relay's port, asked off the frame's thread before the session dials (cvc::tcp_answers):
+    // a relay that does not answer costs no frame, and the user walks locally meanwhile. The
+    // thread is detached; a leave before it ends drops its answer.
+    struct probe_state {
+      std::atomic<bool> done{false};
+      std::string error;
+    };
+    std::shared_ptr<probe_state> probe;
   } handover;
   if (!conf.active && (o.command == "run" || o.command == "snapshot")) {
     handover.sha256 = cvc::ariadne::conference::file_sha256(o.doc);
@@ -2359,6 +2393,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     if (handover.leave) {
       handover.leave = false;
       handover.pending.reset();
+      handover.probe.reset();
       if (world_conf) {
         cvc::physics::body_state at;
         const bool back_there = world_conf->user_pose(at) && same_world();
@@ -2367,11 +2402,17 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         world_conf.reset(); // its view, transport and shard go
         if (cvc::state *rooms = app.root().findDescendant("conf.rooms"))
           rooms->removeChild(room); // its replica of the room goes with it
+        // The document's relay: session mirrors a room of that name into the same place: what it
+        // had there went too, and its relay would not send it again. It takes it afresh.
+        if (relay && relay->started() && relay->room() == room)
+          relay->refetch_room("a world link to its room closed");
         if (handover.paused)
           rt.app_runtime().pause_world(handover.was_paused);
         handover.paused = false;
         if (back_there)
           rt.set_local_walk_start(at);
+        else
+          rt.set_local_walk_respawn(); // another document's room: its poses mean nothing here
         rt.set_local_walk(walk); // the user is made again at the next frame
         if (back_there)
           std::fprintf(stderr,
@@ -2379,10 +2420,38 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                        "where the relay had them\n",
                        at.position.x, at.position.y);
         else
-          std::fprintf(stderr, "arigl: world link: the user is back in the local holon\n");
+          std::fprintf(stderr, "arigl: world link: the user is back in the local holon, at one of "
+                               "its spawns\n");
       }
     }
+    bool dial = false;
     if (handover.pending) {
+#ifdef __EMSCRIPTEN__
+      dial = true; // a page has one thread, and no socket to ask with
+#else
+      if (!handover.probe) {
+        auto p = std::make_shared<world_handover::probe_state>();
+        handover.probe = p;
+        std::thread([p, url = handover.pending->url] {
+          p->error = cvc::tcp_answers(url, std::chrono::milliseconds(8000));
+          p->done.store(true, std::memory_order_release);
+        }).detach();
+      }
+      if (handover.probe->done.load(std::memory_order_acquire)) {
+        const std::string why = handover.probe->error;
+        handover.probe.reset();
+        if (why.empty()) {
+          dial = true;
+        } else {
+          handover.failed = "could not reach " + handover.pending->url + ": " + why;
+          handover.pending.reset();
+          std::fprintf(stderr, "arigl: world link: %s; the user walks locally\n",
+                       handover.failed.c_str());
+        }
+      }
+#endif
+    }
+    if (dial) {
       const cvc::ariadne::conference::relay_join j = std::move(*handover.pending);
       handover.pending.reset();
       // Where the user stands, to ask the relay to start them there (spawn_near).
@@ -2444,6 +2513,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     }
   };
   const auto pump_conf = [&] {
+    // A world link draws the room's entities in a room_view of its own, under the same node ids
+    // and with the overlay's one label callback: the relay: block's view gives them up before the
+    // link attaches its view (a join asked for in the last drain attaches in step_handover), and
+    // takes them back at the first frame after the link has gone.
+    if (relay_entities)
+      relay_entities->suspend(world_conf.has_value() || handover.pending.has_value());
     step_handover();
     conf.pump();
     if (world_conf)
@@ -2797,6 +2872,9 @@ ari::TestOutcome run_test_window(const ari::HostOptions &o, const std::string &p
     test.fail(relay_error);
     return test.finish();
   }
+  // As in a window: a relay: block's entities: true draws the room's entities (after `relay`, so
+  // it goes first).
+  const auto relay_entities = gla::relay_entities_view::attach(rt, view, ui, relay);
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.app_runtime().register_quit();
@@ -2883,12 +2961,15 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names, as in a window.
   if (o.command == "run" && o.saved_settings)
     rt.set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.set_appearance(o.appearance);
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   seed_synthetic_cam(app, prefix);
   const auto relay = attach_document_relay(app, rt, o, /*conference=*/false);
   if (!relay)
     return 2;
+  note_no_entities(rt, relay); // a window draws them; the terminal does not
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.register_quit(); // on: quit and (quit [code]): the exit status is the code

@@ -114,9 +114,9 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | Float | `3.14`, `1e-5` | `double` |
 | String | `"hello"` | `std::string` |
 | Bytes | `b"\x00\xff"` | `bytes_value` |
-| Boolean | `true`, `#t` (`false` and `#f` read as nil) | `bool` |
+| Boolean | `true`, `#t`, `false`, `#f` | `bool` |
 | Symbol | `x`, `my-func` | `symbol` |
-| Nil | `nil`, `false`, `#f` | `std::monostate` |
+| Nil | `nil` | `std::monostate` |
 | List | `(1 2 3)` | `list_ptr` |
 
 ### Special Forms
@@ -201,7 +201,7 @@ node named `p`). `@` must touch what follows it. In an `.ari` field, YAML refuse
 **Typed state.** `state-put` writes text and type together, where `state-set` stores text. A
 node keeps its type when the new value fits it: an int in an integer or float node, a float in
 a float node, a bool in a `bool` node, a one-character string in a `char` node. In a `bool`
-node, nil (which `false` and `#f` read as) is false. Otherwise the node takes the value's own
+node, nil is false too. Otherwise the node takes the value's own
 type:
 
 - an int is `int`, or `int64` beyond an `int`;
@@ -263,7 +263,7 @@ float too, and false with NaN)
 To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
-**Conversion:** `int` (to integer), `float` (to float)
+**Conversion:** `int` (to integer), `float` (to float), `bool` (to a bool, as C converts)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
 **OOP:** `send` (method dispatch), `apply`
@@ -317,7 +317,9 @@ function alike. A DSL function runs as the program's own frames on the same eval
 
 - `and` and `or` short-circuit: `(and (net-auth-has? "txwtf") (load-home))` runs `load-home` only
   with a credential. Until 2026-10 they were plain functions and evaluated every argument.
-- `false` and `#f` read as nil, and `(not true)` is the bool false. Both are falsy.
+- `false` and `#f` are the bool false, and `nil` is no value: `(= #f nil)` is false, and
+  `(is-null #f)` is false. A condition takes both as false (`if`, `when`, `and`, `or`, `not`),
+  and so does `(bool x)`. Until 2026-12 the reader read `#f` and `false` as nil.
 - `str` prints its argument as `print` would, so a string comes back quoted: `(str "abc")` is
   `"\"abc\""`. To join text, pass the strings to `str-concat` as they are:
   `(str-concat "id=" s)`.
@@ -399,7 +401,7 @@ document is read or written a slice per step.
   generator or data object, and a `ValueError` for `nan` or an infinity, or a list or dict that
   contains itself. A value held twice is written twice. The indent is `true` (2 spaces), `nil`
   or 0 (compact), or 1 to 10 spaces.
-- **`false` reads as nil** in source, and nil encodes as `null`. The bool false is `(not true)`.
+- **`false` and `#f` encode as `false`**, and nil as `null`.
 - **Limits.** What `json-parse` builds and what `json-encode` writes are held to the per-call
   allocation limit (`limits.max_alloc_bytes`, a `MemoryError` past it).
 
@@ -1957,7 +1959,11 @@ auto results = sched.run();
 From the DSL, `(fork)` forks the process running it: it returns the child's pid in the parent and
 0 in the child, and the child has the parent's owner, so a host reaping the owner's processes
 (`kill_owner`) reaps it too. Inside `with-lock` it raises `LockError` (the child would run in a
-section it doesn't hold).
+section it doesn't hold). Inside a native function's data job it raises `RuntimeError` with
+`reason` `"data-job"`: a job that calls `fork` from its own step, as a host's script slice can, or
+a generator's body that forks. The call at the top of the process's stack waits on that job, which
+lives on the native stack, so a child could not finish it. Both schedulers' `fork(pid)` return -1
+there too, for a host's code that forks the stepping process from inside a job.
 
 ### Signals
 
@@ -2513,6 +2519,11 @@ the host.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
+- **Types.** A typed node keeps its type when the new text is that type's stored form, so an
+  `int` counter stays an `int` after `state-incr`; otherwise it becomes text. A bool is compared
+  and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
+  node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
+  matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
 - **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
@@ -2722,6 +2733,40 @@ blocking:
     (set msg (msg-recv "events.data"))
     (print "no messages yet"))
 ```
+
+### A Channel's End, Capacity and Full Policy
+
+A channel keeps no state of its own until a host declares a policy for it
+(`scheduler_base::declare_channel`, which an Ariadne document's `channels:` entry with `capacity:`
+or `full:` does) or a program closes it. Until then it keeps 1024 messages and drops one past
+that, as before. The rules are in
+[`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h) and
+[ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6; in short:
+
+```lisp
+;; A producer ends its channel; receivers drain it, then msg-recv gives nil.
+(msg-send "jobs" "last")
+(msg-close "jobs")                       ; #t: it was open
+(msg-recv "jobs")                        ; the envelope of "last"
+(msg-recv "jobs")                        ; nil: done and drained
+
+;; Any other code makes the drained receive raise, with the code and reason.
+(msg-close "feed" "gone" "the upstream left")
+(try (msg-recv "feed")
+  (catch (RuntimeError e) (get-attr e "code")))  ; "gone"
+
+;; What a channel holds and has done.
+(msg-stats "jobs")  ; {queued bytes capacity unit full declared closed code reason ...}
+```
+
+With a policy, a send that finds no room is dropped and counted (`drop`), refused with
+`{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
+`<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
+channel closes. A process with `max_time` waits at most what is left of it, then it is killed
+`time_limit_exceeded`, as the cap kills one between steps: its await frame throws
+`wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+`async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
+process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
 
 ### Sleeping
 
@@ -4123,9 +4168,10 @@ read. The document is held to the allocation limit as it grows.
   equality walk. `collections.dict-merge` keeps a key index, so it is linear. Every job polls the
   evaluation deadline (`max_time`) about every 64 nodes, and throws `evaluation_timeout` once it
   has passed.
-- **While a call runs.** Signals and watch events wait until the call is done, and `fork`
-  returns -1. A snapshot taken during it restores to the call's start: the call runs again, and
-  calls its function again from the first element.
+- **While a call runs.** Signals and watch events wait until the call is done. `fork` returns -1
+  in a DSL function the job called, and raises `RuntimeError` (`reason` `"data-job"`) from the
+  job's own step or a native function it called. A snapshot taken during it restores to the
+  call's start: the call runs again, and calls its function again from the first element.
 - **Measured** (`state_exec_bench_test` `StdlibJobThroughput`, 1024-node steps, MSVC Release):
   - about 5-20 ns a node for split, join, replace and sort;
   - about 200-370 ns a node for a 256-byte copy such as `string.encode`, including first-touch

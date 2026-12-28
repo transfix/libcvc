@@ -61,7 +61,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun curation-seed (job)
     (set v (state-get (str-concat job ".params.cocone_phi")))
-    (if (or (is-null v) (= v "")) (curation-defaults job) #f))
+    (if (or (is-null v) (= v "")) (curation-defaults job) nil))
   ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
   (defun curation-run (job source item)
     (curation-seed job)
@@ -105,8 +105,8 @@ functions: |
             (for line (get-attr r "warnings")
               (set w (if (= w "") line (str-concat w "; " line))))
             (state-set (str-concat job ".info.warnings") w))
-          #f))
-      #f))
+          nil))
+      nil))
 
 units:
   curation:

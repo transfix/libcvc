@@ -601,11 +601,16 @@ def test_pr08_stress_monitor_sets_and_gets_across_the_quiesce():
 
 def test_pr08_catch_path_raises_the_on_complete_error():
     # The catch path itself: a sibling's on_complete raising out of a step ends run() with that
-    # error, after its quiesce and its reap (the GIL taken back first).
+    # error, after its quiesce and its reap (the GIL taken back first). The program waits for the
+    # sibling to end (bounded): run() returns after the slice (50 ms) its program ended in, so a
+    # shorter program left a sibling slower than that to end in a later run, as sanitizer builds
+    # on slower CPUs did.
     app = pycvc.make_app()
     ex = pycvc.Exec(app)
+    ended = threading.Event()
 
     def boom(_result):
+        ended.set()
         raise ValueError("pr08 on_complete")
 
     opts = pycvc.execute_options()
@@ -613,7 +618,9 @@ def test_pr08_catch_path_raises_the_on_complete_error():
     sibling = ex.scheduler().execute(_SIBLING, opts)
     pid_box = {}
     ex.register_fn("mark", lambda: pid_box.setdefault("pid", ex.scheduler().current_pid()))
-    e = _raises(RuntimeError, ex.run, "(begin (mark) (for i (range 5) (sleep 0)) 1)")
+    deadline = time.monotonic() + WAIT
+    ex.register_fn("sibling-ended", lambda: ended.is_set() or time.monotonic() > deadline)
+    e = _raises(RuntimeError, ex.run, "(begin (mark) (while (not (sibling-ended)) (sleep 0)) 1)")
     assert "pr08 on_complete" in str(e)
     assert ex.scheduler().get_process_info(sibling).status == pycvc.process_status.terminated
     assert ex.get_priority(pid_box["pid"]) is None  # reaped
@@ -627,8 +634,12 @@ def test_pr08_reap_frees_python_after_the_mutex():
     # another thread calls run(). Freed under the control mutex, the call relocks the mutex, and
     # run() waits for the GIL the other thread holds while that thread waits for the mutex. A hang
     # fails the case: faulthandler prints every thread's stack and exits.
+    # The catch path needs the sibling's on_complete to raise after the program failed and in the
+    # same slice (50 ms), or run() raises the program's own exception. So the sibling spins until
+    # the program is failing, then ends within a few steps.
     app = pycvc.make_app()
     ex = pycvc.Exec(app)
+    failing = threading.Event()
     freed = threading.Event()
     reentered = threading.Event()
     seen = {}
@@ -642,14 +653,17 @@ def test_pr08_reap_frees_python_after_the_mutex():
     def boom():
         seen["pid"] = ex.scheduler().current_pid()
         held = Held()  # noqa: F841 - a local of the raising frame, kept by its traceback
+        failing.set()
         raise ValueError("pr08 boom")
 
     def sibling_done(_result):
         raise ValueError("pr08 on_complete")
 
     opts = pycvc.execute_options()
+    opts.env = pycvc.builtins.make_default_environment()
+    pycvc.builtins.register_fn(opts.env, "failing", failing.is_set)
     opts.on_complete = sibling_done
-    ex.scheduler().execute(_SIBLING, opts)
+    ex.scheduler().execute("(while (not (failing)) nil)", opts)
     ex.register_fn("boom", boom)
 
     def reenter():

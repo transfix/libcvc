@@ -599,9 +599,10 @@ public:
     local_user_tried_ = true;
     try {
       const std::optional<cvc::physics::body_state> start = std::exchange(local_start_, {});
+      const bool at_spawn = std::exchange(local_respawn_, false);
       local_user_ =
           std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules, "you",
-                                       std::string(), start ? &*start : nullptr);
+                                       std::string(), start ? &*start : nullptr, at_spawn);
       local_user_->set_gamepad(pad_);
       realized_.app->log(1, "ari: you walk in the scene's world, a participant of its local "
                             "holon\n");
@@ -620,6 +621,8 @@ public:
   }
   const local_user *local_walker() const { return local_user_.get(); }
   std::optional<cvc::physics::body_state> local_start_; // set_local_walk_start's, once
+  // set_local_walk_respawn's, once.
+  bool local_respawn_ = false;
   void set_gamepad(SdlGamepad *pad) {
     pad_ = pad;
     if (local_user_)
@@ -1189,6 +1192,10 @@ void AriRuntime::set_local_walk(local_walk walk) {
 
 void AriRuntime::set_local_walk_start(const cvc::physics::body_state &start) {
   static_cast<GlSceneAdapter *>(scene_.get())->local_start_ = start;
+}
+
+void AriRuntime::set_local_walk_respawn() {
+  static_cast<GlSceneAdapter *>(scene_.get())->local_respawn_ = true;
 }
 
 const local_user *AriRuntime::local_walker() const {

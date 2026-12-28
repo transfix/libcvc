@@ -89,7 +89,7 @@ windows:
 on_tick: |
   (begin
     ; ── phase 1: join the room + publish my own camera + mic (ONCE) ──
-    (if (= (state-get "joined") "1") #f
+    (if (= (state-get "joined") "1") nil
       (begin
         (state-set "joined" "1")
         (state-set "cam_on" "1") ; UX toggles start ON (streams open unmuted)
@@ -97,7 +97,7 @@ on_tick: |
         (room-join "" (state-get "conf.room") (dict "name" (state-get "conf.self")))
         ; my camera (MJPG). When cam_live the HOST publishes the REAL device camera (it alone knows
         ; the device resolution) and sets cam_token, so skip the synthetic one.
-        (if (= (state-get "cam_live") "1") #f
+        (if (= (state-get "cam_live") "1") nil
           (begin
             (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 640 "h" 480 "stride" 2560
                                         "expected_subscribers" 3)))
@@ -123,11 +123,11 @@ on_tick: |
     (for p (room-roster (state-get "conf.room"))
       (begin
         (set pid (get-attr p "pid"))
-        (if (= pid (state-get "conf.self")) #f
+        (if (= pid (state-get "conf.self")) nil
           (begin
             ; subscribe this peer's camera + audio ONCE (tracked by sub.<pid>); retried until it has
             ; published (room-subscribe returns not-ok until the descriptor is replicated + ready).
-            (if (= (state-get (str-concat "sub." pid)) "1") #f
+            (if (= (state-get (str-concat "sub." pid)) "1") nil
               (begin
                 (set csub (room-subscribe (state-get "conf.room") pid "camera"))
                 (if (get-attr csub "ok")
@@ -136,12 +136,12 @@ on_tick: |
                     (set asub (room-subscribe (state-get "conf.room") pid "audio"))
                     (stream-play-audio (get-attr asub "token"))
                     (state-set (str-concat "sub." pid) "1"))
-                  #f)))
+                  nil)))
             ; once subscribed, place this peer into the next tile slot
             (if (= (state-get (str-concat "sub." pid)) "1")
               (begin
                 (state-set (str-concat "peer." idx ".cam") (state-get (str-concat "camtok." pid)))
                 (state-set (str-concat "peer." idx ".name") (get-attr p "name"))
                 (set idx (+ idx 1)))
-              #f)))))
+              nil)))))
     (state-set "peer.count" (str idx)))

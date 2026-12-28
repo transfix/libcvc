@@ -543,6 +543,30 @@ value_t builtin_float(std::span<const value_t> args) {
   throw dsl_error("TypeError", "float: cannot convert " + a.type_name() + " to float");
 }
 
+// (bool x): x as a bool, as C converts a value: the bool false for nil, false, 0, 0.0, "", b"",
+// an empty list and an empty dict, and true for every other value.
+value_t builtin_bool(std::span<const value_t> args) {
+  expect_exact(args, 1, "bool");
+  const value_t &a = args[0];
+  if (a.is_nil())
+    return value_t{false};
+  if (std::holds_alternative<bool>(a.v))
+    return a;
+  if (const auto *i = std::get_if<int64_t>(&a.v))
+    return value_t{*i != 0};
+  if (const auto *d = std::get_if<double>(&a.v))
+    return value_t{*d != 0.0};
+  if (const auto *s = std::get_if<std::string>(&a.v))
+    return value_t{!s->empty()};
+  if (const auto *b = std::get_if<bytes_value>(&a.v))
+    return value_t{!b->data.empty()};
+  if (const auto *l = std::get_if<list_ptr>(&a.v))
+    return value_t{*l && !(*l)->empty()};
+  if (const auto *d = std::get_if<dict_ptr>(&a.v))
+    return value_t{*d && !(*d)->empty()};
+  return value_t{true};
+}
+
 value_t builtin_is_int(std::span<const value_t> args) {
   expect_exact(args, 1, "is-int");
   return value_t{std::holds_alternative<int64_t>(args[0].v)};
@@ -1297,6 +1321,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "unparse", builtin_unparse); // code as DSL text (printer.cpp)
   register_fn(env, "int", builtin_int);
   register_fn(env, "float", builtin_float);
+  register_fn(env, "bool", builtin_bool);
   register_fn(env, "is-int", builtin_is_int);
   register_fn(env, "is-float", builtin_is_float);
   register_fn(env, "is-string", builtin_is_string);

@@ -1781,7 +1781,8 @@ land.
     one may).
 
   A link that leads anywhere else crosses as its node's own value, as before. A data store link
-  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those.
+  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those. Its dataset's status,
+  error and progress cross too since SH17d-9 (5.5), read-only; nothing else of the store does.
 - **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
   `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
   entries a message. Not as state: a link is the shell's record, not a write of the application's,
@@ -2795,6 +2796,53 @@ inputs.
     and picks its tab both ways, over the shell's values; in its process, another window's
     `open` and its window's `raise` are refused;
   - `cvcgl_ari_golden`'s `scene_windows_own` and `main_view_own`.
+
+**SH17d-9: a dataset's status, read in its own process.** Found with SH17g's golden and a check
+of the shipped examples. A data store entry (`<scope>.data.<name>`) is a read-only transparent
+link to its store node (`data.<key>` at the app root), outside the mount, so by 5.4's rule it
+crossed as its node's own value. In its own process, `(state-get "data.<name>.status")` read
+nothing. hls_surface, material_classes, protein_features_lab, tight_cocone_lab and volume_filters
+each start their work in `on_tick` once their data reads `ready`, so in a process of their own
+they never started. `(data-status NAME)` is a call to the shell, so open_volume's gate worked.
+Joe's ruling: fix it, read-only, for those leaves alone.
+
+- **What crosses.** Each frame `feed_replica` gives the replica the datasets bound under the mount
+  (`DataStore::entries_under`, the entries the store linked and has not forgotten, each with its
+  store node; `SandboxReplica::set_datasets`). For each one whose entry links to its store node
+  now, and lies under no settings hole and no link the child holds, the child's replica has the
+  store's `status`, `error` and `progress` (`kDatasetStatusLeaves`) under the entry, as plain
+  values:
+  - in the snapshot at open;
+  - each time the store changes one (pump, by the store node's revision, read before its value,
+    so a change between the two goes again the next frame).
+
+  A leaf the store does not have is not sent. One it no longer has, or a dataset no longer bound
+  (closed, or its entry linked to another store node), goes from the child. Nothing else of the
+  store crosses: its outputs, its other keys (`rev`, `uri`, `bytes` and the rest) and the entry's
+  own value stay the shell's.
+- **Read-only.** The write gate holds the datasets' entries (`MountWriteGate::set_datasets`).
+  - A write at or below one of the three leaves is refused ("a key the shell owns (its dataset's
+    status)"): on the pipe, and again at the apply, so a dataset bound since the write was
+    admitted counts.
+  - So is a reset or a delete that takes one ("a delete that takes its dataset's status with it").
+  - A refused one is answered with the store's value, and a key below a leaf with its removal.
+  - The shell's own journal never sends a node the entry holds of its own under a leaf.
+
+  The entry's other keys are judged as before: a read-only link's own value and children.
+- **Not crossed, for a ruling.** volume_filters also waits on `(state-data-get "data.ct.original")`
+  before it starts. That is an output the document puts itself, with `data-put`
+  (`DataStore::set_output`), from `(state-data-get "data.ct.volume")`, the decoder's volume. Both
+  are outputs of the store node, which do not cross, so its start still never comes in its own
+  process.
+- **Tested** (`ariadne_sandbox_replica_test`):
+  - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: each leaf, below one, a
+    delete and a reset that take one, at the apply too, and the entry's other keys as before;
+  - `Replicated.ADatasetsStatusIsReadInTheChildAndWrittenByTheShellAlone`, against a real
+    ari-sandbox-test: at open, loading then ready, the child's writes refused and answered, a
+    delete that takes one, the entry linked to another store node, and no longer bound;
+  - `Shell.ADocumentThatWaitsForItsDataStartsInItsOwnProcess`: tight_cocone_lab's gate, reduced,
+    starts in its own process; a dataset whose file is missing is read with its error; a write to
+    a status from its process is refused and answered.
 
 ### 5.6 As built in SH17f
 

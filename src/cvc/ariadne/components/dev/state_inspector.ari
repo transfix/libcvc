@@ -114,7 +114,7 @@ functions: |
     (if (= (state-inspector-text (str-concat id ".draft"))
            (state-inspector-text (str-concat id ".value")))
       (state-set (str-concat id ".draft") value)
-      #f)
+      nil)
     (state-set (str-concat id ".value") value)
     (state-set (str-concat id ".type") (get-attr info "type"))
     (state-set (str-concat id ".read_only") (if (get-attr info "read_only") "1" ""))
@@ -169,7 +169,7 @@ functions: |
     (set cap (int (state-inspector-num (str-concat id ".max") 100)))
     (set n 0)
     (set more 0)
-    (if (= q "") #f
+    (if (= q "") nil
       (for c (state-children root)
         (set p (state-inspector-local c skip))
         (if (and (not (string.starts-with p own)) (not (string.starts-with p "tree."))
@@ -179,7 +179,7 @@ functions: |
               (state-set (str-concat id ".found." (str n) ".path") p)
               (set n (+ n 1)))
             (set more (+ more 1)))
-          #f)))
+          nil)))
     (state-set (str-concat id ".found.count") (str n))
     (state-set (str-concat id ".found.more") (if (> more 0) (str-concat "and " (str more) " more") ""))
     n)
@@ -205,7 +205,7 @@ units:
                 (set info (state-info (get-attr event "path")))
                 (if (and (has? "clipboard-set") (not (is-null info)))
                   (clipboard-set (get-attr info "path"))
-                  #f))
+                  nil))
       - separator
       - type: table
         id: "{id}_props"

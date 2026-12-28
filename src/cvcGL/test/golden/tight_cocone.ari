@@ -28,13 +28,13 @@ on_tick: |
   (if (and (= (state-get "data.points.status") "ready") (!= (state-get "tc.started") "1"))
       (begin (state-set "tc.started" "1")
              (tight-cocone-run "tc" "points" "geometry"))
-      #f)
+      nil)
   (tight-cocone-step "tc" "points")
   (if (and (!= (state-get "tc.framed") "1") (!= (or (state-get "tc.info.triangles") "") ""))
       (begin (state-set "viewers.main.camera.frame" "-190 -70 -5 75 70 110")
              (state-set "tc.framed" "1")
              (state-set "golden.wait" "0"))
-      #f)
+      nil)
 
 windows:
   - include: tight_cocone

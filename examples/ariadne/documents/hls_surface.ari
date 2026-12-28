@@ -63,13 +63,13 @@ on_tick: |
              (state-set "hls_points.params.edge_length" "2")
              (state-set "hls_points.params.iterations" "2")
              (hls-surface-run "hls_points" "points" "geometry"))
-      #f)
+      nil)
   (if (and (= (state-get "data.grl.status") "ready") (!= (state-get "lab.atoms") "1"))
       (begin (state-set "lab.atoms" "1")
              (hls-surface-seed "hls_atoms")
              (state-set "hls_atoms.params.iterations" "2")
              (hls-surface-run "hls_atoms" "grl" "molecule"))
-      #f)
+      nil)
   (hls-surface-step "hls_points" "points")
   (hls-surface-step "hls_atoms" "grl")
   (hls-surface-show "hls_points" "head_hls")
@@ -78,7 +78,7 @@ on_tick: |
            (= (state-get "data.points.status") "ready"))
       (begin (state-set "viewers.main.camera.frame" "-75 -55 0 75 55 100")
              (state-set "lab.framed" "1"))
-      #f)
+      nil)
 
 menubar:
   - menu: File

@@ -1823,7 +1823,8 @@ int spawn_groups_on(cvc::state &root) {
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
+// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
+// channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1835,7 +1836,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
     const std::vector<se::value_t> &l = **lp;
     if (l.size() >= 2)
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
-        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending")
+        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+            head->name == "msg-close" || head->name == "msg-stats")
           if (const auto *s = std::get_if<std::string>(&l[1].v))
             out.push_back(*s);
     stack.emplace_back(&l, 0);
@@ -2582,6 +2584,7 @@ struct Runtime::Impl {
   bool mount_scenes = false; // set_mount_scenes: a mounted document's scene drawn
   bool scene_shaders = false;
   bool relay_document = false;
+  bool saved_mounted = false; // transfix/libcvc#2030 (set_saved_mounted)
   mutable std::mutex names_mutex;
   mutable bool names_valid = false;
   mutable std::uint64_t names_generation = 0;
@@ -2623,6 +2626,7 @@ struct Runtime::Impl {
     f.oidc_redirect = net.oidc && net.oidc_flows.redirect;
     f.browser = net.enabled && net.browser;
     f.relay = relay_document;
+    f.saved_mounted = saved_mounted;
     return f;
   }
   // `name` here, for the document's own programs: a grant token as the outermost document alone
@@ -3065,6 +3069,13 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
+  // IO-1: the scheduler key every key of the document's own channels is under (empty for a
+  // document at the app's root, whose every key is its own): what a load or an unload releases.
+  std::string channel_flow_prefix() const;
+  // IO-1: declare the document's capacity:/full: policies (channel_policy_.flow) at its home,
+  // current_sched(), as soon as that is known: a channel its programs only receive on, or only the
+  // host or another group sends to, holds its policy too. Host thread, outside a pump.
+  void declare_flows();
   // S3d: the document's group, the action group or (S3b) the spawn group whose scheduler is
   // `sched`; null for group 0 or a scheduler that is none of them (spawn_child's). Any thread,
   // while the groups are not being made or retired (the host thread does that outside a pump).
@@ -4274,6 +4285,14 @@ struct Runtime::Impl {
   std::string consent_of(const std::string &sub) const;
   Widget sheet_window_;
   std::string sheet_shown_; // the sub-prefix the sheet was last drawn for (raised when it changes)
+  bool ask_shown_ = false;  // 4.5 an ask (SH9's, or SH18b's look) was drawn last frame
+  // A sheet or prompt the user is answering: the sheet, an ask, a §5.32 dialog, the file picker or
+  // a document's modal window. While one shows, an application a request brings to the front is
+  // raised behind it, and the keys stay where they are (transfix/libcvc#2029).
+  bool prompt_showing() const;
+  // The raise keys (tree.<id>.raise) written for that: the next frame draws each of their windows
+  // with Backend::raise_next_window, without the focus, and clears the rest.
+  std::set<std::string> raise_behind_;
   // The badge of each open sandboxed application of a slot with opening:, by sub-prefix: its window
   // titles and its menu carry it (4.12).
   std::map<std::string, std::string> badges_;
@@ -4290,6 +4309,29 @@ struct Runtime::Impl {
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  struct Appearance {
+    std::string system;         // set_system_appearance: dark, light, or "" (the host can't tell)
+    std::string override_theme; // set_appearance_override (--appearance): "" for the user's
+    std::optional<UiThemeFolders> folders;     // set_ui_theme_folders; the defaults until then
+    std::optional<UiThemeCatalogue> catalogue; // read when first needed (4.3, 7.3)
+    bool dirty = true;                         // resolve again at the next frame
+    const AppearanceSpec *spec = nullptr;      // the root's block it was last resolved for
+    std::string bound;                         // its subtree's absolute key, "" for none
+    std::uint64_t gen = 0;                     // that subtree's write generation then
+    // The theme in use, on its bases (4.1: read again when a file of it changes), by what named it.
+    std::string theme_key;
+    UiThemeRead theme;
+    std::vector<std::pair<std::string, std::string>> stamps; // its files' paths and stamps
+    std::chrono::steady_clock::time_point stamps_checked{};
+    std::optional<UiLook> look;                 // the look last handed to the backend
+    std::map<std::string, std::string> written; // each mirrored leaf's text as last written
+  } appearance_;
+  void update_appearance();
+  const UiThemeCatalogue &ui_catalogue();
+  UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
+  void mirror_appearance(const std::string &leaf, const std::string &text);
   std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
@@ -4437,6 +4479,11 @@ struct Runtime::Impl {
   // (Backend::window_focused), off every one when the focus leaves every window (a backend that
   // reports it), and to the one (app-focus) names.
   std::string focused_app_;
+  // ARIADNE_SHELL.md 4.9 (SH19) application `scope` to the front, as its Bring to front does: the
+  // keys go to it (when it takes input), and its open windows are raised. `behind` (4.12): without
+  // the keys, behind the sheet or prompt showing, which the same frame raises again over them (a
+  // backend with Capabilities::raise_behind). How many of its windows it raised.
+  int bring_to_front(const std::string &scope, bool behind);
   std::optional<std::string> last_focus_window_; // the scope of the window focused last frame
   // This frame's, as the walk meets them, and the last whole frame's: the scope of the focused
   // window, of the window the pointer is over, of the text field that holds the keyboard.
@@ -6216,8 +6263,14 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // handler.
     const std::string raise_path = resolve("tree." + id + ".raise");
     bool raise = read_string(app, raise_path) == "1";
-    if (raise)
+    bool lift = false; // ARIADNE_SHELL.md 4.12 raised behind a sheet or prompt: without the focus
+    if (raise) {
       write<std::string>(app, raise_path, ""); // consume the one-shot
+      if (raise_behind_.erase(raise_path) != 0) {
+        lift = true;
+        raise = false;
+      }
+    }
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6258,6 +6311,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     }
     if (raise)
       b.focus_next_window();
+    else if (lift)
+      b.raise_next_window();
     b.next_window_resizable(w.resizable);
     b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
     // The backend's identity for it: a mounted document's window is its own, apart from the same
@@ -8348,6 +8403,7 @@ void Runtime::Impl::render() {
         modal_top_ = mid;
       }
   }
+  update_appearance(); // ARIADNE_THEMES.md 4.2 the look, before anything is drawn
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
@@ -8420,6 +8476,12 @@ void Runtime::Impl::render() {
     modal_since_.swap(modal_now_); // the document's modal windows drawn this frame
     modal_now_.clear();
   }
+  // ARIADNE_SHELL.md 4.12 a raise behind a sheet or prompt is this frame's: one whose window it did
+  // not draw is dropped, so it never takes the focus later.
+  for (const std::string &at : raise_behind_)
+    if (read_string(app, at) == "1")
+      write<std::string>(app, at, "");
+  raise_behind_.clear();
   players_end_walk(); // §5.13: a player whose widget this walk did not draw stops
   // §5.30 a menu this walk did not draw (its widget hidden, its window closed) is closed.
   std::erase_if(menu_events, [this](const auto &kv) { return kv.second.walk != walk_no; });
@@ -9937,6 +9999,9 @@ Runtime::KeptApp Runtime::Impl::kept_app(const std::string &sub, const MountSlot
   if (pages && slot.wrapper && slot.wrapper->contributes)
     for (const SettingsPage &p : slot.wrapper->contributes->pages)
       page_keys(p.body, sub, k.pages);
+  if (pages && slot.wrapper && slot.wrapper->saved) // #2030 its own saved: keys, under its scope
+    for (const std::string &key : *slot.wrapper->saved)
+      k.saved.push_back(sub + cvc::state::SEPARATOR + key);
   return k;
 }
 
@@ -10170,10 +10235,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     data_bound_.insert(sub);
     bind_mount_data(sub, *wrapper.mount_scene);
   }
-  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
+  // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it: its pages' values,
+  // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
+  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
-    if (app_opening_) { // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it
+    if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
       try {
@@ -10600,6 +10667,11 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
         hole[sub.size()] == cvc::state::SEPARATOR[0])
       links.push_back(hole);
   slot.replica->set_links(std::move(links));
+  // SH17d-9 the datasets its documents bound: their status, error and progress in its process.
+  std::vector<SandboxDataset> datasets;
+  for (const auto &[entry, node] : DataStore::of(app)->entries_under(sub))
+    datasets.push_back({entry, node});
+  slot.replica->set_datasets(std::move(datasets));
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
@@ -12364,9 +12436,11 @@ void Runtime::Impl::emit_ask_window() {
     w.id = kAskWindowId;
     ask_window_ = std::move(w);
     emit(ask_window_);
+    ask_shown_ = true;
     return;
   }
-  emit_look_ask(); // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
+  // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
+  ask_shown_ = emit_look_ask();
 }
 
 // ARIADNE_SHELL_SH18b.md 3 the question, one application at a time: who asks, the look in words
@@ -13023,7 +13097,7 @@ void Runtime::Impl::pump_open_requests() {
       // an entry in the first mounts: slot of the nearest document around it. Its allow:, its
       // opening: settings and the sheet decide from there.
       std::string error = probe.error;
-      bool opened = false;
+      bool opened = false, front = false;
       const auto app_it = mount_slots_.find(q.requester);
       const std::string slot_key = request_slot(q.requester);
       if (error.empty() && probe.kind != "other") {
@@ -13059,13 +13133,34 @@ void Runtime::Impl::pump_open_requests() {
             write<std::string>(app, entry + "requested_by", name);
             write<std::string>(app, entry + "from", q.from);
             write<std::string>(app, entry + "uri", q.uri); // last: the entry is whole
+          } else {
+            // transfix/libcvc#2029 ... and, while its application runs, it comes to the front, as
+            // its Bring to front does; behind a sheet or prompt showing, without the keys, where
+            // the host raises a window without the focus. `front` only when its windows were.
+            for (const auto &[sub, slot] : mount_slots_)
+              if (slot.slot_key == slot_key && slot.as == as && slot.wrapper && is_app_scope(sub) &&
+                  app_running(sub)) {
+                const Capabilities caps = backend ? backend->capabilities() : Capabilities{};
+                const bool behind = prompt_showing();
+                if (!caps.windows)
+                  error = "not raised: this host draws no windows";
+                else if (behind && !caps.raise_behind)
+                  error = "not raised: a sheet or prompt is showing, and this host cannot raise a "
+                          "window behind one";
+                else if (bring_to_front(sub, behind) > 0)
+                  front = true;
+                else
+                  error = "not raised: none of its windows is open";
+                break;
+              }
           }
           opened = true;
         }
       }
       result = se::make_dict({{"opened", se::value_t(opened)},
                               {"kind", se::value_t(probe.kind)},
-                              {"error", se::value_t(error)}});
+                              {"error", se::value_t(error)},
+                              {"front", se::value_t(front)}});
     }
     if (!q.settled->exchange(true) && q.call->settle(std::move(result), nullptr))
       q.fin.finish(q.call);
@@ -13079,9 +13174,9 @@ void Runtime::Impl::pump_open_requests() {
 
 // (app-open URI [OPTS]) and (app-info URI), as a mounted document's programs call them: answered
 // by its shell, under request.open (4.12). Each parks the program until the shell knows what the
-// URI names; app-open returns {opened kind error}, app-info {ok kind name description icons origin
-// pinned publisher signature size error}. A request to open is taken only within a second of the
-// requester's own input, counted to when it is called; otherwise it is dropped. Without the
+// URI names; app-open returns {opened kind error front}, app-info {ok kind name description icons
+// origin pinned publisher signature size error}. A request to open is taken only within a second
+// of the requester's own input, counted to when it is called; otherwise it is dropped. Without the
 // token both raise a PermissionError, as they did before SH14. The document's own are
 // bind_mount_verbs'.
 void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
@@ -13157,7 +13252,8 @@ void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                                                     {"error", se::value_t(refusal)}})
                                    : se::make_dict({{"opened", se::value_t(false)},
                                                     {"kind", se::value_t(std::string())},
-                                                    {"error", se::value_t(refusal)}});
+                                                    {"error", se::value_t(refusal)},
+                                                    {"front", se::value_t(false)}});
           if (call->settle(std::move(value), nullptr))
             fin.finish(call);
           return;
@@ -13917,6 +14013,233 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
   };
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
+}
+
+// ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ---------------------------------------
+
+namespace {
+// A theme file's stamp, its time and size, to see it change (4.1); "" for one that is not a file.
+std::string theme_file_stamp(const std::string &uri) {
+  const Uri u = parse_uri(uri);
+  if (u.scheme != "file" || u.path.empty())
+    return std::string();
+  std::error_code ec;
+  const auto t = std::filesystem::last_write_time(u.path, ec);
+  if (ec)
+    return "gone";
+  const auto n = std::filesystem::file_size(u.path, ec);
+  // The count's type is the library's (libc++'s is __int128): an int64, as the loader's
+  // file_mtime has it, so to_string has one overload to take.
+  return std::to_string(static_cast<std::int64_t>(t.time_since_epoch().count())) + ":" +
+         std::to_string(ec ? 0 : n);
+}
+} // namespace
+
+const UiThemeCatalogue &Runtime::Impl::ui_catalogue() {
+  Appearance &a = appearance_;
+  if (!a.catalogue) {
+    a.catalogue = scan_ui_themes(app, a.folders ? *a.folders : default_ui_theme_folders());
+    for (const std::string &w : a.catalogue->warnings)
+      warn_once("ari: " + w);
+  }
+  return *a.catalogue;
+}
+
+// The theme `want` names, on its bases: an installed id, or (from a document's literal field, or
+// the host's --appearance) a theme document's URI, relative to `base`. One that cannot be used is
+// `default`, with why in `error` (4.2). The files it was read from are noted with their stamps.
+UiThemeRead Runtime::Impl::ui_theme_named(const std::string &want, bool from_user,
+                                          const std::string &base) {
+  Appearance &a = appearance_;
+  std::vector<std::string> files;
+  const auto lookup = [this, &files](const std::string &id) -> std::optional<UiThemeSource> {
+    std::optional<UiThemeSource> s = ui_catalogue().lookup()(id);
+    if (s)
+      files.push_back(s->uri);
+    return s;
+  };
+  const auto failed = [](std::string why, std::vector<std::string> warnings = {}) {
+    UiThemeRead f;
+    f.theme = default_ui_theme();
+    f.error = std::move(why) + ": showing Default";
+    f.warnings = std::move(warnings);
+    return f;
+  };
+  UiThemeRead r;
+  std::string named = want;
+  if (is_ui_theme_uri(want)) {
+    // Q16: a document names its own look by URI; the user's saved leaf is always an installed id.
+    if (from_user)
+      return failed("'" + want + "' is not an installed theme's id");
+    // A built-in's own file (ari run <prefix>/share/.../themes/sand.ari) is that built-in.
+    const std::string stem = std::filesystem::path(parse_uri(want).path).stem().string();
+    if (is_builtin_ui_theme(stem))
+      if (const UiThemeEntry *e = ui_catalogue().find(stem); e && e->source == "builtin") {
+        const UriResult file = cvc::ariadne::resolve(app, want, base);
+        std::error_code ec;
+        if (file.ok && std::filesystem::equivalent(file.canonical, e->uri, ec))
+          named = stem;
+      }
+  }
+  if (named != want) {
+    const UiThemeEntry *e = ui_catalogue().find(named);
+    files.push_back(e->uri);
+    r = e->read.theme.base.empty() ? e->read : resolve_ui_theme_bases(app, e->read, lookup);
+  } else if (is_ui_theme_uri(want)) {
+    UiThemeReadOptions opt;
+    opt.base = base;
+    r = read_ui_theme(app, want, opt);
+    if (r.ok) {
+      files.push_back(r.theme.uri);
+      if (!r.theme.base.empty())
+        r = resolve_ui_theme_bases(app, std::move(r), lookup);
+    }
+  } else if (want == "default" && !a.catalogue) {
+    r.ok = true; // nothing to read: default is compiled in, and default.ari is exactly it (7.1)
+    r.theme = default_ui_theme();
+  } else {
+    const UiThemeEntry *e = ui_catalogue().find(want);
+    if (!e)
+      return failed(want + " is not installed");
+    files.push_back(e->uri);
+    r = e->read.theme.base.empty() ? e->read : resolve_ui_theme_bases(app, e->read, lookup);
+  }
+  if (!r.ok)
+    return failed(r.error.empty() ? want + " cannot be read" : r.error, r.warnings);
+  a.stamps.clear();
+  for (const std::string &f : files)
+    if (std::string st = theme_file_stamp(f); !st.empty())
+      a.stamps.emplace_back(f, std::move(st));
+  a.stamps_checked = std::chrono::steady_clock::now();
+  return r;
+}
+
+void Runtime::Impl::mirror_appearance(const std::string &leaf, const std::string &text) {
+  const auto it = appearance_.written.find(leaf);
+  if (it != appearance_.written.end() && it->second == text)
+    return; // written only when it changes
+  appearance_.written[leaf] = text;
+  write<std::string>(app, resolve_bind(prefix, "ariadne.appearance." + leaf), text);
+}
+
+void Runtime::Impl::update_appearance() {
+  Appearance &a = appearance_;
+  // 4.1 read when it changes: a new document, a write under the bound subtree, the system's mode,
+  // the catalogue, the host's --appearance, or a file of the theme in use.
+  const AppearanceSpec *spec = root.appearance.get();
+  if (spec != a.spec) {
+    a.spec = spec;
+    a.bound = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
+    a.gen = 0;
+    a.theme_key.clear();
+    a.dirty = true;
+  }
+  if (!a.bound.empty()) {
+    const std::uint64_t g = ensure_reactive().written(a.bound);
+    if (g != a.gen) {
+      a.gen = g;
+      a.dirty = true;
+    }
+  }
+  if (!a.stamps.empty()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - a.stamps_checked >= std::chrono::seconds(1)) {
+      a.stamps_checked = now;
+      for (const auto &[file, stamp] : a.stamps)
+        if (theme_file_stamp(file) != stamp) {
+          a.catalogue.reset(); // read again, with what changed
+          a.theme_key.clear();
+          a.dirty = true;
+          break;
+        }
+    }
+  }
+  if (!a.dirty)
+    return;
+  a.dirty = false;
+
+  // The leaves: the subtree's, else the block's literal fields (4.1).
+  std::vector<std::string> warns;
+  const std::string bound = a.bound;
+  const AppearanceChoice c = appearance_from_leaves(
+      [this, &bound](std::string_view leaf) {
+        return bound.empty() ? std::string() : read_string(app, bound + "." + std::string(leaf));
+      },
+      [spec](std::string_view leaf) {
+        if (spec)
+          for (const auto &[k, t] : spec->defaults)
+            if (k == leaf)
+              return t;
+        return std::string();
+      },
+      &warns);
+  for (const std::string &w : warns)
+    warn_once("ari: " + w);
+  // The theme: the host's --appearance, else the user's (an installed id), else the document's
+  // literal field (an id, or a theme document by URI, Q16), else default.
+  const bool host = !a.override_theme.empty();
+  std::string want = host ? a.override_theme : c.theme;
+  if (want.empty())
+    want = "default";
+  const bool from_user = !host && c.users_theme;
+  const std::string base = host || !spec ? std::string() : spec->base;
+  const std::string key = want + '\n' + base + (from_user ? "\nuser" : "");
+  if (key != a.theme_key) {
+    a.theme = ui_theme_named(want, from_user, base);
+    a.theme_key = key;
+    if (!a.theme.ok)
+      warn_once("ari: appearance: " + a.theme.error);
+    for (const std::string &w : a.theme.warnings)
+      warn_once("ari: appearance: " + w);
+  }
+  const UiTheme &theme = a.theme.theme;
+  UiHostFacts facts;
+  if (a.system == "dark")
+    facts.system = UiVariant::dark;
+  else if (a.system == "light")
+    facts.system = UiVariant::light;
+  if (c.scale)
+    facts.scale = *c.scale;
+  // No mode chosen: the theme's own first variant, dark for every built-in (Q2).
+  const UiMode mode = c.mode                                     ? *c.mode
+                      : theme.first_variant() == UiVariant::dark ? UiMode::dark
+                                                                 : UiMode::light;
+  UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  for (const std::string &w : look.warnings)
+    warn_once("ari: appearance: " + w);
+  if (!a.look || *a.look != look) { // once a change, never once a frame
+    a.look = look;
+    backend->apply_ui_look(look);
+  }
+  // 4.3 the mirror, for a document that asks about its look (it has an appearance: block) or a
+  // host that set it.
+  if (!spec && !host)
+    return;
+  mirror_appearance("theme", theme.id);
+  mirror_appearance("variant", ui_variant_name(look.variant));
+  mirror_appearance("system", a.system);
+  mirror_appearance("status", a.theme.ok ? "ready" : "failed");
+  mirror_appearance("error", a.theme.ok ? std::string() : a.theme.error);
+  mirror_appearance("terminal", c.terminal_theme ? "theme" : "own");
+  for (const auto &[leaf, text] : ui_look_mirror(look))
+    mirror_appearance(leaf, text);
+  for (const auto &[leaf, text] : ui_support_mirror(backend->ui_look_support()))
+    mirror_appearance(leaf, text);
+  const MirrorLeaves themes = ui_catalogue_mirror(ui_catalogue());
+  std::set<std::string> now;
+  for (const auto &[leaf, text] : themes) {
+    now.insert(leaf);
+    mirror_appearance(leaf, text);
+  }
+  mirror_appearance("themes.count", std::to_string(ui_catalogue().themes.size()));
+  // A theme no longer installed: its leaves emptied.
+  std::vector<std::string> gone;
+  for (const auto &[leaf, text] : a.written)
+    if (leaf.rfind("themes.", 0) == 0 && leaf != "themes.count" && !now.count(leaf) &&
+        !text.empty())
+      gone.push_back(leaf);
+  for (const std::string &leaf : gone)
+    mirror_appearance(leaf, std::string());
 }
 
 void Runtime::Impl::release_front(const std::string &sub) {
@@ -15000,6 +15323,42 @@ bool Runtime::Impl::bare_event_allowed(const QueuedAction &a) {
   return false;
 }
 
+int Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
+  if (!behind && grants_of(scope))
+    focused_app_ = scope;
+  const auto raise = [&](const std::string &at) {
+    write<std::string>(app, at, "1");
+    if (behind)
+      raise_behind_.insert(at);
+  };
+  int raised = 0;
+  for (const WindowsMenuPlan::Item &it : windows_menu.items)
+    if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
+        read_bool_or(app, it.open_path, 1) != 0) {
+      raise(it.raise_path);
+      ++raised;
+    }
+  for (const RepeatedWindow &r : repeated_windows())
+    if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
+      raise(r.raise_path);
+      ++raised;
+    }
+  // Then the sheet or the ask showing, which the frame draws after every document's window: over
+  // them again. A §5.32 dialog, the file picker and a modal window go over the rest every frame.
+  if (behind && raised > 0 && !sheet_shown_.empty())
+    raise(resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"));
+  if (behind && raised > 0 && ask_shown_)
+    raise(resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"));
+  return raised;
+}
+
+bool Runtime::Impl::prompt_showing() const {
+  const bool dialog = std::any_of(dialogs->stack.begin(), dialogs->stack.end(),
+                                  [](const DialogHub::Open &o) { return o.dialog->active(); });
+  return !sheet_shown_.empty() || ask_shown_ || dialog || file_pick->composed.active() ||
+         !modal_top_.empty();
+}
+
 // §5.24 the bell's and the Notifications window's own events.
 bool Runtime::Impl::builtin_event(const QueuedAction &a) {
   const std::string_view app_tag = kAppEvent; // §5.25 an application's Quit, Restart, reopen
@@ -15093,15 +15452,7 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
     if (verb == "quit") {
       quit_app(scope);
     } else if (verb == "front") { // ARIADNE_SHELL.md 4.9 (SH19) Bring to front
-      if (grants_of(scope))
-        focused_app_ = scope;
-      for (const WindowsMenuPlan::Item &it : windows_menu.items)
-        if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
-            read_bool_or(app, it.open_path, 1) != 0)
-          write<std::string>(app, it.raise_path, "1");
-      for (const RepeatedWindow &r : repeated_windows())
-        if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0)
-          write<std::string>(app, r.raise_path, "1");
+      bring_to_front(scope, false);
     } else if (verb == "restart") {
       restart_app(scope);
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end())
@@ -15647,6 +15998,15 @@ Runtime::Impl::~Impl() {
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
     kill_and_reap(ag->group->sched(), "tearing down");
+  // IO-1: its channels' policies, ends and counts go with it. Its group's go with the group; group
+  // 0's would outlive it, for every other document's sends there to look up.
+  if (!group_)
+    try {
+      if (cvc::state_exec::async_scheduler *s0 = app.exec_scheduler_probe())
+        s0->release_channels(channel_flow_prefix());
+    } catch (const std::exception &e) {
+      teardown_note("tearing down", "releasing its channels' state", e.what());
+    }
   // Last the groups, which the app's frames stop pumping first: each one's own teardown (S1.5)
   // kills and reaps whatever is left, before channel_policy_ and doc_scope_ go, which its
   // processes' contexts point at; the action groups, then the document's; then any retired group,
@@ -15732,6 +16092,22 @@ std::vector<int> Runtime::Impl::own_pids() const {
 
 cvc::state_exec::async_scheduler &Runtime::Impl::current_sched() {
   return group_ ? group_->sched() : app.exec_scheduler();
+}
+
+std::string Runtime::Impl::channel_flow_prefix() const {
+  return prefix.empty() ? std::string() : cvc::state_exec::resolve_channel_key(prefix, "");
+}
+
+void Runtime::Impl::declare_flows() {
+  if (channel_policy_.flow.empty())
+    return;
+  // The first policy declared for a key holds. A key the document's group doesn't keep (a
+  // global one, when the document has a group of its own) is declared at group 0, which keeps the
+  // app root's keys; a key neither keeps is declared by its first use at its home (declare_flow).
+  cvc::state_exec::async_scheduler &sched = current_sched();
+  for (const auto &[key, policy] : channel_policy_.flow)
+    if (!sched.declare_channel(key, policy) && group_)
+      app.exec_scheduler().declare_channel(key, policy);
 }
 
 cvc::state_exec::exec_group *
@@ -15846,6 +16222,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
                                           spawn_groups_.size() == spawns_wanted
                                     : !group_;
   if (!stays) {
+    const bool left_group0 = !group_; // IO-1: its channels' state was kept there
     // Where its programs and streams were (null: nothing ran yet).
     se::async_scheduler *const from = group_            ? &group_->sched()
                                       : used_scheduler_ ? &app.exec_scheduler()
@@ -15980,6 +16357,17 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken),
                                              std::move(old_actions), std::move(old_spawns),
                                              std::move(old_set)});
+    }
+    // IO-1: its channels' policies and ends are kept at its home. What it had in group 0 goes
+    // when it leaves (an old group's goes with that group), and its policies are declared at the
+    // new home before anything runs there.
+    try {
+      if (left_group0 && group_)
+        if (se::async_scheduler *s0 = app.exec_scheduler_probe())
+          s0->release_channels(channel_flow_prefix());
+      declare_flows();
+    } catch (const std::exception &e) {
+      teardown_note("moving", "declaring its channels' policies at its new home", e.what());
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -18143,10 +18531,38 @@ bool Runtime::main_window_shows_scene() {
     return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
+void Runtime::set_system_appearance(const std::string &mode) {
+  const std::string m = mode == "dark" || mode == "light" ? mode : std::string();
+  if (m != m_->appearance_.system) {
+    m_->appearance_.system = m;
+    m_->appearance_.dirty = true;
+  }
+}
+void Runtime::set_appearance_override(const std::string &theme) {
+  if (theme != m_->appearance_.override_theme) {
+    m_->appearance_.override_theme = theme;
+    m_->appearance_.dirty = true;
+  }
+}
+void Runtime::set_ui_theme_folders(UiThemeFolders folders) {
+  m_->appearance_.folders = std::move(folders);
+  refresh_ui_themes();
+}
+void Runtime::refresh_ui_themes() {
+  m_->appearance_.catalogue.reset();
+  m_->appearance_.theme_key.clear();
+  m_->appearance_.dirty = true;
+}
+UiLook Runtime::ui_look() const {
+  return m_->appearance_.look ? *m_->appearance_.look
+                              : resolve_ui_look(default_ui_theme(), UiMode::dark, {}, {});
+}
 std::string Runtime::front_scope() const { return m_->front_scope(); }
 std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
+
+void Runtime::set_saved_mounted(bool on) { m_->saved_mounted = on; }
 
 HostFacts Runtime::host_facts() const { return m_->facts(); }
 
@@ -18386,6 +18802,30 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->channel_policy_.enforce = strict;
   m_->channel_policy_.quiet = quiet;
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
+}
+
+void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+  // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
+  // is its app-root key. Every action and resident context reads it through channel_policy_.
+  namespace se = cvc::state_exec;
+  // A load: the document's own channels start again, open and undeclared (a reload takes its new
+  // policies; a close does not outlive its document), as its unload (~Impl) leaves them. What is
+  // queued stays. A global's state is the app's, and stays; a document at the app's root has no
+  // prefix, and every key is its own.
+  m_->current_sched().release_channels(m_->channel_flow_prefix());
+  std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  for (const ChannelFlow &f : flows) {
+    se::channel_flow_policy p;
+    if (f.capacity != 0)
+      p.capacity = f.capacity;
+    p.bytes = f.capacity != 0 && f.capacity_bytes;
+    if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
+      p.full = *full;
+    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+  }
+  m_->channel_policy_.flow = std::move(out);
+  // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
+  m_->declare_flows();
 }
 
 void Runtime::post_input(const InputEvent &ev) {

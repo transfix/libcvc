@@ -34,8 +34,6 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
-#include "imgui_text.h"             // for_each_drawable
-
 #include <cstdint>
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: a stable per-key slot in the window's storage
@@ -77,7 +75,16 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
-using imgui_text::for_each_drawable; // imgui_text.h, shared with canvas_imgui.cpp
+// §5.20 a rich text's characters as `face` draws them, with no shaping engine
+// (cvc::text::for_each_drawable, which canvas_imgui.cpp's texts use too).
+template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
+  cvc::text::for_each_drawable(
+      t,
+      [face](char32_t cp) {
+        return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+      },
+      emit);
+}
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
 // tablet or a laptop's window is well over). CSS px are the display's pixels over its pixel ratio.
@@ -1246,6 +1253,7 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.button_selected = true;
   c.context_menu = true;
   c.menu_icon = true;
+  c.raise_behind = true; // to the display front with no SetNextWindowFocus
   return c;
 }
 
@@ -1700,6 +1708,10 @@ void ImGuiBackend::focus_next_window() {
 #endif
 }
 
+// To the front of the display order after its Begin, and nothing more: ImGui's focus (NavWindow,
+// the active field) stays with the window that had it.
+void ImGuiBackend::raise_next_window() { m_lift = true; }
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1711,6 +1723,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_dragAnywhere = false;
   const bool modal = m_modal; // §5.32 over the shade next_window_modal drew
   m_modal = false;
+  const bool lift = m_lift; // raise_next_window
+  m_lift = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2096,7 +2110,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // a `drag_anywhere:` one from its body too: ImGui keeps that per window, reset by each Begin.
   if (drag_anywhere)
     ui::DragWindowAnywhere();
-  if (modal) // over the shade, and over every window drawn before it
+  if (modal || lift) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
@@ -2130,6 +2144,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   (void)maximize;
   (void)resizable;
   (void)drag_anywhere;
+  (void)lift;
   m_haveSeed = false; // consume the seed even in the inert (no-ImGui) build
   vis = ui::Begin(name.c_str(), p_open);
 #endif
