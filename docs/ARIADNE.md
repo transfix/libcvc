@@ -2887,8 +2887,25 @@ scene:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
 - **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
-  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
-  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
+  contacts never change them, and it pushes the dynamic bodies it meets. A document poses one by
+  writing its node's pose under the physics key: `physics.bodies.<node>.pose.x`, `.y` and `.z`
+  (m, all three), `.heading`, `.pitch` and `.roll` (rad, R = Rz Ry Rx, 0 when not given), or
+  `.matrix` (16 numbers, row-major, its scale divided out) in their place, and `.t` (s) to time
+  it. The world reads them before each step (`SceneWorld::impl::pose_nodes`,
+  [`scene_world.cpp`](../src/cvc/ariadne/scene_world.cpp)) and moves the body as a pose entity's
+  chassis moves (below): to an untimed pose by the end of the next step, pushing what it passes;
+  to a timed one along the way, over the span since the last timed pose; at once past 20 m; and
+  then holds it still. Only a node whose id is a key segment can be posed, and a pose stops its
+  start velocity. The keys are inputs (`kPhysicsInputs`), so an application in a process of its
+  own may write them while its world runs.
+
+  ```yaml
+  - button: Lift
+    on: |
+      (state-set "physics.bodies.lift.pose.x" 0)
+      (state-set "physics.bodies.lift.pose.y" 0)
+      (state-set "physics.bodies.lift.pose.z" 3)
+  ```
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
