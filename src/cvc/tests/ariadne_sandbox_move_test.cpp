@@ -1058,7 +1058,7 @@ TEST(MoveSnapshot, TheChecksumCoversEachPartAndItsLength) {
   EXPECT_NE(se::snapshot_digest({"abc"}), one) << "a part carries its length";
   EXPECT_EQ(se::check_snapshot_digest(one, one), "");
   EXPECT_EQ(se::check_snapshot_digest(one, se::snapshot_digest(std::string_view("abd"))),
-            "checksum mismatch: sent sha256:ba7816bf8f01, got sha256:a52d159f2626");
+            "checksum mismatch: sent sha256:ba7816bf8f01, got sha256:a52d159f262b");
   EXPECT_EQ(se::check_snapshot_digest("", one), "checksum missing");
   EXPECT_EQ(se::short_digest("not one"), "not one");
 }
