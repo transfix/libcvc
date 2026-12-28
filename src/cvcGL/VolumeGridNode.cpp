@@ -310,9 +310,15 @@ void VolumeGridNode::followSources() {
       status(say);
     }
   }
-  if (follow("points", m_followPoints, d))
+  // What came in at the points' and the session's keys, taken or refused: a request waited for it.
+  if (follow("points", m_followPoints, d)) {
+    if (!d.empty())
+      m_pointsIn = m_followPoints.path();
     adoptPoints(d, getState("grid.source.points").value());
+  }
   if (follow("session", m_followSession, d)) {
+    if (!d.empty())
+      m_sessionIn = m_followSession.path();
     std::shared_ptr<const cvc::volume_grid_session> s;
     if (const auto *c = boost::any_cast<std::shared_ptr<const cvc::volume_grid_session>>(&d))
       s = *c;
@@ -771,6 +777,21 @@ void VolumeGridNode::runRequest(const std::string &request) {
   }
 }
 
+// What a request waits for besides the volume: the points or the session the node names, while
+// no data have come in at its key (taken or refused) and some may still (`pointsComing`,
+// `sessionComing`: setSourceComing's word, asked before the keys were read). "" when nothing.
+std::string VolumeGridNode::awaitedSource(bool pointsComing, bool sessionComing) {
+  const auto awaited = [this](const char *which, const std::string &in, bool coming) {
+    const std::string path = sourcePath(which);
+    return coming && !path.empty() && path != in;
+  };
+  if (awaited("points", m_pointsIn, pointsComing))
+    return "the points at " + getState("grid.source.points").value();
+  if (awaited("session", m_sessionIn, sessionComing))
+    return "the session at " + getState("grid.source.session").value();
+  return std::string();
+}
+
 bool VolumeGridNode::tick() {
   if (!m_seeded) {
     // Every parameter key has its default from the first tick (a document's props seeded theirs
@@ -784,6 +805,17 @@ bool VolumeGridNode::tick() {
       put(grid("classes"), "0");
     m_segmentation->seed();
   }
+  // Whether the points and the session a request waits for may still come, asked before the
+  // keys are read: data said to be done by then are on the tree for followSources. A request
+  // that came after this waits a tick, and is asked about then.
+  const bool asked = m_requestHeld || m_requestVersion != m_requestSeen;
+  const auto coming = [this, asked](const char *which) {
+    if (!asked || !m_sourceComing)
+      return true;
+    const std::string path = sourcePath(which);
+    return path.empty() || m_sourceComing(path);
+  };
+  const bool pointsComing = coming("points"), sessionComing = coming("session");
   followSources(); // the app's volume, points and session, as they change
   publishVolumes(); // what the Source combo offers, while waiting for a volume too
   if (!m_source) {
@@ -808,13 +840,31 @@ bool VolumeGridNode::tick() {
     m_pickSeen = m_pickVersion;
     consumePick();
   }
-  if (m_requestVersion != m_requestSeen) {
+  if (m_requestHeld || m_requestVersion != m_requestSeen) {
     m_requestSeen = m_requestVersion;
     cvc::state &r = getState("grid.request");
     const std::string request = r.value();
-    if (!request.empty()) {
-      r.value(std::string()); // consumed
-      runRequest(request);
+    const std::string line = trim(request);
+    // Held, not consumed, while the points or the session it may act on are on their way (a
+    // document's request: segment and its seeds' dataset landing frames after the volume): a
+    // host waiting on the scene's work sees the request until it runs. A stop never waits: it
+    // ends what runs.
+    const bool stop = line.substr(0, line.find_first_of(" \t")) == "stop";
+    const std::string awaited =
+        line.empty() || stop ? std::string() : awaitedSource(pointsComing, sessionComing);
+    m_requestHeld = !awaited.empty();
+    if (m_requestHeld) {
+      const std::string say = line + ": waiting for " + awaited;
+      if (say != m_heldFor) {
+        m_heldFor = say;
+        status(say);
+      }
+    } else {
+      m_heldFor.clear();
+      if (!request.empty()) {
+        r.value(std::string()); // consumed
+        runRequest(request);
+      }
     }
   }
   // A pick or request may have moved a plane: place them now, not a frame late.

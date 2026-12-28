@@ -342,7 +342,43 @@ class HostStatusLine : public TStatusLine {
 public:
   HostStatusLine(const TRect &r, TStatusDef &d) : TStatusLine(r, d) {}
   const char *hint(ushort) override { return tip.c_str(); } // the focused widget's tooltip
+  // The columns the hint has after the items, as TStatusLine::drawSelect lays them out.
+  int hint_cols() const {
+    int i = 0;
+    for (const TStatusItem *t = items; t; t = t->next)
+      if (t->text)
+        i += cstrlen(t->text) + 2;
+    return size.x - i - 2;
+  }
   std::string tip;
+};
+
+// §10.2 a tooltip too long for the status line: word-wrapped to the screen's columns
+// (FtxuiBackend::tooltip_rows) on the rows just above the line, in its colours, at most half the
+// screen. It takes no input: the pointer's events go on to what is under it.
+class TipView : public TView {
+public:
+  explicit TipView(const TRect &r) : TView(r) {}
+  void draw() override {
+    const TColorAttr c = TProgram::statusLine ? TProgram::statusLine->getColor(1) : getColor(1);
+    for (int y = 0; y < size.y; ++y) {
+      TDrawBuffer b;
+      b.moveChar(0, ' ', c, static_cast<ushort>(size.x));
+      if (y < static_cast<int>(rows.size()))
+        b.moveStr(1, rows[static_cast<std::size_t>(y)], c);
+      writeLine(0, static_cast<short>(y), static_cast<short>(size.x), 1, b);
+    }
+  }
+  void handleEvent(TEvent &ev) override {
+    if (!(ev.what & positionalEvents) || !owner)
+      return;
+    hide(); // out of the way, so the group finds the view under the pointer
+    owner->TGroup::handleEvent(ev);
+    if (!rows.empty()) // still wanted (the event may have changed the focus)
+      show();
+  }
+  std::vector<std::string> rows; // empty while hidden
+  std::string text;              // what they wrap
 };
 
 // §5.22 the tray, over the right end of the menu bar's row, where tvision's own demo puts its
@@ -452,6 +488,8 @@ struct Host {
   std::vector<std::string> menu_items; // command cmAriMenuBase + k -> item id
   std::string menu_signature;
   TrayView *tray = nullptr; // §5.22, made at the first sync with a tray
+  // §10.2 a tooltip too long for the status line, made for the first one
+  TipView *tip_view = nullptr;
   TPoint mouse{-1, -1};     // where the pointer last was (screen), for the tray's tooltip
   bool dirty = true; // a sync is due (after input, or the redraw tick)
   // §5.28 / §5.30 the context menu last shown (FtxuiBackend::HostedContextMenu::serial), whether
@@ -607,10 +645,14 @@ struct Host {
           tip = t->tooltip; // the tray icon under the pointer
       if (tip.empty())
         tip = be.tooltip();
-      if (tip != status->tip) {
-        status->tip = tip;
+      // §10.2 one that does not fit the line goes above it, wrapped, and the line shows none.
+      const bool fits = tip.find('\n') == std::string::npos &&
+                        static_cast<int>(strwidth(tip.c_str())) <= status->hint_cols();
+      if ((fits ? tip : std::string()) != status->tip) {
+        status->tip = fits ? tip : std::string();
         status->drawView();
       }
+      sync_tip(fits ? std::string() : tip);
     }
     for (auto &[id, w] : windows)
       w->content->drawView();
@@ -749,6 +791,36 @@ struct Host {
       tray->changeBounds(r);
     tray->show();
     tray->drawView();
+  }
+
+  // §10.2 the tooltip too long for the status line (empty: none), on the rows above it.
+  void sync_tip(const std::string &text) {
+    const TStatusLine *line = TProgram::statusLine;
+    if (text.empty() || !line) {
+      if (tip_view && !tip_view->rows.empty()) {
+        tip_view->rows.clear();
+        tip_view->text.clear();
+        tip_view->hide();
+      }
+      return;
+    }
+    const int cols = line->size.x;
+    const int most = std::max(1, std::min(TProgram::application->size.y / 2, line->origin.y - 1));
+    if (!tip_view) {
+      tip_view = new TipView(TRect(0, 0, 1, 1));
+      TProgram::application->insert(tip_view); // over the desktop's windows
+    }
+    if (tip_view->text == text && !tip_view->rows.empty() && tip_view->size.x == cols)
+      return;
+    tip_view->text = text;
+    tip_view->rows = FtxuiBackend::tooltip_rows(text, std::max(1, cols - 2), most,
+                                                be.unicode_glyphs() ? "\xE2\x80\xA6" : "...");
+    const int n = static_cast<int>(tip_view->rows.size());
+    const TRect r(line->origin.x, line->origin.y - n, line->origin.x + cols, line->origin.y);
+    if (r != tip_view->getBounds())
+      tip_view->changeBounds(r);
+    tip_view->show();
+    tip_view->drawView();
   }
 
   // The menu items from items[k] on that are `depth` submenus deep, each picked item's command

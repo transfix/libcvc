@@ -424,6 +424,10 @@ public:
   /// counting, and the step path pays one test of this field per list form and decision.
   coverage_shard *coverage = nullptr;
   std::size_t native_depth = 0;            ///< levels of native nesting (detail::native_nesting)
+  /// Data jobs stepping in it now, or making a call they asked for (detail::data_job_running).
+  /// While one is, the stepping process's top frame waits on a job that lives on the native stack,
+  /// not in its state, so fork refuses: a copy of the stack could not finish that call.
+  std::size_t data_jobs = 0;
   detail::await_slot *await = nullptr;     ///< the native call that may park (can_await)
   /// The environment of the frame applying the native call in progress, or null: a call no frame
   /// makes (a host's). The stackless evaluator sets it for each native call it makes, and for
@@ -629,6 +633,15 @@ public:
 class evaluation_timeout : public std::runtime_error {
 public:
   using std::runtime_error::runtime_error;
+};
+
+/// A wait that outlived the process's time limit (max_time): a sender parked on a full `wait`
+/// channel (IO-1, channel_flow.h) waits at most its time_left, and its process then ends as the
+/// time cap ends one, time_limit_exceeded, not with a TimeoutError a program could catch and
+/// retry past the cap (ARIADNE_STDIO.md 6.1). Uncatchable, as every evaluation_timeout.
+class wait_time_limit_exceeded : public evaluation_timeout {
+public:
+  using evaluation_timeout::evaluation_timeout;
 };
 
 /// True iff a deadline is armed in `ctx` (null: none) and its budget is spent; each call is a

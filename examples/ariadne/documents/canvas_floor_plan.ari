@@ -8,7 +8,7 @@
 # shape, and dragging them moves nothing.
 #
 #   arigl run examples/ariadne/documents/canvas_floor_plan.ari
-#   ari run examples/ariadne/documents/canvas_floor_plan.ari    (the text form until CV3)
+#   ari run examples/ariadne/documents/canvas_floor_plan.ari    (half-blocks, or kitty / Sixel)
 
 meta:
   name: Floor plan

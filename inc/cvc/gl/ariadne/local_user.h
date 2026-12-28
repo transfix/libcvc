@@ -51,11 +51,12 @@ public:
   // Made and stepped under the world's lock; destroyed only just before WORKER (it leaves the
   // holon's participant to go with the holon). START, when given, is where they stand (their feet:
   // the hand-over back from a relay, ARIADNE_WORLDS.md section 18.11), else a spawn, or where a
-  // user made before left them.
+  // user made before left them; AT_SPAWN puts that one at a spawn too (back from another
+  // document's room, whose poses mean nothing here).
   local_user(cvc::app &app, SceneRenderer &view, CameraController &cam,
              cvc::ariadne::world_worker &worker, const cvc::ariadne::world_rules &rules,
              std::string pid = "you", std::string name = std::string(),
-             const cvc::physics::body_state *start = nullptr);
+             const cvc::physics::body_state *start = nullptr, bool at_spawn = false);
   ~local_user();
   local_user(const local_user &) = delete;
   local_user &operator=(const local_user &) = delete;

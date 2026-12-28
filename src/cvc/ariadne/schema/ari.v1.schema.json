@@ -63,6 +63,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
         "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
+        "appearance": {"$ref": "#/$defs/appearance"},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -270,7 +271,18 @@
                 "properties": {
                   "channel": {"$ref": "#/$defs/string"},
                   "shared": {"$ref": "#/$defs/flag"},
-                  "global": {"$ref": "#/$defs/flag"}
+                  "global": {"$ref": "#/$defs/flag"},
+                  "capacity": {
+                    "anyOf": [
+                      {"type": "integer", "minimum": 1, "maximum": 1048576},
+                      {"type": "string", "pattern": "^\\s*[0-9]+\\s*(B|KiB|MiB|GiB)?\\s*$"}
+                    ],
+                    "description": "How much the channel holds: messages, or bytes with a unit (B, KiB, MiB, GiB)."
+                  },
+                  "full": {
+                    "enum": ["drop", "refuse", "wait"],
+                    "description": "What a send finds when the channel is full: dropped, refused, or the sender waits."
+                  }
                 },
                 "required": ["channel"],
                 "patternProperties": {"^x-": true},
@@ -365,7 +377,8 @@
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
             "ca": {"$ref": "#/$defs/string", "description": "grpcs:// or wss://: the CA file the relay's certificate chains to (default: gRPC's roots for grpcs://, the system's for wss://)."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
-            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
+            "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
@@ -1387,6 +1400,47 @@
       },
       "additionalProperties": false
     },
+    "appearance": {
+      "type": "object",
+      "description": "The look the document is drawn in (docs/roadmap/ARIADNE_THEMES.md 4.1): the literal fields are the defaults for the leaves of the bind: subtree, read again when it changes. Only the outermost document's counts.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from (shell.settings.appearance)."},
+        "theme": {"$ref": "#/$defs/string", "description": "An installed theme's id; here, also a theme document's URI, relative to this document or cvc://, never http(s) (ARIADNE_THEMES.md Q16)."},
+        "mode": {"enum": ["dark", "light", "system"]},
+        "terminal": {"enum": ["own", "theme"]},
+        "scale": {"type": "number", "minimum": 0.5, "maximum": 3, "description": "The UI's size."},
+        "colors": {
+          "type": "object",
+          "description": "Overrides of colour roles (ARIADNE_THEMES.md 3.2).",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {
+          "type": "object",
+          "properties": {
+            "ui": {"$ref": "#/$defs/appearance_font"},
+            "mono": {"$ref": "#/$defs/appearance_font"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "appearance_font": {
+      "type": "object",
+      "description": "An override of one font role (ARIADNE_THEMES.md 3.5): file is a font file the user picked.",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number"},
+        "weight": {"type": "number"},
+        "file": {"$ref": "#/$defs/string"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
     "w_canvas": {
       "type": "object",
       "description": "A drawing of the shapes in the subtree at bind: (<bind>.shapes.<name>.<leaf>), in a box of its own, with the pointer reported in the drawing's own units and the shape under it.",
@@ -1761,11 +1815,11 @@
     },
     "contributes": {
       "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): settings: its settings pages (extend.settings, SH18); menus: items by the title of the menu they join, or a lower-case key by its id (extend.menubar), and context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items: (SH9). Alone, the document adds them to its own menus and app_settings:.",
       "properties": {
         "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
-        "menus": {},
-        "context_menus": {}
+        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
@@ -3116,17 +3170,6 @@
         }
       ]
     },
-    "contributes": {
-      "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7): menus: items by the title of the menu they join (extend.menubar), context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items:. Alone, the document adds them to its own menus. settings: is SH18's.",
-      "properties": {
-        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "settings": {"type": "array", "items": {"type": "object"}}
-      },
-      "patternProperties": {"^x-": true},
-      "additionalProperties": false
-    },
     "shares": {
       "type": "object",
       "description": "The settings the document lets the documents it loads change (docs/roadmap/ARIADNE_SHELL.md 4.8): settings: { name: key }, each found at host.settings.<name> by a mount holding access.settings (access.settings.read: read-only). A key is the document's own; one at or above the key main_window: reads override from is refused.",
@@ -3190,10 +3233,11 @@
         },
         "processes": {
           "type": "object",
-          "description": "Whether a top-level document from a file or the network runs in an OS process of its own, a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): bind names the state subtree read each time one opens (own, max); the other fields are the defaults for the leaves it does not hold. With own on, such a document opens once its process has started and answered, and a process that fails to start stops it: it never opens in this process instead.",
+          "description": "Whether a top-level document from a file or the network runs in an OS process of its own, a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): bind names the state subtree read each time one opens (own, refuse_unconfined, max); the other fields are the defaults for the leaves it does not hold. With own on, such a document opens once its process has started and answered, and a process that fails to start stops it: it never opens in this process instead.",
           "properties": {
             "bind": {"$ref": "#/$defs/string"},
-            "own": {"type": "boolean", "description": "Run each such document in a process of its own (off by default)."},
+            "own": {"anyOf": [{"type": "boolean"}, {"enum": ["confined"]}], "description": "Run each such document in a process of its own: true, false, or confined (the default: on where the platform confines the processes the reader starts, off elsewhere)."},
+            "refuse_unconfined": {"type": "boolean", "description": "Refuse such a document that would run not isolated (its process not confined by the OS, or no process at all) instead of opening it badged (off by default)."},
             "max": {"type": "integer", "minimum": 0, "maximum": 127, "description": "The most sandbox processes at once (16); past it, a document is refused, naming the limit."}
           },
           "patternProperties": {"^x-": true},

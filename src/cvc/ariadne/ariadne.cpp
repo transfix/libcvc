@@ -692,8 +692,9 @@ uint64_t action_max_memory(cvc::state &root) {
 // 5000) and ariadne.limits.action_max_time (seconds, default 0.1), read on every submission like
 // the memory budget; 0 = no limit. The action's async calls are charged to both
 // (docs/STATE_EXEC_EXCEPTIONS.md 3.8), so a host whose documents call long-running async verbs
-// raises them. They are app-wide, outside any document's prefix, so a document can't raise its
-// own. A missing or unparsable value keeps the default.
+// raises them. These, at the application's root, are the outermost document's caps, which the host
+// sets, or that document's state: (§8.3); a mounted document's are its outer document's
+// (Runtime::Impl::action_caps). A missing or unparsable value keeps the default.
 uint64_t action_max_steps(cvc::state &root) {
   return limit_setting(root, "ariadne.limits.action_max_steps", 5000);
 }
@@ -725,6 +726,43 @@ double action_max_time(cvc::state &root) {
   const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
   return end == v.c_str() + v.size() && std::isfinite(seconds) && seconds >= 0.0 ? seconds
                                                                                  : kDefault;
+}
+
+// §7.5 the caps an action runs under: its steps, its seconds and its bytes; 0 is no cap.
+struct ActionCaps {
+  uint64_t steps = 0;
+  double time = 0.0;
+  uint64_t memory = 0;
+};
+
+// The tighter of two caps, where 0 is none.
+template <typename T> T tighter_cap(T a, T b) { return a == 0 ? b : b == 0 ? a : std::min(a, b); }
+
+// The cap the tree setting `key` holds, as action_max_steps and action_max_memory read theirs: a
+// decimal integer. nullopt when it is missing or unparsable.
+std::optional<uint64_t> count_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  uint64_t n = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (v.empty() || ec != std::errc() || end != v.data() + v.size())
+    return std::nullopt;
+  return n;
+}
+
+// ... and as action_max_time reads its: seconds, finite and not negative.
+std::optional<double> seconds_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  char *end = nullptr;
+  const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
+  if (end != v.c_str() + v.size() || !std::isfinite(seconds) || seconds < 0.0)
+    return std::nullopt;
+  return seconds;
 }
 
 // §13.8 a resident's per-step time cap: the tree setting ariadne.limits.resident_max_step_time
@@ -926,12 +964,22 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   return true;
 }
 
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds) {
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds, bool nested) {
   // ARIADNE_SHELL.md 4.12 a sandboxed document seeds nothing at the app root. Its loader leaves
   // such a seed out, named; this holds wherever the seeds came from. -1: not asked yet.
   int sandboxed = -1;
   // A write through a link hole reaches its target.
   for (const auto &[path, value] : seeds) {
+    // §7.5 a nested document's action caps are its outer document's to give: its
+    // /ariadne.limits.action_max_* is its own ariadne.limits.action_max_*, in its scope, which its
+    // mounts: entry's limits.own_max lets count (Runtime::Impl::action_caps). A sandboxed
+    // document's loader already made it that relative key.
+    if (nested &&
+        (path == "/ariadne.limits.action_max_steps" || path == "/ariadne.limits.action_max_time" ||
+         path == "/ariadne.limits.action_max_memory")) {
+      write<std::string>(app, resolve_bind(prefix, path.substr(1)), value);
+      continue;
+    }
     if (!path.empty() && path[0] == '/') {
       if (sandboxed < 0)
         sandboxed = !prefix.empty() && !scope_principal(app, prefix).local() ? 1 : 0;
@@ -1823,7 +1871,8 @@ int spawn_groups_on(cvc::state &root) {
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
+// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
+// channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1835,7 +1884,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
     const std::vector<se::value_t> &l = **lp;
     if (l.size() >= 2)
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
-        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending")
+        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+            head->name == "msg-close" || head->name == "msg-stats")
           if (const auto *s = std::get_if<std::string>(&l[1].v))
             out.push_back(*s);
     stack.emplace_back(&l, 0);
@@ -3051,6 +3101,13 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
+  // IO-1: the scheduler key every key of the document's own channels is under (empty for a
+  // document at the app's root, whose every key is its own): what a load or an unload releases.
+  std::string channel_flow_prefix() const;
+  // IO-1: declare the document's capacity:/full: policies (channel_policy_.flow) at its home,
+  // current_sched(), as soon as that is known: a channel its programs only receive on, or only the
+  // host or another group sends to, holds its policy too. Host thread, outside a pump.
+  void declare_flows();
   // S3d: the document's group, the action group or (S3b) the spawn group whose scheduler is
   // `sched`; null for group 0 or a scheduler that is none of them (spawn_child's). Any thread,
   // while the groups are not being made or retired (the host thread does that outside a pump).
@@ -4000,6 +4057,9 @@ struct Runtime::Impl {
     // SH17d-7b its players' media, decoded in that process: the route its players' feeds ask.
     std::shared_ptr<SandboxPlayerRoute> players;
     bool not_isolated = false;
+    // SH17e-6 its slot refuses a document that would run not isolated: checked again at its
+    // process's Hello, when that process says whether the OS confines it.
+    bool refuse_unconfined = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
     bool holding = false;
@@ -4023,9 +4083,13 @@ struct Runtime::Impl {
   bool icons_apart(const std::string &scope);
   struct Processes {
     bool own = false;
+    bool refuse_unconfined = false;
     int max = kSandboxMaxDefault;
   };
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
+  // SH17e-6 why a document started now would run not isolated before its process answers: this
+  // shell starts no process, or the platform confines none ("" when it may start one).
+  std::string unconfined_why() const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
   // SH17d the launcher every sandbox process starts from (an open's, a move's), made at the first.
@@ -4167,6 +4231,8 @@ struct Runtime::Impl {
                               const std::string &canonical, bool catalog) const;
   Runtime::MountBudget mount_budget(const MountSlot &slot) const;
   void apply_mount_budget(MountSlot &slot);
+  // §7.5 the caps an action in `scope` runs under: its outer document's, as below.
+  ActionCaps action_caps(const std::string &scope) const;
   void measure_mounts(); // their memory, their time held at the limit, the notice, the mirror
   void emit_budget_window();
   // ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----
@@ -4284,6 +4350,29 @@ struct Runtime::Impl {
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  struct Appearance {
+    std::string system;         // set_system_appearance: dark, light, or "" (the host can't tell)
+    std::string override_theme; // set_appearance_override (--appearance): "" for the user's
+    std::optional<UiThemeFolders> folders;     // set_ui_theme_folders; the defaults until then
+    std::optional<UiThemeCatalogue> catalogue; // read when first needed (4.3, 7.3)
+    bool dirty = true;                         // resolve again at the next frame
+    const AppearanceSpec *spec = nullptr;      // the root's block it was last resolved for
+    std::string bound;                         // its subtree's absolute key, "" for none
+    std::uint64_t gen = 0;                     // that subtree's write generation then
+    // The theme in use, on its bases (4.1: read again when a file of it changes), by what named it.
+    std::string theme_key;
+    UiThemeRead theme;
+    std::vector<std::pair<std::string, std::string>> stamps; // its files' paths and stamps
+    std::chrono::steady_clock::time_point stamps_checked{};
+    std::optional<UiLook> look;                 // the look last handed to the backend
+    std::map<std::string, std::string> written; // each mirrored leaf's text as last written
+  } appearance_;
+  void update_appearance();
+  const UiThemeCatalogue &ui_catalogue();
+  UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
+  void mirror_appearance(const std::string &leaf, const std::string &text);
   std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
@@ -5420,7 +5509,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
     // state: seeds (§5.3) just before. Kept in ran_inits, NOT cleared on reconcile — a one-shot
     // seed, never re-run per frame/rebuild.
     if ((!w.state_seeds.empty() || !w.init_script.empty()) && ran_inits.insert(sub_prefix).second) {
-      seed_state(app, sub_prefix, w.state_seeds);
+      seed_state(app, sub_prefix, w.state_seeds, /*nested=*/true);
       if (!w.init_script.empty())
         run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
                        w.init_script);
@@ -8333,6 +8422,7 @@ void Runtime::Impl::render() {
         modal_top_ = mid;
       }
   }
+  update_appearance(); // ARIADNE_THEMES.md 4.2 the look, before anything is drawn
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
@@ -9775,6 +9865,42 @@ void Runtime::Impl::apply_mount_budget(MountSlot &slot) {
   slot.account->max_memory.store(slot.budget.memory, std::memory_order_relaxed);
 }
 
+// §7.5 the caps an action in `scope` runs under. Outside every mounts: entry, the application's:
+// the settings ariadne.limits.action_max_steps, _time and _memory at the root (the host's, or the
+// outermost document's state:). In one, its outer document's, those of the scope its slot is in,
+// unless the entry's leaves limits.<cap> give others; and where its leaf limits.own_max.<cap> lets
+// it, the entry's own ariadne.limits.<cap> in its scope, held to that most. The entry's leaves are
+// under the slot's key, in the outer document's scope, where the entry cannot write. Whatever they
+// say, a cap is never more than the outer document's, so no document passes a mount of its own,
+// or itself mounted again, more than it has. Read on every submission, as the settings are.
+ActionCaps Runtime::Impl::action_caps(const std::string &scope) const {
+  cvc::state &root = cvc::state::instance(app);
+  const std::string *sub = nullptr;
+  const MountSlot *in = nullptr;
+  for (const auto &[s, slot] : mount_slots_) // the deepest entry the scope is under
+    if (path_under(scope, s) && (!sub || s.size() > sub->size())) {
+      sub = &s;
+      in = &slot;
+    }
+  if (!in)
+    return {action_max_steps(root), action_max_time(root), action_max_memory(root)};
+  const ActionCaps outer = action_caps(in->parent_scope);
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string leaves = in->slot_key + sep + in->as + sep + "limits" + sep;
+  const std::string most = leaves + "own_max" + sep;
+  const std::string own = *sub + sep + "ariadne" + sep + "limits" + sep;
+  const auto pick = [&](const char *name, auto outer_cap, auto read) {
+    auto cap = read(root, leaves + name).value_or(outer_cap);
+    if (const auto allowed = read(root, most + name))
+      if (const auto asked = read(root, own + name))
+        cap = tighter_cap(*asked, *allowed);
+    return tighter_cap(cap, outer_cap);
+  };
+  return {pick("action_max_steps", outer.steps, count_cap),
+          pick("action_max_time", outer.time, seconds_cap),
+          pick("action_max_memory", outer.memory, count_cap)};
+}
+
 std::shared_ptr<cvc::state_exec::frame_account>
 Runtime::Impl::account_for(const std::string &scope) const {
   // The deepest mounts: entry the scope is under: a mount's own nested mounts run on its budget.
@@ -10158,7 +10284,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
-    seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
+    // Just before init:, which may override them.
+    seed_state(app, sub, wrapper.state_seeds, /*nested=*/true);
     if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
@@ -10254,18 +10381,49 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
 // it runs only while the process does. SH17a builds the process and its life; SH17c runs the
 // application's programs there (below).
 
+// SH17e-6 (SH17-Q10) own is on by default exactly where the platform confines the processes this
+// shell starts: `confined`, the literal's default and a leaf's third value, means that, so a
+// platform whose confinement lands (SH17e) turns it on with no setting changed.
 Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
                                                      const std::string &scope) const {
-  Processes p{spec.own, std::clamp(spec.max, 0, kSandboxSlotsMax)};
-  if (spec.bind.empty())
-    return p;
-  // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its own
-  // scope), though only a top-level slot's setting is ever used (wants_own_process).
-  const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
-  p.own = read_bool_or(app, at + "own", p.own ? 1 : 0) != 0;
-  if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
-    p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  ProcessesSpec::Own own = spec.own;
+  Processes p{false, spec.refuse_unconfined, std::clamp(spec.max, 0, kSandboxSlotsMax)};
+  if (!spec.bind.empty()) {
+    // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its
+    // own scope), though only a top-level slot's setting is ever used (wants_own_process).
+    const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
+    if (read_string(app, at + "own") == "confined")
+      own = ProcessesSpec::Own::confined;
+    else if (const int on = read_bool_or(app, at + "own", -1); on >= 0)
+      own = on ? ProcessesSpec::Own::on : ProcessesSpec::Own::off;
+    p.refuse_unconfined =
+        read_bool_or(app, at + "refuse_unconfined", p.refuse_unconfined ? 1 : 0) != 0;
+    if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
+      p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  }
+  p.own = own == ProcessesSpec::Own::on ||
+          (own == ProcessesSpec::Own::confined && unconfined_why().empty());
   return p;
+}
+
+// SH17e-6 SandboxOptions::platform_confines stands for another platform in a build with the tests
+// only (CMake defines CVC_SANDBOX_TEST_HOOKS on this file there; coordinator 2026-12-19): any other
+// build takes the platform's own answer, so no caller can say a platform confines when it does not.
+static bool platform_confines(const SandboxOptions &o) {
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  return o.platform_confines;
+#else
+  (void)o;
+  return sandbox_processes_confined();
+#endif
+}
+
+std::string Runtime::Impl::unconfined_why() const {
+  if (!sandbox_options_.available)
+    return "this shell starts no process of its own for it";
+  if (!platform_confines(sandbox_options_))
+    return "this platform does not confine the processes the shell starts";
+  return std::string();
 }
 
 bool Runtime::Impl::wants_own_process(const MountSlot &slot, const Widget &w) const {
@@ -10377,6 +10535,13 @@ void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
     set_badge(sub, slot);
 }
 
+// SH17e-6 a refusal of a document that would run not isolated: why, then the setting that refused
+// it, as the refusal of an unsigned document names its setting.
+static std::string refuse_unconfined_text(const std::string &why) {
+  return why + ", and the shell refuses documents that would run not isolated (its Refuse "
+               "documents that would run not isolated setting)";
+}
+
 // 4.1 the first open: its process starts (refused past the limit, naming it), and the application
 // waits for it as starting. A process that fails to start, or stops before its Hello, stops the
 // application with the reason: it never opens in this process instead (SH17-Q9).
@@ -10384,11 +10549,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
   if (!slot.stopped.empty())
     return; // stopped before it opened: until its entry is opened again
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
-  if (!slot.process && !slot.wrapper && wants_own_process(slot, w) && !sandbox_options_.available) {
+  const bool starts = !slot.process && !slot.wrapper && wants_own_process(slot, w);
+  if (starts) {
+    // SH17e-6 (SH17-Q9) a slot that refuses documents that would run not isolated refuses it now
+    // when it would, and checks its process's confinement at its Hello (below).
+    slot.refuse_unconfined =
+        processes_of(*w.mounts->processes, slot.parent_scope).refuse_unconfined;
+    if (slot.refuse_unconfined)
+      if (const std::string why = unconfined_why(); !why.empty())
+        return refuse_mount(slot, refuse_unconfined_text(why));
+  }
+  if (starts && !sandbox_options_.available) {
     // SH17-Q9: a shell that starts no sandbox process (a build without protobuf) runs it here,
     // under SH12's sandbox, and its badge says so.
     slot.not_isolated = true;
-  } else if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
+  } else if (starts) {
     slot.own_process = true;
     slot.processes = w.mounts->processes;
     if (const std::string why = start_sandbox(slot); !why.empty())
@@ -10409,6 +10584,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
                             slot.process ? slot.process->reason() : std::string("it stopped"));
+    // SH17e-6 it answered, but the OS does not confine it (a shell that starts its processes
+    // unconfined): in a slot that refuses documents that would run not isolated, it is closed and
+    // the document refused, before any of it runs.
+    if (slot.refuse_unconfined && slot.process && !slot.process->confined()) {
+      const std::string binary = slot.process->binary().stem().string();
+      slot.process->close();
+      slot.process.reset();
+      if (slot.decodes)
+        slot.decodes->set_process(nullptr);
+      if (slot.players)
+        slot.players->set_process(nullptr);
+      cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, false);
+      return refuse_mount(slot,
+                          refuse_unconfined_text("its process is not confined (" + binary + ")"));
+    }
   }
   // SH17c its programs go to its process (sync_link opens the link once its replica is open).
   if (slot.own_process && slot.process && !slot.link) {
@@ -10586,6 +10776,11 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
         hole[sub.size()] == cvc::state::SEPARATOR[0])
       links.push_back(hole);
   slot.replica->set_links(std::move(links));
+  // SH17d-9 the datasets its documents bound: their status, error and progress in its process.
+  std::vector<SandboxDataset> datasets;
+  for (const auto &[entry, node] : DataStore::of(app)->entries_under(sub))
+    datasets.push_back({entry, node});
+  slot.replica->set_datasets(std::move(datasets));
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
@@ -11094,9 +11289,10 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
     opts.owner = owner_;
     own_scope(opts, *ac);
     opts.account = nullptr; // the shell's work on its behalf: the gate's quantities bound it
-    opts.max_steps = action_max_steps(root);
-    opts.max_time = action_max_time(root);
-    opts.max_memory = action_max_memory(root);
+    const ActionCaps caps = action_caps(scope);
+    opts.max_steps = caps.steps;
+    opts.max_time = caps.time;
+    opts.max_memory = caps.memory;
     const int pid = current_sched().execute(program, opts);
     l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac), std::move(files)};
   } catch (const std::exception &e) {
@@ -13848,6 +14044,233 @@ void Runtime::Impl::emit_main_window() {
   backend->draw_main_window(d);
 }
 
+// ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ---------------------------------------
+
+namespace {
+// A theme file's stamp, its time and size, to see it change (4.1); "" for one that is not a file.
+std::string theme_file_stamp(const std::string &uri) {
+  const Uri u = parse_uri(uri);
+  if (u.scheme != "file" || u.path.empty())
+    return std::string();
+  std::error_code ec;
+  const auto t = std::filesystem::last_write_time(u.path, ec);
+  if (ec)
+    return "gone";
+  const auto n = std::filesystem::file_size(u.path, ec);
+  // The count's type is the library's (libc++'s is __int128): an int64, as the loader's
+  // file_mtime has it, so to_string has one overload to take.
+  return std::to_string(static_cast<std::int64_t>(t.time_since_epoch().count())) + ":" +
+         std::to_string(ec ? 0 : n);
+}
+} // namespace
+
+const UiThemeCatalogue &Runtime::Impl::ui_catalogue() {
+  Appearance &a = appearance_;
+  if (!a.catalogue) {
+    a.catalogue = scan_ui_themes(app, a.folders ? *a.folders : default_ui_theme_folders());
+    for (const std::string &w : a.catalogue->warnings)
+      warn_once("ari: " + w);
+  }
+  return *a.catalogue;
+}
+
+// The theme `want` names, on its bases: an installed id, or (from a document's literal field, or
+// the host's --appearance) a theme document's URI, relative to `base`. One that cannot be used is
+// `default`, with why in `error` (4.2). The files it was read from are noted with their stamps.
+UiThemeRead Runtime::Impl::ui_theme_named(const std::string &want, bool from_user,
+                                          const std::string &base) {
+  Appearance &a = appearance_;
+  std::vector<std::string> files;
+  const auto lookup = [this, &files](const std::string &id) -> std::optional<UiThemeSource> {
+    std::optional<UiThemeSource> s = ui_catalogue().lookup()(id);
+    if (s)
+      files.push_back(s->uri);
+    return s;
+  };
+  const auto failed = [](std::string why, std::vector<std::string> warnings = {}) {
+    UiThemeRead f;
+    f.theme = default_ui_theme();
+    f.error = std::move(why) + ": showing Default";
+    f.warnings = std::move(warnings);
+    return f;
+  };
+  UiThemeRead r;
+  std::string named = want;
+  if (is_ui_theme_uri(want)) {
+    // Q16: a document names its own look by URI; the user's saved leaf is always an installed id.
+    if (from_user)
+      return failed("'" + want + "' is not an installed theme's id");
+    // A built-in's own file (ari run <prefix>/share/.../themes/sand.ari) is that built-in.
+    const std::string stem = std::filesystem::path(parse_uri(want).path).stem().string();
+    if (is_builtin_ui_theme(stem))
+      if (const UiThemeEntry *e = ui_catalogue().find(stem); e && e->source == "builtin") {
+        const UriResult file = cvc::ariadne::resolve(app, want, base);
+        std::error_code ec;
+        if (file.ok && std::filesystem::equivalent(file.canonical, e->uri, ec))
+          named = stem;
+      }
+  }
+  if (named != want) {
+    const UiThemeEntry *e = ui_catalogue().find(named);
+    files.push_back(e->uri);
+    r = e->read.theme.base.empty() ? e->read : resolve_ui_theme_bases(app, e->read, lookup);
+  } else if (is_ui_theme_uri(want)) {
+    UiThemeReadOptions opt;
+    opt.base = base;
+    r = read_ui_theme(app, want, opt);
+    if (r.ok) {
+      files.push_back(r.theme.uri);
+      if (!r.theme.base.empty())
+        r = resolve_ui_theme_bases(app, std::move(r), lookup);
+    }
+  } else if (want == "default" && !a.catalogue) {
+    r.ok = true; // nothing to read: default is compiled in, and default.ari is exactly it (7.1)
+    r.theme = default_ui_theme();
+  } else {
+    const UiThemeEntry *e = ui_catalogue().find(want);
+    if (!e)
+      return failed(want + " is not installed");
+    files.push_back(e->uri);
+    r = e->read.theme.base.empty() ? e->read : resolve_ui_theme_bases(app, e->read, lookup);
+  }
+  if (!r.ok)
+    return failed(r.error.empty() ? want + " cannot be read" : r.error, r.warnings);
+  a.stamps.clear();
+  for (const std::string &f : files)
+    if (std::string st = theme_file_stamp(f); !st.empty())
+      a.stamps.emplace_back(f, std::move(st));
+  a.stamps_checked = std::chrono::steady_clock::now();
+  return r;
+}
+
+void Runtime::Impl::mirror_appearance(const std::string &leaf, const std::string &text) {
+  const auto it = appearance_.written.find(leaf);
+  if (it != appearance_.written.end() && it->second == text)
+    return; // written only when it changes
+  appearance_.written[leaf] = text;
+  write<std::string>(app, resolve_bind(prefix, "ariadne.appearance." + leaf), text);
+}
+
+void Runtime::Impl::update_appearance() {
+  Appearance &a = appearance_;
+  // 4.1 read when it changes: a new document, a write under the bound subtree, the system's mode,
+  // the catalogue, the host's --appearance, or a file of the theme in use.
+  const AppearanceSpec *spec = root.appearance.get();
+  if (spec != a.spec) {
+    a.spec = spec;
+    a.bound = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
+    a.gen = 0;
+    a.theme_key.clear();
+    a.dirty = true;
+  }
+  if (!a.bound.empty()) {
+    const std::uint64_t g = ensure_reactive().written(a.bound);
+    if (g != a.gen) {
+      a.gen = g;
+      a.dirty = true;
+    }
+  }
+  if (!a.stamps.empty()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - a.stamps_checked >= std::chrono::seconds(1)) {
+      a.stamps_checked = now;
+      for (const auto &[file, stamp] : a.stamps)
+        if (theme_file_stamp(file) != stamp) {
+          a.catalogue.reset(); // read again, with what changed
+          a.theme_key.clear();
+          a.dirty = true;
+          break;
+        }
+    }
+  }
+  if (!a.dirty)
+    return;
+  a.dirty = false;
+
+  // The leaves: the subtree's, else the block's literal fields (4.1).
+  std::vector<std::string> warns;
+  const std::string bound = a.bound;
+  const AppearanceChoice c = appearance_from_leaves(
+      [this, &bound](std::string_view leaf) {
+        return bound.empty() ? std::string() : read_string(app, bound + "." + std::string(leaf));
+      },
+      [spec](std::string_view leaf) {
+        if (spec)
+          for (const auto &[k, t] : spec->defaults)
+            if (k == leaf)
+              return t;
+        return std::string();
+      },
+      &warns);
+  for (const std::string &w : warns)
+    warn_once("ari: " + w);
+  // The theme: the host's --appearance, else the user's (an installed id), else the document's
+  // literal field (an id, or a theme document by URI, Q16), else default.
+  const bool host = !a.override_theme.empty();
+  std::string want = host ? a.override_theme : c.theme;
+  if (want.empty())
+    want = "default";
+  const bool from_user = !host && c.users_theme;
+  const std::string base = host || !spec ? std::string() : spec->base;
+  const std::string key = want + '\n' + base + (from_user ? "\nuser" : "");
+  if (key != a.theme_key) {
+    a.theme = ui_theme_named(want, from_user, base);
+    a.theme_key = key;
+    if (!a.theme.ok)
+      warn_once("ari: appearance: " + a.theme.error);
+    for (const std::string &w : a.theme.warnings)
+      warn_once("ari: appearance: " + w);
+  }
+  const UiTheme &theme = a.theme.theme;
+  UiHostFacts facts;
+  if (a.system == "dark")
+    facts.system = UiVariant::dark;
+  else if (a.system == "light")
+    facts.system = UiVariant::light;
+  if (c.scale)
+    facts.scale = *c.scale;
+  // No mode chosen: the theme's own first variant, dark for every built-in (Q2).
+  const UiMode mode = c.mode                                     ? *c.mode
+                      : theme.first_variant() == UiVariant::dark ? UiMode::dark
+                                                                 : UiMode::light;
+  UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  for (const std::string &w : look.warnings)
+    warn_once("ari: appearance: " + w);
+  if (!a.look || *a.look != look) { // once a change, never once a frame
+    a.look = look;
+    backend->apply_ui_look(look);
+  }
+  // 4.3 the mirror, for a document that asks about its look (it has an appearance: block) or a
+  // host that set it.
+  if (!spec && !host)
+    return;
+  mirror_appearance("theme", theme.id);
+  mirror_appearance("variant", ui_variant_name(look.variant));
+  mirror_appearance("system", a.system);
+  mirror_appearance("status", a.theme.ok ? "ready" : "failed");
+  mirror_appearance("error", a.theme.ok ? std::string() : a.theme.error);
+  mirror_appearance("terminal", c.terminal_theme ? "theme" : "own");
+  for (const auto &[leaf, text] : ui_look_mirror(look))
+    mirror_appearance(leaf, text);
+  for (const auto &[leaf, text] : ui_support_mirror(backend->ui_look_support()))
+    mirror_appearance(leaf, text);
+  const MirrorLeaves themes = ui_catalogue_mirror(ui_catalogue());
+  std::set<std::string> now;
+  for (const auto &[leaf, text] : themes) {
+    now.insert(leaf);
+    mirror_appearance(leaf, text);
+  }
+  mirror_appearance("themes.count", std::to_string(ui_catalogue().themes.size()));
+  // A theme no longer installed: its leaves emptied.
+  std::vector<std::string> gone;
+  for (const auto &[leaf, text] : a.written)
+    if (leaf.rfind("themes.", 0) == 0 && leaf != "themes.count" && !now.count(leaf) &&
+        !text.empty())
+      gone.push_back(leaf);
+  for (const std::string &leaf : gone)
+    mirror_appearance(leaf, std::string());
+}
+
 void Runtime::Impl::release_front(const std::string &sub) {
   std::lock_guard<std::mutex> lock(view_gate_->m);
   ViewGate &g = *view_gate_;
@@ -15548,6 +15971,15 @@ Runtime::Impl::~Impl() {
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
     kill_and_reap(ag->group->sched(), "tearing down");
+  // IO-1: its channels' policies, ends and counts go with it. Its group's go with the group; group
+  // 0's would outlive it, for every other document's sends there to look up.
+  if (!group_)
+    try {
+      if (cvc::state_exec::async_scheduler *s0 = app.exec_scheduler_probe())
+        s0->release_channels(channel_flow_prefix());
+    } catch (const std::exception &e) {
+      teardown_note("tearing down", "releasing its channels' state", e.what());
+    }
   // Last the groups, which the app's frames stop pumping first: each one's own teardown (S1.5)
   // kills and reaps whatever is left, before channel_policy_ and doc_scope_ go, which its
   // processes' contexts point at; the action groups, then the document's; then any retired group,
@@ -15633,6 +16065,22 @@ std::vector<int> Runtime::Impl::own_pids() const {
 
 cvc::state_exec::async_scheduler &Runtime::Impl::current_sched() {
   return group_ ? group_->sched() : app.exec_scheduler();
+}
+
+std::string Runtime::Impl::channel_flow_prefix() const {
+  return prefix.empty() ? std::string() : cvc::state_exec::resolve_channel_key(prefix, "");
+}
+
+void Runtime::Impl::declare_flows() {
+  if (channel_policy_.flow.empty())
+    return;
+  // The first policy declared for a key holds. A key the document's group doesn't keep (a
+  // global one, when the document has a group of its own) is declared at group 0, which keeps the
+  // app root's keys; a key neither keeps is declared by its first use at its home (declare_flow).
+  cvc::state_exec::async_scheduler &sched = current_sched();
+  for (const auto &[key, policy] : channel_policy_.flow)
+    if (!sched.declare_channel(key, policy) && group_)
+      app.exec_scheduler().declare_channel(key, policy);
 }
 
 cvc::state_exec::exec_group *
@@ -15747,6 +16195,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
                                           spawn_groups_.size() == spawns_wanted
                                     : !group_;
   if (!stays) {
+    const bool left_group0 = !group_; // IO-1: its channels' state was kept there
     // Where its programs and streams were (null: nothing ran yet).
     se::async_scheduler *const from = group_            ? &group_->sched()
                                       : used_scheduler_ ? &app.exec_scheduler()
@@ -15881,6 +16330,17 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken),
                                              std::move(old_actions), std::move(old_spawns),
                                              std::move(old_set)});
+    }
+    // IO-1: its channels' policies and ends are kept at its home. What it had in group 0 goes
+    // when it leaves (an old group's goes with that group), and its policies are declared at the
+    // new home before anything runs there.
+    try {
+      if (left_group0 && group_)
+        if (se::async_scheduler *s0 = app.exec_scheduler_probe())
+          s0->release_channels(channel_flow_prefix());
+      declare_flows();
+    } catch (const std::exception &e) {
+      teardown_note("moving", "declaring its channels' policies at its new home", e.what());
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -17320,11 +17780,12 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   }
   if (l) {
     cvc::state &root = cvc::state::instance(app);
+    const ActionCaps caps = action_caps(action_prefix);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(
-                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
-        {"max_time", se::value_t(action_max_time(root))},
-        {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
+        {"max_steps",
+         se::value_t(static_cast<std::int64_t>(action.max_steps ? *action.max_steps : caps.steps))},
+        {"max_time", se::value_t(caps.time)},
+        {"max_memory", se::value_t(static_cast<std::int64_t>(caps.memory))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
     std::vector<std::pair<std::string, se::value_t>> event;
     if (action.has_event) {
@@ -17357,7 +17818,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   // writes chrooted to the action's mount prefix.
   try {
     cvc::state &root = cvc::state::instance(app);
-    const uint64_t max_bytes = action_max_memory(root);
+    const ActionCaps caps = action_caps(action_prefix);
+    const uint64_t max_bytes = caps.memory;
     // Placed first (a move retires the action groups), then put in an action group or the
     // document's group (S3d, S3-Q11: place_action).
     ensure_placement(/*submitting=*/true);
@@ -17399,8 +17861,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
-    opts.max_time = action_max_time(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : caps.steps;
+    opts.max_time = caps.time;
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
     const int pid = sched.execute(action.functions + script, opts);
@@ -18044,6 +18506,32 @@ bool Runtime::main_window_shows_scene() {
     return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
+void Runtime::set_system_appearance(const std::string &mode) {
+  const std::string m = mode == "dark" || mode == "light" ? mode : std::string();
+  if (m != m_->appearance_.system) {
+    m_->appearance_.system = m;
+    m_->appearance_.dirty = true;
+  }
+}
+void Runtime::set_appearance_override(const std::string &theme) {
+  if (theme != m_->appearance_.override_theme) {
+    m_->appearance_.override_theme = theme;
+    m_->appearance_.dirty = true;
+  }
+}
+void Runtime::set_ui_theme_folders(UiThemeFolders folders) {
+  m_->appearance_.folders = std::move(folders);
+  refresh_ui_themes();
+}
+void Runtime::refresh_ui_themes() {
+  m_->appearance_.catalogue.reset();
+  m_->appearance_.theme_key.clear();
+  m_->appearance_.dirty = true;
+}
+UiLook Runtime::ui_look() const {
+  return m_->appearance_.look ? *m_->appearance_.look
+                              : resolve_ui_look(default_ui_theme(), UiMode::dark, {}, {});
+}
 std::string Runtime::front_scope() const { return m_->front_scope(); }
 std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
@@ -18289,6 +18777,30 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->channel_policy_.enforce = strict;
   m_->channel_policy_.quiet = quiet;
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
+}
+
+void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+  // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
+  // is its app-root key. Every action and resident context reads it through channel_policy_.
+  namespace se = cvc::state_exec;
+  // A load: the document's own channels start again, open and undeclared (a reload takes its new
+  // policies; a close does not outlive its document), as its unload (~Impl) leaves them. What is
+  // queued stays. A global's state is the app's, and stays; a document at the app's root has no
+  // prefix, and every key is its own.
+  m_->current_sched().release_channels(m_->channel_flow_prefix());
+  std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  for (const ChannelFlow &f : flows) {
+    se::channel_flow_policy p;
+    if (f.capacity != 0)
+      p.capacity = f.capacity;
+    p.bytes = f.capacity != 0 && f.capacity_bytes;
+    if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
+      p.full = *full;
+    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+  }
+  m_->channel_policy_.flow = std::move(out);
+  // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
+  m_->declare_flows();
 }
 
 void Runtime::post_input(const InputEvent &ev) {
@@ -18544,9 +19056,10 @@ int Runtime::start_process(LaneProcess p) {
       cap("max_time", lower(5.0, p.max_time));
       cap("max_memory", static_cast<std::int64_t>(p.max_memory));
     } else if (action) {
-      cap("max_steps", static_cast<std::int64_t>(lower(action_max_steps(root), p.max_steps)));
-      cap("max_time", lower(action_max_time(root), p.max_time));
-      cap("max_memory", static_cast<std::int64_t>(lower(action_max_memory(root), p.max_memory)));
+      const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+      cap("max_steps", static_cast<std::int64_t>(lower(caps.steps, p.max_steps)));
+      cap("max_time", lower(caps.time, p.max_time));
+      cap("max_memory", static_cast<std::int64_t>(lower(caps.memory, p.max_memory)));
     } else {
       cap("max_steps", static_cast<std::int64_t>(p.max_steps));
       cap("max_time", p.max_time);
@@ -18595,9 +19108,10 @@ int Runtime::start_process(LaneProcess p) {
     opts.max_time = lower(5.0, p.max_time);
     opts.max_memory = p.max_memory;
   } else if (action) {
-    opts.max_steps = lower(action_max_steps(root), p.max_steps);
-    opts.max_time = lower(action_max_time(root), p.max_time);
-    opts.max_memory = lower(action_max_memory(root), p.max_memory);
+    const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+    opts.max_steps = lower(caps.steps, p.max_steps);
+    opts.max_time = lower(caps.time, p.max_time);
+    opts.max_memory = lower(caps.memory, p.max_memory);
   } else {
     opts.max_steps = p.max_steps;
     opts.max_time = p.max_time;

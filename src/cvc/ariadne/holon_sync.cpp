@@ -832,6 +832,26 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
   h.advance(wall_dt);
 }
 
+namespace {
+// S to ENTITIES (null: dropped) when it is an entity's sample or a gone one: an entity's gone
+// sample lets the entity go, a participant's is ignored (the roster says who is in the room).
+// True when S was handled here, counting an entity sample applied in APPLIED; false for a
+// participant's live sample, which is the caller's.
+bool apply_entity_sample(entity_playout *entities, const pose_sample &s, std::uint64_t server_tick,
+                         std::size_t &applied) {
+  if (s.gone) {
+    if (entities && conference::is_entity_pid(s.pid))
+      entities->forget(s.pid);
+    return true;
+  }
+  if (!conference::is_entity_pid(s.pid))
+    return false;
+  if (entities && entities->apply(s.pid, s.state, server_tick))
+    ++applied;
+  return true;
+}
+} // namespace
+
 std::size_t apply_pose_snapshot(holon &h, pose_stream_decoder &decoder,
                                 const cvc::pose_snapshot &snap, entity_playout *entities) {
   std::vector<pose_sample> samples;
@@ -844,16 +864,8 @@ std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples
                                std::uint64_t server_tick, entity_playout *entities) {
   std::size_t applied = 0;
   for (const pose_sample &s : samples) {
-    if (s.gone) {
-      if (entities && conference::is_entity_pid(s.pid))
-        entities->forget(s.pid);
-      continue; // a participant: the roster decides
-    }
-    if (conference::is_entity_pid(s.pid)) {
-      if (entities && entities->apply(s.pid, s.state, server_tick))
-        ++applied;
+    if (apply_entity_sample(entities, s, server_tick, applied))
       continue;
-    }
     if (h.has_participant(s.pid)) {
       h.apply_authoritative(s.pid, s.state, server_tick, s.steer);
       humanoid_pose joints; // a humanoid's joint block, when the entry carried one
@@ -863,6 +875,17 @@ std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples
       ++applied;
     }
   }
+  return applied;
+}
+
+std::size_t apply_pose_snapshot(entity_playout &entities, pose_stream_decoder &decoder,
+                                const cvc::pose_snapshot &snap) {
+  std::vector<pose_sample> samples;
+  if (!decoder.decode(snap, samples))
+    return 0;
+  std::size_t applied = 0;
+  for (const pose_sample &s : samples)
+    apply_entity_sample(&entities, s, snap.server_tick, applied); // a participant's: skipped
   return applied;
 }
 

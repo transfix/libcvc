@@ -201,9 +201,20 @@ struct SceneWorldBody {
 };
 
 // The physics world's inputs (world_inputs.h), under its stats key (the mount's physics): whether
-// it steps, how often it publishes, and whether it publishes the state's hash. Its stats.* are
-// the world's.
-inline constexpr std::string_view kPhysicsInputs[] = {"enabled", "telemetry_hz", "hash"};
+// it steps, how often it publishes, whether it publishes the state's hash, and the poses a
+// document gives its nodes' kinematic bodies (ARIADNE_SPEC.md `body:`). Its stats.* are the
+// world's.
+inline constexpr std::string_view kPhysicsInputs[] = {"enabled",
+                                                      "telemetry_hz",
+                                                      "hash",
+                                                      "bodies.{node}.pose.x",
+                                                      "bodies.{node}.pose.y",
+                                                      "bodies.{node}.pose.z",
+                                                      "bodies.{node}.pose.heading",
+                                                      "bodies.{node}.pose.pitch",
+                                                      "bodies.{node}.pose.roll",
+                                                      "bodies.{node}.pose.t",
+                                                      "bodies.{node}.pose.matrix"};
 // The worlds' input, under scene.world: which world is on (a menu or the Source combo writes it).
 // The rest (sources, id, digest, node, kind, on.*, grid.*, ready, status, rev) is the world's.
 inline constexpr std::string_view kSceneWorldInputs[] = {"source"};
