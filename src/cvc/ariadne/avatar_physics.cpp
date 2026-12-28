@@ -47,6 +47,20 @@ ph::quat yaw_quat(double yaw) {
   return ph::quat{std::cos(0.5 * yaw), 0.0, 0.0, std::sin(0.5 * yaw)};
 }
 
+// The world spin (rad/s) that turns A into B over DT seconds, the shorter way round.
+ph::vec3 spin_between(const ph::quat &a, const ph::quat &b, double dt) {
+  // d = b a*: the turn from A to B, in the world's frame.
+  const double w = b.w * a.w + b.x * a.x + b.y * a.y + b.z * a.z;
+  const double x = -b.w * a.x + b.x * a.w - b.y * a.z + b.z * a.y;
+  const double y = -b.w * a.y + b.x * a.z + b.y * a.w - b.z * a.x;
+  const double z = -b.w * a.z - b.x * a.y + b.y * a.x + b.z * a.w;
+  const double s = std::sqrt(x * x + y * y + z * z);
+  if (s < 1e-12 || dt <= 0.0)
+    return {};
+  const double angle = 2.0 * std::atan2(s, std::abs(w)), k = (w < 0.0 ? -1.0 : 1.0) / s;
+  return ph::vec3{x * k, y * k, z * k} * (angle / dt);
+}
+
 // The yaw of a rotation about +Z (the only rotation an avatar is ever given).
 double quat_yaw(const ph::quat &q) {
   return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
@@ -68,6 +82,8 @@ ph::vec3 on_terrain(const cvc::height_field *t, double x, double y) {
 // A robot's proxy stands this far over its feet (m), at most a quarter of the box: clear of the
 // ground under it, and of a slope's rise across its width up to about 30 degrees.
 constexpr double kProxyClearance = 0.15;
+// A followed peer's joint blocks further apart than this (world ticks) give no rates.
+constexpr std::uint64_t kPeerRateTicks = 30;
 // The most one step's touch may change the robot's velocity by (m/s): a body set into another
 // (a respawn) can be thrown out faster than any car hits.
 constexpr double kMaxKick = 20.0;
@@ -1086,10 +1102,30 @@ void avatar_world::set_peer_joints(const std::string &pid, const humanoid_pose &
   avatar &a = _avatars.at(pid);
   if (a.dynamic)
     return;
-  if (pose.skeleton != "g1" || pose.joints.size() != static_cast<std::size_t>(ph::g1_joint_count))
+  a.peer_rates.clear();
+  a.peer_pelvis_rate = ph::vec3{};
+  a.peer_spin = ph::vec3{};
+  if (pose.skeleton != "g1" || pose.joints.size() != static_cast<std::size_t>(ph::g1_joint_count)) {
     a.peer_joints.reset();
-  else
-    a.peer_joints = std::make_shared<const humanoid_pose>(pose);
+    a.peer_before.reset();
+    return;
+  }
+  const std::uint64_t tick = _world->tick();
+  if (!a.peer_joints || tick != a.peer_tick) { // a second block in one tick replaces the first
+    a.peer_before = a.peer_joints;
+    a.peer_before_tick = a.peer_tick;
+  }
+  a.peer_joints = std::make_shared<const humanoid_pose>(pose);
+  a.peer_tick = tick;
+  if (!a.peer_before || tick <= a.peer_before_tick || tick - a.peer_before_tick > kPeerRateTicks)
+    return;
+  const humanoid_pose &p0 = *a.peer_before;
+  const double dt = static_cast<double>(tick - a.peer_before_tick) * _dt;
+  a.peer_rates.resize(pose.joints.size());
+  for (std::size_t i = 0; i < pose.joints.size(); ++i)
+    a.peer_rates[i] = (pose.joints[i] - p0.joints[i]) / dt;
+  a.peer_pelvis_rate = (pose.pelvis - p0.pelvis) * (1.0 / dt);
+  a.peer_spin = spin_between(p0.pelvis_rotation, pose.pelvis_rotation, dt);
 }
 
 void avatar_world::set_mass(const std::string &pid, double kg) {
@@ -1507,9 +1543,13 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
       _puppet_model = model;
     }
     const humanoid_pose &p = *b.peer_joints;
-    ph::g1_joints q{};
+    ph::g1_joints q{}, rates{};
     std::copy(p.joints.begin(), p.joints.end(), q.begin());
-    _puppet->pose(feet.position + p.pelvis, p.pelvis_rotation, q, feet.linear_velocity);
+    if (!b.peer_rates.empty())
+      std::copy(b.peer_rates.begin(), b.peer_rates.end(), rates.begin());
+    _puppet->pose(feet.position + p.pelvis, p.pelvis_rotation, q,
+                  feet.linear_velocity + b.peer_pelvis_rate, b.peer_spin,
+                  b.peer_rates.empty() ? nullptr : &rates);
     ph::vec3 blo, bhi;
     if (close_by(_puppet->robot(), blo, bhi))
       links(_puppet->robot(), true, nullptr, pid);

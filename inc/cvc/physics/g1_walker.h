@@ -173,10 +173,12 @@ public:
   double ground_at(double x, double y) const;
   // The 29 joint angles (rad, g1 order), and the pelvis's pose: what a client needs to draw it.
   g1_joints joint_angles() const;
-  // The robot stood with its pelvis at PELVIS turned ROTATION and its joints at Q, at rest but for
-  // the pelvis's VELOCITY (world), no step taken (mujoco_robot::set_state): for its kinematics
-  // alone, such as a client's stand-in for another's robot, posed from its joint block.
-  void pose(const vec3 &pelvis, const quat &rotation, const g1_joints &q, const vec3 &velocity);
+  // The robot stood with its pelvis at PELVIS turned ROTATION and its joints at Q, moving at the
+  // pelvis's VELOCITY and SPIN (world) and the joints' RATES (rad/s, g1 order; null: at rest), no
+  // step taken (mujoco_robot::set_state): for its kinematics alone, such as a client's stand-in
+  // for another's robot, posed from its joint blocks.
+  void pose(const vec3 &pelvis, const quat &rotation, const g1_joints &q, const vec3 &velocity,
+            const vec3 &spin = {}, const g1_joints *rates = nullptr);
   vec3 pelvis_position() const;
   quat pelvis_rotation() const;
   // Seconds since the start (MuJoCo's clock).

@@ -2985,8 +2985,9 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     "Contact with the world"). On a client, a peer's avatar (a kinematic body there, moved to the
     relay's poses) is met as the relay has it: dynamic, of the avatar's mass, not pushed; a
     peer's robot of the client's own model by its links, posed from the relay's joint blocks on
-    a stand-in robot (`avatar_world::set_peer_joints`). Any host can couple a MuJoCo robot to its
-    world the same way (`physics::mujoco_world_contact`).
+    a stand-in robot and moving as its last two blocks say (`avatar_world::set_peer_joints`).
+    Any host can couple a MuJoCo robot to its world the same way
+    (`physics::mujoco_world_contact`).
   - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its model
     with its battery, 35 kg), standing 0.15 m over the feet so it does not rub the ground, set where
     the robot is at each drive, meeting nothing (`world::set_meets_moving` and `set_meets_statics`,

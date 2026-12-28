@@ -616,10 +616,12 @@ public:
   // CLIENT: a followed peer's robot's joints, its joint block as the relay sent it. A robot of its
   // model here meets the peer by its links, as the relay meets another robot's: each with its own
   // geoms, its apparent mass and inertia, posed as the block says on the peer's feet where they
-  // are now (a stand-in robot of the model, posed and never stepped), moving with the feet, and
-  // not pushed (the relay does that). Without a block, or with one of another skeleton or for a
-  // peer of another model, it meets the peer's box. Ignored for a dynamic avatar. Throws
-  // std::out_of_range for an unknown pid.
+  // are now (a stand-in robot of the model, posed and never stepped), and not pushed (the relay
+  // does that). The links move with the feet and as the blocks of the last two world ticks with
+  // one say the joints and the pelvis move (its offset, its spin): one block alone, or two more
+  // than 30 ticks apart, gives the feet's motion alone. Without a block, or with one of another
+  // skeleton or for a peer of another model, it meets the peer's box. Ignored for a dynamic avatar.
+  // Throws std::out_of_range for an unknown pid.
   void set_peer_joints(const std::string &pid, const humanoid_pose &pose);
   // A dynamic avatar's mass (kg, > 0) from the next step on, and the water it displaces with it
   // (avatar_displacement); it survives set_statics. A kinematic avatar has no mass (a no-op).
@@ -688,8 +690,13 @@ private:
     std::vector<std::pair<cvc::physics::vec3, cvc::physics::vec3>> ghost_boxes;
     // Its own kind (set_kind), null for the world's.
     std::shared_ptr<const avatar_kind> own;
-    // A followed peer's robot's joints (set_peer_joints), null for none.
-    std::shared_ptr<const humanoid_pose> peer_joints;
+    // A followed peer's robot's joints (set_peer_joints), null for none, and the world tick it
+    // came at; the block before it, from an earlier tick; and the rates between the two: the
+    // joints' (rad/s, empty for none), the pelvis offset's (m/s) and the pelvis's spin (rad/s).
+    std::shared_ptr<const humanoid_pose> peer_joints, peer_before;
+    std::uint64_t peer_tick = 0, peer_before_tick = 0;
+    std::vector<double> peer_rates;
+    cvc::physics::vec3 peer_pelvis_rate, peer_spin;
   };
   const avatar_kind &kind_of(const avatar &a) const { return a.own ? *a.own : _kind; }
   const avatar_energy_policy &energy_of(const avatar &a) const {

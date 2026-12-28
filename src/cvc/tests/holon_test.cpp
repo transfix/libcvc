@@ -3992,6 +3992,8 @@ TEST(HolonHumanoidTest, AG1PushesACrate) {
 // Two G1s walk into each other: each meets the other's links (their own geoms, with the links'
 // apparent masses) and neither passes through; what one's contacts gave the other's links pushes
 // those links over its next drive. The pair is resolved once a tick, by whichever drives first.
+// Set 0.1 m apart side to side, they may glance off and walk on past each other: passing beside
+// is not passing through.
 TEST(HolonHumanoidTest, TwoG1sCollide) {
   if (!humanoid_runs())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
@@ -4007,7 +4009,8 @@ TEST(HolonHumanoidTest, TwoG1sCollide) {
   double nearest = 1e9, peak = 0.0;
   int a_touches_b = 0, b_touches_a = 0;
   vec3 on_b;
-  bool crossed = false;
+  bool through = false;
+  double beside = -1.0; // how far apart side to side (m) they were when one first passed the other
   for (int i = 0; i < 720; ++i) { // 6 s, each walking at the other at 0.5 m/s
     w.drive("A", toward(0.5, 0.0, 0.0));
     for (const auto &t : w.robot_touches("A"))
@@ -4023,15 +4026,21 @@ TEST(HolonHumanoidTest, TwoG1sCollide) {
     w.step();
     const vec3 a = w.walker_of("A")->pelvis_position(), b = w.walker_of("B")->pelvis_position();
     nearest = std::min(nearest, std::hypot(b.x - a.x, b.y - a.y));
-    crossed = crossed || b.x < a.x;
+    if (b.x < a.x) {
+      if (beside < 0.0)
+        beside = std::abs(b.y - a.y);
+      // A G1 is 0.45 m across (Unitree's figure): nearer than that side to side, they overlap.
+      through = through || std::abs(b.y - a.y) < 0.45;
+    }
   }
   std::printf(
       "humanoid: two G1s walking into each other, 6 s: the pelvises %.3f m apart at the "
-      "nearest; A met B's links on %d drives (%.1f N s on B, peak %.0f N), B met A's on %d\n",
-      nearest, a_touches_b, len3(on_b), peak, b_touches_a);
+      "nearest; A met B's links on %d drives (%.1f N s on B, peak %.0f N), B met A's on %d; "
+      "%.3f m apart side to side as they passed (-1: they did not)\n",
+      nearest, a_touches_b, len3(on_b), peak, b_touches_a, beside);
   EXPECT_GT(a_touches_b, 5) << "A drives first each tick, so A resolves the pair";
   EXPECT_EQ(b_touches_a, 0) << "once a tick";
-  EXPECT_FALSE(crossed) << "neither walked through the other";
+  EXPECT_FALSE(through) << "neither walked through the other";
   EXPECT_GT(nearest, 0.2);
   EXPECT_GT(on_b.x, 1.0) << "A pushed B back east, the way B came";
 }

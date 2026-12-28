@@ -1676,6 +1676,40 @@ TEST(G1Contact, AStandInPosedAsAG1HasItsLinks) {
   EXPECT_LT(length(stand_in.pelvis_position() - g1.pelvis_position()), 1e-12);
 }
 
+// Posed with the robot's spin and joint rates as well, the stand-in's links move as the robot's:
+// each link's velocity and spin, its sweeping legs' too.
+TEST(G1Contact, AStandInPosedWithItsRatesMovesAsTheRobot) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(nullptr));
+  g1.set_command(0.5, 0.0, 0.3);
+  for (int i = 0; i < 100; ++i) // 2 s, mid-stride, turning
+    g1.step();
+  mujoco_robot &a = g1.robot();
+  const std::vector<double> qv = a.qvel();
+  g1_joints rates{};
+  for (int i = 0; i < g1_joint_count; ++i)
+    rates[i] = qv[static_cast<std::size_t>(a.actuator_qvel(a.actuator(g1_joint_name(i))))];
+  g1_walker stand_in(g1_on(nullptr)), still(g1_on(nullptr));
+  stand_in.pose(g1.pelvis_position(), g1.pelvis_rotation(), g1.joint_angles(), a.base_velocity(),
+                a.base_spin(), &rates);
+  still.pose(g1.pelvis_position(), g1.pelvis_rotation(), g1.joint_angles(), a.base_velocity());
+  const auto length = [](const vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
+  double off = 0.0, still_off = 0.0, fastest = 0.0;
+  for (int body = 1; body < a.bodies() - a.contact_slots(); ++body) {
+    const mujoco_link x = a.link(body), y = stand_in.robot().link(body),
+                      z = still.robot().link(body);
+    off = std::max({off, length(x.velocity - y.velocity), length(x.spin - y.spin)});
+    still_off = std::max(still_off, length(x.velocity - z.velocity));
+    fastest = std::max(fastest, length(x.velocity));
+  }
+  std::printf("g1 stand-in with its rates: its links' velocities and spins at most %.2e off the "
+              "robot's (%.3f m/s without the rates; the fastest link %.3f m/s)\n",
+              off, still_off, fastest);
+  EXPECT_LT(off, 1e-9);
+  EXPECT_LT(length(stand_in.robot().base_spin() - a.base_spin()), 1e-9) << "turning as it turns";
+  EXPECT_GT(still_off, 0.05) << "the rates matter mid-stride";
+}
+
 TEST(G1Contact, EmptySlotsLeaveTheWalkAsItWas) {
   NEED_WALKER();
   std::vector<vec3> path[2];
