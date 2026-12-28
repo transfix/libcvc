@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cvc/ariadne/appearance.h> // UiLook, UiThemeFolders (ARIADNE_THEMES.md section 4)
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
 #include <cvc/ariadne/input_script.h> // InputScript — a mount's scripted tests (§13)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
@@ -260,6 +261,23 @@ public:
   // Set once after load, before render/drain; it applies to every action + resident.
   void set_channel_policy(std::vector<std::string> declared, std::vector<std::string> global,
                           bool strict, bool quiet);
+  // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): the capacity and full policy of each `channels:`
+  // entry that declares one, by the name the entry gives (`global`: the channel is the app-root
+  // one, which a program names "/<name>"). Each is declared at once to the scheduler that keeps
+  // its channel, the document's group's (a global one's, group 0's), and again at a new group if
+  // the document's placement moves it, so a channel its programs only receive on, or only the
+  // host posts to, holds its policy too; the first policy declared for a key holds. The
+  // document's own channels' state is released first, and again when the Runtime goes. Each call
+  // replaces the list (empty: none); set it once after load, beside set_channel_policy.
+  // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
+  struct ChannelFlow {
+    std::string name;
+    bool global = false;
+    std::size_t capacity = 0;
+    bool capacity_bytes = false;
+    std::string full;
+  };
+  void set_channel_flow(std::vector<ChannelFlow> flows);
 
   // Feed one input event to the runtime — the host calls this each frame for every event from its
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the
@@ -508,6 +526,23 @@ public:
   // called, so a host asks before it draws the frame (AppRuntime tells its SceneAdapter, which
   // stops drawing a main view nothing would see).
   bool main_window_shows_scene();
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  // The system's mode as the host can tell it (4.4): "dark", "light", or "" when it cannot.
+  // Mirrored to ariadne.appearance.system; under mode: system the look follows it.
+  void set_system_appearance(const std::string &mode);
+  // The host's --appearance: `default`, an installed theme's id, or a theme document's absolute
+  // path or URI, drawn this run in place of the user's theme and without their overrides; their
+  // settings are left as they are. "" (the default) draws theirs.
+  void set_appearance_override(const std::string &theme);
+  // Where the theme catalogue is read from; default_ui_theme_folders() until this is called.
+  // Read again at the next frame that needs it.
+  void set_ui_theme_folders(UiThemeFolders folders);
+  // Read the catalogue again at the next frame: a theme was installed or removed (7.3).
+  void refresh_ui_themes();
+  // The look last resolved and handed to the backend (Backend::apply_ui_look); `default`'s dark
+  // variant before the first frame.
+  UiLook ui_look() const;
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application, the one the document's front:
   // key names, as its sub-prefix, while it is open and has a scene this host can show (gl.scene);
   // "" otherwise. AppRuntime has its scene adapter draw that scene in the main view
