@@ -48,8 +48,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -178,6 +180,14 @@ public:
   bool send(const cvc::state_exec::value_t &frame);
   std::vector<cvc::state_exec::value_t> take();
   void close(const std::string &why);
+  // The checksum alone shows the bytes came whole, not who sent them: anyone on the link could
+  // change them and the checksum with them. The sender's seal binds `digest` to this channel's
+  // challenge, as its proof did (the token's HMAC, the key's signature): fields for its offer.
+  // The target's seal_ok checks the offer's against the proof it took, before it restores
+  // anything. Neither encrypts: what crosses can be read on the way.
+  std::vector<std::pair<std::string, cvc::state_exec::value_t>>
+  seal(const std::string &digest) const;
+  bool seal_ok(const cvc::state_exec::value_t &offer, const std::string &digest) const;
 
 private:
   MoveChannel() = default;
@@ -198,6 +208,9 @@ public:
     // Test hooks (CVC_ARI_MOVE_TEST): "corrupt" flips a byte of what a sender sends after its
     // checksum is made, so the target refuses it; "ignore" has a target never answer an offer.
     std::string test;
+    // What a move says as it goes (sent, the checksum matched or not, refused, runs there): ari
+    // prints each to stderr; the Runtime posts the same as a notice. Host thread. Empty: none.
+    std::function<void(const std::string &)> note;
   };
   // "" or why not: a bad address, a port taken, a relay: address with no relay joined, a target
   // with neither token nor trusted keys. `relay` is the session relay: addresses go through.

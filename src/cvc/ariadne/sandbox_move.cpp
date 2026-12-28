@@ -12,6 +12,7 @@
 // SH17f): the snapshot's bytes and the moved-away pids' forwarder. The move itself is the
 // Runtime's (ariadne.cpp) and the sandbox process's (sandbox_programs.cpp).
 
+#include <algorithm>
 #include <cvc/ariadne/sandbox.h> // kSandboxStateNodes
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/core/app.h>
@@ -43,7 +44,7 @@ std::string data_type_of(cvc::state &holder) {
 
 } // namespace
 
-std::string encode_move_snapshot(cvc::state &node) {
+std::string encode_move_snapshot(cvc::state &node, const std::vector<std::string> &skip) {
   std::vector<se::value_t> entries;
   // Pre-order, each entry [parent index, name, value]; the root is entry 0, its parent -1.
   struct Item {
@@ -66,13 +67,15 @@ std::string encode_move_snapshot(cvc::state &node) {
         {se::value_t(it.parent), se::value_t(it.name), se::value_t(it.node->value())}));
     const std::vector<std::string> kids = it.node->childNames();
     for (auto k = kids.rbegin(); k != kids.rend(); ++k) // the stack pops them in order
-      if (cvc::state *child = it.node->findDescendant(*k))
+      if (index == 0 && std::find(skip.begin(), skip.end(), *k) != skip.end())
+        continue;
+      else if (cvc::state *child = it.node->findDescendant(*k))
         todo.push_back({child, index, *k});
   }
   return se::encode_cbor(se::make_list(std::move(entries)));
 }
 
-std::string move_state_refusal(cvc::state &top) {
+std::string move_state_refusal(cvc::state &top, const std::vector<std::string> &skip) {
   std::size_t nodes = 0;
   std::vector<cvc::state *> todo{&top};
   while (!todo.empty()) {
@@ -84,7 +87,9 @@ std::string move_state_refusal(cvc::state &top) {
       return "it keeps data at " + n->fullName() +
              " (state-data-set's), which a move does not carry yet";
     for (const std::string &c : n->childNames())
-      if (cvc::state *child = n->findDescendant(c); child && !child->isLink())
+      if (n == &top && std::find(skip.begin(), skip.end(), c) != skip.end())
+        continue;
+      else if (cvc::state *child = n->findDescendant(c); child && !child->isLink())
         todo.push_back(child);
   }
   return std::string();

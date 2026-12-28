@@ -2037,6 +2037,11 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     std::error_code ec;
     const std::filesystem::path abs = std::filesystem::absolute(path, ec);
     rt_.set_media_base(ec ? std::string() : abs.parent_path().string());
+    // ARIADNE_SHELL_SH17.md 4.15 (SH17h) what another ari opens when the document moves there: a
+    // URI as given, a file by its absolute path.
+    rt_.set_document_uri(path.find("://") != std::string::npos || ec
+                             ? path
+                             : abs.lexically_normal().generic_string());
   }
   add_host_menus(lr.root, hostMenus_);
   add_host_windows(lr.root);

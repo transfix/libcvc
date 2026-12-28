@@ -8,9 +8,9 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// ari_move.cpp — how two ari reach and know each other for a move (ari_move.h; ARIADNE_SHELL_SH17.md
-// 4.15). The TCP link runs a reader and a writer thread per connection; the relay link is pumped
-// on the frame thread. The handshake is the channel's, on the frame thread.
+// ari_move.cpp — how two ari reach and know each other for a move (ari_move.h;
+// ARIADNE_SHELL_SH17.md 4.15). The TCP link runs a reader and a writer thread per connection; the
+// relay link is pumped on the frame thread. The handshake is the channel's, on the frame thread.
 
 #include <algorithm>
 #include <atomic>
@@ -20,7 +20,7 @@
 #include <cstring>
 #include <cvc/ariadne/ari_move.h>
 #include <cvc/ariadne/conference/relay_session.h>
-#include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
+#include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path, room_join
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -57,7 +57,9 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string trimmed(std::string s) {
-  const auto blank = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  const auto blank = [](unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+  };
   while (!s.empty() && blank(static_cast<unsigned char>(s.back())))
     s.pop_back();
   std::size_t i = 0;
@@ -310,7 +312,7 @@ std::string move_hmac(const std::string &key, const std::string &message) {
     h.update(key);
     return h.hex();
   }())
-                                   : key;
+                                  : key;
   k.resize(64, '\0');
   std::string inner_pad(64, '\0'), outer_pad(64, '\0');
   for (std::size_t i = 0; i < 64; ++i) {
@@ -468,7 +470,8 @@ void tcp_reader(std::shared_ptr<TcpShared> s) {
     const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
 #endif
     if (n <= 0) {
-      s->fail(n == 0 ? s->peer + " closed the connection" : "the connection to " + s->peer + " broke");
+      s->fail(n == 0 ? s->peer + " closed the connection"
+                     : "the connection to " + s->peer + " broke");
       return;
     }
     std::lock_guard<std::mutex> lock(s->m);
@@ -578,7 +581,8 @@ struct TcpListener {
 
   std::string listen(const MoveAddress &a) {
     boost::system::error_code ec;
-    const asio::ip::address addr = asio::ip::make_address(a.host == "localhost" ? "127.0.0.1" : a.host, ec);
+    const asio::ip::address addr =
+        asio::ip::make_address(a.host == "localhost" ? "127.0.0.1" : a.host, ec);
     if (ec)
       return "--accept-moves: '" + a.host + "' is not an address to listen on";
     const tcp::endpoint at(addr, a.port);
@@ -605,8 +609,8 @@ struct TcpListener {
         if (e)
           continue;
         tcp::endpoint remote = s->sock.remote_endpoint(e);
-        s->peer = e ? std::string("a peer") : remote.address().to_string() + ":" +
-                                                  std::to_string(remote.port());
+        s->peer = e ? std::string("a peer")
+                    : remote.address().to_string() + ":" + std::to_string(remote.port());
         std::lock_guard<std::mutex> lock(m);
         accepted.push_back(std::move(s));
       }
@@ -804,6 +808,9 @@ struct MoveChannel::Impl {
   Phase phase = Phase::greeting;
   bool hello_sent = false;
   std::string why, peer_name, how, nonce;
+  // The challenge both proved themselves on, kept for the offer's seal; the target's, the key
+  // that proved the sender (empty for a token).
+  std::string session, peer_key;
   std::vector<se::value_t> early; // frames since the welcome, for take()
 
   void fail(const std::string &w) {
@@ -847,6 +854,7 @@ struct MoveChannel::Impl {
         return;
       }
       const std::string message = move_proof_message(n, self, peer_name);
+      session = n;
       std::vector<std::pair<std::string, se::value_t>> proof{{"k", se::value_t("proof")}};
       if (!creds.token.empty())
         proof.emplace_back("hmac", se::value_t(se::bytes_value{move_hmac(creds.token, message)}));
@@ -864,15 +872,19 @@ struct MoveChannel::Impl {
     }
     if (!sender && k == "proof" && !nonce.empty()) {
       const std::string message = move_proof_message(nonce, peer_name, self);
+      session = nonce;
       nonce.clear(); // one proof per challenge
       const std::string hmac = text(field(f, "hmac"));
       const std::string key = text(field(f, "key")), sig = text(field(f, "sig"));
-      if (!creds.token.empty() && !hmac.empty() && same_bytes(hmac, move_hmac(creds.token, message)))
+      if (!creds.token.empty() && !hmac.empty() &&
+          same_bytes(hmac, move_hmac(creds.token, message)))
         how = "token";
       else if (key.size() == 32 && !sig.empty() &&
                std::find(creds.trusted.begin(), creds.trusted.end(), key) != creds.trusted.end() &&
-               cvc::verify_device_proof(key, message, sig))
+               cvc::verify_device_proof(key, message, sig)) {
         how = "key " + move_hex(key).substr(0, 16);
+        peer_key = key;
+      }
       if (how.empty()) {
         refuse("its proof did not check (neither this ari's token nor a key it trusts)");
         return;
@@ -922,8 +934,9 @@ void MoveChannel::pump() {
   if (m.phase == Phase::closed)
     return;
   if (m.sender && !m.hello_sent && m.link->up()) {
-    m.link->send(se::make_dict(
-        {{"k", se::value_t("hello")}, {"v", se::value_t(std::int64_t{1})}, {"from", se::value_t(m.self)}}));
+    m.link->send(se::make_dict({{"k", se::value_t("hello")},
+                                {"v", se::value_t(std::int64_t{1})},
+                                {"from", se::value_t(m.self)}}));
     m.hello_sent = true;
   }
   // Every frame that came goes through the handshake; once welcomed, frames wait for take().
@@ -946,6 +959,46 @@ bool MoveChannel::send(const se::value_t &frame) {
 std::vector<se::value_t> MoveChannel::take() { return std::exchange(m_->early, {}); }
 
 void MoveChannel::close(const std::string &why) { m_->fail(why); }
+
+namespace {
+// What a seal signs: the challenge and both names, as the proof did, then the checksum.
+std::string seal_message(const std::string &session, const std::string &from, const std::string &to,
+                         const std::string &digest) {
+  std::string out = move_proof_message(session, from, to) + "seal";
+  put_length(out, digest.size());
+  return out + digest;
+}
+} // namespace
+
+std::vector<std::pair<std::string, se::value_t>>
+MoveChannel::seal(const std::string &digest) const {
+  const Impl &m = *m_;
+  std::vector<std::pair<std::string, se::value_t>> out;
+  if (!m.sender || m.session.empty())
+    return out;
+  const std::string message = seal_message(m.session, m.self, m.peer_name, digest);
+  if (!m.creds.token.empty())
+    out.emplace_back("seal_hmac", se::value_t(se::bytes_value{move_hmac(m.creds.token, message)}));
+  if (!m.creds.seed.empty())
+    if (const auto signer = cvc::state_device_signer::derive(m.creds.seed, kKeyScope))
+      out.emplace_back("seal_sig", se::value_t(se::bytes_value{signer->sign(message)}));
+  return out;
+}
+
+bool MoveChannel::seal_ok(const se::value_t &offer, const std::string &digest) const {
+  const Impl &m = *m_;
+  if (m.sender || m.session.empty() || m.how.empty())
+    return false;
+  const std::string message = seal_message(m.session, m.peer_name, m.self, digest);
+  if (m.how == "token") {
+    const std::string hmac = text(field(offer, "seal_hmac"));
+    return !m.creds.token.empty() && !hmac.empty() &&
+           same_bytes(hmac, move_hmac(m.creds.token, message));
+  }
+  const std::string sig = text(field(offer, "seal_sig"));
+  return m.peer_key.size() == 32 && !sig.empty() &&
+         cvc::verify_device_proof(m.peer_key, message, sig);
+}
 
 // ── the host ────────────────────────────────────────────────────────────────────────────────────
 
@@ -1006,6 +1059,10 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
         error = why;
         return nullptr;
       }
+#else
+      error = "--accept-moves " + m.o.accept +
+              ": a browser page takes moves through its relay only (relay:NAME)";
+      return nullptr;
 #endif
     }
     m.accepting = true;
@@ -1113,6 +1170,17 @@ void MoveHost::pump() {
     return;
   client->reserve_tag(kAriMoveTag);
   client->reserve_tag(kAriMoveBackTag);
+  // A relay lets the room's present participants stream to each other (arisrv's roster): this ari
+  // is one while it moves through the relay, as a document's (room-join) makes it.
+  try {
+    const std::string joined = conference::room_participant_path(m.relay->room(), m.relay->pid()) +
+                               cvc::state::SEPARATOR + "presence" + cvc::state::SEPARATOR +
+                               "joined";
+    if (cvc::state *p = cvc::state::instance(*m.app).findDescendant(joined);
+        !p || p->value() != "1")
+      conference::room_join(*m.app, m.relay->room(), m.relay->pid());
+  } catch (const std::exception &) {
+  }
   const bool by_relay = m.accepting && m.accept.kind == MoveAddress::Kind::relay;
   // The name it accepts moves as, in its participant subtree (the relay sends it on).
   if (by_relay) {
@@ -1143,8 +1211,8 @@ void MoveHost::pump() {
     s->peer_text = "relay pid " + o.from_pid;
     s->in_h = o.handle;
     open_out(s, kAriMoveBackTag);
-    m.incoming.push_back(MoveChannel::receiver(std::make_unique<RelayLink>(s), m.o.creds,
-                                               m.o.name, true));
+    m.incoming.push_back(
+        MoveChannel::receiver(std::make_unique<RelayLink>(s), m.o.creds, m.o.name, true));
   }
   while (client->take_offer(o, kAriMoveBackTag)) {
     const auto it = m.dialing.find(o.meta);

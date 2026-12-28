@@ -123,6 +123,9 @@ add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
+  # SH17h (ARIADNE_SHELL_SH17.md 4.15): an application moved to another ari, over a TCP port on
+  # loopback, so native only.
+  add_executable(ariadne_ari_move_test ariadne_ari_move_test.cpp)
 endif()
 # docs/roadmap/ARIADNE_SHELL_SH17.md SH17a: a sandboxed application's own process (ari-sandbox and
 # its launcher); SH17b: its pipe (state_transport_pipe) and the mount's state on it (the replica,
@@ -956,6 +959,9 @@ list(APPEND TEST_TARGETS
 if(NOT WIN32)
   list(APPEND TEST_TARGETS state_exec_multiprocess_test)
 endif()
+if(TARGET ariadne_ari_move_test)
+  list(APPEND TEST_TARGETS ariadne_ari_move_test)
+endif()
 if(TARGET net_engine_test)
   list(APPEND TEST_TARGETS net_engine_test)
 endif()
@@ -1482,6 +1488,10 @@ if(TARGET ariadne_sandbox_process_test)
   add_dependencies(ariadne_sandbox_confine_test ari-sandbox-test)
 endif()
 
+if(TARGET ariadne_ari_move_test)
+  target_link_libraries(ariadne_ari_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_ari_move_test PRIVATE cxx_std_20)
+endif()
 if(TARGET net_engine_test)
   target_link_libraries(net_engine_test
     PRIVATE
@@ -4030,6 +4040,10 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_players_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_confine_test PROPERTIES TIMEOUT 600)
+endif()
+if(TARGET ariadne_ari_move_test)
+  # NoAnswerRollsItBack waits out kAriMoveAckSeconds (15 s).
+  cvc_discover_tests(ariadne_ari_move_test PROPERTIES TIMEOUT 300)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
