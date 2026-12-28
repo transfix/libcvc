@@ -72,10 +72,17 @@ void register_skeleton_intrinsics(se::environment_ptr env, se::intrinsics_contex
 }
 
 void add_skeleton_intrinsics(cvc::app &app) {
+  // host_only, as audited (STATE_EXEC_THREADED.md 4.9's provider table), so an isolated document
+  // of this app is placed in a host group. The waiting, -async and -start forms schedule the job's
+  // sliced task from the calling step (schedule_sliced_job): that runs execute and reap on group
+  // 0's scheduler, which the frame's thread may be pumping meanwhile, and -start writes its node
+  // keys through raw walks (job_keys). Neither may run on a worker pumping an `any` group.
   ariadne::register_action_intrinsics(
-      app, "skeleton", [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+      app, "skeleton",
+      [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         register_skeleton_intrinsics(env, ictx, app);
-      });
+      },
+      se::provider_affinity::host_only);
 }
 
 } // namespace cvc

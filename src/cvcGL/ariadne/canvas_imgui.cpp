@@ -49,6 +49,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cvc/ariadne/canvas.h>
+#include <cvc/core/text.h>       // for_each_drawable: the characters a face draws
 #include <cvc/gl/ImGuiOverlay.h> // uiFontFace: the UI font's own bold and italic
 #include <cvc/gl/TouchScroll.h>  // keepTouchDrag: a finger's drag on a canvas is the canvas's
 #include <cvc/gl/ariadne/ImGuiBackend.h>
@@ -59,8 +60,6 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
-#include "imgui_text.h"             // for_each_drawable
-
 #include <imgui.h>
 #include <imgui_internal.h> // FindRenderedTextEnd, ImDrawListSharedData's white pixel
 #endif
@@ -127,6 +126,16 @@ struct Face {
   ImFont *font = nullptr;
   bool bold = false, italic = false;
 };
+// A text's pieces as `f`'s font draws them, as ImGuiBackend.cpp's rich text has them
+// (cvc::text::for_each_drawable): a character the face lacks is a box.
+template <class Emit> void for_each_drawable(const Face &f, std::string_view t, Emit &&emit) {
+  cvc::text::for_each_drawable(
+      t,
+      [&f](char32_t cp) {
+        return cp <= IM_UNICODE_CODEPOINT_MAX && f.font->IsGlyphInFont(static_cast<ImWchar>(cp));
+      },
+      emit);
+}
 struct Faces {
   ImFont *own[4] = {nullptr, nullptr, nullptr, nullptr}; // by bold | italic
 
@@ -159,7 +168,7 @@ float bold_dx(float fs) { return std::max(1.0f, std::floor(fs / 14.0f)); }
 // as wide as ImGui's fallback glyph.
 float width_in(const Face &f, float fs, std::string_view text) {
   float w = f.bold ? bold_dx(fs) : 0.0f;
-  imgui_text::for_each_drawable(f.font, text, [&](std::string_view s, char32_t) {
+  for_each_drawable(f, text, [&](std::string_view s, char32_t) {
     w += f.font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size()).x;
   });
   return w;
@@ -390,7 +399,7 @@ struct Pen {
         }
         const int gv0 = dl->VtxBuffer.Size;
         float x = x0;
-        imgui_text::for_each_drawable(f.font, p.text, [&](std::string_view sv, char32_t missing) {
+        for_each_drawable(f, p.text, [&](std::string_view sv, char32_t missing) {
           const char *b = sv.data(), *e = sv.data() + sv.size();
           const float w = f.font->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
           if (missing == 0) {
