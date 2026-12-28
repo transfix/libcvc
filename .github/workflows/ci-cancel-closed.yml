@@ -29,7 +29,10 @@ concurrency:
 jobs:
   cancel:
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    # This repository's self-hosted Linux runners, as llm-gate: the job checks nothing out and only
+    # runs gh, and on the hosted runners it queued for hours behind the runs it is there to cancel
+    # (11 waiting on 2026-12-20). Only a branch of this repository gets here (the `if` above).
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 5
     steps:
       - name: Cancel the branch's unfinished pull_request runs

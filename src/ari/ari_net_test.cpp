@@ -414,7 +414,7 @@ TEST(AriNet, BadFlagsExitTwo) {
     const char *flags, *says;
   } cases[] = {
       {"--net-allow https://tx.wtf/api", "is a URL, not an origin"},
-      {"--net-allow ftp://tx.wtf", "not an http(s) URL"},
+      {"--net-allow ftp://tx.wtf", "is not an http(s), tcp or tcps origin"},
       {"--net-policy /nonexistent/net.policy", "cannot read the net policy"},
       {"--net=1", "--net takes no value"},
   };

@@ -356,8 +356,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
   `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
   anything else `run`. Any other value warns and means `run`.
-- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
-  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`
+  is a flag or `confined`, the default: on where the reader's platform confines the processes it
+  starts, off elsewhere. `refuse_unconfined:`, a flag, off by default, refuses an entry that would
+  run not isolated (below). `max:`, 0 to 127 (16 by default), is the most such processes at once.
   With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
   the written field is only the default for a leaf that holds no such value. It applies to an
   entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
@@ -443,6 +445,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - With `refuse_unconfined` on, an entry that would be badged *not isolated* is refused instead,
+    its `error` saying why: before its process starts where the reader starts none or its platform
+    confines none, and when its process answers where that process is not confined. Nothing of
+    its document runs. An entry with `own` off is not badged, so not refused.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
     process; a field that cannot be read keeps its default.
 
@@ -805,14 +811,26 @@ has `channels:`. **Guide:** §8.
 
 **Schema:** `$defs/document/properties/channels`. **When:** load steps 5 and 11; start step 7.
 
-The message channels the document's programs use: each a name, or `{channel, shared, global}`.
+The message channels the document's programs use: each a name, or `{channel, shared, global,
+capacity, full}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
   use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`.
-- At run time, a program's `msg-send`, `msg-recv` and `msg-pending` on an undeclared channel
-  fail. Channels starting with `#` (the runtime's own), declared globals and channels a mount
-  grants are always allowed.
+- At run time, a program's `msg-send`, `msg-recv`, `msg-pending`, `msg-close` and `msg-stats` on
+  an undeclared channel fail. Channels starting with `#` (the runtime's own), declared globals and
+  channels a mount grants are always allowed.
+- `capacity:` is how much the channel holds: a whole number of messages (`256`, at most
+  1,048,576), or of payload bytes with a unit, `B`, `KiB`, `MiB` or `GiB` (`64KiB`, at most
+  1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
+  dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
+  (the sender waits for room). Either one gives the channel a policy, whose other half is the
+  undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
+  policy is left out, the good half too: the channel is declared with none. A `global:` entry's
+  policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
+  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
+  do with a policy.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -1176,6 +1194,25 @@ state subtree and the literal fields are its defaults; `override:` (`never`, `as
 answers an application's request to take the main window over. A host draws what its capabilities
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
+
+#### `appearance:`
+
+**Schema:** `$defs/appearance`. **When:** load step 7; resolved again, before a frame is drawn,
+when a leaf of its `bind:` subtree changes, the system's mode changes or the theme catalogue
+changes.
+
+The look the document is drawn in: `theme:` (an installed theme's id; `default` when none is
+given), `mode:` (`dark`, `light` or `system`; with none, the theme's first variant, dark for every
+built-in), `terminal:` (`own` or `theme`), `scale:` (0.5 to 3), and overrides of single `colors:`,
+`metrics:` and `fonts:`. With `bind:`, each field is a leaf of that state subtree and the literal
+fields are its defaults. A literal `theme:` may also name a theme document by URI, relative to the
+document or `cvc://`, never `http(s)`; it applies only while the subtree names no theme. A theme
+that cannot be used is drawn as `default`, and the reason is mirrored. The look is mirrored under
+`ariadne.appearance`: `theme`, `variant`, `system`, `status`, `error`, `roles.<role>`,
+`contrast.<pair>`, `honours.*` and the installed `themes.<i>.*`. Only the outermost document's
+counts: a fragment's warns and is ignored. A host's `--appearance` draws any document in a theme for
+one run, without the user's overrides. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md)
+section 4.
 
 #### `theme:`
 
@@ -3812,8 +3849,12 @@ in the drawing's own units and the shape under it.
 - No `bind:` warns, and the widget draws a line saying so. A `fit:`, `terminal:`, `size:`,
   `fill:` or `view:` not known warns, and the default applies. A leaf that does not parse warns
   once and takes its default; a geometry leaf that does not parse leaves its shape out.
-- `terminal:` is `picture` (the default) or `text`. Without a canvas of its own, the backend
-  draws its text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
+- `terminal:` is `picture` (the default) or `text`. The terminal backends draw `picture` as
+  the core's raster of it: half-blocks, or the terminal's pixels (kitty, Sixel, iTerm), its
+  texts as cells, a column 8 px and a row as many px as keep a px square; a cell nothing was
+  drawn in shows what is under the canvas, and a press is hit at its cell's middle. With `text`,
+  on a terminal without colour, or on a backend without a canvas of its own, the backend draws
+  the text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
   `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
   button that picks its shape.
 
@@ -4608,7 +4649,9 @@ keep the built-in.
 - A generator is used once: a value it has given is not given again.
 - An exception raised in a generator's body ends the generator and is raised where it was
   advanced.
-- A generator's body may not use `with-lock`.
+- A generator's body may not use `with-lock`. Its `(fork)` is a `RuntimeError` with `reason`
+  `"data-job"`: the call advancing the generator waits on the body, so a child could not finish
+  it.
 
 #### Objects, apply and send
 
@@ -4992,6 +5035,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
 | `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
 | `(msg-pending ch)` | how many messages wait on `ch`, an int |
+| `(msg-close ch [code [reason]])` | ends `ch`; `#t` when it was open, `#f` when it was closed already |
+| `(msg-stats ch)` | `ch`'s queue, policy, counts and end, a dict |
 
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
@@ -5009,6 +5054,45 @@ Each reads and writes one node with no other write between: not another program,
   that group published at the end of its last pump.
 - A program that is a single `msg-recv` call, standing in no other form, is an error: the call
   needs a form around it to take its value.
+- **A channel's capacity and full policy** (§8.1's `capacity:` and `full:`). A channel declares
+  none unless its entry gives one, and then keeps 1024 messages and drops a message past that.
+  When a `msg-send` finds no receiver waiting and no room:
+  - `drop` drops the message and counts it, and the send gives `{status path}` as usual;
+  - `refuse` gives `{status "error" path reason "full"}`, and nothing is sent;
+  - `wait` makes the sender wait, behind any sender already waiting, until a receive makes room
+    or the channel closes. `(ps)` shows such a sender waiting on `send <channel>`. A program with
+    a time limit (an action's `ariadne.limits.action_max_time`) waits at most what is left of it,
+    and then it ends as the time limit ends a program (`time_limit_exceeded`), which no `try`
+    catches.
+
+  A channel that is empty takes any one message, so a message larger than a byte capacity still
+  passes, alone. A document's policies hold from its load, at the execution group that keeps its
+  channels, whoever uses them: a channel it only receives on, or that only the host posts to, holds
+  its policy too. Only a program's send is refused or made to wait: a host's post, or a send from
+  another execution group, is dropped and counted when the channel is full.
+- **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
+  default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A
+  runtime channel (`#`) can't be closed. After a close:
+  - receivers still take what was queued;
+  - then `msg-recv` gives nil after `done`, and after any other code raises `RuntimeError`
+    `msg-recv: <code>: <reason>`, with the fields `code` and `reason` (`the stream ended` when
+    the close gave none, as `room-stream-read`'s);
+  - every program waiting on the channel wakes, in another execution group too: a receiver as
+    above, a waiting sender with `{status "error" path reason "closed"}`, its message dropped;
+  - a send gives `{status "error" path reason "closed"}`.
+
+  A refused send's `path` is the channel as the program named it. `msg-close` of a channel whose
+  home is another execution group is a `RuntimeError`. A document's own channels open again,
+  with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
+  outlive its document. A `global:` channel's stays.
+- `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
+  (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
+  open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and
+  `senders` (waiting now). A channel whose home is another execution group gives `remote #t` and
+  only its `queued`, as `msg-pending` does.
+- A document with a channel that has a policy or an end, or a program waiting to send, can't be
+  moved to another process yet ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) SH17's move): the
+  move is refused, naming the channel.
 
 #### Waiting
 
@@ -5051,7 +5135,9 @@ Each reads and writes one node with no other write between: not another program,
   possibly on another thread, and has no document resources there (its `stream-open` and
   `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
   values only by messages and through the state tree.
-- `fork` inside `with-lock` is a `LockError`.
+- `fork` inside `with-lock` is a `LockError`. `fork` in a generator's body, or inside a native
+  function's data job (a host's script slice calling it, say), is a `RuntimeError` with `reason`
+  `"data-job"`. Neither makes a child.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
 - In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes
@@ -5303,7 +5389,8 @@ code stands. The same hosts handle the bare name `quit` (§11.8). **Guide:** §1
 **Registered:** `register_net_intrinsics` (`net_intrinsics.cpp`), from `enable_net`
 (`net_host.cpp`); network hosts. `http-get`, `http-request` and `http-upload` need a host with an
 HTTP client; the `ws-*` verbs, one with WebSockets; the `net-auth-*` verbs, a credential store,
-which a network host always has. **Lanes:** action, and `init:`, where the async verbs block.
+which a network host always has; the socket verbs (`net-connect` to `net-open?`,
+`net_socket_intrinsics.cpp`), a native host: a browser has none. **Lanes:** action, and `init:`, where the async verbs block.
 
 | Verb | Arguments | Result | Needs |
 |---|---|---|---|
@@ -5317,16 +5404,44 @@ which a network host always has. **Lanes:** action, and `init:`, where the async
 | `ws-send` | handle message | true; a string goes as it is, a list or dict as JSON | the same |
 | `ws-close` | handle [code] | true when it was open | sandbox-safe |
 | `ws-open?` | handle | a bool | sandbox-safe |
+| `net-connect` | url [opts] | a handle string at once (`"tcp:3"`); it connects in the background | the origin allowed (below) |
+| `net-poll` | handle [max] | a list of the socket's events in, at most `max` (0, all); never waits | the handle's owner |
+| `net-recv` (async) | handle [seconds] | the events in, waiting up to `seconds` (30) for one; an empty list when none came | the same |
+| `net-send` | handle data | true; `data` is bytes, or a string sent as UTF-8; an error once closed | the same |
+| `net-set-framing` | handle framing | true; the framing from the next byte not yet split | the same |
+| `net-close` | handle [flush] | true when it was open; forgets the handle | the same |
+| `net-status` | handle | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or nil | the same |
+| `net-open?` | handle | whether it is connected and not closed | the same |
 | `net-allowed?` | url | whether the program may reach the URL's origin | sandbox-safe |
 | `net-auth-has?` | name [url] | whether the store holds credential `name`, for `url`'s origin when given | sandbox-safe |
 | `net-auth-forget` | name | true when it dropped the credential | sandbox-safe |
 | `net-auth-clear` | none | true; drops every credential | sandbox-safe |
 | `open-url` | url | true when the user's browser opened it; false where there is none, and the host shows the URL | the origin allowed |
 
+- An http(s) URL's origin is allowed by its own `allow` line, or, for https, by `allow
+  https://*`, which reaches public addresses only: each address the host resolves to is checked
+  as the host connects there, at every redirect hop too, and a request with `auth` or
+  `capture_auth` needs the origin's own line. `net-allowed?` answers for the wildcard too. In a
+  browser the wildcard admits nothing.
+- `max_bytes` (an int, 1 or more, at most the host's 64 MiB) caps a reply's body as the document
+  gets it, decoded (natively the host asks for and decodes gzip and deflate): past it the reply
+  has `ok` `#f`, an `error` saying so, its `status` and headers, and no `body`. A `Content-Length`
+  past it is refused before the body is read. `http-get`, `http-request`, and `http-upload`'s
+  reply.
 - `opts` for the http verbs: `query` (a dict), `headers` (a dict, or a list of `"Name: value"`),
   `body` (a string or bytes), `form` (a dict), `auth` (a credential's name), `capture_auth`.
   `body` and `form` together, an option of the wrong type, or `auth` with an `Authorization`
   header is an error. Unknown keys are ignored.
+- The socket verbs' `url` is `tcp://host:port` or `tcps://host:port` (TLS). Their `opts`:
+  `framing` (`"raw"`, `{"delimiter" "|"}` or `{"length" 2}`), `max_frame` (1 to 16 MiB, 65536),
+  `timeout` (seconds to connect, 10), and for `tcps://` `tls`: `{sni pin verify ca}`, `verify`
+  one of `system` (the default), `ca_file` (`ca`'s roots) or `none`, `pin` a keyprint the
+  server's certificate must have besides. An event is `{type "connected" info}`,
+  `{type "frames" data}` (a list of bytes) or `{type "closed" reason message}`, the last. The
+  origin needs its own `allow` line or its scheme's wildcard (`tcp://*`, `tcps://*`), and each
+  address it resolves to is checked before it is reached: a wildcard or a named host reaches
+  public addresses only, any other address only a line naming that address and port. At most 64
+  sockets an app. Not sandbox-safe.
 - `http-upload`'s `file` is a `file-pick` handle. Its options: `query`, `headers`, `auth`,
   `method`, `as` (`multipart`, `body` or `chunks`), `field`, `filename`, `content_type`, `form`,
   `chunk_size`, `offset`, `offset_header`, `content_range`, `status_url`, `retries` (0 to 10),

@@ -44,6 +44,9 @@ class app;
 class image;
 namespace ariadne {
 
+struct UiLook;        // appearance.h / ui_theme.h: the look a backend draws with
+struct UiLookSupport; // ... and what it does with one
+
 struct BoolEdit {
   bool changed = false;
   bool committed = false;
@@ -494,7 +497,9 @@ struct CanvasSpec {
   std::unordered_map<std::string, std::string> pictures;
   bool has_background = false;
   Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
-  std::uint64_t revision = 0; // moves when, and only when, the geometry changed
+  // canvas_geometry_hash of the prims: it moves when, and only when, what they draw changed (a
+  // shape that follows a link moves it only when its value did). Compare it, never order it.
+  std::uint64_t revision = 0;
   bool interactive = false;   // a handler, pick: or pointer: wants the pointer
   CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
   int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
@@ -521,6 +526,8 @@ struct CanvasEvent {
   bool drag_ended = false;          // the press ended this frame
   int button = 0;                   // from 1; 0 for none
   int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
+  std::string warning;
 };
 
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of
@@ -684,6 +691,14 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+
+  // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
+  // first frame and then only when the look changes (the theme, the variant, an override, the
+  // system's mode). Default: nothing, so the backend keeps its own look.
+  virtual void apply_ui_look(const UiLook &look);
+  // 5.1 what this backend does with a look, mirrored to ariadne.appearance.honours. Default:
+  // nothing of it.
+  virtual UiLookSupport ui_look_support() const;
 
   // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
   // its content is to be drawn now, closed with end_section(). The default draws a rule and the
