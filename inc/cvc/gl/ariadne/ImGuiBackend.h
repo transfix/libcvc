@@ -23,8 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
-struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
 struct ImDrawList;
+struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
 
 namespace cvc {
 class app;

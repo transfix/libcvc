@@ -13004,9 +13004,13 @@ Measured in CI (2026-10-20):
 - canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
   They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
   lines and dashes, and of the turned text. The shapes' insides are within 2.
+- canvas_main_window (CV5, 2026-12-25) had 14, all four macOS jobs the same to the byte: 4 edges,
+  and 10 of a nearest-sampled sprite's texel edges. 8 texels drawn into 20 px put two of them on
+  pixel centres, where the two renderers take a different texel.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features` and
-  `canvas` have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features`, `canvas`
+  and `canvas_main_window` have `<name>.macos.png` goldens, and macOS compares them against its
+  own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
