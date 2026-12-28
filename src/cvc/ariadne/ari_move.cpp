@@ -1169,24 +1169,36 @@ std::unique_ptr<MoveChannel> MoveHost::dial(const std::string &to, std::string &
     why = m.relay ? "its relay is not joined (" + m.relay->status() + ")" : "it joined no relay";
     return nullptr;
   }
-  // The target's pid: the participant whose ari.moves is the name.
-  std::string pid;
+  // The target's pid: the participant whose ari.moves is the name and who is in the room now. One
+  // that left keeps its subtree, the name with it, for the relay's grace (arisrv
+  // --leave-grace-s), marked presence.joined "0": an ari that exited or crashed, whose name a new
+  // one may take meanwhile. Two present under one name are refused, not picked between.
+  std::vector<std::string> here, gone;
   try {
     cvc::state &tree = cvc::state::instance(*m.app);
     if (cvc::state *all = tree.findDescendant(m.participants()))
-      for (const std::string &p : all->childNames())
-        if (cvc::state *n = all->findDescendant(p + cvc::state::SEPARATOR + "ari" +
-                                                cvc::state::SEPARATOR + "moves");
-            n && n->value() == a.name && p != m.relay->pid()) {
-          pid = p;
-          break;
-        }
+      for (const std::string &p : all->childNames()) {
+        cvc::state *n = all->findDescendant(p + cvc::state::SEPARATOR + "ari" +
+                                            cvc::state::SEPARATOR + "moves");
+        if (!n || n->value() != a.name || p == m.relay->pid())
+          continue;
+        cvc::state *j = all->findDescendant(p + cvc::state::SEPARATOR + "presence" +
+                                            cvc::state::SEPARATOR + "joined");
+        (j && j->value() == "1" ? here : gone).push_back(p);
+      }
   } catch (const std::exception &) {
   }
-  if (pid.empty()) {
-    why = "no ari in room " + m.relay->room() + " accepts moves as '" + a.name + "'";
+  if (here.size() > 1) {
+    why = "more than one ari in room " + m.relay->room() + " accepts moves as '" + a.name +
+          "' (pids " + here[0] + ", " + here[1] + (here.size() > 2 ? ", ..." : "") + ")";
     return nullptr;
   }
+  if (here.empty()) {
+    why = "no ari in room " + m.relay->room() + " accepts moves as '" + a.name + "'" +
+          (gone.empty() ? std::string() : " now (pid " + gone[0] + " did, and has left)");
+    return nullptr;
+  }
+  const std::string pid = here[0];
   auto s = std::make_shared<RelayState>();
   s->client = client;
   s->id = move_hex(id_bytes(12));

@@ -14,8 +14,10 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -177,6 +179,97 @@ root:
       - text: "boxed"
 )";
 
+// The target's test: the application arrives with its count and ticks on here, its init: not run
+// again.
+const char *const kTakesAMove = R"(  takes_a_move: |
+    (begin
+      (while (is-null (state-get "includes.boxed.inits")) (sleep 0.05))
+      (set t0 (int (state-get "includes.boxed.ticks")))
+      (assert (>= t0 5) "its count came with it")
+      (while (< (int (state-get "includes.boxed.ticks")) (+ t0 5))
+        (sleep 0.05))
+      (assert (= (state-get "includes.boxed.inits") "1")
+        "its init: ran once, in the source"))
+)";
+
+// The source's test: once the application has ticked, move it, again each second until it has
+// gone (the target may not be in the room yet).
+const char *const kMovesIt = R"(  moves_it: |
+    (begin
+      (while (< (int (or (state-get "includes.boxed.ticks") 0)) 5) (sleep 0.05))
+      (set n 0)
+      (while (and (not (is-null (state-get "apps.boxed.uri"))) (< n 60))
+        (app-move "boxed")
+        (sleep 1)
+        (set n (+ n 1)))
+      (assert (is-null (state-get "apps.boxed.uri")) "it moved"))
+)";
+
+fs::path arisrv_of(const char *bin) {
+  fs::path srv = fs::path(bin).parent_path() / "arisrv";
+#if defined(_WIN32)
+  srv += ".exe";
+#endif
+  return srv;
+}
+
+// What the tests share: arisrv with its WebSocket listener on loopback, a move token only the
+// user may read, and the three documents. The relay goes before the directory.
+struct Rig {
+  WsaInit wsa;
+  TempDir dir;
+  fs::path token, boxed, target, source;
+  std::unique_ptr<Child> relay;
+  std::string url;    // the relay's ws:// URL
+  std::string common; // the flags both ari get
+
+  void start(const char *bin) {
+    token = dir.write("move.token", "a token both ari read, never sent\n");
+    // A token file must be the user's alone: ari refuses one that others may read.
+    fs::permissions(token, fs::perms::owner_read | fs::perms::owner_write);
+    boxed = dir.write("boxed.ari", kTicking);
+    target = dir.write("target.ari", shell("Target", kTakesAMove));
+    source = dir.write("source.ari", shell("Source", kMovesIt));
+    const int ws = free_port(), state = free_port(), media = free_port();
+    ASSERT_GT(ws, 0);
+    const fs::path log = dir.path / "arisrv.log";
+    relay = std::make_unique<Child>(
+        std::vector<std::string>{arisrv_of(bin).string(), "--ws-listen",
+                                 "127.0.0.1:" + std::to_string(ws), "--state-listen",
+                                 "127.0.0.1:" + std::to_string(state), "--media-listen",
+                                 "127.0.0.1:" + std::to_string(media)},
+        log);
+    ASSERT_TRUE(relay->started);
+    const auto until = std::chrono::steady_clock::now() + 60s;
+    while (!listening(ws) && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(100ms);
+    ASSERT_TRUE(listening(ws)) << text_of(log);
+    url = "ws://127.0.0.1:" + std::to_string(ws) + "/";
+    common = "test --timeout 120 --relay " + url + " --move-token " + quoted(token) +
+             " --set settings.processes.own=0 ";
+  }
+
+  // The target and the source side by side, until both are done: {source's, target's}.
+  std::pair<AriRun, AriRun> move() const {
+    AriRun there;
+    std::thread t([&] { there = ari(common + "--accept-moves relay:target " + quoted(target)); });
+    AriRun here = ari(common + "--move-to relay:target --set apps.boxed.uri=" + "\"" +
+                      boxed.generic_string() + "\" " + quoted(source));
+    t.join();
+    return {std::move(here), std::move(there)};
+  }
+};
+
+void expect_moved(const AriRun &here, const AriRun &there) {
+  EXPECT_EQ(here.status, 0) << here.output;
+  EXPECT_EQ(there.status, 0) << there.output;
+  EXPECT_TRUE(has(here, "Boxed moved to ari at relay:target (checksum sha256:")) << here.output;
+  EXPECT_TRUE(has(there, "checksum sha256:")) << there.output;
+  EXPECT_TRUE(has(there, " matches (")) << there.output;
+  EXPECT_TRUE(has(there, "Boxed moved here from ")) << there.output;
+  EXPECT_TRUE(has(there, "ari: accepting moves at relay:target")) << there.output;
+}
+
 } // namespace
 
 // The application moves from one ari to another through the relay, its resident ticking on
@@ -185,68 +278,42 @@ TEST(AriMoveRelay, AnApplicationMovesToAnotherAriThroughTheRelay) {
   const char *bin = std::getenv("ARI_BINARY");
   if (!bin || !*bin)
     GTEST_SKIP() << "ARI_BINARY is not set";
-  fs::path srv = fs::path(bin).parent_path() / "arisrv";
-#if defined(_WIN32)
-  srv += ".exe";
-#endif
-  if (!fs::exists(srv))
+  if (!fs::exists(arisrv_of(bin)))
     GTEST_SKIP() << "no arisrv beside ari in this build";
-  WsaInit wsa;
-  TempDir dir;
-  const fs::path token = dir.write("move.token", "a token both ari read, never sent\n");
-  // A token file must be the user's alone: ari refuses one that others may read.
-  fs::permissions(token, fs::perms::owner_read | fs::perms::owner_write);
-  const fs::path boxed = dir.write("boxed.ari", kTicking);
-  const fs::path target = dir.write(
-      "target.ari",
-      shell("Target", "  takes_a_move: |\n"
-                      "    (begin\n"
-                      "      (while (is-null (state-get \"includes.boxed.inits\")) (sleep 0.05))\n"
-                      "      (set t0 (int (state-get \"includes.boxed.ticks\")))\n"
-                      "      (assert (>= t0 5) \"its count came with it\")\n"
-                      "      (while (< (int (state-get \"includes.boxed.ticks\")) (+ t0 5))\n"
-                      "        (sleep 0.05))\n"
-                      "      (assert (= (state-get \"includes.boxed.inits\") \"1\")\n"
-                      "        \"its init: ran once, in the source\"))\n"));
-  const fs::path source = dir.write(
-      "source.ari",
-      shell("Source",
-            "  moves_it: |\n"
-            "    (begin\n"
-            "      (while (< (int (or (state-get \"includes.boxed.ticks\") 0)) 5) (sleep 0.05))\n"
-            "      (set n 0)\n"
-            "      (while (and (not (is-null (state-get \"apps.boxed.uri\"))) (< n 60))\n"
-            "        (app-move \"boxed\")\n"
-            "        (sleep 1)\n"
-            "        (set n (+ n 1)))\n"
-            "      (assert (is-null (state-get \"apps.boxed.uri\")) \"it moved\"))\n"));
+  Rig r;
+  ASSERT_NO_FATAL_FAILURE(r.start(bin));
+  const auto [here, there] = r.move();
+  expect_moved(here, there);
+}
 
-  const int ws = free_port(), state = free_port(), media = free_port();
-  ASSERT_GT(ws, 0);
-  const fs::path srv_log = dir.path / "arisrv.log";
-  Child relay({srv.string(), "--ws-listen", "127.0.0.1:" + std::to_string(ws), "--state-listen",
-               "127.0.0.1:" + std::to_string(state), "--media-listen",
-               "127.0.0.1:" + std::to_string(media)},
-              srv_log);
-  ASSERT_TRUE(relay.started);
-  const auto until = std::chrono::steady_clock::now() + 60s;
-  while (!listening(ws) && std::chrono::steady_clock::now() < until)
-    std::this_thread::sleep_for(100ms);
-  ASSERT_TRUE(listening(ws)) << text_of(srv_log);
-
-  const std::string url = "ws://127.0.0.1:" + std::to_string(ws) + "/";
-  const std::string common = "test --timeout 120 --relay " + url + " --move-token " +
-                             quoted(token) + " --set settings.processes.own=0 ";
-  AriRun there;
-  std::thread t([&] { there = ari(common + "--accept-moves relay:target " + quoted(target)); });
-  const AriRun here = ari(common + "--move-to relay:target --set apps.boxed.uri=" + "\"" +
-                          boxed.generic_string() + "\" " + quoted(source));
-  t.join();
-  EXPECT_EQ(here.status, 0) << here.output;
-  EXPECT_EQ(there.status, 0) << there.output;
-  EXPECT_TRUE(has(here, "Boxed moved to ari at relay:target (checksum sha256:")) << here.output;
-  EXPECT_TRUE(has(there, "checksum sha256:")) << there.output;
-  EXPECT_TRUE(has(there, " matches (")) << there.output;
-  EXPECT_TRUE(has(there, "Boxed moved here from ")) << there.output;
-  EXPECT_TRUE(has(there, "ari: accepting moves at relay:target")) << there.output;
+// An ari that accepted moves as a name and went without leaving the room (killed, or crashed)
+// keeps the name there for the relay's grace, marked as left. The source moves the application to
+// the ari that has the name now, not to that one. (Relay pids are random: before the source
+// looked at presence, it took the one that left whenever its pid came first.)
+TEST(AriMoveRelay, AMoveGoesToTheAriThatHasTheNameNotOneThatLeft) {
+  const char *bin = std::getenv("ARI_BINARY");
+  if (!bin || !*bin)
+    GTEST_SKIP() << "ARI_BINARY is not set";
+  if (!fs::exists(arisrv_of(bin)))
+    GTEST_SKIP() << "no arisrv beside ari in this build";
+  Rig r;
+  ASSERT_NO_FATAL_FAILURE(r.start(bin));
+  {
+    const fs::path waits =
+        r.dir.write("waits.ari", shell("Waits", "  waits: |\n    (while (= 1 1) (sleep 0.2))\n"));
+    const fs::path log = r.dir.path / "first.log";
+    Child first({bin, "test", "--timeout", "120", "--max-steps", "0", "--relay", r.url,
+                 "--move-token", r.token.string(), "--set", "settings.processes.own=0",
+                 "--accept-moves", "relay:target", waits.string()},
+                log);
+    ASSERT_TRUE(first.started);
+    const auto joined = [&] { return text_of(log).find("relay: joined") != std::string::npos; };
+    const auto until = std::chrono::steady_clock::now() + 60s;
+    while (!joined() && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(100ms);
+    ASSERT_TRUE(joined()) << text_of(log);
+    std::this_thread::sleep_for(2s); // its name reaches the relay
+  } // killed here: it leaves the room without a word
+  const auto [here, there] = r.move();
+  expect_moved(here, there);
 }
