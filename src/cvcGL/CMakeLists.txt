@@ -1283,6 +1283,12 @@ add_test(NAME cvcgl_imgui_fullscreen COMMAND cvcgl_imgui_fullscreen)
 add_executable(cvcgl_imgui_maximize test/cvcgl_imgui_maximize.cpp)
 target_link_libraries(cvcgl_imgui_maximize PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_maximize COMMAND cvcgl_imgui_maximize)
+# Tooltips (§10.2): a long one wraps to fit the viewport and stays inside it, by each corner and
+# edge of the screen and when it is taller than the screen; a short one is as it was. No window,
+# no GL.
+add_executable(cvcgl_imgui_tooltip test/cvcgl_imgui_tooltip.cpp)
+target_link_libraries(cvcgl_imgui_tooltip PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
 # A picture's badge: (§5.11): the picture dimmed and the text centred on it, on the window's draw
 # list, so a tap on the label is the picture's click. No window, no GL.
 add_executable(cvcgl_imgui_badge test/cvcgl_imgui_badge.cpp)
