@@ -1109,7 +1109,8 @@ scene:
               "its terrain and parts: " +
                   std::to_string(land ? land->getGraphicsChildren().size() : 0) + " nodes");
           std::shared_ptr<cvc::gl::GraphicsNode> water = sg.getGraphics(sea);
-          chk(water && water->getGraphicsChildren().size() >= 2, "the sea's near and far grids");
+          chk(water && water->findChildByName("near") && water->findChildByName("far"),
+              "the sea's near and far grids (under its group's frame)");
           // In step: the drawn sea follows the relay's keyframe, which the replica's physics
           // follows too, at the relay's time as the holon counts it.
           cvc::ariadne::SceneNode drawn;

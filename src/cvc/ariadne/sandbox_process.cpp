@@ -373,9 +373,8 @@ struct SandboxProcess::Impl {
   // SH17d-7b where its players' messages go, as they come.
   SandboxProcess::PlayerSink player_sink;
   // SH17e its confinement (4.7): started confined (opt.confine, where the platform can), and
-  // whether the shell's check at its Hello found it so; win32k lockdown, which ari-sandbox-media
-  // goes without (sandbox_confine.h).
-  bool confining = false, confined = false, win32k = false;
+  // whether the shell's check at its Hello found it so.
+  bool confining = false, confined = false;
   // SH17e its memory limit (4.8): the cap asked for, its base (its private memory at its Hello),
   // and what the OS holds it to now (cap plus base; 0 for none).
   std::uint64_t mem_cap = 0, mem_base = 0, mem_limit = 0;
@@ -498,14 +497,7 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
     if (check && !sealed) {
       ask_kill("ari-sandbox could not be confined (" + not_confined + ")");
     } else if (ours) {
-#if defined(_WIN32)
-      // 4.7: confined only when every part held, win32k lockdown included. ari-sandbox-media goes
-      // without it until cvcpkg's ffmpeg-lgpl imports neither user32 nor gdi32: it runs with the
-      // rest applied and checked, and its application keeps "not isolated".
-      confined = sealed && win32k;
-#else
       confined = sealed;
-#endif
       hello_seen = true; // running once its pipe has recorded the Hello (reader_loop)
       mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here
@@ -1008,7 +1000,7 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   sandbox_confine::WinPlan plan;
   if (confining) {
     std::string why;
-    if (!sandbox_confine::plan(binary.stem().wstring(), plan, why)) {
+    if (!sandbox_confine::plan(plan, why)) {
       err = "ari-sandbox could not be confined (" + why + ")";
       return false;
     }
@@ -1149,7 +1141,6 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   CloseHandle(pi.hThread);
   std::lock_guard<std::mutex> l(p.mu);
   p.confining = confining;
-  p.win32k = confining && plan.win32k;
   p.process = pi.hProcess;
   p.job = job;
   p.to_child = shell_out;
@@ -1237,15 +1228,13 @@ void os_close(Proc &p) {
 bool os_seal(Proc &p, std::string &why) {
   HANDLE process = nullptr, job = nullptr;
   DWORD pid = 0;
-  bool win32k = false;
   {
     std::lock_guard<std::mutex> l(p.mu);
     process = p.process;
     job = p.job;
     pid = static_cast<DWORD>(p.os_pid);
-    win32k = p.win32k;
   }
-  return sandbox_confine::seal_and_check(process, pid, job, win32k, why);
+  return sandbox_confine::seal_and_check(process, pid, job, why);
 }
 
 #elif defined(CVC_SANDBOX_SPAWNS)

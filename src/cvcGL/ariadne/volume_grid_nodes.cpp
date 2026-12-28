@@ -138,6 +138,19 @@ struct grid_tf {
   }
 };
 
+// Whether data may still come at `path`, the key a grid's points or session source names
+// (absolute; VolumeGridNode::setSourceComing). A dataset's output, as { data: <name> } names it
+// (<scope>.data.<name>.<item>, or the root's data.<name>.<item>), comes while the dataset loads,
+// and not once it is ready without it, failed, lazy with nothing asking for it, or not there.
+// Any other key (a program's: { state: <key> }) may come until it is written.
+bool source_may_come(cvc::app &app, const std::string &scope, const std::string &path) {
+  const std::string own = ari::resolve_bind(scope, ari::kDataRoot) + cvc::state::SEPARATOR;
+  const std::string root = std::string(ari::kDataRoot) + cvc::state::SEPARATOR;
+  if (path.rfind(own, 0) != 0 && path.rfind(root, 0) != 0)
+    return true;
+  return dataset_loading(app, path.substr(0, path.rfind(cvc::state::SEPARATOR)));
+}
+
 // The props that seed <node>.grid.*.
 void seed_keys(VolumeGridNode &g, const ari::SceneNode &n, const NodeDataSource &volume,
                const NodeDataSource &points, const NodeDataSource &session,
@@ -201,8 +214,8 @@ void seed_keys(VolumeGridNode &g, const ari::SceneNode &n, const NodeDataSource 
       warn(warnings, "ari: scene node '" + n.id + "': segment: must be a map");
     }
   }
-  // request: one command the grid runs once its volume is there (request: segment: a document
-  // that opens segmented).
+  // request: one command the grid runs once its volume is there, and the points and session it
+  // names (request: segment: a document that opens segmented, from the seeds it names).
   if (n.props.has("request"))
     seed(grid("request"), n.props.str("request"));
   seed(grid("source.volume"), volume.path);
@@ -282,6 +295,12 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
   tags.push_back("surfaces");
   out.nodes.push_back({n.id + "_surfaces", tags, g->surfaces()});
 
+  // A request waits for the points and the session the node names while they may still come.
+  {
+    cvc::app *ap = &app;
+    g->setSourceComing(
+        [ap, prefix](const std::string &path) { return source_may_come(*ap, prefix, path); });
+  }
   g->tick(); // a volume already on the tree is taken now, so the scene frames on it
 
   // The transfer function, over the volume (or the stand-in plane of a slice_source read plane by
@@ -304,7 +323,8 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
     node->tick();
     tf->tick(node, nullptr); // after the node's tick: a renderer it made is bound this frame
   });
-  // While a segmentation runs (or a request waits for its volume), the scene has work in flight.
+  // While a segmentation runs, or a request waits for the volume, points or session the node names
+  // (the node keeps grid.request until they come), the scene has work in flight.
   out.pending_work.push_back([weak]() {
     const std::shared_ptr<VolumeGridNode> node = weak.lock();
     return node && (node->segmentation().running() ||
@@ -317,11 +337,8 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
       const std::shared_ptr<VolumeGridNode> node = weak.lock();
       if (!node)
         return false;
-      if (!contour_data.empty()) {
-        const std::string st = ari::data_status(*ap, contour_data);
-        if (st == "fetching" || st == "unpacking" || st == "generating" || st == "decoding")
-          return true;
-      }
+      if (!contour_data.empty() && dataset_loading(*ap, contour_data))
+        return true;
       // A request waits for the volume: a document's trace or tile is work to come.
       return node->contours().busy() || !node->getState("grid.request").value().empty();
     });

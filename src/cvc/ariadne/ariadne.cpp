@@ -698,8 +698,9 @@ uint64_t action_max_memory(cvc::state &root) {
 // 5000) and ariadne.limits.action_max_time (seconds, default 0.1), read on every submission like
 // the memory budget; 0 = no limit. The action's async calls are charged to both
 // (docs/STATE_EXEC_EXCEPTIONS.md 3.8), so a host whose documents call long-running async verbs
-// raises them. They are app-wide, outside any document's prefix, so a document can't raise its
-// own. A missing or unparsable value keeps the default.
+// raises them. These, at the application's root, are the outermost document's caps, which the host
+// sets, or that document's state: (§8.3); a mounted document's are its outer document's
+// (Runtime::Impl::action_caps). A missing or unparsable value keeps the default.
 uint64_t action_max_steps(cvc::state &root) {
   return limit_setting(root, "ariadne.limits.action_max_steps", 5000);
 }
@@ -731,6 +732,43 @@ double action_max_time(cvc::state &root) {
   const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
   return end == v.c_str() + v.size() && std::isfinite(seconds) && seconds >= 0.0 ? seconds
                                                                                  : kDefault;
+}
+
+// §7.5 the caps an action runs under: its steps, its seconds and its bytes; 0 is no cap.
+struct ActionCaps {
+  uint64_t steps = 0;
+  double time = 0.0;
+  uint64_t memory = 0;
+};
+
+// The tighter of two caps, where 0 is none.
+template <typename T> T tighter_cap(T a, T b) { return a == 0 ? b : b == 0 ? a : std::min(a, b); }
+
+// The cap the tree setting `key` holds, as action_max_steps and action_max_memory read theirs: a
+// decimal integer. nullopt when it is missing or unparsable.
+std::optional<uint64_t> count_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  uint64_t n = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (v.empty() || ec != std::errc() || end != v.data() + v.size())
+    return std::nullopt;
+  return n;
+}
+
+// ... and as action_max_time reads its: seconds, finite and not negative.
+std::optional<double> seconds_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  char *end = nullptr;
+  const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
+  if (end != v.c_str() + v.size() || !std::isfinite(seconds) || seconds < 0.0)
+    return std::nullopt;
+  return seconds;
 }
 
 // §13.8 a resident's per-step time cap: the tree setting ariadne.limits.resident_max_step_time
@@ -932,12 +970,22 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   return true;
 }
 
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds) {
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds, bool nested) {
   // ARIADNE_SHELL.md 4.12 a sandboxed document seeds nothing at the app root. Its loader leaves
   // such a seed out, named; this holds wherever the seeds came from. -1: not asked yet.
   int sandboxed = -1;
   // A write through a link hole reaches its target.
   for (const auto &[path, value] : seeds) {
+    // §7.5 a nested document's action caps are its outer document's to give: its
+    // /ariadne.limits.action_max_* is its own ariadne.limits.action_max_*, in its scope, which its
+    // mounts: entry's limits.own_max lets count (Runtime::Impl::action_caps). A sandboxed
+    // document's loader already made it that relative key.
+    if (nested &&
+        (path == "/ariadne.limits.action_max_steps" || path == "/ariadne.limits.action_max_time" ||
+         path == "/ariadne.limits.action_max_memory")) {
+      write<std::string>(app, resolve_bind(prefix, path.substr(1)), value);
+      continue;
+    }
     if (!path.empty() && path[0] == '/') {
       if (sandboxed < 0)
         sandboxed = !prefix.empty() && !scope_principal(app, prefix).local() ? 1 : 0;
@@ -4018,6 +4066,9 @@ struct Runtime::Impl {
     // SH17d-7b its players' media, decoded in that process: the route its players' feeds ask.
     std::shared_ptr<SandboxPlayerRoute> players;
     bool not_isolated = false;
+    // SH17e-6 its slot refuses a document that would run not isolated: checked again at its
+    // process's Hello, when that process says whether the OS confines it.
+    bool refuse_unconfined = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
     bool holding = false;
@@ -4041,9 +4092,13 @@ struct Runtime::Impl {
   bool icons_apart(const std::string &scope);
   struct Processes {
     bool own = false;
+    bool refuse_unconfined = false;
     int max = kSandboxMaxDefault;
   };
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
+  // SH17e-6 why a document started now would run not isolated before its process answers: this
+  // shell starts no process, or the platform confines none ("" when it may start one).
+  std::string unconfined_why() const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
   // SH17d the launcher every sandbox process starts from (an open's, a move's), made at the first.
@@ -4185,6 +4240,8 @@ struct Runtime::Impl {
                               const std::string &canonical, bool catalog) const;
   Runtime::MountBudget mount_budget(const MountSlot &slot) const;
   void apply_mount_budget(MountSlot &slot);
+  // §7.5 the caps an action in `scope` runs under: its outer document's, as below.
+  ActionCaps action_caps(const std::string &scope) const;
   void measure_mounts(); // their memory, their time held at the limit, the notice, the mirror
   void emit_budget_window();
   // ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----
@@ -5461,7 +5518,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
     // state: seeds (§5.3) just before. Kept in ran_inits, NOT cleared on reconcile — a one-shot
     // seed, never re-run per frame/rebuild.
     if ((!w.state_seeds.empty() || !w.init_script.empty()) && ran_inits.insert(sub_prefix).second) {
-      seed_state(app, sub_prefix, w.state_seeds);
+      seed_state(app, sub_prefix, w.state_seeds, /*nested=*/true);
       if (!w.init_script.empty())
         run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
                        w.init_script);
@@ -9873,6 +9930,42 @@ void Runtime::Impl::apply_mount_budget(MountSlot &slot) {
   slot.account->max_memory.store(slot.budget.memory, std::memory_order_relaxed);
 }
 
+// §7.5 the caps an action in `scope` runs under. Outside every mounts: entry, the application's:
+// the settings ariadne.limits.action_max_steps, _time and _memory at the root (the host's, or the
+// outermost document's state:). In one, its outer document's, those of the scope its slot is in,
+// unless the entry's leaves limits.<cap> give others; and where its leaf limits.own_max.<cap> lets
+// it, the entry's own ariadne.limits.<cap> in its scope, held to that most. The entry's leaves are
+// under the slot's key, in the outer document's scope, where the entry cannot write. Whatever they
+// say, a cap is never more than the outer document's, so no document passes a mount of its own,
+// or itself mounted again, more than it has. Read on every submission, as the settings are.
+ActionCaps Runtime::Impl::action_caps(const std::string &scope) const {
+  cvc::state &root = cvc::state::instance(app);
+  const std::string *sub = nullptr;
+  const MountSlot *in = nullptr;
+  for (const auto &[s, slot] : mount_slots_) // the deepest entry the scope is under
+    if (path_under(scope, s) && (!sub || s.size() > sub->size())) {
+      sub = &s;
+      in = &slot;
+    }
+  if (!in)
+    return {action_max_steps(root), action_max_time(root), action_max_memory(root)};
+  const ActionCaps outer = action_caps(in->parent_scope);
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string leaves = in->slot_key + sep + in->as + sep + "limits" + sep;
+  const std::string most = leaves + "own_max" + sep;
+  const std::string own = *sub + sep + "ariadne" + sep + "limits" + sep;
+  const auto pick = [&](const char *name, auto outer_cap, auto read) {
+    auto cap = read(root, leaves + name).value_or(outer_cap);
+    if (const auto allowed = read(root, most + name))
+      if (const auto asked = read(root, own + name))
+        cap = tighter_cap(*asked, *allowed);
+    return tighter_cap(cap, outer_cap);
+  };
+  return {pick("action_max_steps", outer.steps, count_cap),
+          pick("action_max_time", outer.time, seconds_cap),
+          pick("action_max_memory", outer.memory, count_cap)};
+}
+
 std::shared_ptr<cvc::state_exec::frame_account>
 Runtime::Impl::account_for(const std::string &scope) const {
   // The deepest mounts: entry the scope is under: a mount's own nested mounts run on its budget.
@@ -10256,7 +10349,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
-    seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
+    // Just before init:, which may override them.
+    seed_state(app, sub, wrapper.state_seeds, /*nested=*/true);
     if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
@@ -10352,18 +10446,49 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
 // it runs only while the process does. SH17a builds the process and its life; SH17c runs the
 // application's programs there (below).
 
+// SH17e-6 (SH17-Q10) own is on by default exactly where the platform confines the processes this
+// shell starts: `confined`, the literal's default and a leaf's third value, means that, so a
+// platform whose confinement lands (SH17e) turns it on with no setting changed.
 Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
                                                      const std::string &scope) const {
-  Processes p{spec.own, std::clamp(spec.max, 0, kSandboxSlotsMax)};
-  if (spec.bind.empty())
-    return p;
-  // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its own
-  // scope), though only a top-level slot's setting is ever used (wants_own_process).
-  const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
-  p.own = read_bool_or(app, at + "own", p.own ? 1 : 0) != 0;
-  if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
-    p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  ProcessesSpec::Own own = spec.own;
+  Processes p{false, spec.refuse_unconfined, std::clamp(spec.max, 0, kSandboxSlotsMax)};
+  if (!spec.bind.empty()) {
+    // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its
+    // own scope), though only a top-level slot's setting is ever used (wants_own_process).
+    const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
+    if (read_string(app, at + "own") == "confined")
+      own = ProcessesSpec::Own::confined;
+    else if (const int on = read_bool_or(app, at + "own", -1); on >= 0)
+      own = on ? ProcessesSpec::Own::on : ProcessesSpec::Own::off;
+    p.refuse_unconfined =
+        read_bool_or(app, at + "refuse_unconfined", p.refuse_unconfined ? 1 : 0) != 0;
+    if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
+      p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  }
+  p.own = own == ProcessesSpec::Own::on ||
+          (own == ProcessesSpec::Own::confined && unconfined_why().empty());
   return p;
+}
+
+// SH17e-6 SandboxOptions::platform_confines stands for another platform in a build with the tests
+// only (CMake defines CVC_SANDBOX_TEST_HOOKS on this file there; coordinator 2026-12-19): any other
+// build takes the platform's own answer, so no caller can say a platform confines when it does not.
+static bool platform_confines(const SandboxOptions &o) {
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  return o.platform_confines;
+#else
+  (void)o;
+  return sandbox_processes_confined();
+#endif
+}
+
+std::string Runtime::Impl::unconfined_why() const {
+  if (!sandbox_options_.available)
+    return "this shell starts no process of its own for it";
+  if (!platform_confines(sandbox_options_))
+    return "this platform does not confine the processes the shell starts";
+  return std::string();
 }
 
 bool Runtime::Impl::wants_own_process(const MountSlot &slot, const Widget &w) const {
@@ -10475,6 +10600,13 @@ void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
     set_badge(sub, slot);
 }
 
+// SH17e-6 a refusal of a document that would run not isolated: why, then the setting that refused
+// it, as the refusal of an unsigned document names its setting.
+static std::string refuse_unconfined_text(const std::string &why) {
+  return why + ", and the shell refuses documents that would run not isolated (its Refuse "
+               "documents that would run not isolated setting)";
+}
+
 // 4.1 the first open: its process starts (refused past the limit, naming it), and the application
 // waits for it as starting. A process that fails to start, or stops before its Hello, stops the
 // application with the reason: it never opens in this process instead (SH17-Q9).
@@ -10482,11 +10614,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
   if (!slot.stopped.empty())
     return; // stopped before it opened: until its entry is opened again
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
-  if (!slot.process && !slot.wrapper && wants_own_process(slot, w) && !sandbox_options_.available) {
+  const bool starts = !slot.process && !slot.wrapper && wants_own_process(slot, w);
+  if (starts) {
+    // SH17e-6 (SH17-Q9) a slot that refuses documents that would run not isolated refuses it now
+    // when it would, and checks its process's confinement at its Hello (below).
+    slot.refuse_unconfined =
+        processes_of(*w.mounts->processes, slot.parent_scope).refuse_unconfined;
+    if (slot.refuse_unconfined)
+      if (const std::string why = unconfined_why(); !why.empty())
+        return refuse_mount(slot, refuse_unconfined_text(why));
+  }
+  if (starts && !sandbox_options_.available) {
     // SH17-Q9: a shell that starts no sandbox process (a build without protobuf) runs it here,
     // under SH12's sandbox, and its badge says so.
     slot.not_isolated = true;
-  } else if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
+  } else if (starts) {
     slot.own_process = true;
     slot.processes = w.mounts->processes;
     if (const std::string why = start_sandbox(slot); !why.empty())
@@ -10507,6 +10649,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
                             slot.process ? slot.process->reason() : std::string("it stopped"));
+    // SH17e-6 it answered, but the OS does not confine it (a shell that starts its processes
+    // unconfined): in a slot that refuses documents that would run not isolated, it is closed and
+    // the document refused, before any of it runs.
+    if (slot.refuse_unconfined && slot.process && !slot.process->confined()) {
+      const std::string binary = slot.process->binary().stem().string();
+      slot.process->close();
+      slot.process.reset();
+      if (slot.decodes)
+        slot.decodes->set_process(nullptr);
+      if (slot.players)
+        slot.players->set_process(nullptr);
+      cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, false);
+      return refuse_mount(slot,
+                          refuse_unconfined_text("its process is not confined (" + binary + ")"));
+    }
   }
   // SH17c its programs go to its process (sync_link opens the link once its replica is open).
   if (slot.own_process && slot.process && !slot.link) {
@@ -11197,9 +11354,10 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
     opts.owner = owner_;
     own_scope(opts, *ac);
     opts.account = nullptr; // the shell's work on its behalf: the gate's quantities bound it
-    opts.max_steps = action_max_steps(root);
-    opts.max_time = action_max_time(root);
-    opts.max_memory = action_max_memory(root);
+    const ActionCaps caps = action_caps(scope);
+    opts.max_steps = caps.steps;
+    opts.max_time = caps.time;
+    opts.max_memory = caps.memory;
     const int pid = current_sched().execute(program, opts);
     l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac), std::move(files)};
   } catch (const std::exception &e) {
@@ -17687,11 +17845,12 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   }
   if (l) {
     cvc::state &root = cvc::state::instance(app);
+    const ActionCaps caps = action_caps(action_prefix);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(
-                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
-        {"max_time", se::value_t(action_max_time(root))},
-        {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
+        {"max_steps",
+         se::value_t(static_cast<std::int64_t>(action.max_steps ? *action.max_steps : caps.steps))},
+        {"max_time", se::value_t(caps.time)},
+        {"max_memory", se::value_t(static_cast<std::int64_t>(caps.memory))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
     std::vector<std::pair<std::string, se::value_t>> event;
     if (action.has_event) {
@@ -17724,7 +17883,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   // writes chrooted to the action's mount prefix.
   try {
     cvc::state &root = cvc::state::instance(app);
-    const uint64_t max_bytes = action_max_memory(root);
+    const ActionCaps caps = action_caps(action_prefix);
+    const uint64_t max_bytes = caps.memory;
     // Placed first (a move retires the action groups), then put in an action group or the
     // document's group (S3d, S3-Q11: place_action).
     ensure_placement(/*submitting=*/true);
@@ -17766,8 +17926,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
-    opts.max_time = action_max_time(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : caps.steps;
+    opts.max_time = caps.time;
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
     const int pid = sched.execute(action.functions + script, opts);
@@ -18961,9 +19121,10 @@ int Runtime::start_process(LaneProcess p) {
       cap("max_time", lower(5.0, p.max_time));
       cap("max_memory", static_cast<std::int64_t>(p.max_memory));
     } else if (action) {
-      cap("max_steps", static_cast<std::int64_t>(lower(action_max_steps(root), p.max_steps)));
-      cap("max_time", lower(action_max_time(root), p.max_time));
-      cap("max_memory", static_cast<std::int64_t>(lower(action_max_memory(root), p.max_memory)));
+      const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+      cap("max_steps", static_cast<std::int64_t>(lower(caps.steps, p.max_steps)));
+      cap("max_time", lower(caps.time, p.max_time));
+      cap("max_memory", static_cast<std::int64_t>(lower(caps.memory, p.max_memory)));
     } else {
       cap("max_steps", static_cast<std::int64_t>(p.max_steps));
       cap("max_time", p.max_time);
@@ -19012,9 +19173,10 @@ int Runtime::start_process(LaneProcess p) {
     opts.max_time = lower(5.0, p.max_time);
     opts.max_memory = p.max_memory;
   } else if (action) {
-    opts.max_steps = lower(action_max_steps(root), p.max_steps);
-    opts.max_time = lower(action_max_time(root), p.max_time);
-    opts.max_memory = lower(action_max_memory(root), p.max_memory);
+    const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+    opts.max_steps = lower(caps.steps, p.max_steps);
+    opts.max_time = lower(caps.time, p.max_time);
+    opts.max_memory = lower(caps.memory, p.max_memory);
   } else {
     opts.max_steps = p.max_steps;
     opts.max_time = p.max_time;
