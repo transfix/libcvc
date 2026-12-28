@@ -9199,16 +9199,15 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
   each process it starts ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.7, SH17e): a
   token that opens no file, socket or other process, a job that holds one process and no
-  clipboard, and no code made at run time; an application whose process plays media
-  (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
-  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
-  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
-  Landlock refuses it every file. The shell checks that before the application's first byte
-  reaches the process, so entries there have no badge; a process that fails the check stops the
-  application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
-  application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  clipboard, no code made at run time and no win32k system calls, for a process that plays media
+  (`ari-sandbox-media`) as for any other. On Linux (x86-64 and aarch64) a seccomp filter lets it
+  read and write what it was given, allocate memory it cannot run, make threads and signal itself,
+  and nothing more; it starts in namespaces of its own with an empty root where the kernel makes
+  them, and otherwise Landlock refuses it every file. The shell checks that before the application's
+  first byte reaches the process, so entries there have no badge; a process that fails the check
+  stops the application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use
+  the application's memory cap beyond what it used as it started; past that it stops, *killed: out
+  of memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
@@ -9228,7 +9227,7 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   that would run not isolated setting)*). It is refused before its process starts where this shell
   starts none (*this shell starts no process of its own for it*) or the platform confines none
   (*this platform does not confine the processes the shell starts*), and at its process's `Hello`
-  where that process is not confined (*its process is not confined (ari-sandbox-media)*): either
+  where that process is not confined (*its process is not confined (ari-sandbox)*): either
   way before any of it runs. It is read when a document opens; one already running keeps running.
   With `own` 0 a document runs in the shell's process unbadged, as chosen, and is not refused.
 

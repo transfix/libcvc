@@ -1333,10 +1333,10 @@ TEST_F(OwnProcessShell, ADocumentIsRefusedWhenTheShellStartsNoProcessForIt) {
 }
 
 // SH17e-6: the platform confines its processes, so the document's process is started, but the one
-// that answers is not confined (as ari-sandbox-media is on Windows; here confine is off): in a slot
-// that refuses such documents it is closed at its Hello and the document refused, naming its
-// binary, before any of it runs. The shell applies none of its process's state, and shows none of
-// its windows, before the refusal (coordinator 2026-12-19): nothing of it reached the tree.
+// that answers is not confined (here confine is off): in a slot that refuses such documents it is
+// closed at its Hello and the document refused, naming its binary, before any of it runs. The
+// shell applies none of its process's state, and shows none of its windows, before the refusal
+// (coordinator 2026-12-19): nothing of it reached the tree.
 TEST_F(OwnProcessShell, AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused) {
   ca::SandboxOptions o = test_options();
   o.platform_confines = true;

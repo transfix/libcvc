@@ -10497,9 +10497,9 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
                             slot.process ? slot.process->reason() : std::string("it stopped"));
-    // SH17e-6 it answered, but the OS does not confine it (ari-sandbox-media without its win32k
-    // lockdown; a shell that starts its processes unconfined): in a slot that refuses documents
-    // that would run not isolated, it is closed and the document refused, before any of it runs.
+    // SH17e-6 it answered, but the OS does not confine it (a shell that starts its processes
+    // unconfined): in a slot that refuses documents that would run not isolated, it is closed and
+    // the document refused, before any of it runs.
     if (slot.refuse_unconfined && slot.process && !slot.process->confined()) {
       const std::string binary = slot.process->binary().stem().string();
       slot.process->close();
