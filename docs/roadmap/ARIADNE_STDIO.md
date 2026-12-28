@@ -411,7 +411,8 @@ Each was found by reading only; none has been run.
     ESC, BEL and the C1 controls.
   - Under `ari run`, `print` writes to the same `std::cout` as the full-screen UI.
   - The SH12 sandbox leaves `print` in place, so a `remote:` document running in process can do
-    it. That is the default: `processes.own` is off.
+    it. That is the default where the platform can't confine a process; where it can,
+    `processes.own` defaults to `confined` (#2019), and the document runs in its own.
 - What it gives an attacker:
   - corrupting the screen;
   - terminal title changes;
@@ -1084,7 +1085,8 @@ document. They still can't be granted by name alone.
     - Taking a line back stops the document's programs. A publisher's row keeps its lines until
       the user edits the row.
 - **Where the program runs: always in the shell,** never in the sandbox.
-  - **In process** (`processes.own` off, the default), the verb is bound with the principal's
+  - **In process** (`processes.own` off, or its default where the platform can't confine a
+    process), the verb is bound with the principal's
     lines, as SH12 binds the network verbs to the principal's origin.
   - **Out of process** (SH17), the sandbox child does nothing new: `proc-run` is one more host
     verb bound to SH17's call stub (ARIADNE_SHELL_SH17.md 4.5, part 2).
