@@ -2903,7 +2903,8 @@ scene:
   `AppRuntime` with no `SceneAdapter` (`ari`, `ari test`, pycvc's headless `AriApp`, `arix`)
   builds the world from the scene alone and steps it on the clock in `drain()`, on real time; a
   paused clock with step requests, or lockstep, makes that deterministic. Nothing is drawn, and a
-  scene with no world still loads with "scene ignored". The same document reaches the same world
+  scene with no world still loads with "scene ignored" (unless `requires:` lists `gl.scene` as
+  optional, §5.7). The same document reaches the same world
   state drawn or not, bit for bit (`cvcgl_ariadne_physics`). A geometry node's body, a
   `generated_world` node's and a data node's run headless; another custom node's needs a
   renderer. `AppRuntime::scene_world()` is the world it runs.
@@ -4615,6 +4616,7 @@ entry's warning already says so. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
   | `image.badge` | `badge:` on `image:` and `video:` shows a label over the picture, dimmed under it, or on the line under it in a terminal (§5.11) |
@@ -5302,7 +5304,9 @@ has loaded, or when it failed, nothing is drawn behind the content.
     40%, and the text is drawn in the terminal's own foreground unless the document coloured it.
     So text stays readable on any picture. Pixel protocols can't put text over pixels (Kitty's
     pictures are themselves cells, and Sixel and iTerm draw over the cells), so `behind` is
-    half-blocks whatever `--graphics` says.
+    half-blocks whatever `--graphics` says. A canvas's `background:` is not a container's: it is
+    the bottom of the canvas's own picture (§5.33), in pixels where the terminal has them, and its
+    texts' cells are left out of the picture.
   - **`banner`** draws the picture as a row `banner_rows` tall above the content instead, at full
     strength, and in Kitty, Sixel or iTerm pixels where the terminal has them (from the second
     frame, once the row's width is known).
@@ -5744,8 +5748,9 @@ own command line's argument (§5.6, *A mounted document's own command line*): a 
 mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
-`AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
-`net` in `requires:`.
+`AriRuntime.enable_net_allow([...])` in Python). A relay's server document is no different:
+`arisrv --doc server.ari --net-allow https://cvcpkg.org` (arisrvx too) turns it on for that
+document only. A document that loads from the network lists `net` in `requires:`.
 
 **cvcpkg packages.** For a `cvcpkg://` source the host:
 1. asks the registry (`CVCPKG_URL`, else `https://cvcpkg.org`) for the package's newest
@@ -7936,19 +7941,41 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
 - **Applications.** With `saved:`, each application its `mounts:` open has a record, found again by
   its principal and its document (never by its id, so another document opened under the same id
   gets nothing): its answers to what it asked for while *Remember* is ticked (the asking dialog's
-  and *Permissions...*'s), its budget (`<entry>.budget.*`, 4.11 of the shell's design), and the
-  values its settings pages bind or edit. They go back as it opens: its answers before they are
-  read, so it opens holding what was allowed; its budget before it is applied; its values over its
-  `state:` seeds and before its `init:`. A closed application's record is kept.
+  and *Permissions...*'s), its budget (`<entry>.budget.*`, 4.11 of the shell's design), the
+  values its settings pages bind or edit, and the leaves under its own `saved:` keys. They go back
+  as it opens: its answers before they are read, so it opens holding what was allowed; its budget
+  before it is applied; its values and its own keys' leaves over its `state:` seeds and before its
+  `init:`. A closed application's record is kept.
+- **An application's own keys.** An application keeps something small for its user (its
+  favorites, its last view) the way a document does, with a `saved:` of its own, relative to its
+  scope. Run on its own, they are its file's leaves; opened in the shell, or in any document that
+  mounts it, they are kept in its record in that document's file, and only there: the outer
+  document's own leaves never hold them, and they go back only under the keys the application's
+  `saved:` names as it opens. They are kept up to 256 KB an application, keys and values
+  together (past it, what it kept last stays, and the feed says so once), so no application can
+  stop the shell keeping its own settings. `(has? "saved.mounted")` says whether they will last:
+
+  ```yaml
+  saved: [favorites]
+  init: |
+    (if (has? "saved.mounted") #f
+        (state-set "note" "Favorites last until you close the app."))
+  ```
+
+  A `load:` module's `saved:` warns and is ignored: what it shows is its document's to keep.
 
 `ariadne_saved_settings_test` checks the format and what it refuses to read back, the owner-only
 file replaced whole, a file others can write refused (POSIX modes, a Windows access-list entry for
 Everyone) and not written over, the settings surviving a restart (back before `init:`, over a
 seed, a `--set` winning), a drain writing what changed, nothing kept without `saved:`, an
 application's record (answers, budget, values) coming back as it opens and not for another
-document at the same id, two apps keeping apart, the real `shell.ari`, and the flags.
-`ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a reload:
-two node processes on one `--localstorage-file`.
+document at the same id, an application's own `saved:` keys kept in its record (back over its
+seeds and before its `init:`, only under its keys, none for another document at its id, none in the
+outer document's leaves, `saved.mounted`), two apps keeping apart, the real `shell.ari`, and the
+flags. `ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a
+reload, an application's own keys too: two node processes on one `--localstorage-file`.
+`ari_run_saved_mounted` runs `ari run --settings-dir` twice on a document alone and twice mounted
+(`src/ari/tests/saved_mounted_test.sh`).
 
 ### 5.32 Dialogs: `modal:` windows, message boxes and file dialogs
 
@@ -8135,8 +8162,13 @@ to `at`. An application in a sandbox gets at most 2000 writes a frame through th
 
 **Speed.** The canvas reads again only the shapes that were written since the last frame, and
 builds again only those whose drawing changed: a shape whose `translate` alone changed is moved,
-not built again. Without a canvas of its own a backend draws the text form: the label, its size
-and count, and a line for each shape with a `tip` or a text, which picks that shape.
+not built again. A terminal (FTXUI, tvision's windows, `ari.html`) draws it as a picture,
+rasterized again only when what it shows changed: half-blocks, two pixels a cell, or the
+terminal's own pixels with kitty, Sixel or iTerm. Its texts are cells, in their styles, each line
+on the row it is hit on; a column is 8 canvas px and a row as many as keep a px square (16 on a
+cell twice as tall as wide). A press is hit at its cell's middle. Without colour, or with
+`terminal: text`, a backend draws the text form: the label, its size and count, and a line for
+each shape with a `tip` or a text, which picks that shape.
 
 ## 6. Composition: include / import / load
 
@@ -8392,7 +8424,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
   then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
-  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  drawn (its world still runs), but for a module that lists `gl.scene` as optional on a host
+  with no scene at all, whose optional entry's warning says so already. A `load:` under
+  `repeat:` has a scene per instance, each at its
   instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
   instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
@@ -8968,10 +9002,14 @@ false:
 (app-open URI [OPTS])  open URI as the shell's own application, beside this one: an entry in the
                        first mounts: slot of the nearest document around it that has one, with
                        requested_by (this application's name) and from (OPTS's "from", text).
-                       {opened kind error}: kind is ari, aria or other (the media type, then the
-                       extension); for other, or an error, nothing opens. Taken only within a
-                       second of this application's own input (a click, a key, a link in its
-                       window), counted to the call; otherwise {opened #f, error "dropped: ..."}
+                       {opened kind error front}: kind is ari, aria or other (the media type, then
+                       the extension); for other, or an error, nothing opens. An entry of that
+                       slot already open on URI is the answer: while it runs it comes to the
+                       front, as its Bring to front does. front is #t when its windows were
+                       raised; #f for a new entry, or with error "not raised: ..." when none was.
+                       Taken only within a second of this application's own input (a click, a
+                       key, a link in its window), counted to the call; otherwise {opened #f,
+                       front #f, error "dropped: ..."}
 (app-info URI)         a document's meta:, fetched and read without running any of it: {ok kind
                        name description icons origin pinned publisher signature size error}
 ```
@@ -8979,6 +9017,15 @@ false:
 A URI that is not a link must be one the requester may read itself (a `file:` one's directory, a
 `remote:` one nothing local); a relative one resolves against its own document. A document with
 no slot gets a `RuntimeError` from its own `(app-open)` (`app-info` needs none).
+
+An application brought to the front by `(app-open)` gets the focus and has its open windows
+raised, as *Bring to front* in its menu does. While a sheet or prompt is showing (the opening
+sheet, an ask, a dialog or a modal window), its windows are raised behind it, and the focus stays
+where it was. arigl (ImGui) and `ari` (FTXUI) can do that; in tvision nothing is raised behind a
+sheet, and the answer has `front #f` and an `error` saying so. Every window of it closed is
+`front #f` too. So a "go there" button can use one call whether the other application is open or
+not, and show its own directions when `front` is false. An older libcvc's answer has no `front`,
+so a document that reads it with `get-attr` should allow for it being missing.
 
 **Opening documents from files and the network** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md)
 4.12, 4.13, SH14). A slot with `opening:` opens a document whose principal is `file:` or
@@ -9042,7 +9089,11 @@ processes.max    the most such processes at once (16); past it, a document is re
   each write the shell makes there. What the process writes comes back through the shell's write
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
-  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`) and, while its world runs, on one of the
+  world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
+  `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
+  delegation, a flag or a comment, a value
   of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
   hole only when `access.settings` grants the setting read-write. A refused write is counted and
   posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
@@ -9435,6 +9486,8 @@ planted link's writability, which `wire_holes` set from the mode.
 channels:
   - telemetry                      # bare name — private to this document
   - { channel: alerts, global: true }   # reachable app-root as /alerts
+  - { channel: jobs, capacity: 256, full: wait }    # a writer waits for room (§8.3)
+  - { channel: frames, capacity: 4MiB, full: drop } # bytes; the oldest stay, the newest drop
 lint:
   channels: strict                 # strict | warn | off  (default: strict when a channels: block is present)
   quiet: false
@@ -9460,6 +9513,37 @@ Both key off `lint.channels`:
 > not its `shared` flag (`shared` is documentation/intent for what a mount *may* be
 > granted; `global` is what actually lives at app-root). The reference host and
 > `AriRuntime` both key on `global`.
+
+### 8.3 Capacity, full policy and end
+
+A channel holds what is sent to it until a receiver takes it. Without a policy it holds 1024
+messages and drops a message past that, as it always has, and keeps no other state. A
+`channels:` entry with `capacity:` or `full:` gives it a policy
+([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
+
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
+  one message, so a large one still passes, alone.
+- `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
+  `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
+  until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
+- `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
+  drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
+  code and reason after any other code. A close wakes every program waiting on the channel, in
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload or an
+  unload of the document opens its channels again.
+- `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
+  the end.
+
+A document's policies are declared when it loads, to the scheduler that keeps its channels, the
+one of the document's group (a `global:` channel's, the app root's). So a channel its programs
+only receive on, or that only the host posts to, holds its policy from the load. Only a program's
+send is refused or made to wait. A host's
+post, or a send from another execution group, can't wait, so on a full channel it is dropped and
+counted. A document whose channels have a policy or an end can't be moved to another process
+yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
 
 ---
 
@@ -10903,10 +10987,12 @@ relay:
   token: env:OPS_ROOM_TOKEN           # env:NAME, file:PATH, or credential:NAME / oidc:NAME
   ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
   subscribe: [cyprov]                 # the published namespaces to mirror
+  optional: true                      # runs without the relay too (default false)
+  entities: true                      # draws the room's vehicles (default false)
 ```
 
 - **With a token** (`env:NAME`, `file:PATH`), the host joins at the document's load, before its
-  `init:` runs, and the load fails if it can't. `--relay URL`, `--relay-room NAME` and
+  `init:` runs, and the load fails if it can't (unless the block is optional, below). `--relay URL`, `--relay-room NAME` and
   `--relay-ca FILE` set those over the block (whose `subscribe:` stays); with `--relay` the token
   is `CVC_ARIADNE_ROOM_TOKEN`, never the command line.
 - **With a credential** (`credential:NAME`, or `oidc:NAME` for the credential an
@@ -10923,11 +11009,65 @@ relay:
     OIDC sign-in does with its refresh token.
   - Meanwhile `room-call` answers `unavailable`.
   - The host keeps its participant id, so its bound writes are its own again.
+- **Optional relays** (transfix/libcvc#2031). A document that uses its relay for some things and
+  works without it says `optional: true`, and runs either way:
+  - With no URL (the block names none and the host was given no `--relay`), the host warns
+    once, `relay: no URL given: running without a relay`, and `relay.status` is `none`.
+  - With a relay that can't be joined at the load (nothing answers, or it turns the host away),
+    the host warns (`relay: could not reach grpc://127.0.0.1:9: running without a relay; dialing
+    again`), `relay.status` says why (`unreachable: could not reach grpc://127.0.0.1:9`), and the
+    relay is dialed again after 1 s, then twice as long each time up to 30 s, until it joins.
+  - Meanwhile `room-call`, `room-run` and the stream verbs raise `unavailable`, as after a lost
+    relay.
+  - Without `optional:`, a block that names no URL and a relay that can't be joined fail the
+    load, as before: that is right for a document that can do nothing without its relay.
+
+  ```yaml
+  relay: { room: standup, optional: true }
+  root:
+    - text: '(str-concat "relay: " (str (state-get "relay.status")))'
+  ```
 - **Where it stands.** The session writes `relay.status` (`joined`, `dialing`, `waiting for
-  credential NAME (…)`, `lost; dialing again (…)`) and `relay.joins` (1, then 2 after a
-  reconnect, …) under the document's root, for a status line or a test to wait on.
+  credential NAME (…)`, `lost; dialing again (…)`, and an optional block's `none` or
+  `unreachable: …`) and `relay.joins` (1, then 2 after a reconnect, …) under the document's
+  root, for a status line or a test to wait on. It is written at the load, before `init:` runs,
+  so a document's first tick never takes a join under way for no relay: `init:` sees `joined`
+  (a token's join, made at the load), `dialing` (a credential's, or any in a browser page: a
+  relay is coming), `none` or `unreachable: …` (ARIADNE_SPEC.md §8.6, `relay:`, says what each
+  means).
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **The room's entities** (`entities: true`). A host that draws a 3D view (`arigl` in a window,
+  its offscreen `snapshot` and `test`, and `arigl-web`) draws the vehicles the relay's own
+  document runs (`arisrv --doc` with a `world:`, ARIADNE_WORLDS.md section 18.4), moving as the
+  relay drives them, without joining the room: the host is in no one's roster and has no avatar.
+  - The session marks itself a watcher of the room (its participant's `watch.entities` leaf), and
+    the relay sends it every entity's pose on the pose stream, the same stream a conference
+    client gets. It writes the leaf again on every join, so a reconnect or a relay that restarted
+    sends them again; while the link is down the vehicles are not drawn.
+  - Each is drawn as a conference client draws it: the model its look names, from this host's
+    own copy, or a box in its colour when the host has no copy. A vehicle is the node
+    `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
+    `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
+    main view only.
+  - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
+    the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
+    not). There is no area of interest for a watcher yet.
+  - Nothing is drawn beside `arigl`'s conference mode (the block is not joined there; the
+    conference draws the room), nor while a world link (`relay-open ... world: #t`) is up, which
+    draws the same vehicles in its own view; the block's view comes back when the link closes.
+    A link to the block's own room shares its replica of the room, which goes as the link closes:
+    the block's session then dials its relay again for the room (`relay: dialing again for room
+    <room>'s tree ...`), and the vehicles return after the new join.
+  - A host that draws no 3D view (`ari`, `arix`, `arigl` in a terminal) says once
+    `relay: entities: this host draws no entities` and joins as before. Only the document's own
+    block draws them: a mounted application's block with `entities:` joins and says
+    `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
+    `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
+  - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
+  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
+    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
+    cannot single them out.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -10943,8 +11083,9 @@ relay:
     `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
     whose origin its principal's network does not reach (a `net.origin` grant names it).
   - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
-    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
-    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay`
+    (written before its `init:`; `none` for an optional block with no URL; `not joined` once it
+    closes); its programs' `room-call` goes through its connection, with progress
     in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
     host's. An application with no `relay:` block calls through the document's relay, as before.
   - A shared connection that is joined and does not mirror a namespace an application asks for
@@ -11368,8 +11509,11 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
     has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
     One link holds the user at a time, and never a call's link.
-  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
-    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+  - **Joining.** arigl first asks the relay's port off the frame's thread, while the user walks
+    locally and the link's `state` is `connecting`; a relay that does not answer within 8 s ends
+    the link, with why, and no frame waits for it. Then the user leaves the local holon, and
+    arigl joins the room as them (`name`, else `CVC_ARIADNE_NAME`, else `guest`), as its
+    conference mode would. The relay places them at one
     of its spawns, or where they stood when the relay runs the same document (the room's
     `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
     link's `state` is `joined` once the relay has placed them.
@@ -11378,7 +11522,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
-    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
   - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
     under the room's (paused, so they hold still).
@@ -11535,6 +11679,20 @@ In an Ariadne document's action lane, the network verbs are (from
   `url-decode` core builtins if you need them directly. `auth`, `capture_auth` and credential
   values (`(dict "credential" NAME)` in a form or headers dict) use the host's credentials
   (§10.3).
+- **`max_bytes`** (an int of 1 or more) caps the reply's body, for a document that wants a small
+  file from a server it doesn't know (a `.well-known` JSON):
+  - A body longer than it fails the reply: `ok` is `#f`, `error` says the body is longer than
+    `max_bytes`, `status` and the headers are as they came, and `body` is empty.
+  - The host stops reading there and drops the connection. A `Content-Length` past it is
+    refused before any of the body is read.
+  - The count is of the body as the document gets it. Natively the host asks for gzip and
+    deflate and decodes them, as a browser does, where its libcurl has zlib (one without asks
+    for no encoding and passes a body through as it came), so a small compressed reply that
+    inflates past the cap is refused too.
+  - In the browser the host stops reading the fetch's stream at the cap; what had come in stays
+    the browser's.
+  - It is never above the host's own cap of 64 MiB, which holds without it. `http-upload` takes
+    it for its reply.
 - The reply is a dict with every key present:
 
   | key | what |
@@ -11616,7 +11774,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 | flag | what |
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
-| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
+| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`); `https://*` allows any https origin at public addresses only (below); a socket's is `tcp://host:port` or `tcps://host:port`, or the wildcard `tcp://*` or `tcps://*` (§10.10) |
 | `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
@@ -11805,7 +11963,32 @@ user-links allowlist                                 # the links a user types ke
 media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
-Every origin a `credential` line names must also be allowed. A link the user types for the
+Every origin a `credential` line names must also be allowed.
+
+**Any public https server: `allow https://*`.** A document that reads a well-known file from any
+server of a kind (`https://<host>/.well-known/<name>`, the host from a public list or from the
+user) can't name each origin in advance. `allow https://*` (or `--net-allow 'https://*'`, or a
+grant) lets the http verbs and `fetch` request any https URL, but only from **public**
+addresses:
+- **The check is on each address** the URL's host resolves to, made as the host connects there,
+  for the first request and for each redirect hop. A public name that resolves to a loopback,
+  private, link-local, shared (CGNAT) or cloud-metadata address is refused (`ok` `#f`), and the
+  `error` names the line that would reach it.
+- **A line naming an origin keeps its own reach:** `allow https://hub.lan` reaches whatever
+  hub.lan resolves to, as before. A private address is reached through the wildcard never, but
+  through a line naming it, as `allow https://192.168.1.5:8443`.
+- **Not for credentials:** a `credential` line can't name `https://*`, and a request with `auth`
+  or `capture_auth` needs its origin's own line, so a host's token never goes where only the
+  wildcard reaches.
+- **Not for everything else:** WebSockets, `open-url`, the shell's links and a relay need their
+  origins' own lines.
+- **Only for https:** there is no `http://*`.
+- **The transport checks it,** as libcurl does natively, going direct, past any proxy. A
+  transport that can't check addresses gets no such request.
+- **In a browser,** whose page can't see the addresses, `https://*` admits nothing, and the host
+  says so on the page's console.
+
+A link the user types for the
 shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
@@ -12516,6 +12699,66 @@ the cipher natively and, as a page would, in a wasm build under node. The ctests
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
 ---
+
+### 10.10 TCP and TLS sockets: the `net-*` verbs
+
+The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
+(`tcps://host:port`), to a server that speaks a line or binary protocol with no HTTP in front of
+it: an NMDC hub, IRC, a mail server for a test. They run on a connection engine of the host's own
+(ARIADNE_NET_ENGINE.md N4), made the first time a program connects, with one I/O thread of its
+own, so a program only queues and takes. Native hosts have them; a browser has no sockets, so
+`(has? "net-connect")` is false there.
+
+| verb | what |
+|---|---|
+| `(net-connect URL [OPTS])` | a handle (`"tcp:3"`) at once; it connects in the background, and its first event says how |
+| `(net-poll H [MAX])` | a list of the events in, at most `MAX` (all by default); never waits |
+| `(net-recv H [SECONDS])`, `net-recv-async` | the events in, waiting up to `SECONDS` (30) for one; an empty list when none came |
+| `(net-send H DATA)` | queue `DATA`, bytes or a string (as UTF-8), to go out; `#t`. Sends before `connected` go out once it is. An error once `H` is closed |
+| `(net-set-framing H FRAMING)` | `H`'s framing from the next byte not yet split; `#t` |
+| `(net-close H [FLUSH])` | close `H` (what is queued goes out first unless `FLUSH` is `#f`) and forget it; `#t` if it was open, never an error |
+| `(net-status H)` | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or `nil` for a handle not there; `state` is `connecting`, `open` or `closed` |
+| `(net-open? H)` | whether `H` is connected and not closed |
+
+- An event is a dict:
+  - `{type "connected" info}`, where `info` is `{peer local tls_version tls_cipher tls_sni
+    tls_peer_sha256 tls_peer_keyprint}`;
+  - `{type "frames" data}`, `data` a list of bytes, one a frame;
+  - `{type "closed" reason message}`, the last. `reason` is one of the engine's:
+    `peer_closed`, `program`, `error`, `frame_too_long`, `resolve_failed`, `connect_failed`,
+    `connect_timeout`, `tls_handshake`, `tls_verify`, `pin_mismatch`, `address_refused`, ... and
+    `unread` when more than 16 MiB came that the program did not take.
+- `OPTS`:
+  - `framing`: `"raw"` (each read as it comes, the default), `(dict "delimiter" "|")` (frames
+    end at that byte, which they keep; NMDC's), or `(dict "length" 2)` (a 1-, 2- or 4-byte
+    big-endian length before each frame). The host splits the frames, so a program never joins
+    reads;
+  - `max_frame`: a longer frame closes the socket (`frame_too_long`); 65536 by default, at most
+    16 MiB;
+  - `timeout`: seconds to resolve and connect (10);
+  - `tls`, for `tcps://` only: `(dict "sni" NAME "pin" KEYPRINT "verify" V "ca" PATH)`.
+    `verify` is `"system"` (the default: the system's roots, and the host's name),
+    `"ca_file"` (the roots in `ca`, a file the document may read; `ca` alone means it) or
+    `"none"`. `pin` is a keyprint, `SHA256/` and 52 base32 digits (ADC's KEYP): the server's
+    certificate must have it, as well as passing `verify`. So `(dict "verify" "none" "pin" KP)`
+    trusts a self-signed server by its keyprint. Another key in `tls` is an error.
+- `H` is a handle string, so a program can keep it in state. An app has at most 64 open; a
+  socket's handle stays until `net-close`, even once it has closed.
+- **The policy.** A socket's origin needs its own `allow` line, or its scheme's wildcard
+  (`allow tcp://*`, `allow tcps://*`), and then each address its host resolves to is checked
+  before the host connects there:
+  - a wildcard, or a line naming a host, reaches public addresses only;
+  - a loopback, private, link-local, shared (CGNAT) or cloud-metadata address is reached only by
+    a line naming that very address and port: `allow tcp://192.168.1.5:411`, `allow
+    tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
+    private.
+
+  A line that names a host never reaches a private address, whatever the name resolves to, so a
+  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
+  So a name can't lead a socket somewhere its line didn't say. A refused address closes the
+  socket with `address_refused`, and its message names the line that would allow it.
+- Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
+  `verbs:`), and its principal's network allowing the origin.
 
 ## 11. Caveats — what is not yet wired
 

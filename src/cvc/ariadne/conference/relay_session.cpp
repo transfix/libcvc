@@ -9,10 +9,11 @@
 #include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
-#include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
+#include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path, room_watch
 #include <cvc/ariadne/conference/room_media.h>
 #include <cvc/ariadne/conference/room_net.h> // read_participant_device_key: a stream's peer
 #include <cvc/ariadne/conference/room_streams.h>
+#include <cvc/ariadne/holon_sync.h>     // entity_playout, apply_pose_snapshot: the room's entities
 #include <cvc/ariadne/host_cli.h>       // HostOptions: a host's --relay flags
 #include <cvc/ariadne/loader.h>         // register_ari_block, LoadResult
 #include <cvc/ariadne/net_host.h>       // net_host_access: the host's credentials
@@ -174,12 +175,22 @@ std::string relay_join_from_block(const Value &block, const std::string &doc_pat
     for (const Value::Entry &e : block.entries) {
       const std::string &k = e.first;
       if (k != "url" && k != "room" && k != "token" && k != "password" && k != "ca" &&
-          k != "subscribe")
+          k != "subscribe" && k != "optional" && k != "entities")
         return "relay: unknown key '" + k +
-               "' (it takes url, room, token, password, ca, subscribe)";
+               "' (it takes url, room, token, password, ca, subscribe, optional, entities)";
     }
     if (block.find("token") && block.find("password"))
       return "relay: token: and password: are two ways to say who may join; give one";
+    if (const Value *v = block.find("optional")) {
+      if (v->as_bool(false) != v->as_bool(true))
+        return "relay: optional: is true or false";
+      out.optional = v->as_bool();
+    }
+    if (const Value *v = block.find("entities")) {
+      if (v->as_bool(false) != v->as_bool(true))
+        return "relay: entities: is true or false";
+      out.entities = v->as_bool();
+    }
     if (const Value *v = block.find("url"))
       out.url = v->as_string();
     if (const Value *v = block.find("room"); v && !v->as_string().empty())
@@ -205,9 +216,10 @@ std::string relay_join_from_block(const Value &block, const std::string &doc_pat
             out.subscribe.push_back(i.as_string());
     }
   } else {
-    return "relay: is a URL, or a map of url, room, token, ca and subscribe";
+    return "relay: is a URL, or a map of url, room, token, password, ca, subscribe, optional and "
+           "entities";
   }
-  if (out.url.empty())
+  if (out.url.empty() && !out.optional)
     return "relay: names no url";
   return std::string();
 }
@@ -342,6 +354,7 @@ struct relay_session::impl {
   };
   std::vector<scope_use> uses;
   bool resubscribe = false; // a namespace added once joined: dial again for its snapshot
+  std::string refetch;      // refetch_room(): its room's tree was dropped here; why
   bool own_writes = false;  // own_writes_only(): it sends only its participant's subtree
   bool own_room = false;    // own_room_only(): it takes only its room's subtree and subscriptions
   // The shard first: a link (whose transport's destructor stops its reader) goes before it.
@@ -366,6 +379,30 @@ struct relay_session::impl {
   std::shared_ptr<media_holder> media_box = std::make_shared<media_holder>();
   const link *media_on = nullptr; // the link its sends go through (the frame's)
 
+  // The room's entities (play_entities). Each link's transport hands the relay's pose snapshots
+  // to the box on its reader thread, which keeps them only once the host asked (on); the frames
+  // swap them out, decode them in order and play the entities out. The box is shared with the
+  // sinks, as media_box is, so a link's reader never outlives what it writes to.
+  struct pose_box {
+    std::mutex mu;
+    bool on = false;
+    std::vector<cvc::pose_snapshot> inbox;
+  };
+  // Snapshots held for frames that have not come (a stalled frame thread): past it the oldest is
+  // dropped, which leaves the stream out of step until the relay's next keyframe.
+  static constexpr std::size_t kPoseInboxMax = 256;
+  std::shared_ptr<pose_box> poses = std::make_shared<pose_box>();
+  // play_entities() was called.
+  bool watching = false;
+  // The live link's stream: a new link is a new stream, which starts with a keyframe.
+  pose_stream_decoder pose_decoder;
+  // The entities played out, while joined and watching.
+  std::unique_ptr<entity_playout> playout;
+  // This join's watch leaf is written (once the room's tree came), and when the tree is looked at
+  // next for it.
+  bool watch_written = false;
+  std::chrono::steady_clock::time_point next_watch{};
+
   std::chrono::steady_clock::time_point next_clock{}; // when the relay's time is read next
   std::chrono::steady_clock::time_point next_reap{};  // when a silent link is looked for next
 
@@ -388,8 +425,9 @@ struct relay_session::impl {
   std::uint64_t joins = 0;
   std::chrono::steady_clock::time_point next_try;
   std::chrono::seconds wait{1};
-  std::string why;      // the last attempt's failure
-  bool once = false;    // set_once: one connection, never dialed again
+  std::string why;       // the last attempt's failure
+  std::string unreached; // an optional join's (relay_join::optional) last failure, until it joins
+  bool once = false;     // set_once: one connection, never dialed again
   std::string refusal;  // what the relay said as it closed or refused the last link (dial_mu)
   std::string rejected; // the token the relay last refused (its credential is renewed first)
 
@@ -512,6 +550,18 @@ struct relay_session::impl {
     return std::string();
   }
 
+  // Why a dial of `url` failed, as a join says it after "relay: ".
+  static std::string failed(outcome o, const std::string &url, const std::string &w) {
+    return o == outcome::unreachable ? "could not reach " + url : url + " " + said(o, w);
+  }
+
+  // An optional join that has not been made yet, dialed again from the frames: relay.status
+  // says why it was not ("unreachable: could not reach grpc://..."), between the dials and
+  // during them.
+  bool unjoined() const {
+    return !unreached.empty() && (now == phase::backoff || now == phase::dialing);
+  }
+
   // Where a link's transport hands the relay's stream frames: the session's stream client.
   cvc::state_transport::stream_frame_fn stream_sink() const {
     std::weak_ptr<room_stream_client> w = streams;
@@ -543,6 +593,73 @@ struct relay_session::impl {
       if (e && e->open(plain))
         c->on_frame(plain);
     };
+  }
+
+  // Where a link's transport hands the relay's pose snapshots: the box, once the host watches the
+  // room's entities (play_entities). On the transport's reader thread.
+  cvc::state_transport::pose_snapshot_fn pose_sink() const {
+    return [box = poses](const cvc::pose_snapshot &snap) {
+      std::lock_guard<std::mutex> lk(box->mu);
+      if (!box->on)
+        return;
+      if (box->inbox.size() >= kPoseInboxMax)
+        box->inbox.erase(box->inbox.begin());
+      box->inbox.push_back(snap);
+    };
+  }
+
+  // The snapshots taken so far, and a fresh stream: the link they came over is gone, so the next
+  // one's starts again with a keyframe. After the link has stopped, so no reader adds one late.
+  void forget_poses() {
+    {
+      std::lock_guard<std::mutex> lk(poses->mu);
+      poses->inbox.clear();
+    }
+    pose_decoder = pose_stream_decoder();
+  }
+
+  // The playout at the room's rate (room_holon_config: the relay's clock section, or 120 Hz while
+  // the room's tree has none). Joined and watching only.
+  void make_playout() {
+    if (watching && now == phase::joined && !playout)
+      playout = std::make_unique<entity_playout>(room_holon_config(app, join.room));
+  }
+
+  // Each frame while joined and watching: the watch leaf, so the relay sends this link the room's
+  // entities, then the snapshots since the last frame, in order, played out.
+  void step_entities(std::chrono::steady_clock::time_point t) {
+    if (!watching)
+      return;
+    // The leaf once this link has brought the room's tree (the relay's snapshot of it may replace
+    // what was written before), whatever the tree holds: a relay that restarted, or removed this
+    // participant's node while the link was down, sends nothing to a pid it does not know
+    // watches, and set_replicated sends even a value the tree has already. Then, once a second,
+    // again whenever the tree has lost it (the relay removed the node).
+    const std::string room_path = "conf.rooms." + join.room;
+    if (!watch_written || t >= next_watch) {
+      next_watch = t + std::chrono::seconds(1);
+      if (app.root().findDescendant(room_path)) {
+        cvc::state *leaf = app.root().findDescendant(room_participant_path(join.room, pid) +
+                                                     cvc::state::SEPARATOR + "watch" +
+                                                     cvc::state::SEPARATOR + "entities");
+        if (!watch_written || !leaf || leaf->value() != "1")
+          room_watch(app, join.room, pid, true);
+        watch_written = true;
+      }
+    }
+    make_playout();
+    // A relay that runs its world at another rate: a holon cannot change its quantum in place, so
+    // the playout is built again at it (arigl's ConferenceSession does the same).
+    if (!on_room_clock(playout->playout(), app, join.room))
+      playout = std::make_unique<entity_playout>(room_holon_config(app, join.room));
+    std::vector<cvc::pose_snapshot> snaps;
+    {
+      std::lock_guard<std::mutex> lk(poses->mu);
+      snaps.swap(poses->inbox);
+    }
+    for (const cvc::pose_snapshot &snap : snaps)
+      apply_pose_snapshot(*playout, pose_decoder, snap);
+    playout->pump(app, join.room, -1.0);
   }
 
   // A call's link, joined: its e2ee made once (or why not, said once), then stepped each frame.
@@ -666,6 +783,7 @@ struct relay_session::impl {
       l->grpc->register_shard(shard.get());
       l->grpc->set_on_stream_frame(stream_sink());
       l->grpc->set_on_media(media_sink());
+      l->grpc->set_on_pose_snapshot(pose_sink());
       l->tp = l->grpc.get();
       ok = l->grpc->connect_to_peer(address, timeout);
     }
@@ -679,6 +797,7 @@ struct relay_session::impl {
       l->ws->register_shard(shard.get());
       l->ws->set_on_stream_frame(stream_sink());
       l->ws->set_on_media(media_sink());
+      l->ws->set_on_pose_snapshot(pose_sink());
       l->tp = l->ws.get();
       ok = l->ws->connect_to_peer(join.url, timeout);
     }
@@ -738,7 +857,13 @@ struct relay_session::impl {
     wait = std::chrono::seconds(1);
     rejected.clear();
     why.clear();
+    unreached.clear();
     ++joins;
+    // Watching: the leaf goes out again once this link brings the room's tree (step_entities),
+    // and the entities play out afresh from the relay's first keyframe to it. The snapshots this
+    // link has brought already are kept: they are its stream's start.
+    watch_written = false;
+    make_playout();
   }
 
   // room-call's client for the document (app_wide) and for each application this session serves.
@@ -762,11 +887,15 @@ struct relay_session::impl {
     if (const std::shared_ptr<room_media_client> m = media_client()) // ... and the media's
       m->detach();
     media_on = nullptr;
+    // The entities go with the link: none would be sampled again, and each would hang where it
+    // was last seen (the playout lets one go only kStaleS behind a newer sample).
+    playout.reset();
     if (shard)
       shard->set_transport(nullptr);
     if (live)
       live->stop(shard.get());
     live.reset();
+    forget_poses();
   }
 
   // ... lost: the next dial is due after `wait`; or, for a one-connection session, it has ended.
@@ -870,12 +999,19 @@ struct relay_session::impl {
   // A dial has just been taken with an application's new namespaces pending (resubscribe): dial
   // again at once, before anyone is told it joined.
   bool redial_if_resubscribed() {
-    if (!resubscribe)
+    if (!resubscribe && refetch.empty())
       return false;
+    if (resubscribe) {
+      std::fprintf(stderr, "relay: dialing again for an application's subscriptions: %s\n",
+                   join.url.c_str());
+      drop("room-call: the host dialed its relay again (an application subscribed to more)");
+    } else {
+      std::fprintf(stderr, "relay: dialing again for room %s's tree (%s): %s\n", join.room.c_str(),
+                   refetch.c_str(), join.url.c_str());
+      drop("room-call: the host dialed its relay again (it took its room's tree again)");
+    }
     resubscribe = false;
-    std::fprintf(stderr, "relay: dialing again for an application's subscriptions: %s\n",
-                 join.url.c_str());
-    drop("room-call: the host dialed its relay again (an application subscribed to more)");
+    refetch.clear();
     start_dial();
     return true;
   }
@@ -944,15 +1080,18 @@ struct relay_session::impl {
       media_box->e2ee.reset();
     }
     media_on = nullptr;
+    playout.reset();
     if (dialed)
       dialed->stop(shard.get());
     dialed.reset();
     if (live)
       live->stop(shard.get());
     live.reset();
+    forget_poses();
     m.reset();
     if (shard)
       shard->detach();
+    unreached.clear();
     now = phase::idle;
   }
 };
@@ -984,13 +1123,29 @@ std::string relay_session::join(const relay_join &j, std::chrono::milliseconds t
     s.started = false;
     return "relay: " + j.url + ": " + w;
   }
+  // A join that could not be made: an optional one is dialed again from pump(), as a lost one is
+  // (status() says why meanwhile); any other leaves the session as it was.
+  const auto fail = [&s, &j](const std::string &why) {
+    if (j.optional) {
+      if (s.live) { // it never joined: the room's tree did not come
+        s.lose(why);
+        s.joins = 0;
+      } else {
+        s.back_off(why);
+      }
+      s.unreached = why;
+    } else {
+      s.leave();
+      s.started = false;
+    }
+    return "relay: " + why;
+  };
   impl::outcome o = impl::outcome::no_token;
   std::unique_ptr<link> l = s.dial(tok, timeout, o);
   if (!l) {
-    s.leave();
-    s.started = false;
-    return o == impl::outcome::unreachable ? "relay: could not reach " + j.url
-                                           : "relay: " + j.url + " " + impl::said(o, w);
+    if (o == impl::outcome::refused)
+      s.rejected = tok;
+    return fail(impl::failed(o, j.url, w));
   }
   s.take(std::move(l));
   // The first join waits for the room's tree too, so the subscriptions' snapshot has arrived and a
@@ -1000,13 +1155,10 @@ std::string relay_session::join(const relay_join &j, std::chrono::milliseconds t
   while (!s.app.root().findDescendantShared(roomPath)) {
     bool gone = false;
     (void)s.live->admitted(gone);
-    if (gone || std::chrono::steady_clock::now() >= deadline) {
-      s.leave();
-      s.started = false;
-      return gone ? "relay: " + j.url + " closed the connection as this host joined"
-                  : "relay: " + j.url + " admitted no room '" + j.room +
-                        "' in time (is it the relay's --room?)";
-    }
+    if (gone || std::chrono::steady_clock::now() >= deadline)
+      return fail(gone ? j.url + " closed the connection as this host joined"
+                       : j.url + " admitted no room '" + j.room +
+                             "' in time (is it the relay's --room?)");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   return std::string();
@@ -1026,22 +1178,27 @@ std::string relay_session::begin(const relay_join &j) {
 }
 
 void relay_session::pump() {
-  impl &s = *_impl;
-  if (!s.started)
+  if (!_impl->started)
     return;
   step();
+  show_status();
+}
+
+void relay_session::show_status() {
+  impl &s = *_impl;
   // Where it stands, for the document (a "status" without the countdown, so it changes only when
   // the phase or the reason does).
-  if (!s.status_path.empty()) {
-    const std::string shown = status_shown();
+  const std::string shown = status_shown();
+  if (!s.status_path.empty())
     write_status(s.status_path, shown);
-  }
   for (const impl::scope_use &u : s.uses) // #1683 each application's, under its scope
-    write_status(u.scope + cvc::state::SEPARATOR + "relay", status_shown());
+    write_status(u.scope + cvc::state::SEPARATOR + "relay", shown);
 }
 
 std::string relay_session::status_shown() const {
   const impl &s = *_impl;
+  if (s.unjoined())
+    return "unreachable: " + s.unreached;
   if (s.now == impl::phase::backoff)
     return "lost; dialing again" + (s.why.empty() ? std::string() : " (" + s.why + ")");
   return status();
@@ -1088,6 +1245,7 @@ void relay_session::step() {
     s.publish_clock(t);
     s.step_e2ee();
     s.step_media();
+    s.step_entities(t); // after pump_all: the room's entities section as the relay has it now
     return;
   }
   case impl::phase::dialing: {
@@ -1124,6 +1282,15 @@ void relay_session::step() {
     } else {
       if (o == impl::outcome::refused)
         s.rejected = tok; // its credential is renewed before the next dial
+      if (s.join.optional && s.joins == 0) {
+        // An optional join not made yet: the document runs without it. Said the first time (a
+        // join begun from the frames, a page's or a credential's; one made at the load said so).
+        const std::string reason = impl::failed(o, s.join.url, w);
+        if (s.unreached.empty())
+          std::fprintf(stderr, "relay: %s: running without a relay; dialing again\n",
+                       reason.c_str());
+        s.unreached = reason;
+      }
       s.back_off(w);
     }
     return;
@@ -1239,6 +1406,12 @@ std::string relay_session::refusal() const {
   return _impl->refusal;
 }
 const std::string &relay_session::room() const { return _impl->join.room; }
+void relay_session::refetch_room(const std::string &why) {
+  impl &s = *_impl;
+  // As add_scope: a dial that has heard the relay may hold the snapshot already.
+  if (s.now == impl::phase::joined || (s.now == impl::phase::dialing && !s.dial_unheard()))
+    s.refetch = why.empty() ? std::string("its copy was removed") : why;
+}
 cvc::state_cluster_shard *relay_session::shard() const { return _impl->shard.get(); }
 bool relay_session::started() const { return _impl->started; }
 
@@ -1266,6 +1439,28 @@ std::shared_ptr<room_media_client> relay_session::media(const std::string &base)
 std::shared_ptr<room_media_client> relay_session::media_if_made() const {
   return _impl->media_client();
 }
+
+bool relay_session::entities_asked() const { return _impl->join.entities; }
+
+void relay_session::play_entities() {
+  impl &s = *_impl;
+  if (s.watching)
+    return;
+  s.watching = true;
+  {
+    std::lock_guard<std::mutex> lk(s.poses->mu);
+    s.poses->on = true;
+  }
+  // Joined already: the playout now, the leaf at the next pump (once the room's tree is here).
+  s.watch_written = false;
+  s.make_playout();
+}
+
+const entity_playout *relay_session::entities() const {
+  const impl &s = *_impl;
+  return s.now == impl::phase::joined ? s.playout.get() : nullptr;
+}
+
 std::uint64_t relay_session::joins() const { return _impl->joins; }
 const std::string &relay_session::pid() const { return _impl->pid; }
 
@@ -1275,7 +1470,7 @@ std::string relay_session::status() const {
   case impl::phase::joined:
     return "joined";
   case impl::phase::dialing:
-    return "dialing";
+    return s.unjoined() ? "unreachable: " + s.unreached + "; dialing again" : "dialing";
   case impl::phase::waiting:
     return "waiting for credential " + s.join.credential +
            (s.why.empty() ? "" : " (" + s.why + ")");
@@ -1284,9 +1479,12 @@ std::string relay_session::status() const {
         s.next_try - std::chrono::steady_clock::now());
     // The zero in the count's own type: seconds::rep is long long where std::int64_t is long
     // (FreeBSD's libc++), and max deduces one type from both.
-    return "lost; dialing again in " +
-           std::to_string((std::max)(left.count(), decltype(left.count()){0})) + " s" +
-           (s.why.empty() ? "" : " (" + s.why + ")");
+    const std::string in = "dialing again in " +
+                           std::to_string((std::max)(left.count(), decltype(left.count()){0})) +
+                           " s";
+    if (s.unjoined())
+      return "unreachable: " + s.unreached + "; " + in;
+    return "lost; " + in + (s.why.empty() ? "" : " (" + s.why + ")");
   }
   case impl::phase::ended:
     return "ended" + (s.why.empty() ? "" : " (" + s.why + ")");
@@ -1331,6 +1529,8 @@ relay_join merged_join(const Value *block, const std::string &path, const relay_
     j.credential = from_block.credential;
     j.ca_pem = from_block.ca_pem;
     j.subscribe = from_block.subscribe;
+    j.optional = from_block.optional;
+    j.entities = from_block.entities;
   }
   if (!cli.url.empty())
     j.url = cli.url;
@@ -1349,8 +1549,15 @@ relay_join merged_join(const Value *block, const std::string &path, const relay_
   return j;
 }
 
+// relay.status at `at` (<root>.relay) for a document, or an application, whose optional relay:
+// block names no URL and whose host was given none: it runs without a relay.
+void show_no_relay(cvc::app &app, const std::string &at) {
+  cvc::state::instance(app)(at + ".status").value(std::string("none"));
+}
+
 // Join `j` on `s`: at once, or (a credential's, and every join in a page) from the frames. Throws
-// why not. "joined ..." or "joining ..." for the host's note.
+// why not. "joined ...", "joining ..." or, for an optional join the relay did not admit (dialed
+// again from the frames), why not and that the document runs without it, for the host's note.
 std::string start_join(relay_session &s, const relay_join &j) {
 #ifdef __EMSCRIPTEN__
   // A page cannot wait at its load for a socket its event loop opens: every join is made from
@@ -1368,8 +1575,12 @@ std::string start_join(relay_session &s, const relay_join &j) {
                ? "joining " + s.describe()
                : "joining " + s.describe() + " once credential " + j.credential + " holds a token";
   }
-  if (const std::string e = s.join(j, std::chrono::milliseconds(10000)); !e.empty())
-    throw std::runtime_error(e);
+  if (const std::string e = s.join(j, std::chrono::milliseconds(10000)); !e.empty()) {
+    if (!s.started()) // not optional, or what is wrong is the join itself (its URL)
+      throw std::runtime_error(e);
+    return (starts_with(e, "relay: ") ? e.substr(7) : e) +
+           ": running without a relay; dialing again";
+  }
   return "joined " + s.describe();
 }
 
@@ -1394,6 +1605,7 @@ struct relay_pool {
   std::function<void(const std::string &)> note;
   std::weak_ptr<relay_session> host; // the document's (attach_relay's), once it joined
   std::string host_key;
+  bool said_none = false;        // the document's optional block named no URL, and the host said so
   std::set<std::string> on_host; // the applications sharing it
   struct conn {
     std::string key;
@@ -1427,23 +1639,41 @@ struct relay_pool {
         throw std::runtime_error("relay: " + e.name + " runs as " + who.principal +
                                  ", which joins with a credential of its own (token: "
                                  "credential:NAME or oidc:NAME), never env:, file: or password:");
-      const std::optional<NetAccess> access = net_host_access(app, e.scope);
-      if (!access)
-        throw std::runtime_error("relay: " + e.name + " runs as " + who.principal +
-                                 " and this host's network is off");
-      std::string why;
-      const std::optional<cvc::net::Origin> to =
-          cvc::net::parse_origin(relay_credential_origin(b.url), &why);
-      if (!to || (access->policy && !access->policy->allows(*to)))
-        throw std::runtime_error("relay: " + b.url + ": " + who.principal +
-                                 " may not reach it (a net.origin grant names the origins it may)");
+      if (!b.url.empty()) {
+        const std::optional<NetAccess> access = net_host_access(app, e.scope);
+        if (!access)
+          throw std::runtime_error("relay: " + e.name + " runs as " + who.principal +
+                                   " and this host's network is off");
+        std::string why;
+        const std::optional<cvc::net::Origin> to =
+            cvc::net::parse_origin(relay_credential_origin(b.url), &why);
+        if (!to || (access->policy && !access->policy->allows(*to)))
+          throw std::runtime_error(
+              "relay: " + b.url + ": " + who.principal +
+              " may not reach it (a net.origin grant names the origins it may)");
+      }
       j = b;
       j.name = cli.name;
+    }
+    // The host draws the entities of the document's session alone: an application's would be a
+    // second copy of the vehicles, or another room's on top of them. Its block still joins (a
+    // document run under $CVC_ARIGL_GALLERY is mounted in the shell, and must still open).
+    if (j.entities) {
+      j.entities = false;
+      say("relay: " + e.name +
+          ": entities: is for the document's own relay: block; a mounted application's session "
+          "draws no entities");
+    }
+    if (j.url.empty()) { // an optional block with no URL (and, for a local one, no --relay)
+      show_no_relay(app, e.scope + cvc::state::SEPARATOR + "relay");
+      say("relay: " + e.name + ": no URL given: running without a relay");
+      return;
     }
     const std::string key = share_key(j, who);
     const std::shared_ptr<relay_session> h = host.lock();
     if (h && h->started() && key == host_key) {
       h->add_scope(e.scope, j.subscribe);
+      h->show_status(); // its relay.status before its init:
       on_host.insert(e.scope);
       say("relay: " + e.name + " shares " + h->describe());
       return;
@@ -1451,6 +1681,7 @@ struct relay_pool {
     for (conn &c : conns)
       if (c.key == key) {
         c.s->add_scope(e.scope, j.subscribe);
+        c.s->show_status();
         c.scopes.insert(e.scope);
         say("relay: " + e.name + " shares " + c.s->describe());
         return;
@@ -1460,6 +1691,7 @@ struct relay_pool {
     s->set_scope_token_source(e.scope);
     const std::string how = start_join(*s, j);
     s->add_scope(e.scope, j.subscribe);
+    s->show_status();
     conns.push_back({key, s, {e.scope}});
     say("relay: " + e.name + " " + how);
     narrow();
@@ -1562,8 +1794,18 @@ std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay
     if (!block && cli.url.empty())
       return; // a local document
     const relay_join j = merged_join(block, path, cli);
+    if (j.url.empty()) {
+      // An optional block that names no URL, and no --relay: the document runs without a relay,
+      // and its room-call raises unavailable, as after a lost one. Said once, not at each reload.
+      show_no_relay(pool->app, prefix.empty() ? std::string("relay") : prefix + ".relay");
+      if (note && !pool->said_none)
+        note("relay: no URL given: running without a relay");
+      pool->said_none = true;
+      return;
+    }
     const std::string how = start_join(*s, j);
     s->link_subscriptions(prefix);
+    s->show_status(); // relay.status before init:, so a join under way is not taken for none
     pool->host_key = share_key(j, ScopePrincipal{});
     if (note)
       note("relay: " + how);

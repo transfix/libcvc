@@ -133,6 +133,26 @@ void MountWriteGate::set_own_windows(std::vector<std::string> windows,
   _tabs = std::move(tabs);
 }
 
+void MountWriteGate::set_datasets(std::vector<std::string> entries) {
+  std::lock_guard<std::mutex> l(_mu);
+  if (entries != _datasets)
+    _datasets = std::move(entries);
+}
+
+std::string MountWriteGate::dataset_refusal(const cvc::state_mutation &m) const {
+  const bool subtree = subtree_op(m.op);
+  for (const std::string &entry : _datasets)
+    for (const std::string_view leaf : kDatasetStatusLeaves) {
+      const std::string key = entry + cvc::state::SEPARATOR + std::string(leaf);
+      if (at_or_below(m.path, key))
+        return "a key the shell owns (its dataset's " + std::string(leaf) + ")";
+      if (subtree && at_or_below(key, m.path))
+        return std::string(op_words(m.op)) + " that takes its dataset's " + std::string(leaf) +
+               " with it";
+    }
+  return std::string();
+}
+
 std::vector<MountWriteGate::Hole> MountWriteGate::holes() const {
   std::lock_guard<std::mutex> l(_mu);
   return _holes;
@@ -297,6 +317,8 @@ std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
     }
   }
   std::lock_guard<std::mutex> l(_mu);
+  if (std::string why = dataset_refusal(m); !why.empty())
+    return why;
   for (const Hole &h : _holes) {
     if (m.path == h.path) {
       if (m.op != cvc::state_mutation_op::set_value)
@@ -317,6 +339,12 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
   std::vector<std::string> rest;
   if (!below_root(m.path, rest))
     return "a write outside its mount";
+  {
+    // SH17d-9 as the shell has its datasets now: one bound since the write was admitted counts.
+    std::lock_guard<std::mutex> l(_mu);
+    if (std::string why = dataset_refusal(m); !why.empty())
+      return why;
+  }
   cvc::state *cur = cvc::state::instance(app).findDescendant(_root);
   // Through the tree as the apply walks it (physical children): a link node on the way is the
   // shell's.

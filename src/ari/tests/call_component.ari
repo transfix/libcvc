@@ -34,11 +34,11 @@ functions: |
     (set out (list))
     (set talkers (if (state-exists "fake.talking") (string.split (state-get "fake.talking") ",") (list)))
     (for e (string.split (if (state-exists "fake.roster") (state-get "fake.roster") "") ",")
-      (if (= e "") #f
+      (if (= e "") nil
         (begin
           (set pid (nth (string.split e ":") 0))
           (set talks "0")
-          (for t2 talkers (if (= t2 pid) (set talks "1") #f))
+          (for t2 talkers (if (= t2 pid) (set talks "1") nil))
           (append out (dict "pid" pid "name" "Mallory" "video_off" (nth (string.split e ":") 1)
                             "talking" talks)))))
     out)

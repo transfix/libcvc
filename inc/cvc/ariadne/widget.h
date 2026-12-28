@@ -362,6 +362,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
 
@@ -867,6 +868,11 @@ struct WidgetNode {
   // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
   std::shared_ptr<const Value> relay;
 
+  // transfix/libcvc#2030: a mounts: entry's fragment's saved: keys, relative to its scope, whose
+  // leaves the host keeps across runs in the application's record (Runtime::KeptApp::saved). Out
+  // of line, as `relay` is. Null for a load: module, and for a fragment that keeps none.
+  std::shared_ptr<const std::vector<std::string>> saved;
+
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
   // datasets at the sub-prefix as it opens, and a host with a scene realizes its scene there. Only
@@ -882,6 +888,9 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
+  // docs/roadmap/ARIADNE_THEMES.md 4.1, on the document's root only: its `appearance:` block (null
+  // without one), the look the Runtime resolves when its leaves change.
+  std::shared_ptr<const AppearanceSpec> appearance;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
   // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
   // menus of the document that loads it, 4.7), and the settings its `shares:` names for the

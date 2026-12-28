@@ -1199,7 +1199,7 @@ void avatar_world::book_robot(avatar &a, const ph::g1_energy &before, const ph::
   book.distance += moved;
   book.time += _dt;
   if (!kind_of(a).humanoid.charge || !energy_of(a).enabled)
-    return; // shown, not charged
+    return;                      // shown, not charged
   const double refill = a.grant; // from the shared reserve (refill()), or from nowhere (drive())
   const double unclamped = e.reserve + refill - drawn;
   e.reserve = std::clamp(unclamped, 0.0, energy_of(a).reserve_max);

@@ -81,12 +81,12 @@ functions: |
   (defun rcsb-id (text)
     (set s (string.lower text))
     (if (!= (string.length s) 4)
-      #f
+      nil
       (if (string.contains "123456789" (string.char-at s 0))
         (if (rcsb-alnum (string.char-at s 1))
-          (if (rcsb-alnum (string.char-at s 2)) (rcsb-alnum (string.char-at s 3)) #f)
-          #f)
-        #f)))
+          (if (rcsb-alnum (string.char-at s 2)) (rcsb-alnum (string.char-at s 3)) nil)
+          nil)
+        nil)))
 
   ; V's field K, or DEF when V is not a dict holding it (JSON's null is nil).
   (defun rcsb-at (v k def)
@@ -163,14 +163,14 @@ functions: |
               (set found (rcsb-find job text start))
               (set ids (get-attr found "ids"))
               (set rows (if (> (length ids) 0) (rcsb-entries job ids) (list)))
-              (if (= (rcsb-get job "seq") seq) (rcsb-show job text start found rows) #f))
+              (if (= (rcsb-get job "seq") seq) (rcsb-show job text start found rows) nil))
             (catch (Exception e)
               (if (= (rcsb-get job "seq") seq)
                 (begin
                   (rcsb-put job "busy" "0")
                   (rcsb-put job "error" (rcsb-text (get-attr e "message")))
                   (rcsb-say job (rcsb-text (get-attr e "message"))))
-                #f)))))))
+                nil)))))))
   ; The page's entries ROWS under JOB.hits, and what the search found in JOB.status.
   (defun rcsb-show (job text start found rows)
     (set total (if (rcsb-id text) (length rows) (rcsb-num (rcsb-text (get-attr found "total")))))
@@ -195,21 +195,21 @@ functions: |
     (for i (range (rcsb-num (rcsb-get job "hits")))
       (if (= (rcsb-get job (str-concat "hits." (str i) ".rcsb_id")) id)
         (set v (rcsb-get job (str-concat "hits." (str i) "." path)))
-        #f))
+        nil))
     v)
   ; Open: entry ID's mmCIF file. Its ID, title and URL go under JOB.open.* and JOB.open.n goes up;
   ; with DATA it is also loaded into that dataset. Returns the URL, or #f.
   (defun rcsb-open (job data id)
     (set id (string.upper (string.trim (or id ""))))
     (if (= id "")
-      #f
+      nil
       (begin
         (set url (str-concat (rcsb-url job "files") "/" id ".cif"))
         (rcsb-put job "open.id" id)
         (rcsb-put job "open.title" (rcsb-hit job id "struct.title"))
         (rcsb-put job "open.url" url)
         (rcsb-put job "open.n" (str (+ 1 (rcsb-num (rcsb-get job "open.n")))))
-        (if (!= data "") (data-load data url) #f)
+        (if (!= data "") (data-load data url) nil)
         (rcsb-say job (str-concat "Opened " id))
         url)))
 

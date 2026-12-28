@@ -44,6 +44,7 @@
 #include <cvc/state/state_exec/types.h>           // value_t
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -72,6 +73,7 @@ struct AppRuntime::Kept {
   std::string written;            // the text last read or written
   std::chrono::steady_clock::time_point at{}; // when it was last looked at
   std::string error;                          // the last write error posted (each once)
+  std::set<std::string> too_large; // #2030 the applications whose own leaves passed kSavedAppMax
 };
 
 // ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
@@ -1799,6 +1801,10 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                (found.error.empty() ? "no such document" : found.error));
     path = found.canonical;
   }
+  // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15) a theme document opened on its own: the appearance
+  // gallery, drawn in it for this run. Nothing of the theme's is mounted, and nothing is saved.
+  if (const std::string gallery = theme_gallery_for(path); !gallery.empty())
+    path = gallery;
   LoadResult lr = load_file(app_, path);
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)
@@ -1875,6 +1881,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   seed_state(app_, prefix_, lr.state_seeds);
   // ARIADNE_SHELL.md 4.13 what it kept from an earlier run, over its seeds, before init: reads it.
   restore_settings(lr, path, new_document);
+  // ... and whether its applications' own saved: keys will be kept too (#2030: saved.mounted).
+  rt_.set_saved_mounted(kept_ && kept_->store && kept_->active);
 
   std::vector<std::string> initErrors;
   // §init: seeds win over widget defaults. It runs with the document's functions (§6.6) and the
@@ -1900,8 +1908,14 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     }
     rt_.set_channel_policy(declared, global, lr.lint.channels == LintConfig::Mode::Strict,
                            lr.lint.quiet);
+    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:
+    for (const ChannelDecl &c : lr.channels)
+      if (c.has_flow())
+        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full});
+    rt_.set_channel_flow(std::move(flows));
   } else {
     rt_.set_channel_policy({}, {}, false, false); // a previous document's must not carry over
+    rt_.set_channel_flow({});
   }
 
   // An empty stage for this document: the last one's scene goes, whether this is a hot reload of
@@ -2235,6 +2249,42 @@ bool under_root(const std::string &key, const std::vector<std::string> &roots) {
 }
 } // namespace
 
+void AppRuntime::set_system_appearance(const std::string &mode) { rt_.set_system_appearance(mode); }
+
+void AppRuntime::set_appearance(const std::string &theme) {
+  std::string t = theme;
+  // A path is the working directory's, where the command line was typed.
+  if (is_ui_theme_uri(t) && t.find("://") == std::string::npos) {
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(t, ec);
+    if (!ec)
+      t = abs.lexically_normal().string();
+  }
+  rt_.set_appearance_override(t);
+}
+
+std::string AppRuntime::theme_gallery_for(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return std::string();
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // Cheap first: a theme document has a theme: block at the start of a line.
+  if (!(text.rfind("theme:", 0) == 0 || text.find("\ntheme:") != std::string::npos) ||
+      !is_ui_theme_document_text(text))
+    return std::string();
+  const UriResult g = resolve(app_, "cvc://components/appearance_gallery.ari");
+  std::error_code ec;
+  if (!g.ok || !std::filesystem::is_regular_file(g.canonical, ec))
+    throw std::runtime_error("AppRuntime.load: " + path +
+                             " is a theme document, drawn in the appearance gallery, and "
+                             "cvc://components/appearance_gallery.ari was not found: " +
+                             (g.error.empty() ? "no such document" : g.error));
+  std::error_code aec;
+  const std::filesystem::path abs = std::filesystem::absolute(path, aec);
+  rt_.set_appearance_override(aec ? path : abs.lexically_normal().string());
+  return g.canonical;
+}
+
 void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
   if (!kept_)
     kept_ = std::make_unique<Kept>();
@@ -2243,6 +2293,7 @@ void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
     rt_.set_app_opening([this](const Runtime::KeptApp &k) { restore_app(k); });
   else
     rt_.set_app_opening(nullptr);
+  rt_.set_saved_mounted(kept_->store && kept_->active);
 }
 
 std::string AppRuntime::save_settings() { return keep_settings(true); }
@@ -2339,6 +2390,17 @@ void AppRuntime::restore_app(const Runtime::KeptApp &a) {
     if (a.seeded || kept_leaf(app_, at).empty())
       write<std::string>(app_, at, value);
   }
+  // transfix/libcvc#2030 its own saved: keys' leaves, over its state: seeds and before its init:,
+  // as an outermost document's go back: only once its document is loaded and its keys are known,
+  // and only under them, whatever the record says.
+  if (!a.seeded || a.saved.empty())
+    return;
+  std::vector<std::string> roots;
+  for (const std::string &key : a.saved)
+    roots.push_back(key.substr(a.scope.size() + 1));
+  for (const auto &[key, value] : rec->leaves)
+    if (under_root(key, roots))
+      write<std::string>(app_, a.scope + sep + key, value);
 }
 
 std::string AppRuntime::keep_settings(bool now) {
@@ -2373,6 +2435,21 @@ std::string AppRuntime::keep_settings(bool now) {
     rec->values.clear();
     for (const std::string &key : a.pages)
       kept_leaves(app_, key, key.substr(a.scope.size() + 1), rec->values);
+    // #2030 every leaf under its own saved: keys, relative to its scope, while they fit in
+    // kSavedAppMax; past it the last that fit stay, and it is said once.
+    std::map<std::string, std::string> leaves;
+    for (const std::string &key : a.saved)
+      kept_leaves(app_, key, key.substr(a.scope.size() + 1), leaves);
+    std::size_t size = 0;
+    for (const auto &[key, value] : leaves)
+      size += key.size() + value.size();
+    if (size <= kSavedAppMax) {
+      rec->leaves = std::move(leaves);
+      k.too_large.erase(a.uri);
+    } else if (k.too_large.insert(a.uri).second) {
+      post_warning("ari: what " + a.uri + " keeps (its saved: keys) grew past " +
+                   std::to_string(kSavedAppMax / 1024) + " KB: what it kept last stays");
+    }
   }
   next.apps.erase(std::remove_if(next.apps.begin(), next.apps.end(),
                                  [](const SavedApp &x) { return x.empty(); }),
