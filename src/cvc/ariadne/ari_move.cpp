@@ -901,7 +901,9 @@ struct MoveChannel::Impl {
           proof.emplace_back("key", se::value_t(se::bytes_value{signer->public_key()}));
           proof.emplace_back("sig", se::value_t(se::bytes_value{signer->sign(message)}));
         }
-      if (proof.size() == 1) {
+      if (creds.insecure)
+        proof.emplace_back("insecure", se::value_t(true)); // it may prove nothing
+      else if (proof.size() == 1) {
         fail("this ari has no --move-token or --move-key to prove itself to " + link->peer());
         return;
       }
@@ -923,8 +925,15 @@ struct MoveChannel::Impl {
         how = "key " + move_hex(key).substr(0, 16);
         peer_key = key;
       }
+      if (how.empty() && creds.insecure)
+        how = "insecure"; // --move-insecure: taken with no proof of who sent it
       if (how.empty()) {
-        refuse("its proof did not check (neither this ari's token nor a key it trusts)");
+        const se::value_t said = field(f, "insecure");
+        const bool *insecure = std::get_if<bool>(&said.v);
+        refuse(insecure && *insecure
+                   ? "this ari takes no move without a proof (it was not started with "
+                     "--move-insecure)"
+                   : "its proof did not check (neither this ari's token nor a key it trusts)");
         return;
       }
       link->send(se::make_dict({{"k", se::value_t("welcome")}, {"how", se::value_t(how)}}));
@@ -1027,6 +1036,8 @@ bool MoveChannel::seal_ok(const se::value_t &offer, const std::string &digest) c
   const Impl &m = *m_;
   if (m.sender || m.session.empty() || m.how.empty())
     return false;
+  if (m.how == "insecure")
+    return true; // nothing proved, so nothing to seal to: the checksum alone is checked
   const std::string message = seal_message(m.session, m.peer_name, m.self, digest);
   if (m.how == "token") {
     const std::string hmac = text(field(offer, "seal_hmac"));
@@ -1080,9 +1091,10 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
       error = "--accept-moves: " + why;
       return nullptr;
     }
-    if (m.o.creds.token.empty() && m.o.creds.trusted.empty()) {
+    if (m.o.creds.token.empty() && m.o.creds.trusted.empty() && !m.o.creds.insecure) {
       error = "--accept-moves needs --move-token or --move-trust: a move runs another ari's "
-              "program here, so it must prove who sent it";
+              "program here, so it must prove who sent it (--move-insecure takes moves with no "
+              "proof, for testing)";
       return nullptr;
     }
     if (m.accept.kind == MoveAddress::Kind::relay) {
@@ -1115,8 +1127,9 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
       error = "--move-to " + m.o.to + " needs a relay (--relay)";
       return nullptr;
     }
-    if (m.o.creds.token.empty() && m.o.creds.seed.empty()) {
-      error = "--move-to needs --move-token or --move-key to prove this ari to the target";
+    if (m.o.creds.token.empty() && m.o.creds.seed.empty() && !m.o.creds.insecure) {
+      error = "--move-to needs --move-token or --move-key to prove this ari to the target "
+              "(or --move-insecure on both, for testing)";
       return nullptr;
     }
   }

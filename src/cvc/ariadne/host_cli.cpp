@@ -72,8 +72,8 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--move-key",
                                        "--move-trust",
                                        "--move-name"};
-constexpr const char *kBoolFlags[] = {"--no-mouse", "--ansi", "--net", "--no-browser",
-                                      "--no-saved-settings"};
+constexpr const char *kBoolFlags[] = {
+    "--no-mouse", "--ansi", "--net", "--no-browser", "--no-saved-settings", "--move-insecure"};
 
 bool is_general_flag(const std::string &a) {
   const std::string name = a.substr(0, a.find('='));
@@ -141,6 +141,8 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.net.oidc.no_browser = true;
   } else if (a == "--no-saved-settings") {
     o.saved_settings = false;
+  } else if (a == "--move-insecure") {
+    o.move_insecure = true;
   } else if (!is_general_flag(a)) {
     o.extra_flags.push_back(a); // one of the runtime's own
   } else if (a == "--fps" || a == "--width" || a == "--height" || a == "--frames") {
@@ -523,7 +525,11 @@ std::string host_flags_help() {
          "  --move-trust KEY       a sender's public key (hex), or a FILE of them, an accepting\n"
          "                         ari takes moves from (repeatable)\n"
          "  --move-name NAME       what this ari calls itself to the other (relay:NAME's NAME\n"
-         "                         is the accepting ari's)\n";
+         "                         is the accepting ari's)\n"
+         "  --move-insecure        moves with no proof of who sent them, for testing on one\n"
+         "                         machine or a trusted LAN: an accepting ari takes a move\n"
+         "                         from anyone who reaches it, and a sending one needs no\n"
+         "                         token or key. The checksum is still checked\n";
 }
 
 std::string misplaced_flag_note(const std::string &runtime,

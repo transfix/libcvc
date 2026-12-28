@@ -1225,7 +1225,10 @@ it, and that the target opens the document itself.
    - an Ed25519 signature of the same, by a key the target trusts (`--move-key SPEC` on the
      sender, `--move-trust KEY|FILE` on the target). `ari move-key` prints the public key.
 
-   A proof that checks neither way is refused before anything is sent.
+   A proof that checks neither way is refused before anything is sent. The token file a target
+   makes is the user's alone from the moment it exists, and either ari refuses a token or key file
+   that other users may read. For testing, `--move-insecure` on both lets a move go with no proof
+   (the target's `how` is `insecure`, and no seal is asked for); a target without it refuses one.
 3. **The offer.** The source freezes and snapshots as 4.14 does. It sends the document's URI, its
    entry (args, argv, grants), the subtree's state, the family, and a manifest saying what each
    member is (the resident, an action, a child) and its scope. It sends the SHA-256 checksum of
@@ -3510,6 +3513,24 @@ family's freeze, snapshot and restore are SH17f's, with `family_pids::remap` on 
 - `src/ari/web/ari-web.js`: `"device_identity": true` keeps a device key in the page's storage, as
   arigl's page does, for `--move-key device`.
 
+**The token file.** `--move-token FILE` on an accepting ari makes FILE when it is missing:
+`private_file::create_new` (`src/cvc/net/private_file.h`) opens it `O_CREAT | O_EXCL | O_NOFOLLOW`
+at 0600 on POSIX, and `CREATE_NEW` with an access list of its own (the user and SYSTEM, nothing
+inherited) on Windows, so nobody else can open it between its making and its writing. A file
+another ari made first is read instead. The 32 bytes come from OpenSSL's `RAND_bytes`, else the
+system's (`BCryptGenRandom`, `/dev/urandom`); with neither, no token is made, and the handshake's
+challenge comes from the same source. Before a token or `--move-key` file is read,
+`check_readable_by_owner_only` refuses one that other users may read: on POSIX not the user's or
+not 0600, on Windows an access list that lets another account read it or change who may.
+
+**Insecure mode.** `--move-insecure` is for testing on one machine or a trusted LAN. With it a
+target needs no `--move-token` or `--move-trust` and takes a move with no proof
+(`MoveCredentials::insecure`, `how() == "insecure"`, `seal_ok` asks for no seal), and a sender
+needs no token or key: its proof says `insecure`. A target without the flag refuses that, *it
+was not started with --move-insecure*. A proof that checks is still taken as a proof. Both ari
+warn when they start, and each move says it went with no proof. The checksum is checked as
+always.
+
 **The relay.** arisrv lets two participants stream to each other only when both are present in
 the room (its roster). A `MoveHost` on a relay writes its own `presence.joined`, as a document's
 `(room-join)` does, so an ari whose document never joins still can. The target's name is
@@ -3536,7 +3557,10 @@ URL --move-to relay:NAME`. A browser page gives the same flags in its config, wi
   target that did not opt in, and one that never answers (15 s) each leave it running at the
   source; a document from a file stays sandboxed there; the whole document moves into a shell;
   moving is off by default. The frames, the HMAC (RFC 4231's case 2), the handshake by token and
-  by key, and the seal run over an in-memory link.
+  by key, the seal, and `--move-insecure` (both ways) run over an in-memory link. The token file
+  is checked for its mode (POSIX) or access list (Windows), and one that others may read is
+  refused. Two ari with `--move-insecure` move an application with no token, and a corrupted
+  transfer between them is still refused.
 - `ari_move_test` (`src/ari`): arisrv and two `ari test` processes; one moves an application to
   the other through the relay, and the target checks its state and that it ticks on.
 - `ariadne_sandbox_move_test`: the checksum's parts and lengths, and SH17f's move refusing a
@@ -3546,7 +3570,10 @@ URL --move-to relay:NAME`. A browser page gives the same flags in its config, wi
 
 - Nothing is encrypted. The proof and the seal say who sent the bytes and that they came whole;
   anyone on the link can read them. Between machines, tunnel the port over SSH or use a `wss://`
-  or `grpcs://` relay.
+  or `grpcs://` relay. With `--move-insecure` not even who sent them is known.
+- A token file a user wrote themselves is checked when read, not fixed: the error says how
+  (`chmod 600`). On Windows the check reads the access list as it is: an inherited list that
+  grants another account read access fails it.
 - A browser page moves only through the relay: it cannot listen. Native to native through the
   relay is tested; a page at either end is built by CI's wasm job but not run against a native ari
   by a test.

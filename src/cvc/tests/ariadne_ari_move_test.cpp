@@ -835,3 +835,93 @@ TEST_F(AriMoveToken, ATokenFileOthersMayReadIsRefused) {
   EXPECT_EQ(ca::read_move_token(file.string(), false, token), "");
   EXPECT_EQ(token, std::string(64, 'a'));
 }
+
+// --move-insecure, for testing on one machine or a trusted LAN: both ari give it, and a move goes
+// with no proof of who sent it. The target says so; the checksum is still checked.
+TEST(AriMoveHandshake, InsecureOnBothTakesAMoveWithNoProof) {
+  ca::MoveCredentials c;
+  c.insecure = true;
+  Handshake h(c, c, true);
+  ASSERT_EQ(h.receiver->phase(), ca::MoveChannel::Phase::ready) << h.receiver->why();
+  ASSERT_EQ(h.sender->phase(), ca::MoveChannel::Phase::ready) << h.sender->why();
+  EXPECT_EQ(h.receiver->how(), "insecure");
+  EXPECT_EQ(h.sender->how(), "insecure");
+  const std::string digest = se::snapshot_digest(std::string_view("state"));
+  EXPECT_TRUE(h.receiver->seal_ok(se::make_dict(h.sender->seal(digest)), digest))
+      << "nothing proved, so no seal is asked for";
+}
+
+TEST(AriMoveHandshake, InsecureTakesAProofItCanCheckAsAProof) {
+  ca::MoveCredentials target, right, wrong;
+  target.insecure = true;
+  target.token = kToken;
+  right.token = kToken;
+  wrong.token = "not the target's token";
+  {
+    Handshake h(right, target, true);
+    ASSERT_EQ(h.receiver->phase(), ca::MoveChannel::Phase::ready) << h.receiver->why();
+    EXPECT_EQ(h.receiver->how(), "token") << "a proof that checks is still a proof";
+  }
+  {
+    Handshake h(wrong, target, true);
+    ASSERT_EQ(h.receiver->phase(), ca::MoveChannel::Phase::ready) << h.receiver->why();
+    EXPECT_EQ(h.receiver->how(), "insecure");
+  }
+}
+
+TEST(AriMoveHandshake, AnAriNotStartedInsecureRefusesAMoveThatProvesNothing) {
+  ca::MoveCredentials from, to;
+  from.insecure = true;
+  to.token = kToken;
+  Handshake h(from, to, true);
+  EXPECT_EQ(h.receiver->phase(), ca::MoveChannel::Phase::closed);
+  EXPECT_EQ(h.sender->phase(), ca::MoveChannel::Phase::closed);
+  EXPECT_TRUE(contains(h.sender->why(), "it was not started with --move-insecure"))
+      << h.sender->why();
+}
+
+TEST_F(AriMove, InsecureOnBothMovesItWithNoTokenAndStillChecksTheChecksum) {
+  // Without --move-insecure, neither end may be made with no token or key.
+  {
+    Ari a(dir / "strict");
+    ca::MoveHost::Options o = accepting_opts("");
+    EXPECT_TRUE(contains(a.host(std::move(o)), "--move-insecure")) << "the error names it";
+  }
+  ca::MoveHost::Options target = accepting_opts("");
+  target.creds.insecure = true;
+  {
+    Ari src(dir / "src"), dst(dir / "dst");
+    ASSERT_EQ(dst.host(target), "");
+    ca::MoveHost::Options o = sending_opts(dst.accepting(), "");
+    o.creds.insecure = true;
+    ASSERT_EQ(src.host(std::move(o)), "");
+    src.load();
+    dst.load();
+    ASSERT_TRUE(src.open(kTicking)) << src.status();
+    src.run_own("(app-move \"boxed\")");
+    ASSERT_TRUE(pump_until({&src, &dst}, [&] { return dst.status() == "open"; }))
+        << posted(src.app, "was not moved");
+    EXPECT_NE(posted(dst.app, "with no proof of who it is (--move-insecure)"), "");
+    EXPECT_NE(posted(src.app, "(insecure: it took it with no proof)"), "");
+    EXPECT_TRUE(contains(posted(dst.app, "checksum sha256:"), "matches"));
+    EXPECT_TRUE(pump_until({&src, &dst}, [&] { return src.get("apps.boxed.uri").empty(); }))
+        << "its entry here goes once the target has it";
+  }
+  {
+    Ari src(dir / "src2"), dst(dir / "dst2");
+    ASSERT_EQ(dst.host(target), "");
+    ca::MoveHost::Options o = sending_opts(dst.accepting(), "");
+    o.creds.insecure = true;
+    o.test = "corrupt"; // a byte flipped after its checksum is made
+    ASSERT_EQ(src.host(std::move(o)), "");
+    src.load();
+    dst.load();
+    ASSERT_TRUE(src.open()) << src.status();
+    src.run_own("(app-move \"boxed\")");
+    ASSERT_TRUE(pump_until({&src, &dst}, [&] { return posted(src.app, "was not moved") != ""; }));
+    EXPECT_TRUE(contains(posted(src.app, "was not moved"), "checksum mismatch"))
+        << posted(src.app, "was not moved");
+    EXPECT_EQ(dst.get("apps.boxed.uri"), "") << "the target opened nothing";
+    EXPECT_EQ(src.status(), "open") << "it runs on here";
+  }
+}

@@ -140,6 +140,7 @@ struct HostOptions {
   // order) and --move-name NAME (ari_move.h's MoveHost::Options, read by the runtime).
   std::string accept_moves, move_to, move_token, move_key, move_name;
   std::vector<std::string> move_trust;
+  bool move_insecure = false; // --move-insecure: moves with no proof of who sent them (testing)
   std::vector<std::string> extra_flags; // the runtime's own flags that were given
   bool help = false;                    // -h / --help, or `help` as the command
   std::string error;                    // a usage error: print it with the usage and exit 2

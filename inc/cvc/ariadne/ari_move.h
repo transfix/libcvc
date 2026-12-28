@@ -93,6 +93,11 @@ struct MoveCredentials {
   std::string token;                // the shared secret's bytes ("" for none)
   std::string seed;                 // this end's Ed25519 seed, 32 bytes ("" for none)
   std::vector<std::string> trusted; // a target's: the public keys it takes moves from (32 bytes)
+  // --move-insecure, for testing on one machine or a trusted LAN: a target takes a move with no
+  // proof of who sent it (how() is "insecure", and no seal is asked for); a sender with no token
+  // or key sends one. A target without it still refuses a move that proves nothing. The
+  // checksum is checked either way.
+  bool insecure = false;
 };
 // A token: env:NAME, file:PATH or a path. With `create` (a target), a file that does not exist is
 // written with a fresh one (64 hex digits), readable by its owner alone. "" or why not.

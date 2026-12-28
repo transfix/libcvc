@@ -12459,8 +12459,9 @@ std::string Runtime::Impl::try_ari_move(const std::string &sub, AriMoveOut &m) {
   m.phase = AriMoveOut::Phase::sent;
   m.since = std::chrono::steady_clock::now();
   ari_note("moving " + m.name + " to ari at " + m.to + ": sent " + std::to_string(m.bytes) +
-               " bytes, checksum " + se::short_digest(m.digest),
-           0, sub);
+               " bytes, checksum " + se::short_digest(m.digest) +
+               (m.channel->how() == "insecure" ? " (insecure: it took it with no proof)" : ""),
+           m.channel->how() == "insecure" ? 1 : 0, sub);
   return std::string();
 }
 
@@ -12608,8 +12609,14 @@ bool Runtime::Impl::step_ari_move_in(AriMoveIn &in) {
     if (in.channel->phase() != MoveChannel::Phase::ready)
       return now - in.since < std::chrono::duration<double>(kAriMoveHelloSeconds);
     in.phase = AriMoveIn::Phase::receiving;
-    ari_note("ari " + from + " may move an application here (" + in.channel->how() + ")", 0,
-             prefix);
+    if (in.channel->how() == "insecure")
+      ari_note("ari " + from +
+                   " may move an application here with no proof of who it is "
+                   "(--move-insecure)",
+               1, prefix);
+    else
+      ari_note("ari " + from + " may move an application here (" + in.channel->how() + ")", 0,
+               prefix);
   }
   const bool ignoring = host && host->options().test == "ignore"; // a timeout's test
   const auto answer = [&](const std::string &refused) {

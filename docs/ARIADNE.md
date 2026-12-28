@@ -9193,15 +9193,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   other ari must opt in, and the sender must prove itself to it:
 
   ```sh
-  # the target: a shell, accepting moves on a loopback port (it makes the token file, owner-only)
+  # the target: a shell, accepting moves on a loopback port (it makes the token file)
   ari run --accept-moves 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
   # the source: the same token file; its applications' menus get Move to ari at 127.0.0.1:7781
   ari run --move-to 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
   ```
 
-  For another machine, bind the target to an address the source reaches, or tunnel the loopback
-  port over SSH. Through a relay (the only way for a browser page), both join it with `--relay
-  URL`; the target gives `--accept-moves relay:NAME` and the source `--move-to relay:NAME`.
+  The target makes the token file when there is none: 256 random bits (OpenSSL's, else the
+  system's) in hex, in a file only the user may read from the moment it exists (mode 0600; on
+  Windows an access list of its own for the user and SYSTEM). Either ari refuses a token or key
+  file that other users may read (*the file '…' is open to other users; it must be owner-only
+  (chmod 600)*). For another machine, bind the target to an address the source reaches, or tunnel
+  the loopback port over SSH. Through a relay (the only way for a browser page), both join it
+  with `--relay URL`; the target gives `--accept-moves relay:NAME` and the source `--move-to
+  relay:NAME`.
   Instead of a shared token, the target can trust keys: `--move-trust KEY` (64 hex digits, or a
   file of them, one a line) on the target, and `--move-key SPEC` on the source (`device`, the
   default for `ari move-key`, or `env:VAR` or a file holding a 32-byte seed in hex). `ari
@@ -9231,7 +9236,12 @@ processes.max    the most such processes at once (16); past it, a document is re
   when the target does not accept moves, and when it does not answer in 15 s. The checksum is
   sealed to the proof (the token's HMAC, or the key's signature), so bytes changed on the way
   cannot come with a checksum of their own. ari encrypts nothing it sends: between machines,
-  tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. The target opens
+  tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. For testing on one machine or a
+  LAN you trust, `--move-insecure` on both ari moves with no token or key. The target then takes a
+  move from anyone who reaches it. Both warn at start (*warning: --move-insecure: anyone who
+  reaches ADDR can move a program here to run …*) and on each move (*… may move an application
+  here with no proof of who it is*). The checksum is still checked. A target without the flag
+  refuses such a move (*it was not started with --move-insecure*). The target opens
   the document from the same URI in a slot of its own shell, with the moved state and its
   `init:` not run again; what it runs as is the target's to decide from that URI, so a document
   from a file or the network stays sandboxed there, with no more than the target's slot grants.

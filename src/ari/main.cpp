@@ -198,6 +198,7 @@ std::string install_moves(cvc::app &app, const cvc::ariadne::HostOptions &o,
   mo.accept = o.accept_moves;
   mo.to = o.move_to;
   mo.name = o.move_name;
+  mo.creds.insecure = o.move_insecure;
   if (!o.move_token.empty())
     if (const std::string why =
             ari::read_move_token(o.move_token, !o.accept_moves.empty(), mo.creds.token);
@@ -224,6 +225,18 @@ std::string install_moves(cvc::app &app, const cvc::ariadne::HostOptions &o,
     return error;
   if (const std::string at = host->accepting(); !at.empty()) {
     std::fprintf(stderr, "%s: accepting moves at %s\n", kRuntimeName, at.c_str());
+    if (o.move_insecure)
+      std::fprintf(stderr,
+                   "%s: warning: --move-insecure: anyone who reaches %s can move a program here "
+                   "to run, with no proof of who they are\n",
+                   kRuntimeName, at.c_str());
+    std::fflush(stderr);
+  }
+  if (o.move_insecure && !o.move_to.empty() && o.move_token.empty() && o.move_key.empty()) {
+    std::fprintf(stderr,
+                 "%s: warning: --move-insecure: moves to %s prove nothing; only an ari started "
+                 "with --move-insecure takes them\n",
+                 kRuntimeName, o.move_to.c_str());
     std::fflush(stderr);
   }
   if (!key.empty()) {
@@ -378,7 +391,10 @@ int usage(int code) {
                "whose public key (ari move-key) the other trusts. Each application's menu then\n"
                "has Move to ari at ADDR, and (app-move AS) moves one; (document-move) moves the\n"
                "whole document, and this ari quits once the other runs it. Both print the\n"
-               "move's SHA-256 checksum on stderr; a mismatch refuses it, and it runs on here.\n",
+               "move's SHA-256 checksum on stderr; a mismatch refuses it, and it runs on here.\n"
+               "For testing on one machine or a trusted LAN, --move-insecure on both ari moves\n"
+               "with no token or key: the other takes a move from anyone who reaches it, and\n"
+               "both warn so. The checksum is still checked.\n",
                cvc::ariadne::host_flags_help().c_str());
 #ifdef CVC_ARIADNE_PYTHON
   std::fputs("\n"
