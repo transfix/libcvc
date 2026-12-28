@@ -7,6 +7,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hasher
 #include <cvc/state/state_exec/process_snapshot.h>
+#include <cvc/state/state_exec/snapshot_digest.h>
 #include <cvc/state/state_exec/types.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <mutex>
@@ -29,7 +30,9 @@ std::string data_type_of(cvc::state &holder) {
 }
 
 constexpr std::string_view kSealPrefix = "cvcsnap1";
+constexpr std::size_t kDigestBytes = 7 + 64; // "sha256:" and 64 hex digits (snapshot_digest)
 constexpr std::size_t kTagBytes = 32;
+constexpr std::size_t kHeaderBytes = kSealPrefix.size() + kDigestBytes + kTagBytes;
 constexpr std::size_t kMinKeyBytes = 16;
 
 // The app's snapshot key: made at its first seal, unless a host set one first.
@@ -158,28 +161,42 @@ void decode_state_entries(const std::string &bytes, cvc::state &into, const char
 }
 
 std::string seal_snapshot(cvc::app &app, cvc::state &node) {
+  const std::string entries = encode_state_entries(node);
   std::string out(kSealPrefix);
-  out += encode_state_entries(node);
+  out += snapshot_digest(entries);
+  out += entries;
   const std::string tag = hmac_sha256(app.slot<snapshot_key_slot>().get(), out);
-  out.insert(kSealPrefix.size(), tag);
+  out.insert(kSealPrefix.size() + kDigestBytes, tag);
   return out;
 }
 
 void unseal_snapshot(cvc::app &app, const std::string &bytes, cvc::state &into) {
-  if (bytes.size() <= kSealPrefix.size() + kTagBytes ||
-      bytes.compare(0, kSealPrefix.size(), kSealPrefix) != 0)
-    throw std::invalid_argument("not a process's snapshot (its bytes don't start as one does)");
-  const std::string tag = bytes.substr(kSealPrefix.size(), kTagBytes);
+  if (bytes.size() <= kHeaderBytes || bytes.compare(0, kSealPrefix.size(), kSealPrefix) != 0)
+    throw snapshot_refused("seal", "not a process's snapshot (its bytes don't start as one does)");
+  // The checksum first: bytes that changed since the snapshot was taken are said to be that.
+  const std::string sent = bytes.substr(kSealPrefix.size(), kDigestBytes);
+  const std::string_view entries = std::string_view(bytes).substr(kHeaderBytes);
+  if (std::string why = check_snapshot_digest(sent, snapshot_digest(entries)); !why.empty())
+    throw snapshot_refused("checksum", why + " (the snapshot's bytes changed after it was taken)");
+  // Then the seal: a checksum anyone can compute, so only the app's key says the app made them.
+  const std::string tag = bytes.substr(kSealPrefix.size() + kDigestBytes, kTagBytes);
   std::string sealed(kSealPrefix);
-  sealed.append(bytes, kSealPrefix.size() + kTagBytes, std::string::npos);
+  sealed += sent;
+  sealed += entries;
   if (!same_bytes(tag, hmac_sha256(app.slot<snapshot_key_slot>().get(), sealed)))
-    throw std::invalid_argument(
-        "the snapshot's seal doesn't match: its bytes were changed, or another app made it");
+    throw snapshot_refused(
+        "seal", "the snapshot's seal doesn't match: this app did not make it, or it was edited");
   try {
-    decode_state_entries(sealed.substr(kSealPrefix.size()), into, "a snapshot");
+    decode_state_entries(std::string(entries), into, "a snapshot");
   } catch (const std::runtime_error &e) { // sealed here, so never seen; said as the others are
-    throw std::invalid_argument(e.what());
+    throw snapshot_refused("seal", e.what());
   }
+}
+
+std::string snapshot_checksum(const std::string &bytes) {
+  if (bytes.size() <= kHeaderBytes || bytes.compare(0, kSealPrefix.size(), kSealPrefix) != 0)
+    return std::string();
+  return bytes.substr(kSealPrefix.size(), kDigestBytes);
 }
 
 void set_snapshot_key(cvc::app &app, const std::string &key) {

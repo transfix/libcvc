@@ -410,11 +410,11 @@ value_t intrinsic_restore(intrinsics_context *ctx, call_args args) {
                     {{"reason", value_t(std::string("scheduler"))}});
   cvc::app &app = ctx->root->context();
   scratch_node scratch(app);
-  try {
+  try { // the checksum, then the seal, before anything is decoded
     unseal_snapshot(app, snap->data, *scratch);
-  } catch (const std::invalid_argument &e) {
-    throw dsl_error("ValueError", std::string("restore: ") + e.what(), "dsl",
-                    {{"reason", value_t(std::string("seal"))}});
+  } catch (const snapshot_refused &e) {
+    throw dsl_error("ValueError", std::string("restore: ") + e.what() + "; nothing was restored",
+                    "dsl", {{"reason", value_t(e.reason)}});
   }
   bool clamped = false;
   std::function<void(int)> spawned;

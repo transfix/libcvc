@@ -4,17 +4,28 @@
  *
  * The snapshot verb (docs/STATE_EXEC_DEVELOPER_GUIDE.md section 9) gives a program what
  * encode_process wrote, as bytes it can keep, store or send, and the restore verb makes a process
- * of them again. The bytes are sealed: an HMAC-SHA256 tag under a key the app keeps (one per
- * cvc::app, made at random at its first snapshot unless a host set one) covers them, so bytes a
- * program edited, or that another app sealed, are refused before anything is decoded. The decoder
- * and the evaluator trust a snapshot's frames (their indexes and slots), so only bytes this app
- * made reach them. What a restored process may do is still its restorer's to give (the restore
- * verb, snapshot_intrinsics.cpp): a seal says where the bytes came from, not who may use them.
+ * of them again. The bytes carry two checks, both made when the snapshot is taken and both checked
+ * before anything is decoded:
+ *
+ * - its checksum, snapshot_digest (snapshot_digest.h) over the encoded state: bytes that changed
+ *   after the snapshot was taken (in a store, on a wire) are refused as a checksum mismatch. The
+ *   same digest checks the shell's moves.
+ * - its seal, an HMAC-SHA256 tag under a key the app keeps (one per cvc::app, made at random at its
+ *   first snapshot unless a host set one): a checksum shows the bytes are the ones taken, not that
+ *   this app took them, since a program that edits the bytes can compute a checksum too. Bytes the
+ *   app did not seal are refused.
+ *
+ * The decoder and the evaluator trust a snapshot's frames (their indexes and slots), so only bytes
+ * this app made reach them. What a restored process may do is still its restorer's to give (the
+ * restore verb, snapshot_intrinsics.cpp): a seal says where the bytes came from, not who may use
+ * them.
  */
 #ifndef CVC_STATE_EXEC_PROCESS_SNAPSHOT_H
 #define CVC_STATE_EXEC_PROCESS_SNAPSHOT_H
 
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace cvc {
 class app;
@@ -34,16 +45,30 @@ std::string encode_state_entries(cvc::state &node);
 /// snapshot").
 void decode_state_entries(const std::string &bytes, cvc::state &into, const char *what);
 
-/// The snapshot verb's bytes: the subtree encode_process wrote at `node` (encode_state_entries),
-/// after "cvcsnap1" and an HMAC-SHA256 tag of 32 bytes over both, under `app`'s snapshot key.
-/// Throws as encode_state_entries does. Any thread.
+/// The snapshot verb's bytes: "cvcsnap1"; the checksum, snapshot_digest of the entries ("sha256:"
+/// and 64 hex digits); an HMAC-SHA256 tag of 32 bytes under `app`'s snapshot key over the prefix,
+/// the checksum and the entries; then the entries, the subtree encode_process wrote at `node`
+/// (encode_state_entries). Throws as encode_state_entries does. Any thread.
 std::string seal_snapshot(cvc::app &app, cvc::state &node);
 
-/// What seal_snapshot sealed, written under `into` (which should be empty). Throws
-/// std::invalid_argument, with nothing written, for bytes that are not a snapshot sealed with
-/// `app`'s key: too short, another prefix, or a tag that doesn't match (the bytes were edited, or
-/// another app sealed them). Any thread.
+/// Why unseal_snapshot refused bytes, with nothing written: `reason` is "checksum" when the entries
+/// don't match the checksum taken with them (what() is check_snapshot_digest's "checksum mismatch:
+/// sent sha256:..., got sha256:..."), or "seal" for bytes this app did not seal (too short, another
+/// prefix, or a tag that doesn't match: edited, checksum included, or another app's).
+struct snapshot_refused : std::invalid_argument {
+  snapshot_refused(std::string why, const std::string &message)
+      : std::invalid_argument(message), reason(std::move(why)) {}
+  std::string reason;
+};
+
+/// What seal_snapshot sealed, written under `into` (which should be empty). Checks the checksum,
+/// then the seal, before it decodes anything; throws snapshot_refused, with nothing written, for
+/// either. Any thread.
 void unseal_snapshot(cvc::app &app, const std::string &bytes, cvc::state &into);
+
+/// The checksum a snapshot's bytes carry (snapshot_digest's form), as taken with it, or "" for
+/// bytes that are not a snapshot. It is not checked here: unseal_snapshot checks it.
+std::string snapshot_checksum(const std::string &bytes);
 
 /// The exit error of a process that `(snapshot pid #t)` ended: it was moved, and goes on where the
 /// snapshot is restored. A host that reports its children that ended killed leaves these out.

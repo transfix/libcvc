@@ -16,6 +16,7 @@
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/snapshot_digest.h>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
@@ -401,9 +402,11 @@ TEST(SnapshotVerbsAsync, AnAsyncCallInFlightIsRefused) {
 // Forged and edited snapshots
 // ---------------------------------------------------------------------------
 
-// Bytes no snapshot made, an edited snapshot, a string: refused before anything is decoded.
+// Bytes that changed after the snapshot was taken fail its checksum; bytes this app didn't seal
+// fail its seal. Either is a ValueError naming which, and nothing is restored.
 TYPED_TEST(SnapshotVerbs, EditedOrForgedBytesAreRefused) {
   auto &h = this->h;
+  // The layout (process_snapshot.h): "cvcsnap1", 71 bytes of checksum, a 32-byte tag, the entries.
   const std::vector<value_t> r = list_of(h.run(
       R"S((begin
             (set c (spawn ")S" +
@@ -412,21 +415,121 @@ TYPED_TEST(SnapshotVerbs, EditedOrForgedBytesAreRefused) {
             (set why (lambda (b) (try (restore b) (catch (ValueError e) (get-attr e "reason")))))
             (set n (bytes.length s))
             (set bumped (lambda (k) (bytes.from-list (list (% (+ (bytes.byte-at s k) 1) 256)))))
+            (set at (lambda (k)
+                      (bytes.concat (bytes.slice s 0 k) (bumped k) (bytes.slice s (+ k 1)))))
             (list
-              (why (bytes.concat (bytes.slice s 0 (- n 1)) (bumped (- n 1)))) ; its last byte
-              (why (bytes.concat (bytes.slice s 0 10) (bumped 10) (bytes.slice s 11))) ; its seal
-              (why (bytes.slice s 0 (- n 1)))
-              (why (bytes.concat (bytes.slice s 0 20) (bytes.slice s 21)))
+              (why (at (- n 1)))                                  ; its state's last byte
+              (why (at 10))                                       ; its checksum
+              (why (bytes.slice s 0 (- n 1)))                     ; cut short
+              (why (bytes.concat (bytes.slice s 0 20) (bytes.slice s 21))) ; a byte gone
+              (why (at 90))                                       ; its seal
               (why (string.encode "cvcsnap1 is not enough"))
               (try (restore "a string") (catch (TypeError e) "type"))
+              (try (restore (at (- n 1))) (catch (ValueError e) (get-attr e "message")))
               (restore s))))S"));
-  ASSERT_EQ(r.size(), 7u);
-  for (std::size_t i = 0; i < 5; ++i)
-    EXPECT_EQ(text_of(r[i]), "seal") << i;
-  EXPECT_EQ(text_of(r[5]), "type");
-  const int moved = static_cast<int>(int_of(r[6])); // the unedited one restores
+  ASSERT_EQ(r.size(), 9u);
+  for (std::size_t i = 0; i < 4; ++i)
+    EXPECT_EQ(text_of(r[i]), "checksum") << i;
+  EXPECT_EQ(text_of(r[4]), "seal");
+  EXPECT_EQ(text_of(r[5]), "seal");
+  EXPECT_EQ(text_of(r[6]), "type");
+  const std::string said = text_of(r[7]);
+  EXPECT_NE(said.find("checksum mismatch: sent sha256:"), std::string::npos) << said;
+  EXPECT_NE(said.find("nothing was restored"), std::string::npos) << said;
+  const int moved = static_cast<int>(int_of(r[8])); // the unedited one restores
   ASSERT_TRUE(h.result(moved).has_value()) << h.error(moved);
   EXPECT_EQ(int_of(*h.result(moved)), kBusySum);
+}
+
+// A refused restore starts nothing and leaves the source as it was: a paused source, snapshotted
+// without `end`, stays paused with the steps it had, and goes on when resumed.
+TYPED_TEST(SnapshotVerbs, AChecksumMismatchRestoresNothingAndLeavesTheSourceAlone) {
+  auto &h = this->h;
+  const std::vector<value_t> r = list_of(h.run(
+      R"S((begin
+            (set c (spawn ")S" +
+      std::string(kBusy) + R"S("))
+            (sleep 0) (sleep 0)
+            (pause c)
+            (set s (snapshot c))
+            (set steps (get-attr (inspect c) "steps"))
+            (set n (bytes.length s))
+            (set last (% (+ (bytes.byte-at s (- n 1)) 1) 256))
+            (set edited (bytes.concat (bytes.slice s 0 (- n 1)) (bytes.from-list (list last))))
+            (set before (length (ps)))
+            (set why (try (restore edited) (catch (ValueError e) (get-attr e "reason"))))
+            (list c why (length (ps)) before (get-attr (inspect c) "status") steps
+                  (get-attr (inspect c) "steps"))))S"));
+  ASSERT_EQ(r.size(), 7u);
+  const int c = static_cast<int>(int_of(r[0]));
+  EXPECT_EQ(text_of(r[1]), "checksum");
+  EXPECT_EQ(int_of(r[2]), int_of(r[3])) << "no process was started";
+  EXPECT_EQ(text_of(r[4]), "paused");
+  EXPECT_GT(int_of(r[5]), 0);
+  EXPECT_EQ(int_of(r[6]), int_of(r[5])) << "the source took no step";
+  EXPECT_EQ(h.info(c).status, process_status::paused);
+  ASSERT_TRUE(h.sched.resume(c));
+  h.run_all();
+  ASSERT_TRUE(h.result(c).has_value()) << h.error(c);
+  EXPECT_EQ(int_of(*h.result(c)), kBusySum);
+}
+
+// A move that ends the source only once the restore took: pause it, snapshot it without `end`,
+// restore, then kill the source. The restored one ends as an unmoved one does.
+TYPED_TEST(SnapshotVerbs, ACheckedMoveEndsTheSourceAfterTheRestore) {
+  auto &h = this->h;
+  const int alone = static_cast<int>(int_of(h.run("(spawn " + quoted(kBusy) + ")")));
+  ASSERT_TRUE(h.result(alone).has_value()) << h.error(alone);
+  const std::vector<value_t> r =
+      list_of(h.run("(begin (set c (spawn " + quoted(kBusy) +
+                    ")) (sleep 0) (sleep 0) (pause c)"
+                    " (set m (restore (snapshot c))) (kill c) (list c m))"));
+  ASSERT_EQ(r.size(), 2u);
+  const int source = static_cast<int>(int_of(r[0]));
+  const int moved = static_cast<int>(int_of(r[1]));
+  EXPECT_EQ(h.info(source).status, process_status::killed);
+  ASSERT_TRUE(h.result(moved).has_value()) << h.error(moved);
+  EXPECT_EQ(int_of(*h.result(moved)), kBusySum);
+  EXPECT_EQ(h.info(moved).step_count, h.info(alone).step_count);
+}
+
+// The checksum is snapshot_digest over the encoded state, carried in the bytes. It shows the bytes
+// are the ones taken; it is not a seal: bytes edited with their checksum made again still fail.
+TEST(SnapshotSeal, AChecksumIsNotASeal) {
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  root("snap.a").value("1");
+  root("snap.b.c").value("two");
+  cvc::state &node = root("snap");
+  const std::string entries = encode_state_entries(node);
+  const std::string sealed = seal_snapshot(app, node);
+  EXPECT_EQ(snapshot_checksum(sealed), snapshot_digest(entries));
+  EXPECT_EQ(snapshot_checksum("not a snapshot"), "");
+  unseal_snapshot(app, sealed, root("back")); // the bytes as taken restore
+  EXPECT_EQ(root("back.b.c").value(), "two");
+  // One byte of the state changed: the checksum says so.
+  std::string edited = sealed;
+  edited.back() = static_cast<char>(edited.back() ^ 1);
+  try {
+    unseal_snapshot(app, edited, root("x1"));
+    ADD_FAILURE() << "an edited snapshot restored";
+  } catch (const snapshot_refused &e) {
+    EXPECT_EQ(e.reason, "checksum");
+    EXPECT_EQ(std::string(e.what()).rfind("checksum mismatch: sent sha256:", 0), 0u) << e.what();
+  }
+  // The same edit with its checksum made again: the checksum matches, the seal doesn't.
+  const std::size_t header = 8 + 71 + 32;
+  std::string forged = edited;
+  forged.replace(8, 71, snapshot_digest(std::string_view(edited).substr(header)));
+  EXPECT_EQ(snapshot_checksum(forged), snapshot_digest(std::string_view(forged).substr(header)));
+  try {
+    unseal_snapshot(app, forged, root("x2"));
+    ADD_FAILURE() << "a forged snapshot restored";
+  } catch (const snapshot_refused &e) {
+    EXPECT_EQ(e.reason, "seal") << e.what();
+  }
+  EXPECT_EQ(root("x1").childNames().size(), 0u) << "nothing written";
+  EXPECT_EQ(root("x2").childNames().size(), 0u) << "nothing written";
 }
 
 // ---------------------------------------------------------------------------

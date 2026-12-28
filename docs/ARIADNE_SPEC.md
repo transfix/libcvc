@@ -5158,11 +5158,19 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `pid`. A process of another user, or one outside the program's chroot, is a `PermissionError`
   (`reason` `"uid"`, `"scope"`), since its snapshot holds its values; a pid of another owner or
   execution group is nil.
-- A snapshot is sealed: its bytes carry an HMAC-SHA256 under the app's key, which `restore`
-  checks before it reads anything else. Bytes the app did not seal, an edited snapshot and
-  another app's are a `ValueError` (`reason` `"seal"`). The key is the app's own, made when it
-  first seals, so a snapshot restores only in the app that took it, unless the host gives both
-  apps one key (`set_snapshot_key`). The seal says the app made the bytes; it does not hide them.
+- A snapshot carries a checksum and a seal, both made when it is taken, and `restore` checks both
+  before it reads anything else; either refusal restores nothing. The checksum is SHA-256 over the
+  snapshot's state (`snapshot_digest`, which the shell's moves check too): bytes that changed
+  after the snapshot was taken are a `ValueError` (`reason` `"checksum"`, saying `checksum
+  mismatch: sent sha256:..., got sha256:...`). The seal is an HMAC-SHA256 under the app's key,
+  since anyone can make a checksum again: bytes the app did not seal, bytes edited with their
+  checksum made again, and another app's are a `ValueError` (`reason` `"seal"`). The key is the
+  app's own, made when it first seals, so a snapshot restores only in the app that took it, unless
+  the host gives both apps one key (`set_snapshot_key`). The seal says the app made the bytes; it
+  does not hide them.
+- `(snapshot pid #t)` ends the process when the snapshot is taken, before any restore. A move that
+  must keep its process when the restore is refused pauses it, takes the snapshot without `end`,
+  restores, and then kills the source, or resumes it if the restore was refused.
 - A restored process takes nothing from its snapshot that its restorer lacks. It is the
   restorer's child, with the restorer's user id and owner; it has the verbs a `spawn`ed child of
   the restorer has, so a function its snapshot's process had and those children lack is unbound;

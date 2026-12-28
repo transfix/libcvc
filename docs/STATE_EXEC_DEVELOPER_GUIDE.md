@@ -3852,13 +3852,32 @@ host object), and `"too big"` (more bytes than the caller may allocate at once,
 `PermissionError` (`reason` `"uid"` or `"scope"`): its snapshot holds its values, and the bytes
 are readable.
 
-**The seal.** The evaluator trusts a decoded frame (its indexes and slots), so a forged frame
-could read out of bounds. A snapshot's bytes therefore carry an HMAC-SHA256, under a key of the
-app's own (`cvc::app`, made at its first seal), over the bytes after a `cvcsnap1` prefix.
-`restore` checks it before decoding anything: bytes the app did not seal, edited bytes and
-another app's are a `ValueError` (`reason` `"seal"`). A host whose snapshots must restore in
-another app (another run, another process) gives both the same key, with `set_snapshot_key` in
-`process_snapshot.h`.
+**The checksum and the seal.** A snapshot's bytes are `cvcsnap1`, its checksum, its seal, then
+its state (`encode_state_entries`, `process_snapshot.h`). `restore` checks the checksum, then the
+seal, before it decodes anything, and either refusal restores nothing:
+
+- The checksum is `snapshot_digest` (`snapshot_digest.h`) over the state, made on the source when
+  the snapshot is taken: `sha256:` and 64 hex digits, the digest the shell's moves check. A
+  restore makes it again over the state it got; bytes that changed after the snapshot was taken
+  (in a store, on a wire) are a `ValueError` with `reason` `"checksum"`, whose message is
+  `check_snapshot_digest`'s `checksum mismatch: sent sha256:..., got sha256:...`.
+- The seal is an HMAC-SHA256 over the prefix, the checksum and the state, under a key of the app's
+  own (`cvc::app`, made at its first seal). A checksum shows the bytes are the ones taken, not
+  that this app took them: a program holds the bytes and can make a checksum for any it writes,
+  and the evaluator trusts a decoded frame (its indexes and slots), so a forged frame could read
+  out of bounds. Bytes the app did not seal, bytes edited with their checksum made again, and
+  another app's are a `ValueError` with `reason` `"seal"`. A host whose snapshots must restore in
+  another app (another run, another process) gives both the same key, with `set_snapshot_key`.
+
+**A move that survives a refused restore.** `(snapshot pid #t)` ends the process when the
+snapshot is taken, so a refused restore leaves nothing running. A move whose bytes travel (a
+store, a wire) keeps the source until the restore took:
+
+```lisp
+(pause c)                                       ; c holds still
+(set m (try (restore (snapshot c)) (catch (ValueError e) nil)))
+(if m (kill c) (resume c))                      ; refused: c goes on where it was
+```
 
 **What a restore gives.** A restored process takes nothing from its snapshot that its restorer
 lacks. A sealed snapshot may have been taken from a more privileged process, so the restore
