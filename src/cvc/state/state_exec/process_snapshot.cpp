@@ -1,6 +1,7 @@
 // A process's snapshot as sealed bytes (process_snapshot.h): a state subtree as CBOR entries, and
 // the app's key that seals them.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cvc/core/app.h>
@@ -93,7 +94,7 @@ bool same_bytes(const std::string &a, const std::string &b) {
 
 } // namespace
 
-std::string encode_state_entries(cvc::state &node) {
+std::string encode_state_entries(cvc::state &node, const std::vector<std::string> &skip) {
   std::vector<value_t> entries;
   // Pre-order, each entry [parent index, name, value]; the root is entry 0, its parent -1.
   struct Item {
@@ -114,9 +115,12 @@ std::string encode_state_entries(cvc::state &node) {
     const std::int64_t index = static_cast<std::int64_t>(entries.size());
     entries.push_back(make_list({value_t(it.parent), value_t(it.name), value_t(it.node->value())}));
     const std::vector<std::string> kids = it.node->childNames();
-    for (auto k = kids.rbegin(); k != kids.rend(); ++k) // the stack pops them in order
+    for (auto k = kids.rbegin(); k != kids.rend(); ++k) { // the stack pops them in order
+      if (index == 0 && std::find(skip.begin(), skip.end(), *k) != skip.end())
+        continue; // one of `node`'s own that the caller leaves out
       if (cvc::state *child = it.node->findDescendant(*k))
         todo.push_back({child, index, *k});
+    }
   }
   return encode_cbor(make_list(std::move(entries)));
 }

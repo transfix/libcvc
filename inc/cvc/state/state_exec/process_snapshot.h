@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace cvc {
 class app;
@@ -35,10 +36,13 @@ class state;
 namespace cvc::state_exec {
 
 /// The subtree at `node` as bytes: one CBOR array of [parent, name, value] entries in pre-order,
-/// so its depth does not follow the tree's. Throws std::runtime_error for a node that holds a host
+/// so its depth does not follow the tree's. `skip` names children of `node` itself to leave out,
+/// with their subtrees (a deeper node of the same name stays); with none, or names `node` lacks,
+/// the bytes are the same as without it. Throws std::runtime_error for a node that holds a host
 /// object (a data object's payload, in the node's data), which bytes cannot carry; the message
-/// names its type. Shared with the shell's move (cvc::ariadne::encode_move_snapshot).
-std::string encode_state_entries(cvc::state &node);
+/// names its type. Shared with the shell's moves (cvc::ariadne::encode_move_snapshot), whose
+/// whole-document move leaves out the command line it sends apart.
+std::string encode_state_entries(cvc::state &node, const std::vector<std::string> &skip = {});
 
 /// Writes what encode_state_entries made under `into` (which should be empty). Throws
 /// std::runtime_error for bytes that are not such entries, naming them as `what` ("a move's

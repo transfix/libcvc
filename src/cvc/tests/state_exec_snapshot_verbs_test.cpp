@@ -493,6 +493,28 @@ TYPED_TEST(SnapshotVerbs, ACheckedMoveEndsTheSourceAfterTheRestore) {
   EXPECT_EQ(h.info(moved).step_count, h.info(alone).step_count);
 }
 
+// A skip leaves out the named children of the node itself, with their subtrees, and nothing else:
+// a deeper node of the same name stays, and no skip (or a name the node lacks) is the same bytes.
+TEST(SnapshotSeal, EntriesLeaveOutOnlyTheNodesOwnChildrenNamed) {
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  root("doc.a").value("1");
+  root("doc.argv.0").value("x");
+  root("doc.args").value("y");
+  root("doc.b.argv").value("deep");
+  cvc::state &doc = root("doc");
+  const std::string all = encode_state_entries(doc);
+  EXPECT_EQ(encode_state_entries(doc, {}), all);
+  EXPECT_EQ(encode_state_entries(doc, {"nothing-here"}), all);
+  const std::string some = encode_state_entries(doc, {"argv", "args"});
+  EXPECT_LT(some.size(), all.size());
+  decode_state_entries(some, root("back"), "a test's entries");
+  const std::vector<std::string> kids = root("back").childNames();
+  EXPECT_EQ(kids, (std::vector<std::string>{"a", "b"}));
+  EXPECT_EQ(root("back.a").value(), "1");
+  EXPECT_EQ(root("back.b.argv").value(), "deep");
+}
+
 // The checksum is snapshot_digest over the encoded state, carried in the bytes. It shows the bytes
 // are the ones taken; it is not a seal: bytes edited with their checksum made again still fail.
 TEST(SnapshotSeal, AChecksumIsNotASeal) {
