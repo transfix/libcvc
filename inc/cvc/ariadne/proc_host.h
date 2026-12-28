@@ -2,7 +2,7 @@
 #define CVC_ARIADNE_PROC_HOST_H
 
 // Ariadne — a host letting its documents run OS programs (docs/roadmap/ARIADNE_STDIO.md 5.10,
-// IO-9a; docs/ARIADNE.md §10.10).
+// IO-9a; docs/ARIADNE.md §10.11).
 //
 // A document runs a program only when its host says which, as it reaches the network only when its
 // host says where (net_host.h). ari, arigl, arisrv and cvc exec take, on their command line:

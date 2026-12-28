@@ -4648,7 +4648,7 @@ entry's warning already says so. An entry is one of:
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
-  | `proc.run` | runs the programs it names, `{name: proc.run, programs: [git, "convert {path} -resize {int}x{int} {path}"]}`, of the host's `--proc-*` lines (§10.10); an entry is a program (every line the host has for it) or one line as the host writes it; `{proc.run: [git]}` in `grants:` limits which |
+  | `proc.run` | runs the programs it names, `{name: proc.run, programs: [git, "convert {path} -resize {int}x{int} {path}"]}`, of the host's `--proc-*` lines (§10.11); an entry is a program (every line the host has for it) or one line as the host writes it; `{proc.run: [git]}` in `grants:` limits which |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
   on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
@@ -12724,7 +12724,67 @@ last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs 
 the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
-### 10.10 Running programs: `proc-run`
+### 10.10 TCP and TLS sockets: the `net-*` verbs
+
+The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
+(`tcps://host:port`), to a server that speaks a line or binary protocol with no HTTP in front of
+it: an NMDC hub, IRC, a mail server for a test. They run on a connection engine of the host's own
+(ARIADNE_NET_ENGINE.md N4), made the first time a program connects, with one I/O thread of its
+own, so a program only queues and takes. Native hosts have them; a browser has no sockets, so
+`(has? "net-connect")` is false there.
+
+| verb | what |
+|---|---|
+| `(net-connect URL [OPTS])` | a handle (`"tcp:3"`) at once; it connects in the background, and its first event says how |
+| `(net-poll H [MAX])` | a list of the events in, at most `MAX` (all by default); never waits |
+| `(net-recv H [SECONDS])`, `net-recv-async` | the events in, waiting up to `SECONDS` (30) for one; an empty list when none came |
+| `(net-send H DATA)` | queue `DATA`, bytes or a string (as UTF-8), to go out; `#t`. Sends before `connected` go out once it is. An error once `H` is closed |
+| `(net-set-framing H FRAMING)` | `H`'s framing from the next byte not yet split; `#t` |
+| `(net-close H [FLUSH])` | close `H` (what is queued goes out first unless `FLUSH` is `#f`) and forget it; `#t` if it was open, never an error |
+| `(net-status H)` | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or `nil` for a handle not there; `state` is `connecting`, `open` or `closed` |
+| `(net-open? H)` | whether `H` is connected and not closed |
+
+- An event is a dict:
+  - `{type "connected" info}`, where `info` is `{peer local tls_version tls_cipher tls_sni
+    tls_peer_sha256 tls_peer_keyprint}`;
+  - `{type "frames" data}`, `data` a list of bytes, one a frame;
+  - `{type "closed" reason message}`, the last. `reason` is one of the engine's:
+    `peer_closed`, `program`, `error`, `frame_too_long`, `resolve_failed`, `connect_failed`,
+    `connect_timeout`, `tls_handshake`, `tls_verify`, `pin_mismatch`, `address_refused`, ... and
+    `unread` when more than 16 MiB came that the program did not take.
+- `OPTS`:
+  - `framing`: `"raw"` (each read as it comes, the default), `(dict "delimiter" "|")` (frames
+    end at that byte, which they keep; NMDC's), or `(dict "length" 2)` (a 1-, 2- or 4-byte
+    big-endian length before each frame). The host splits the frames, so a program never joins
+    reads;
+  - `max_frame`: a longer frame closes the socket (`frame_too_long`); 65536 by default, at most
+    16 MiB;
+  - `timeout`: seconds to resolve and connect (10);
+  - `tls`, for `tcps://` only: `(dict "sni" NAME "pin" KEYPRINT "verify" V "ca" PATH)`.
+    `verify` is `"system"` (the default: the system's roots, and the host's name),
+    `"ca_file"` (the roots in `ca`, a file the document may read; `ca` alone means it) or
+    `"none"`. `pin` is a keyprint, `SHA256/` and 52 base32 digits (ADC's KEYP): the server's
+    certificate must have it, as well as passing `verify`. So `(dict "verify" "none" "pin" KP)`
+    trusts a self-signed server by its keyprint. Another key in `tls` is an error.
+- `H` is a handle string, so a program can keep it in state. An app has at most 64 open; a
+  socket's handle stays until `net-close`, even once it has closed.
+- **The policy.** A socket's origin needs its own `allow` line, or its scheme's wildcard
+  (`allow tcp://*`, `allow tcps://*`), and then each address its host resolves to is checked
+  before the host connects there:
+  - a wildcard, or a line naming a host, reaches public addresses only;
+  - a loopback, private, link-local, shared (CGNAT) or cloud-metadata address is reached only by
+    a line naming that very address and port: `allow tcp://192.168.1.5:411`, `allow
+    tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
+    private.
+
+  A line that names a host never reaches a private address, whatever the name resolves to, so a
+  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
+  So a name can't lead a socket somewhere its line didn't say. A refused address closes the
+  socket with `address_refused`, and its message names the line that would allow it.
+- Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
+  `verbs:`), and its principal's network allowing the origin.
+
+### 10.11 Running programs: `proc-run`
 
 A document runs an OS program only when its host says which, the way it reaches the network only
 where its host says (§10.3). The design is
@@ -12876,66 +12936,6 @@ that document holds may have come from a client, so:
 document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
 
 ---
-
-### 10.10 TCP and TLS sockets: the `net-*` verbs
-
-The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
-(`tcps://host:port`), to a server that speaks a line or binary protocol with no HTTP in front of
-it: an NMDC hub, IRC, a mail server for a test. They run on a connection engine of the host's own
-(ARIADNE_NET_ENGINE.md N4), made the first time a program connects, with one I/O thread of its
-own, so a program only queues and takes. Native hosts have them; a browser has no sockets, so
-`(has? "net-connect")` is false there.
-
-| verb | what |
-|---|---|
-| `(net-connect URL [OPTS])` | a handle (`"tcp:3"`) at once; it connects in the background, and its first event says how |
-| `(net-poll H [MAX])` | a list of the events in, at most `MAX` (all by default); never waits |
-| `(net-recv H [SECONDS])`, `net-recv-async` | the events in, waiting up to `SECONDS` (30) for one; an empty list when none came |
-| `(net-send H DATA)` | queue `DATA`, bytes or a string (as UTF-8), to go out; `#t`. Sends before `connected` go out once it is. An error once `H` is closed |
-| `(net-set-framing H FRAMING)` | `H`'s framing from the next byte not yet split; `#t` |
-| `(net-close H [FLUSH])` | close `H` (what is queued goes out first unless `FLUSH` is `#f`) and forget it; `#t` if it was open, never an error |
-| `(net-status H)` | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or `nil` for a handle not there; `state` is `connecting`, `open` or `closed` |
-| `(net-open? H)` | whether `H` is connected and not closed |
-
-- An event is a dict:
-  - `{type "connected" info}`, where `info` is `{peer local tls_version tls_cipher tls_sni
-    tls_peer_sha256 tls_peer_keyprint}`;
-  - `{type "frames" data}`, `data` a list of bytes, one a frame;
-  - `{type "closed" reason message}`, the last. `reason` is one of the engine's:
-    `peer_closed`, `program`, `error`, `frame_too_long`, `resolve_failed`, `connect_failed`,
-    `connect_timeout`, `tls_handshake`, `tls_verify`, `pin_mismatch`, `address_refused`, ... and
-    `unread` when more than 16 MiB came that the program did not take.
-- `OPTS`:
-  - `framing`: `"raw"` (each read as it comes, the default), `(dict "delimiter" "|")` (frames
-    end at that byte, which they keep; NMDC's), or `(dict "length" 2)` (a 1-, 2- or 4-byte
-    big-endian length before each frame). The host splits the frames, so a program never joins
-    reads;
-  - `max_frame`: a longer frame closes the socket (`frame_too_long`); 65536 by default, at most
-    16 MiB;
-  - `timeout`: seconds to resolve and connect (10);
-  - `tls`, for `tcps://` only: `(dict "sni" NAME "pin" KEYPRINT "verify" V "ca" PATH)`.
-    `verify` is `"system"` (the default: the system's roots, and the host's name),
-    `"ca_file"` (the roots in `ca`, a file the document may read; `ca` alone means it) or
-    `"none"`. `pin` is a keyprint, `SHA256/` and 52 base32 digits (ADC's KEYP): the server's
-    certificate must have it, as well as passing `verify`. So `(dict "verify" "none" "pin" KP)`
-    trusts a self-signed server by its keyprint. Another key in `tls` is an error.
-- `H` is a handle string, so a program can keep it in state. An app has at most 64 open; a
-  socket's handle stays until `net-close`, even once it has closed.
-- **The policy.** A socket's origin needs its own `allow` line, or its scheme's wildcard
-  (`allow tcp://*`, `allow tcps://*`), and then each address its host resolves to is checked
-  before the host connects there:
-  - a wildcard, or a line naming a host, reaches public addresses only;
-  - a loopback, private, link-local, shared (CGNAT) or cloud-metadata address is reached only by
-    a line naming that very address and port: `allow tcp://192.168.1.5:411`, `allow
-    tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
-    private.
-
-  A line that names a host never reaches a private address, whatever the name resolves to, so a
-  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
-  So a name can't lead a socket somewhere its line didn't say. A refused address closes the
-  socket with `address_refused`, and its message names the line that would allow it.
-- Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
-  `verbs:`), and its principal's network allowing the origin.
 
 ## 11. Caveats — what is not yet wired
 

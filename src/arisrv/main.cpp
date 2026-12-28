@@ -439,7 +439,7 @@ int main(int argc, char **argv) {
   //   limits --proc-max-live, --proc-timeout, --proc-max-output, --proc-channel-capacity,
   //   --proc-kill-grace, --proc-rate
   //                              the OS programs the server document may run with proc-run, as
-  //                              ari takes them (docs/ARIADNE.md 10.10; ARIADNE_STDIO.md 5.10).
+  //                              ari takes them (docs/ARIADNE.md 10.11; ARIADNE_STDIO.md 5.10).
   //                              Only with --doc; a client's own program never has proc-run.
   //                              --proc-allow-any and each `*` line are warnings on stderr before
   //                              the relay up line, which says programs=, and again at shutdown;

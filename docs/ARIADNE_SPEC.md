@@ -5357,7 +5357,7 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
   `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
 - `code` is nil when a signal ended the program; `signal` names it.
 
-**Guide:** §10.10.
+**Guide:** §10.11.
 
 #### Data
 
