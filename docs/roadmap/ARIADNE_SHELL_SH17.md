@@ -3509,18 +3509,11 @@ turn both on where they land without a change here.
 SH17e-6's pins to `own` `0` are gone. The GL-free golden starts `ari-sandbox-test`, which has the
 probes; the picture starts `ari-sandbox`.
 
-**SH15's checks, as they were, with its waits longer and two readings changed:**
+**SH15's checks, as they were, with its waits longer and one reading changed:**
 
 - **Its waits.** A minute, up from 15 s, as the sandbox suites wait for a process. Each opening now
   starts a process, and on a loaded machine (this one at 100% CPU with other builds) one sat in
   `starting` past 15 s.
-
-- **A dataset's status.** SH15 reads `data.<name>.status` from a program in the application's
-  scope. In a process of its own, that program runs in the process (SH17c). There the data store
-  link leads outside the mount, so it crosses as its node's own value (5.4), and the program reads
-  no status.
-  - The golden reads the status as the shell does, through the link in the shell's tree.
-  - The shell draws the application's windows from that tree, so what the user sees is the same.
 - **The busy loop's notice.** In a process of its own, the application's readings come as its
   process sends them, not with the frame.
   - The runtime host draws its fifty frames in well under a second, before three held frames'
@@ -3558,10 +3551,9 @@ ways.
 
 **Found.** In a process of its own, a document's programs read `data.<name>` as the link node's own
 value. So `(state-get "data.sun.status")` returned nothing there, though the document's windows
-showed the status, since the shell draws them. It is no longer left for later: SH17d-9
-(transfix/libcvc#2027, 5.5) sends a dataset's status, error and progress to its process,
-read-only. The golden reads the status through the shell's link, which works either way; once both
-are in, its probe can read it in the process too.
+showed the status, since the shell draws them. SH17d-9 (transfix/libcvc#2027, 5.5) sends a dataset's
+status, error and progress to its process, read-only. So the golden reads the status as SH15 does,
+from a program in the application's scope, which runs in its process.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

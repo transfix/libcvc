@@ -515,26 +515,15 @@ public:
   // The test's own folder, where it wrote the feed: the user's files, as an application sees them.
   const fs::path &dir() const { return dir_.path; }
 
-  // Pump until application `id`'s dataset `name` has loaded: "" when it did, else its last status.
-  // In the shell's process, as the document reads it (its data.<name> is a link into the app's one
-  // data store). In a process of its own, as the shell reads it: there the store link crosses as
-  // its node's own value (ARIADNE_SHELL_SH17.md 5.5, the link path), so the document's programs
-  // see no status, and the shell, which draws its windows, follows the link.
+  // Pump until application `id`'s dataset `name` has loaded, as the document reads it (its
+  // data.<name> is a link into the app's one data store): "" when it did, else its last status. In
+  // a process of its own the status, error and progress are sent to it (ARIADNE_SHELL_SH17.md 5.5,
+  // SH17d-9).
   std::string dataset(const std::string &id, const std::string &name) {
-    if (process(id)) {
-      const std::string entry = "ui.shell.includes." + id + ".data." + name;
-      std::string node, status;
-      until([&] {
-        node = cvc::state::instance(app_)(entry).linkTarget();
-        status = node.empty() ? std::string() : peek(app_, node + ".status");
-        return status == "ready" || status == "error";
-      });
-      return status == "ready" ? std::string() : status + " " + peek(app_, node + ".error");
-    }
     const std::string program = "(begin (state-set \"probe.status\" (state-get \"data." + name +
                                 ".status\")) (state-set \"probe.error\" (state-get \"data." + name +
                                 ".error\")))";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(1);
     while (std::chrono::steady_clock::now() < deadline) {
       if (!run_in(id, program).empty())
         break;
