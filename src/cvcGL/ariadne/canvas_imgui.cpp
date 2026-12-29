@@ -645,17 +645,32 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   if (spec.interactive)
     keepTouchDrag();
 
-  if (!ImGui::IsItemVisible()) { // scrolled out of its window's view: nothing to draw
-    finish();
-    return ev;
+  if (ImGui::IsItemVisible()) { // else scrolled out of its window's view: nothing to draw
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    if (spec.prims_for) { // a fixed widget's prims (CV8a), for this box and this pointer
+      ariadne::CanvasSpec fixed = spec;
+      fixed.prims = spec.prims_for(ev, fixed.revision);
+      draw_canvas_on(dl, fixed, p0.x, p0.y, p1.x, p1.y, s);
+    } else {
+      draw_canvas_on(dl, spec, p0.x, p0.y, p1.x, p1.y, s);
+    }
+    // The frame a control beside its label has: a look's control_border, none in ImGui's styles.
+    if (spec.label_beside)
+      ImGui::RenderFrameBorder(p0, p1, ImGui::GetStyle().FrameRounding);
   }
-  // A fixed widget's prims (CV8a), for this box and this pointer.
-  const std::vector<ariadne::CanvasPrim> *drawn = spec.prims;
-  if (spec.prims_for) {
-    std::uint64_t rev = 0;
-    drawn = spec.prims_for(ev, rev);
-  }
-  ImDrawList *dl = ImGui::GetWindowDrawList();
+  finish();
+  return ev;
+#else
+  return Backend::canvas(label, spec);
+#endif
+}
+
+void ImGuiBackend::draw_canvas_on(ImDrawList *dl, const ariadne::CanvasSpec &spec, float x0,
+                                  float y0, float x1, float y1, float s) {
+#ifdef CVC_ENABLE_IMGUI
+  m_canvasDraw = CanvasDrawStats{};
+  const ImVec2 p0(x0, y0), p1(x1, y1);
+  const float bw = x1 - x0, bh = y1 - y0;
   const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
   dl->PushClipRect(p0, p1, true);
   if (spec.has_background) {
@@ -695,9 +710,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
     return texs.back().tex ? &texs.back() : nullptr;
   };
 
-  const std::size_t nprims = drawn ? drawn->size() : 0;
+  const std::size_t nprims = spec.prims ? spec.prims->size() : 0;
   for (std::size_t pi = 0; pi < nprims; ++pi) {
-    const ariadne::CanvasPrim &p = (*drawn)[pi];
+    const ariadne::CanvasPrim &p = (*spec.prims)[pi];
     if (const auto *f = std::get_if<ariadne::CanvasFill>(&p.what)) {
       pen.sampler(false);
       pen.fill(*f);
@@ -778,13 +793,34 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
         cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned int>(idx0))
       ++st.draw_calls;
   }
-  // The frame a control beside its label has: a look's control_border, none in ImGui's own styles.
-  if (spec.label_beside)
-    ImGui::RenderFrameBorder(p0, p1, ImGui::GetStyle().FrameRounding);
-  finish();
-  return ev;
 #else
-  return Backend::canvas(label, spec);
+  (void)dl, (void)spec, (void)x0, (void)y0, (void)x1, (void)y1, (void)s;
+#endif
+}
+
+// ARIADNE_CANVAS.md 5.1 the main window: the display, in the document's px (the UI's scale off),
+// and the pointer (SDL's and the browser's window coordinates, as ImGui's) at the UI's scale.
+std::array<float, 4> ImGuiBackend::main_window_area() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentContext())
+    return {0.0f, 0.0f, 1.0f, 1.0f};
+  const ImGuiIO &io = ImGui::GetIO();
+  const float s = ui_scale();
+  return {std::max(io.DisplaySize.x, 0.0f) / s, std::max(io.DisplaySize.y, 0.0f) / s, s, s};
+#else
+  return Backend::main_window_area();
+#endif
+}
+
+void ImGuiBackend::draw_main_canvas(const ariadne::CanvasSpec &spec) {
+#ifdef CVC_ENABLE_IMGUI
+  m_canvasDraw = CanvasDrawStats{};
+  const ImGuiIO &io = ImGui::GetIO();
+  if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f)
+    draw_canvas_on(ImGui::GetBackgroundDrawList(), spec, 0.0f, 0.0f, io.DisplaySize.x,
+                   io.DisplaySize.y, ui_scale());
+#else
+  (void)spec;
 #endif
 }
 
