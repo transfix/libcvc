@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -95,6 +96,10 @@ struct probe {
   std::atomic<int> ended{0};
   std::atomic<bool> late_finished{false};
   std::atomic<bool> a_done{false};
+  // (fanout n ms): the chunks that ran on pool workers, their CPU time, and the kernel thread's.
+  std::atomic<int> worker_chunks{0};
+  std::atomic<int64_t> worker_cpu_ns{0};
+  std::atomic<int64_t> kernel_cpu_ns{0};
 };
 
 // Sleep `ms` in 1 ms naps, checking cancelled() (and so recording the CPU time) between them.
@@ -215,14 +220,36 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
         };
       },
       opts);
-  // (fanout n ms): n chunks on app.computePool(), each ms of CPU time.
+  // (fanout n ms): n chunks on app.computePool(), each ms of its thread's CPU time. parallel_for's
+  // caller takes chunks too, all of them if no worker joins in time (a busy machine), so a chunk
+  // on the kernel's thread waits, sleeping, until a worker has taken one. The probe records the
+  // workers' chunks and their CPU time, and the kernel thread's CPU time over the whole fan-out.
   register_async_fn(
       env, host, "fanout",
       [&app, &p](std::span<const value_t> a) -> async_kernel {
         const int64_t n = int_arg(a, 0, 4), ms = int_arg(a, 1, 100);
         return [&app, &p, n, ms](async_call &) -> value_t {
+          const std::thread::id kernel_thread = std::this_thread::get_id();
+          const double kernel_cpu0 = thread_cpu_seconds();
           app.computePool().parallel_for(
-              static_cast<int>(n), [&](int) { spin(nullptr, ms, p); }, static_cast<int>(n));
+              static_cast<int>(n),
+              [&](int) {
+                if (std::this_thread::get_id() == kernel_thread) {
+                  const auto give_up = clock_type::now() + 10s;
+                  while (p.worker_chunks.load() == 0 && clock_type::now() < give_up)
+                    std::this_thread::sleep_for(1ms);
+                  spin(nullptr, ms, p);
+                  return;
+                }
+                ++p.worker_chunks;
+                const double cpu0 = thread_cpu_seconds();
+                spin(nullptr, ms, p);
+                p.worker_cpu_ns +=
+                    static_cast<int64_t>(std::llround(1e9 * (thread_cpu_seconds() - cpu0)));
+              },
+              static_cast<int>(n));
+          p.kernel_cpu_ns =
+              static_cast<int64_t>(std::llround(1e9 * (thread_cpu_seconds() - kernel_cpu0)));
           return value_t(n);
         };
       },
@@ -903,14 +930,21 @@ TEST(AsyncCalls, AnIoCallIsChargedItsOneStep) {
 }
 
 TEST(AsyncCalls, AS22_AFanOutsCpuTimeIsCharged) {
-  if (std::thread::hardware_concurrency() < 4)
-    GTEST_SKIP() << "needs 4 cores";
+  if (std::thread::hardware_concurrency() < 2)
+    GTEST_SKIP() << "needs a compute-pool worker";
   for_engines(kSchedulers, [](unsigned e) {
     world w(e);
     const int pid = w.run_to_end(w.submit("(fanout 4 100)"));
     const process_info i = w.info(pid);
-    EXPECT_GE(i.async_cpu_time, 0.3);
-    EXPECT_GT(i.async_cpu_time, i.async_time);
+    // Charged on top of the kernel thread's CPU time: the workers' chunks. Not checked against
+    // the run time, which the CPU time passes only if the chunks overlapped; on a busy machine
+    // they may run one after another.
+    ASSERT_GE(w.p.worker_chunks.load(), 1) << "no compute-pool worker took a chunk in 10 s";
+    const double worker_cpu = 1e-9 * double(w.p.worker_cpu_ns.load());
+    const double kernel_cpu = 1e-9 * double(w.p.kernel_cpu_ns.load());
+    EXPECT_GE(worker_cpu, 0.1);
+    EXPECT_GE(i.async_cpu_time, kernel_cpu + worker_cpu - 1e-6);
+    EXPECT_GE(i.async_cpu_time, 0.4 - 1e-6); // all four chunks
   });
 }
 
