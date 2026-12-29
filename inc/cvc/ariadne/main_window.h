@@ -2,9 +2,10 @@
 #define CVC_ARIADNE_MAIN_WINDOW_H
 // What the main window shows while no application has taken it over (docs/ARIADNE.md §5.31,
 // docs/roadmap/ARIADNE_SHELL.md 4.14): the document's 3D scene, a picture, a video, a colour, a
-// gradient at an angle, or a display list (docs/roadmap/ARIADNE_CANVAS.md 5.1). A document names it in its top-level `main_window:` block: literal fields,
-// and a state subtree (`bind:`) whose leaves win over them, read each frame. `override` is the
-// user's answer to an application that asks to take the main window over.
+// gradient at an angle, or a display list (docs/roadmap/ARIADNE_CANVAS.md 5.1). A document names it
+// in its top-level `main_window:` block: literal fields, and a state subtree (`bind:`) whose leaves
+// win over them, read each frame. `override` is the user's answer to an application that asks to
+// take the main window over.
 //
 // Pure: the description, its leaves (the subtree's keys, which a saver keeps and writes back),
 // and the geometry a backend draws (the gradient's bands, a picture's quads for each fit).

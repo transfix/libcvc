@@ -13971,7 +13971,7 @@ void Runtime::Impl::emit_main_window() {
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
     if (what != "image" && what != "video") { // no picture: nothing loading or failed
-      if (what != "canvas") // a canvas's pictures say (emit_main_canvas)
+      if (what != "canvas")                   // a canvas's pictures say (emit_main_canvas)
         main_window_status(std::string(), std::string());
       drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
     }
@@ -14026,11 +14026,10 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
       look.canvas_has_view != main_canvas_look_.canvas_has_view ||
       look.canvas_fit != main_canvas_look_.canvas_fit ||
       look.canvas_y_up != main_canvas_look_.canvas_y_up ||
-      (look.canvas_has_view &&
-       (look.canvas_view.x != main_canvas_look_.canvas_view.x ||
-        look.canvas_view.y != main_canvas_look_.canvas_view.y ||
-        look.canvas_view.w != main_canvas_look_.canvas_view.w ||
-        look.canvas_view.h != main_canvas_look_.canvas_view.h))) {
+      (look.canvas_has_view && (look.canvas_view.x != main_canvas_look_.canvas_view.x ||
+                                look.canvas_view.y != main_canvas_look_.canvas_view.y ||
+                                look.canvas_view.w != main_canvas_look_.canvas_view.w ||
+                                look.canvas_view.h != main_canvas_look_.canvas_view.h))) {
     main_canvas_w_ = own ? *own : Widget();
     main_canvas_w_.kind = Kind::Canvas;
     if (main_canvas_w_.label.empty())
@@ -14048,21 +14047,18 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
     main_canvas_look_ = look;
   }
   const std::array<float, 4> area = backend->main_window_area();
-  CanvasContext ctx{app,
-                    *backend,
-                    [this](const std::string &bind) { return resolve(bind); },
-                    [this](const std::string &expr) { return eval_text(expr); },
-                    [this](const std::string &expr) { return eval_text_or_literal(expr); },
-                    [this](const std::string &path) { return ensure_reactive().written(path); },
-                    [this](const std::string &event, const CanvasPointerEvent &p) {
-                      enqueue_canvas(event, p);
-                    },
-                    [this](const std::string &src, const std::string &auth) {
-                      return canvas_picture(src, auth);
-                    },
-                    [this](const std::string &msg) { warn_once(msg); },
-                    canvas_caches,
-                    chart_frame};
+  CanvasContext ctx{
+      app,
+      *backend,
+      [this](const std::string &bind) { return resolve(bind); },
+      [this](const std::string &expr) { return eval_text(expr); },
+      [this](const std::string &expr) { return eval_text_or_literal(expr); },
+      [this](const std::string &path) { return ensure_reactive().written(path); },
+      [this](const std::string &event, const CanvasPointerEvent &p) { enqueue_canvas(event, p); },
+      [this](const std::string &src, const std::string &auth) { return canvas_picture(src, auth); },
+      [this](const std::string &msg) { warn_once(msg); },
+      canvas_caches,
+      chart_frame};
   ctx.instance = "main_window";
   ctx.box_w = area[0];
   ctx.box_h = area[1];
