@@ -953,8 +953,11 @@ void a_new_look() {
   ImVec4 *const col = ImGui::GetStyle().Colors;
   for (const ImGuiCol which : {ImGuiCol_Border, ImGuiCol_TextDisabled}) {
     const ImVec4 was = col[which];
-    const ImU32 before = ImGui::GetColorU32(which);
     const std::string name = ImGui::GetStyleColorName(which);
+    // Two colours nothing else has (the editor's own mid grey is ImGui's disabled text's).
+    col[which] = ImVec4(0.9f, 0.3f, 0.7f, 1.f);
+    h.frame();
+    const ImU32 before = ImGui::GetColorU32(which);
     chk(vertices_of(before).count > 0, name + ": drawn in the style's colour");
     col[which] = ImVec4(0.2f, 0.9f, 0.4f, 1.f);
     h.frame();
