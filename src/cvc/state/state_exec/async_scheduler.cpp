@@ -3093,6 +3093,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
+    env.admit(*proc);
   const int pid = proc->pid;
   return restore_at(std::move(proc), pid, false, env.context).pid;
 }

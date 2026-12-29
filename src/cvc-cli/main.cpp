@@ -3434,6 +3434,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // A placeholder: the intrinsics reach the running process through sched.current_process().
   ictx.proc = cvc::state_exec::make_process();
   ictx.proc->status = cvc::state_exec::process_status::ready;
+  // A spawned child gets the intrinsics too, over a frozen base of builtins (make_spawn_context's
+  // default), as a host's children do: it can send messages, and siblings share no scope, so a
+  // program can snapshot and restore one (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9).
+  ictx.spawn_context = cvc::state_exec::make_spawn_context();
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();

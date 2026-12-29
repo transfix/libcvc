@@ -29,6 +29,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/snapshot_digest.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
@@ -867,9 +868,9 @@ struct SandboxPrograms::Impl {
       const auto info = sched.get_process_info(pid);
       if (info && !se::is_finished(info->status))
         return false;
-      if (info && info->status == se::process_status::killed)
-        warn("ari: on: spawned program did not complete: " +
-             sched.get_exit_error(pid).value_or("killed"));
+      const std::string why = sched.get_exit_error(pid).value_or("killed");
+      if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
+        warn("ari: on: spawned program did not complete: " + why); // a moved one goes on
       else if (info && info->status == se::process_status::failed)
         warn("ari: on: spawned program failed: " +
              failure_report(sched.get_exit_exception(pid), sched.get_exit_error(pid)));

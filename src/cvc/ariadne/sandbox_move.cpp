@@ -18,7 +18,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/exec_router.h>
-#include <cvc/state/state_exec/value_cbor.h>
+#include <cvc/state/state_exec/process_snapshot.h> // encode_state_entries
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,49 +30,8 @@ namespace cvc::ariadne {
 
 namespace se = cvc::state_exec;
 
-namespace {
-
-// The data type a host object's node names (the codec writes it beside the payload), if any.
-std::string data_type_of(cvc::state &holder) {
-  try {
-    if (cvc::state *t = holder.findDescendant("__data_type__"))
-      return t->value();
-  } catch (const std::exception &) {
-  }
-  return std::string();
-}
-
-} // namespace
-
 std::string encode_move_snapshot(cvc::state &node, const std::vector<std::string> &skip) {
-  std::vector<se::value_t> entries;
-  // Pre-order, each entry [parent index, name, value]; the root is entry 0, its parent -1.
-  struct Item {
-    cvc::state *node;
-    std::int64_t parent;
-    std::string name;
-  };
-  std::vector<Item> todo{{&node, -1, std::string()}};
-  while (!todo.empty()) {
-    Item it = std::move(todo.back());
-    todo.pop_back();
-    if (!it.node->data().empty()) {
-      const std::string type = data_type_of(*it.node);
-      throw std::runtime_error("it holds a host object" +
-                               (type.empty() ? std::string() : " (" + type + ")") +
-                               ", which cannot cross to another process");
-    }
-    const std::int64_t index = static_cast<std::int64_t>(entries.size());
-    entries.push_back(se::make_list(
-        {se::value_t(it.parent), se::value_t(it.name), se::value_t(it.node->value())}));
-    const std::vector<std::string> kids = it.node->childNames();
-    for (auto k = kids.rbegin(); k != kids.rend(); ++k) // the stack pops them in order
-      if (index == 0 && std::find(skip.begin(), skip.end(), *k) != skip.end())
-        continue;
-      else if (cvc::state *child = it.node->findDescendant(*k))
-        todo.push_back({child, index, *k});
-  }
-  return se::encode_cbor(se::make_list(std::move(entries)));
+  return se::encode_state_entries(node, skip);
 }
 
 std::string move_state_refusal(cvc::state &top, const std::vector<std::string> &skip) {
@@ -96,41 +55,7 @@ std::string move_state_refusal(cvc::state &top, const std::vector<std::string> &
 }
 
 void decode_move_snapshot(const std::string &bytes, cvc::state &into) {
-  se::value_t all;
-  try {
-    all = se::decode_cbor(bytes);
-  } catch (const std::invalid_argument &e) {
-    throw std::runtime_error(std::string("a move's snapshot that is not CBOR: ") + e.what());
-  }
-  const auto *list = std::get_if<se::list_ptr>(&all.v);
-  if (!list || !*list || (*list)->empty())
-    throw std::runtime_error("a move's snapshot that is not a list of entries");
-  std::vector<cvc::state *> nodes;
-  nodes.reserve((*list)->size());
-  for (const se::value_t &e : **list) {
-    const auto *entry = std::get_if<se::list_ptr>(&e.v);
-    if (!entry || !*entry || (*entry)->size() != 3)
-      throw std::runtime_error("a move's snapshot with an entry that is not [parent, name, value]");
-    const auto *parent = std::get_if<std::int64_t>(&(**entry)[0].v);
-    const auto *name = std::get_if<std::string>(&(**entry)[1].v);
-    const auto *value = std::get_if<std::string>(&(**entry)[2].v);
-    if (!parent || !name || !value)
-      throw std::runtime_error("a move's snapshot with an entry of the wrong types");
-    cvc::state *n = nullptr;
-    if (nodes.empty()) {
-      if (*parent != -1)
-        throw std::runtime_error("a move's snapshot whose first entry is not its root");
-      n = &into;
-    } else {
-      if (*parent < 0 || static_cast<std::size_t>(*parent) >= nodes.size() || name->empty() ||
-          name->find(cvc::state::SEPARATOR[0]) != std::string::npos)
-        throw std::runtime_error("a move's snapshot with an entry out of place");
-      n = &(*nodes[static_cast<std::size_t>(*parent)])(*name);
-    }
-    if (!value->empty())
-      n->value(*value);
-    nodes.push_back(n);
-  }
+  se::decode_state_entries(bytes, into, "a move's snapshot");
 }
 
 namespace {

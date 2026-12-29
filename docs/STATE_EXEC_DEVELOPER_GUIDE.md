@@ -3021,9 +3021,9 @@ work (`docs/STATE_EXEC_EXCEPTIONS.md` 3.8):
 
 A short budget limits what a call can do: at the default rate, 5000 steps are
 0.625 ms of CPU. Ariadne's actions run with `ariadne.limits.action_max_steps`
-(5000) and `ariadne.limits.action_max_time` (0.1 s), app-wide settings a
-document can't change, so a host whose documents call heavy async verbs
-raises them (`docs/ARIADNE.md` 2.2).
+(5000) and `ariadne.limits.action_max_time` (0.1 s), settings at the app's root
+(a mounted document gets what its outer document gives it), so a host whose
+documents call heavy async verbs raises them (`docs/ARIADNE.md` 2.2).
 
 #### Ariadne verbs
 
@@ -3769,11 +3769,15 @@ short-circuits this by directly injecting an `election-victory` message.
 
 ## 9. Process Migration
 
-A process can be migrated from one node to another: pause → serialize → send → start on the
+A program moves a process itself, within its app, with `snapshot` and `restore` (below): the
+process goes on from where it was, and ends as it would have.
+
+A host can migrate a process from one node to another: pause → serialize → send → start on the
 target → kill on the source. Today only the process's metadata travels. The target starts a new
 process that runs `nil` under that metadata, so the program does not go on there from where it
 was (see "What Migrates" below). Carrying the program itself is Stage M of
-[`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md) 4.20.
+[`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md) 4.20. No verb asks for such a
+migration: a program moves processes only within its app.
 
 ### Initiating Migration (C++)
 
@@ -3801,22 +3805,105 @@ on the scheduler's thread. The target ingests it in a posted entry of its own.
   `migrations_kill_failed`: the host decides what becomes of it, with `admin_kill`, or a resume
   to keep it here.
 
-### Self-Migration (from DSL)
+### A program moves a process: snapshot and restore
 
-A process can request its own migration by writing a request to the
-state tree that an external coordinator monitors:
+`(snapshot pid [end])` gives process `pid`'s snapshot as bytes. With a true `end`, the process is
+killed in the same between-steps action, once the snapshot is taken, so nothing it does after the
+snapshot is lost. Its exit error is `"moved"` (`kMovedExitError`, `process_snapshot.h`), and
+Ariadne, which warns of a document's child that ended killed, leaves such a one out. `(restore snap [name])` starts a new process from the bytes, as the caller's
+child, and gives its pid. Together they move a process: it goes on from where it was, and it ends
+as it would have, with the same result after the same number of steps.
 
 ```lisp
-;; A process writing a migration request for itself
-(begin
-  (set my-pid (self-pid))
-  (state-set
-    (str-concat "__migrate_request." (str my-pid))
-    "target-node-B")
-  ;; The coordinator or a management process can poll for
-  ;; __migrate_request.* entries and call coord.migrate()
-  my-pid)
+;; A child that sums 1..300, then sends the sum and the steps it took.
+(set busy "(begin (set n 0) (set i 0)
+             (while (< i 300) (begin (set i (+ i 1)) (set n (+ n i))))
+             (msg-send \"sums\" (str n))
+             (msg-send \"steps\" (str (get-attr (inspect (self-pid)) \"steps\"))))")
+(spawn busy)                          ; left alone
+(set alone (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(set c (spawn busy))
+(sleep 0)                             ; c runs a few steps
+(set moved (restore (snapshot c #t))) ; c ends there; a new child goes on from where it was
+(set after (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(list alone after (get-attr (inspect c) "exit_error"))
+;; → (("45150" "8138") ("45150" "8138") "moved") under cvc exec
 ```
+
+The caller waits at `snapshot` for the scheduler to take it between steps: a process is never
+taken mid-step, and a process can't snapshot itself (`RuntimeError`, `reason` `"current"`). A
+host's call, made between steps, takes it at once. A snapshot keeps what
+`state_value_codec.h` says (below): the stack, the variables, user classes, range loops, the
+park (a restored receiver waits on its channel again and gets the next message sent there),
+watches, signal handlers, pending signals and what the process has used.
+
+**Refusals.** A process that can't be taken now is a `RuntimeError` whose `reason` names why and
+whose `pid` names the process, and the process goes on, `end` or not. The reasons are those of
+`async_scheduler::can_snapshot` (on the sync scheduler, `scheduler::snapshot_refusal`):
+`"async call"` (one in flight, which can't resume after a restore), `"holder"` and
+`"lock wait"`, `"data work"`, `"shared"` (the isolation walk found a value it holds that another
+process reaches, as a fork's child shares its parent's frames), `"channel flow"` (a channel with
+IO-1 state); then `"unwritable"` (the codec refused a value: a generator other than a range, a
+host object), and `"too big"` (more bytes than the caller may allocate at once,
+`limits.max_alloc_bytes`).
+
+**Whose processes.** A pid of another owner, or not in the caller's execution group, is nil, as
+`kill` finds it. A process of another user, or one outside the caller's chroot, is a
+`PermissionError` (`reason` `"uid"` or `"scope"`): its snapshot holds its values, and the bytes
+are readable.
+
+**The checksum and the seal.** A snapshot's bytes are `cvcsnap1`, its checksum, its seal, then
+its state (`encode_state_entries`, `process_snapshot.h`). `restore` checks the checksum, then the
+seal, before it decodes anything, and either refusal restores nothing:
+
+- The checksum is `snapshot_digest` (`snapshot_digest.h`) over the state, made on the source when
+  the snapshot is taken: `sha256:` and 64 hex digits, the digest the shell's moves check. A
+  restore makes it again over the state it got; bytes that changed after the snapshot was taken
+  (in a store, on a wire) are a `ValueError` with `reason` `"checksum"`, whose message is
+  `check_snapshot_digest`'s `checksum mismatch: sent sha256:..., got sha256:...`.
+- The seal is an HMAC-SHA256 over the prefix, the checksum and the state, under a key of the app's
+  own (`cvc::app`, made at its first seal). A checksum shows the bytes are the ones taken, not
+  that this app took them: a program holds the bytes and can make a checksum for any it writes,
+  and the evaluator trusts a decoded frame (its indexes and slots), so a forged frame could read
+  out of bounds. Bytes the app did not seal, bytes edited with their checksum made again, and
+  another app's are a `ValueError` with `reason` `"seal"`. A host whose snapshots must restore in
+  another app (another run, another process) gives both the same key, with `set_snapshot_key`.
+
+**A move that survives a refused restore.** `(snapshot pid #t)` ends the process when the
+snapshot is taken, so a refused restore leaves nothing running. A move whose bytes travel (a
+store, a wire) keeps the source until the restore took:
+
+```lisp
+(pause c)                                       ; c holds still
+(set m (try (restore (snapshot c)) (catch (ValueError e) nil)))
+(if m (kill c) (resume c))                      ; refused: c goes on where it was
+```
+
+**What a restore gives.** A restored process takes nothing from its snapshot that its restorer
+lacks. A sealed snapshot may have been taken from a more privileged process, so the restore
+gives it the restorer's identity, `restore_env::admit` in `state_value_codec.h`:
+
+- the restorer's uid, owner and owner root, with the restorer as its parent, and a priority and
+  floor clamped as a spawned child's are;
+- the restorer's natives, from its spawn context as a spawned child's (the bare builtins without
+  one): a native the snapshot's process had that the restorer's children lack is unbound;
+- each limit the lower of the snapshot's and the restorer's (`max_steps`, `max_time`,
+  `max_step_time`, `max_memory`, `max_messages`, `max_message_bytes`, `max_alloc_bytes`,
+  `heap_check_steps`), and an async rate no lower than the restorer's;
+- the restorer's chroot, which must be the one the snapshot's process ran at, and a channel wait
+  only on a key the restorer could wait on (its own, a grant's, a declared global, a '#' key a
+  sandbox owns): otherwise a `PermissionError` (`reason` `"scope"` or `"channel"`), and nothing
+  starts.
+
+Its pid is new, and pids inside its values are not rewritten.
+
+**In Ariadne.** Both verbs are sandbox-safe. A sandboxed program's `snapshot` reaches only its
+own scope's processes in its own group (another's pid is a `PermissionError`), and its `restore`
+counts against its 64 live processes, as `spawn` and `fork` do. `has?` answers true for both.
+
+A process moves within its app. Moving it to another execution group of its spawn set stays the
+host's (`cvc::exec_pool::move`, [Moving a process between groups](#moving-a-process-between-groups)),
+and to another node, the coordinator's metadata-only `migrate` above: no verb asks for either.
 
 ### What Migrates
 
