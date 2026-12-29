@@ -80,6 +80,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h> // parse, parse_error
 #include <cvc/state/state_exec/process.h>
+#include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
@@ -11547,7 +11548,12 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
-    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    // SH17d-10 a reference to one of its data's outputs reads as the store's payload.
+    std::optional<SandboxOutputLookup> outputs;
+    se::cbor_options o = cbor_symbols();
+    if (slot.replica)
+      o.handles = &outputs.emplace(*slot.replica);
+    const se::value_t list = se::decode_cbor(args->data, o);
     const auto *items = std::get_if<se::list_ptr>(&list.v);
     if (!items || !*items)
       throw std::invalid_argument("not a list");
@@ -18893,9 +18899,9 @@ void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vect
     const auto info = on.get_process_info(pid);
     if (info && !se::is_finished(info->status))
       return false; // still in flight
-    if (info && info->status == se::process_status::killed)
-      warn_once(std::string("ari: on: spawned program did not complete: ") +
-                on.get_exit_error(pid).value_or("killed"));
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
+      warn_once("ari: on: spawned program did not complete: " + why); // a moved one goes on
     else if (info && info->status == se::process_status::failed)
       warn_once(std::string("ari: on: spawned program failed: ") +
                 failure_report(info->exit_exception, info->exit_error));
@@ -19028,11 +19034,12 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
       done(how);
       return true;
     }
-    if (info && info->status == se::process_status::killed)
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
       // The exit error says why: a syntax error (scripts are read inside the process), a runtime
-      // error or a resource limit.
-      warn_once(std::string("ari: on: ") + what + " did not complete: " +
-                on.get_exit_error(pid).value_or("killed") + program_tag(script));
+      // error or a resource limit. A moved one goes on where it was restored: no warning.
+      warn_once(std::string("ari: on: ") + what + " did not complete: " + why +
+                program_tag(script));
     else if (info && info->status == se::process_status::failed)
       // An exception the program didn't catch: its class, message and where it was raised.
       warn_once(std::string("ari: on: ") + what + " failed: " +
