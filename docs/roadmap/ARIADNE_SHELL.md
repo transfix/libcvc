@@ -2113,16 +2113,15 @@ main_window:
     terminals once a repaint), or the time the host pinned (`set_frame_clock`: `ari snapshot`, and
     AriRuntime's fixed clock, which then read their nominal rate). Never a document's ticks or its
     world's steps. Frames are counted over a quarter of a second, and each count is blended into
-    the shown number with a half-second time constant (`FrameRateMeter`, `frame_rate.h`), so it
+    the shown number with a quarter-second time constant (`FrameRateMeter`, `frame_rate.h`), so it
     changes four times a second without flickering; a frame a second or more late is shown as it
     is, and a clock that goes back starts the count afresh. It is measured whether or not it is
     shown, so it is right as soon as it is turned on.
   - *Where.* ImGui (arigl, arigl-web, ariglx-web) draws it on the background draw list, on a plate
-    of the window colour, in the UI's monospace face (`ImGuiOverlay::uiMonoFont`: the bundled
-    DejaVu Sans Mono, loaded beside the UI font and not merged into it, else ImGui's own scalable
-    face, which is monospace too; a context without either draws the UI font with each character
-    in a cell as wide as its widest digit). Themes' `mono` font (ARIADNE_THEMES.md 3.5, TH7) is
-    meant to take that face's place. FTXUI draws it in the cells at the right end of the row
+    of the window colour, in the monospace font's regular face (`ImGuiOverlay::monoFont(io, 0)`,
+    ARIADNE_THEMES.md 3.5: the system's, else Liberation Mono, else the bundled DejaVu Sans Mono;
+    a context without it draws the current font with each character in a cell as wide as its
+    widest digit). FTXUI draws it in the cells at the right end of the row
     below the menu bar, cleared to the terminal's own colours; tvision at the right end of its
     desktop's top row. A terminal's frame is a repaint, at most `RunOptions::fps` a second (20 by
     default), so that is the most it reads, and less shows the terminal falling behind.

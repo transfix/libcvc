@@ -76,6 +76,22 @@ bool symbol_reads_back(std::string_view name) {
   return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
 }
 
+// Whether `name` is a placeholder the reader keeps (parse_options::placeholders): `{`, a letter or
+// `_`, then letters, digits, `_`, `-` or `.`, and `}`.
+bool placeholder_symbol(std::string_view name) {
+  if (name.size() < 3 || name.front() != '{' || name.back() != '}')
+    return false;
+  const auto letter = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+  };
+  if (!letter(name[1]))
+    return false;
+  for (std::size_t i = 2; i + 1 < name.size(); ++i)
+    if (!letter(name[i]) && !(name[i] >= '0' && name[i] <= '9') && name[i] != '-' && name[i] != '.')
+      return false;
+  return true;
+}
+
 // Whether `@` and then `path` reads as (ref "path"): a token after the `@`, which doesn't start
 // with another `@` (that would be @@).
 bool path_token(std::string_view path) {
@@ -597,7 +613,8 @@ private:
     } else if (const auto *bytes = std::get_if<bytes_value>(&v.v)) {
       write_bytes(out, bytes->data);
     } else if (const std::string *name = symbol_name(v)) {
-      if (_opts.strict && !symbol_reads_back(*name))
+      if (_opts.strict && !symbol_reads_back(*name) &&
+          !(_opts.placeholders && placeholder_symbol(*name)))
         throw std::invalid_argument("the symbol `" + *name +
                                     "` can't be written as text that reads back as it");
       out += *name;
@@ -1089,13 +1106,15 @@ std::string to_clew(const value_t &form, std::size_t width) {
 std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap) {
   parse_options read;
   read.dialect = text_dialect::clew;
+  read.placeholders = true; // a template's {i} stays {i}: it is filled in before the text runs
   std::vector<source_literal> literals;
   read.literals = &literals;
   // Each literal as it was written in the clew text (none, when they don't pair up with the forms:
   // the text then still runs, as the printer writes it).
   const auto written_as = [&](const std::vector<value_t> &forms) {
     const spelling_index spell = spellings_of(forms, literals);
-    const print_options opts;
+    print_options opts;
+    opts.placeholders = true;
     layout out(opts, nullptr, &spell);
     for (const value_t &f : forms) {
       out.form(f);
@@ -1167,6 +1186,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   in.dialect = from;
   in.trivia = &trivia;
   in.literals = &literals;
+  in.placeholders = true; // a template's {i} is written back as {i}
   const std::vector<value_t> forms = parse_all(text, in);
   // Each literal is written as it was: 0xFF stays 0xFF, and 1.50 stays 1.50.
   bool paired = false;
@@ -1221,7 +1241,9 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
     }
   }
 
-  layout out(to, &index, &spell);
+  print_options how = to;
+  how.placeholders = true;
+  layout out(how, &index, &spell);
   out.script(forms);
   std::string result = out.take();
 
@@ -1232,6 +1254,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   re.dialect = to.dialect;
   re.trivia = &back;
   re.literals = &literals_back;
+  re.placeholders = true;
   std::vector<value_t> forms_back;
   try {
     forms_back = parse_all(result, re);
@@ -1242,6 +1265,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   print_options canon;
   canon.width = kNoLimit / 2;
   canon.strict = to.strict;
+  canon.placeholders = true;
   if (print_script(forms_back, canon) != print_script(forms, canon))
     throw std::runtime_error("convert_source: the result reads back as other forms");
   // The same forms, so the same literals in the same order: each written as it was, unless it is

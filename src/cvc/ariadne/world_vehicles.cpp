@@ -424,15 +424,6 @@ bool same_pose(const entity_pose &a, const entity_pose &b) {
          eq(a.steer, b.steer) && eq(a.time, b.time) && a.rear_axle == b.rear_axle;
 }
 
-// The rotation Rz(heading) Ry(pitch) Rx(roll) as a quaternion (w, x, y, z).
-ph::quat pose_quat(double heading, double pitch, double roll) {
-  const double ch = std::cos(0.5 * heading), sh = std::sin(0.5 * heading);
-  const double cp = std::cos(0.5 * pitch), sp = std::sin(0.5 * pitch);
-  const double cr = std::cos(0.5 * roll), sr = std::sin(0.5 * roll);
-  return {ch * cp * cr + sh * sp * sr, ch * cp * sr - sh * sp * cr, ch * sp * cr + sh * cp * sr,
-          sh * cp * cr - ch * sp * sr};
-}
-
 // A row-major 4x4 matrix's translation and its rotation's heading, pitch and roll (R = Rz Ry Rx).
 void pose_from_matrix(const double m[16], entity_pose &p) {
   p.x = m[3];
@@ -509,6 +500,59 @@ bool pose_from_keys(const std::array<std::string, kPoseKeys> &v, entity_pose &ou
 }
 
 } // namespace
+
+// The rotation Rz(heading) Ry(pitch) Rx(roll) as a quaternion (w, x, y, z).
+ph::quat pose_quat(double heading, double pitch, double roll) {
+  const double ch = std::cos(0.5 * heading), sh = std::sin(0.5 * heading);
+  const double cp = std::cos(0.5 * pitch), sp = std::sin(0.5 * pitch);
+  const double cr = std::cos(0.5 * roll), sr = std::sin(0.5 * roll);
+  return {ch * cp * cr + sh * sp * sr, ch * cp * sr - sh * sp * cr, ch * sp * cr + sh * cp * sr,
+          sh * cp * cr - ch * sp * sr};
+}
+
+void pose_track::take(const entity_pose &c, const entity_pose *drawn, std::uint64_t now,
+                      double jump) {
+  if (has_pose && std::isfinite(c.time) && std::isfinite(to.time)) {
+    if (c.time == to.time)
+      return; // the same pose again
+    const entity_pose &at = drawn ? *drawn : to;
+    const double dz = std::isfinite(c.z) && std::isfinite(at.z) ? c.z - at.z : 0.0;
+    if (c.time > to.time &&
+        std::sqrt((c.x - at.x) * (c.x - at.x) + (c.y - at.y) * (c.y - at.y) + dz * dz) <= jump) {
+      span = c.time - to.time; // from where it is now, over the two poses' span
+      from = at;
+      to = c;
+      taken = now;
+      return;
+    }
+  }
+  from = to = c; // the first, an untimed one, a jump or a time gone back: there at once
+  span = 0.0;
+  taken = now;
+  has_pose = true;
+}
+
+entity_pose pose_track::at(std::uint64_t t, double fixed_dt) const {
+  entity_pose p = to;
+  if (span > 0.0 && t > taken) {
+    const double elapsed = static_cast<double>(t - taken) * fixed_dt;
+    const double s = std::clamp(elapsed / span, 0.0, 1.0);
+    if (s < 1.0 - 1e-12) { // the span's end is the pose itself, not a rounding short of it
+      const entity_pose &a = from, &b = to;
+      const auto arc = [s](double u, double v) { return u + s * std::remainder(v - u, 2.0 * kPi); };
+      p.x = a.x + s * (b.x - a.x);
+      p.y = a.y + s * (b.y - a.y);
+      p.z = std::isfinite(b.z) && std::isfinite(a.z) ? a.z + s * (b.z - a.z) : b.z;
+      p.heading = arc(a.heading, b.heading);
+      p.pitch = arc(a.pitch, b.pitch);
+      p.roll = arc(a.roll, b.roll);
+      p.speed = a.speed + s * (b.speed - a.speed);
+      p.steer = a.steer + s * (b.steer - a.steer);
+      p.time = std::isfinite(a.time) ? a.time + s * (b.time - a.time) : b.time;
+    }
+  }
+  return p;
+}
 
 std::string pack_poses(const std::vector<std::pair<std::string, entity_pose>> &records) {
   std::string out;
@@ -1032,7 +1076,8 @@ struct WorldVehicles::impl {
       end_arms();
   }
 
-  struct entity {
+  // Its poses (pose_track), when it is a `pose` entity: as its chassis's centre.
+  struct entity : pose_track {
     std::uint64_t id = 0;
     entity_spec spec;
     ph::vehicle_desc desc;
@@ -1067,14 +1112,7 @@ struct WorldVehicles::impl {
     bool hold = false; // its goal is held (a fleet's): it does not wander from it
     // A `pose` entity (its controller pose): no fleet, a kinematic box moved to its poses.
     bool posed = false;
-    ph::body_id box; // its chassis, once it has a pose and the world has it
-    bool has_pose = false;
-    // Its poses, as its chassis's centre: the one it moves from and the one it moves to (the last
-    // taken), the world tick that one was taken at (the start of the step) and the span it moves
-    // over (s; 0: it is there).
-    entity_pose from, to;
-    std::uint64_t taken = 0;
-    double span = 0.0;
+    ph::body_id box;     // its chassis, once it has a pose and the world has it
     entity_pose drawn;   // where its chassis is at the end of the last step (z resolved)
     bool moving = false; // its chassis was moved over the last step (it has a velocity)
     double rolled = 0.0; // m its wheels have rolled, at its speed
@@ -2095,48 +2133,12 @@ struct WorldVehicles::impl {
       c.y -= rear * std::sin(c.heading);
       c.rear_axle = false;
     }
-    if (e.has_pose && std::isfinite(c.time) && std::isfinite(e.to.time)) {
-      if (c.time == e.to.time)
-        return; // the same pose again
-      const entity_pose &at = e.box.valid() ? e.drawn : e.to;
-      const double dz = std::isfinite(c.z) && std::isfinite(at.z) ? c.z - at.z : 0.0;
-      if (c.time > e.to.time && std::sqrt((c.x - at.x) * (c.x - at.x) +
-                                          (c.y - at.y) * (c.y - at.y) + dz * dz) <= pose_jump) {
-        e.span = c.time - e.to.time; // from where it is now, over the two poses' span
-        e.from = at;
-        e.to = c;
-        e.taken = now;
-        return;
-      }
-    }
-    e.from = e.to = c; // the first, an untimed one, a jump or a time gone back: there at once
-    e.span = 0.0;
-    e.taken = now;
-    e.has_pose = true;
+    e.take(c, e.box.valid() ? &e.drawn : nullptr, now, pose_jump);
   }
 
   // Where `e` is at world tick `t`: between its two poses, or at the last; its z resolved.
   entity_pose target_at(const entity &e, std::uint64_t t) const {
-    entity_pose p = e.to;
-    if (e.span > 0.0 && t > e.taken) {
-      const double elapsed = static_cast<double>(t - e.taken) * world->config().fixed_dt;
-      const double s = std::clamp(elapsed / e.span, 0.0, 1.0);
-      if (s < 1.0 - 1e-12) { // the span's end is the pose itself, not a rounding short of it
-        const entity_pose &a = e.from, &b = e.to;
-        const auto arc = [s](double u, double v) {
-          return u + s * std::remainder(v - u, 2.0 * kPi);
-        };
-        p.x = a.x + s * (b.x - a.x);
-        p.y = a.y + s * (b.y - a.y);
-        p.z = std::isfinite(b.z) && std::isfinite(a.z) ? a.z + s * (b.z - a.z) : b.z;
-        p.heading = arc(a.heading, b.heading);
-        p.pitch = arc(a.pitch, b.pitch);
-        p.roll = arc(a.roll, b.roll);
-        p.speed = a.speed + s * (b.speed - a.speed);
-        p.steer = a.steer + s * (b.steer - a.steer);
-        p.time = std::isfinite(a.time) ? a.time + s * (b.time - a.time) : b.time;
-      }
-    }
+    entity_pose p = e.at(t, world->config().fixed_dt);
     if (!std::isfinite(p.z))
       p.z = stand_z(e, p.x, p.y);
     return p;

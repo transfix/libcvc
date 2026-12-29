@@ -492,7 +492,7 @@ int main() {
   // at its right end below the menu bar, and the pointer over it is not the UI's.
   ImGui::SetCurrentContext(h.ui->imguiContext());
   ImGuiIO &io = ImGui::GetIO();
-  ImFont *mono = cvc::gl::ImGuiOverlay::uiMonoFont(io);
+  ImFont *mono = cvc::gl::ImGuiOverlay::monoFont(io, 0);
   check(mono != nullptr, "fps: the UI has a monospace face");
   if (mono) {
     const auto adv = [&](const char *c) { return mono->CalcTextSizeA(16.0f, 1e9f, 0.0f, c).x; };

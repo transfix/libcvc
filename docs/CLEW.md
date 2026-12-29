@@ -74,9 +74,12 @@ from a line at the line's first item.
 
 ### In an `.ari` document
 
-- **`dsl: clew`** at the top of a document makes its program blocks clew: `functions:`, `init:`,
-  `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of `tests:`. `dsl: sexp` is
-  the default. Any other value refuses the load.
+- **`dsl: clew`** at the top of a document makes its programs clew: its program blocks
+  (`functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of
+  `tests:`), and the handlers and predicates of its widgets, menus, key bindings and scene nodes
+  (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*` fields that hold
+  a program, and `visible_when:`, `enabled_when:` and `disabled_when:`). `dsl: sexp` is the
+  default. Any other value refuses the load.
 - **The YAML tag `!clew`** makes one text clew, in any document and in any field:
   `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
   nothing.
@@ -91,15 +94,20 @@ init: |
   @count <- 0
 root:
   - button: Add
-    on: !clew bump @count
+    on: bump @count
   - text: ""
     bind: (str @count)
 ```
 
-A widget's fields stay classic in a `dsl: clew` document, unless one is tagged `!clew`: a one-line
-field such as `on:` or `visible_when:` gains little from clew. Each file says for itself: an
-`import:`ed library or a `load:` fragment is read by its own `dsl:` and tags, not by the
-document's.
+A handler is looked for under the blocks that hold widgets, menus, keys and scenes (`root:`,
+`windows:`, `menubar:`, `keys:`, `scene:`, `units:` and the like). A data block such as `state:`
+or `data:` is read as written, whatever its keys. A widget's other fields, such as `text:`,
+`bind:` or `color:`, take a state key or an expression in parentheses, which reads the same in
+either dialect, so they stay as written. A one-line handler is one line of clew: `on: bump @count`
+is `(bump @count)`, and a bare name a host handles (`on: quit`) is that name in either. Two forms
+on one line are one call in clew, so `(a) (b)` is `((a) (b))`: write them as two lines of a
+literal block. Each file says for itself: an `import:`ed library or a `load:` fragment is read by
+its own `dsl:` and tags, not by the document's.
 
 The loader reads each clew field as the s-expressions it reads into, before anything else reads
 the document. So every host runs it as it runs any other program, the schema check and
@@ -108,10 +116,14 @@ refuses the load, at its line and column in the file. In an import it warns and 
 imported, and in a `load:` fragment it warns and the fragment isn't mounted.
 
 Write a clew field of more than one line as a literal block (`|`). A folded block (`>`) or a
-plain text over several lines joins its lines into one, and clew's lines are its structure. YAML's
-rule on `@` holds after the tag too: `!clew '@ui.flag'`, quoted, or `!clew ref "ui.flag"`.
+plain text over several lines joins its lines into one, and clew's lines are its structure. YAML
+reserves `@` at the start of a plain text, so a handler that starts with a path is quoted
+(`visible_when: '@ui.flag'`) or written `ref "ui.flag"`, after a tag too (`!clew '@ui.flag'`). So
+is one that starts with `{` or `[`, or holds `: `; `ari fmt` quotes them when it writes clew. In
+either dialect, a `#` after a space starts a YAML comment in a plain text: `on: (f "a" #t)` loads
+as `(f "a"`. Write `true` and `false`, or quote the text.
 
-`ari fmt --to clew doc.ari` converts a document's program blocks to clew, and `--to sexp` converts
+`ari fmt --to clew doc.ari` converts a document's programs to clew, and `--to sexp` converts
 them back ([Converting a file](#converting-a-file)).
 
 ## The seven rules
@@ -453,7 +465,9 @@ Converting a text also keeps each literal as it was written. A number keeps its 
 `10`, `1.5`, `1000.0` and `1e+06`. `#t` and `true` stay as they were, and so do `#f`, `false` and
 `nil`. A string keeps its escapes (`"\x41"` doesn't become `"A"`), and one written over two lines
 stays over two lines. Only a path's text is the path's: `(ref "a.b")` is written `@a.b`. An `.ari`
-document's clew runs as s-expressions written the same way.
+document's clew runs as s-expressions written the same way. A template's placeholder that stands
+alone, as in `on: shell-open {i}`, stays `{i}` both ways, since the template fills it in before
+the text runs; read as code it would be the group, `i`.
 
 The converter checks what it writes: the result must read back, in its dialect, as the same forms
 with the same comments in the same order, each literal written as it was. If it doesn't, the
@@ -464,9 +478,10 @@ on one line. Converting the result back gives the same text, once blank lines ar
 
 - `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
   programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
-  `on_pointer:`, `on_signal:`, and each test of `tests:`) and each text tagged `!clew`. A widget's
-  fields are left alone unless one is tagged `!clew`.
-- `ari fmt --to clew doc.ari` writes the program blocks in clew and adds `dsl: clew` after
+  `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates (`on:`,
+  `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other fields are
+  left alone unless one is tagged `!clew`.
+- `ari fmt --to clew doc.ari` writes the programs in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
   `dsl: clew`.
 - `ari fmt --to sexp doc.ari` writes every program as s-expressions. It removes the `dsl: clew`
@@ -495,8 +510,11 @@ which must read as what fmt wrote. Each program also passes the converter's own 
 Converted to clew and back, a document is its original formatted, but for two things. A one-line
 program that clew writes over several lines stays a literal block, and a comment after a form that
 clew writes over several lines comes back inside it (above). One conversion each way settles the
-text: converting it again gives the same clew. Every `.ari` file in this repository converts both
-ways and loads as the same programs each way (`ariadne_fmt_test`).
+text: converting it again gives the same clew. The one exception is a one-line program that fits
+in clew but not as s-expressions: converted back, it becomes a literal block, and it stays one in
+clew. After that round the text is settled. Every `.ari` file in this repository converts both
+ways and loads as the same programs each way, its handlers and predicates included
+(`ariadne_fmt_test`).
 
 The printer lays a form out the same way in both spellings:
 

@@ -13,6 +13,8 @@
 //   - `stop` keeps the last result; `segment` while one runs says so; `stop` with none runs on;
 //     a bad parameter and no seeds are reported; a new volume clears the result;
 //   - a session keeps the tab's parameters; a document's `request: segment` opens segmented;
+//   - that request waits for the seeds the node names when they come after the volume (a
+//     program's key written late, a session, a dataset), not for a dataset that failed;
 //   - T6: two apps, each with a grid, segment at once and share nothing;
 //   - rendered (offscreen): each class's labels show over the plane in its colour.
 
@@ -23,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/core/app.h>
 #include <cvc/core/async_lane.h>
@@ -41,6 +44,7 @@
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_grid.h>
 #include <cvc/volume/volume_grid_contours.h>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -48,6 +52,8 @@
 #include <vector>
 
 using cvcgl_test::check;
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -487,6 +493,131 @@ void opens_segmented_and_two_apps() {
           "and the same labels: the runs share nothing that changes them");
 }
 
+// A document's `request: segment` waits for the seeds the node names when they come after the
+// volume, and runs with them: a program's key written frames later, a session, a dataset (the
+// volume_grid_segment golden's .vgr landed behind its CT at times, and the run had no seeds). A
+// dataset that fails to load brings none: the request waits for it no longer.
+void request_waits_for_its_seeds(const fs::path &dir) {
+  cvc::app app;
+  app.properties("system.log_verbosity", "0");
+  cvc::gl::ariadne::register_cvcgl_extensions(app);
+  cvc::state &root = cvc::state::instance(app);
+  root("vols.b").data(boost::any(std::make_shared<const cvc::volume>(blobs(app))));
+  const std::string opens = "      request: segment\n";
+  const auto grid_of = [](realized_doc &d) {
+    return std::dynamic_pointer_cast<cvc::gl::VolumeGridNode>(d.sg.getGraphics("g"));
+  };
+  const auto seeded = [&app](const std::string &k) {
+    return val(app, k + ".segment.rows") == "2" && val(app, k + ".classes.0.points") == "1" &&
+           val(app, k + ".status").find("segmented: 2 classes") == 0;
+  };
+
+  // ---- a program's key, written frames after the volume ----
+  {
+    realized_doc d(app, "late",
+                   doc("late", "/vols.b", "      points: { state: /vols.late }\n" + opens));
+    const auto g = grid_of(d);
+    if (!g) {
+      check(false, "the late grid exists");
+      return;
+    }
+    const std::string k = g->stateName() + ".grid";
+    d.tick(3);
+    check(g->source() && !g->segmentation().running() && val(app, k + ".request") == "segment" &&
+              d.pending(),
+          "request: segment waits for the points the node names, as the scene's work in flight",
+          val(app, k + ".status"));
+    check(val(app, k + ".status") == "segment: waiting for the points at /vols.late",
+          "and says what it waits for", val(app, k + ".status"));
+    root("vols.late").data(boost::any(blob_seeds()));
+    const bool settled = d.settle(); // before the check: its arguments are read in any order
+    check(settled && seeded(k), "once they come it runs, seeded by them", val(app, k + ".status"));
+
+    // The key pointed elsewhere is waited for again; a stop never waits; a source named no more
+    // is waited for no more.
+    set(app, k + ".source.points", "/vols.later");
+    set(app, k + ".request", "stop");
+    d.tick();
+    check(val(app, k + ".request").empty() && val(app, k + ".status") == "nothing to stop",
+          "a stop never waits for a source: it ends what runs", val(app, k + ".status"));
+    set(app, k + ".request", "segment");
+    d.tick(2);
+    check(val(app, k + ".request") == "segment" &&
+              val(app, k + ".status") == "segment: waiting for the points at /vols.later",
+          "points pointed at another key are waited for again", val(app, k + ".status"));
+    set(app, k + ".source.points", "");
+    const bool released = d.settle();
+    check(released && val(app, k + ".request").empty() && seeded(k),
+          "and no more once the source names none: it runs with the classes it has",
+          val(app, k + ".status"));
+  }
+
+  // ---- a session, written frames after the volume ----
+  {
+    realized_doc d(app, "sess",
+                   doc("sess", "/vols.b", "      session: { state: /vols.sess }\n" + opens));
+    const auto g = grid_of(d);
+    if (!g) {
+      check(false, "the session's grid exists");
+      return;
+    }
+    const std::string k = g->stateName() + ".grid";
+    d.tick(3);
+    check(!g->segmentation().running() &&
+              val(app, k + ".status") == "segment: waiting for the session at /vols.sess",
+          "it waits for the session the node names too", val(app, k + ".status"));
+    auto s = std::make_shared<cvc::volume_grid_session>();
+    s->classes = *blob_seeds();
+    root("vols.sess").data(boost::any(std::shared_ptr<const cvc::volume_grid_session>(s)));
+    const bool settled = d.settle();
+    check(settled && seeded(k), "and runs seeded by the session's classes",
+          val(app, k + ".status"));
+  }
+
+  // ---- a dataset, loading as the document opens ----
+  const std::shared_ptr<cvc::ariadne::DataStore> store = cvc::ariadne::DataStore::of(app);
+  {
+    const fs::path vgr = dir / "seeds.vgr";
+    cvc::write_point_classes(app, *blob_seeds(), vgr.generic_string());
+    cvc::ariadne::DataSpec seeds;
+    seeds.name = "seeds";
+    seeds.uri = vgr.generic_string();
+    store->bind("landing", seeds); // "landing": the document's scope, its scene graph's prefix
+    realized_doc d(app, "landing",
+                   doc("landing", "/vols.b", "      points: { data: seeds }\n" + opens));
+    const auto g = grid_of(d);
+    if (!g) {
+      check(false, "the dataset's grid exists");
+      return;
+    }
+    const std::string k = g->stateName() + ".grid";
+    const bool settled = d.settle();
+    check(settled && seeded(k), "a dataset's seeds: the run takes them, however late they land",
+          val(app, k + ".status"));
+  }
+
+  // ---- a dataset that fails to load ----
+  {
+    cvc::ariadne::DataSpec gone;
+    gone.name = "gone";
+    gone.uri = (dir / "no_such_seeds.vgr").generic_string();
+    store->bind("gone", gone);
+    realized_doc d(app, "gone", doc("gone", "/vols.b", "      points: { data: gone }\n" + opens));
+    const auto g = grid_of(d);
+    if (!g) {
+      check(false, "the failed dataset's grid exists");
+      return;
+    }
+    const std::string k = g->stateName() + ".grid";
+    const bool settled = d.settle();
+    check(settled && val(app, k + ".request").empty() &&
+              val(app, k + ".status").find("no seeds") != std::string::npos,
+          "a dataset that failed holds the request no longer: it runs, and says there are no seeds",
+          val(app, k + ".status") + " (gone: " + cvc::ariadne::data_status(app, "gone.data.gone") +
+              ")");
+  }
+}
+
 // While the fronts advance, the planes show the labels so far. A cooperative run (as
 // single-threaded wasm runs it, and CVC_SLICED_THREADING=cooperative here) gives the job about
 // 4 ms a frame, so a run on a larger volume spans many frames, and some show the labels so far;
@@ -579,9 +710,17 @@ void rendered() {
 } // namespace
 
 int main() {
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("cvcgl_volume_grid_segment_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
   run();
   opens_segmented_and_two_apps();
+  request_waits_for_its_seeds(dir);
   live_labels();
   rendered();
+  std::error_code ec;
+  fs::remove_all(dir, ec);
   return cvcgl_test::finish("cvcgl_volume_grid_segment");
 }

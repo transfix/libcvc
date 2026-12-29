@@ -53,7 +53,7 @@ windows:
       # A program on: (state_exec) — re-seeds the rig's key light through its state keys, the same
       # keys the Stage lighting sliders drive. No C++ handler; pure .ari action lane.
       - button: Reset key light
-        on: >
+        on: |
           (begin
             (state-set "lighting.key_intensity" "1.9")
             (state-set "lighting.key_azimuth" "-38")
