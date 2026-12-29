@@ -9681,8 +9681,9 @@ messages and drops a message past that, as it always has, and keeps no other sta
 `channels:` entry with `capacity:` or `full:` gives it a policy
 ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
 
-- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
-  one message, so a large one still passes, alone.
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`): a string's or bytes'
+  length, any other value's CBOR length. An empty channel takes any one message, so a large one
+  still passes, alone.
 - `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
   `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
   until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action

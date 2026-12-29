@@ -846,9 +846,11 @@ capacity, full}`.
   channels a mount grants are always allowed.
 - `capacity:` is how much the channel holds: a whole number of messages (`256`, at most
   1,048,576), or of payload bytes with a unit, `B`, `KiB`, `MiB` or `GiB` (`64KiB`, at most
-  1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
-  dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
-  (the sender waits for room). Either one gives the channel a policy, whose other half is the
+  1 GiB). A string or bytes payload counts its length; any other value its CBOR's, which is what
+  `msg-send` puts on the state bus for it. `full:` is what a program's send finds when the channel
+  is full: `drop` (the message is dropped and counted), `refuse` (the send gives
+  `{status "error" path reason "full"}`) or `wait` (the sender waits for room). Either one gives
+  the channel a policy, whose other half is the
   undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
   policy is left out, the good half too: the channel is declared with none. A `global:` entry's
   policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
@@ -5090,7 +5092,7 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
 
 | Call | Result |
 |---|---|
-| `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
+| `(msg-send ch payload [content-type])` | sends `payload` (any data: nil, a bool, an int, a float, a string, bytes, a symbol, or a list or dict of them) on channel `ch`; gives `{status path}` |
 | `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
 | `(msg-pending ch)` | how many messages wait on `ch`, an int |
 | `(msg-close ch [code [reason]])` | ends `ch`; `#t` when it was open, `#f` when it was closed already |
@@ -5101,9 +5103,16 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
   fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
   `PermissionError`, and nothing is sent (§7.3).
-- A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
-  stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
-  `application/octet-stream` for bytes.
+- A receiver gets `{status path content_type payload}`. The payload is the value sent, with its
+  type: a string stays a string, bytes stay bytes, an int an int, a float a float (`2.0` is not
+  `2`), a symbol a symbol. A list or dict is a copy: the sender and the receiver do not share it.
+  The content type defaults to `text/plain` for a string, `application/octet-stream` for bytes and
+  `application/cbor` for any other value, which is how it crosses the state tree's message bus.
+- A content type given for a value that is neither a string nor bytes MUST be `application/cbor`
+  or end in `+cbor`; any other is a `ValueError`, and nothing is sent.
+- A closure, a native function, a generator or a host object, at the top or nested in a list or
+  dict, is a `TypeError` that names it, and nothing is sent. A list or dict nested deeper than 64
+  levels, or one that holds itself, is a `ValueError`, and nothing is sent.
 - `status` is `"delivered"`, or `"error"`; a channel whose home refused the message adds
   `reason`.
 - `msg-recv` of a future waits for it, as `await` does.
