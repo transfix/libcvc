@@ -3022,7 +3022,7 @@ void seed_colors(cvc::app &app) {
 TEST(AriadneFtxui, ComputedColorsReachTheCells) {
   REQUIRE_FTXUI();
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   Term t(group({}), o);
   seed_colors(t.app);
   t.rt.set_root(colored_widgets());
@@ -5140,7 +5140,7 @@ TEST(AriadneFtxui, AppearanceInATerminal) {
   };
   for (const Look &l :
        {Look{"default", "own"}, Look{"high_contrast", "theme"}, Look{"slate", "theme"}})
-    for (const Depth &d : {Depth{P::TrueColor, "truecolour"}, Depth{P::Colors256, "256"},
+    for (const Depth &d : {Depth{P::Rgb24, "truecolour"}, Depth{P::Colors256, "256"},
                            Depth{P::Colors16, "16"}, Depth{P::Mono, "mono"}}) {
       const std::string name = std::string(l.theme) + "." + l.terminal + "." + d.name;
       SCOPED_TRACE(name);

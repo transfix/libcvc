@@ -5103,9 +5103,9 @@ Each reads and writes one node with no other write between: not another program,
 
 ### 11.6 Processes, messages, time and locks
 
-**Registered:** `register_intrinsics` (`intrinsics.cpp`) and `register_lock_intrinsics`
-(`lock_intrinsics.cpp`), in every program of every host. **Lanes:** the action lane;
-`time-now` is also on the read lane.
+**Registered:** `register_intrinsics` (`intrinsics.cpp`), `register_lock_intrinsics`
+(`lock_intrinsics.cpp`) and `register_snapshot_intrinsics` (`snapshot_intrinsics.cpp`), in every
+program of every host. **Lanes:** the action lane; `time-now` is also on the read lane.
 
 #### Messages
 
@@ -5199,6 +5199,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
 | `(set-priority [pid] p)` | true when applied, or requested for a process in another execution group; false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
+| `(snapshot pid [end])` | the process's snapshot, as bytes, taken between its steps; with a true `end`, the process is killed there, once the snapshot is taken, with the exit error `"moved"`; nil for a pid the program cannot see |
+| `(restore snap [name])` | the pid of a new process, the program's child, that goes on from where the snapshot was taken |
 
 - A program sees and controls only its document's processes, its mounts' included.
 - A document's processes are named for what runs them: `action` and the start of its program,
@@ -5225,11 +5227,50 @@ Each reads and writes one node with no other write between: not another program,
   `set-priority` raises for a raise past the floors those rows give; the group checks the change
   again when it applies it, and leaves the priority as it was, silently, when the process cannot
   take it.
+- `snapshot` and `restore` move a process: `(restore (snapshot pid #t))` ends the process and
+  starts it again, as the program's child, from where it was, and it ends as it would have, with
+  the same result after the same number of steps. The program waits at `snapshot` while the
+  scheduler takes it between the process's steps. A snapshot keeps the process's stack, variables, user classes
+  and range loops; a wait on a channel or in a `sleep`, which the restored process waits again;
+  its watches, signal handlers and pending signals; and what it has used. A process can't be
+  taken, and goes on, `end` or not, when it is the program itself (`RuntimeError`, `reason`
+  `"current"`), has an async call in flight (`"async call"`), holds a lock (`"holder"`) or waits
+  for one (`"lock wait"`), has deep-data work in flight (`"data work"`), holds a value another
+  process can reach, as a fork's child shares its parent's (`"shared"`), holds a generator other
+  than a range or a host object (`"unwritable"`), waits on a channel with a capacity, a full
+  policy or an end, or to send on a full one (`"channel flow"`), or when its snapshot is bigger
+  than the program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
+  `pid`. A process of another user, or one outside the program's chroot, is a `PermissionError`
+  (`reason` `"uid"`, `"scope"`), since its snapshot holds its values; a pid of another owner or
+  execution group is nil.
+- A snapshot carries a checksum and a seal, both made when it is taken, and `restore` checks both
+  before it reads anything else; either refusal restores nothing. The checksum is SHA-256 over the
+  snapshot's state (`snapshot_digest`, which the shell's moves check too): bytes that changed
+  after the snapshot was taken are a `ValueError` (`reason` `"checksum"`, saying `checksum
+  mismatch: sent sha256:..., got sha256:...`). The seal is an HMAC-SHA256 under the app's key,
+  since anyone can make a checksum again: bytes the app did not seal, bytes edited with their
+  checksum made again, and another app's are a `ValueError` (`reason` `"seal"`). The key is the
+  app's own, made when it first seals, so a snapshot restores only in the app that took it, unless
+  the host gives both apps one key (`set_snapshot_key`). The seal says the app made the bytes; it
+  does not hide them.
+- `(snapshot pid #t)` ends the process when the snapshot is taken, before any restore. A move that
+  must keep its process when the restore is refused pauses it, takes the snapshot without `end`,
+  restores, and then kills the source, or resumes it if the restore was refused.
+- A restored process takes nothing from its snapshot that its restorer lacks. It is the
+  restorer's child, with the restorer's user id and owner; it has the verbs a `spawn`ed child of
+  the restorer has, so a function its snapshot's process had and those children lack is unbound;
+  each of its budgets (`max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages`,
+  `max_message_bytes`, `max_alloc_bytes`) is the lower of the snapshot's and the restorer's; and
+  its priority is clamped as a `spawn`ed child's is. It must have run at the restorer's chroot,
+  and a channel it waits on must be one the restorer could wait on: otherwise the restore is a
+  `PermissionError` (`reason` `"scope"`, `"channel"`), and nothing starts. Its pid is new, and pids
+  held in its values are not changed.
 - A sandboxed program sees only its scope's processes in its own execution group, and has at most 64
-  live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
-  are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
-  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` is a
-  `PermissionError`, and `(has? "spawn-isolated")` is false.
+  live ones, restored ones included. Its `kill`, `pause`, `resume`, `set-priority`,
+  `get-priority` and `snapshot` of another's process are a `PermissionError`, and of a pid its
+  group does not have give false (nil for `get-priority` and `snapshot`), or a `PermissionError`
+  where the host knows the pid is another's. It may `snapshot` and `restore`, and `has?` says so.
+  Its `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 

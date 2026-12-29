@@ -79,6 +79,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h> // parse, parse_error
 #include <cvc/state/state_exec/process.h>
+#include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
@@ -2086,7 +2087,7 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
   if (!why_not_shown(g, id).empty())
     return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
   MainViewGate::Ask &ask = g.asks[app_scope];
-  if (ov == MainWindowOverride::Always || ask.allowed) {
+  if (ov == MainWindowOverride::Allow || ask.allowed) {
     set_front(g, app, id, true);
     return "granted";
   }
@@ -5117,7 +5118,7 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
     rq.decode_apart = apart && icons_apart(rq.scope);
     media::ImageView v;
     const std::string name = media_picture(rq, v);
-    if (v.status == media::Status::Ready)
+    if (v.status == media::LoadStatus::Ready)
       look.icon = name;
     else if (w.menu_icons)
       look.letter = icon_letter(shown);
@@ -7019,7 +7020,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         rq.w = 3 * std::max(16, static_cast<int>(std::lround(w.icon_size)));
         media::ImageView v;
         const std::string name = media_picture(rq, v);
-        if (v.status == media::Status::Ready)
+        if (v.status == media::LoadStatus::Ready)
           look.icon = name;
       } else if (!icon.empty() && !media::is_uri(icon)) {
         look.icon = icon; // a host-published picture
@@ -7316,9 +7317,9 @@ int Runtime::Impl::fill_width(const Widget &w) {
 
 std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::ImageView &v) {
   v = image_cache().image(rq);
-  drew_loading = drew_loading || v.status == media::Status::Loading;
+  drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
   std::string name;
-  if (v.status == media::Status::Ready) {
+  if (v.status == media::LoadStatus::Ready) {
     name = v.name;
     if (v.animation) {
       // An animated GIF or WebP: the frame for now on a loop every widget showing it shares, a
@@ -7340,7 +7341,7 @@ std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::I
     }
   } else {
     // One placeholder per box shape and state, shared by every widget with that box.
-    const bool failed = v.status == media::Status::Failed;
+    const bool failed = v.status == media::LoadStatus::Failed;
     const int ph = media::placeholder_height(rq.w, rq.h, rq.shape);
     name = std::string("media:placeholder:") + (failed ? "failed:" : "loading:") +
            std::to_string(rq.w) + "x" + std::to_string(ph) +
@@ -7379,7 +7380,8 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
     const media::ImageView seen = image_cache().peek(rq);
     float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
                    static_cast<float>(rq.w);
-    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+    if (seen.status == media::LoadStatus::Ready && seen.image.width() > 0 &&
+        seen.image.height() > 0) {
       const double a = static_cast<double>(seen.image.height()) / seen.image.width();
       aspect = static_cast<float>(a);
       if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
@@ -7404,7 +7406,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
   // is drawn in the box it allows, fitted by fit:, its placeholder that box's while it loads.
-  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::Status::Ready &&
+  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::LoadStatus::Ready &&
       v.image.width() > 0 && v.image.height() > 0) {
     const double a = static_cast<double>(v.image.height()) / v.image.width();
     const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
@@ -7418,7 +7420,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   if (rq.h > 0 && w.img_h <= 0)
     aspect = static_cast<float>(rq.h) / static_cast<float>(rq.w); // max_aspect's box
   else if (rq.h <= 0)
-    aspect = v.status == media::Status::Ready && v.image.width() > 0
+    aspect = v.status == media::LoadStatus::Ready && v.image.width() > 0
                  ? static_cast<float>(v.image.height()) / static_cast<float>(v.image.width())
                  : static_cast<float>(media::placeholder_height(rq.w, 0, rq.shape)) /
                        static_cast<float>(rq.w);
@@ -7426,12 +7428,12 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   const std::string caption = (label && *label) ? std::string(label) : std::string("image");
   if (!backend->draw_image(name.c_str(), width)) // a backend with no image path: say what it is
     backend->text_value(caption.c_str(),
-                        v.status == media::Status::Ready
+                        v.status == media::LoadStatus::Ready
                             ? uri
                             : std::string("(") + media::status_name(v.status) + ")");
   else
     offer_save(w, uri, /*video=*/false); // §5.29 Save image... in its context menu
-  if (v.status == media::Status::Failed)
+  if (v.status == media::LoadStatus::Failed)
     backend->set_tooltip((caption + ": " + v.error).c_str());
   write_media_status(w.media_status, v);
 }
@@ -7809,8 +7811,8 @@ bool Runtime::Impl::backdrop_of(const Widget &w, bool window, bool cell, Backdro
     rq.w = std::max(1, image_cache().limits().max_image_px / 2);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
-    if (v.status == media::Status::Ready) {
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+    if (v.status == media::LoadStatus::Ready) {
       publish_media(v);
       bd.image = v.name;
     }
@@ -8041,8 +8043,8 @@ void Runtime::Impl::emit_player(const Widget &w, const char *label) {
       rq.fit = w.img_fit;
       rq.shape = w.img_shape;
       const media::ImageView v = image_cache().image(rq);
-      drew_loading = drew_loading || v.status == media::Status::Loading;
-      if (v.status == media::Status::Ready) {
+      drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+      if (v.status == media::LoadStatus::Ready) {
         publish_media(v);
         name = v.name;
         if (v.image.width() > 0)
@@ -9074,7 +9076,7 @@ std::string Runtime::Impl::tray_picture(const Widget &w) {
   rq.shape = media::Shape::Circle;
   media::ImageView v;
   const std::string name = media_picture(rq, v);
-  return v.status == media::Status::Ready ? name : std::string();
+  return v.status == media::LoadStatus::Ready ? name : std::string();
 }
 
 namespace {
@@ -11242,7 +11244,12 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
-    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    // SH17d-10 a reference to one of its data's outputs reads as the store's payload.
+    std::optional<SandboxOutputLookup> outputs;
+    se::cbor_options o = cbor_symbols();
+    if (slot.replica)
+      o.handles = &outputs.emplace(*slot.replica);
+    const se::value_t list = se::decode_cbor(args->data, o);
     const auto *items = std::get_if<se::list_ptr>(&list.v);
     if (!items || !*items)
       throw std::invalid_argument("not a list");
@@ -13939,9 +13946,9 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
     main_window_status(media::status_name(v.status), v.error);
-    if (v.status != media::Status::Ready)
+    if (v.status != media::LoadStatus::Ready)
       return std::string();
     publish_media(v);
     return v.name;
@@ -17918,9 +17925,9 @@ void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vect
     const auto info = on.get_process_info(pid);
     if (info && !se::is_finished(info->status))
       return false; // still in flight
-    if (info && info->status == se::process_status::killed)
-      warn_once(std::string("ari: on: spawned program did not complete: ") +
-                on.get_exit_error(pid).value_or("killed"));
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
+      warn_once("ari: on: spawned program did not complete: " + why); // a moved one goes on
     else if (info && info->status == se::process_status::failed)
       warn_once(std::string("ari: on: spawned program failed: ") +
                 failure_report(info->exit_exception, info->exit_error));
@@ -18053,11 +18060,12 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
       done(how);
       return true;
     }
-    if (info && info->status == se::process_status::killed)
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
       // The exit error says why: a syntax error (scripts are read inside the process), a runtime
-      // error or a resource limit.
-      warn_once(std::string("ari: on: ") + what + " did not complete: " +
-                on.get_exit_error(pid).value_or("killed") + program_tag(script));
+      // error or a resource limit. A moved one goes on where it was restored: no warning.
+      warn_once(std::string("ari: on: ") + what + " did not complete: " + why +
+                program_tag(script));
     else if (info && info->status == se::process_status::failed)
       // An exception the program didn't catch: its class, message and where it was raised.
       warn_once(std::string("ari: on: ") + what + " failed: " +
