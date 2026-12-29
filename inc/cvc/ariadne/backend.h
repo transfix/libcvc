@@ -1074,6 +1074,14 @@ public:
   // handle's (ImGui's HoverDelayShort), else a readout's (HoverDelayNormal).
   virtual double ui_seconds() const;
   virtual float hover_delay(bool brief) const { return brief ? 0.15f : 0.40f; }
+  // §10.2 set_tooltip with the options a document gave it (`tooltip:` as a map), resolved for this
+  // frame: its size, font, colours, padding and a published picture above `text` (which may be
+  // empty when there is a picture). A backend that draws no options shows the text alone.
+  virtual void set_tooltip_styled(const char *text, const TooltipOptions &o) {
+    (void)o;
+    if (text && *text)
+      set_tooltip(text);
+  }
   // §5.11 `badge:` on a picture: TEXT shown over the item just drawn (its picture dimmed under
   // it), a media grid's "+3" on its last tile. The picture stays the last item, so its on_click,
   // hover and tooltip are its own. Capabilities::badge says the backend shows it; the ImGui one
@@ -1324,6 +1332,9 @@ public:
   // still works). The ImGui backend returns IsItemHovered() / (IsItemActive() &&
   // IsMouseDragging()); a mock/test backend can drive them. A disabled item reports false for both.
   virtual bool item_hovered() { return false; }
+  // §10.2 whether a tooltip given now (set_tooltip) would show: the last item is under the pointer,
+  // or, where a backend shows the focused item's tooltip (a terminal), has the focus.
+  virtual bool item_shows_tooltip() { return item_hovered(); }
   virtual bool item_dragged() { return false; }
   // §4.6 a group with `on_click:`, `on_hover:`, `on_hover_end:` or `hover: highlight` is ONE item:
   // begin_item_group comes right before its children, end_item_group right after them (balanced,
