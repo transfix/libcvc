@@ -524,7 +524,7 @@ TEST_F(Readers, TheCacheSendsAMountsPicturesToItsProcess) {
     while (std::chrono::steady_clock::now() < end) {
       cache.pump();
       v = cache.image(rq);
-      if (v.status != ca::media::Status::Loading)
+      if (v.status != ca::media::LoadStatus::Loading)
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -537,9 +537,9 @@ TEST_F(Readers, TheCacheSendsAMountsPicturesToItsProcess) {
   ca::media::ImageRequest elsewhere = rq;
   elsewhere.scope = "apps.y";
   const ca::media::ImageView there = settled(rq);
-  ASSERT_EQ(there.status, ca::media::Status::Ready) << there.error;
+  ASSERT_EQ(there.status, ca::media::LoadStatus::Ready) << there.error;
   const ca::media::ImageView home = settled(elsewhere);
-  ASSERT_EQ(home.status, ca::media::Status::Ready) << home.error;
+  ASSERT_EQ(home.status, ca::media::LoadStatus::Ready) << home.error;
   EXPECT_NE(there.name, home.name) << "kept apart";
   EXPECT_TRUE(same_pixels(there.image, home.image));
   EXPECT_EQ(route->stats().pictures, 1u);
@@ -552,7 +552,7 @@ TEST_F(Readers, TheCacheSendsAMountsPicturesToItsProcess) {
   ca::media::ImageRequest other = rq;
   other.uri = "test://q.png";
   const ca::media::ImageView gone = settled(other);
-  EXPECT_EQ(gone.status, ca::media::Status::Failed);
+  EXPECT_EQ(gone.status, ca::media::LoadStatus::Failed);
   EXPECT_EQ(gone.error, "its sandbox process is not running");
 }
 
@@ -574,7 +574,7 @@ TEST_F(Readers, TheCacheSendsAPictureAskedForApartToItsApartRoute) {
     while (std::chrono::steady_clock::now() < end) {
       cache.pump();
       v = cache.image(rq);
-      if (v.status != ca::media::Status::Loading)
+      if (v.status != ca::media::LoadStatus::Loading)
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -586,13 +586,13 @@ TEST_F(Readers, TheCacheSendsAPictureAskedForApartToItsApartRoute) {
   rq.scope = "ui.shell";
   rq.decode_apart = true;
   const ca::media::ImageView here = settled(rq); // no apart route: here
-  ASSERT_EQ(here.status, ca::media::Status::Ready) << here.error;
+  ASSERT_EQ(here.status, ca::media::LoadStatus::Ready) << here.error;
   EXPECT_EQ(cache.stats().routed_decodes, 0);
 
   const auto apart = std::make_shared<ca::SandboxDecodeOnly>(test_options());
   cache.set_apart_route(ca::SandboxDecodeOnly::picture_route_of(apart));
   const ca::media::ImageView there = settled(rq);
-  ASSERT_EQ(there.status, ca::media::Status::Ready) << there.error;
+  ASSERT_EQ(there.status, ca::media::LoadStatus::Ready) << there.error;
   EXPECT_NE(there.name, here.name) << "kept apart";
   EXPECT_TRUE(same_pixels(there.image, here.image));
   EXPECT_EQ(apart->stats().pictures, 1u);
@@ -602,7 +602,7 @@ TEST_F(Readers, TheCacheSendsAPictureAskedForApartToItsApartRoute) {
   cache.set_decode_route("apps.x", ca::SandboxDecodeRoute::picture_route_of(route));
   ca::media::ImageRequest mounted = rq;
   mounted.scope = "apps.x";
-  ASSERT_EQ(settled(mounted).status, ca::media::Status::Ready);
+  ASSERT_EQ(settled(mounted).status, ca::media::LoadStatus::Ready);
   EXPECT_EQ(route->stats().pictures, 1u);
   EXPECT_EQ(apart->stats().pictures, 1u);
 
@@ -610,7 +610,7 @@ TEST_F(Readers, TheCacheSendsAPictureAskedForApartToItsApartRoute) {
   ca::media::ImageRequest own = rq;
   own.decode_apart = false;
   own.w = 48;
-  ASSERT_EQ(settled(own).status, ca::media::Status::Ready);
+  ASSERT_EQ(settled(own).status, ca::media::LoadStatus::Ready);
   EXPECT_EQ(apart->stats().pictures, 1u);
   EXPECT_EQ(cache.stats().routed_decodes, 2);
 }
