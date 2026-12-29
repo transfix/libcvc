@@ -13101,9 +13101,14 @@ Measured in CI (2026-10-20):
 - canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
   They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
   lines and dashes, and of the turned text. The shapes' insides are within 2.
+- appearance_gallery (TH3, 2026-12-28) had 32 and 34 pixels beyond 40 in the default theme (dark,
+  light) and 88 and 87 in high_contrast, two macOS jobs the same. They are edges: the end of the
+  progress bar's fill, the sliders' grabs, the check mark and the windows' corners. Sand (13, the
+  most allowed) and slate (10) pass against the llvmpipe goldens.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features` and
-  `canvas` have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features`,
+  `canvas` and those four `appearance_gallery` pictures have `<name>.macos.png` goldens, and macOS
+  compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
