@@ -19261,9 +19261,12 @@ void Runtime::Impl::write_pads() {
 // one more, as a gamepad's reading comes a drain after its press: what was captured is down as the
 // gate opens, and so not a move. The dialogs are asked for here, whoever opened one: it is the
 // document's (modal_owner), which then takes the gamepads, but its game rests as a mounted one
-// does. A modal: window leaves its own document's game the input.
+// does; so it does while the opening sheet or an application's ask has the focus (SH20 F0). A
+// modal: window leaves its own document's game the input.
 bool Runtime::Impl::arena_takes_input(const std::string &scope) const {
   if (!window_focused_ || modal_runtime_ || key_capture_pending())
+    return false;
+  if (focus_on_ == FocusOn::Window && focus_window_ && is_prompt_raise(focus_window_->raise_path))
     return false;
   if (capture_ended_ != 0 && drains_ <= capture_ended_ + 1)
     return false;

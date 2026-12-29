@@ -10899,7 +10899,7 @@ arena: { kind: bricks@1 }
 world: { avatars: {} }
 scene:
   nodes:
-    - { node: box, source: { primitive: cube } }
+    - { node: box, source: { box: { size: [1, 1, 1] } } }
 )");
   const std::string main = write_temp_ari("arena_main.ari", R"(
 meta: { min_libcvc: "0.0.0" }

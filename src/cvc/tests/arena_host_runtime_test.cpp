@@ -77,9 +77,13 @@ constexpr const char *kLevel1Digest =  // the default seed's
   GTEST_SKIP() << "libcvc built without yaml-cpp"
 
 // A backend that draws nothing. It keeps the texts and the buttons of the last frame, picks the
-// menu item whose label is `pick` and presses the button whose label is `press`.
+// menu item whose label is `pick` and presses the button whose label is `press`. With `reports` it
+// tells which window has the focus, as ImGui does: `focus`, by its title ("" none), which the
+// Runtime moves (focus_next_window, focus_main_view) and a test sets for a click on one.
 struct Headless : ari::Backend {
   std::string pick, press;
+  bool reports = false;
+  std::string focus;
   texts drawn;   // a caption, or "<label>=<value>" for a bound text
   texts buttons; // their labels
 
@@ -99,10 +103,18 @@ struct Headless : ari::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *, const char *, const ari::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *, const ari::Size &, float, bool *) override {
+    if (focus_next)
+      focus = title;
+    focus_next = false;
+    focused_now = focus == title;
     return true;
   }
-  void end_window() override {}
+  void end_window() override { focused_now = false; }
+  bool reports_focus() const override { return reports; }
+  bool window_focused() const override { return focused_now; }
+  void focus_next_window() override { focus_next = true; }
+  void focus_main_view() override { focus.clear(); }
   void push_id(const char *) override {}
   void pop_id() override {}
   bool begin_grid(const ari::Layout &, const char *) override { return true; }
@@ -132,6 +144,9 @@ struct Headless : ari::Backend {
     e.value = current;
     return e;
   }
+
+private:
+  bool focus_next = false, focused_now = false;
 };
 
 // How many of `all` hold `part`; are it; and where the first that is it stands (-1: none is).
@@ -608,10 +623,10 @@ TEST(ArenaRuntime, ControlsListsTheGameAfterTheHost) {
   EXPECT_LT(place(t, "Move left"), place(t, "Move right")) << lines(t);
   EXPECT_LT(place(t, "Move right"), place(t, "Launch")) << lines(t);
   EXPECT_LT(place(t, "Launch"), place(t, "Pause")) << lines(t);
-  for (const char *shown :
-       {"=A", "=A, Left", "=LeftX-, DPadLeft", "=D, Right", "=LeftX+, DPadRight", "=Space, W, Up",
-        "=P", "=Start", "=also: Strafe left (Camera)"})
+  for (const char *shown : {"=A, Left", "=LeftX-, DPadLeft", "=D, Right", "=LeftX+, DPadRight",
+                            "=Space, W, Up", "=P", "=Start", "=also: Strafe left (Camera)"})
     EXPECT_EQ(times(t, shown), 1) << shown << "\n" << lines(t);
+  EXPECT_EQ(times(t, "=A"), 2) << "the camera's key, and the button that launches\n" << lines(t);
   EXPECT_EQ(times(s.be.buttons, "Change"), 1 + 4 * 2);
 
   cvc::state::instance(s.app)("cam.keys.left").value("P");
@@ -1013,6 +1028,46 @@ TEST(ArenaRuntime, AnApplicationsDialogStartsNoGame) {
   s.frames(5, kBeat);
   EXPECT_EQ(s.phase("t1"), "play");
   EXPECT_EQ(s.phase(), "paused");
+}
+
+// What an application asks the user for takes the focus back to the document as it opens (SH20
+// F0): a game of the document's, at rest behind another application, does not start for it. The
+// prompt blocks nothing: a click on the game's window gives the game its input, the prompt still
+// up.
+TEST(ArenaRuntime, AnApplicationsAskStartsNoGame) {
+  NEEDS_YAML();
+  Stage s("arena_runtime_app_ask", "ui.shell");
+  s.be.reports = true;
+  s.load(s.write("shell.ari", game_doc("Shell", R"(root:
+  - mounts: apps
+    grants: { grant: [delegate.keys], ask: [delegate.pointer] }
+)")));
+  ASSERT_TRUE(s.open("t1", s.write("tier.ari", game_doc("Tier", kAsksKeys))))
+      << s.leaf("apps.t1.error");
+  ASSERT_TRUE(s.focus("t1"));
+  s.frames(5, kBeat);
+  ASSERT_EQ(s.phase("t1"), "play");
+  ASSERT_EQ(s.phase(), "paused");
+
+  s.put("apps.t2.uri", s.write("pointer.ari", R"(meta: { name: Pointer, min_libcvc: "0.0.0" }
+requires: [delegate.pointer]
+root:
+  - text: pointer
+)"));
+  ASSERT_TRUE(s.until([&] { return times(s.be.buttons, "Deny") == 1; })) << lines(s.be.drawn);
+  ASSERT_TRUE(s.until([&] { return s.be.focus == "Pointer asks" && s.focused(""); })) << s.be.focus;
+  for (int i = 0; i < 6; ++i) {
+    s.frames(1, kBeat);
+    EXPECT_EQ(s.gate(), "0") << i;
+    EXPECT_EQ(s.phase(), "paused") << i;
+    EXPECT_EQ(s.gate("t1"), "0") << i;
+  }
+  s.be.focus = "Shell"; // a click on it
+  s.frames(6, kBeat);
+  ASSERT_EQ(times(s.be.buttons, "Deny"), 1) << "still up";
+  EXPECT_EQ(s.gate(), "1");
+  EXPECT_EQ(s.phase(), "play");
+  EXPECT_EQ(s.gate("t1"), "0");
 }
 
 // The document's own dialog rests its game too, and leaves it the gamepads' readings, as in a

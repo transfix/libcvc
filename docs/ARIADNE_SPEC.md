@@ -1941,7 +1941,8 @@ which the host writes for it with or without an `on_tick:` (§8.3, `on_key:`), w
 input now (it has the focus, §6.1, no modal prompt shows but a modal window of its own, and,
 mounted, it holds `delegate.keys`), the host's window has the focus, and the Controls window waits
 for no key; `0` otherwise. So any dialog (`message_box:`, `file_dialog:` or a verb's) and the file
-picker rest the game, its own document's too.
+picker rest the game, its own document's too, and so does the opening sheet or an application's
+ask, while it has the focus.
 
 - What the user does is bound at `arena.controls.l1.keys.<action>`, keys joined by commas, and
   `arena.controls.l1.pad.<action>`, the gamepad's inputs: `left` (`A`, `Left`; `LeftX-`,

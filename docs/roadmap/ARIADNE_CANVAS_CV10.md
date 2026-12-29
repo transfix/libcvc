@@ -2024,10 +2024,11 @@ unless another file is named:
   most half a second and drops the rest.
 - *Input has one gate,* `ariadne.input.on` in the scope: 1 while the scope takes the user's input,
   the host's window has the focus (`post_focus_lost`, and `post_focus_gained`, which is new), no
-  message box or file picker shows, whoever opened it, and no *Change* of the Controls window waits
-  or has just ended. Missing or anything else is 0. A `modal:` window of the document's own does not
-  shut it. The Runtime works it out (`set_arena_scopes`) from the focus; `front_scope()` is not
-  read, and its comment waits for the main canvas's half (BK5).
+  message box or file picker shows, whoever opened it, neither the opening sheet nor an
+  application's ask has the focus, and no *Change* of the Controls window waits or has just ended.
+  Missing or anything else is 0. A `modal:` window of the document's own does not shut it. The
+  Runtime works it out (`set_arena_scopes`) from the focus; `front_scope()` is not read, and its
+  comment waits for the main canvas's half (BK5).
 - *Pause is a wish,* asked of the room whenever it changes, while the user has a seat: the player's
   own, or a shut gate. So their game stops when the window loses the focus and goes on, after the
   kernel's second, when it has it again; the player's own pause stays. With nobody seated (attract,
@@ -2192,9 +2193,9 @@ Tests:
    `navigator.getGamepads`.
 7. **Stuck keys and short taps:** a terminal does not call `post_focus_lost` (arigl and arigl-web
    do since BK2); taps under a frame are lost; terminals have no key-ups.
-8. **CV4, CV5 and CV6 are open, and SH20 is designed, not built;** BK5 waits for them, BK4 falls
-   back to a window canvas, and until SH20 lands a copy put in front plays only after a press on the
-   field (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).
+8. **CV4, CV5 and CV6 are open;** BK5 waits for them, and BK4 falls back to a window canvas. SH20 is
+   built (#2134): a copy the user puts in front has the focus, and plays, with no press on the field
+   (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).
 9. **The name** is cleared only by BK0's search; until then every title-bearing file is BK4's and
    BK5's alone, so a rename stays cheap.
 
