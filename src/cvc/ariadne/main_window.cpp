@@ -158,8 +158,7 @@ const char *main_window_override_name(MainWindowOverride o) {
 bool parse_main_window_show(std::string_view s, MainWindowShow &out) {
   const std::string t = lower_trim(s);
   for (MainWindowShow v : {MainWindowShow::Scene, MainWindowShow::Image, MainWindowShow::Video,
-                           MainWindowShow::Color, MainWindowShow::Gradient,
-                           MainWindowShow::Canvas})
+                           MainWindowShow::Color, MainWindowShow::Gradient, MainWindowShow::Canvas})
     if (t == main_window_show_name(v)) {
       out = v;
       return true;
@@ -306,12 +305,11 @@ std::vector<std::pair<std::string, std::string>> main_window_leaves(const MainWi
   }
   out.emplace_back("canvas.bind", mw.canvas_bind);
   const CanvasView &v = mw.canvas_view;
-  out.emplace_back("canvas.view",
-                   mw.canvas_has_view
-                       ? num_text(static_cast<float>(v.x)) + "," + num_text(static_cast<float>(v.y)) +
-                             "," + num_text(static_cast<float>(v.w)) + "," +
-                             num_text(static_cast<float>(v.h))
-                       : std::string());
+  out.emplace_back("canvas.view", mw.canvas_has_view ? num_text(static_cast<float>(v.x)) + "," +
+                                                           num_text(static_cast<float>(v.y)) + "," +
+                                                           num_text(static_cast<float>(v.w)) + "," +
+                                                           num_text(static_cast<float>(v.h))
+                                                     : std::string());
   out.emplace_back("canvas.fit", canvas_fit_name(mw.canvas_fit));
   out.emplace_back("canvas.y_up", mw.canvas_y_up ? "1" : "0");
   return out;

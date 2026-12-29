@@ -959,6 +959,10 @@ A car and an avatar never meet: the car's pose reaches clients beside the avatar
 stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the entity registry,
 `sim_world` as `nav@1`'s batch kernel) stands; what changes is where it runs.
 
+**In 2D.** A canvas game's world runs in the holon too, as a kernel the holon steps instead of a
+`SceneWorld`: [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) section 6 (`holon::attach_arena`,
+designed 2026-12-25).
+
 ### 18.1 The clock: 120 Hz everywhere
 
 - **One quantum, 1/120 s,** for every host and trainer: holons, scene worlds with or without
@@ -1167,6 +1171,28 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `WorldVehicles::set_movers`, which a holon running the world fills with its avatars before
   each step; a car on `nav@1` swings 3.1 m past a person standing in its lane and drives on,
   where without avoiding it carries them 34 m down the road (`AriadneOneWorld`).
+- **Who is sent the entities' poses.** Every participant of the room (the roster) is a viewer of
+  the pose stream (`room_pose_relay`), sent the entities in its area of interest (section 18.7).
+  **Built (2026-12-25): watchers.** A host that only draws the room's vehicles, a `relay:`
+  document's with `entities: true` (ARIADNE.md section 9.8.3), is a viewer without being a
+  participant: its session writes its own `conf.rooms.<room>.participants.<pid>.watch.entities`
+  = "1" (`room_watch`) and never `presence`, so the roster never lists it and the server holon
+  never spawns it. arisrv lists the room's watchers (`room_watchers`, each only while a link
+  holds its pid) in its ~1 s link pass and hands them to `room_pose_relay::set_watchers`; a
+  watcher is sent the entities alone, no participant, on its connection (never a pose lane). A
+  connection that closes is forgotten at once (`room_pose_relay::forget`), so one back on its pid
+  starts with a keyframe; `room_departures` keeps a connected watcher's node, which holds its
+  leaf, and removes it after the grace once its connection has gone. The client writes the leaf
+  again on every join. `relay_session` plays the entities out (`entity_playout`, fed by the
+  entity-only `apply_pose_snapshot`) and arigl draws them with `room_view::update_entities`
+  (`relay_entities_view`). Tests: `RoomEntities.AWatcherIsSentEveryEntityAndNoParticipant`,
+  `RoomEntities.AWatcherAloneIsSent`, `RoomEntities.AWatcherNoLongerListedIsForgotten`,
+  `RoomEntities.AParticipantThatWatchesGetsOneStream`,
+  `HolonSyncTest.TheEntitiesAloneArePlayedOutFromTheStream`,
+  `HolonSyncTest.AWatcherIsListedApartFromTheRoster`,
+  `RoomRelayLoopbackTest.ARelaySessionWatchingPlaysOutTheServerWorldsVehicles`, and the ctests
+  `arisrv_vehicles_watch_arigl_grpc` and `_ws`. Not yet: following a vehicle by its callsign
+  from a viewport, and tags on the vehicles' nodes for a viewport's `show:` and `override:`.
 
 ### 18.5 Clients: the same world, predicted where it is yours
 
@@ -1708,6 +1734,10 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
   Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
   many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
+  A watcher (section 18.4: a host that draws the room's vehicles without being in the room)
+  stands nowhere, so it has no area of interest and no distance tiers: it is sent every entity
+  at `entity_interval_ticks`, keyframed every `keyframe_ticks`, and costs the relay a viewer's
+  encoding of the whole table. arisrv has no cap on watchers yet.
 
 ### 18.8 World contents: a generated world is a bundle
 
@@ -2841,8 +2871,15 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
         (`pause_world`) until the user is back.
       - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
         `walk_controls` let go, its replica of the room removed), the pause undone, and the user
-        made again in the local holon (`set_local_walk_start`): where the relay had them when
-        the worlds match, else where they left it.
+        made again in the local holon: where the relay had them when the worlds match
+        (`set_local_walk_start`), else at one of the document's spawns
+        (`set_local_walk_respawn`, which `local_user` takes as `at_spawn`: its old participant is
+        moved to `holon::spawn_for`'s point).
+      - The dial waits off the frame's thread: before the session starts, a detached thread asks
+        the relay's port (`cvc::tcp_answers`, state_identity.h, up to 8 s), and the user walks
+        locally meanwhile (the link says `connecting`). A relay that does not answer ends the link
+        with why, and no frame waited for it. The session then dials on the frame's thread as
+        before, to a relay that is there. A browser build dials at once (no socket to ask with).
     - **The relay** (holon_sync.h). `write_spawn_near`/`read_spawn_near` under
       `participants.<pid>.spawn_near`. `join_spawn` is server_pump's first placement: the hint
       when `spawn_rules::near_ok` (`spawns: near:`, default true) and the room's `world_source`
@@ -2851,7 +2888,9 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - gtests `AriadneOneWorld.AJoinerFromTheSameWorldStartsWhereItWalked` (the same document's
         hint honoured; another document's, none, or `near: false` take the spawn point) and
         `SpawnsNearParses`.
-      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose.
+      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose, at a spawn
+        after `set_local_walk_respawn`, and where they left after neither.
+      - `StateIdentity.TcpAnswersSaysWhyATargetDoesNot`.
       - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
         relay's document and arigl's): walk locally, open the world link, the relay has the user
         within a metre of where they stood, the document's world pauses, `relay-close` puts them
@@ -2859,9 +2898,8 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     - **Not yet.**
       - With the same document, the document's own scene and vehicles are still drawn under the
         room's (paused, so they hold still).
-      - The join dials on the frame's thread (up to 8 s for a relay that does not answer).
-      - Returning to another document's room: the user stands where they left the local world,
-        not at a local spawn as settled above.
+      - A relay that takes the connection but does not answer its handshake still holds the
+        frame for the dial's 8 s; so does the session's own redial (3 s) while a link is down.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 

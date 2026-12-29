@@ -57,7 +57,7 @@ functions: |
                     "anisotropic.iterations" "gdtv.exponent" "gdtv.lambda" "gdtv.iterations"
                     "gdtv.neighbours")
       (set v (state-get (str-concat keys "." name)))
-      (if (and (not (is-null v)) (!= v "")) (set-attr d name v) #f))
+      (if (and (not (is-null v)) (!= v "")) (set-attr d name v) nil))
     d)
   ; Run: DATA's volume filtered as a job beside the frame, its keys under KEYS.job.
   (defun volume-filters-run (keys data)
@@ -77,7 +77,7 @@ functions: |
              (!= pid "")
              (!= pid (or (state-get (str-concat keys ".job.applied")) "")))
         (volume-filters-apply keys data)
-        #f))
+        nil))
 
 units:
   volume_filters:

@@ -225,6 +225,15 @@ TEST(AriFmt, TheDslLine) {
   EXPECT_NE(bad.error.find("dsl: is sexp or clew, not 'lisp'"), std::string::npos) << bad.error;
 }
 
+// Each literal is written as it was: 0xFF, 1000000.0 and #f don't become 255, 1e+06 and nil.
+TEST(AriFmt, KeepsEachLiteralAsWritten) {
+  SKIP_WITHOUT_YAML();
+  EXPECT_EQ(formatted("init: |\n  (f 0xFF 1000000.0 #f)\n", fmt_to::clew),
+            "dsl: clew\ninit: |\n  f 0xFF 1000000.0 #f\n");
+  EXPECT_EQ(formatted("dsl: clew\ninit: |\n  f 0xFF 1000000.0 #f\n", fmt_to::sexp),
+            "init: |\n  (f 0xFF 1000000.0 #f)\n");
+}
+
 // A one-line text stays one line, quoted as it was, or single-quoted when YAML would read it
 // plain as something else; one that no longer fits a line becomes a literal block.
 TEST(AriFmt, OneLineTexts) {

@@ -364,8 +364,8 @@ TEST(MainWindowLeaves, ACanvasLeafThatDoesNotParseWarns) {
   EXPECT_FALSE(mw.canvas_y_up);
   ASSERT_EQ(warns.size(), 4u);
   EXPECT_NE(warns[0].find("canvas.bind"), std::string::npos) << warns[0];
-  const MainWindow ok =
-      from({{"canvas.bind", "/desk.icons"}, {"canvas.view", "[10 20 30 40]"}, {"canvas.fit", "fill"}});
+  const MainWindow ok = from(
+      {{"canvas.bind", "/desk.icons"}, {"canvas.view", "[10 20 30 40]"}, {"canvas.fit", "fill"}});
   EXPECT_EQ(ok.canvas_bind, "/desk.icons");
   ASSERT_TRUE(ok.canvas_has_view);
   EXPECT_EQ(ok.canvas_view.w, 30.0);
@@ -622,8 +622,8 @@ namespace {
 // ARIADNE_CANVAS.md 5.1: a main window 800 x 600 of the document's px, the pointer in the same
 // units, and what each frame's draw_main_window got of the canvas (its spec lives for the call).
 struct MainCanvasBackend : RecordingBackend {
-  int canvases = 0;       // draw_main_window calls with a canvas, this frame
-  std::size_t prims = 0;  // its primitives
+  int canvases = 0;      // draw_main_window calls with a canvas, this frame
+  std::size_t prims = 0; // its primitives
   float w = 0.0f, h = 0.0f;
   std::array<float, 4> main_window_area() const override { return {800.0f, 600.0f, 1.0f, 1.0f}; }
   void begin_frame() override {

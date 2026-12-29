@@ -23,8 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
-struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
 struct ImDrawList;
+struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
 
 namespace cvc {
 class app;
@@ -57,6 +57,7 @@ public:
   void seed_window_geometry(const cvc::ariadne::WindowGeom &g) override; // §11.4 (pre begin_window)
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
+  void raise_next_window() override; // the same, without the focus (behind a sheet, 4.12)
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
   // begin_window) and the text field just drawn (post input_text / message_input).
   bool reports_focus() const override { return true; }
@@ -501,6 +502,7 @@ private:
   bool m_resizable = true; // §5.9 the next window's `resizable:`
   bool m_dragAnywhere = false; // §5.9 the next window's `drag_anywhere:`
   bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
+  bool m_lift = false;     // the next window to the front, not focused (raise_next_window)
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;
@@ -590,13 +592,6 @@ private:
   // them, so each paragraph's links have ids of their own frame after frame.
   int m_richFrame = -1;
   std::unordered_map<unsigned int, int> m_richSeen;
-  CanvasDrawStats m_canvasDraw; // the last canvas's (canvas_imgui.cpp)
-  // A canvas's background and primitives on `dl`, in the box (x0, y0)-(x1, y1) of screen px at `s`
-  // screen px a document px: what canvas() draws in its window, and draw_main_window across the
-  // main window (draw_main_canvas, on the background draw list). m_canvasDraw says what it cost.
-  void draw_canvas_on(ImDrawList *dl, const cvc::ariadne::CanvasSpec &spec, float x0, float y0,
-                      float x1, float y1, float s);
-  void draw_main_canvas(const cvc::ariadne::CanvasSpec &spec);
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);
@@ -651,6 +646,14 @@ private:
   // A settings editor's number while its slider is held (settings_imgui.cpp), by key path: the
   // value the slider shows when `commit: release` keeps it out of state until the release.
   std::unordered_map<std::string, double> m_settingNumbers;
+  // What drawing the last canvas put on the draw list (canvas_imgui.cpp): last_canvas_draw.
+  CanvasDrawStats m_canvasDraw;
+  // A canvas's background and primitives on `dl`, in the box (x0, y0)-(x1, y1) of screen px at `s`
+  // screen px a document px: what canvas() draws in its window, and draw_main_window across the
+  // main window (draw_main_canvas, on the background draw list). m_canvasDraw says what it cost.
+  void draw_canvas_on(ImDrawList *dl, const cvc::ariadne::CanvasSpec &spec, float x0, float y0,
+                      float x1, float y1, float s);
+  void draw_main_canvas(const cvc::ariadne::CanvasSpec &spec);
 
   // Per-key in-progress InputText / InputInt text. Follows the value in state while no field is
   // active and holds the edit while one is — the string counterpart of cache_int/cache_float.

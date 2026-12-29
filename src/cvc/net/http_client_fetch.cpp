@@ -123,9 +123,10 @@ HttpResponse read_reply(emscripten_fetch_t *f, const HttpRequest &req, double el
 
   const std::size_t got = static_cast<std::size_t>(f->numBytes);
   if (got > req.max_bytes) {
-    // The browser already loaded it all to memory, so we cannot abort early as curl does; refuse.
+    // The browser already loaded it all to memory (a blocking send), so it cannot stop early as a
+    // started transfer does (on_progress); refuse it, its status and headers kept.
     resp.ok = false;
-    resp.error = "cvc::net: response exceeds max_bytes cap";
+    resp.error = detail::body_too_long(req.max_bytes);
     return resp;
   }
   if (f->data && got > 0)
@@ -217,10 +218,18 @@ private:
     const uint64_t seen = std::max<uint64_t>(f->dataOffset + f->numBytes, f->totalBytes);
     if (seen <= t->req_.max_bytes)
       return;
+    // Past the cap (or a Content-Length past it): stop reading the stream; the reply keeps the
+    // status and headers that came.
     HttpResponse r;
     r.canonical_url = t->req_.url;
     r.status = f->status;
-    r.error = "cvc::net: response exceeds max_bytes cap";
+    if (const std::size_t hlen = emscripten_fetch_get_response_headers_length(f); hlen > 0) {
+      std::string blob(hlen + 1, '\0');
+      emscripten_fetch_get_response_headers(f, &blob[0], blob.size());
+      blob.resize(std::strlen(blob.c_str()));
+      r.headers = parse_response_header_blob(blob);
+    }
+    r.error = detail::body_too_long(t->req_.max_bytes);
     t->live_ = false;
     t->fetch_ = nullptr;
     emscripten_fetch_close(f);

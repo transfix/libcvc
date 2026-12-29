@@ -1,5 +1,6 @@
 // The shell's settings in the browser (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16): kept in the
-// page's localStorage, and read back by the next load of the page.
+// page's localStorage, and read back by the next load of the page; a mounted application's own
+// saved: keys with them (transfix/libcvc#2030).
 //
 // Emscripten only, under node (ci.yml's wasm-guests job). A reload is two node processes on one
 // --localstorage-file (node's Web Storage, --experimental-webstorage): the first runs
@@ -7,6 +8,7 @@
 // kept. That is localStorage's API and its persistence across processes, with the wasm file
 // system fresh each time; it is not a browser, so a browser's own quota and its clearing of a
 // site's data are not tested here.
+#include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
@@ -19,6 +21,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace cvc::ariadne;
@@ -101,6 +104,45 @@ void put(cvc::app &app, const std::string &path, const std::string &value) {
   cvc::state::instance(app)(path).value(value);
 }
 
+// transfix/libcvc#2030 the page's document as a shell that mounts an application, and the
+// application, which keeps favorites of its own and records in its init: what it found there.
+const char *const kAppsShellDoc = R"(meta: { name: Web Apps Shell, min_libcvc: "0.0.0" }
+saved: [shell.settings]
+root:
+  - mounts: shell.apps
+)";
+const char *const kFavoritesDoc = R"(meta: { name: Favorites, min_libcvc: "0.0.0" }
+saved: [favorites]
+init: |
+  (state-set "seen.favorite" (state-get "favorites.0"))
+root:
+  - text: ""
+    bind: favorites.0
+)";
+
+// Both written afresh into this process's wasm file system; the shell's path.
+fs::path apps_page_doc() {
+  const fs::path dir = fs::temp_directory_path() / "saved_settings_web_apps";
+  fs::create_directories(dir);
+  std::ofstream(dir / "favorites.ari", std::ios::binary | std::ios::trunc) << kFavoritesDoc;
+  const fs::path p = dir / "shell.ari";
+  std::ofstream(p, std::ios::binary | std::ios::trunc) << kAppsShellDoc;
+  return p;
+}
+
+// Open the application at shell.apps.fav, a frame at a time, until it is open.
+bool open_favorites(AppRuntime &art, cvc::app &app, const fs::path &shell) {
+  put(app, "ui.shell.shell.apps.fav.uri", (shell.parent_path() / "favorites.ari").string());
+  for (int i = 0; i < 2000; ++i) {
+    art.runtime().render();
+    art.drain();
+    if (peek(app, "ui.shell.shell.apps.fav.status") == "open")
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
 } // namespace
 
 TEST(SavedSettingsWeb, TheStoreIsThePagesLocalStorage) {
@@ -154,4 +196,50 @@ TEST(SavedSettingsWeb, AReloadReadsThemBack) {
       << "run SavedSettingsWeb.FirstLoad* first, on the same --localstorage-file";
   EXPECT_EQ(peek(app, "ui.shell.shell.settings.main_window.gradient.angle"), "45");
   EXPECT_EQ(peek(app, "ui.shell.seen.show"), "gradient") << "back before its init: ran";
+}
+
+// The first load: a mounted application keeps a favorite of its own, in the record the shell's
+// localStorage entry keeps for it.
+TEST(SavedSettingsWeb, FirstLoadKeepsAMountedApplicationsKeys) {
+  ASSERT_EQ(test_has_local_storage(), 1);
+  cvc::app app;
+  NullBackend be;
+  {
+    AppRuntime art(app, "ui.shell");
+    art.set_backend(be);
+    art.set_settings_store(default_settings_store());
+    const fs::path shell = apps_page_doc();
+    for (const std::string &w : art.load(shell.string()))
+      ADD_FAILURE() << "load warning: " << w;
+    EXPECT_TRUE(art.runtime().has("saved.mounted"));
+    ASSERT_TRUE(open_favorites(art, app, shell))
+        << peek(app, "ui.shell.shell.apps.fav.status") << " "
+        << peek(app, "ui.shell.shell.apps.fav.error");
+    EXPECT_EQ(peek(app, "ui.shell.includes.fav.seen.favorite"), "") << "nothing kept yet";
+    put(app, "ui.shell.includes.fav.favorites.0", "https://hub.example");
+    EXPECT_EQ(art.save_settings(), "");
+  }
+  std::string error;
+  const std::string text = default_settings_store()->read("Web Apps Shell", &error).value_or("");
+  SavedSettings s;
+  ASSERT_TRUE(parse_saved_settings(text, s)) << text;
+  ASSERT_EQ(s.apps.size(), 1u) << text;
+  EXPECT_EQ(s.apps[0].leaves["favorites.0"], "https://hub.example") << text;
+  EXPECT_EQ(s.leaves.count("favorites.0"), 0u) << "the shell's own leaves do not hold it";
+}
+
+// The page loaded again: the application has its favorite back as it opens, before its init:.
+TEST(SavedSettingsWeb, AReloadGivesAMountedApplicationItsKeys) {
+  ASSERT_EQ(test_has_local_storage(), 1);
+  cvc::app app;
+  NullBackend be;
+  AppRuntime art(app, "ui.shell");
+  art.set_backend(be);
+  art.set_settings_store(default_settings_store());
+  const fs::path shell = apps_page_doc();
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  ASSERT_TRUE(open_favorites(art, app, shell));
+  EXPECT_EQ(peek(app, "ui.shell.includes.fav.seen.favorite"), "https://hub.example")
+      << "run SavedSettingsWeb.FirstLoad* first, on the same --localstorage-file";
 }

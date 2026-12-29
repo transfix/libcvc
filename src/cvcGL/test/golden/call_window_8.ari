@@ -11,5 +11,5 @@ windows:
 
 on_tick: |
   (golden-call 8 "audio")
-  (if (state-exists "golden.muted") #f
+  (if (state-exists "golden.muted") nil
       (begin (state-set "golden.muted" "1") (call-mute "call")))
