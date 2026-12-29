@@ -224,7 +224,7 @@ bool parse_play_policy(const std::string &s, PlayPolicy &out) {
   if (s == "auto")
     out = PlayPolicy::Auto;
   else if (s == "always")
-    out = PlayPolicy::Always;
+    out = PlayPolicy::Allow;
   else if (s == "never")
     out = PlayPolicy::Never;
   else
@@ -242,7 +242,7 @@ bool in_ssh_session() {
 
 bool may_play_here(cvc::app &app) {
   switch (play_policy(app)) {
-  case PlayPolicy::Always:
+  case PlayPolicy::Allow:
     return true;
   case PlayPolicy::Never:
     return false;

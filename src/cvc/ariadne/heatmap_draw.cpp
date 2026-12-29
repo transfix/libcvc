@@ -31,7 +31,7 @@
 // more faintly; the legend under the grid or at its right, a bar of the ramp with its stops ticked.
 // Its cells, bar and hovered outline are unantialiased (CanvasEdge::Hard), sharp at any scale as
 // AddRectFilled drew the cells and bar; its marks and picked outline antialiased as ImGui fills a
-// convex polygon (CanvasEdge::Convex), as AddTriangleFilled and AddRect drew them.
+// convex polygon (CanvasEdge::Smooth), as AddTriangleFilled and AddRect drew them.
 // In a terminal it is the grid the terminal drew before (FtxuiBackend::heatmap, retired), on whole
 // cells: each cell as many columns as the widest text (2 to 8), a column apart when the heatmap has
 // a gap, one row tall; a mark is a glyph; the picked cell's text bold and underlined; the legend
@@ -628,7 +628,7 @@ std::vector<CanvasPrim> pixel_prims(const Backend &b, const Look &lk, const Heat
   texts.into(out, b, lk);
 
   // The marks: a triangle in each marked cell's top right corner.
-  Fills marks{CanvasEdge::Convex};
+  Fills marks{CanvasEdge::Smooth};
   const float m = std::max(kMark, 0.35f * cs);
   for (int r = 0; r < L.rows; ++r)
     for (int c = 0; c < L.cols; ++c) {
@@ -647,7 +647,7 @@ std::vector<CanvasPrim> pixel_prims(const Backend &b, const Look &lk, const Heat
   if (spec.sel_row >= 0 && spec.sel_row < L.rows && spec.sel_col >= 0 && spec.sel_col < L.cols) {
     const float x0 = cell_x(spec.sel_col), y0 = cell_y(spec.sel_row), x1 = x0 + cs, y1 = y0 + cs;
     const float o = 0.5f * kPick + 0.5f, i = kPick - o; // outside the edge, inside it
-    Fills ring{CanvasEdge::Convex};
+    Fills ring{CanvasEdge::Smooth};
     ring.rect(x0 - o, y0 - o, x1 + o, y0 + i, lk.text);
     ring.rect(x0 - o, y1 - i, x1 + o, y1 + o, lk.text);
     ring.rect(x0 - o, y0 - o, x0 + i, y1 + o, lk.text);

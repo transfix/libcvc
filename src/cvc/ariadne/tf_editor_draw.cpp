@@ -401,7 +401,7 @@ struct Ink {
   }
 
   // AddRectFilled: unantialiased (CanvasEdge::Hard), as ImGui fills a rectangle; an outline's
-  // sides at fractional px antialiased as ImGui strokes them (CanvasEdge::Convex).
+  // sides at fractional px antialiased as ImGui strokes them (CanvasEdge::Smooth).
   void rect(float x0, float y0, float x1, float y1, const CanvasColor &c,
             CanvasEdge edge = CanvasEdge::Hard, bool alone = false) {
     x0 = std::max(x0, clip.x0);
@@ -747,11 +747,11 @@ void draw_bar(Ink &ink, const Look &lk, float x, float top, float bottom, const 
   }
   ink.rect(x - 1.f, top, x + 1.f, bottom, hot ? white : line);
   ink.rect(ax, ay, bx, by, fill);
-  ink.ring(ax, ay, bx, by, 1.f, edge, CanvasEdge::Convex);
+  ink.ring(ax, ay, bx, by, 1.f, edge, CanvasEdge::Smooth);
   if (selected)
-    ink.ring(ax - 2.f, ay - 2.f, bx + 2.f, by + 2.f, 2.f, white, CanvasEdge::Convex);
+    ink.ring(ax - 2.f, ay - 2.f, bx + 2.f, by + 2.f, 2.f, white, CanvasEdge::Smooth);
   else if (hot)
-    ink.ring(ax - 1.f, ay - 1.f, bx + 1.f, by + 1.f, 1.f, white, CanvasEdge::Convex);
+    ink.ring(ax - 1.f, ay - 1.f, bx + 1.f, by + 1.f, 1.f, white, CanvasEdge::Smooth);
 }
 
 // The opacity curve and its nodes. With opacity_cubed the table holds a^3, which is not
@@ -799,9 +799,9 @@ void draw_opacity(Ink &ink, const Look &lk, const tf::layout &l, const tf::view 
     ink.rect(cx - h, cy - h, cx + h, cy + h, rgba(0.f, 0.f, 1.f));
     if (sel)
       ink.ring(cx - h - 1.f, cy - h - 1.f, cx + h + 1.f, cy + h + 1.f, 2.f, white,
-               CanvasEdge::Convex);
+               CanvasEdge::Smooth);
     else if (lit)
-      ink.ring(cx - h, cy - h, cx + h, cy + h, 1.f, yellow, CanvasEdge::Convex);
+      ink.ring(cx - h, cy - h, cx + h, cy + h, 1.f, yellow, CanvasEdge::Smooth);
   }
 }
 
@@ -907,7 +907,7 @@ void draw_canvas(Ink &ink, const Look &lk, const tf::layout &l, const tf::view &
       m.isocontour_rgb(iso, rgb);
       ink.rect(x - 4.f, ay + 1.f, x + 4.f, ay + 9.f, rgb_of(rgb));
       if (!lk.terminal)
-        ink.ring(x - 4.f, ay + 1.f, x + 4.f, ay + 9.f, 1.f, magenta, CanvasEdge::Convex);
+        ink.ring(x - 4.f, ay + 1.f, x + 4.f, ay + 9.f, 1.f, magenta, CanvasEdge::Smooth);
     }
   }
   if (v.show_opacity)

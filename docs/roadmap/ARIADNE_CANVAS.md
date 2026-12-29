@@ -1272,7 +1272,7 @@ a picked cell's underline spans its spaces. `CanvasFill::edge` (`CanvasEdge`) is
 ImGui draws the triangles alone, unantialiased, each px the fill's or not by its centre, as
 `AddRectFilled` drew the heatmap's cells and bar, so they are sharp at any UI scale and cells that
 touch leave no seam; the hovered outline is `Hard` too, so its four pieces show no notch where they
-meet. `Convex`: ImGui fills each contour as it fills a convex polygon (`AddConvexPolyFilled`,
+meet. `Smooth`: ImGui fills each contour as it fills a convex polygon (`AddConvexPolyFilled`,
 antialiased half a px either side of the edge), as `AddTriangleFilled` and `AddRect` drew the marks
 and the picked outline. A shape's fills keep `Line`, their edge a one-px line
 along each contour. Three
