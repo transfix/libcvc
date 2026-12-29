@@ -74,6 +74,76 @@ bool default_ignorable(char32_t cp);
 // compose, gives a character a font more likely has than it positions the marks. Hangul
 // syllables are not composed.
 char32_t compose(char32_t first, char32_t second);
+// for_each_drawable: `t` in the pieces such a renderer draws, given `has(cp)`: whether its face
+// has a glyph for `cp`.
+//   - a character never drawn (default_ignorable) is left out, whatever glyph the face has for it;
+//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
+//     that one, which the font positions better than the renderer does a mark;
+//   - a character the face has no glyph for, which the renderer would draw as its fallback ('?' or
+//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
+//     lacks is left out.
+// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
+// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
+// ASCII is taken as drawn: every UI font has it, so `has` is asked only past it.
+template <class Has, class Emit>
+void for_each_drawable(std::string_view t, Has &&has, Emit &&emit) {
+  std::size_t from = 0, i = 0;
+  const auto flush = [&](std::size_t to) {
+    if (from < to)
+      emit(t.substr(from, to - from), char32_t(0));
+  };
+  constexpr std::size_t kNone = std::string_view::npos;
+  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
+  char32_t base_cp = 0;
+  while (i < t.size()) {
+    const unsigned char b = static_cast<unsigned char>(t[i]);
+    if (b < 0x80) {
+      base = i++;
+      base_cp = b;
+      continue;
+    }
+    std::size_t j = i;
+    const char32_t cp = decode(t, j);
+    if (default_ignorable(cp)) {
+      flush(i);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    if (char32_t c = base != kNone ? compose(base_cp, cp) : 0) {
+      std::size_t k = j; // past the marks composed so far
+      while (k < t.size()) {
+        std::size_t n = k;
+        const char32_t more = compose(c, decode(t, n));
+        if (more == 0)
+          break;
+        c = more;
+        k = n;
+      }
+      if (has(c)) {
+        flush(base);
+        std::string one;
+        encode(c, one);
+        emit(std::string_view(one), char32_t(0));
+        from = i = k;
+        base = kNone;
+        continue;
+      }
+    }
+    if (!has(cp)) {
+      flush(i);
+      if (codepoint_width(cp) != 0)
+        emit(t.substr(i, j - i), cp);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    base = i;
+    base_cp = cp;
+    i = j;
+  }
+  flush(t.size());
+}
 
 // Number of codepoints in a UTF-8 string (a malformed byte counts as one).
 std::size_t codepoint_count(std::string_view s);

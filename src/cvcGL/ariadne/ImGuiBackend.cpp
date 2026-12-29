@@ -34,6 +34,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_tooltip.h"          // tooltips that wrap to fit the viewport
+
 #include <cstdint>
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: a stable per-key slot in the window's storage
@@ -75,76 +77,15 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
-// §5.20 a rich text's characters as a face draws them, with no shaping engine:
-//   - one never drawn (cvc::text::default_ignorable: a ZWJ, a variation selector) is left out,
-//     whatever glyph the face has for it;
-//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
-//     that one, which the font positions better than ImGui does a mark;
-//   - a character the face has no glyph for, which ImGui would draw as its fallback ('?' or
-//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
-//     lacks is left out.
-// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
-// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
+// §5.20 a rich text's characters as `face` draws them, with no shaping engine
+// (cvc::text::for_each_drawable, which canvas_imgui.cpp's texts use too).
 template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
-  const auto has = [face](char32_t cp) {
-    return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
-  };
-  std::size_t from = 0, i = 0;
-  const auto flush = [&](std::size_t to) {
-    if (from < to)
-      emit(t.substr(from, to - from), char32_t(0));
-  };
-  constexpr std::size_t kNone = std::string_view::npos;
-  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
-  char32_t base_cp = 0;
-  while (i < t.size()) {
-    const unsigned char b = static_cast<unsigned char>(t[i]);
-    if (b < 0x80) { // ASCII: every UI font has it
-      base = i++;
-      base_cp = b;
-      continue;
-    }
-    std::size_t j = i;
-    const char32_t cp = cvc::text::decode(t, j);
-    if (cvc::text::default_ignorable(cp)) {
-      flush(i);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    if (char32_t c = base != kNone ? cvc::text::compose(base_cp, cp) : 0) {
-      std::size_t k = j; // past the marks composed so far
-      while (k < t.size()) {
-        std::size_t n = k;
-        const char32_t more = cvc::text::compose(c, cvc::text::decode(t, n));
-        if (more == 0)
-          break;
-        c = more;
-        k = n;
-      }
-      if (has(c)) {
-        flush(base);
-        std::string one;
-        cvc::text::encode(c, one);
-        emit(std::string_view(one), char32_t(0));
-        from = i = k;
-        base = kNone;
-        continue;
-      }
-    }
-    if (!has(cp)) {
-      flush(i);
-      if (cvc::text::codepoint_width(cp) != 0)
-        emit(t.substr(i, j - i), cp);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    base = i;
-    base_cp = cp;
-    i = j;
-  }
-  flush(t.size());
+  cvc::text::for_each_drawable(
+      t,
+      [face](char32_t cp) {
+        return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+      },
+      emit);
 }
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
@@ -1185,11 +1126,10 @@ struct ImGuiBackend::ContextMenus {
   void end_frame() {
     draw_select();
     if (hint_until > ImGui::GetTime()) {
-      ImGui::SetNextWindowPos(hint_at);
-      if (ImGui::BeginTooltip()) {
+      if (fit_tip::begin_at(hint_at, hint.c_str())) { // moved in to stay inside the viewport
         ImGui::TextUnformatted(hint.c_str());
         drawn(hint.c_str());
-        ImGui::EndTooltip();
+        fit_tip::end();
       }
     }
     if (arm_now != armed) { // the page's pointer release does what the item under it does
@@ -1756,9 +1696,9 @@ void title_button_tooltip(const ImGuiWindow *win, bool has_close, const bool *ma
       g.ActiveId == g.HoveredId || g.HoveredIdTimer < g.Style.HoverDelayNormal)
     return;
   if (has_close && g.HoveredId == ImHashStr("#CLOSE", 0, win->ID))
-    ImGui::SetTooltip("Close");
+    fit_tip::show("Close");
   else if (maximize && g.HoveredId == ImHashStr("#MAXIMIZE", 0, win->ID))
-    ImGui::SetTooltip("%s", *maximize ? "Restore" : "Maximize");
+    fit_tip::show(*maximize ? "Restore" : "Maximize");
 }
 } // namespace
 #endif
@@ -2759,8 +2699,9 @@ void ImGuiBackend::set_tooltip(const char *text) {
   // AllowWhenDisabled: the core emits the tooltip while still inside a begin_disabled() scope
   // (enabled_when/disabled_when), and a bare IsItemHovered() returns false for disabled items —
   // yet a disabled control is exactly where "why is this greyed out?" tooltip matters most.
+  // fit_tip::show wraps the text to fit the viewport and keeps the tooltip inside it.
   if (text && *text && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("%s", text);
+    fit_tip::show(text);
 #else
   (void)text;
 #endif
@@ -3026,7 +2967,7 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
       ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)),
                    ImVec2(lh * static_cast<float>(W) / static_cast<float>(H), lh));
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-        ImGui::SetTooltip("%s", r.text.c_str()); // its :shortcode:
+        fit_tip::show(r.text.c_str()); // its :shortcode:
       if (it.want)
         placed.emplace_back(ImGui::GetItemRectMin(), ImGui::GetItemRectSize().x);
     } else {
@@ -3187,11 +3128,11 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
           ImGui::RenderNavCursor(bb, id);
         if (k < o.link_tips.size() && !o.link_tips[k].empty() &&
             ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-          ImGui::SetTooltip("%s", o.link_tips[k].c_str());
+          fit_tip::show(o.link_tips[k].c_str());
       } else if (p.image && run) {
         // A picture that isn't a link: its :shortcode: on hover, as in a plain line (text_runs).
         if (ImGui::ItemAdd(bb, 0) && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-          ImGui::SetTooltip("%s", run->text.c_str());
+          fit_tip::show(run->text.c_str());
       }
     }
   }

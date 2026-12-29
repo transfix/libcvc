@@ -109,6 +109,9 @@ struct LaneProcess {
   // document: a relay's client's (server_document.h). `extend` binds over them. Empty: the lane's
   // whole environment.
   std::vector<std::string> allow;
+  // A guest's (ScriptLane::start): it runs no program (ARIADNE_STDIO.md 5.10), so neither it nor a
+  // child it starts has a proc-* verb, and has? says false for them, whatever the document holds.
+  bool no_programs = false;
   // Natives of its own, bound in a scope of their own over the lane's environment (or over
   // `allow`'s names of it). `ictx` is the process's intrinsics context, which lives as long as the
   // process.
@@ -840,8 +843,11 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`
 // would write. Call it just before run_init, so init: reads the seeds and may override them, and
-// like init's they win over a widget's def:.
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds);
+// like init's they win over a widget's def:. `nested`: the seeds are a load: fragment's or a
+// mounts: entry's, whose /ariadne.limits.action_max_* is written in its own scope, not at the root
+// (§7.5).
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds,
+                bool nested = false);
 
 // ---------------------------------------------------------------------------
 // Host-contributed state_exec intrinsics for the PROGRAM lanes (init: and a program `on:` action).

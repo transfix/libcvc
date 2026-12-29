@@ -199,6 +199,9 @@ struct spawn_setup {
   /// default base with no after_register, or when the host passes spawn_flags{movable}. Ignored by
   /// a plain spawn and by spawn-isolated's fallback (the child then never moves).
   bool movable = false;
+  /// The intrinsics_context `context` holds, or null: the restore verb pins a restored process's
+  /// watches at its root and records them in its registry (restore_env::context). Optional.
+  intrinsics_context *intrinsics = nullptr;
 };
 
 /// Stage 3 (S3-Q5): what a host promises of the children of a make_spawn_context it builds.

@@ -280,6 +280,20 @@ TEST_P(JobIntrinsics, TheStartFormPublishesTheKeysAndTheResult) {
   EXPECT_EQ(key("r.read"), std::to_string(expected.arcs.size()));
 }
 
+// @path in every state-path argument (Joe, 2026-12-27): an input or -start's target written
+// @doc.vol is the path, as "doc.vol" is (path_native), and the node's own value isn't read.
+TEST_P(JobIntrinsics, AnAtPathInputOrTargetIsThePath) {
+  const int pid = run("(state-set \"r.nodes\" (get-attr (volume.contour-tree @doc.vol) \"nodes\"))"
+                      "(state-set \"r.pid\" (volume.contour-tree-start @doc.vol @at.job))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); })) << "the waiting call never resumed";
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_EQ(key("r.nodes"), std::to_string(expected.nodes.size()));
+  ASSERT_FALSE(key("r.pid").empty());
+  EXPECT_EQ(key("at.job.pid"), key("r.pid")) << "the target at.job, a node that didn't exist";
+  ASSERT_TRUE(pump_until([&] { return key("at.job.busy") == "0"; }));
+  EXPECT_EQ(key("at.job.status"), "done");
+}
+
 TEST_P(JobIntrinsics, BadParametersAndInputsRaiseAtTheCall) {
   const int pid =
       run("(begin"

@@ -14,6 +14,7 @@
 */
 
 #include <algorithm>
+#include <cctype> // std::tolower: a flag in any case
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -70,12 +71,15 @@ bool number(const Value &v, const std::string &where, double &out, std::string &
   return true;
 }
 
+// A flag (ARIADNE_SPEC.md 2.2): true/false, yes/no, on/off or y/n in any case, or 1/0.
 bool boolean(const Value &v, const std::string &where, bool &out, std::string &why) {
-  constexpr std::string_view yes[] = {"true", "yes", "on", "1"};
-  constexpr std::string_view no[] = {"false", "no", "off", "0"};
+  constexpr std::string_view yes[] = {"true", "yes", "on", "y", "1"};
+  constexpr std::string_view no[] = {"false", "no", "off", "n", "0"};
+  std::string word = v.is_scalar() ? v.scalar : std::string();
+  std::transform(word.begin(), word.end(), word.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const auto among = [&](const auto &words) {
-    return v.is_scalar() &&
-           std::find(std::begin(words), std::end(words), v.scalar) != std::end(words);
+    return v.is_scalar() && std::find(std::begin(words), std::end(words), word) != std::end(words);
   };
   if (among(yes)) {
     out = true;
@@ -669,6 +673,8 @@ std::string parse_person_starts(const Value &v, std::vector<person_start> &out,
 std::string parse_vehicles(const Value &v, std::vector<vehicle_archetype> &out,
                            std::string &intents, std::string &poses,
                            std::vector<vehicle_start> &starts, std::vector<std::string> *warnings) {
+  if (v.is_scalar() && v.empty())
+    return std::string(); // `vehicles:` or `vehicles: ~`: none
   if (!v.is_map())
     return "world: vehicles: expects a map (archetypes:, intents:, poses:, start:)";
   for (const auto &[key, val] : v.entries) {
@@ -734,10 +740,8 @@ std::string parse_spawns(const Value &v, spawn_rules &out, std::vector<std::stri
        : key == "keel_clearance" ? out.keel_clearance
                                  : out.shore_clearance) = n;
     } else if (key == "near") {
-      const bool flag = val.as_bool(true);
-      if (flag != val.as_bool(false)) // neither a yes nor a no
-        return where + " near: expects true or false";
-      out.near_ok = flag;
+      if (!boolean(val, where + " near:", out.near_ok, why))
+        return why;
     } else if (key == "points") {
       if (!val.is_seq())
         return where + " points: expects a list of points";
