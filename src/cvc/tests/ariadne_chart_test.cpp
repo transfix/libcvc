@@ -17,6 +17,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <gtest/gtest.h>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -634,8 +635,16 @@ struct PictureBackend : ChartBackend {
   int pointer_on = -1; // the canvas of the frame the pointer is over, -1 none
   CanvasEvent pointer;
   std::string tooltip;
+  std::map<UiRole, CanvasColor> themed; // what a theme's look gave some roles
 
   PictureBackend() { use_default_chart = true; }
+  bool ui_rgba(UiRole role, float rgba[4]) const override {
+    const auto it = themed.find(role);
+    if (it == themed.end())
+      return Backend::ui_rgba(role, rgba);
+    rgba[0] = it->second.r, rgba[1] = it->second.g, rgba[2] = it->second.b, rgba[3] = it->second.a;
+    return true;
+  }
   CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
     CanvasEvent ev;
     if (static_cast<int>(canvases.size()) == pointer_on)
@@ -824,6 +833,48 @@ TEST(AriadneChart, ThePointersReadoutAndWhatIsKept) {
   put(d.app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.05");
   d.frame();
   EXPECT_NE(d.be.canvases[1].revision, rev) << "new data: built again";
+}
+
+// The backend's slot colours (ImGui: its look's c0 to c7) are the series' and a plot's; a series'
+// own colour stays its own. A new look draws a kept chart again.
+TEST(AriadneChart, AThemedLookColoursItsSeries) {
+  Widget w = chart("Rates", "", {{"a", "A", "#ff8000"}, {"b", "B", ""}, {"c", "C", "c5"}});
+  PicDoc d(std::move(w));
+  for (const char *k : {"doc.a", "doc.b", "doc.c"})
+    put(d.app, k, "1,2,4,3");
+  const CanvasColor own{1.0f, 128.0f / 255.0f, 0.0f, 1.0f};
+  const auto slot = [](unsigned c) {
+    return CanvasColor{((c >> 16) & 0xff) / 255.0f, ((c >> 8) & 0xff) / 255.0f, (c & 0xff) / 255.0f,
+                       1.0f};
+  };
+  const auto lines_in = [](const PictureBackend::Drawn &c, const CanvasColor &want) {
+    int n = 0;
+    for (const CanvasPrim &p : c.prims)
+      if (const auto *s = std::get_if<CanvasStroke>(&p.what);
+          s && s->width_px == 2.0f && s->rgba == canvas_pack(want))
+        ++n;
+    return n;
+  };
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 2u);
+  const std::uint64_t rev = d.be.canvases[1].revision;
+  EXPECT_EQ(lines_in(d.be.canvases[1], own), 1);
+  EXPECT_EQ(lines_in(d.be.canvases[1], slot(kUiSlotsDark[1])), 1) << "by its place in the list";
+  EXPECT_EQ(lines_in(d.be.canvases[1], slot(kUiSlotsDark[5])), 1);
+
+  const CanvasColor c0 = slot(0x12d06e), c1 = slot(0xc04bff), c5 = slot(0x00d5e0);
+  d.be.themed = {{UiRole::c0, c0}, {UiRole::c1, c1}, {UiRole::c5, c5}};
+  d.frame();
+  EXPECT_NE(d.be.canvases[1].revision, rev) << "a new look: drawn again";
+  EXPECT_EQ(lines_in(d.be.canvases[1], own), 1) << "its own colour wins";
+  EXPECT_EQ(lines_in(d.be.canvases[1], c1), 1);
+  EXPECT_EQ(lines_in(d.be.canvases[1], c5), 1);
+  EXPECT_EQ(lines_in(d.be.canvases[1], c0), 0) << "the first series has its own";
+  EXPECT_EQ(lines_in(d.be.canvases[1], slot(kUiSlotsDark[1])), 0);
+  EXPECT_EQ(lines_in(d.be.canvases[0], c1), 1) << "the legend's swatch too";
+  const std::uint64_t themed = d.be.canvases[1].revision;
+  d.frame();
+  EXPECT_EQ(d.be.canvases[1].revision, themed) << "the same look: the drawing kept";
 }
 
 // legend: right puts the legend in a column inside the chart's one canvas, which carries the
