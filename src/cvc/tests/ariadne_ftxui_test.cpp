@@ -2928,7 +2928,7 @@ void seed_colors(cvc::app &app) {
 TEST(AriadneFtxui, ComputedColorsReachTheCells) {
   REQUIRE_FTXUI();
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   Term t(group({}), o);
   seed_colors(t.app);
   t.rt.set_root(colored_widgets());
