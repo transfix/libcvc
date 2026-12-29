@@ -309,6 +309,9 @@ struct HostRequirement {
   std::string name;
   bool optional = false;
   std::vector<std::string> origins;
+  // proc.run's (docs/roadmap/ARIADNE_STDIO.md 5.10): the programs, or the host's lines as written,
+  // it asks to run ({name: proc.run, programs: [...]}).
+  std::vector<std::string> programs;
 };
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
@@ -362,6 +365,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
 
@@ -887,6 +891,9 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
+  // docs/roadmap/ARIADNE_THEMES.md 4.1, on the document's root only: its `appearance:` block (null
+  // without one), the look the Runtime resolves when its leaves change.
+  std::shared_ptr<const AppearanceSpec> appearance;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
   // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
   // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
@@ -1033,11 +1040,17 @@ struct OpeningSpec {
 // from a file or the network runs in an OS process of its own (a sandbox process), and how many of
 // those may run at once. `bind` names the subtree read each time one opens (the shell's
 // shell.settings.processes); the literal fields are the defaults for the leaves it does not hold.
-//   own   1: such a document opens only once its sandbox process has started and answered
+//   own   1: such a document opens only once its sandbox process has started and answered; 0: it
+//         runs in the shell's process; `confined` (the default, SH17e-6, SH17-Q10): 1 where the
+//         platform confines the processes the shell starts (sandbox_processes_confined()), else 0
+//   refuse_unconfined  1: such a document that would run not isolated (SH17-Q9: its process is
+//         not confined, or the shell starts none) is refused instead, saying why
 //   max   the most sandbox processes at once (SH17-Q19: 16); past it, one is refused
 struct ProcessesSpec {
+  enum class Own { off, on, confined };
   std::string bind;
-  bool own = false;
+  Own own = Own::confined;
+  bool refuse_unconfined = false;
   int max = 16;
 };
 struct MountsSpec {

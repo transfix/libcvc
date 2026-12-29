@@ -1,3 +1,5 @@
+#include "snapshot_intrinsics.h" // restore_options, register_snapshot_intrinsics
+
 #include <algorithm> // §12 enforce_channel_policy: std::find over the declared/global channel lists
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -5,6 +7,7 @@
 #include <boost/make_shared.hpp>
 #include <boost/property_tree/json_parser/error.hpp>
 #include <cassert>
+#include <cctype> // msg-send: a content type's case
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -28,6 +31,7 @@
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8: state-info, state-set-typed
+#include <cvc/state/state_exec/value_cbor.h>    // msg-send: a value that is data, as CBOR
 #include <cvc/state/state_json.h>
 #include <iostream>
 #include <limits>
@@ -63,18 +67,6 @@ const std::string &as_string(const value_t &v, const char *name) {
     return *s;
   throw std::runtime_error(std::string(name) + ": expected string, got " + v.type_name());
 }
-
-// A message payload may be TEXT (string) or BINARY (bytes); both are std::string byte buffers under
-// the hood. Return the raw bytes of either and reject anything else. `is_bytes_value` distinguishes
-// the two so a caller can tag the content type / route to the bytes wire field.
-const std::string &as_string_or_bytes(const value_t &v, const char *name) {
-  if (auto *s = std::get_if<std::string>(&v.v))
-    return *s;
-  if (auto *b = std::get_if<bytes_value>(&v.v))
-    return b->data;
-  throw std::runtime_error(std::string(name) + ": expected string or bytes, got " + v.type_name());
-}
-bool is_bytes_value(const value_t &v) { return std::get_if<bytes_value>(&v.v) != nullptr; }
 
 int64_t as_int(const value_t &v, const char *name) {
   if (auto *i = std::get_if<int64_t>(&v.v))
@@ -1008,10 +1000,10 @@ value_t intrinsic_state_unwatch(intrinsics_context *ctx, std::span<const value_t
 // ---------------------------------------------------------------------------
 
 // A spawned child's options from its parent's call (`who` names the intrinsic): its name and
-// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, parent,
-// clamped priority and floor (design 7.2). `share_account`: the parent's frame account too (spawn);
-// a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was clamped,
-// which the caller counts (note_priority_clamped) once the spawn goes ahead.
+// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, caps,
+// parent, clamped priority and floor (design 7.2). `share_account`: the parent's frame account too
+// (spawn); a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was
+// clamped, which the caller counts (note_priority_clamped) once the spawn goes ahead.
 execute_options child_options(intrinsics_context *ctx, std::span<const value_t> args,
                               const char *who, bool share_account, bool &clamped) {
   execute_options opts;
@@ -1022,16 +1014,23 @@ execute_options child_options(intrinsics_context *ctx, std::span<const value_t> 
   opts.uid = ctx->uid;
   // A child keeps its parent's owner (design 7.2; td 5 item 6), so a host's kill_owner reaps it.
   const process_ptr &running = ctx->sched->current_process();
-  if (running) {
-    opts.owner = running->owner;
-    opts.owner_root = running->owner_root;
+  const process *parent = running ? running.get() : ctx->proc.get();
+  if (parent) {
+    opts.owner = parent->owner;
+    opts.owner_root = parent->owner_root;
     if (share_account)
-      opts.account = running->account; // and its frame budget (an Ariadne mount's)
-  } else if (ctx->proc) {
-    opts.owner = ctx->proc->owner;
-    opts.owner_root = ctx->proc->owner_root;
-    if (share_account)
-      opts.account = ctx->proc->account;
+      opts.account = parent->account; // and its frame budget (an Ariadne mount's)
+    // And its caps, each as the child's own, counted from nothing, as fork copies them: a capped
+    // program can't leave its caps by spawning, and no argument of either spawn sets one. The
+    // charge rate of its async calls too, which a cheaper rate would stretch max_steps by.
+    // max_alloc_bytes and heap_check_steps are the tree's, as for any process the scheduler takes.
+    opts.max_steps = parent->max_steps;
+    opts.max_time = parent->max_time;
+    opts.max_step_time = parent->max_step_time;
+    opts.max_memory = parent->max_memory;
+    opts.max_messages = parent->max_messages;
+    opts.max_message_bytes = parent->max_message_bytes;
+    opts.async_steps_per_cpu_ms = parent->async_steps_per_cpu_ms;
   }
   // Its parent, and its priority and floor (design 7.2). A host's spawn, with no process
   // stepping, is unchecked, as a host's calls are.
@@ -1946,6 +1945,46 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
                            "' (add it to the channels: block, or relax lint.channels)");
 }
 
+// What msg-send can't carry in `v`, after encode_cbor refused it: the type of its first closure,
+// native function, generator or host object, with " (nested in a list)" or " (nested in a dict)"
+// below the top; or empty when the refusal was the nesting itself, past kMaxCborDepth (a list that
+// holds itself is one). The walk keeps encode_cbor's order, so it names what that met first, and it
+// stops at the depth encode_cbor stops at.
+std::optional<std::string> unsendable_part(const value_t &v, const char *in, int depth) {
+  if (depth > kMaxCborDepth)
+    return std::string();
+  if (const list_ptr *l = std::get_if<list_ptr>(&v.v)) {
+    if (*l)
+      for (const value_t &e : **l)
+        if (std::optional<std::string> why = unsendable_part(e, "list", depth + 1))
+          return why;
+    return std::nullopt;
+  }
+  if (const dict_ptr *d = std::get_if<dict_ptr>(&v.v)) {
+    if (*d)
+      for (const auto &kv : **d)
+        if (std::optional<std::string> why = unsendable_part(kv.second, "dict", depth + 1))
+          return why;
+    return std::nullopt;
+  }
+  if (std::holds_alternative<closure_ptr>(v.v) || std::holds_alternative<native_fn>(v.v) ||
+      std::holds_alternative<generator_ptr>(v.v) || std::holds_alternative<data_object_ptr>(v.v))
+    return v.type_name() + (in ? std::string(" (nested in a ") + in + ")" : std::string());
+  return std::nullopt;
+}
+
+// Whether a media type names CBOR: application/cbor, or any type with the +cbor suffix (RFC 6839).
+// Case is ignored, and so are parameters after a ';'.
+bool is_cbor_media_type(std::string_view type) {
+  type = type.substr(0, type.find(';'));
+  while (!type.empty() && (type.back() == ' ' || type.back() == '\t'))
+    type.remove_suffix(1);
+  std::string t(type);
+  std::transform(t.begin(), t.end(), t.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return t == "application/cbor" || (t.size() > 5 && t.ends_with("+cbor"));
+}
+
 // IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
 // capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
 // A document that declares none costs one empty() check.
@@ -1981,11 +2020,48 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     throw dsl_error("PermissionError", "msg-send: the channel '" + path +
                                            "' was granted read-only (mode: ro): this document "
                                            "may receive on it, not send on it");
-  auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
-  const bool binary = is_bytes_value(args[1]);
-  std::string content_type = binary ? "application/octet-stream" : "text/plain";
-  if (args.size() > 2)
+  // The payload: a string goes on the state bus as text, bytes as bytes, and any other value that
+  // is data (nil, bool, int, float, symbol, list, dict, and strings and bytes inside them) as its
+  // CBOR (value_cbor.h, symbols as themselves), labelled application/cbor. A closure, native
+  // function, generator or host object is not data and is refused before anything is sent.
+  const value_t &value = args[1];
+  const bool text = std::holds_alternative<std::string>(value.v);
+  const bool raw = std::holds_alternative<bytes_value>(value.v);
+  const cbor_options cbor_opts{/*handles=*/nullptr, /*symbols=*/true};
+  std::string cbor;
+  if (!text && !raw) {
+    try {
+      cbor = encode_cbor(value, cbor_opts);
+    } catch (const std::invalid_argument &e) {
+      const std::optional<std::string> part = unsendable_part(value, nullptr, 0);
+      if (part && !part->empty())
+        throw dsl_error("TypeError", "msg-send: a " + *part +
+                                         " can't be sent: a message is data (nil, bool, int, "
+                                         "float, string, bytes, symbol, list or dict)");
+      throw dsl_error("ValueError", std::string("msg-send: ") + e.what());
+    }
+  }
+  const std::string &payload = text  ? std::get<std::string>(value.v)
+                               : raw ? std::get<bytes_value>(value.v).data
+                                     : cbor;
+  std::string content_type = text  ? "text/plain"
+                             : raw ? "application/octet-stream"
+                                   : "application/cbor";
+  if (args.size() > 2) {
     content_type = as_string(args[2], "msg-send");
+    if (!text && !raw && !is_cbor_media_type(content_type))
+      throw dsl_error("ValueError", "msg-send: a " + value.type_name() +
+                                        " is sent as CBOR, so its content type is "
+                                        "application/cbor or ends in +cbor, not '" +
+                                        content_type + "'");
+  }
+  // What a receiver gets as the envelope's payload: the value sent, with its type. A list or dict
+  // is the one its CBOR decodes to, not the sender's (see the envelope below).
+  const auto received = [&]() -> value_t {
+    if (std::holds_alternative<list_ptr>(value.v) || std::holds_alternative<dict_ptr>(value.v))
+      return decode_cbor(cbor, cbor_opts);
+    return value;
+  };
   // IO-1: a channel with a policy or an end answers first. Closed or full (refuse) is refused
   // before anything is sent on either bus or counted; full (wait) parks the sender below, once
   // its message is made. A key with neither is open, after one check.
@@ -2036,16 +2112,25 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                   {"path", value_t(path)},
                                   {"content_type", value_t(content_type)},
-                                  {"payload", args[1]}}); // original value_t, binary preserved
+                                  {"payload", received()}}); // as an open send's (below)
     value_t reply =
         make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
-    send_admit_fn admit = [node, pins, content_type, binary](value_t &msg, value_t &ack) {
+    // At its admission the state bus gets what an open send gives it: the text or the bytes the
+    // envelope carries, or, for any other value, the CBOR made above, which the admission keeps
+    // (the envelope then carries a value, not its bytes).
+    send_admit_fn admit = [node, pins, content_type, binary = !text, cbor](value_t &msg,
+                                                                           value_t &ack) {
       std::string status = "error";
       std::string resolved;
       try {
-        const value_t *body = field(msg, "payload");
-        const std::string &text = body ? as_string_or_bytes(*body, "msg-send") : std::string();
-        const auto result = node->sendMessage(text, content_type, /*hop_budget=*/64, binary);
+        const std::string *bus = &cbor;
+        if (const value_t *body = field(msg, "payload"); body && cbor.empty()) {
+          if (const auto *str = std::get_if<std::string>(&body->v))
+            bus = str;
+          else if (const auto *b = std::get_if<bytes_value>(&body->v))
+            bus = &b->data;
+        }
+        const auto result = node->sendMessage(*bus, content_type, /*hop_budget=*/64, binary);
         status = result.status == cvc::state::send_message_result::status_kind::delivered
                      ? "delivered"
                      : "error";
@@ -2075,23 +2160,25 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   // (which reads its fullName()).
   chain_pins pins(ctx->pin_scratch);
   const state_ptr node = make_node(ctx, path, pins.get());
-  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
+  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/!text);
   const std::string status_str =
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
 
   // Deliver an ENVELOPE to receivers on this channel: {status, path, content_type, payload}. The
-  // payload keeps the ORIGINAL value type — a string stays a string, bytes stay bytes — so a
-  // (msg-recv) on this channel gets the actual binary/text data (not just the {status,path} ack it
-  // used to get). The SCHEDULER key is chroot-scoped (resolve_channel); the state-side sendMessage
-  // above stays on the raw path — the two buses are independent, as before.
+  // payload is the value sent, with its type: a string stays a string, bytes stay bytes, an int an
+  // int, a list a list. A list or dict is the one its CBOR decodes to, not the sender's: a receiver
+  // gets what a receiver across the state bus would, shares nothing with the sender, and may run on
+  // another group's thread (a key homed elsewhere is posted there as it is). The SCHEDULER key is
+  // chroot-scoped (resolve_channel); the state-side sendMessage above stays on the raw path — the
+  // two buses are independent, as before.
   bool refused = false;
   if (ctx->sched) {
     std::vector<std::pair<std::string, value_t>> env_entries;
     env_entries.emplace_back("status", value_t(status_str));
     env_entries.emplace_back("path", value_t(result.resolved_path));
     env_entries.emplace_back("content_type", value_t(content_type));
-    env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
+    env_entries.emplace_back("payload", received());
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
     refused = ctx->sched->deliver_to_receivers(key, make_dict(std::move(env_entries))) == -1;
   }
@@ -2218,6 +2305,11 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
 
 } // anonymous namespace
 
+execute_options detail::restore_options(intrinsics_context *ctx, std::span<const value_t> args,
+                                        bool &clamped) {
+  return child_options(ctx, args, "restore", /*share_account=*/true, clamped);
+}
+
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -2303,6 +2395,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
   detail::register_lock_intrinsics(env, ctx);
+
+  // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
+  detail::register_snapshot_intrinsics(env, ctx);
 }
 
 std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
@@ -2349,7 +2444,8 @@ std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     register_intrinsics(env, child.get());
     if (after_register)
       after_register(env, *child);
-    return spawn_setup{env, child, {}, movable};
+    intrinsics_context *const own = child.get();
+    return spawn_setup{env, std::move(child), {}, movable, own};
   };
 }
 

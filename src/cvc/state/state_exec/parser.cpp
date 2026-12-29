@@ -537,9 +537,11 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       if (c == '{') { // {items}: one item, or a call
         if (_pos > 0 && _input[_pos - 1] == '.')
           error("`{` after `.` is a path's segment only in an @path: @a.{i}");
-        open_frame<Coverage>(frame::brace);
-        advance();
-        continue;
+        if (placeholder_length() == 0) {
+          open_frame<Coverage>(frame::brace);
+          advance();
+          continue;
+        } // else a placeholder, read below as a token
       }
       if (c == '[')
         error("`[` indexes what is right before it, with no space between: row[0]");
@@ -622,6 +624,12 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
           // `b`, or `b` followed by anything else, stays an ordinary symbol.
           advance(); // consume the 'b' prefix
           datum = parse_bytes_string();
+        } else if (c == '{') { // parse_options::placeholders: `{name}` is the symbol `{name}`
+          const std::size_t n = placeholder_length();
+          std::string name(_input.substr(_pos, n));
+          for (std::size_t k = 0; k < n; ++k)
+            advance();
+          datum = value_t(symbol{std::move(name)});
         } else {
           // Everything else is an atom, including a `)` with no open list around it (it reads
           // as a symbol until the grammar's P2 makes it an error).
@@ -877,6 +885,28 @@ value_t parser::parse_bytes_string() {
 value_t parser::parse_atom() {
   char first = advance();
   return parse_number_or_symbol(first);
+}
+
+std::size_t parser::placeholder_length() const {
+  if (!_opts.placeholders || _pos >= _input.size() || _input[_pos] != '{')
+    return 0;
+  const auto letter = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+  };
+  std::size_t i = _pos + 1;
+  if (i >= _input.size() || !letter(_input[i]))
+    return 0;
+  while (i < _input.size() && (letter(_input[i]) || (_input[i] >= '0' && _input[i] <= '9') ||
+                               _input[i] == '-' || _input[i] == '.'))
+    ++i;
+  if (i >= _input.size() || _input[i] != '}')
+    return 0;
+  ++i;
+  // Alone: what follows ends the token (a space, a bracket, `;`, `,`, the end), and isn't a quote.
+  if (i < _input.size() && (detail::token_char(_input[i]) || _input[i] == '"' ||
+                            _input[i] == '\'' || _input[i] == '{' || _input[i] == '('))
+    return 0;
+  return i - _pos;
 }
 
 static bool is_symbol_char(char c) {
