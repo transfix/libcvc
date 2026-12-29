@@ -1436,7 +1436,7 @@ TEST(MainWindowTerminal, FtxuiDrawsTheMainWindowBehindEverything) {
   cvc::app app;
   AppRuntime art(app, "ui.desk");
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   FtxuiBackend be(o);
   art.set_backend(be);
   EXPECT_TRUE(art.load(doc.string()).empty());
@@ -1497,7 +1497,7 @@ TEST(MainWindowTerminal, TvisionDrawsTheMainWindowAsItsDesktop) {
   cvc::app app;
   AppRuntime art(app, "ui.desk");
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   TvisionBackend tv(o);
   art.set_backend(tv);
   EXPECT_TRUE(art.load(doc.string()).empty());
@@ -1530,7 +1530,7 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
   AppRuntime art(app, "ui.shell");
   art.add_component_path((root / "src" / "cvc" / "ariadne").string());
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   FtxuiBackend be(o);
   art.set_backend(be);
   art.set_document_args({"--catalog", catalog.string(), "--open", "racer"}, "ari run shell.ari",
@@ -2079,7 +2079,7 @@ TEST(MainWindowSettings, ATerminalDrawsAPictureFromAPathAndTheColourForAVideo) {
   AppRuntime art(app, "ui.shell");
   art.add_component_path((root / "src" / "cvc" / "ariadne").string());
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   FtxuiBackend be(o);
   art.set_backend(be);
   art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);

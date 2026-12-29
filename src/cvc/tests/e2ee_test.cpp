@@ -312,20 +312,20 @@ struct Replay {
       for (const char *k : {"wrapped_key_flipped", "body_flipped"}) {
         const std::string before = s.export_state(who);
         const E2eeOpened o = s.open_message(who, conv, message_of(at(tamper, k)));
-        EXPECT_EQ(o.status, E2eeOpened::Status::failed) << k;
+        EXPECT_EQ(o.status, E2eeOpened::OpenStatus::failed) << k;
         errors.push_back(o.error);
         EXPECT_EQ(s.export_state(who), before) << k << ": a failed open changed the session";
         ++tampers;
       }
     }
     const E2eeOpened o = s.open_message(who, conv, message_of(at(step, "message")));
-    ASSERT_EQ(o.status, E2eeOpened::Status::ok)
+    ASSERT_EQ(o.status, E2eeOpened::OpenStatus::ok)
         << who << " #" << num(at(step, "id")) << ": " << o.error;
     EXPECT_EQ(o.text, str(at(step, "text")));
     EXPECT_EQ(o.attachments, "[]");
     // Opened once, it comes from the cache, never through the ratchet again.
     const E2eeOpened again = s.open_message(who, conv, message_of(at(step, "message")));
-    EXPECT_EQ(again.status, E2eeOpened::Status::cached);
+    EXPECT_EQ(again.status, E2eeOpened::OpenStatus::cached);
     EXPECT_EQ(again.text, o.text);
     ++opens;
   }
@@ -400,7 +400,7 @@ TEST(E2eeVectors, AStateFromTxwtfsStoreCarriesOn) {
   m.wrapped_key = sealed.wrapped_key;
   m.header = sealed.header;
   const E2eeOpened o = bob.open_message("bob", "10", m);
-  EXPECT_EQ(o.status, E2eeOpened::Status::ok) << o.error;
+  EXPECT_EQ(o.status, E2eeOpened::OpenStatus::ok) << o.error;
   EXPECT_EQ(o.text, "carrying on");
 }
 
@@ -429,7 +429,7 @@ TEST(E2eeStore, AForgedRatchetKeyChangesNothing) {
   m.ciphertext = first.ciphertext;
   m.wrapped_key = first.wrapped_key;
   m.header = first.header;
-  ASSERT_EQ(b.open_message("b", "5", m).status, E2eeOpened::Status::ok);
+  ASSERT_EQ(b.open_message("b", "5", m).status, E2eeOpened::OpenStatus::ok);
 
   const std::string before = b.export_state("b");
   // {"dh": <32 bytes nobody holds>, "pn": 0, "n": 0}, base64'd as the header is.
@@ -438,7 +438,7 @@ TEST(E2eeStore, AForgedRatchetKeyChangesNothing) {
   forged.header =
       "eyJkaCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDg9IiwicG4iOjAsIm4iOjB9";
   const E2eeOpened f = b.open_message("b", "5", forged);
-  EXPECT_EQ(f.status, E2eeOpened::Status::failed);
+  EXPECT_EQ(f.status, E2eeOpened::OpenStatus::failed);
   EXPECT_EQ(b.export_state("b"), before);
 
   auto second = a.seal("a", "5", "two");
@@ -448,7 +448,7 @@ TEST(E2eeStore, AForgedRatchetKeyChangesNothing) {
   m.wrapped_key = second.wrapped_key;
   m.header = second.header;
   const E2eeOpened o = b.open_message("b", "5", m);
-  EXPECT_EQ(o.status, E2eeOpened::Status::ok) << o.error;
+  EXPECT_EQ(o.status, E2eeOpened::OpenStatus::ok) << o.error;
   EXPECT_EQ(o.text, "two");
 }
 
@@ -475,7 +475,7 @@ TEST(E2eeStore, MessagesForAnotherDeviceSaySo) {
   m.header = s.header;
   // Without the envelope: no session here.
   ASSERT_TRUE(b2.create_identity("b", 0));
-  EXPECT_EQ(b2.open_message("b", "9", m).status, E2eeOpened::Status::no_session);
+  EXPECT_EQ(b2.open_message("b", "9", m).status, E2eeOpened::OpenStatus::no_session);
   // With it, on a device with the right identity (b's backup, say) but not that one-time key.
   m.envelope = s.envelope;
   std::string why;
@@ -485,16 +485,16 @@ TEST(E2eeStore, MessagesForAnotherDeviceSaySo) {
   ASSERT_TRUE(b3.open());
   ASSERT_TRUE(b3.restore("b", *blob, "pw", &why)) << why;
   const E2eeOpened o = b3.open_message("b", "9", m);
-  EXPECT_EQ(o.status, E2eeOpened::Status::failed);
+  EXPECT_EQ(o.status, E2eeOpened::OpenStatus::failed);
   EXPECT_NE(o.error.find("one-time prekey"), std::string::npos) << o.error;
   // The device that published it opens it.
-  EXPECT_EQ(b.open_message("b", "9", m).status, E2eeOpened::Status::ok);
+  EXPECT_EQ(b.open_message("b", "9", m).status, E2eeOpened::OpenStatus::ok);
   // Our own send comes back as ours, or from the cache once remembered.
   m.is_sender = true;
   m.id = 12;
-  EXPECT_EQ(a.open_message("a", "9", m).status, E2eeOpened::Status::own);
+  EXPECT_EQ(a.open_message("a", "9", m).status, E2eeOpened::OpenStatus::own);
   ASSERT_TRUE(a.remember("a", 12, "hello"));
-  EXPECT_EQ(a.open_message("a", "9", m).status, E2eeOpened::Status::cached);
+  EXPECT_EQ(a.open_message("a", "9", m).status, E2eeOpened::OpenStatus::cached);
 }
 
 // More than e2ee.js's MAX_SKIP (1000) messages ahead is refused, and the session survives it.
@@ -525,13 +525,14 @@ TEST(E2eeStore, TooFarAheadIsRefused) {
     m.header = sent[i].header;
     return m;
   };
-  ASSERT_EQ(b.open_message("b", "1", msg(0)).status, E2eeOpened::Status::ok);
+  ASSERT_EQ(b.open_message("b", "1", msg(0)).status, E2eeOpened::OpenStatus::ok);
   const E2eeOpened far = b.open_message("b", "1", msg(1002));
-  EXPECT_EQ(far.status, E2eeOpened::Status::failed);
+  EXPECT_EQ(far.status, E2eeOpened::OpenStatus::failed);
   EXPECT_NE(far.error.find("too many skipped"), std::string::npos) << far.error;
-  EXPECT_EQ(b.open_message("b", "1", msg(1)).status, E2eeOpened::Status::ok);
-  EXPECT_EQ(b.open_message("b", "1", msg(1000)).status, E2eeOpened::Status::ok);
-  EXPECT_EQ(b.open_message("b", "1", msg(500)).status, E2eeOpened::Status::ok) << "a skipped key";
+  EXPECT_EQ(b.open_message("b", "1", msg(1)).status, E2eeOpened::OpenStatus::ok);
+  EXPECT_EQ(b.open_message("b", "1", msg(1000)).status, E2eeOpened::OpenStatus::ok);
+  EXPECT_EQ(b.open_message("b", "1", msg(500)).status, E2eeOpened::OpenStatus::ok)
+      << "a skipped key";
 }
 
 // A backup e2ee.js wrapped (Argon2id at MODERATE) restores here; one wrapped here from the same
@@ -624,7 +625,7 @@ TEST(E2eeStore, TheFileKeepsTheKeysForOneProcess) {
   m.id = 77;
   m.is_sender = true;
   const E2eeOpened o77 = again.open_message("txwtf.4", "1", m);
-  EXPECT_EQ(o77.status, E2eeOpened::Status::cached);
+  EXPECT_EQ(o77.status, E2eeOpened::OpenStatus::cached);
   EXPECT_EQ(o77.text, "kept");
   EXPECT_TRUE(again.forget("txwtf.4", &why)) << why;
   EXPECT_FALSE(again.has_identity("txwtf.4"));
@@ -734,7 +735,7 @@ TEST(E2eeInterop, WithTxwtfsClientThroughFiles) {
   ASSERT_FALSE(replies.empty());
   for (const se::value_t &m : replies) {
     const E2eeOpened o = carl.open_message("carl", "77", message_of(at(m, "message")));
-    EXPECT_EQ(o.status, E2eeOpened::Status::ok) << o.error;
+    EXPECT_EQ(o.status, E2eeOpened::OpenStatus::ok) << o.error;
     EXPECT_EQ(o.text, str(at(m, "text")));
     std::printf("opened e2ee.js's reply #%lld: %s\n",
                 static_cast<long long>(num(at(at(m, "message"), "id"))), o.text.c_str());

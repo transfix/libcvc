@@ -111,7 +111,7 @@ the ImGui context exists (`ui_font_settings`), at `FontSizeBase` 16. ImGui 1.92'
   badge blue, yellow and red (3165), a lit card's `GrayDark` (4248) and the failure notice black on
   yellow (6176). A window's frame is `ROUNDED`, `HEAVY` while it has the focus (3683); a group's
   border is `ROUNDED` in its `border_color` (3863). The colour depth is `Options::palette` (`Auto`,
-  `TrueColor`, `Colors256`, `Colors16`) over `Terminal::ColorSupport()`; at `Palette1` (mono)
+  `Rgb24`, `Colors256`, `Colors16`) over `Terminal::ColorSupport()`; at `Palette1` (mono)
   pictures are drawn as text.
 - **tvision** ([`tvision_backend.cpp`](../../src/cvc/ariadne/tvision_backend.cpp)): `App` (414)
   subclasses `TApplication` and keeps tvision's own application palette (no `getPalette` override),
