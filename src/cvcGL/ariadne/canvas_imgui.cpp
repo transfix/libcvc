@@ -26,7 +26,7 @@
 //   colour, then its outline as an antialiased one-px line in its colour, so the edge is smooth and
 //   the seams between triangles never show (an opaque fill's only: over a translucent one the line
 //   would draw a darker rim). Hard: its triangles alone, unantialiased, each px the fill's or not,
-//   as AddRectFilled draws. Convex: each contour as AddConvexPolyFilled fills it, antialiased half
+//   as AddRectFilled draws. Smooth: each contour as AddConvexPolyFilled fills it, antialiased half
 //   a px either side of its edge (a gradient's triangles as they are);
 // - a hairline as ImGui's antialiased polyline;
 // - a text's pieces in their faces (the UI font's own bold and italic where it has them, else
@@ -310,10 +310,10 @@ struct Pen {
 
   void fill(const ariadne::CanvasFill &f) {
     const ImU32 flat = ariadne::canvas_pack(f.color);
-    // A fixed widget's mark or outline (CanvasEdge::Convex, CV8b): each contour as ImGui fills a
+    // A fixed widget's mark or outline (CanvasEdge::Smooth, CV8b): each contour as ImGui fills a
     // convex polygon, antialiased within half a px either side of the edge, its points turned
     // clockwise (y down) where they run the other way.
-    if (f.edge == ariadne::CanvasEdge::Convex && !f.gradient) { // a flat fill's rgba is its colour
+    if (f.edge == ariadne::CanvasEdge::Smooth && !f.gradient) { // a flat fill's rgba is its colour
       for (const std::vector<float> &c : f.contours) {
         const std::size_t n = c.size() / 2;
         if (n < 3)

@@ -270,7 +270,7 @@ enum class CanvasEdge : std::uint8_t {
   // Each contour filled as ImGui fills a convex polygon, antialiased within half a px either side
   // of its edge (each contour must be convex): a fixed widget's marks and its picked outline, as
   // ImGui's AddTriangleFilled and AddRect drew them (CV8b).
-  Convex,
+  Smooth,
   // Its triangles alone, unantialiased: each px the fill's or not by its centre, so an edge is
   // sharp at any scale and fills that touch leave no seam: a fixed widget's cells, bars and hovered
   // outline (CV8b; ImGui drew the cells and bars with AddRectFilled).

@@ -733,7 +733,7 @@ TEST(AriadneHeatmap, AHeatmapIsACanvasOfItsCells) {
   for (const CanvasPrim &p : c.prims)
     if (const auto *f = std::get_if<CanvasFill>(&p.what)) {
       const bool mark = !f->contours.empty() && f->contours[0].size() == 6;
-      EXPECT_EQ(f->edge, mark ? CanvasEdge::Convex : CanvasEdge::Hard)
+      EXPECT_EQ(f->edge, mark ? CanvasEdge::Smooth : CanvasEdge::Hard)
           << "cells unantialiased as AddRectFilled drew them, marks as AddTriangleFilled did";
     }
   int cells = 0;
