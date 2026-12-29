@@ -994,10 +994,14 @@ Measured (Windows 11, MSVC 14.44, Release; `physics_g1_walk_test`, `physics_mujo
   A stand-in posed from a walking G1's joints has every link where the robot's is, with its
   apparent mass and inertia, to 1e-14; posed with the robot's spin and joint rates too, every
   link moves as the robot's to 4e-15 m/s (mid-stride, a link at rest in its joints is 0.81 m/s
-  off). Meeting the peer by its links, the client's pelvis stays within 0.121 m of the relay's
-  through the robots' glancing hit (it met them on 123 drives, the relay on 125). With the
-  stand-in's joints at rest, as before the rates, it parted by 0.81 m: the hit turned it aside
-  less. Meeting the peer as a box of the model's mass, it parts by 0.42 m.
+  off). Meeting the peer by its links, the client's pelvis stays within 0.0063 m of the relay's
+  through the robots' glancing hit, until a quarter second after they last touched (2.77 s; it
+  met them on 123 drives, the relay on 125); meeting the peer as a box of the model's mass, within
+  0.133 m. Started 0.04, 0.06, 0.08 or 0.10 m off the line instead of 0.05, it stays within 0.006
+  to 0.020 m by the links, against 0.09 to 1.81 m as a box. After the meeting the two walks part
+  as any two walks a step apart do, by an amount the build's rounding sets: in all 6 s, 0.121 m by
+  the links (0.39 m on Linux, GCC 11, in CI) and 0.42 m as a box. With the stand-in's joints at
+  rest, as before the rates, it parted by 0.81 m in the 6 s: the hit turned it aside less.
 
 ### Ground friction
 
@@ -1090,21 +1094,21 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
 - **Trained Go2 policies.** The Go2 lab runs a hand-written stand-in (The Go2 lab, above). A trained
   checkpoint drops in through docs/LEGGED_POLICY.md's format. None has been run yet: the fixtures
   that test the converter are random networks.
-- **A `legged` plant kind (`legged:go2` in `plant_host`).** Left for later. A `nav` plant takes
-  `command(steer, accel)` for a bicycle, and turning that into leg motion needs a locomotion
-  policy, which libcvc does not have yet. Without one, a `legged:go2` agent would stand still
-  while nav plans as if it were driving, and the drift that `sim_world` measures would be all
-  error. It fits once there is a policy that maps (vx, yaw rate) to joint targets: trained Go2
-  checkpoints from the C-PHAST authors, or one trained on MuJoCo. Then `plant_kind::legged`
-  follows the dynamic plants' pattern. The G1 has such a policy now (Walking, above); the Go2
-  does not.
-- **A host for the Go2 in a world.** A Go2 couples to a Jolt world both ways through
-  `mujoco_world_contact` (Contact with the world, above), but no avatar or plant hosts one: that
-  waits for the `legged` plant kind and a Go2 policy (above).
+- **Coupling the Go2 lab to a Jolt world.** A Go2 couples to a Jolt world both ways through
+  `mujoco_world_contact` (Contact with the world, above), but the lab's `legged_robot` and its
+  `legged:go2` plant do not put theirs in one yet.
 - **Faces as they are.** A static surface is met as boxes: a rectangle's two halves exactly, any
   other triangle as the rectangle about it (twice its area), a face 0.3 m thick behind it, and
-  only from its front. A mesh with many small faces near the robot can fill its slots (four faces to a slot; the
-  nearest are met).
+  only from its front. A mesh with many small faces near the robot can fill its slots (four
+  faces to a slot; the nearest are met).
+- **A peer robot that pushes back.** A client's stand-in for a peer robot is kinematic: it
+  stands where the relay's robot was and does not give. Robots that glance off meet it as the
+  relay's do (A client's G1 and a peer's G1, above), but two G1s that meet head on lock and push
+  each other at the relay for the rest of the 6 s, and the client's robot, pushing a stand-in
+  that holds, is turned aside half a second into the push (0.095 m from the relay's), stumbles
+  free and walks on (1.8 m from the relay's at 6 s); a reconcile takes the relay's. Meeting it as
+  it gives needs the peer's dynamics on the client: a stand-in stepped toward the relay's poses
+  rather than posed at them.
 - **Hard contacts.** MuJoCo's contact is soft (its time constant 0.02 s): it lasts tens of
   milliseconds, long enough for the robot's own servos to act in it, so a robot as a whole gives
   back less than its contacts' restitution.

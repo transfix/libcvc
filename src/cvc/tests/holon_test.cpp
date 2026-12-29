@@ -4186,7 +4186,12 @@ TEST(HolonHumanoidTest, AClientsG1MeetsAPeerAsTheRelayDoes) {
 // A client's G1 walks into a peer's G1 (another robot, a kinematic avatar on the client, moved
 // to the relay's poses) as the relay's does when it meets the peer by its links: the relay's
 // joint blocks posed on a stand-in (set_peer_joints). Met as a box of the model's mass instead (as
-// a client met a peer robot before), its walk parts further from the relay's.
+// a client met a peer robot before), its walk parts further from the relay's. What is compared is
+// the meeting, until a quarter second after the relay's robots last touched: after it the two
+// walks part as any two walks a step apart do (a foot lands a little elsewhere, and the policy
+// answers), by an amount the build's rounding sets (in 6 s, 0.12 m on Windows, 0.39 m on Linux).
+// They glance off here; head on, held against each other for seconds, the stand-in does not give
+// as the relay's robot does (docs/MUJOCO.md, Not here yet).
 TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
   if (!humanoid_runs())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
@@ -4196,11 +4201,11 @@ TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
   body_state west = at(1.0, -0.05, 0.0);
   west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
   // The relay: both robots. B's feet after each tick, and its joint block before it (what A met:
-  // A drives first).
+  // A drives first), and the last tick A touched B on.
   std::vector<cvc::physics::body_state> feet;
   std::vector<cvc::ariadne::humanoid_pose> blocks;
   std::vector<vec3> relay;
-  int relay_met = 0;
+  int relay_met = 0, relay_last = -1;
   {
     cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
     r.set_statics({floor_at(0.0)});
@@ -4217,21 +4222,30 @@ TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
       blocks.push_back(p);
       r.drive("A", toward(0.5, 0.0, 0.0));
       for (const auto &t : r.robot_touches("A"))
-        relay_met += t.robot == "B" ? 1 : 0;
+        if (t.robot == "B") {
+          ++relay_met;
+          relay_last = i;
+        }
       r.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
       r.step();
       feet.push_back(r.state("B"));
       relay.push_back(r.walker_of("A")->pelvis_position());
     }
   }
-  // A client: its robot, and B where the relay had it, with its joints or without.
+  ASSERT_GE(relay_last, 0) << "the relay's robots met";
+  const int meeting = relay_last + 30; // and a quarter second on
+  // A client: its robot, and B where the relay had it, with its joints or without. How far its
+  // robot was from the relay's at most through the meeting, and in all 6 s.
+  struct parted {
+    double meeting = 0.0, all = 0.0;
+  };
   const auto client = [&](bool joints, int &met) {
     cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
     c.set_statics({floor_at(0.0)});
     c.set_humanoid(g1_humanoid());
     c.add_avatar("A", at(-1.0, 0.05, 0.0), true);
     c.add_avatar("B", west, false);
-    double apart = 0.0;
+    parted apart;
     met = 0;
     for (int i = 0; i < ticks; ++i) {
       const cvc::physics::body_state &b = feet[static_cast<std::size_t>(i)];
@@ -4243,19 +4257,23 @@ TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
         met += t.robot == "B" ? 1 : 0;
       c.step();
       const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
-      apart = std::max(apart, std::hypot(d.x, d.y));
+      const double off = std::hypot(d.x, d.y);
+      if (i <= meeting)
+        apart.meeting = std::max(apart.meeting, off);
+      apart.all = std::max(apart.all, off);
     }
     return apart;
   };
   int linked_met = 0, boxed_met = 0;
-  const double linked = client(true, linked_met), boxed = client(false, boxed_met);
-  std::printf(
-      "humanoid: a client's G1 into a peer's G1, 6 s: the robot %.4f m at most from the "
-      "relay's meeting its links (on %d drives; the relay's on %d), %.4f m meeting its box\n",
-      linked, linked_met, relay_met, boxed);
+  const parted linked = client(true, linked_met), boxed = client(false, boxed_met);
+  std::printf("humanoid: a client's G1 into a peer's G1: the robot %.4f m at most from the "
+              "relay's through the meeting (%.2f s) meeting its links (on %d drives; the relay's "
+              "on %d), %.4f m meeting its box; in all 6 s, %.4f m and %.4f m\n",
+              linked.meeting, (meeting + 1) / 120.0, linked_met, relay_met, boxed.meeting,
+              linked.all, boxed.all);
   EXPECT_GT(linked_met, 0) << "it met the peer's links";
-  EXPECT_LT(linked, 0.2) << "the client's robot walks as the relay's";
-  EXPECT_LT(linked, 0.5 * boxed) << "nearer the relay's than meeting a box";
+  EXPECT_LT(linked.meeting, 0.05) << "the client's robot meets the peer as the relay's does";
+  EXPECT_LT(linked.meeting, 0.25 * boxed.meeting) << "nearer the relay's than meeting a box";
 }
 
 // The robot's ground friction is the world's materials: its terrain's surfaces named, each cell
