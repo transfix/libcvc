@@ -2042,6 +2042,41 @@ TEST(MainWindowFrontCanvas, WithoutTheTokenItIsRefused) {
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
 }
 
+// ARIADNE_SHELL_SH20.md F1-F3 for a canvas in front as for a scene: the shell's (app-view AS
+// "main") is the user's act and gives it the keyboard focus on the main view; a request granted
+// without the user asks for attention instead, until a press on its canvas over no window gives
+// it the focus.
+TEST(MainWindowFrontCanvas, TheFocusFollowsItInFrontAsItFollowsAScene) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const std::string focus = "ui.shell.ariadne.focus", focus_on = "ui.shell.ariadne.focus_on";
+  const std::string attention = "ui.shell.ariadne.apps.desk.attention";
+  {
+    TermShell s("ariadne_main_window_front_canvas_focus_view", kDeskApp);
+    ASSERT_TRUE(s.open());
+    s.draw();
+    ASSERT_EQ(run_in(s.rt(), "ui.shell", "(app-view \"desk\" \"main\")"), "");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    s.draw();
+    EXPECT_EQ(peek(s.app, focus), "includes.desk");
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+  }
+  {
+    TermShell s("ariadne_main_window_front_canvas_focus_ask", kDeskApp);
+    ASSERT_TRUE(s.open());
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    ASSERT_EQ(s.ask(), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    ASSERT_TRUE(s.until([&] { return peek(s.app, attention) == "1"; })) << peek(s.app, attention);
+    EXPECT_NE(peek(s.app, focus), "includes.desk") << "a request takes no focus";
+    s.click(60, 18); // its square, over no window
+    EXPECT_TRUE(s.until([&] { return peek(s.app, focus) == "includes.desk"; }))
+        << peek(s.app, focus);
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+    EXPECT_EQ(peek(s.app, attention), "0");
+  }
+}
+
 // Its pictures' load state is its own: a picture that fails to load, while it is in front, reads
 // failed in its scope's ariadne.main_window.status, with why, and never in the shell's.
 TEST(MainWindowFrontCanvas, ItsPicturesLoadStateIsItsOwn) {
