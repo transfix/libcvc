@@ -1495,8 +1495,11 @@ if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
   target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
-  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it. A copy of it
+  # runs from a prefix whose lib/ links libcvc's directory.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_compile_definitions(ariadne_sandbox_process_test PRIVATE
+                             CVC_TEST_LIBCVC_DIR="$<TARGET_FILE_DIR:cvc>")
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
