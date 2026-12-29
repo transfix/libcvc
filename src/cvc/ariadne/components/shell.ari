@@ -542,12 +542,20 @@ windows:
             tooltip: "Its documents show their sheet again when they ask for more than the sandbox gives"
       - separator
       # ARIADNE_SHELL_SH17.md 4.2 (SH17a) whether such a document runs in an OS process of its own
-      # (the slot's processes: reads these each time one opens). Off by default until that process
-      # is confined (SH17e). Kept across runs with the rest of shell.settings.
+      # (the slot's processes: reads these each time one opens). SH17e-6: by default (confined)
+      # wherever this computer confines that process, so a platform whose confinement lands turns
+      # it on; a choice that is not the platform's would be kept as one. And whether a document
+      # that would run not isolated is refused. Kept across runs with the rest of shell.settings.
       - text: Sandboxed documents
-      - checkbox: Run sandboxed documents in their own process
+      - radio: Run each in a process of its own
         bind: shell.settings.processes.own
-        tooltip: "A document from a file or the network starts a process of its own and opens once it answers; if that process crashes, the document stops alone"
+        options: [Where this computer can isolate it, Always, Never]
+        values: [confined, "1", "0"]
+        def: confined
+        tooltip: "A document from a file or the network starts a process of its own and opens once it answers; if that process crashes, the document stops alone. Where this computer cannot confine that process, it runs not isolated"
+      - checkbox: Refuse documents that would run not isolated
+        bind: shell.settings.processes.refuse_unconfined
+        tooltip: "A document from a file or the network that would run without a process the operating system confines is not opened; the feed says why"
       - slider_int: At most this many at once
         bind: shell.settings.processes.max
         lo: 1

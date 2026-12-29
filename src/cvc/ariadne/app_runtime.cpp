@@ -44,6 +44,7 @@
 #include <cvc/state/state_exec/types.h>           // value_t
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1132,6 +1133,7 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(true);
             });
+        se::builtins::mark_path_args(env, "data-save", 1); // PATH: @a.b is the path
         se::builtins::register_fn(
             env, "data-save-files",
             [app, text, name, entry, writable,
@@ -1291,8 +1293,9 @@ struct ScannedProgram {
 
 // ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
 // module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
-// to the outermost document, which alone holds every delegate.* and extend.* token and
-// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+// to the outermost document, which alone holds every delegate.* and extend.* token, net.origin
+// and proc.run. "" when all of it is; else the token, and for net.origin the origins not granted,
+// for proc.run the programs (ARIADNE_STDIO.md 5.10).
 std::string grant_missing(const HostRequirement &req, const Widget *mount) {
   if (!mount)
     return held_alone(req.name) ? std::string() : req.name;
@@ -1312,6 +1315,18 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
         missing += " " + o + " (" + bad + ")";
       else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
         missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  if (req.name == "proc.run") { // what hold_grants refused it, of what it asked for
+    if (req.optional)
+      return {};
+    std::string missing;
+    for (const std::string &r : g.refused) {
+      if (r == "proc.run")
+        return req.name;
+      if (r.rfind("proc.run ", 0) == 0)
+        missing += r.substr(8); // " <entry>"
     }
     return missing.empty() ? std::string() : req.name + missing;
   }
@@ -1800,6 +1815,10 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                (found.error.empty() ? "no such document" : found.error));
     path = found.canonical;
   }
+  // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15) a theme document opened on its own: the appearance
+  // gallery, drawn in it for this run. Nothing of the theme's is mounted, and nothing is saved.
+  if (const std::string gallery = theme_gallery_for(path); !gallery.empty())
+    path = gallery;
   LoadResult lr = load_file(app_, path);
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)
@@ -2243,7 +2262,71 @@ bool under_root(const std::string &key, const std::vector<std::string> &roots) {
       return true;
   return false;
 }
+// ARIADNE_SHELL_SH17.md 5.7 (SH17e-6; coordinator 2026-12-19, Joe can say no) each mounts: slot's
+// processes: bind the document keeps. An `own` of 0 kept with no `own_migrated` mark beside it was
+// the earlier checkbox's default, written the first time Settings drew it, so nobody chose it: it
+// reads `confined`, its default since, once. The mark is written at the first load with a store,
+// so a 0 chosen after it stays 0. A kept `own` the host set over before the load (--set) is the
+// host's: neither changed nor marked. `restored` is what was written back from `kept`.
+void confine_kept_processes(cvc::app &app, const std::string &prefix, const Widget &w,
+                            const std::vector<std::string> &roots,
+                            const std::map<std::string, std::string> &kept,
+                            const std::set<std::string> &restored) {
+  if (w.kind == Kind::Mounts && w.mounts && w.mounts->processes &&
+      !w.mounts->processes->bind.empty()) {
+    const std::string sep = cvc::state::SEPARATOR;
+    const std::string own = w.mounts->processes->bind + sep + "own";
+    const std::string mark = w.mounts->processes->bind + sep + "own_migrated";
+    const std::string own_at = resolve_bind(prefix, own);
+    const std::string mark_at = resolve_bind(prefix, mark);
+    const bool host_set = kept.count(own) != 0 && restored.count(own_at) == 0;
+    if (under_root(mark, roots) && kept_leaf(app, mark_at).empty() && !host_set) {
+      const std::string was = kept_leaf(app, own_at);
+      if (restored.count(own_at) != 0 && (was == "0" || was == "false"))
+        write<std::string>(app, own_at, "confined");
+      write<std::string>(app, mark_at, "1");
+    }
+  }
+  for (const Widget &c : w.children)
+    confine_kept_processes(app, prefix, c, roots, kept, restored);
+}
 } // namespace
+
+void AppRuntime::set_system_appearance(const std::string &mode) { rt_.set_system_appearance(mode); }
+
+void AppRuntime::set_appearance(const std::string &theme) {
+  std::string t = theme;
+  // A path is the working directory's, where the command line was typed.
+  if (is_ui_theme_uri(t) && t.find("://") == std::string::npos) {
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(t, ec);
+    if (!ec)
+      t = abs.lexically_normal().string();
+  }
+  rt_.set_appearance_override(t);
+}
+
+std::string AppRuntime::theme_gallery_for(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return std::string();
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // Cheap first: a theme document has a theme: block at the start of a line.
+  if (!(text.rfind("theme:", 0) == 0 || text.find("\ntheme:") != std::string::npos) ||
+      !is_ui_theme_document_text(text))
+    return std::string();
+  const UriResult g = resolve(app_, "cvc://components/appearance_gallery.ari");
+  std::error_code ec;
+  if (!g.ok || !std::filesystem::is_regular_file(g.canonical, ec))
+    throw std::runtime_error("AppRuntime.load: " + path +
+                             " is a theme document, drawn in the appearance gallery, and "
+                             "cvc://components/appearance_gallery.ari was not found: " +
+                             (g.error.empty() ? "no such document" : g.error));
+  std::error_code aec;
+  const std::filesystem::path abs = std::filesystem::absolute(path, aec);
+  rt_.set_appearance_override(aec ? path : abs.lexically_normal().string());
+  return g.canonical;
+}
 
 void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
   if (!kept_)
@@ -2291,6 +2374,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       return;
     }
     k.active = true; // nothing kept yet: the first change writes it
+    confine_kept_processes(app_, prefix_, lr.root, k.roots, {}, {});
     return;
   }
   SavedSettings s;
@@ -2308,7 +2392,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
   k.written = *text;
   k.active = true;
   // Over the document's state: seeds; a key the host set before the load (--set) keeps its value.
-  std::set<std::string> seeded;
+  std::set<std::string> seeded, restored;
   for (const auto &[key, value] : lr.state_seeds)
     seeded.insert(resolve_bind(prefix_, key));
   for (const auto &[key, value] : k.saved.leaves) {
@@ -2319,7 +2403,9 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       continue;
     write<std::string>(app_, at, value);
     rt_.note_user_value(at, value); // ARIADNE_SHELL.md 4.14: the user's, as they left it
+    restored.insert(at);
   }
+  confine_kept_processes(app_, prefix_, lr.root, k.roots, k.saved.leaves, restored);
 }
 
 void AppRuntime::restore_app(const Runtime::KeptApp &a) {

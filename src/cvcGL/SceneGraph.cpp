@@ -543,7 +543,25 @@ std::shared_ptr<GraphicsNode> SceneGraph::getGraphics(const std::string &name) {
   if (it != m_graphicsNodes.end()) {
     return it->second;
   }
+  // An alias, only after a miss: a node of that name itself always wins. One step: an alias of an
+  // alias finds nothing.
+  if (const auto a = m_aliases.find(name); a != m_aliases.end())
+    if (const auto n = m_graphicsNodes.find(a->second); n != m_graphicsNodes.end())
+      return n->second;
   return nullptr;
+}
+
+void SceneGraph::setAlias(const std::string &alias, const std::string &name) {
+  if (alias.empty() || alias == name)
+    return;
+  m_aliases[alias] = name;
+}
+
+void SceneGraph::clearAlias(const std::string &alias) { m_aliases.erase(alias); }
+
+std::string SceneGraph::aliasTarget(const std::string &alias) const {
+  const auto a = m_aliases.find(alias);
+  return a != m_aliases.end() ? a->second : std::string();
 }
 
 void SceneGraph::registerGraphics(const std::string &name, std::shared_ptr<GraphicsNode> node) {

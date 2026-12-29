@@ -63,6 +63,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
         "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
+        "appearance": {"$ref": "#/$defs/appearance"},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -172,6 +173,10 @@
                   "origins": {
                     "$ref": "#/$defs/strings",
                     "description": "net.origin's: the network origins (https://host[:port]) it asks to reach beyond its own (docs/roadmap/ARIADNE_SHELL.md 4.12)."
+                  },
+                  "programs": {
+                    "$ref": "#/$defs/strings",
+                    "description": "proc.run's: the programs, or the host's lines as written, it asks to run (docs/roadmap/ARIADNE_STDIO.md 5.10)."
                   }
                 },
                 "required": ["name"],
@@ -258,7 +263,7 @@
         },
         "dsl": {
           "enum": ["sexp", "clew"],
-          "description": "How the document's program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) are written: s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
+          "description": "How the document's programs are written: its program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) and its widgets', menus', keys' and scene nodes' handlers and predicates (on:, on_click:, visible_when:, ...). s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
         },
         "channels": {
           "type": "array",
@@ -382,7 +387,8 @@
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
             "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
-            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
+            "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
@@ -625,7 +631,7 @@
         "version": {"type": "integer", "minimum": 1, "description": "Left out, the id's (walker@2: 2)."},
         "params": {
           "type": ["object", "null"],
-          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw.",
+          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw, charge, walk_policy (0 for unitree_rl_gym's walking network, 1 for the one trained over rough and sloped ground, 2 for that one swinging its arms) and get_up (the seconds a fallen robot tries to get up before it stands again where it fell; 0, at once).",
           "patternProperties": {"^.*$": {"type": "number"}}
         },
         "policy": {"$ref": "#/$defs/world_policy_override"}
@@ -1404,6 +1410,47 @@
       },
       "additionalProperties": false
     },
+    "appearance": {
+      "type": "object",
+      "description": "The look the document is drawn in (docs/roadmap/ARIADNE_THEMES.md 4.1): the literal fields are the defaults for the leaves of the bind: subtree, read again when it changes. Only the outermost document's counts.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from (shell.settings.appearance)."},
+        "theme": {"$ref": "#/$defs/string", "description": "An installed theme's id; here, also a theme document's URI, relative to this document or cvc://, never http(s) (ARIADNE_THEMES.md Q16)."},
+        "mode": {"enum": ["dark", "light", "system"]},
+        "terminal": {"enum": ["own", "theme"]},
+        "scale": {"type": "number", "minimum": 0.5, "maximum": 3, "description": "The UI's size."},
+        "colors": {
+          "type": "object",
+          "description": "Overrides of colour roles (ARIADNE_THEMES.md 3.2).",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {
+          "type": "object",
+          "properties": {
+            "ui": {"$ref": "#/$defs/appearance_font"},
+            "mono": {"$ref": "#/$defs/appearance_font"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "appearance_font": {
+      "type": "object",
+      "description": "An override of one font role (ARIADNE_THEMES.md 3.5): file is a font file the user picked.",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number"},
+        "weight": {"type": "number"},
+        "file": {"$ref": "#/$defs/string"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
     "w_canvas": {
       "type": "object",
       "description": "A drawing of the shapes in the subtree at bind: (<bind>.shapes.<name>.<leaf>), in a box of its own, with the pointer reported in the drawing's own units and the shape under it.",
@@ -1778,11 +1825,11 @@
     },
     "contributes": {
       "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): settings: its settings pages (extend.settings, SH18); menus: items by the title of the menu they join, or a lower-case key by its id (extend.menubar), and context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items: (SH9). Alone, the document adds them to its own menus and app_settings:.",
       "properties": {
         "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
-        "menus": {},
-        "context_menus": {}
+        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
@@ -2755,7 +2802,7 @@
         },
         "track": {
           "$ref": "#/$defs/scalar",
-          "description": "With mode: track, the id of the node the camera follows."
+          "description": "With mode: track, the id of the node the camera follows, or entity:<name>, a vehicle a relay: block with entities: true draws, by its name (callsign)."
         },
         "azimuth": {
           "type": "number",
@@ -3088,7 +3135,8 @@
         "request.main_view",
         "request.main_window",
         "request.open",
-        "net.origin"
+        "net.origin",
+        "proc.run"
       ],
       "description": "A grant token (docs/roadmap/ARIADNE_SHELL.md 4.5)."
     },
@@ -3098,7 +3146,7 @@
     },
     "grants": {
       "type": "array",
-      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
+      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {proc.run: [git, ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins, programs or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
       "items": {"$ref": "#/$defs/grant_item"}
     },
     "grant_item": {
@@ -3109,6 +3157,7 @@
           "properties": {
             "delegate.signals": {"$ref": "#/$defs/strings"},
             "net.origin": {"$ref": "#/$defs/strings"},
+            "proc.run": {"$ref": "#/$defs/strings"},
             "access.settings": {"$ref": "#/$defs/strings"},
             "access.settings.read": {"$ref": "#/$defs/strings"}
           },
@@ -3132,17 +3181,6 @@
           "additionalProperties": false
         }
       ]
-    },
-    "contributes": {
-      "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7): menus: items by the title of the menu they join (extend.menubar), context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items:. Alone, the document adds them to its own menus. settings: is SH18's.",
-      "properties": {
-        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "settings": {"type": "array", "items": {"type": "object"}}
-      },
-      "patternProperties": {"^x-": true},
-      "additionalProperties": false
     },
     "shares": {
       "type": "object",
@@ -3207,10 +3245,11 @@
         },
         "processes": {
           "type": "object",
-          "description": "Whether a top-level document from a file or the network runs in an OS process of its own, a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): bind names the state subtree read each time one opens (own, max); the other fields are the defaults for the leaves it does not hold. With own on, such a document opens once its process has started and answered, and a process that fails to start stops it: it never opens in this process instead.",
+          "description": "Whether a top-level document from a file or the network runs in an OS process of its own, a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): bind names the state subtree read each time one opens (own, refuse_unconfined, max); the other fields are the defaults for the leaves it does not hold. With own on, such a document opens once its process has started and answered, and a process that fails to start stops it: it never opens in this process instead.",
           "properties": {
             "bind": {"$ref": "#/$defs/string"},
-            "own": {"type": "boolean", "description": "Run each such document in a process of its own (off by default)."},
+            "own": {"anyOf": [{"type": "boolean"}, {"enum": ["confined"]}], "description": "Run each such document in a process of its own: true, false, or confined (the default: on where the platform confines the processes the reader starts, off elsewhere)."},
+            "refuse_unconfined": {"type": "boolean", "description": "Refuse such a document that would run not isolated (its process not confined by the OS, or no process at all) instead of opening it badged (off by default)."},
             "max": {"type": "integer", "minimum": 0, "maximum": 127, "description": "The most sandbox processes at once (16); past it, a document is refused, naming the limit."}
           },
           "patternProperties": {"^x-": true},
@@ -4376,9 +4415,31 @@
     },
     "n_cloud_sky": {
       "type": "object",
-      "description": "type: cloud_sky: a deck of drifting, slowly changing L-system cumulus over a ground node's extent, the nearest clouds as volumes and the rest as distance slices, shading the ground and its receivers. Its props seed the sky.* keys sky_controls and a weather node drive live (cvcGL lsystem_nodes.cpp).",
+      "description": "type: cloud_sky: a deck of drifting, slowly changing L-system cumulus over a ground node's extent, the nearest clouds as volumes and the rest as distance slices, shading the ground and its receivers, in metres on its node's plane (metres_per_unit, anchor). Its props seed the sky.* keys sky_controls and a weather node drive live (cvcGL lsystem_nodes.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
+        "metres_per_unit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "The metres in one of the node's own units (its transform's, after its parents'): the deck's metres are drawn at 1 / metres_per_unit of them, so a scene in km says 1000 and a globe whose unit is the equatorial radius 6378137; default 1."
+        },
+        "anchor": {
+          "enum": ["none", "camera", "tangent"],
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, laid on the ellipsoid radii round the camera's sub-point (metres east and north there, heights over the ellipsoid along its normal). An anchored deck covers area round the camera, not its ground's extent."
+        },
+        "radii": {
+          "oneOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3}
+          ],
+          "description": "anchor: tangent: the body's semi-axes in the node's units (one number: a sphere); default 1."
+        },
+        "anchor_step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "m: how far the camera's sub-point goes before an anchor follows it; default 500."
+        },
+
         "ground": {
           "$ref": "#/$defs/scalar",
           "description": "The id of the height-field node whose extent the deck covers (followed live) and whose meshes take its shade; default terrain."
@@ -4390,7 +4451,7 @@
         },
         "area": {
           "type": "number",
-          "description": "m: a fixed half-width to cover in place of the ground's extent; default the ground's, else half, else extent."
+          "description": "m: a fixed half-width to cover in place of the ground's extent (an anchored deck's, round the camera's foot); default the ground's, else half, else extent."
         },
         "half": {
           "type": "number",
@@ -4414,11 +4475,11 @@
         "seed": {"type": "number", "description": "The clouds' seed; default 20."},
         "sun_az": {
           "type": "number",
-          "description": "Degrees: the sun's azimuth the clouds are lit from and cast along, used only without a light rig; default -52."
+          "description": "Degrees: the sun's azimuth the clouds are lit from and cast along, used only without a light rig and on a node whose axes are the world's (a turned or tangent deck takes the scene's light); default -52."
         },
         "sun_el": {
           "type": "number",
-          "description": "Degrees: the sun's elevation, used only without a light rig; default 34."
+          "description": "Degrees: the sun's elevation, used only as sun_az is; default 34."
         },
         "near": {
           "type": "number",
@@ -6188,17 +6249,42 @@
     },
     "n_water": {
       "type": "object",
-      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
+      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node), or without one the open sea: three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray, in metres on its node's plane (metres_per_unit, anchor). With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "ground": {
           "$ref": "#/$defs/scalar",
-          "description": "The id of the generated_world or height-field node whose ground it fills. world: is the scene world the water is in, not its ground."
+          "description": "The id of the generated_world or height-field node whose ground it fills (read in the water's own metres). Without one the water is the open sea, depth metres deep. world: is the scene world the water is in, not its ground."
+        },
+        "depth": {
+          "type": "number",
+          "description": "m: the open sea's still-water depth everywhere (no ground:); default 1000."
+        },
+        "metres_per_unit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "The metres in one of the node's own units (its transform's, after its parents'): the water's metres are drawn at 1 / metres_per_unit of them, so a scene in km says 1000 and a globe whose unit is the equatorial radius 6378137; default 1."
+        },
+        "anchor": {
+          "enum": ["none", "camera", "tangent"],
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, laid on the ellipsoid radii round the camera's sub-point (metres east and north there, heights over the ellipsoid along its normal). Only for the open sea (no ground:)."
+        },
+        "radii": {
+          "oneOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3}
+          ],
+          "description": "anchor: tangent: the body's semi-axes in the node's units (one number: a sphere); default 1."
+        },
+        "anchor_step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "m: how far the camera's sub-point goes before an anchor follows it; default 500."
         },
         "level": {"type": "number", "description": "m: the still-water level; default 0."},
         "outer": {
           "type": "number",
-          "description": "m the sea goes past the ground's rim when the whole rim is under water; default 6000."
+          "description": "m the sea goes past the ground's rim when the whole rim is under water, or the open sea's far grid each way round the camera; default 6000."
         },
         "swash": {
           "type": "number",

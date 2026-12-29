@@ -111,7 +111,7 @@ the ImGui context exists (`ui_font_settings`), at `FontSizeBase` 16. ImGui 1.92'
   badge blue, yellow and red (3165), a lit card's `GrayDark` (4248) and the failure notice black on
   yellow (6176). A window's frame is `ROUNDED`, `HEAVY` while it has the focus (3683); a group's
   border is `ROUNDED` in its `border_color` (3863). The colour depth is `Options::palette` (`Auto`,
-  `TrueColor`, `Colors256`, `Colors16`) over `Terminal::ColorSupport()`; at `Palette1` (mono)
+  `Rgb24`, `Colors256`, `Colors16`) over `Terminal::ColorSupport()`; at `Palette1` (mono)
   pictures are drawn as text.
 - **tvision** ([`tvision_backend.cpp`](../../src/cvc/ariadne/tvision_backend.cpp)): `App` (414)
   subclasses `TApplication` and keeps tvision's own application palette (no `getPalette` override),
@@ -901,7 +901,8 @@ not each other; TH5 needs TH2 (and shows more once TH3 and TH4 are in); TH7 need
 TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different themes (both
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
 the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12,
-and 15.3 for Q14 to Q18) and offer no choice among them. TH1 starts only when Joe says to.
+and 15.3 for Q14 to Q18) and offer no choice among them. Joe started TH1 ("Yes, start TH1") and
+TH2 ("start TH2") on 2026-12-21.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
 `src/cvc/ariadne/ui_theme.cpp`: `read_ui_theme`, which reads a theme document within its caps

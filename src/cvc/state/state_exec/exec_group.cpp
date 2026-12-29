@@ -610,32 +610,41 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
     return; // not installed: a call is a NameError, never a race
   // host_proxied: inline where the caller of the pump_all (or no pump_all) runs the step, as
   // today, at threads 0 included; through the host-call queue on a worker.
+  const std::uint32_t paths = path_args_of(fn); // the proxy keeps them (path_native)
   auto shared_fn = std::make_shared<const native_fn>(std::move(fn));
   exec_group *const installed = this;
-  builtins::register_fn(env, name, [installed, name, shared_fn](call_args args) -> value_t {
-    // The group whose pump runs the call (S3-Q5): a movable child keeps the env its first group
-    // installed this in, and may have moved on since. Outside a pump, the installing group.
-    exec_context *const cx = args.context();
-    exec_group *const group = holding_group(cx, installed);
-    cvc::exec_pool *pool = cvc::detail::worker_pool(*group);
-    if (!pool)
-      return (*shared_fn)(args);
-    // The body reads its arguments on the host thread while this worker steps the group's
-    // other processes: it gets copies, made as deep-data work, as an async function's do.
-    // (The copy finishes in a step of the same scheduler: its context.)
-    auto start = [cx, group, name, shared_fn](value_t copied) -> value_t {
-      const std::vector<value_t> &argv = *std::get<list_ptr>(copied.v);
-      cvc::exec_pool *pool = cvc::detail::worker_pool(*group); // may end on the caller
-      if (!pool)
-        return (*shared_fn)(call_args(argv, cx));
-      return proxy_on_worker(cx, *pool, *group, name, proxied_body{group, *shared_fn, argv});
-    };
-    value_t argv = make_list(std::vector<value_t>(args.begin(), args.end()));
-    if (std::none_of(args.begin(), args.end(), [](const value_t &a) { return is_compound(a); }))
-      return start(std::move(argv));
-    return run_data_job(cx, make_copy_job(std::move(argv), copy_mode::share, "host_proxied"),
-                        std::move(start));
-  });
+  builtins::register_fn(
+      env, name,
+      with_path_args(
+          [installed, name, shared_fn](call_args args) -> value_t {
+            // The group whose pump runs the call (S3-Q5): a movable child keeps the env its first
+            // group installed this in, and may have moved on since. Outside a pump, the installing
+            // group.
+            exec_context *const cx = args.context();
+            exec_group *const group = holding_group(cx, installed);
+            cvc::exec_pool *pool = cvc::detail::worker_pool(*group);
+            if (!pool)
+              return (*shared_fn)(args);
+            // The body reads its arguments on the host thread while this worker steps the group's
+            // other processes: it gets copies, made as deep-data work, as an async function's do.
+            // (The copy finishes in a step of the same scheduler: its context.)
+            auto start = [cx, group, name, shared_fn](value_t copied) -> value_t {
+              const std::vector<value_t> &argv = *std::get<list_ptr>(copied.v);
+              cvc::exec_pool *pool = cvc::detail::worker_pool(*group); // may end on the caller
+              if (!pool)
+                return (*shared_fn)(call_args(argv, cx));
+              return proxy_on_worker(cx, *pool, *group, name,
+                                     proxied_body{group, *shared_fn, argv});
+            };
+            value_t argv = make_list(std::vector<value_t>(args.begin(), args.end()));
+            if (std::none_of(args.begin(), args.end(),
+                             [](const value_t &a) { return is_compound(a); }))
+              return start(std::move(argv));
+            return run_data_job(cx,
+                                make_copy_job(std::move(argv), copy_mode::share, "host_proxied"),
+                                std::move(start));
+          },
+          paths));
 }
 
 bool exec_group::failed() const { return impl_->failed.load(std::memory_order_acquire); }

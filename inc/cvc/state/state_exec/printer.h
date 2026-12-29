@@ -30,6 +30,10 @@ struct print_options {
   bool strict = true;
   /// Stop with std::length_error once the text passes this many bytes. 0: no limit.
   std::size_t max_bytes = 0;
+  /// Write a symbol named `{name}`, a template's placeholder that the reader kept
+  /// (parse_options::placeholders), as it is, though it reads back as that symbol only with that
+  /// option. convert_source and clew_to_sexp set it.
+  bool placeholders = false;
 };
 
 /// `form` as text that parse() with `opts.dialect` reads back as `form`, with no newline at the
@@ -49,8 +53,9 @@ std::string to_clew(const value_t &form, std::size_t width = 96);
 struct text_remap; // coverage.h
 
 /// A clew text (docs/CLEW.md) as the s-expressions it reads into: print_script's text, each form
-/// starting a line, with each literal written as it is in `clew` (convert_source). A clew error is
-/// the parse_error the reader throws, at its place in `clew`. With `remap`, also where each list of
+/// starting a line, with each literal and each template placeholder (`{i}`,
+/// parse_options::placeholders) written as it is in `clew` (convert_source). A clew error is the
+/// parse_error the reader throws, at its place in `clew`. With `remap`, also where each list of
 /// the result starts in it and in `clew` (sorted as source_origin::remap keeps it), and where the
 /// result's first form is written, so coverage can key what runs as the result where it is written.
 std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap = nullptr);
@@ -61,7 +66,8 @@ std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap
 /// line of the one it followed. A run of blank lines between two lines is kept as one. Layout is
 /// the printer's, so a list with a comment inside it is written over several lines. Each literal is
 /// written as it was: a number as its digits were (`0xFF`, `0o17`, `1.50`, `1e3`), `#t` or `true`,
-/// `#f`, `false` or `nil`, and a string or byte string with its escapes. Only a path's text is the
+/// `#f`, `false` or `nil`, and a string or byte string with its escapes. A template's placeholder
+/// that stands alone stays `{name}` (parse_options::placeholders). Only a path's text is the
 /// path's: `(ref "a.b")` is written `@a.b`, as print_source writes it. Converting
 /// the result back gives the forms and comments again (the round trip is tested in both
 /// directions over the corpus and every `.ari` DSL text).
