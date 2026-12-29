@@ -1927,7 +1927,7 @@ struct TermShell {
   AppRuntime art{app, "ui.shell"};
   FtxuiBackend be{[] {
     FtxuiBackend::Options o;
-    o.palette = FtxuiBackend::Options::Palette::TrueColor;
+    o.palette = FtxuiBackend::Options::Palette::Rgb24;
     return o;
   }()};
   explicit TermShell(const std::string &name, const std::string &app_doc,
