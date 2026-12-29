@@ -264,6 +264,9 @@ public:
     }
     art_->set_document_args({"--catalog", catalog.string(), "--open", "feed"}, "ari run shell.ari",
                             true);
+    // ARIADNE_SHELL_SH17.md SH17e-6: each application in the shell's process, as SH15 checks it
+    // (its probes run programs there); SH17g runs this golden with each in a process of its own.
+    put(app_, "ui.shell.shell.settings.processes.own", "0");
     warnings_ = art_->load(
         (source_root() / "src" / "cvc" / "ariadne" / "components" / "shell.ari").string());
   }

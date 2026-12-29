@@ -3240,6 +3240,28 @@ TEST(HolonHumanoidTest, TheRulesTakeHumanoid1WithinThePolicysRange) {
   cfg.rules.controllers.back().params["max_vx"] = 0.8;
   cfg.rules.controllers.back().params["k_yaw"] = 0.0;
   EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("k_yaw"), std::string::npos);
+  // walk_policy: 0, unitree_rl_gym's network (the default), or 1, the rough-ground one.
+  cfg.rules.controllers.back().params["k_yaw"] = 2.0;
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 0);
+  cfg.rules.controllers.back().params["walk_policy"] = 1.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 1);
+  cfg.rules.controllers.back().params["walk_policy"] = 2.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).walk_policy, 2);
+  for (const double bad : {3.0, 0.5, -1.0}) {
+    cfg.rules.controllers.back().params["walk_policy"] = bad;
+    EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("walk_policy"), std::string::npos)
+        << bad;
+  }
+  // get_up: the seconds a fallen robot tries to get up, 0 to 600.
+  cfg.rules.controllers.back().params["walk_policy"] = 0.0;
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).get_up, 0.0);
+  cfg.rules.controllers.back().params["get_up"] = 20.0;
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_EQ(cvc::ariadne::avatar_humanoid_of(cfg.rules.controllers.back().params).get_up, 20.0);
+  cfg.rules.controllers.back().params["get_up"] = -1.0;
+  EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("get_up"), std::string::npos);
 }
 
 // mjchar's from_intent: the world's move turned into the robot's heading frame and cut to its

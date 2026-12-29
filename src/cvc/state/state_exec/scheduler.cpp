@@ -1783,7 +1783,9 @@ std::string scheduler::channel_move_refusal(int pid) const {
   return {};
 }
 
-bool scheduler::kill(int pid) {
+bool scheduler::kill(int pid) { return kill(pid, "killed_by_user"); }
+
+bool scheduler::kill(int pid, const std::string &reason) {
   check_not_in_kernel("scheduler::kill");
   verify_pump_owner(*this, "scheduler::kill");
   auto it = procs_.all().find(pid);
@@ -1792,7 +1794,7 @@ bool scheduler::kill(int pid) {
   auto &proc = *it->second;
   if (is_finished(proc.status))
     return false;
-  kill_process(proc, "killed_by_user");
+  kill_process(proc, reason);
   return true;
 }
 
@@ -1905,6 +1907,57 @@ bool scheduler::snapshot(int pid, cvc::state &node) const {
   return true;
 }
 
+std::string scheduler::snapshot_refusal(int pid, std::string *what) const {
+  const auto refuse = [&](const char *name, const std::string &why) {
+    if (what)
+      *what = name;
+    return "snapshot: pid " + std::to_string(pid) + " " + why;
+  };
+  const process *const p = procs_.find(pid);
+  if (!p)
+    return refuse("unknown", "is not here");
+  if (pid == current_pid_)
+    return refuse("current", "is being stepped (a snapshot is taken between steps)");
+  if (p->state.data_work) // a script being read is written
+    return refuse("data work", "has deep-data work in flight");
+  if (p->lock_waiting || (p->locks && p->locks->ticket) || p->lock_expired_pending)
+    return refuse("lock wait", "waits for a lock");
+  if (detail::lock_home::holds_locks(*p))
+    return refuse("holder", "holds locks: " + detail::lock_home::describe_holds(*p));
+  if (std::string why = channel_move_refusal(pid); !why.empty()) { // "pid 12 is a sender ..."
+    if (what)
+      *what = "channel flow";
+    return "snapshot: " + why;
+  }
+  // The isolation walk, in reach mode, as async_scheduler::can_snapshot's for a family of one:
+  // every other process here is an outsider, and so is every message waiting on a channel.
+  std::vector<value_t> waiting;
+  for (const auto &[key, queue] : pending_messages_)
+    for (std::queue<value_t> q = queue; !q.empty(); q.pop())
+      waiting.push_back(q.front());
+  std::vector<const process *> outsiders;
+  outsiders.reserve(procs_.size());
+  for (const auto &[other, pp] : procs_.all())
+    if (other != pid)
+      outsiders.push_back(pp.get());
+  const process *const members[] = {p};
+  isolation_options walk;
+  walk.how = isolation_options::mode::reach;
+  walk.outsiders = outsiders;
+  walk.outsider_values = waiting;
+  const isolation_report r = check_isolated(members, walk);
+  if (r)
+    return std::string();
+  std::string m = r.message(); // "move: pid 12 shares a list with pid 7 (global_env.acc[3])"
+  if (m.rfind("move: ", 0) == 0)
+    m.replace(0, 4, "snapshot");
+  if (r.what == isolation_report::verdict::shared && r.outsider < 0)
+    m += ", which a message waiting on a channel holds";
+  if (what)
+    *what = "shared";
+  return m;
+}
+
 int scheduler::restore(cvc::state &node, environment_ptr natives) {
   return restore_with(
       node, [&natives](const process &) { return restore_env{natives, nullptr, nullptr}; });
@@ -1921,6 +1974,8 @@ int scheduler::restore_with(cvc::state &node, const restore_env_fn &env_for) {
                  std::span<const environment_ptr>(&env.env, 1), scopes);
   if (env.keep_alive)
     proc->keep_alive = std::move(env.keep_alive);
+  if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
+    env.admit(*proc);
   const int pid = proc->pid;
   return restore_in(std::move(proc), env.context, pid);
 }
@@ -1937,6 +1992,11 @@ int scheduler::fork(int pid) {
   // could not finish the call its stack waits on. A heap measurement waits on no frame, so a
   // child without it is whole, unless the measurement runs on top of such work.
   if (waits_on_data_work(parent.state))
+    return -1;
+  // Nor the work a job does in its own step (a native's job forking the process stepping, or a
+  // generator's body): the job lives on the native stack, not in the state, and the call at the
+  // top of the stack waits on it.
+  if (pid == current_pid() && evaluator_.context().data_jobs > 0)
     return -1;
   // A holder can't fork: the child would run inside sections it doesn't hold (design 5.11).
   if (parent.locks && !parent.locks->holds.empty())
@@ -1962,6 +2022,7 @@ int scheduler::fork(int pid) {
   child->heap_check_steps = parent.heap_check_steps;
   child->max_messages = parent.max_messages;
   child->max_message_bytes = parent.max_message_bytes;
+  child->async_steps_per_cpu_ms = parent.async_steps_per_cpu_ms; // what its async calls cost
   child->signal_handlers = parent.signal_handlers;
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;

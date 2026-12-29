@@ -150,6 +150,14 @@ struct parse_options {
   /// default) records nothing. Not a state-tree setting.
   std::vector<source_literal> *literals = nullptr;
 
+  /// Read a `{name}` that stands alone (a letter or `_`, then letters, digits, `_`, `-` or `.`,
+  /// and nothing a token goes on with after the `}`) as the symbol `{name}`, not as the group
+  /// that reads as `name`. An `.ari` template's placeholder (`(shell-open {i})`) is filled in in
+  /// the text before the text is read, so a converter (convert_source, clew_to_sexp) reads with
+  /// this and writes the placeholder back as it was (print_options::placeholders). Not a
+  /// state-tree setting.
+  bool placeholders = false;
+
   /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
   /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
   /// sets it for a text it knows is clew (a `.clew` file, an `.ari` field marked for it).
@@ -294,6 +302,8 @@ private:
   template <bool Coverage> void open_index(value_t base);
 
   value_t parse_atom();
+  // parse_options::placeholders: the length of the `{name}` at the reader's place, or 0.
+  std::size_t placeholder_length() const;
   value_t parse_string();
   value_t parse_bytes_string(); // SE-3: b"..." byte-string literal (\xNN = a raw byte, no \u)
   value_t parse_number_or_symbol(char first);

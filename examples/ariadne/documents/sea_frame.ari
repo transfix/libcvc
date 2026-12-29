@@ -1,0 +1,62 @@
+# sea_frame.ari — the water and the cloud_sky in a frame that is not theirs (docs/ARIADNE.md
+# §5.4, "The sea and the clouds in another frame"): a group leaning 15 degrees about y and turned
+# 35 about z, its unit a kilometre, holding an open sea (no ground:) and a deck of cumulus over
+# it. Both say metres_per_unit: 1000 and anchor: camera, so the waves, the clouds, their shade on
+# the sea and the sun come out as they do in a scene of their own in metres, and the patch stays
+# under the camera wherever it goes over the tilted plane. The horizon leans with the plane: the
+# camera's up is the world's, and the orange buoy 300 m ahead floats on the plane at its z = 0.
+#
+#   arigl sea_frame.ari
+#   arigl snapshot --width 960 --height 540 --frames 40 --png sea_frame.png sea_frame.ari
+#   CVCGL_LOWMEM_MAPPER=force arigl sea_frame.ari    # WebGL2's mapper, natively
+
+meta:
+  name: Sea in a tilted frame (Ariadne)
+  author: cvc
+  min_libcvc: 4.0.23
+
+requires:
+  - gl.scene                       # a scene renderer realizes the scene: block (arigl; not ari)
+
+scene:
+  chrome: false
+  background: { top: [0.42, 0.58, 0.80], bottom: [0.70, 0.78, 0.86] }
+  cameras:
+    - camera: main                 # 30 m over the plane, 1.5 km back, looking along its y
+      position: [0.8667, -1.2243, 0.029]
+      target: [0.3037, -0.3977, 0.0773]
+      fov: 50
+      near: 0.001
+      far: 40
+  lights:
+    - light: sun                   # in the plane: azimuth 200, elevation 30
+      azimuth: -134.1
+      elevation: 34.03
+      intensity: 1.0
+  nodes:
+    - node: plane
+      type: group
+      transform: { rotation: [0, 15, 35] }
+      children:
+        - node: sea
+          type: water
+          metres_per_unit: 1000    # one of the plane's units (a km) is 1000 m
+          anchor: camera           # its patch follows the camera's foot on the plane
+          wind_speed: 11
+          wind_dir: 40
+          near: 600                # m of waves each way round the camera
+          cells: 256
+          outer: 9000              # m of open sea round the camera
+        - node: sky
+          type: cloud_sky
+          metres_per_unit: 1000
+          anchor: camera
+          area: 3000               # m round the camera's foot
+          base: 600
+          top: 820
+          coverage: 0.55
+          receivers: [sea]         # its shade falls on the sea
+        - node: buoy
+          source: { sphere: 0.004 }
+          transform: { position: [0.0, -1.2, 0.0] }
+          material: { color: [0.95, 0.35, 0.08] }

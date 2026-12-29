@@ -3093,6 +3093,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
+    env.admit(*proc);
   const int pid = proc->pid;
   return restore_at(std::move(proc), pid, false, env.context).pid;
 }
@@ -3411,6 +3413,11 @@ int async_scheduler::fork(int pid) {
   // child without it is whole, unless the measurement runs on top of such work.
   if (waits_on_data_work(parent.state))
     return -1;
+  // Nor the work a job does in its own step (a native's job forking the process stepping, or a
+  // generator's body): the job lives on the native stack, not in the state, and the call at the
+  // top of the stack waits on it.
+  if (pid == current_pid() && evaluator_.context().data_jobs > 0)
+    return -1;
   // A holder can't fork: the child would run inside sections it doesn't hold (design 5.11).
   if (parent.locks && !parent.locks->holds.empty())
     return -1;
@@ -3437,6 +3444,7 @@ int async_scheduler::fork(int pid) {
   child->heap_check_steps = parent.heap_check_steps;
   child->max_messages = parent.max_messages;
   child->max_message_bytes = parent.max_message_bytes;
+  child->async_steps_per_cpu_ms = parent.async_steps_per_cpu_ms; // what its async calls cost
   child->signal_handlers = parent.signal_handlers;
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;

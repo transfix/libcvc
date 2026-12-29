@@ -59,7 +59,7 @@ gallery gallery::load(const std::string &path, std::string *error) {
       const fs::path exe = self_dir / prog;
 #endif
       if (fs::exists(exe, ec))
-        e.program = {exe.string()};
+        e.program = {cvc::process::path_utf8(exe)}; // UTF-8, as spawn_detached takes it
     }
 #endif
     if (!e.slug.empty() && (!e.doc.empty() || !e.href.empty() || !e.program.empty()))
