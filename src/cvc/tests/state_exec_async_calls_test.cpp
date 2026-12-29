@@ -222,8 +222,9 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
       opts);
   // (fanout n ms): n chunks on app.computePool(), each ms of its thread's CPU time. parallel_for's
   // caller takes chunks too, all of them if no worker joins in time (a busy machine), so a chunk
-  // on the kernel's thread waits, sleeping, until a worker has taken one. The probe records the
-  // workers' chunks and their CPU time, and the kernel thread's CPU time over the whole fan-out.
+  // on the kernel's thread waits, sleeping, until a worker has taken one (60 s at most: a starved
+  // worker can take seconds to get a core). The probe records the workers' chunks and their CPU
+  // time, and the kernel thread's CPU time over the whole fan-out.
   register_async_fn(
       env, host, "fanout",
       [&app, &p](std::span<const value_t> a) -> async_kernel {
@@ -235,7 +236,7 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
               static_cast<int>(n),
               [&](int) {
                 if (std::this_thread::get_id() == kernel_thread) {
-                  const auto give_up = clock_type::now() + 10s;
+                  const auto give_up = clock_type::now() + 60s;
                   while (p.worker_chunks.load() == 0 && clock_type::now() < give_up)
                     std::this_thread::sleep_for(1ms);
                   spin(nullptr, ms, p);
@@ -934,12 +935,14 @@ TEST(AsyncCalls, AS22_AFanOutsCpuTimeIsCharged) {
     GTEST_SKIP() << "needs a compute-pool worker";
   for_engines(kSchedulers, [](unsigned e) {
     world w(e);
-    const int pid = w.run_to_end(w.submit("(fanout 4 100)"));
+    const int pid = w.submit("(fanout 4 100)");
+    // Its 0.4 s of CPU time can take much longer than run_to_end's 15 s on a starved machine.
+    ASSERT_TRUE(w.pump([&] { return w.finished(pid); }, 120.0)) << "the fan-out didn't end";
     const process_info i = w.info(pid);
     // Charged on top of the kernel thread's CPU time: the workers' chunks. Not checked against
     // the run time, which the CPU time passes only if the chunks overlapped; on a busy machine
     // they may run one after another.
-    ASSERT_GE(w.p.worker_chunks.load(), 1) << "no compute-pool worker took a chunk in 10 s";
+    ASSERT_GE(w.p.worker_chunks.load(), 1) << "no compute-pool worker took a chunk in 60 s";
     const double worker_cpu = 1e-9 * double(w.p.worker_cpu_ns.load());
     const double kernel_cpu = 1e-9 * double(w.p.kernel_cpu_ns.load());
     EXPECT_GE(worker_cpu, 0.1);
