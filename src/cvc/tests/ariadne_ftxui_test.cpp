@@ -5609,25 +5609,6 @@ TEST(AriadneFtxui, AFieldInACardOffersItsOwnEntriesThenTheCards) {
   EXPECT_FALSE(t.shows(" Open card ")) << t.screen;
 }
 
-// A context menu's rows are no items of the walk: their tooltips, with options or not, have none to
-// attach to, and never show as the tooltip of the widget the menu was opened over.
-TEST(AriadneFtxui, AContextMenusRowsShowNoTooltip) {
-  REQUIRE_FTXUI();
-  for (const bool styled : {false, true}) {
-    Widget item = noting_item("Open card", "got");
-    item.tooltip = "the row's";
-    if (styled)
-      item.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
-    Widget card = with_context_menu(group({checkbox("A", "a")}), {item});
-    Term t(group({window("W", {card})}));
-    ASSERT_TRUE(t.rclick("[ ] A")) << t.screen;
-    ASSERT_TRUE(t.shows("Open card")) << t.screen;
-    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
-    EXPECT_FALSE(t.be.tooltip_styled()) << styled;
-    EXPECT_FALSE(t.shows("the row's")) << t.screen;
-  }
-}
-
 // §5.30 hosted with Options::host_draws_context_menu (tvision's), the menu is not drawn in the
 // window's body, which a short window cuts off: hosted_context_menu() hands the host its entries,
 // a new serial each time it opens, and pick_context_entry() runs the one the host's popup chose.
@@ -6446,6 +6427,49 @@ TEST(AriadneFtxui, TheTreesMenuOpensOnTheNodeItWasAskedFor) {
   ASSERT_TRUE(t.click("Show"));
   ASSERT_TRUE(drain_until(t, "m.on", "tree"));
   EXPECT_EQ(val(t.app, "m.path"), "data.notes");
+}
+
+// A context menu's rows are no items of the walk: their tooltips, with options or not, have none to
+// attach to, and never show as the tooltip of the widget the menu was opened over.
+TEST(AriadneFtxui, AContextMenusRowsShowNoTooltip) {
+  REQUIRE_FTXUI();
+  for (const bool styled : {false, true}) {
+    Widget item = noting_item("Open card", "got");
+    item.tooltip = "the row's";
+    if (styled)
+      item.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+    // On a tree's last node, the item right before the menu's rows, with the pointer on it.
+    Term t(group({window("W", {with_context_menu(files_tree(), {item})})}));
+    seed_tree(t.app);
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "volumes", x, y)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, x, y);
+    ASSERT_TRUE(t.rclick("volumes")) << t.screen;
+    ASSERT_TRUE(t.shows("Open card")) << t.screen;
+    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
+    EXPECT_FALSE(t.be.tooltip_styled()) << styled;
+    EXPECT_FALSE(t.shows("the row's")) << t.screen;
+  }
+}
+
+// ... and a tf_editor's own menu, over its picture: its Display rows' tooltips are ImGui's.
+TEST(AriadneFtxui, TfEditorMenusRowsShowNoTooltip) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", x, y)) << t.screen;
+  t.mouse(TermEvent::Mouse::Move, x + 4, y + 6); // empty canvas
+  for (const auto m : {TermEvent::Mouse::Press, TermEvent::Mouse::Release})
+    t.be.feed(t.rt, TermEvent::mouse_event(m, x + 4, y + 6, 3));
+  t.draw();
+  ASSERT_TRUE(t.shows("Contour information")) << t.screen;
+  EXPECT_EQ(t.be.tooltip(), "") << t.screen;
 }
 
 // Hosted (tvision's body): the rows and the nodes take the window's keys as they do unhosted.
