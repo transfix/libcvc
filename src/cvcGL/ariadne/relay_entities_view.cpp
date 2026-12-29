@@ -35,8 +35,7 @@ namespace ariadne {
 std::shared_ptr<relay_entities_view>
 relay_entities_view::attach(AriRuntime &rt, SceneRenderer &view, ImGuiOverlay &ui,
                             std::shared_ptr<cvc::ariadne::conference::relay_session> session) {
-  std::shared_ptr<relay_entities_view> v(
-      new relay_entities_view(rt.app_runtime().app(), view, ui, std::move(session)));
+  std::shared_ptr<relay_entities_view> v(new relay_entities_view(rt, view, ui, std::move(session)));
   v->_self = v;
   // After attach_relay's hook, which pumps the session (hooks run in the order added): the
   // playout this frame draws is the one it pumped this frame. Both run in the drain, before the
@@ -49,9 +48,9 @@ relay_entities_view::attach(AriRuntime &rt, SceneRenderer &view, ImGuiOverlay &u
 }
 
 relay_entities_view::relay_entities_view(
-    cvc::app &app, SceneRenderer &view, ImGuiOverlay &ui,
+    AriRuntime &rt, SceneRenderer &view, ImGuiOverlay &ui,
     std::weak_ptr<cvc::ariadne::conference::relay_session> session)
-    : _app(app), _view(view), _ui(ui), _session(std::move(session)) {}
+    : _rt(rt), _app(rt.app_runtime().app()), _view(view), _ui(ui), _session(std::move(session)) {}
 
 relay_entities_view::~relay_entities_view() { reset(); }
 
@@ -68,7 +67,9 @@ void relay_entities_view::reset() {
     _ui.setSceneDrawCallback({});
     _labels = false;
   }
-  _room.reset(); // its destructor removes the entity_<id> nodes and room_entities
+  // Its destructor removes the entity_<id> nodes, their entity:<name> aliases and room_entities;
+  // the runtime's hold on their tagged list (set_scene_extras) is weak, so it lapses with it.
+  _room.reset();
   _drawn = 0;
 }
 
@@ -90,6 +91,9 @@ void relay_entities_view::step() {
   if (!_room) {
     _room = std::make_unique<room_view>(_view, _app, s->room(), s->pid(),
                                         _view.scene().getStatePrefix());
+    // Their nodes tagged, for the document's viewports to show, hide and restyle (the header).
+    _room->set_entity_tags(tags());
+    _rt.set_scene_extras(_room->entity_tagged());
     // Their names over them: a scene annotation, so it shows with the panels hidden too and sits
     // under the document's windows.
     _ui.setSceneDrawCallback([weak = _self] {

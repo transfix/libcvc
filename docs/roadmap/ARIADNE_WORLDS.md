@@ -1191,8 +1191,30 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `HolonSyncTest.TheEntitiesAloneArePlayedOutFromTheStream`,
   `HolonSyncTest.AWatcherIsListedApartFromTheRoster`,
   `RoomRelayLoopbackTest.ARelaySessionWatchingPlaysOutTheServerWorldsVehicles`, and the ctests
-  `arisrv_vehicles_watch_arigl_grpc` and `_ws`. Not yet: following a vehicle by its callsign
-  from a viewport, and tags on the vehicles' nodes for a viewport's `show:` and `override:`.
+  `arisrv_vehicles_watch_arigl_grpc` and `_ws`.
+  **Built (2026-12-25): addressing the drawn vehicles.** A document reaches them as its own
+  nodes. By name: `room_view::update_entities` keeps a SceneGraph alias `entity:<name>` on each
+  vehicle's own `entity_<id>` node (`SceneGraph::setAlias`, which `getGraphics` consults only
+  after a miss; the alias is not a node, so removing by it unlinks nothing), clears it when the
+  node goes or the name changes, and promotes past 32 the vehicle the main camera follows by
+  name; so a viewport's `track: "entity:ALPHA 1"` follows a callsign across the world's
+  rebuilds, where `entity_<id>` would not. By tag: `room_view::set_entity_tags` (default none,
+  so a conference client's view of the room is as it was unless its host asks) lists each own
+  node in `entity_tagged()` with the tags plus `team<N>`, and the host hands that list to
+  `AriRuntime::set_scene_extras` (held weakly); `SceneSlot::extra` carries it to the views,
+  whose `show:` / `hide:`, `override:`, `main_view:` and framing walks take it with the realized
+  scene's nodes. `relay_entities_view` tags them `entities`, and so does arigl's world link for a
+  document whose `relay:` block asked for `entities: true`; arigl's conference mode keeps the
+  aliases only, so a conference document's `show:` lists draw the room's vehicles as before. The
+  instanced batch past 32 (`room_entities`) is left untagged, since a
+  `transform:` override on it would scale the positions in it too. A view writes how many nodes
+  its `override:` entries reach to `viewers.<view>.override_nodes`. Tests: `cvcgl_remove` (the
+  alias), `cvcgl_room_view` (alias and tags through renames, rebuilds and drops),
+  `cvcgl_ariadne_views` (a host's tagged node in `show:`, `hide:` and `override:`, and counted
+  in `override_nodes`), and `arisrv_vehicles_watch_arigl_grpc` / `_ws`, end to end: the client
+  document's viewport tracks `entity:BRAVO 1`, a parked vehicle, and looks where the server
+  parks it, and its viewports' `override:` entries reach the vehicles by `entities` (all four)
+  and `team1` (that one).
 
 ### 18.5 Clients: the same world, predicted where it is yours
 
