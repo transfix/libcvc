@@ -137,6 +137,11 @@ NodeDataSource prop_data_source(cvc::app &app, const std::string &prefix,
   return {};
 }
 
+bool dataset_loading(cvc::app &app, const std::string &path) {
+  const std::string st = ari::data_status(app, path);
+  return st == "fetching" || st == "unpacking" || st == "generating" || st == "decoding";
+}
+
 void wait_for_datasets(RealizedScene &out, cvc::app &app, std::weak_ptr<GraphicsNode> node,
                        const std::vector<NodeDataSource> &sources) {
   std::vector<std::string> loading;
@@ -149,11 +154,9 @@ void wait_for_datasets(RealizedScene &out, cvc::app &app, std::weak_ptr<Graphics
   out.pending_work.push_back([node = std::move(node), ap, loading]() {
     if (!node.lock())
       return false;
-    for (const std::string &d : loading) {
-      const std::string st = ari::data_status(*ap, d);
-      if (st == "fetching" || st == "unpacking" || st == "generating" || st == "decoding")
+    for (const std::string &d : loading)
+      if (dataset_loading(*ap, d))
         return true;
-    }
     return false;
   });
 }

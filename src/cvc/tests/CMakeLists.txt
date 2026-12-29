@@ -231,7 +231,9 @@ add_executable(state_exec_priority_test state_exec_priority_test.cpp)
 # (state_exec_locks_model_test.cpp), one executable with two authors (locks plan L1.2, L1.3).
 add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
                                            state_exec_lock_table_test.cpp)
-add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp)
+# The intrinsics, and the snapshot verbs (state_exec_snapshot_verbs_test.cpp).
+add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
+                                          state_exec_snapshot_verbs_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
@@ -1662,6 +1664,71 @@ target_link_libraries(x11_macro_headers_test
     GTest::gtest
     GTest::gtest_main
 )
+# x11_macro_headers_test includes every public Ariadne header (and, with cvcGL, every public cvcGL
+# header) after X11's headers. The lists are written here from inc/ at configure time, and
+# CONFIGURE_DEPENDS re-globs at build time, so a header added later is checked without an edit.
+# A list file is rewritten only when it changes, so the test does not rebuild on every configure.
+function(cvc_x11_write_list path)
+  list(JOIN ARGN "\n" _text)
+  set(_text "${_text}\n")
+  set(_old "")
+  if(EXISTS "${path}")
+    file(READ "${path}" _old)
+  endif()
+  if(NOT _old STREQUAL _text)
+    file(WRITE "${path}" "${_text}")
+  endif()
+endfunction()
+set(_x11_dir "${CMAKE_CURRENT_BINARY_DIR}/x11_macro_headers")
+file(GLOB_RECURSE _x11_ariadne CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+     "${PROJECT_SOURCE_DIR}/inc/cvc/ariadne/*.h")
+list(SORT _x11_ariadne)
+list(TRANSFORM _x11_ariadne REPLACE "^(.+)$" "#include <\\1>")
+cvc_x11_write_list("${_x11_dir}/x11_macro_headers_ariadne.inc" ${_x11_ariadne})
+target_include_directories(x11_macro_headers_test PRIVATE "${_x11_dir}")
+if(CVC_BUILD_CVCGL)
+  # cvcGL's headers come after the VTK headers they include, as in VTK's X11 render window
+  # (x11_macro_headers_gl_test.cpp says why). Those VTK includes are read at configure time: a
+  # local tree picks up a new one at its next configure; CI configures afresh every run.
+  file(GLOB_RECURSE _x11_gl CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+       "${PROJECT_SOURCE_DIR}/inc/cvc/gl/*.h")
+  list(SORT _x11_gl)
+  set(_x11_vtk "")
+  foreach(_h IN LISTS _x11_gl)
+    file(STRINGS "${PROJECT_SOURCE_DIR}/inc/${_h}" _h_vtk
+         REGEX "^[ \t]*#[ \t]*include[ \t]*<vtk[^>]*>")
+    foreach(_line IN LISTS _h_vtk)
+      string(REGEX REPLACE "^[ \t]*#[ \t]*include[ \t]*(<vtk[^>]*>).*$" "#include \\1"
+             _line "${_line}")
+      list(APPEND _x11_vtk "${_line}")
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _x11_vtk)
+  list(SORT _x11_vtk)
+  list(TRANSFORM _x11_gl REPLACE "^(.+)$" "#include <\\1>")
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl_vtk.inc" ${_x11_vtk})
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl.inc" ${_x11_gl})
+  target_sources(x11_macro_headers_test PRIVATE x11_macro_headers_gl_test.cpp)
+  target_link_libraries(x11_macro_headers_test PRIVATE cvcGL)
+endif()
+# Where CMake finds an X11 header (Linux, and emscripten's sysroot), the test requires it: the
+# macros it defines must be in effect after every libcvc header (x11_macro_headers_required.h),
+# so a build that lost X11 from the include path fails instead of passing unchecked. macOS is
+# left out: its builds do not use X11, and a Homebrew libx11 need not be on the include path.
+if(UNIX AND NOT APPLE)
+  foreach(_x11_h IN ITEMS X Xlib Xutil)
+    string(TOUPPER "${_x11_h}" _x11_id)
+    find_path(CVC_X11_${_x11_id}_H_DIR "X11/${_x11_h}.h"
+              DOC "Where x11_macro_headers_test requires <X11/${_x11_h}.h> from")
+    if(CVC_X11_${_x11_id}_H_DIR)
+      target_compile_definitions(x11_macro_headers_test PRIVATE CVC_X11_REQUIRE_${_x11_id}_H)
+      message(STATUS "x11_macro_headers_test: requires <X11/${_x11_h}.h> "
+                     "(found in ${CVC_X11_${_x11_id}_H_DIR})")
+    else()
+      message(STATUS "x11_macro_headers_test: <X11/${_x11_h}.h> not found, not required")
+    endif()
+  endforeach()
+endif()
 
 target_link_libraries(state_test
   PRIVATE
@@ -3911,6 +3978,30 @@ function(cvc_discover_tests target)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS ${target})
 endfunction()
 
+# docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a: OS programs run to completion (cvc/core/process.h,
+# cvc/core/proc_policy.h). The test runs proc_echo, built beside it, instead of cat or sh, so it runs
+# the same on every platform; proc_echo needs nothing but the C library at run time, since the
+# programs it is run as get a clean environment (no LD_LIBRARY_PATH).
+if(NOT EMSCRIPTEN)
+  add_executable(proc_echo proc_echo.cpp)
+  target_compile_features(proc_echo PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+    target_link_options(proc_echo PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+  if(WIN32)
+    target_link_libraries(proc_echo PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  add_executable(ariadne_proc_test ariadne_proc_test.cpp)
+  target_link_libraries(ariadne_proc_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(ariadne_proc_test PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  target_compile_features(ariadne_proc_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_test)
+  cvc_discover_tests(ariadne_proc_test)
+endif()
+
 cvc_discover_tests(app_test)
 foreach(_cvc_port_test IN LISTS CVC_PORT_TESTS)
   if(_cvc_port_test STREQUAL "segmentation_intrinsics_test" OR
@@ -4688,6 +4779,9 @@ set(TEST_TARGETS_INTENTIONALLY_EXCLUDED
   # test guests runs (cvc_ariadne_wasm_transform), not a test. The tests whose guests it meters
   # depend on it, so `check` builds it anyway.
   ari_wasm_meter
+  # The program ariadne_proc_test runs (proc_echo.cpp), not a test. ariadne_proc_test depends on
+  # it, so `check` builds it anyway.
+  proc_echo
 )
 
 get_property(_cvc_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

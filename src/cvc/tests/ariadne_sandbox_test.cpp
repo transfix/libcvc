@@ -421,7 +421,7 @@ TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
   EXPECT_EQ(val(app, box + ".lists_theirs"), "no");
   EXPECT_EQ(val(app, box + ".lists_mine"), "yes");
   EXPECT_EQ(val(app, box + ".inspect"), "true");
-  for (const char *verb : {"kill", "pause", "resume"}) {
+  for (const char *verb : {"kill", "pause", "resume", "snapshot"}) {
     const std::string how = run_in(art, box, "(" + std::string(verb) + " " + theirs + ")");
     EXPECT_TRUE(contains(how, "PermissionError: " + std::string(verb) + ": process " + theirs +
                                   " is not this sandboxed document's"))
@@ -439,6 +439,39 @@ TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
   EXPECT_TRUE(contains(many, "PermissionError: spawn: a sandboxed document")) << many;
   EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
   EXPECT_TRUE(contains(many, std::to_string(kSandboxMaxProcesses) + " processes")) << many;
+  // A restore starts a process too: at the cap, one is refused.
+  const std::string restored = run_in(
+      art, box,
+      "(restore (snapshot (get-attr (nth (collections.filter (ps) (lambda (r) (not (= (get-attr r "
+      "\"pid\") (self-pid))))) 0) \"pid\")))");
+  EXPECT_TRUE(contains(restored, "PermissionError: restore: a sandboxed document")) << restored;
+  EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
+}
+
+// A sandboxed document moves its own processes (snapshot and restore are sandbox-safe): the moved
+// child ends as it would have. An action's child has the action's caps (5000 steps by default), a
+// restored one too: the child sums 1..40, well within them.
+TEST(AriadneSandbox, ItMovesItsOwnProcesses) {
+  cvc::app app;
+  Loaded doc(app, "shell", "processes");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("remote:https://apps.example.org")), "");
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (state-set \"has\" (and (has? \"snapshot\") (has? \"restore\")))"
+                   " (set c (spawn \"(begin (set n 0) (set i 0) (while (< i 40) (begin (set i "
+                   "(+ i 1)) (set n (+ n i)))) (state-set \\\"sum\\\" n))\"))"
+                   " (sleep 0)"
+                   " (state-set \"moved\" (restore (snapshot c #t))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".has"), "true");
+  EXPECT_FALSE(val(app, box + ".moved").empty());
+  for (int i = 0; i < 200 && val(app, box + ".sum").empty(); ++i)
+    art.drain();
+  if (val(app, box + ".sum").empty())
+    run_in(art, box,
+           "(state-set \"info\" (str (inspect " + val(app, box + ".moved") + ")))"); // why not
+  EXPECT_EQ(val(app, box + ".sum"), "820") << val(app, box + ".info");
 }
 
 TEST(AriadneSandbox, ItsChannelsAreItsOwn) {

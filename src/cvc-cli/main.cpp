@@ -2201,8 +2201,9 @@ static int cmd_mol_dock_results(cvc::app &app, int argc, char **argv) {
       "top", po::value<int>()->default_value(10), "how many poses to print (0: none, -1: all)")(
       "csv", "print the poses as CSV, one row a pose")("ligand", po::value<std::string>(),
                                                        "a ligand molecule to put under a pose")(
-      "rank", po::value<int>()->default_value(1), "which pose --ligand is put under (1 the best)")(
-      "output,o", po::value<std::string>(), "where the posed ligand is written")(
+      "rank", po::value<int>()->default_value(1),
+      "which pose --ligand is put under: the one whose F2Dock rank this is (not GB-Rerank's "
+      "new_rank)")("output,o", po::value<std::string>(), "where the posed ligand is written")(
       "reference", po::value<std::string>(),
       "a molecule the posed ligand's RMSD is measured against");
   cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
@@ -3433,6 +3434,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // A placeholder: the intrinsics reach the running process through sched.current_process().
   ictx.proc = cvc::state_exec::make_process();
   ictx.proc->status = cvc::state_exec::process_status::ready;
+  // A spawned child gets the intrinsics too, over a frozen base of builtins (make_spawn_context's
+  // default), as a host's children do: it can send messages, and siblings share no scope, so a
+  // program can snapshot and restore one (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9).
+  ictx.spawn_context = cvc::state_exec::make_spawn_context();
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();

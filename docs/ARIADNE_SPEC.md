@@ -98,9 +98,11 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
 - **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
-  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
-  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
-  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  clew, and so are the programs of a document whose top-level `dsl:` is `clew`: `functions:`,
+  `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, each test of `tests:`, and each
+  program or predicate field (`on:`, `on_click:`, ..., `visible_when:`) of its widgets, menus,
+  keys and scene nodes. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the
+  load. A reader
   reads each clew text as the s-expressions it reads into, in place, before the schema check
   (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
@@ -325,10 +327,10 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
-Each child of the slot's state key is an entry, which the document's programs write: its `uri`,
-the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
-`background` and `view` (the guide's §6.8 lists them all). A key that a slot's field names with
-`bind:` is resolved in the slot's scope.
+Each child of the slot's state key is an entry, which the document's programs write: its `uri`, the
+document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
+`background`, `view` and `limits` (§7.5) (the guide's §6.8 lists them all). A key that a slot's
+field names with `bind:` is resolved in the slot's scope.
 
 - **`allow:`** is the URI prefixes that may be mounted: one, a list, or `{ bind: <key> }`, the
   key's children's values, or else its own value, read each time an entry opens. Absent or empty,
@@ -356,8 +358,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
   `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
   anything else `run`. Any other value warns and means `run`.
-- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
-  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`
+  is a flag or `confined`, the default: on where the reader's platform confines the processes it
+  starts, off elsewhere. `refuse_unconfined:`, a flag, off by default, refuses an entry that would
+  run not isolated (below). `max:`, 0 to 127 (16 by default), is the most such processes at once.
   With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
   the written field is only the default for a leaf that holds no such value. It applies to an
   entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
@@ -443,6 +447,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - With `refuse_unconfined` on, an entry that would be badged *not isolated* is refused instead,
+    its `error` saying why: before its process starts where the reader starts none or its platform
+    confines none, and when its process answers where that process is not confined. Nothing of
+    its document runs. An entry with `own` off is not badged, so not refused.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
     process; a field that cannot be read keeps its default.
 
@@ -701,8 +709,20 @@ Programs run in one of two lanes.
 - An action has the full environment (§11), but for `init:`, which runs before the runtime starts
   and so lacks the runtime's own verbs (§11.1). Its writes are confined to its scope (§7.3), and a
   pointer handler gets an `event` dict.
-- Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB. `init:` gets
-  10,000,000 steps and 5 s. A host MAY change these.
+- Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB; 0 lifts a cap.
+  `init:` gets 10,000,000 steps and 5 s.
+- The outermost document's budget is the application's settings `ariadne.limits.action_max_steps`,
+  `ariadne.limits.action_max_time` (seconds) and `ariadne.limits.action_max_memory` (bytes), at its
+  root. A host sets them, and so may that document's `state:` (§8.3). Each is read as an action
+  starts, and one that is not a number that size keeps its default.
+- A mounted document's budget is its outer document's: that of the document whose `mounts:` slot
+  opened it. The outer document gives it others with the entry's leaves `limits.action_max_steps`,
+  `limits.action_max_time` and `limits.action_max_memory`. With the leaf `limits.own_max.<cap>` it
+  lets the mounted document set that cap itself: the mounted document's own `ariadne.limits.<cap>`,
+  in its scope, is then its cap, held to the leaf's value. The entry's leaves are in the outer
+  document's scope, which a sandboxed document cannot write (§4.4). Whatever they say, no cap is
+  more than the outer document's, so no document gives a mount of its own more than it has.
+- A `load:` fragment's actions run under its document's budget.
 - An action MAY wait (on a message, a timer, a network reply); it then resumes in a later drain.
 - An action that is a bare name, not a program, is handed to the host's handler of that name. A
   name the host does not handle does nothing.
@@ -745,9 +765,14 @@ gates the fragment. `test_only`, a flag, marks a library only a test run imports
 
 **Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
 
-How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
-With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
-`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+How the file's programs are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)). With
+`clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`
+and each test of `tests:` are clew, and so is each `$defs/program` or `$defs/predicate` field of
+the widgets, menu items, key bindings and scene nodes under the blocks that hold them (`on:`,
+`on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`, `on_drag_end:`,
+`on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`, `on_pick:`,
+`on_remove:`, `on_select:`, `visible_when:`, `enabled_when:`, `disabled_when:`); a data block
+such as `state:` is read as written. A text tagged `!clew` is clew in any file. A
 reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
 check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
 governs only that file: a library it imports and a fragment it mounts say their own.
@@ -905,7 +930,10 @@ Starting values for state keys: a map of paths to literal values, written under 
 scope (§7.1) just before `init:` runs, on every load and reload.
 
 - A map's keys are path segments joined by dots. A key MAY hold dots itself. A top-level key
-  starting with `/` is from the application's root; no other key may start with `/`.
+  starting with `/` is from the application's root; no other key may start with `/`. A fragment's
+  or a mounted document's `/ariadne.limits.action_max_steps`, `/ariadne.limits.action_max_time` and
+  `/ariadne.limits.action_max_memory` are written in its own scope instead, where they ask for its
+  own budget (§7.5).
 - A scalar is written as written (§2.2): `paused: 0` writes `0`, `ready: true` writes `true`.
 - A list of scalars is written as its items joined by commas.
 - A key with no value writes `""`.
@@ -1451,8 +1479,8 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 relay.
 
 The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
-and `optional`. Any other key, or both `token` and `password`, is an error. A reader that does not
-join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
+and `optional`. Any other key but an extension key (§2.4), or both `token` and `password`, is an
+error. A reader that does not join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
 it opens, before its `init:`, through a connection its principal may share, and left as it
 closes; a `load:` module's is not joined, and the reader warns.
 
@@ -2163,7 +2191,10 @@ under its id in the document's scope, or under `keys:`. It is drawn as its hull,
 
 A deck of drifting, slowly changing L-system cumulus over its `ground:` node's extent: the nearest
 clouds as volumes, the rest as distance slices. It shades the ground and its `receivers:`. It seeds
-the `sky.*` keys. With a scene wind (§9.11) it drifts with the wind. **Guide:** §5.4.
+the `sky.*` keys. With a scene wind (§9.11) it drifts with the wind. It is drawn in metres on its
+node's plane: `metres_per_unit:` is the metres in one of the node's units, and `anchor:` (`none`,
+`camera`, or `tangent` with `radii:`, which lays the deck's shells on that ellipsoid) keeps its
+patch under the camera, its sun then the scene's light. Its group carries its id; its volumes and slices are under it. **Guide:** §5.4.
 
 #### `type: contour_lab`
 
@@ -2313,10 +2344,14 @@ another `volume_slice` node's (`volume_of:`). It seeds `<node>.slice.*`. **Guide
 
 The sea over everything below `level` on a ground: wave cascades for the wind, a swell following
 the coast, foam, and the swash on the beach. Its ground is its `ground:` node (a `generated_world`
-or a heightfield); without one it warns and draws nothing. Its `world:`, as on any node, makes it
-one of that scene world's nodes (§9.11), and does not name its ground. It seeds the `water.*` keys.
-With `body:` it is also one fluid field in the physics world, the same sea, so bodies float on the
-waves drawn. It runs without a renderer too. **Guide:** §5.4.
+or a heightfield); a `ground:` that names none warns and draws nothing, and without `ground:` it
+is the open sea, `depth` metres deep. Its `world:`, as on any node, makes it one of that scene
+world's nodes (§9.11), and does not name its ground. It seeds the `water.*` keys. It is drawn in
+metres on its node's plane: `metres_per_unit:` is the metres in one of the node's units, and the
+open sea's `anchor:` (`none`, `camera`, or `tangent` with `radii:`, which lays the sea on that
+ellipsoid) keeps its patch under the camera. With `body:` (on a ground, in the world's metres) it is also one fluid field in the
+physics world, the same sea, so bodies float on the waves drawn. It runs without a renderer too.
+**Guide:** §5.4.
 
 #### `type: wave_sea`
 
@@ -2640,6 +2675,19 @@ A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `
   so it pushes what it passes, and holds still there until it is given another. A timed pose is
   reached along a straight line over its span, its angles turning the short way; a pose past the
   jump distance (20 m) is taken at once and pushes nothing.
+- **Poses from the document.** A node's kinematic body is given poses by the keys under
+  `<physics>.bodies.<node>.pose`, where `<physics>` is the scene's physics key (`physics` in the
+  document's scope) and `<node>` the node's id. Only a node whose id is one state-key segment has
+  them. They are the node's world pose: `x`, `y` and `z` in metres, all three needed, and
+  `heading`, `pitch` and `roll` in radians, 0 when not given, the rotation Rz(heading)
+  Ry(pitch) Rx(roll); or `matrix`, 16 numbers row-major, in their place, its scale divided out;
+  and `t`, the pose's time in seconds, when it is timed. A value that is not a number counts as
+  not given. The world reads them before each step, and a change is a new pose. A timed pose
+  after a timed one moves from where the body is over the difference of their times; the first,
+  an untimed one, and one whose time is earlier are reached at the end of the next step; one with
+  the last one's time is the same pose. A posed body loses its start velocity. After a restart,
+  and when its world is switched back on, the body starts where the document put it and takes
+  the keys again. A dynamic or static body takes no poses.
 - **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
   or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
   (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;
@@ -2882,6 +2930,17 @@ Text that starts with `(` is an expression on the read lane, computed each frame
 that fails to evaluate is shown as written, and the reader does not warn: a tooltip that starts
 with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
 tooltip is per cell, a canvas's is the hovered shape's, and a table's does nothing (§10.3).
+
+A tooltip fits the screen. The backend wraps it at spaces, keeps the text's own line breaks, and
+cuts a word too long for a line. A tooltip that already fits is drawn as it always was.
+
+- ImGui wraps at the viewport's width, less its margins. Where no side of the pointer has room
+  for the tooltip, ImGui moves it inside the viewport. A tooltip taller than the viewport is cut
+  at its foot.
+- A terminal wraps at its columns, on up to half the screen's rows. When the tooltip needs more,
+  its last row shown ends with an ellipsis. FTXUI's rows end at the screen's last row. tvision
+  keeps a tooltip that fits its status line there, and puts a longer one on the rows just above
+  the line.
 
 #### `autofocus:`
 
@@ -5051,9 +5110,9 @@ Each reads and writes one node with no other write between: not another program,
 
 ### 11.6 Processes, messages, time and locks
 
-**Registered:** `register_intrinsics` (`intrinsics.cpp`) and `register_lock_intrinsics`
-(`lock_intrinsics.cpp`), in every program of every host. **Lanes:** the action lane;
-`time-now` is also on the read lane.
+**Registered:** `register_intrinsics` (`intrinsics.cpp`), `register_lock_intrinsics`
+(`lock_intrinsics.cpp`) and `register_snapshot_intrinsics` (`snapshot_intrinsics.cpp`), in every
+program of every host. **Lanes:** the action lane; `time-now` is also on the read lane.
 
 #### Messages
 
@@ -5147,6 +5206,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
 | `(set-priority [pid] p)` | true when applied, or requested for a process in another execution group; false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
+| `(snapshot pid [end])` | the process's snapshot, as bytes, taken between its steps; with a true `end`, the process is killed there, once the snapshot is taken, with the exit error `"moved"`; nil for a pid the program cannot see |
+| `(restore snap [name])` | the pid of a new process, the program's child, that goes on from where the snapshot was taken |
 
 - A program sees and controls only its document's processes, its mounts' included.
 - A document's processes are named for what runs them: `action` and the start of its program,
@@ -5173,11 +5234,50 @@ Each reads and writes one node with no other write between: not another program,
   `set-priority` raises for a raise past the floors those rows give; the group checks the change
   again when it applies it, and leaves the priority as it was, silently, when the process cannot
   take it.
+- `snapshot` and `restore` move a process: `(restore (snapshot pid #t))` ends the process and
+  starts it again, as the program's child, from where it was, and it ends as it would have, with
+  the same result after the same number of steps. The program waits at `snapshot` while the
+  scheduler takes it between the process's steps. A snapshot keeps the process's stack, variables, user classes
+  and range loops; a wait on a channel or in a `sleep`, which the restored process waits again;
+  its watches, signal handlers and pending signals; and what it has used. A process can't be
+  taken, and goes on, `end` or not, when it is the program itself (`RuntimeError`, `reason`
+  `"current"`), has an async call in flight (`"async call"`), holds a lock (`"holder"`) or waits
+  for one (`"lock wait"`), has deep-data work in flight (`"data work"`), holds a value another
+  process can reach, as a fork's child shares its parent's (`"shared"`), holds a generator other
+  than a range or a host object (`"unwritable"`), waits on a channel with a capacity, a full
+  policy or an end, or to send on a full one (`"channel flow"`), or when its snapshot is bigger
+  than the program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
+  `pid`. A process of another user, or one outside the program's chroot, is a `PermissionError`
+  (`reason` `"uid"`, `"scope"`), since its snapshot holds its values; a pid of another owner or
+  execution group is nil.
+- A snapshot carries a checksum and a seal, both made when it is taken, and `restore` checks both
+  before it reads anything else; either refusal restores nothing. The checksum is SHA-256 over the
+  snapshot's state (`snapshot_digest`, which the shell's moves check too): bytes that changed
+  after the snapshot was taken are a `ValueError` (`reason` `"checksum"`, saying `checksum
+  mismatch: sent sha256:..., got sha256:...`). The seal is an HMAC-SHA256 under the app's key,
+  since anyone can make a checksum again: bytes the app did not seal, bytes edited with their
+  checksum made again, and another app's are a `ValueError` (`reason` `"seal"`). The key is the
+  app's own, made when it first seals, so a snapshot restores only in the app that took it, unless
+  the host gives both apps one key (`set_snapshot_key`). The seal says the app made the bytes; it
+  does not hide them.
+- `(snapshot pid #t)` ends the process when the snapshot is taken, before any restore. A move that
+  must keep its process when the restore is refused pauses it, takes the snapshot without `end`,
+  restores, and then kills the source, or resumes it if the restore was refused.
+- A restored process takes nothing from its snapshot that its restorer lacks. It is the
+  restorer's child, with the restorer's user id and owner; it has the verbs a `spawn`ed child of
+  the restorer has, so a function its snapshot's process had and those children lack is unbound;
+  each of its budgets (`max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages`,
+  `max_message_bytes`, `max_alloc_bytes`) is the lower of the snapshot's and the restorer's; and
+  its priority is clamped as a `spawn`ed child's is. It must have run at the restorer's chroot,
+  and a channel it waits on must be one the restorer could wait on: otherwise the restore is a
+  `PermissionError` (`reason` `"scope"`, `"channel"`), and nothing starts. Its pid is new, and pids
+  held in its values are not changed.
 - A sandboxed program sees only its scope's processes in its own execution group, and has at most 64
-  live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
-  are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
-  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` is a
-  `PermissionError`, and `(has? "spawn-isolated")` is false.
+  live ones, restored ones included. Its `kill`, `pause`, `resume`, `set-priority`,
+  `get-priority` and `snapshot` of another's process are a `PermissionError`, and of a pid its
+  group does not have give false (nil for `get-priority` and `snapshot`), or a `PermissionError`
+  where the host knows the pid is another's. It may `snapshot` and `restore`, and `has?` says so.
+  Its `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 
@@ -6304,14 +6404,8 @@ or passed to `apply`, so it only warns; `requires:` is the authoritative list. A
 
 ## 12. Where libcvc 4.0.23 differs
 
-Each is a defect in libcvc, to be fixed in the code; a difference found later is listed here too,
-until it is fixed.
-
-- **Flags in `world:`** (§8.6). libcvc reads a flag in the block, other than `spawns: near:`, only
-  as `true`, `yes`, `on` or `1`, or `false`, `no`, `off` or `0`, in lower case: another spelling
-  §2.2 allows (`True`, `Y`, `n`) is an error, and the block is not taken.
-- **`vehicles: ~`** (§8.6). libcvc refuses a null `vehicles:` as a value of the wrong kind, and the
-  block is not taken.
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
