@@ -184,11 +184,17 @@ struct walk_correction {
 // both within `command` and `turn`, the robot's low-passed speed under `speed`, for `after`
 // seconds), it stops at the next calm moment in double support: both feet down, and the pelvis's
 // speed and spin over the last two control periods (the policy's steps chatter at 25 Hz, which the
-// pair cancels) under `calm_speed` and `calm_spin`. Then the controller stops running the policy
-// and eases the legs from its last targets to the stance they stopped in, each foot turned flat by
-// its ankle, over `ease` seconds, its gait clock paused, and the servos hold that stance. (The
-// stance, not the stand pose: a march leaves the feet a few cm off the pose, and servos aiming the
-// legs at it with the feet planted push the body over.) A command past `wake_command` or
+// pair cancels) under `calm_speed` and `calm_spin`. Then the controller stops running the policy,
+// its gait clock paused, and over `ease` seconds the legs go from the policy's push to the servos
+// holding the stance they stopped in, each foot turned flat by its ankle. (The stance, not the
+// stand pose: a march leaves the feet a few cm off the pose, and servos aiming the legs at it with
+// the feet planted push the body over.) The ease keeps each leg's torque continuous: its target is
+// the stance plus the policy's lead at the stop (its last target less the leg's angle) times
+// (1 - s) kp_policy / kp(s), with s the blend and kp(s) the gains easing from the policy's to
+// `kp`, so kp(s) times the leg's offset goes from the policy's torque to the stance's. (Blending
+// the targets themselves met the stand's gains, 15 times the policy's at the ankles, with most of
+// the policy's lead mid-ease: a jolt that pitched the body some 5 degrees, and at 35 kg the stance
+// it stopped in toppled in 3 of 8 stops.) A command past `wake_command` or
 // `wake_turn` (wider than the quiet band: hysteresis) wakes it, and so does a push that moves the
 // pelvis faster than `wake_speed` or turns it faster than `wake_spin` once it has stood `settle`
 // past the ease (the march's own sway, 2 to 3 rad/s of pelvis pitch, dies out first). Awake, the
@@ -273,7 +279,7 @@ private:
   std::int64_t _gait = 0;
   bool _standing = false;
   double _quiet = 0.0, _stood = 0.0;
-  g1_legs _from{}, _hold{}, _legs{};
+  g1_legs _lead{}, _hold{}, _legs{};
   vec3 _last_v, _last_w; // the pelvis's velocity (heading frame) and spin a period ago
 };
 

@@ -706,6 +706,11 @@ public:
   // maps its view into and the pointer from (docs/roadmap/ARIADNE_CANVAS.md 5.1). {w, h, sx, sy};
   // {0, 0, 1, 1} where there is none.
   virtual std::array<float, 4> main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
+  // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
+  // corner, below the menu bar, in a monospace font, over the main window and under every window
+  // and menu, taking no input. Default: nothing.
+  virtual void draw_frame_rate(const std::string &text) { (void)text; }
 
   // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
   // first frame and then only when the look changes (the theme, the variant, an override, the
@@ -920,6 +925,14 @@ public:
   // BeginDisabled()/EndDisabled().
   virtual void begin_disabled() {}
   virtual void end_disabled() {}
+
+  // Font scope (ARIADNE_SPEC.md 10.2 `font:`). The core wraps a widget whose `font:` sets anything,
+  // and its subtree, in begin_font()/end_font(), inside its disabled scope: the backend draws them
+  // in that font, each field the widget leaves unset kept from the scope around it (the UI font
+  // at the top). Balanced like the other begin/end pairs. NO-OP defaults: a terminal draws in its
+  // own font.
+  virtual void begin_font(const WidgetFont &) {}
+  virtual void end_font() {}
 
   // Attach a hover tooltip to the item JUST emitted (§4 read-lane `tooltip`). Called
   // immediately after a widget's primitive. Non-pure NO-OP default so a backend with no

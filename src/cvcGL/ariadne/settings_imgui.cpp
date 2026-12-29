@@ -39,6 +39,8 @@
 #include <vector>
 
 #ifdef CVC_ENABLE_IMGUI
+#include "imgui_tooltip.h" // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #endif
 
@@ -92,11 +94,10 @@ bool input_string(const char *id, const char *hint, std::string &buf, ImGuiInput
 void tooltip(const std::string &text) {
   if (text.empty() || !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     return;
-  ImGui::BeginTooltip();
-  ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
-  ImGui::TextUnformatted(text.c_str());
-  ImGui::PopTextWrapPos();
-  ImGui::EndTooltip();
+  if (fit_tip::begin(ImGui::GetFontSize() * 28.0f)) { // 28 em, or the viewport's width if less
+    ImGui::TextUnformatted(text.c_str());
+    fit_tip::end();
+  }
 }
 
 void last_rect(float r[4]) {
@@ -130,8 +131,8 @@ ariadne::SettingsEdit ImGuiBackend::settings(const char *label, const char *id,
       out.search = buf;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Show the keys with each word in their path or description\n(any case; "
-                        "-word leaves out the keys that have it)");
+      fit_tip::showf("Show the keys with each word in their path or description\n(any case; "
+                     "-word leaves out the keys that have it)");
   }
 
   // Window-local x: where the rows start, the editors' column, and the right edge, kept a whole
@@ -179,9 +180,9 @@ ariadne::SettingsEdit ImGuiBackend::settings(const char *label, const char *id,
         if (ImGui::SmallButton("reset all"))
           out.reset = at;
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("%d %s under %s back to %s default", n.resettable,
-                            n.resettable == 1 ? "key" : "keys", n.id.c_str(),
-                            n.resettable == 1 ? "its" : "their");
+          fit_tip::showf("%d %s under %s back to %s default", n.resettable,
+                         n.resettable == 1 ? "key" : "keys", n.id.c_str(),
+                         n.resettable == 1 ? "its" : "their");
         ImGui::PopID();
       }
       if (!shown)
@@ -278,7 +279,7 @@ ariadne::SettingsEdit ImGuiBackend::settings(const char *label, const char *id,
         out.reset = at;
       last_rect(reset);
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("back to %s", n.def.empty() ? "(empty)" : n.def.c_str());
+        fit_tip::showf("back to %s", n.def.empty() ? "(empty)" : n.def.c_str());
     }
     ImGui::PopID();
     settings_row_drawn(n, editor, reset);
