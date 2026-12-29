@@ -616,8 +616,10 @@ struct PicHeat : HeatBackend {
   std::vector<Drawn> canvases;
   CanvasEvent pointer;
   bool terminal = false; // lay it out on whole cells, as a terminal
-  std::map<UiRole, CanvasColor> themed; // the roles a look gives, else the base's answer
-  float letter_em = 0.6f; // a letter's width: another font's differ where its digits do not
+  // The roles a look gives (else the base's answer), and a letter's width: another font's may
+  // differ where its digits do not.
+  std::map<UiRole, CanvasColor> themed;
+  float letter_em = 0.6f;
 
   PicHeat() { use_default = true; }
   Capabilities capabilities() const override {
