@@ -3449,82 +3449,6 @@ bool one_color(const YAML::Node &c, ItemColor &fixed, std::string &src) {
 constexpr const char *kColorForms =
     "[r, g, b], \"#rrggbb\", c0..c7, { bind: <key> } or an expression";
 
-// §5.26 a text's, radio's, button's or menu item's `color:`. On a radio it may also be a list, one
-// colour per option: [c0, c1, ...] or "c0;c1;...".
-void parse_item_color(Ctx &ctx, const YAML::Node &c, Widget &w) {
-  ItemColor fixed;
-  if (one_color(c, fixed, w.color_src)) {
-    w.has_text_color = fixed.set;
-    std::copy(fixed.rgb, fixed.rgb + 3, w.text_color);
-    return;
-  }
-  if (w.kind == Kind::Radio) {
-    std::vector<ItemColor> list;
-    bool ok = c.IsScalar() && parse_color_list(c.Scalar(), list);
-    if (c.IsSequence()) {
-      ok = true;
-      for (const YAML::Node &e : c) {
-        ItemColor ic;
-        std::string dynamic;
-        if (!one_color(e, ic, dynamic) || !dynamic.empty()) {
-          ok = false;
-          break;
-        }
-        list.push_back(ic);
-      }
-    }
-    if (ok) {
-      w.option_colors = std::move(list);
-      return;
-    }
-  }
-  ctx.warn("ari: '" + w.label + "' color: is " + kColorForms +
-           (w.kind == Kind::Radio ? ", or a list of colours, one per option" : "") +
-           " — drawn in the default colour");
-}
-
-void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
-  if (w.kind != Kind::Window && w.kind != Kind::Group && w.kind != Kind::Canvas) {
-    ctx.warn("ari: background: is for a window, overlay, group or canvas — ignored");
-    return;
-  }
-  Background &bg = w.background;
-  if (n.IsScalar()) {
-    bg.src = n.Scalar();
-    return;
-  }
-  if (n.IsSequence()) { // §5.26 `background: [r, g, b]`: a fill
-    bg.color.set = rgb_seq(n, bg.color.rgb);
-    if (!bg.color.set)
-      ctx.warn("ari: background: a list is a colour, [r, g, b] — ignored");
-    return;
-  }
-  if (!n.IsMap()) {
-    ctx.warn("ari: background: must be a map (src, color, fit, opacity, ...) or a URL — ignored");
-    return;
-  }
-  if (const YAML::Node c = n["color"]; c && !one_color(c, bg.color, bg.color_src))
-    ctx.warn(std::string("ari: background color: is ") + kColorForms + " — ignored");
-  bg.src = str(n, "src");
-  bg.bind = str(n, "bind");
-  bg.auth = str(n, "auth");
-  bg.status = str(n, "status");
-  if (has(n, "fit") && !media::parse_fit(str(n, "fit"), bg.fit))
-    ctx.warn("ari: background fit: '" + str(n, "fit") +
-             "' is not contain, cover or fill — using cover");
-  bg.opacity = static_cast<float>(std::clamp(num(n, "opacity", 1.0), 0.0, 1.0));
-  const std::string term = str(n, "terminal", "behind");
-  if (term == "banner")
-    bg.terminal = BackdropTerminal::Banner;
-  else if (term == "none")
-    bg.terminal = BackdropTerminal::Off;
-  else if (term != "behind")
-    ctx.warn("ari: background terminal: '" + term + "' is not behind, banner or none");
-  bg.banner_rows = std::clamp(static_cast<int>(num(n, "banner_rows", 6.0)), 1, 60);
-  if (!bg.any())
-    ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
-}
-
 // §10.2 one of a tooltip's sizes: px (a number, 0 or more), or "N%" of the screen (0 to 100).
 bool tooltip_extent(const YAML::Node &v, TooltipExtent &out) {
   if (!v || !v.IsScalar())
@@ -3654,6 +3578,145 @@ void parse_tooltip(Ctx &ctx, const YAML::Node &t, Widget &w) {
   }
 }
 
+// §5.26 a text's, radio's, button's or menu item's `color:`. On a radio it may also be a list, one
+// colour per option: [c0, c1, ...] or "c0;c1;...".
+void parse_item_color(Ctx &ctx, const YAML::Node &c, Widget &w) {
+  ItemColor fixed;
+  if (one_color(c, fixed, w.color_src)) {
+    w.has_text_color = fixed.set;
+    std::copy(fixed.rgb, fixed.rgb + 3, w.text_color);
+    return;
+  }
+  if (w.kind == Kind::Radio) {
+    std::vector<ItemColor> list;
+    bool ok = c.IsScalar() && parse_color_list(c.Scalar(), list);
+    if (c.IsSequence()) {
+      ok = true;
+      for (const YAML::Node &e : c) {
+        ItemColor ic;
+        std::string dynamic;
+        if (!one_color(e, ic, dynamic) || !dynamic.empty()) {
+          ok = false;
+          break;
+        }
+        list.push_back(ic);
+      }
+    }
+    if (ok) {
+      w.option_colors = std::move(list);
+      return;
+    }
+  }
+  ctx.warn("ari: '" + w.label + "' color: is " + kColorForms +
+           (w.kind == Kind::Radio ? ", or a list of colours, one per option" : "") +
+           " — drawn in the default colour");
+}
+
+void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
+  if (w.kind != Kind::Window && w.kind != Kind::Group && w.kind != Kind::Canvas) {
+    ctx.warn("ari: background: is for a window, overlay, group or canvas — ignored");
+    return;
+  }
+  Background &bg = w.background;
+  if (n.IsScalar()) {
+    bg.src = n.Scalar();
+    return;
+  }
+  if (n.IsSequence()) { // §5.26 `background: [r, g, b]`: a fill
+    bg.color.set = rgb_seq(n, bg.color.rgb);
+    if (!bg.color.set)
+      ctx.warn("ari: background: a list is a colour, [r, g, b] — ignored");
+    return;
+  }
+  if (!n.IsMap()) {
+    ctx.warn("ari: background: must be a map (src, color, fit, opacity, ...) or a URL — ignored");
+    return;
+  }
+  if (const YAML::Node c = n["color"]; c && !one_color(c, bg.color, bg.color_src))
+    ctx.warn(std::string("ari: background color: is ") + kColorForms + " — ignored");
+  bg.src = str(n, "src");
+  bg.bind = str(n, "bind");
+  bg.auth = str(n, "auth");
+  bg.status = str(n, "status");
+  if (has(n, "fit") && !media::parse_fit(str(n, "fit"), bg.fit))
+    ctx.warn("ari: background fit: '" + str(n, "fit") +
+             "' is not contain, cover or fill — using cover");
+  bg.opacity = static_cast<float>(std::clamp(num(n, "opacity", 1.0), 0.0, 1.0));
+  const std::string term = str(n, "terminal", "behind");
+  if (term == "banner")
+    bg.terminal = BackdropTerminal::Banner;
+  else if (term == "none")
+    bg.terminal = BackdropTerminal::Off;
+  else if (term != "behind")
+    ctx.warn("ari: background terminal: '" + term + "' is not behind, banner or none");
+  bg.banner_rows = std::clamp(static_cast<int>(num(n, "banner_rows", 6.0)), 1, 60);
+  if (!bg.any())
+    ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
+}
+
+// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style. A
+// value that is not one warns and is left unset, so the widget keeps the font around it.
+void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
+  WidgetFont &f = w.font;
+  if (n.IsScalar()) {
+    double size = 0.0;
+    if (n.Scalar().empty() || number_into(n, size))
+      ctx.warn("ari: font: '" + n.Scalar() +
+               "' is not a family's name (a size is {size: N}) — ignored");
+    else
+      f.family = n.Scalar();
+    return;
+  }
+  if (!n.IsMap()) {
+    ctx.warn("ari: font: must be a family's name or a map (family, size, weight, style) — ignored");
+    return;
+  }
+  for (const auto &kv : n) {
+    const std::string k = kv.first.Scalar();
+    const YAML::Node v = kv.second;
+    const std::string s = v.IsScalar() ? v.Scalar() : std::string();
+    double x = 0.0;
+    if (k == "family") {
+      if (s.empty() || number_into(v, x))
+        ctx.warn("ari: font family: is a family's name (ui, mono or an installed one) — ignored");
+      else
+        f.family = s;
+    } else if (k == "size") {
+      if (!s.empty() && s.back() == '%') {
+        const YAML::Node pct(s.substr(0, s.size() - 1));
+        if (number_into(pct, x) && x > 0.0)
+          f.size = Extent{Unit::Percent, static_cast<float>(x)};
+        else
+          ctx.warn("ari: font size: '" + s + "' is not a percent above 0 — ignored");
+      } else if (number_into(v, x) && x > 0.0) {
+        f.size = Extent{Unit::Px, static_cast<float>(x)};
+      } else {
+        ctx.warn("ari: font size: '" + s + "' is not px above 0 or a percent — ignored");
+      }
+    } else if (k == "weight") {
+      if (s == "normal" || s == "regular")
+        f.weight = 400;
+      else if (s == "bold")
+        f.weight = 700;
+      else if (number_into(v, x) && x >= 100.0 && x <= 900.0)
+        f.weight = static_cast<int>(x);
+      else
+        ctx.warn("ari: font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
+    } else if (k == "style") {
+      if (s == "normal")
+        f.italic = 0;
+      else if (s == "italic")
+        f.italic = 1;
+      else
+        ctx.warn("ari: font style: '" + s + "' is not normal or italic — ignored");
+    } else {
+      ctx.warn("ari: font: has no key '" + k + "' (family, size, weight, style) — ignored");
+    }
+  }
+  if (n.size() == 0)
+    ctx.warn("ari: font: {} sets nothing — ignored");
+}
+
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
 // phone (maximized only where the view is a phone's).
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label) {
@@ -3699,6 +3762,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   // A custom type's background: is one of its props, its handler's to read (ARIADNE_SPEC.md 10.4).
   if (has(n, "background") && w.kind != Kind::Custom)
     parse_background(ctx, n["background"], w);
+  // Its font: too; on any other widget the font it and its subtree are drawn in (10.2).
+  if (has(n, "font") && w.kind != Kind::Custom)
+    parse_font(ctx, n["font"], w);
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
   if (has(n, "color") && (w.kind == Kind::Text || w.kind == Kind::Radio || w.kind == Kind::Button ||
