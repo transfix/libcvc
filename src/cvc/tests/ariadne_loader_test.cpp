@@ -8030,6 +8030,85 @@ TEST(AriadneChannels, LintDefaultsStrict) {
   EXPECT_FALSE(r.lint.quiet);
 }
 
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): a channel's capacity: and full: policy.
+TEST(AriadneChannels, CapacityAndFullParse) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - plain
+  - channel: jobs
+    capacity: 256
+    full: wait
+  - channel: blobs
+    capacity: 64KiB
+    full: refuse
+  - channel: log
+    full: drop
+  - channel: tiny
+    capacity: 12B
+  - channel: big
+    capacity: 2 MiB
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("channels:"), std::string::npos) << w;
+  ASSERT_EQ(r.channels.size(), 6u);
+  EXPECT_FALSE(r.channels[0].has_flow());
+  EXPECT_TRUE(r.channels[1].has_flow());
+  EXPECT_EQ(r.channels[1].capacity, 256u);
+  EXPECT_FALSE(r.channels[1].capacity_bytes);
+  EXPECT_EQ(r.channels[1].full, "wait");
+  EXPECT_EQ(r.channels[2].capacity, 64u * 1024u);
+  EXPECT_TRUE(r.channels[2].capacity_bytes);
+  EXPECT_EQ(r.channels[2].full, "refuse");
+  EXPECT_TRUE(r.channels[3].has_flow()); // full: alone declares a policy, capacity the default
+  EXPECT_EQ(r.channels[3].capacity, 0u);
+  EXPECT_EQ(r.channels[3].full, "drop");
+  EXPECT_EQ(r.channels[4].capacity, 12u);
+  EXPECT_TRUE(r.channels[4].capacity_bytes);
+  EXPECT_EQ(r.channels[4].full, "");
+  EXPECT_EQ(r.channels[5].capacity, 2u * 1024u * 1024u);
+  EXPECT_TRUE(r.channels[5].capacity_bytes);
+}
+
+// D6a (a default Joe can override): a bad capacity: or full: leaves out the entry's whole policy,
+// its good half too; the channel is still declared, with none.
+TEST(AriadneChannels, ABadCapacityOrFullWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - channel: zero
+    capacity: 0
+  - channel: words
+    capacity: lots
+  - channel: huge
+    capacity: 2097152
+  - channel: block
+    full: block
+  - channel: half
+    capacity: 8
+    full: sometimes
+  - channel: other_half
+    capacity: none
+    full: refuse
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.channels.size(), 6u); // each channel is still declared
+  for (const auto &c : r.channels) {
+    EXPECT_FALSE(c.has_flow()) << c.name;
+    EXPECT_EQ(c.capacity, 0u) << c.name << ": a good half stood";
+    EXPECT_EQ(c.full, "") << c.name << ": a good half stood";
+  }
+  EXPECT_TRUE(has_warning(r, "'zero'")) << "capacity 0";
+  EXPECT_TRUE(has_warning(r, "'words'"));
+  EXPECT_TRUE(has_warning(r, "'huge'"));
+  EXPECT_TRUE(has_warning(r, "'block'"));
+  EXPECT_TRUE(has_warning(r, "'half'"));
+  EXPECT_TRUE(has_warning(r, "'other_half'"));
+}
+
 TEST(AriadneChannels, MountGrantLowersToLinkHole) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("ch_panel.ari", "root: [ { text: hi } ]\n");
@@ -8091,6 +8170,24 @@ windows:
 )");
   EXPECT_FALSE(r.ok); // strict (default): the undeclared "other.chan" fails the load
   EXPECT_NE(r.error.find("other.chan"), std::string::npos);
+}
+
+// IO-1: msg-close and msg-stats name a channel too.
+TEST(AriadneChannelLint, MsgCloseAndMsgStatsAreChecked) {
+  SKIP_WITHOUT_YAML();
+  for (const char *verb : {"msg-close", "msg-stats"}) {
+    LoadResult r = fresh_load(std::string(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '()") + verb + R"( "closing.chan")'
+)");
+    EXPECT_FALSE(r.ok) << verb;
+    EXPECT_NE(r.error.find("closing.chan"), std::string::npos) << verb << ": " << r.error;
+  }
 }
 
 TEST(AriadneChannelLint, SeesChannelsNestedAnyDepth) {
@@ -9823,7 +9920,7 @@ root:
   ASSERT_NE(m, nullptr);
   ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
   EXPECT_EQ(m->mounts->opening->open, "catalog");
-  EXPECT_TRUE(m->mounts->processes->own);
+  EXPECT_EQ(m->mounts->processes->own, ProcessesSpec::Own::on);
   const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
 root:
   - mounts: apps
@@ -10481,6 +10578,58 @@ windows:
   ASSERT_FALSE(lisp.ok);
   EXPECT_NE(lisp.error.find("<string>:2:6: dsl: is sexp or clew, not 'lisp'"), std::string::npos)
       << lisp.error;
+}
+
+// docs/CLEW.md: under dsl: clew the handlers and predicates of the widgets and key bindings are
+// clew too (kClewHandlerFields), a bare host name stays that name, and a data block (state:) and a
+// widget's other fields are read as written.
+TEST(AriadneLoader, ADslClewDocumentReadsItsHandlersAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+state:
+  flags:
+    on: a b c
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: state-set "n" (+ 1 2)
+        visible_when: '@ui.shown'
+      - button: Quit
+        on: quit
+      - text: plain
+        enabled_when: = (state-get "mode") "edit"
+keys:
+  save: { label: Save, key: Ctrl+S, on: state-set "saved" 1 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const Widget *go = find(r.root, Kind::Button, "Go");
+  const Widget *quit = find(r.root, Kind::Button, "Quit");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(go, nullptr);
+  ASSERT_NE(quit, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(go->on, "(state-set \"n\" (+ 1 2))");
+  EXPECT_EQ(go->visible_when, "@ui.shown");
+  EXPECT_EQ(quit->on, "quit") << "a bare name a host handles";
+  EXPECT_EQ(plain->enabled_when, "(= (state-get \"mode\") \"edit\")");
+  ASSERT_EQ(r.keys.size(), 1u);
+  EXPECT_EQ(r.keys[0].on, "(state-set \"saved\" 1)");
+  const StateSeeds want{{"flags.on", "a b c"}};
+  EXPECT_EQ(r.state_seeds, want) << "state: is data, not a handler";
+
+  // Under dsl: sexp (the default) the same texts are read as written.
+  const LoadResult plain_doc =
+      fresh_load("windows:\n  - window: W\n    children:\n      - button: Go\n"
+                 "        on: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain_doc.ok) << plain_doc.error;
+  const Widget *go2 = find(plain_doc.root, Kind::Button, "Go");
+  ASSERT_NE(go2, nullptr);
+  EXPECT_EQ(go2->on, "(state-set \"n\" 1)");
 }
 
 // A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a

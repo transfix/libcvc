@@ -12,6 +12,8 @@ add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 # UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
 add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2).
+add_executable(ariadne_appearance_test ariadne_appearance_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 # ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
@@ -29,6 +31,10 @@ else()
   set_source_files_properties(ariadne_scene_world_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 add_executable(ariadne_scene_quality_test ariadne_scene_quality_test.cpp)
+# The camera rig (camera_rig.h) and pose binding (physics/pose_binding.h) cvcGL shares with a
+# renderer of its own.
+add_executable(ariadne_camera_rig_test ariadne_camera_rig_test.cpp)
+add_executable(physics_pose_binding_test physics_pose_binding_test.cpp)
 # A document's swarm of navigating vehicles, run headless (scene_swarm.h).
 add_executable(ariadne_scene_swarm_test ariadne_scene_swarm_test.cpp)
 add_executable(ariadne_server_document_test ariadne_server_document_test.cpp)
@@ -225,7 +231,10 @@ add_executable(state_exec_priority_test state_exec_priority_test.cpp)
 # (state_exec_locks_model_test.cpp), one executable with two authors (locks plan L1.2, L1.3).
 add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
                                            state_exec_lock_table_test.cpp)
-add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp)
+# The intrinsics, and the snapshot verbs (state_exec_snapshot_verbs_test.cpp).
+add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
+                                          state_exec_snapshot_verbs_test.cpp)
+add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -590,6 +599,7 @@ set(TEST_TARGETS
   ariadne_loader_test
   ariadne_schema_test
   ariadne_ui_theme_test
+  ariadne_appearance_test
   ariadne_doc_coverage_test
   ariadne_fmt_test
   ariadne_doc_fetch_test
@@ -597,6 +607,8 @@ set(TEST_TARGETS
   ariadne_runtime_test
   ariadne_scene_world_test
   ariadne_scene_quality_test
+  ariadne_camera_rig_test
+  physics_pose_binding_test
   ariadne_scene_swarm_test
   ariadne_server_document_test
   ariadne_bind_test
@@ -926,6 +938,7 @@ list(APPEND TEST_TARGETS
   state_exec_locks_model_test
   state_exec_priority_test
   state_exec_intrinsics_test
+  state_exec_channel_flow_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -1107,6 +1120,14 @@ target_link_libraries(ariadne_ui_theme_test
 )
 target_compile_definitions(ariadne_ui_theme_test
   PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(ariadne_appearance_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_appearance_test
+  PRIVATE CVC_APPEARANCE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -1130,6 +1151,20 @@ target_link_libraries(ariadne_runtime_test
 )
 
 target_link_libraries(ariadne_scene_world_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_camera_rig_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(physics_pose_binding_test
   PRIVATE
     cvc
     GTest::gtest
@@ -2811,6 +2846,13 @@ target_link_libraries(state_exec_intrinsics_test
     GTest::gtest_main
 )
 
+target_link_libraries(state_exec_channel_flow_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
     cvc
@@ -3637,6 +3679,7 @@ target_compile_features(state_exec_locks_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_locks_model_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -3870,6 +3913,30 @@ function(cvc_discover_tests target)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS ${target})
 endfunction()
 
+# docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a: OS programs run to completion (cvc/core/process.h,
+# cvc/core/proc_policy.h). The test runs proc_echo, built beside it, instead of cat or sh, so it runs
+# the same on every platform; proc_echo needs nothing but the C library at run time, since the
+# programs it is run as get a clean environment (no LD_LIBRARY_PATH).
+if(NOT EMSCRIPTEN)
+  add_executable(proc_echo proc_echo.cpp)
+  target_compile_features(proc_echo PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+    target_link_options(proc_echo PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+  if(WIN32)
+    target_link_libraries(proc_echo PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  add_executable(ariadne_proc_test ariadne_proc_test.cpp)
+  target_link_libraries(ariadne_proc_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(ariadne_proc_test PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  target_compile_features(ariadne_proc_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_test)
+  cvc_discover_tests(ariadne_proc_test)
+endif()
+
 cvc_discover_tests(app_test)
 foreach(_cvc_port_test IN LISTS CVC_PORT_TESTS)
   if(_cvc_port_test STREQUAL "segmentation_intrinsics_test" OR
@@ -3889,6 +3956,7 @@ cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_ui_theme_test)
+cvc_discover_tests(ariadne_appearance_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
@@ -3899,6 +3967,8 @@ cvc_discover_tests(ariadne_runtime_test)
 # the scene's wind runs as long: 900 s each, as the segmentation action test has.
 cvc_discover_tests(ariadne_scene_world_test PROPERTIES TIMEOUT 900)
 cvc_discover_tests(ariadne_scene_quality_test)
+cvc_discover_tests(ariadne_camera_rig_test)
+cvc_discover_tests(physics_pose_binding_test)
 cvc_discover_tests(ariadne_scene_swarm_test)
 cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)
@@ -3908,6 +3978,11 @@ cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_canvas_test)
+# The terminals' canvas cases again under NO_COLOR (FTXUI then has no colours, read once): a
+# headless draw sets its palette for its own walk, and a press's walk must build what it drew.
+add_test(NAME ariadne_canvas_test_no_color
+         COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
+set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")
 cvc_discover_tests(ariadne_canvas_geometry_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
@@ -4369,6 +4444,7 @@ cvc_discover_tests(state_exec_locks_test)
 cvc_discover_tests(state_exec_locks_model_test)
 cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
+cvc_discover_tests(state_exec_channel_flow_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)
@@ -4638,6 +4714,9 @@ set(TEST_TARGETS_INTENTIONALLY_EXCLUDED
   # test guests runs (cvc_ariadne_wasm_transform), not a test. The tests whose guests it meters
   # depend on it, so `check` builds it anyway.
   ari_wasm_meter
+  # The program ariadne_proc_test runs (proc_echo.cpp), not a test. ariadne_proc_test depends on
+  # it, so `check` builds it anyway.
+  proc_echo
 )
 
 get_property(_cvc_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

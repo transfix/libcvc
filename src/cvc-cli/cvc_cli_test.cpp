@@ -2311,6 +2311,34 @@ TEST_F(CvcCliTest, ExecWaitsForASleepingSender) {
   EXPECT_EQ(std::string::npos, r.output.find("cvc exec:")) << r.output;
 }
 
+// A script moves a busy child mid-run with snapshot and restore, and the moved child ends as one
+// left alone does: the same sum, after the same number of steps. Spawned children have the
+// intrinsics (msg-send) and share no scope with each other, so the second child can be taken.
+TEST_F(CvcCliTest, ExecMovesAProcessAndItEndsAsAnUnmovedOne) {
+  const std::string file = path("move.sx");
+  {
+    std::ofstream f(file);
+    f << R"S((set busy "(begin (set n 0) (set i 0)
+             (while (< i 300) (begin (set i (+ i 1)) (set n (+ n i))))
+             (msg-send \"sums\" (str n))
+             (msg-send \"steps\" (str (get-attr (inspect (self-pid)) \"steps\"))))")
+(spawn busy)
+(set alone (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(set c (spawn busy))
+(sleep 0)
+(set moved (restore (snapshot c #t)))
+(set after (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(list (nth after 0) (if (= alone after) "as unmoved" "not as unmoved")
+      (get-attr (inspect c) "exit_error"))
+)S";
+  }
+  auto r = cvc("exec -f " + file);
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("(\"45150\" \"as unmoved\" \"moved\")")) << r.output;
+  // The child the move ended is not reported: it was taken, not killed.
+  EXPECT_EQ(std::string::npos, r.output.find("cvc exec:")) << r.output;
+}
+
 // A script reads and writes this app's state tree, with @path and the state intrinsics, from an
 // expression or a file, in either dialect. (It once had no state functions at all.)
 TEST_F(CvcCliTest, ExecReadsAndWritesTheStateTree) {

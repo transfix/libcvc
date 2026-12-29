@@ -311,6 +311,11 @@ std::size_t apply_pose_snapshot(holon &h, pose_stream_decoder &decoder,
 // thread: room_lane_session::set_on_pose_samples), at the snapshot's SERVER_TICK.
 std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples,
                                std::uint64_t server_tick, entity_playout *entities = nullptr);
+// The entities alone, for a host with no room holon (a relay_session that watches the room's
+// entities, room_watch): SNAP's entity samples to ENTITIES, as above (a gone one forgotten), and
+// every other pid skipped. Returns the entity samples applied; 0 for a snapshot out of step.
+std::size_t apply_pose_snapshot(entity_playout &entities, pose_stream_decoder &decoder,
+                                const cvc::pose_snapshot &snap);
 
 // CLIENT: the room's entities (room_entities.h; ARIADNE_WORLDS.md WD3), played out from the pose
 // stream by a holon of their own: a client holon without physics, so each entity is shown as a

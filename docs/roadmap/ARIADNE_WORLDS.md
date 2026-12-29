@@ -1171,6 +1171,28 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `WorldVehicles::set_movers`, which a holon running the world fills with its avatars before
   each step; a car on `nav@1` swings 3.1 m past a person standing in its lane and drives on,
   where without avoiding it carries them 34 m down the road (`AriadneOneWorld`).
+- **Who is sent the entities' poses.** Every participant of the room (the roster) is a viewer of
+  the pose stream (`room_pose_relay`), sent the entities in its area of interest (section 18.7).
+  **Built (2026-12-25): watchers.** A host that only draws the room's vehicles, a `relay:`
+  document's with `entities: true` (ARIADNE.md section 9.8.3), is a viewer without being a
+  participant: its session writes its own `conf.rooms.<room>.participants.<pid>.watch.entities`
+  = "1" (`room_watch`) and never `presence`, so the roster never lists it and the server holon
+  never spawns it. arisrv lists the room's watchers (`room_watchers`, each only while a link
+  holds its pid) in its ~1 s link pass and hands them to `room_pose_relay::set_watchers`; a
+  watcher is sent the entities alone, no participant, on its connection (never a pose lane). A
+  connection that closes is forgotten at once (`room_pose_relay::forget`), so one back on its pid
+  starts with a keyframe; `room_departures` keeps a connected watcher's node, which holds its
+  leaf, and removes it after the grace once its connection has gone. The client writes the leaf
+  again on every join. `relay_session` plays the entities out (`entity_playout`, fed by the
+  entity-only `apply_pose_snapshot`) and arigl draws them with `room_view::update_entities`
+  (`relay_entities_view`). Tests: `RoomEntities.AWatcherIsSentEveryEntityAndNoParticipant`,
+  `RoomEntities.AWatcherAloneIsSent`, `RoomEntities.AWatcherNoLongerListedIsForgotten`,
+  `RoomEntities.AParticipantThatWatchesGetsOneStream`,
+  `HolonSyncTest.TheEntitiesAloneArePlayedOutFromTheStream`,
+  `HolonSyncTest.AWatcherIsListedApartFromTheRoster`,
+  `RoomRelayLoopbackTest.ARelaySessionWatchingPlaysOutTheServerWorldsVehicles`, and the ctests
+  `arisrv_vehicles_watch_arigl_grpc` and `_ws`. Not yet: following a vehicle by its callsign
+  from a viewport, and tags on the vehicles' nodes for a viewport's `show:` and `override:`.
 
 ### 18.5 Clients: the same world, predicted where it is yours
 
@@ -1712,6 +1734,10 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
   Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
   many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
+  A watcher (section 18.4: a host that draws the room's vehicles without being in the room)
+  stands nowhere, so it has no area of interest and no distance tiers: it is sent every entity
+  at `entity_interval_ticks`, keyframed every `keyframe_ticks`, and costs the relay a viewer's
+  encoding of the whole table. arisrv has no cap on watchers yet.
 
 ### 18.8 World contents: a generated world is a bundle
 
@@ -2913,7 +2939,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
     robots on it, and a start off the terrain's extent is held to it.
   - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
-    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
+    model with its battery, 35 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
     robot is at each drive. What touched it in the last step (the world's contact events, which
     a world reporting none reports from its first robot on) changed its velocity; that change,
     less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
@@ -2928,7 +2954,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
   - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
     MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
-    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 345 W walking at
     0.8 m/s. Its battery (the reserve) pays the draw, and refills from the room's shared reserve
     as a person's does (section 18.13): the draw comes off both. A robot whose battery runs out
     stands. The controller's `charge: 0` only shows the draw.

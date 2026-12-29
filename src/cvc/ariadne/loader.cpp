@@ -18,10 +18,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
+#include <cvc/ariadne/appearance.h> // appearance: (ARIADNE_THEMES.md 4.1)
+#include <cvc/ariadne/ariadne.h>    // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
-#include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
+#include <cvc/ariadne/fmt.h> // kClewProgramBlocks, for_each_clew_handler: what dsl: clew makes clew
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -35,6 +36,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
 #include <cvc/state/state_exec/types.h>
@@ -119,7 +121,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl",          "theme"};
+    "saved",        "app_menus", "dsl",          "theme",         "appearance"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -2241,6 +2243,130 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
   return spec;
 }
 
+// docs/roadmap/ARIADNE_THEMES.md 4.1 `appearance:` on the outermost document: `bind:`, the state
+// subtree its leaves are read from, and the literal fields, as leaves (appearance.h), the defaults
+// for leaves the subtree does not hold. A literal `theme:` may name a theme document by URI,
+// relative to this document or cvc://, never http(s) (Q16).
+CVC_ARI_NOINLINE std::shared_ptr<const AppearanceSpec> parse_appearance(Ctx &ctx,
+                                                                        const YAML::Node &n) {
+  auto spec = std::make_shared<AppearanceSpec>();
+  spec->base = ctx.base_dir;
+  if (!n.IsMap()) {
+    ctx.warn("ari: appearance: must be a map (theme:, mode:, terminal:, scale:, colors:, "
+             "metrics:, fonts:, bind:) — ignored");
+    return spec;
+  }
+  const auto ext = [](const std::string &k) { return k.rfind("x-", 0) == 0; }; // ignored
+  const auto key_of = [](const YAML::Node &k) { return k.IsScalar() ? k.Scalar() : std::string(); };
+  // A value as a leaf's text: a scalar, or [x, y] as "x,y".
+  const auto text_of = [](const YAML::Node &v) -> std::string {
+    if (v.IsScalar())
+      return v.Scalar();
+    if (v.IsSequence() && v.size() == 2 && v[0].IsScalar() && v[1].IsScalar())
+      return v[0].Scalar() + "," + v[1].Scalar();
+    return std::string();
+  };
+  const auto put = [&](const std::string &leaf, const YAML::Node &v) {
+    const std::string t = text_of(v);
+    if (t.empty())
+      ctx.warn("ari: appearance: " + leaf + " must be a value — ignored");
+    else
+      spec->defaults.emplace_back(leaf, t);
+  };
+  for (const auto &kv : n) {
+    const std::string key = key_of(kv.first);
+    const YAML::Node v = kv.second;
+    if (ext(key))
+      continue;
+    if (key == "bind") {
+      spec->bind = v.IsScalar() ? v.Scalar() : std::string();
+      if (spec->bind.empty() || spec->bind.front() == '(') {
+        ctx.warn("ari: appearance: bind: needs a state key (bind: shell.settings.appearance)");
+        spec->bind.clear();
+      }
+    } else if (key == "theme") {
+      const std::string t = v.IsScalar() ? v.Scalar() : std::string();
+      const std::string scheme =
+          t.find("://") == std::string::npos ? std::string() : t.substr(0, t.find("://"));
+      if (scheme == "http" || scheme == "https")
+        ctx.warn("ari: appearance: theme: " + t +
+                 " is refused: a theme is read from a file or cvc://, never the network "
+                 "(ARIADNE_THEMES.md Q16)");
+      else
+        put(key, v);
+    } else if (key == "mode" || key == "terminal" || key == "scale") {
+      put(key, v);
+    } else if (key == "colors") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: colors: must be a map of roles — ignored");
+        continue;
+      }
+      for (const auto &c : v) {
+        const std::string role = key_of(c.first);
+        if (ext(role))
+          continue;
+        if (ui_role_from_name(role))
+          put("colors." + role, c.second);
+        else
+          ctx.warn("ari: appearance: colors: has no role '" + role + "' — ignored");
+      }
+    } else if (key == "metrics") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: metrics: must be a map — ignored");
+        continue;
+      }
+      const std::vector<std::string> names = ui_metric_names();
+      for (const auto &m : v) {
+        const std::string name = key_of(m.first);
+        if (ext(name))
+          continue;
+        if (std::find(names.begin(), names.end(), name) != names.end())
+          put("metrics." + name, m.second);
+        else
+          ctx.warn("ari: appearance: metrics: has no metric '" + name + "' — ignored");
+      }
+    } else if (key == "fonts") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: fonts: is { ui, mono } — ignored");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string role = key_of(f.first);
+        if (ext(role))
+          continue;
+        if ((role != "ui" && role != "mono") || !f.second.IsMap()) {
+          ctx.warn("ari: appearance: fonts: " + role +
+                   " is not ui: or mono: { family, size, weight, file } — ignored");
+          continue;
+        }
+        for (const auto &fk : f.second) {
+          const std::string k = key_of(fk.first);
+          if (k == "family" || k == "size" || k == "weight" || k == "file")
+            put("fonts." + role + "." + k, fk.second);
+          else if (!ext(k))
+            ctx.warn("ari: appearance: fonts: " + role + ": has no key '" + k + "' — ignored");
+        }
+      }
+    } else {
+      ctx.warn("ari: appearance: has no key '" + key + "' — ignored");
+    }
+  }
+  // The literal fields must make sense on their own: a bad one warns once, here.
+  std::vector<std::string> warns;
+  (void)appearance_from_leaves(
+      nullptr,
+      [&](std::string_view leaf) {
+        for (const auto &[k, t] : spec->defaults)
+          if (k == leaf)
+            return t;
+        return std::string();
+      },
+      &warns);
+  for (std::string &w : warns)
+    ctx.warn("ari: " + w);
+  return spec;
+}
+
 // docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
 // pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
 // (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
@@ -3716,8 +3842,10 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewProgramBlocks; each test of tests:). A !clew on a map or a list warns and is
-// ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
+// program blocks (kClewProgramBlocks; each test of tests:) and of its widgets', menus', keys' and
+// scene nodes' handlers and predicates (for_each_clew_handler). A !clew on a map or a list warns
+// and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor
+// clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
   const auto at = [&file](const YAML::Mark &m) {
@@ -3797,7 +3925,15 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
         return false;
     }
   }
-  return true;
+  bool ok = true;
+  for_each_clew_handler(root, [&](YAML::Node t) {
+    if (!ok || t.Tag() == "!clew") // a text tagged !clew was read above
+      return;
+    if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
+      return;
+    ok = read_clew_field(ctx, t, file, error);
+  });
+  return ok;
 }
 
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse
@@ -4903,6 +5039,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
+  // ARIADNE_THEMES.md 4.1 (Q11) so is the look: the shell's, never a module's.
+  if (frag.IsMap() && frag["appearance"])
+    ctx.warn("ari: load '" + uri +
+             "': the fragment's appearance: is ignored — the look is the outermost document's");
   // 4.13 (SH16) what is kept across runs is the outermost document's to say, and its
   // applications': a mounts: entry's saved: keys are kept with its record, under its principal
   // and its document (transfix/libcvc#2030). A load: module's keys are its document's.
@@ -5134,13 +5274,15 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     }
     spec->opening = std::move(o);
   }
-  // processes: { bind: <key>, own: bool, max: int } (ARIADNE_SHELL_SH17.md 4.2, SH17a): whether a
-  // top-level document from a file or the network runs in a process of its own, and how many may.
+  // processes: { bind: <key>, own: bool | confined, refuse_unconfined: bool, max: int }
+  // (ARIADNE_SHELL_SH17.md 4.2, SH17a; SH17e-6): whether a top-level document from a file or the
+  // network runs in a process of its own, whether one that would run not isolated is refused, and
+  // how many may.
   if (const YAML::Node pr = n["processes"]) {
     auto p = std::make_shared<ProcessesSpec>();
     if (!pr.IsMap()) {
-      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, max }) — documents run in "
-               "this process");
+      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, refuse_unconfined, max }) — "
+               "documents run in this process");
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
@@ -5151,19 +5293,29 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
           p->bind = v.Scalar();
         } else if (key == "own" && v.IsScalar() &&
                    (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
+                    v.Scalar() == "0" || v.Scalar() == "confined")) {
+          p->own = v.Scalar() == "confined"                    ? ProcessesSpec::Own::confined
+                   : v.Scalar() == "true" || v.Scalar() == "1" ? ProcessesSpec::Own::on
+                                                               : ProcessesSpec::Own::off;
+        } else if (key == "refuse_unconfined" && v.IsScalar() &&
+                   (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
                     v.Scalar() == "0")) {
-          p->own = v.Scalar() == "true" || v.Scalar() == "1";
+          p->refuse_unconfined = v.Scalar() == "true" || v.Scalar() == "1";
         } else if (key == "max" && v.IsScalar()) {
           try {
             p->max = std::clamp(std::stoi(v.Scalar()), 0, 127);
           } catch (const std::exception &) {
             ctx.warn("ari: mounts: processes: max: is a whole number — 16");
           }
-        } else if (key == "bind" || key == "own") {
+        } else if (key == "bind" || key == "own" || key == "refuse_unconfined") {
           ctx.warn("ari: mounts: processes: " + key +
-                   (key == "bind" ? ": is a state key" : ": is true or false") + " — ignored");
+                   (key == "bind"  ? ": is a state key"
+                    : key == "own" ? ": is true, false or confined"
+                                   : ": is true or false") +
+                   " — ignored");
         } else {
-          ctx.warn("ari: mounts: processes: '" + key + "' is not one of bind, own, max — ignored");
+          ctx.warn("ari: mounts: processes: '" + key +
+                   "' is not one of bind, own, refuse_unconfined, max — ignored");
         }
       }
     }
@@ -7122,6 +7274,49 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
       ctx.warn("ari: channels entry declares a channel with no name — ignored");
       continue;
     }
+    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns, and the
+    // entry's whole policy is left out (a good half alone would be a policy the author didn't
+    // write); the channel is still declared, with none.
+    if (e.IsMap()) {
+      bool bad = false;
+      if (const YAML::Node cap = e["capacity"]; cap && cap.IsScalar()) {
+        std::size_t n = 0;
+        bool bytes = false;
+        std::string why;
+        if (cvc::state_exec::parse_channel_capacity(cap.Scalar(), n, bytes, why)) {
+          d.capacity = n;
+          d.capacity_bytes = bytes;
+        } else {
+          ctx.warn("ari: channels: '" + d.name + "' capacity '" + cap.Scalar() + "' " + why +
+                   " — the channel's capacity and full are ignored");
+          bad = true;
+        }
+      } else if (cap) {
+        ctx.warn("ari: channels: '" + d.name +
+                 "' capacity is not a number — the channel's capacity and full are ignored");
+        bad = true;
+      }
+      if (const YAML::Node full = e["full"]; full && full.IsScalar()) {
+        if (cvc::state_exec::parse_channel_full(full.Scalar())) {
+          d.full = full.Scalar();
+        } else {
+          ctx.warn("ari: channels: '" + d.name + "' full '" + full.Scalar() +
+                   "' is not one of drop, refuse, wait — the channel's capacity and full are "
+                   "ignored");
+          bad = true;
+        }
+      } else if (full) {
+        ctx.warn("ari: channels: '" + d.name +
+                 "' full is not drop, refuse or wait — the channel's capacity and full are "
+                 "ignored");
+        bad = true;
+      }
+      if (bad) {
+        d.capacity = 0;
+        d.capacity_bytes = false;
+        d.full.clear();
+      }
+    }
     if (std::any_of(out.begin(), out.end(),
                     [&](const ChannelDecl &x) { return x.name == d.name; })) {
       ctx.warn("ari: channels declares '" + d.name + "' more than once — later entry ignored");
@@ -7317,7 +7512,7 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
                ": a key that is not a name — left out");
       continue;
     }
-    const std::string key = kv.first.Scalar();
+    std::string key = kv.first.Scalar();
     // A leading '/' is the app root (§7.1), so only a top-level key may start with one; and no
     // segment may be empty (a.b..c, a trailing dot).
     const std::string seg = key[0] == '/' ? key.substr(1) : key;
@@ -7328,10 +7523,17 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
       continue;
     }
     // ARIADNE_SHELL.md 4.12 a sandboxed document writes nothing at the app root (the shell's keys).
+    // Its own action caps, asked for as /ariadne.limits.action_max_* (each one key), are kept in
+    // its own scope, where a mounted document's are read (ARIADNE_SPEC.md 7.5).
     if (key[0] == '/' && ctx.sandbox) {
-      ctx.warn("ari: " + where + "state: " +
-               sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
-      continue;
+      if (key == "/ariadne.limits.action_max_steps" || key == "/ariadne.limits.action_max_time" ||
+          key == "/ariadne.limits.action_max_memory") {
+        key = seg;
+      } else {
+        ctx.warn("ari: " + where + "state: " +
+                 sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
+        continue;
+      }
     }
     const std::string path = at.empty() ? key : at + "." + key;
     const YAML::Node &v = kv.second;
@@ -7510,7 +7712,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
     const std::vector<value_t> &lst = **lp;
     if (!lst.empty()) {
       if (const auto *head = std::get_if<symbol>(&lst[0].v)) {
-        if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending") &&
+        if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+             head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
           if (const auto *s = std::get_if<std::string>(&lst[1].v))
             out.push_back(*s);
@@ -7945,6 +8148,9 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   if (doc.IsMap()) { // ARIADNE_SHELL.md 4.14 its main window, its front key, its own pages
     if (doc["main_window"])
       r.root.main_window = parse_main_window(ctx, doc["main_window"]);
+    // docs/roadmap/ARIADNE_THEMES.md 4.1 its look, read by the Runtime when it changes
+    if (doc["appearance"])
+      r.root.appearance = parse_appearance(ctx, doc["appearance"]);
     // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
     // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
     // document the block is ignored. dsl: is no block (a theme has no programs for it, and

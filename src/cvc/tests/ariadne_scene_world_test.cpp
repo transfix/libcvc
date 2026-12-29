@@ -302,6 +302,107 @@ TEST(AriadneSceneWorld, StepsOnTheClockAndPublishesItsStats) {
   EXPECT_EQ(val(app, "sim.time").substr(0, 1), "6"); // the clock's own telemetry
 }
 
+// ARIADNE_SPEC.md `body:` a document poses a node's kinematic body with the keys under
+// <physics>.bodies.<node>.pose: an untimed pose is reached at the end of the next step; a timed
+// one along the way from where the body is, over the span since the last; a pose past the jump
+// distance (20 m) at once; `matrix` instead of the numbers; and after a restart the keys again.
+// The null backend moves a kinematic body exactly to its target, so no Jolt is needed.
+TEST(AriadneSceneWorld, ADocumentPosesANodesKinematicBody) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(R"(
+scene:
+  physics: { backend: null }
+  nodes:
+    - node: lift
+      source: { box: { size: [1, 1, 1] } }
+      transform: { position: [0, 0, 1] }
+      body: kinematic
+    - node: crate
+      source: { box: { size: [1, 1, 1] } }
+      transform: { position: [0, 3, 1] }
+      body: dynamic
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  SceneClockDriver clock(app, resolved_clock(r.scene));
+  const auto lift = w->body("lift");
+  cvc::state &tree = cvc::state::instance(app);
+  const auto run = [&](double seconds) {
+    for (int i = 0; i < static_cast<int>(seconds * 60.0 + 0.5); ++i) {
+      clock.drive(1.0 / 60.0);
+      w->follow(app.world_clock());
+    }
+  };
+  const auto pose = [&](const char *leaf, const std::string &v) {
+    tree(std::string("physics.bodies.lift.pose.") + leaf).value(v);
+  };
+  const auto at = [&] { return w->world().state(lift).position; };
+  run(0.25);
+  EXPECT_DOUBLE_EQ(at().x, 0.0) << "no pose yet: where the document put it";
+  EXPECT_DOUBLE_EQ(at().z, 1.0);
+
+  pose("x", "2"); // not a pose until x, y and z are all numbers
+  run(0.1);
+  EXPECT_DOUBLE_EQ(at().x, 0.0);
+  pose("y", "0");
+  pose("z", "1.5");
+  run(0.1);
+  EXPECT_DOUBLE_EQ(at().x, 2.0) << "untimed: there at the end of the next step";
+  EXPECT_DOUBLE_EQ(at().z, 1.5);
+
+  // Timed: the first at once, the next from where it is over the span since the first.
+  pose("t", "10");
+  run(0.1);
+  pose("x", "4");
+  pose("t", "11");
+  run(0.5);
+  EXPECT_NEAR(at().x, 3.0, 0.05) << "half way through its second";
+  run(0.75);
+  EXPECT_DOUBLE_EQ(at().x, 4.0) << "there, and held";
+  run(0.25);
+  EXPECT_DOUBLE_EQ(at().x, 4.0);
+  EXPECT_DOUBLE_EQ(w->world().state(lift).linear_velocity.x, 0.0) << "at rest";
+
+  // The same time again is the same pose; one past the jump distance is taken at once.
+  pose("x", "9");
+  run(0.1);
+  EXPECT_DOUBLE_EQ(at().x, 4.0) << "t 11 again: nothing new";
+  pose("t", "");
+  pose("x", "60");
+  run(0.1);
+  EXPECT_DOUBLE_EQ(at().x, 60.0);
+
+  // The angles, rad (R = Rz Ry Rx); and a matrix instead of the numbers.
+  pose("heading", "1.5707963267948966");
+  run(0.1);
+  const cvc::physics::quat q = w->world().state(lift).rotation;
+  EXPECT_NEAR(q.w, std::sqrt(0.5), 1e-9);
+  EXPECT_NEAR(q.z, std::sqrt(0.5), 1e-9);
+  pose("matrix", "0 -1 0 55  1 0 0 6  0 0 1 7  0 0 0 1");
+  run(0.1);
+  EXPECT_DOUBLE_EQ(at().x, 55.0);
+  EXPECT_DOUBLE_EQ(at().y, 6.0);
+  EXPECT_DOUBLE_EQ(at().z, 7.0);
+
+  // A dynamic body takes no pose.
+  const auto crate = w->body("crate");
+  tree("physics.bodies.crate.pose.x").value("1");
+  tree("physics.bodies.crate.pose.y").value("1");
+  tree("physics.bodies.crate.pose.z").value("1");
+  run(0.1);
+  EXPECT_DOUBLE_EQ(w->world().state(crate).position.y, 3.0);
+
+  // Restarted, it starts where the document put it, and its keys pose it again.
+  w->restart(&warnings);
+  run(0.25);
+  EXPECT_DOUBLE_EQ(at().x, 55.0);
+  EXPECT_DOUBLE_EQ(at().y, 6.0);
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+}
+
 // A geometry node's relative file source: is the declaring document's (ARIADNE_SPEC.md 9.3): read
 // from its directory (SceneNode::base_dir), not the working directory, where no such file is; and
 // a relative path found only in the working directory is still read from there.

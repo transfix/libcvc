@@ -1641,8 +1641,10 @@ migrate_result exec_coordinator::migrate(int pid, const std::string &target_node
 }
 
 void exec_coordinator::migrate_posted(scheduler &s, int pid, const std::string &target_node_id) {
-  // Pause the process: one that is gone, or neither ready nor running, fails the migration.
-  if (!s.pause(pid)) {
+  // Pause the process: one that is gone, or neither ready nor running, fails the migration. So
+  // does one with channel state the process codec can't carry yet (IO-1, channel_flow.h): its
+  // channel's policy, end or parked senders would stay here while it ran there.
+  if (!s.channel_move_refusal(pid).empty() || !s.pause(pid)) {
     std::lock_guard lk(stats_mu_);
     ++stats_.migrations_failed;
     return;

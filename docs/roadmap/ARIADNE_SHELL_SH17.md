@@ -903,9 +903,10 @@ says *not isolated*. A setting refuses such documents instead.
 whose sandbox process the OS does not confine says *not isolated* on its badge.
 `SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
 reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
-the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
-`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
-and the badge goes there: Windows first (5.7).
+the one it moved out to, 4.14). `processes.own` stayed off by default (SH17-Q10) until SH17e-6,
+whose default, `confined`, is on exactly where the platform confines the process (5.7). SH17e
+makes `confined()` true on a platform once the confinement above is applied and checked before
+`Hello`, and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -2549,7 +2550,9 @@ presenter does in process.
     DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
     them, which SH17e's win32k lockdown forbids. cvcMedia's recorder uses neither, so a recipe
     built without `dxva2`, `d3d11va` and `mediafoundation` (or a decode-only variant for
-    `ari-sandbox-media`) would remove them; a cvcpkg change;
+    `ari-sandbox-media`) would remove them; a cvcpkg change. Done: `ffmpeg-lgpl` 7.1.2+cvc.4
+    (cy-pca/cvcpkg#684) is built without them, and `ari-sandbox-media` has the win32k lockdown
+    (5.7, SH17e-1);
   - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
     sandboxed applications' videos say their process plays no media until it builds and ships
     `ari-sandbox-media`;
@@ -3020,20 +3023,22 @@ covers a post from the host and a send from one of the shell's programs.
   CPU rate cap is not set (optional in 4.7).
 - **The mitigations, at creation:** win32k system calls off, no child processes (the child process
   policy), no images from remote or low-label files, strict handle checks, extension points off,
-  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
-  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
-  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
-  included), so a media application keeps *not isolated* until the follow-up that turns win32k
-  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
-  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
-  load at the first decode); `ari-sandbox` has no FFmpeg.
+  dynamic code prohibited. `ari-sandbox-media` gets the same. It first ran with win32k calls on,
+  since cvcpkg's ffmpeg-lgpl imported `user32`, `gdi32` and `ole32`, and so was not
+  `confined()` (coordinator's ruling: confined means every part of 4.7, win32k included). Its
+  follow-up pins `ffmpeg-lgpl` 7.1.2+cvc.4 (cy-pca/cvcpkg#684), built without DXVA2, D3D11VA and
+  Media Foundation, whose libraries import none of the three, and drops the exception: a media
+  application now has no badge on Windows. It loads FFmpeg in its warm-up
+  (`cvc::media::warm_up_media_decoder`), since a confined process can load no library, so one
+  that plays nothing now loads it too (5.5 had it load at the first decode); `ari-sandbox` has no
+  FFmpeg.
 - **The shell's check**, at `Hello`, before the application's first byte: its integrity is
   untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
   it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
   holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
   (&lt;what&gt;)*, and the application stops with that reason.
-- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
-  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+- **`confined()`** is that check's result, for `ari-sandbox-media` as for `ari-sandbox`.
+  `sandbox_processes_confined()` says whether this build
   confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
   build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
   Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
@@ -3083,9 +3088,10 @@ mapped each.
 
 `OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
 entry and the title, also after a Quit and open; the *not isolated* test now starts its process
-with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
-(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
-sandbox suites run confined on Windows as they are.
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is confined, win32k
+lockdown included, and loaded FFmpeg in its warm-up (it checked that it had not), and
+`Move.AMoveStartsTheSandboxAnOpenStarts` that its application has no badge where the platform
+confines. The other sandbox suites run confined on Windows as they are.
 
 **Found.** The state accounting counts a key at 256 bytes plus its name and value
 (`kSandboxStateNodeBytes`), but a key costs the process several times that. In
@@ -3099,8 +3105,6 @@ limit before its own accounting parks it.
 - The accounting's cost of a key against the process's own, or headroom in the OS limit over the
   cap: a decision for 4.8.
 - The CPU rate cap, and a memory limit for the decode-only process.
-- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
-  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
 
 **SH17e-2, Linux.** The same files, on x86-64 and aarch64; elsewhere on Linux `confined()` stays
@@ -3416,6 +3420,85 @@ release's `publish-cvcpkg.yml`.
 - 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
   the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
 
+**SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
+`sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)
+turn both on where they land without a change here.
+
+- **`processes.own` by default** (SH17-Q10). It takes `1`, `0` or `confined`, and `confined` is
+  the default, for the slot's literal and for a leaf that holds none: on where the platform
+  confines the processes the shell starts (`Runtime::Impl::processes_of`, through
+  `unconfined_why`: the shell starts processes, and `SandboxOptions::platform_confines`, which is
+  `sandbox_processes_confined()`), off elsewhere. `ProcessesSpec::own` is an enum (`off`, `on`,
+  `confined`); the loader and the schema take the third value.
+  - **Why a value of its own.** A checkbox writes its default into its key the first time it is
+    drawn, and SH16 keeps `shell.settings`: a platform's answer written there as `0` would stay
+    after its confinement arrived. So Settings shows `own` as a radio, *Run each in a process of
+    its own*: *Where this computer can isolate it* (`confined`, the default), *Always* (`1`),
+    *Never* (`0`).
+  - **The kept 0, migrated once** (coordinator 2026-12-19, Joe can say no). The earlier checkbox
+    wrote `0` the first time Settings drew it, so a kept `0` was nobody's choice, the owner's
+    included. At the first load with kept settings, `AppRuntime`'s restore
+    (`confine_kept_processes`) reads a kept `0` (or `false`) of a slot's bound `own` as
+    `confined`, once, and writes the mark `own_migrated` beside it, which is kept with the rest;
+    a store that has kept nothing yet is marked at once. With the mark, a `0` chosen later stays.
+    It only moves toward isolation, so it is safe for someone who did choose off: *Never* again
+    keeps it. An `own` the host set over before the load (`--set`) is the host's: neither changed
+    nor marked.
+  - Where the platform confines the process, every top-level `file:` or `remote:` document in
+    the shell now runs in a process of its own unless Settings says *Never*: on Windows, and on
+    Linux and macOS since SH17e-2 and SH17e-4 (merged before this part).
+- **The refusal** (SH17-Q9's setting). `processes.refuse_unconfined`, off by default, and in
+  Settings *Refuse documents that would run not isolated*, refuses exactly the documents the shell
+  would otherwise badge *not isolated*, before any of them runs, with the reason in the entry's
+  `error` and the *Not opened* notice, then *and the shell refuses documents that would run not
+  isolated (its Refuse documents that would run not isolated setting)*, as the unsigned refusal
+  names its setting:
+  - before a process starts (`open_or_start`, by `unconfined_why`): *this shell starts no process
+    of its own for it* (a build without protobuf), or *this platform does not confine the
+    processes the shell starts*;
+  - at its process's `Hello`, where the process that answered is not confined
+    (`SandboxOptions::confine` off; `ari-sandbox-media` on Windows until it had the win32k
+    lockdown): *its process is not confined (&lt;binary&gt;)*. The process is closed and its
+    routes let go, as at a refusal after its open.
+
+  It is read when a document opens, as the slot's other settings are; one already running keeps
+  running, badged. With `own` `0` a document runs in the shell's process unbadged, as chosen, and
+  is not refused. A move out (SH17f) does not read it.
+- **The test hook** (coordinator 2026-12-19, Joe can say no: test-only).
+  `SandboxOptions::platform_confines` stands for the platform a CI leg is not on: with it true and
+  `confine` off, a Linux or macOS leg starts the process a confining platform would, and sees it
+  refused at its `Hello`; with it false, Windows sees an unconfined platform's default and
+  refusal. Only a build with the tests reads it: CMake defines `CVC_SANDBOX_TEST_HOOKS` on
+  `ariadne.cpp` when `CVC_BUILD_TESTS` is on, and any other build takes
+  `sandbox_processes_confined()`, so no caller can say a platform confines when it does not.
+- **At `Hello`, before anything of it** (coordinator 2026-12-19, Joe can say no). The refusal
+  comes before `open_mount` and the replica's snapshot, so the shell applies none of the process's
+  state and shows none of its windows.
+
+**Tests** (`ariadne_sandbox_process_test`, every leg):
+
+- `ItsOwnIsOnByDefaultWhereThePlatformConfinesItsProcesses`: no leaf, then `confined`, start a
+  process; `0` keeps it in the shell's process, unbadged;
+- `ItsOwnIsOffByDefaultWhereThePlatformConfinesNone`: no leaf and `confined` run it in the shell's
+  process, unbadged; `1` starts one, badged *not isolated*;
+- `ADocumentThatWouldRunNotIsolatedIsRefusedWhereTheSettingSaysSo`: refused before a process
+  starts, naming the platform and the setting, with nothing run; `own` `0` opens; the setting off
+  opens it badged;
+- `ADocumentIsRefusedWhenTheShellStartsNoProcessForIt`: with `available` off, unbadged by default,
+  badged with `own` `1`, and refused with the setting;
+- `AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused`: started, then refused at its
+  `Hello`, naming its binary, its process closed, nothing run, nothing under its scope in the tree
+  and none of its windows shown;
+- `WhereThePlatformConfinesItsProcessesTheDefaultOpensItConfined`: on a confining platform
+  (Windows), the default opens it in a confined process, unbadged, with the setting on;
+- `AriSandboxLoader.ASlotsProcessesIsReadAndABadOneWarns` and
+  `TheSchemaTakesASlotsProcessesAndFindsItsMistakes`: `confined` and `refuse_unconfined`, and their
+  bad values;
+- `SavedSettingsRuntime.AKeptOwnOfZeroReadsConfinedOnceAndAZeroChosenAfterItStays`
+  (`ariadne_saved_settings_test`): a kept `0` reads `confined` once and is marked; a `0` chosen
+  after the mark stays; a `--set` `0` is the host's and not marked; a store that kept nothing is
+  marked at its first load.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled
@@ -3547,7 +3630,8 @@ decided first, then the alternatives that were weighed, kept as history.
   - Alternative: always refuse on such platforms.
 - **SH17-Q10. The default.**
   - **Decided:** off until SH17e, since without confinement a sandbox process buys only crash
-    isolation. Then on, wherever confinement exists.
+    isolation. Then on, wherever confinement exists. SH17e-6 built that as `own`'s default,
+    `confined` (5.7).
 - **SH17-Q11. Crashes** (4.8).
   - **Decided:** no automatic restart. The feed posts a notice, whose window has Restart.
   - Alternative: one automatic restart, then stop.
