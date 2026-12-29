@@ -474,13 +474,20 @@ struct WindowGeom {
   bool authored = false;
 };
 
+struct CanvasSpec; // below
+
 // The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
 // draw_main_window: what the document's main_window: shows this frame, and its picture as a
 // published image (the picture, or the video's newest frame), "" while it loads, when it failed,
-// and for the kinds without one.
+// and for the kinds without one. For show: canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1), `canvas`
+// is its display list as a canvas: widget's (Backend::canvas), drawn over the colour across
+// main_window_area(); null for the other kinds.
 struct MainWindowDraw {
   MainWindow look;
   std::string image;
+  const CanvasSpec *canvas = nullptr;
+  // Where a backend that rasterizes the canvas puts its rasterizer's warning (CanvasEvent's).
+  std::string *canvas_warning = nullptr;
 };
 
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
@@ -733,6 +740,9 @@ struct MenuItemLook {
   // (drawn dimmed, or in parentheses).
   std::string shortcut;
   bool shortcut_shadowed = false;
+  // ARIADNE_SHELL_SH20.md F2 the application waits for the focus: a mark drawn beside the label,
+  // never in it (the label stays what a menu is keyed by).
+  bool attention = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -780,6 +790,11 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // The area draw_main_window covers, in the document's px, and how many of the pointer's units
+  // (post_input's InputEvent x, y) make one of them across and down: what a main window canvas
+  // maps its view into and the pointer from (docs/roadmap/ARIADNE_CANVAS.md 5.1). {w, h, sx, sy};
+  // {0, 0, 1, 1} where there is none.
+  virtual std::array<float, 4> main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
   // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
   // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
   // corner, below the menu bar, in a monospace font, over the main window and under every window
@@ -916,8 +931,11 @@ public:
   // after begin_window: whether the window just begun has the keyboard focus, and whether the
   // pointer is over it. item_has_keyboard is asked right after a text field (input_text,
   // message_input): whether it holds the keyboard now, being typed into. reports_focus: the backend
-  // answers window_focused, so a frame in which the focus leaves every window takes it off every
-  // application; a backend that does not (the default) leaves the focus where (app-focus) put it.
+  // answers window_focused, so the window that takes the focus (a click, its keyboard switching)
+  // takes it for its application. A frame in which no window reports it moves nothing by itself
+  // (a menu, the host's own UI): only a press on the main view, or the focused window going, does
+  // (ARIADNE_SHELL_SH20.md F3, F4). A backend that does not report (the default) leaves the focus
+  // where the Runtime puts it.
   virtual bool reports_focus() const { return false; }
   virtual bool window_focused() const { return false; }
   virtual bool window_hovered() const { return false; }
@@ -932,6 +950,19 @@ public:
   // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
   // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
   virtual void raise_next_window() {}
+  // ARIADNE_SHELL_SH20.md, spec §6.1 the main view takes the keyboard focus: from the next frame no
+  // window has it, until one takes it (a click, focus_next_window). Default no-op.
+  virtual void focus_main_view() {}
+  // F1 an application holds the keyboard focus on no window (none of its own is open): no window
+  // has it, as for focus_main_view, and no field of the main view's own either, since keys go to
+  // that application. Default: focus_main_view.
+  virtual void focus_no_window() { focus_main_view(); }
+  // True once after the host moved its focus to no window by the user's act (hosted FTXUI, its
+  // host saying so): a press on the main view (F3). The Runtime reads it once a frame.
+  virtual bool main_view_focused() { return false; }
+  // The NEXT window begun does not take the focus as it appears (F2: a window an application
+  // opens without the focus). Default no-op: a backend whose new windows take no focus.
+  virtual void next_window_unfocused() {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;
