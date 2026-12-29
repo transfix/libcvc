@@ -367,7 +367,7 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
   L.ok = true;
 
   // The axes: data ranges (a flat one widened), y padded by 5%.
-  const bool timed = spec.x_time != ChartTime::None;
+  const bool timed = spec.x_time != ChartTime::Off;
   double xlo = bd.x0, xhi = bd.x1, ylo = bd.y0, yhi = bd.y1;
   if (!(xhi > xlo)) { // half an hour either side of one time
     const double half = timed ? 1800.0 : 0.5;
@@ -581,7 +581,7 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
 
 // An x read out: a time on a time axis.
 std::string x_text(const ChartSpec &spec, const ChartLayout &L, double x) {
-  return spec.x_time != ChartTime::None ? chart_time_text(x, spec.x_time, L.xhi - L.xlo)
+  return spec.x_time != ChartTime::Off ? chart_time_text(x, spec.x_time, L.xhi - L.xlo)
                                         : chart_tick_text(x);
 }
 
@@ -633,7 +633,7 @@ void chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const ChartSpec
   sh.line(px, L.y0, px, L.y1, alpha(lk.text, 0.35f));
   const double xm = L.x_at(px);
   std::vector<std::vector<CanvasRun>> lines;
-  if (spec.x_time != ChartTime::None)
+  if (spec.x_time != ChartTime::Off)
     lines.push_back({run(x_text(spec, L, xm), lk.text)});
   else
     lines.push_back(

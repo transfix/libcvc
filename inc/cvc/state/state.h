@@ -257,6 +257,8 @@ public:
   // given app's data map, decoupling state ownership from app::instance().
   // Runs the app's on_startup() callbacks the first time its root is created.
   static state &instance(app &ctx);
+  // The app whose tree this node is in.
+  app &context() const noexcept { return _ctx; }
 
   const std::string &name() const { return _name; }
   const state *parent() const { return _parent; }
