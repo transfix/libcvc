@@ -625,7 +625,7 @@
         "version": {"type": "integer", "minimum": 1, "description": "Left out, the id's (walker@2: 2)."},
         "params": {
           "type": ["object", "null"],
-          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw.",
+          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw, charge, walk_policy (0 for unitree_rl_gym's walking network, 1 for the one trained over rough and sloped ground, 2 for that one swinging its arms) and get_up (the seconds a fallen robot tries to get up before it stands again where it fell; 0, at once).",
           "patternProperties": {"^.*$": {"type": "number"}}
         },
         "policy": {"$ref": "#/$defs/world_policy_override"}
