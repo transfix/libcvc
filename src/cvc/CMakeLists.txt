@@ -795,10 +795,13 @@ endforeach()
 # contraction, as for cvc::physics below.
 # So do the models a client predicts its vehicle with (vehicle_kinematics, vehicle_dynamics;
 # ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
+# So does the Tierwall arena's kernel, its levels and its snapshot codec (ARIADNE_CANVAS_CV10.md
+# 7.8, BK1): arena_gate_test checks every step's hash against its trace, natively and as wasm.
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
                             ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
-                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp)
+                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp
+                            ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -2026,6 +2029,11 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
 # its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
 list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/canvas.h)
+# Tierwall's arena kernel (docs/roadmap/ARIADNE_CANVAS_CV10.md 7.9, BK1): the rules, the step, the
+# level generator and the snapshot codec. GL-free, standard library only; on the exact-math list.
+list(APPEND SOURCE_FILES ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp
+                         ariadne/arena_internal.h)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/arena.h)
 # Its raster goldens (src/cvc/tests/data/canvas-goldens) hold on every platform within 1 a
 # channel: no FMA contraction (clang's default on the aarch64 macOS lanes).
 if(NOT MSVC)
@@ -3849,6 +3857,10 @@ set(CVC_PHYSICS_REPLAY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/physics_rep
 # plant_gate_test, the determinism gate per vehicle plant as a client runs it (ARIADNE_WORLDS.md
 # sections 5 and 18.7), built and run beside it: its trace, recorded once.
 set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trace.json")
+# arena_gate_test, the Tierwall kernel's determinism gate (ARIADNE_CANVAS_CV10.md 7.8, BK1), built
+# and run beside them: its trace, the chain of every step's hash at 60, 120 and 240 Hz every 120
+# ticks, recorded once (`arena_gate_test --record <trace>`).
+set(CVC_ARENA_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/arena_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -3941,6 +3953,8 @@ else()
     cvc_setup_physics_replay(physics_replay_test)
     add_executable(plant_gate_test tests/plant_gate.cpp)
     cvc_setup_physics_replay(plant_gate_test)
+    add_executable(arena_gate_test tests/arena_gate_test.cpp)
+    cvc_setup_physics_replay(arena_gate_test)
   endif()
   if(CVC_BUILD_WORLD_GOLDEN)
     add_executable(world_identity_golden_test tests/world_identity_golden_test.cpp)
