@@ -1010,10 +1010,10 @@ value_t intrinsic_state_unwatch(intrinsics_context *ctx, std::span<const value_t
 // ---------------------------------------------------------------------------
 
 // A spawned child's options from its parent's call (`who` names the intrinsic): its name and
-// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, parent,
-// clamped priority and floor (design 7.2). `share_account`: the parent's frame account too (spawn);
-// a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was clamped,
-// which the caller counts (note_priority_clamped) once the spawn goes ahead.
+// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, caps,
+// parent, clamped priority and floor (design 7.2). `share_account`: the parent's frame account too
+// (spawn); a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was
+// clamped, which the caller counts (note_priority_clamped) once the spawn goes ahead.
 execute_options child_options(intrinsics_context *ctx, std::span<const value_t> args,
                               const char *who, bool share_account, bool &clamped) {
   execute_options opts;
@@ -1024,16 +1024,23 @@ execute_options child_options(intrinsics_context *ctx, std::span<const value_t> 
   opts.uid = ctx->uid;
   // A child keeps its parent's owner (design 7.2; td 5 item 6), so a host's kill_owner reaps it.
   const process_ptr &running = ctx->sched->current_process();
-  if (running) {
-    opts.owner = running->owner;
-    opts.owner_root = running->owner_root;
+  const process *parent = running ? running.get() : ctx->proc.get();
+  if (parent) {
+    opts.owner = parent->owner;
+    opts.owner_root = parent->owner_root;
     if (share_account)
-      opts.account = running->account; // and its frame budget (an Ariadne mount's)
-  } else if (ctx->proc) {
-    opts.owner = ctx->proc->owner;
-    opts.owner_root = ctx->proc->owner_root;
-    if (share_account)
-      opts.account = ctx->proc->account;
+      opts.account = parent->account; // and its frame budget (an Ariadne mount's)
+    // And its caps, each as the child's own, counted from nothing, as fork copies them: a capped
+    // program can't leave its caps by spawning, and no argument of either spawn sets one. The
+    // charge rate of its async calls too, which a cheaper rate would stretch max_steps by.
+    // max_alloc_bytes and heap_check_steps are the tree's, as for any process the scheduler takes.
+    opts.max_steps = parent->max_steps;
+    opts.max_time = parent->max_time;
+    opts.max_step_time = parent->max_step_time;
+    opts.max_memory = parent->max_memory;
+    opts.max_messages = parent->max_messages;
+    opts.max_message_bytes = parent->max_message_bytes;
+    opts.async_steps_per_cpu_ms = parent->async_steps_per_cpu_ms;
   }
   // Its parent, and its priority and floor (design 7.2). A host's spawn, with no process
   // stepping, is unchecked, as a host's calls are.

@@ -2070,21 +2070,23 @@ Coordinator migration does not carry it yet (section 9).
 
 **A frame budget several processes share: `frame_account`.** `execute_options::account` gives a
 process a `frame_account` (process.h): the steps and seconds of evaluation it and the others given
-the same account may use between two frame boundaries, and the memory they may hold. A spawned or
-forked child keeps its parent's. The async scheduler charges each step's steps and seconds to
-the account and ends a run (Stage S) at its limit. Once the account is spent, each of its
-processes parks at its next pick, or right after the step that spent it, as `(await)` parks it
-(`awaiting_frame`), and it is never killed for it. `wake_awaiting()`, which a driver calls once a
-frame, starts a new frame on every account the scheduler has seen before it readies them.
-`memory` is the host's to write: the scheduler measures the heap share (heap.h) of a process whose
-account has a memory cap, with no limit of its own (`process::measures_heap`), and past the cap
-the account is spent until the host's sum comes back under. The limits can change at any time,
-from any thread. An Ariadne mount's budget is one (docs/roadmap/ARIADNE_SHELL.md 4.11). The sync
-scheduler ignores it, and a snapshot does not carry it.
+the same account may use between two frame boundaries, and the memory they may hold. A child that
+`spawn` or `fork` makes keeps its parent's. A `spawn-isolated` child has none (S3-Q4), so the
+parent's budget doesn't reach it; its own caps (section 7) still do. The async scheduler charges
+each step's steps and seconds to the account and ends a run (Stage S) at its limit. Once the
+account is spent, each of its processes parks at its next pick, or right after the step that
+spent it, as `(await)` parks it (`awaiting_frame`), and it is never killed for it.
+`wake_awaiting()`, which a driver calls once a frame, starts a new frame on every account the
+scheduler has seen before it readies them. `memory` is the host's to write: the scheduler
+measures the heap share (heap.h) of a process whose account has a memory cap, with no limit of its
+own (`process::measures_heap`), and past the cap the account is spent until the host's sum comes
+back under. The limits can change at any time, from any thread. An Ariadne mount's budget is one
+(docs/roadmap/ARIADNE_SHELL.md 4.11). The sync scheduler ignores it, and a snapshot does not
+carry it.
 
 **What a spawned child sees.** A child always keeps its parent's `owner`, so a host that reaps
-a document's processes with `kill_owner` reaps its children too. Its environment depends on the
-host (docs/STATE_EXEC_THREADED.md 4.15):
+a document's processes with `kill_owner` reaps its children too, and its parent's caps (section
+7). Its environment depends on the host (docs/STATE_EXEC_THREADED.md 4.15):
 
 - With no spawn context, the child gets the bare builtins: no intrinsics, so `(state-get ...)`
   in the child is a `NameError`. This is what a context built by hand gets unless it sets one.
@@ -3231,6 +3233,38 @@ scheduler, a deadline armed outside it (its caller's) propagates out of `run()` 
 Outside a scheduler, every evaluator's timeout arms the same deadline. A loop inside a step
 throws `evaluation_timeout` (in pycvc, `pycvc.evaluation_timeout`), as the evaluator's own
 check between steps does. An Ariadne predicate reports either one as the eval budget's time cap.
+
+### A child's caps
+
+A child has each of its parent's caps as its own, whichever of `spawn`, `spawn-isolated` and
+`fork` made it: `max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages` and
+`max_message_bytes`, and the rate its async calls are charged at (`async_steps_per_cpu_ms`,
+docs/STATE_EXEC_EXCEPTIONS.md 3.8), which a lower rate would stretch `max_steps` by. So a program
+can't leave its caps by spawning. Under `cvc exec --max-steps 5000`, a child that loops is killed
+at its own 5000th step, with `max_steps_exceeded`.
+
+- **Its own counts.** Each cap bounds what the child uses, counted from nothing: its steps, its
+  running time, its memory, its messages. It is not what is left of the parent's.
+- **Never more than the parent's.** Neither spawn takes a cap as an argument (their name and
+  priority are all a program gives), and a host's spawn context gives only an environment and a
+  context. A parent with no cap gives none.
+- **Across groups.** A `spawn-isolated` child that a spawn set places in another group carries
+  its caps there in its options (docs/STATE_EXEC_THREADED.md 4.15), and that group holds it to
+  them.
+- **Whose caps.** The caps of the process that is stepping when it spawns. A host's own spawn,
+  with no process stepping, takes those of its context's process, which a host's placeholder
+  process doesn't have.
+- **From the tree.** `max_alloc_bytes` and `limits.heap_check_steps` are the tree's settings when
+  the child is submitted, as for any process (a forked child copies its parent's).
+- **The sync scheduler** ignores `max_step_time`, so its processes have none to pass on.
+
+The caps bound each process, not a family. A child's caps are as large as its parent's, so a
+program can use its caps once more for every child it spawns, and each child can spawn again. Only
+the frame account a plain spawn shares (section 4) bounds them together, a frame at a time, on the
+async scheduler; a `spawn-isolated` child has none. Nothing yet bounds the total that a process and
+its descendants use, or how many children a process makes. The cluster's resource policy clamps
+a process's caps when the coordinator takes it (below); a child that inherits them is within
+the policy's per-process bounds, but `max_processes` counts only what the coordinator submitted.
 
 ### Memory: state-tree writes and the measured heap
 

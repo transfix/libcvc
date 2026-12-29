@@ -3870,9 +3870,10 @@ entry (a posted process, below), which the target creates at its next drain.
 arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
 - **The child's options** are a plain spawn's (`child_options`): its name and priority (clamped as
   `spawn`'s, the clamp counted only once the spawn goes ahead), and the caller's uid, owner, owner
-  root, pid as its parent, and floor. Its frame account is its own (none): no account is charged
-  from two threads (`frame_account::charge` is a plain load and store), and a mount's budget does
-  not extend to an isolated child.
+  root, pid as its parent, floor and caps (each its own, as a forked child's are: the guide's
+  section 7), which the target group holds it to. Its frame account is its own (none): no account
+  is charged from two threads (`frame_account::charge` is a plain load and store), and a mount's
+  budget does not extend to an isolated child.
 - **`args`.** Given (a fourth argument, nil included), it goes through the isolating copy
   (`make_copy_job(v, copy_mode::isolate, "spawn-isolated")`, wrapped so that the copy job's memo
   drops its owners of the copy before the child is posted) as the caller's data work
