@@ -673,6 +673,37 @@ TEST(StateExecConverter, KeepsEachLiteralAsWritten) {
   EXPECT_EQ(to_clew_text("(f (ref \"a.b\"))"), "f @a.b\n");
 }
 
+// An .ari template's placeholder, a `{name}` that stands alone, is filled in in the text before
+// the text runs, so the converters write it back as it was, not as the name the group `{name}`
+// reads as: `(shell-open {i})` stays `{i}`, as an argument, a line of its own and a call's head.
+// Read without parse_options::placeholders, it is still the group. A group that holds more than
+// a name, or a name with something after it, is no placeholder.
+TEST(StateExecConverter, KeepsATemplatesPlaceholder) {
+  const std::string sexp = "(shell-open {i})\n"
+                           "(begin (table-turn \"{table}\" -1) {on})\n"
+                           "(set r (* {grab} 2))\n"
+                           "({f} x)\n";
+  const std::string clew = "shell-open {i}\n"
+                           "begin\n"
+                           "  table-turn \"{table}\" -1\n"
+                           "  {on}\n"
+                           "set r {{grab} * 2}\n"
+                           "{f} x\n";
+  EXPECT_EQ(to_clew_text(sexp), clew);
+  EXPECT_EQ(to_sexp_text(clew), sexp);
+  EXPECT_EQ(se::clew_to_sexp(clew), sexp);
+  EXPECT_EQ(se::clew_to_sexp("processes-kill \"{rows}\" {i}\n"),
+            "(processes-kill \"{rows}\" {i})\n");
+  // Run, it is the group: the name's value.
+  EXPECT_EQ(se::to_string(se::parse("(f {i})")), "(f i)");
+  se::parse_options keep;
+  keep.placeholders = true;
+  EXPECT_EQ(se::to_string(se::parse("(f {i} {a + b} {g x})", keep)), "(f {i} (+ a b) (g x))");
+  EXPECT_EQ(se::to_string(se::parse("(f {i}[0])", keep)), "(f (at {i} 0))");
+  // A path's segment is the path's own: @t.{i} is (ref "t" i), as before.
+  EXPECT_EQ(to_clew_text("(<- @t.{i}.v 1)"), "@t.{i}.v <- 1\n");
+}
+
 // The converter checks what it writes: the forms and the comments must read back. A comment the
 // layout can't hold (deeper than its 64 block levels, where it writes lists on one line) fails
 // that check rather than being dropped.

@@ -1,3 +1,5 @@
+#include "snapshot_intrinsics.h" // restore_options, register_snapshot_intrinsics
+
 #include <algorithm> // §12 enforce_channel_policy: std::find over the declared/global channel lists
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -2218,6 +2220,11 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
 
 } // anonymous namespace
 
+execute_options detail::restore_options(intrinsics_context *ctx, std::span<const value_t> args,
+                                        bool &clamped) {
+  return child_options(ctx, args, "restore", /*share_account=*/true, clamped);
+}
+
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -2303,6 +2310,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
   detail::register_lock_intrinsics(env, ctx);
+
+  // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
+  detail::register_snapshot_intrinsics(env, ctx);
 }
 
 std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
@@ -2349,7 +2359,8 @@ std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     register_intrinsics(env, child.get());
     if (after_register)
       after_register(env, *child);
-    return spawn_setup{env, child, {}, movable};
+    intrinsics_context *const own = child.get();
+    return spawn_setup{env, std::move(child), {}, movable, own};
   };
 }
 

@@ -3890,7 +3890,8 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
 }
 
 // docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
-// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+// as any other does: init:, then the button's on: (clew under dsl: clew, as the program blocks
+// are), each with the document's functions ahead of it.
 TEST(AriadneInit, ADocumentWrittenInClewRuns) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
@@ -3905,7 +3906,7 @@ init: |
   @count <- 0
 root:
   - button: Add
-    on: !clew bump @count
+    on: bump @count
   - text: ""
     bind: (str @count)
 )");
@@ -8586,8 +8587,10 @@ TEST(AriadneRuntime, WindowsMenuJoinsTheDocumentsOwnMenuOfThatName) {
                       window_with_id("Beta", "b", true)}));
   rt2.render();
   EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "begin_menu:Windows"), 2);
-  EXPECT_FALSE(mb2.saw("separator"));
-  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "toggle:Beta"));
+  // ARIADNE_SHELL_SH20.md F1 the bar's own begins with Main view and its separator: no other.
+  EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "separator"), 1);
+  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "menu_action:Main view"));
+  EXPECT_LT(log_index(mb2, "menu_action:Main view"), log_index(mb2, "toggle:Beta"));
 }
 
 TEST(AriadneRuntime, WindowsMenuCanBePlacedOrTurnedOff) {
@@ -9937,7 +9940,8 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   for (int i = windows + 1; i < static_cast<int>(mb.log.size()) && mb.log[i] != "end_menu"; ++i)
     if (mb.log[i].rfind("toggle:", 0) == 0 || mb.log[i].rfind("menu_action:", 0) == 0)
       in.push_back(mb.log[i]);
-  const std::vector<std::string> want{"toggle:Main",
+  const std::vector<std::string> want{"menu_action:Main view", // ARIADNE_SHELL_SH20.md F1
+                                      "toggle:Main",
                                       "menu_action:Lab",
                                       "toggle:Bench",
                                       "menu_action:Lab \xE2\x80\xBA Tools",
@@ -16963,6 +16967,93 @@ TEST(AriadneMounts, HotReloadKeepsTheResidentWhenItsProgramIsTheSame) {
       app.exec_scheduler().get_process_info(resident);
   EXPECT_TRUE(!old || cvc::state_exec::is_finished(old->status)) << "a new program: a new resident";
   EXPECT_EQ(live_under(app, "includes.w").size(), 1u);
+  fs::remove_all(dir);
+}
+
+// §7.5 a mounted document's action caps are its outer document's to give. Its seed of
+// /ariadne.limits.action_max_steps is written in its own scope, not at the application's root; the
+// outer document gives it others with the entry's limits.<cap> leaves, and lets it set its own, up
+// to a most, with limits.own_max.<cap>. No entry gets more than its outer document has, one the
+// entry mounts itself included. The loop fits in 5000 steps and not in 100 (as in
+// ActionCapsAreTreeSettingsAndChargeAsyncCalls); time is no cap here.
+TEST(AriadneMounts, AnEntrysActionCapsAreItsOuterDocumentsToGive) {
+  const TempPath dir("ariadne_mounts_caps");
+  const fs::path child = write_doc(dir, "child.ari", R"(meta: { name: Child, min_libcvc: "0.0.0" }
+state:
+  /ariadne.limits.action_max_steps: 0
+windows:
+  - window: Child
+    id: child
+    children:
+      - mounts: sub
+)");
+  const fs::path inner = write_doc(dir, "inner.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ariadne.limits.action_max_time").value(std::string("0"));
+  tree("ariadne.limits.action_max_steps").value(std::string("100"));
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  tree("ui.shell.apps.c.uri").value(child.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.shell.apps.c.status") == "open"; }))
+      << sval(app, "ui.shell.apps.c.error");
+  // How the loop ended ("" when it ran to its end) in the shell ("") or the entry named `as`.
+  const auto ends = [&](const std::string &as) {
+    const auto how = std::make_shared<std::string>("pending");
+    const std::string loop =
+        "(begin (set i 0) (while (< i 200) (set i (+ i 1))) (state-set \"r\" (str i)))";
+    const auto done = [how](const std::string &h) { *how = h; };
+    if (as.empty())
+      rt.run_program(loop, done);
+    else
+      EXPECT_TRUE(rt.run_program_in_mount(as, loop, done)) << as;
+    EXPECT_TRUE(pump_until(rt, [&] { return *how != "pending"; })) << as;
+    return *how;
+  };
+  const auto finishes = [&](const std::string &as) { return ends(as).empty(); };
+  const auto killed = [&](const std::string &as) {
+    return ends(as).find("max_steps_exceeded") != std::string::npos;
+  };
+
+  // Its seed asked for no cap: that stays in its scope, and it runs under the shell's 100 steps.
+  EXPECT_EQ(sval(app, "ariadne.limits.action_max_steps"), "100") << "not at the root";
+  EXPECT_EQ(sval(app, "ui.shell.includes.c.ariadne.limits.action_max_steps"), "0");
+  EXPECT_TRUE(killed(""));
+  EXPECT_TRUE(killed("c"));
+
+  // With no cap at the root, the entry has the shell's: none. The shell gives it 100.
+  tree("ariadne.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(finishes(""));
+  EXPECT_TRUE(finishes("c"));
+  tree("ui.shell.apps.c.limits.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+  EXPECT_TRUE(finishes("")) << "the shell's own stay as they were";
+
+  // The shell lets it set its own, up to 5000: what it asked for (none) is held to that.
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("5000"));
+  EXPECT_TRUE(finishes("c"));
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+
+  // Never more than the shell has, whatever its leaves give.
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("5000"));
+  tree("ui.shell.apps.c.limits.action_max_steps").value(std::string("5000"));
+  tree("ariadne.limits.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+
+  // ... nor a mount of the entry's more than the entry has.
+  tree("ui.shell.includes.c.sub.g.uri").value(inner.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return sval(app, "ui.shell.includes.c.sub.g.status") == "open";
+  })) << sval(app, "ui.shell.includes.c.sub.g.error");
+  tree("ui.shell.includes.c.sub.g.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(killed("g")) << "the entry's 100";
+  tree("ariadne.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(finishes("g")) << "the entry's 5000 now";
   fs::remove_all(dir);
 }
 

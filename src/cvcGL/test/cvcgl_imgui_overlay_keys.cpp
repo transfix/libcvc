@@ -11,8 +11,11 @@
 // app asks for them): a press under Cmd must be a tap, or Z held down repeats the undo.
 // The interactor is never initialized and the overlay never renders: the test runs ImGui's frames
 // on the overlay's context itself, with no window and no GL.
+// The key gate (ARIADNE_SHELL_SH20.md F7, arigl's "the main view has not the keyboard focus"):
+// while it is shut the attached camera gets no key, and as it shuts the camera's held keys go.
 #include <cstdio>
 #include <cvc/core/app.h>
+#include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
@@ -51,7 +54,8 @@ struct Keys {
   bool focus = true;
   bool ctrl = false, super = false; // ImGui's io.KeyCtrl / io.KeySuper at the last frame
 
-  explicit Keys(bool mac) {
+  explicit Keys(bool mac, bool field = true) {
+    focus = field; // no field: the keys are not ImGui's
     iren = vtkSmartPointer<vtkRenderWindowInteractor>::New();
     iren->SetRenderWindow(view.renderWindow()); // before the overlay, which looks for it
     ui = std::make_unique<cvc::gl::ImGuiOverlay>(view);
@@ -198,6 +202,33 @@ void run(bool mac) {
 
 } // namespace
 
+#ifdef CVC_ENABLE_IMGUI
+// SH20 F7: the key gate, with no field holding the keyboard (ImGui wants none).
+void gate() {
+  Keys k(/*mac=*/false, /*field=*/false);
+  cvc::gl::CameraController cam(k.view);
+  cam.attach(k.iren);
+  k.ui->attachCamera(cam);
+  bool elsewhere = false;
+  k.ui->setKeyGate([&elsewhere] { return elsewhere; });
+  k.send(true, "w", 0, 'w');
+  chk(cam.keyHeld("w"), "with the key gate open, W reaches the camera");
+  elsewhere = true;
+  k.send(true, "s", 0, 's');
+  chk(!cam.keyHeld("w"), "as the gate shuts, the camera's held keys are let go");
+  chk(!cam.keyHeld("s"), "and a key while it is shut never reaches the camera");
+  k.send(false, "s", 0, 's');
+  k.send(false, "w", 0, 'w');
+  elsewhere = false;
+  k.send(true, "d", 0, 'd');
+  chk(cam.keyHeld("d"), "open again, keys reach the camera");
+  k.send(false, "d", 0, 'd');
+  chk(!cam.keyHeld("d"), "and its release");
+  k.ui->setKeyGate({});
+  cam.detach();
+}
+#endif
+
 int main() {
 #ifndef CVC_ENABLE_IMGUI
   std::printf("skip: cvcGL built without ImGui\n");
@@ -205,6 +236,7 @@ int main() {
 #else
   run(/*mac=*/true);
   run(/*mac=*/false);
+  gate();
   std::printf("%s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 #endif

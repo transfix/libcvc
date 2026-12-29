@@ -1737,6 +1737,130 @@ TEST(AriadneFtxui, TooltipShowsForTheFocusedWidget) {
   EXPECT_TRUE(t.shows("toggles the thing")) << t.screen;
 }
 
+// §10.2 a tooltip on a terminal: word-wrapped to the columns (the space a row breaks at dropped, a
+// word longer than a row cut, wide glyphs two cells), its own line breaks kept, at most the rows it
+// is given, the last of them then ending with the ellipsis. One that fits is one row, as written.
+TEST(AriadneFtxui, TooltipRowsWrapToTheColumns) {
+  using Rows = std::vector<std::string>;
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("toggles the thing", 78, 12, "..."),
+            Rows{"toggles the thing"});
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("the quick brown fox", 10, 12, "..."),
+            (Rows{"the quick", "brown fox"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("one\ntwo three\r\n", 20, 12, "..."),
+            (Rows{"one", "two three"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("abcdefghij", 4, 12, "..."), (Rows{"abcd", "efgh", "ij"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("aa bb cc dd ee ff", 5, 2, "..."), (Rows{"aa bb", "cc..."}));
+  // 日本語の文: two cells a glyph.
+  EXPECT_EQ(FtxuiBackend::tooltip_rows(
+                "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE6\x96\x87", 4, 12, "..."),
+            (Rows{"\xE6\x97\xA5\xE6\x9C\xAC", "\xE8\xAA\x9E\xE3\x81\xAE", "\xE6\x96\x87"}));
+}
+
+// §10.2 a long tooltip wraps to the terminal's columns on the rows that end at its last: all of it
+// shows and no row is wider than the screen, wherever the focused widget is, by each edge. Past
+// half the screen's rows its last row shown ends with the ellipsis. A short one is one row, as it
+// was. The check that failed before the wrap: "its last words show" (it was one row, cut at the
+// screen's right edge).
+TEST(AriadneFtxui, LongTooltipWrapsToTheTerminal) {
+  REQUIRE_FTXUI();
+  std::string tip = "Starts here.";
+  for (int i = 0; i < 10; ++i)
+    tip += " The quick brown fox jumps over the lazy dog.";
+  tip += " Ends here.";
+  struct Place {
+    const char *name;
+    int cols, rows;
+    float x, y; // the window's pos:, px (8 by 16 a cell)
+  };
+  const Place places[] = {{"top left", 80, 24, 0.0f, 16.0f},
+                          {"top right", 80, 24, 56.0f * 8.0f, 16.0f},
+                          {"bottom left", 80, 24, 0.0f, 19.0f * 16.0f},
+                          {"bottom right", 80, 24, 56.0f * 8.0f, 19.0f * 16.0f},
+                          {"wide", 132, 40, 100.0f * 8.0f, 30.0f * 16.0f}};
+  const auto lines = [](const std::string &screen) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= screen.size()) {
+      std::size_t nl = screen.find('\n', start);
+      if (nl == std::string::npos)
+        nl = screen.size();
+      std::string l = screen.substr(start, nl - start);
+      if (!l.empty() && l.back() == '\r')
+        l.pop_back();
+      out.push_back(l);
+      start = nl + 1;
+    }
+    return out;
+  };
+  for (const Place &p : places) {
+    SCOPED_TRACE(p.name);
+    Widget c = checkbox("Long", "long");
+    c.tooltip = tip;
+    Widget w = window("Edge", {c});
+    w.has_pos = true;
+    w.pos_x = p.x;
+    w.pos_y = p.y;
+    Term t(group({w}));
+    t.width = p.cols;
+    t.height = p.rows;
+    t.key("Tab");
+    t.draw();
+    EXPECT_TRUE(t.shows("Starts here.")) << t.screen;
+    EXPECT_TRUE(t.shows("Ends here.")) << "its last words show\n" << t.screen;
+    const std::vector<std::string> rows = lines(t.screen);
+    for (const std::string &r : rows)
+      EXPECT_LE(cvc::text::display_width(r), static_cast<std::size_t>(p.cols)) << r;
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Ends here.", x, y));
+    EXPECT_EQ(y, p.rows - 1) << "its last row is the screen's\n" << t.screen;
+    ASSERT_TRUE(find_cell(t.screen, "Starts here.", x, y));
+    EXPECT_EQ(x, 1) << "a cell of margin";
+    EXPECT_GT(p.rows - y, 2) << "on several rows\n" << t.screen;
+  }
+
+  // Narrow and short: half the screen's rows, the last ending with the ellipsis.
+  {
+    Widget c = checkbox("Long", "long");
+    c.tooltip = tip;
+    Term t(group({c}));
+    t.width = 40;
+    t.height = 12;
+    t.key("Tab");
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Starts here.", x, y)) << t.screen;
+    EXPECT_EQ(y, 12 - 6) << "half the screen's rows\n" << t.screen;
+    const std::vector<std::string> rows = lines(t.screen);
+    ASSERT_GE(rows.size(), 12u);
+    const std::string &last = rows[11];
+    const std::string trimmed = last.substr(0, last.find_last_not_of(' ') + 1);
+    EXPECT_TRUE(trimmed.size() >= 3 &&
+                (trimmed.compare(trimmed.size() - 3, 3, "\xE2\x80\xA6") == 0 ||
+                 trimmed.compare(trimmed.size() - 3, 3, "...") == 0))
+        << "the last row shown ends with the ellipsis\n"
+        << t.screen;
+    for (const std::string &r : rows)
+      EXPECT_LE(cvc::text::display_width(r), 40u) << r;
+  }
+
+  // A short tooltip: one row, at the screen's last row, a cell in.
+  {
+    Widget c = checkbox("A", "a");
+    c.tooltip = "toggles the thing";
+    Term t(group({c}));
+    t.key("Tab");
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "toggles the thing", x, y)) << t.screen;
+    EXPECT_EQ(x, 1);
+    EXPECT_EQ(y, t.height - 1);
+    EXPECT_FALSE(
+        find_cell(lines(t.screen)[static_cast<std::size_t>(t.height - 2)], "toggles", x, y))
+        << "one row\n"
+        << t.screen;
+  }
+}
+
 // §5.19 a group with on_click is one item: a click on its text is the group's, a click on its
 // button the button's; Tab reaches the group before its button, Enter fires it, and focus marks it
 // in a gutter column.
@@ -2373,12 +2497,15 @@ TEST(AriadneFtxuiHosted, KeepsWindowBodiesAndAMenuModel) {
   EXPECT_FALSE(menus[0].items[0].checked);
   EXPECT_TRUE(menus[0].items[1].separator);
   EXPECT_EQ(menus[0].items[2].label, "Quit");
-  // §5.9: the built-in Windows menu reaches the host's menu bar too, ticked while "Win" is open.
+  // §5.9: the built-in Windows menu reaches the host's menu bar too, ticked while "Win" is open,
+  // after SH20's Main view.
   EXPECT_EQ(menus[1].label, "Windows");
-  ASSERT_EQ(menus[1].items.size(), 1u);
-  EXPECT_EQ(menus[1].items[0].label, "Win");
-  EXPECT_TRUE(menus[1].items[0].toggle);
-  EXPECT_TRUE(menus[1].items[0].checked);
+  ASSERT_EQ(menus[1].items.size(), 3u);
+  EXPECT_EQ(menus[1].items[0].label, "Main view");
+  EXPECT_TRUE(menus[1].items[1].separator);
+  EXPECT_EQ(menus[1].items[2].label, "Win");
+  EXPECT_TRUE(menus[1].items[2].toggle);
+  EXPECT_TRUE(menus[1].items[2].checked);
 
   const TermRows rows = t.be.render_window("w", 20, 4);
   ASSERT_EQ(rows.size(), 4u);
@@ -2477,6 +2604,63 @@ TEST(AriadneFtxuiHosted, InputGoesToTheWindowItIsFedFor) {
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Press, 1, 0));
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Release, 1, 0));
   EXPECT_EQ(val(t.app, "one"), "1");
+}
+
+// SH20 F0 hosted: the main view given the focus leaves no field focused: keys fed for the window
+// the host still has current type into no field of it.
+TEST(AriadneFtxuiHosted, TheMainViewsFocusLeavesNoFieldFocused) {
+  REQUIRE_FTXUI();
+  Term t(group({window("A", {input_text("User", "user")})}), hosted_opts());
+  t.be.render_window("A", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("ab"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  ASSERT_EQ(val(t.app, "user"), "ab");
+  t.be.focus_main_view(); // as the Runtime does
+  t.draw();
+  t.be.render_window("A", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::text_event("c"));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  EXPECT_EQ(val(t.app, "user"), "ab") << "no field has the keys";
+}
+
+// SH20 F3 hosted (tvision): a press on a field of the main view's own (on the host's desktop) gives
+// the main view the focus, and the field keeps the keyboard: the main view's taking the focus
+// blurs only a window's field.
+TEST(AriadneFtxuiHosted, APressOnTheMainViewsFieldKeepsItFocused) {
+  REQUIRE_FTXUI();
+  Term t(group({input_text("Note", "note"), window("A", {input_text("User", "user")})}),
+         hosted_opts());
+  ASSERT_TRUE(t.be.hosted_root());
+  t.be.render_window("A", 30, 4);
+  t.be.set_window_focus("A", ""); // the user is in A
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("ab"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  ASSERT_EQ(val(t.app, "user"), "ab");
+  ASSERT_FALSE(t.rt.focus_on_main());
+  // As tvision feeds a press on its desktop's view: App::getEvent says so, tell_focus reports no
+  // window, and the press reaches the field.
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Note: [", x, y)) << t.screen;
+  t.be.main_view_pressed();
+  t.be.set_window_focus("", "");
+  const int fx = x + 7; // in the field, past its label
+  t.be.feed_window(t.rt, "", TermEvent::mouse_event(TermEvent::Mouse::Press, fx, y));
+  t.be.feed_window(t.rt, "", TermEvent::mouse_event(TermEvent::Mouse::Release, fx, y));
+  t.draw();
+  t.draw();
+  EXPECT_TRUE(t.rt.focus_on_main());
+  t.be.feed_window(t.rt, "", TermEvent::text_event("x"));
+  t.be.feed_window(t.rt, "", TermEvent::key_event("Return"));
+  t.draw();
+  EXPECT_EQ(val(t.app, "note"), "x") << "the field clicked has the keys\n" << t.screen;
+  EXPECT_EQ(val(t.app, "user"), "ab");
 }
 
 // §5.10 on the tvision desktop: Enter in a window's field presses that window's default button.
@@ -5263,7 +5447,9 @@ struct TypistShell {
   FtxuiBackend be;
   AppRuntime art{app, "ui.shell"};
   std::string screen;
-  TypistShell(const std::string &name, FtxuiBackend::Options opts) : be(opts) {
+  TypistShell(const std::string &name, FtxuiBackend::Options opts,
+              const char *shell_doc = kTypistShell)
+      : be(opts) {
     dir = cvc_test::own_temp_path(name);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
@@ -5271,7 +5457,7 @@ struct TypistShell {
       std::ofstream(dir / file, std::ios::binary) << text;
       return (dir / file).generic_string();
     };
-    const std::string shell = write("shell.ari", kTypistShell);
+    const std::string shell = write("shell.ari", shell_doc);
     const std::string alpha = write("alpha.ari", typist_doc("Alpha", "[16, 64]"));
     const std::string beta = write("beta.ari", typist_doc("Beta", "[400, 64]"));
     art.set_backend(be);
@@ -5400,6 +5586,195 @@ TEST(AriadneFtxuiShell, HostedTheHostSaysWhichWindowHasTheFocusAndThePointer) {
   s.be.set_window_focus("", "");
   s.frame();
   EXPECT_EQ(s.get("ariadne.focus"), "") << "the desktop has the focus";
+}
+
+// ARIADNE_SHELL_SH20.md F4a: the focused window closed passes the focus to the window that had it
+// before, as a window manager does.
+TEST(AriadneFtxuiShell, TheFocusedWindowClosedPassesTheFocusOn) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_close", FtxuiBackend::Options{});
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.get("apps.b.status") == "open" &&
+           s.screen.find("Beta note") != std::string::npos;
+  })) << s.screen;
+  ASSERT_TRUE(s.click("Beta")) << s.screen;
+  ASSERT_TRUE(s.click("Alpha")) << s.screen;
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.a");
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0); // its program's
+  ASSERT_TRUE(s.until([&] { return s.screen.find("Alpha note") == std::string::npos; }))
+      << s.screen;
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.focus") == "includes.b"; }))
+      << s.get("ariadne.focus") << "\n"
+      << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus_on"), "window");
+}
+
+// SH20 F3 hosted (tvision): a press over no window asks the host to select none
+// (take_main_view_focus, once), and the host's move to no window keeps the main view's focus.
+TEST(AriadneFtxuiShell, HostedAMainViewPressAsksTheHostToSelectNoWindow) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_main", hosted_opts());
+  std::string beta;
+  ASSERT_TRUE(s.until([&] {
+    for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows())
+      if (w.title == "Beta")
+        beta = w.id;
+    return !beta.empty();
+  })) << s.get("apps.b.error");
+  s.be.set_window_focus(beta, "");
+  s.frame();
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.b");
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonDown), 90, 30, 0, 0, 1, 1);
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonUp), 90, 30, 0, 0, 1, 1);
+  bool asked = false;
+  for (int i = 0; i < 20 && !asked; ++i) {
+    s.frame();
+    asked = s.be.take_main_view_focus();
+  }
+  EXPECT_TRUE(asked) << "the host is asked to select no window";
+  EXPECT_FALSE(s.be.take_main_view_focus()) << "once";
+  EXPECT_EQ(s.get("ariadne.focus"), "");
+  EXPECT_EQ(s.get("ariadne.focus_on"), "main");
+  s.be.set_window_focus("", "");
+  s.frame();
+  s.frame();
+  EXPECT_EQ(s.get("ariadne.focus_on"), "main") << "the host's answer keeps it";
+  EXPECT_EQ(s.get("includes.a.clicks") + s.get("includes.b.clicks"), "") << "over no window";
+}
+
+// SH20 F1 hosted (tvision): the host's answer to the Runtime's own ask for the main view is no
+// press on it. An application given the focus with no window of its own open keeps it.
+namespace {
+// Hosted (tvision), Beta focused, Alpha closed, then (app-focus "a"): a has the focus on no window
+// of its own, and the host has taken the Runtime's ask for the main view and answered it (its
+// focus on no window).
+void focus_a_on_no_window(TypistShell &s) {
+  const auto id_of = [&](const std::string &title) {
+    for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows())
+      if (w.title == title)
+        return w.id;
+    return std::string();
+  };
+  ASSERT_TRUE(s.until([&] { return !id_of("Alpha").empty() && !id_of("Beta").empty(); }));
+  s.be.set_window_focus(id_of("Beta"), "");
+  s.frame();
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.b");
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0);
+  ASSERT_TRUE(s.until([&] { return id_of("Alpha").empty(); }));
+  bool ended = false;
+  s.art.run_program("(app-focus \"a\")", [&](const std::string &) { ended = true; });
+  ASSERT_TRUE(s.until([&] { return ended && s.get("ariadne.focus") == "includes.a"; }));
+  EXPECT_EQ(s.get("ariadne.focus_on"), "none");
+  bool asked = false; // the host takes the ask, then says its focus is on no window
+  for (int i = 0; i < 20 && !asked; ++i) {
+    s.frame();
+    asked = s.be.take_main_view_focus();
+  }
+  ASSERT_TRUE(asked);
+  s.be.set_window_focus("", "");
+  for (int i = 0; i < 3; ++i)
+    s.frame();
+}
+} // namespace
+
+TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_answer", hosted_opts());
+  ASSERT_NO_FATAL_FAILURE(focus_a_on_no_window(s));
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.a") << "the answer is no press on the main view";
+  EXPECT_EQ(s.get("ariadne.focus_on"), "none");
+}
+
+// SH20 F1 an application given the focus on no window of its own takes the keys: the main view's
+// own field (the shell's Search, outside every window) that had them is blurred, not kept as when
+// the main view takes the focus.
+TEST(AriadneFtxuiShell, AnApplicationOnNoWindowTakesTheKeysFromTheMainViewsField) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_no_window_keys", FtxuiBackend::Options{},
+                R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - input_text: Search
+    bind: search
+  - mounts: apps
+    grants: [delegate.keys, delegate.pointer]
+)");
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.screen.find("Alpha note") != std::string::npos;
+  })) << s.get("apps.a.error")
+      << s.screen;
+  int x = 0, y = 0;
+  const std::size_t bar = s.screen.find('\n');
+  ASSERT_TRUE(find_cell(s.screen.substr(bar + 1), "Search: [", x, y)) << s.screen;
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Press, x + 9, y + 1));
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Release, x + 9, y + 1));
+  s.frame();
+  for (const char c : std::string("ab"))
+    s.route(TermEvent::text_event(std::string(1, c)));
+  s.route(TermEvent::key_event("Return"));
+  ASSERT_TRUE(s.until([&] { return s.get("search") == "ab"; })) << s.screen;
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0);
+  ASSERT_TRUE(s.until([&] { return s.screen.find("Alpha note") == std::string::npos; }));
+  bool ended = false;
+  s.art.run_program("(app-focus \"a\")", [&](const std::string &) { ended = true; });
+  ASSERT_TRUE(s.until([&] { return ended && s.get("ariadne.focus") == "includes.a"; }));
+  ASSERT_EQ(s.get("ariadne.focus_on"), "none");
+  s.route(TermEvent::text_event("x"));
+  EXPECT_TRUE(s.until([&] { return s.get("includes.a.typed") == "X"; }))
+      << "typed: " << s.get("includes.a.typed") << "\n"
+      << s.screen;
+  EXPECT_EQ(s.get("search"), "ab");
+}
+
+// SH20 F3 hosted (tvision): after that answer the host reports no window already, and a press on
+// its bare desktop reaches the Runtime all the same (tvision says so, main_view_pressed): the main
+// view takes the focus.
+TEST(AriadneFtxuiShell, HostedADesktopPressAfterTheAnswerTakesTheMainView) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_press_after", hosted_opts());
+  ASSERT_NO_FATAL_FAILURE(focus_a_on_no_window(s));
+  ASSERT_EQ(s.get("ariadne.focus_on"), "none");
+  s.be.main_view_pressed();      // App::getEvent's press on the bare desktop
+  s.be.set_window_focus("", ""); // and tell_focus's report, no window as before
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.focus_on") == "main"; }))
+      << s.get("ariadne.focus") << " " << s.get("ariadne.focus_on");
+}
+
+// SH20 F2 an application asking for attention has the mark beside its name in the bar, outside
+// the title: its menu opens by the same title.
+TEST(AriadneFtxuiShell, TheAttentionMarkIsDrawnBesideTheName) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_attention", FtxuiBackend::Options{});
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.get("apps.b.status") == "open" &&
+           s.screen.find("Beta note") != std::string::npos;
+  })) << s.screen;
+  ASSERT_TRUE(s.click("Beta")) << s.screen; // input since Alpha opened, none of Alpha's
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.raise").value(1); // its own raise
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.apps.a.attention") == "1"; })) << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.b") << "lifted without the focus";
+  const std::string bar = s.screen.substr(0, s.screen.find('\n'));
+  const bool marked =
+      bar.find("Alpha\xE2\x80\xA2") != std::string::npos || bar.find("Alpha*") != std::string::npos;
+  EXPECT_TRUE(marked) << bar;
+  EXPECT_EQ(bar.find("Beta\xE2\x80\xA2"), std::string::npos) << bar;
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(bar, "Alpha", x, y)) << bar;
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Press, x, 0));
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Release, x, 0));
+  s.frame();
+  EXPECT_NE(s.screen.find("Quit Alpha"), std::string::npos) << "its menu opened\n" << s.screen;
 }
 
 // ---- ARIADNE_SHELL.md 4.7, 4.5 what a mounted document adds, and Permissions... ---------------

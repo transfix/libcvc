@@ -158,9 +158,11 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/async_evaluator.h
   ../../inc/cvc/state/state_exec/async_stackless_evaluator.h
   ../../inc/cvc/state/state_exec/state_value_codec.h
+  ../../inc/cvc/state/state_exec/snapshot_digest.h
   ../../inc/cvc/state/state_exec/data_job.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
+  ../../inc/cvc/state/state_exec/process_snapshot.h
   ../../inc/cvc/state/state_exec/memory_tracker.h
   ../../inc/cvc/state/state_exec/scheduler_base.h
   ../../inc/cvc/state/state_exec/scheduler.h
@@ -489,6 +491,7 @@ set(SOURCE_FILES
   state/state_exec/async_stackless_evaluator.cpp
   state/state_exec/state_value_codec.cpp
   state/state_exec/value_cbor.cpp
+  state/state_exec/snapshot_digest.cpp
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
@@ -517,6 +520,9 @@ set(SOURCE_FILES
   state/state_exec/lock_manager.cpp
   state/state_exec/lock_home.cpp
   state/state_exec/lock_intrinsics.cpp
+  state/state_exec/process_snapshot.cpp
+  state/state_exec/snapshot_intrinsics.cpp
+  state/state_exec/snapshot_intrinsics.h
   state/state_exec/priority.cpp
   core/world_clock.cpp
   core/world_clock_binding.cpp
@@ -2014,6 +2020,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# The main view's frame rate as the main window's fps overlay shows it (ARIADNE_SHELL.md 4.14).
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/frame_rate.h)
 # A canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1): the display list in state,
 # its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
 list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)

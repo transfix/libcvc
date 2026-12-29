@@ -67,6 +67,15 @@ void validate(const mujoco_robot_options &o) {
                                "': a setting must be NaN (keep) or finite, and all but the angle "
                                ">= 0");
   }
+  for (const mujoco_payload &p : o.payloads) {
+    if (p.body.empty() || p.name.empty())
+      throw cvc::physics_error("mujoco_robot: a payload needs the body it rides on and a name");
+    if (!std::isfinite(p.mass) || p.mass <= 0.0 || !finite(p.pos) || !finite(p.half) ||
+        p.half.x < 0.0 || p.half.y < 0.0 || p.half.z < 0.0)
+      throw cvc::physics_error("mujoco_robot: payload '" + p.name +
+                               "': its mass must be finite and > 0, its centre finite and its "
+                               "half extents finite and >= 0");
+  }
 }
 
 #ifdef CVC_WITH_MUJOCO

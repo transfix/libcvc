@@ -1278,6 +1278,7 @@ struct FtxuiBackend::Impl {
   std::string shown_plain;
   std::vector<Layer> layers;
   fx::Elements popups;
+  std::string frame_rate; // ARIADNE_SHELL.md 4.14 this frame's draw_frame_rate, "" for none
   fx::Element menubar;
   fx::Element root = fx::text("");
   std::string tooltip;
@@ -1578,6 +1579,16 @@ struct FtxuiBackend::Impl {
   // the focused widget's, else the one last clicked or raised; hosted, the host's, as is the
   // window under the pointer (standalone that is the window at ptr_x, ptr_y).
   std::string focus_win, host_hover;
+  // ARIADNE_SHELL_SH20.md 5.4 the windows drawn this walk and the last; hosted, the Runtime's ask
+  // for no window (take_main_view_focus), the host's move to no window (main_view_focused), and
+  // the windows the host closed lately (by the walk it closed them in), whose "" is not one.
+  std::set<std::string> drawn_now, drawn_last;
+  bool main_focus_asked = false, main_focused_once = false;
+  // SH20 the host took the Runtime's ask for the main view: its report of no window that follows
+  // is its answer, not the user's press.
+  bool main_answer_due = false;
+  std::map<std::string, long> host_closed;
+  bool attention_next = false;  // begin_menu_with: the next menu title gets the attention mark
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
@@ -3467,6 +3478,14 @@ struct FtxuiBackend::Impl {
     return std::make_shared<HalfBlockImage>(background_scaled, cols, rows, opt.image_color);
   }
 
+  // ARIADNE_SHELL.md 4.14 the frame rate at the right end of row `y`; nullptr while it is off.
+  fx::Element frame_rate_el(int y) const {
+    if (frame_rate.empty())
+      return nullptr;
+    const int w = fx::string_width(frame_rate);
+    return place(fx::text(frame_rate) | fx::clear_under, std::max(0, term_w - w), y);
+  }
+
   void compose() {
     fx::Elements base = stack.empty() ? fx::Elements{} : std::move(stack.front().items);
     fx::Element backdrop_el = backdrop();
@@ -3474,6 +3493,8 @@ struct FtxuiBackend::Impl {
       root = base.empty() ? fx::emptyElement() : fx::vbox(std::move(base));
       if (backdrop_el)
         root = fx::dbox({backdrop_el, root});
+      if (fx::Element fps = frame_rate_el(0))
+        root = fx::dbox({root, fps}); // the desktop's top right, under tvision's windows
       walk.bodies[""] = Walk::Body{"", false, root, std::move(win_popups[""])};
       return;
     }
@@ -3484,16 +3505,29 @@ struct FtxuiBackend::Impl {
     fx::Elements screen;
     if (backdrop_el)
       screen.push_back(backdrop_el); // under everything; widgets draw over it
+    const bool bar = menubar != nullptr;
     screen.push_back(fx::vbox(std::move(column)));
+    if (fx::Element fps = frame_rate_el(bar ? 1 : 0))
+      screen.push_back(fps); // over the main window, under the windows and the menus
     std::stable_sort(layers.begin(), layers.end(),
                      [](const Layer &a, const Layer &b) { return a.z < b.z; });
     for (Layer &l : layers)
       screen.push_back(std::move(l.el));
     for (fx::Element &p : popups)
       screen.push_back(std::move(p));
-    if (!tooltip.empty())
-      screen.push_back(place(fx::text(" " + tooltip + " ") | fx::inverted | fx::clear_under, 0,
-                             std::max(0, term_h - 1)));
+    if (!tooltip.empty()) {
+      // §10.2 wrapped to the terminal's columns, a cell of margin each side, on as many rows as it
+      // needs up to half the screen, the last on the screen's last row: one that fits a row is
+      // drawn as it always was.
+      const std::vector<std::string> rows =
+          FtxuiBackend::tooltip_rows(tooltip, std::max(1, term_w - 2), std::max(1, term_h / 2),
+                                     self && self->unicode_glyphs() ? "\xE2\x80\xA6" : "...");
+      fx::Elements lines;
+      for (const std::string &r : rows)
+        lines.push_back(fx::text(" " + r + " "));
+      screen.push_back(place(fx::vbox(std::move(lines)) | fx::inverted | fx::clear_under, 0,
+                             std::max(0, term_h - static_cast<int>(rows.size()))));
+    }
     if (!gfx_walk.empty())
       screen.push_back(std::make_shared<PixelFinish>(gfx_walk)); // after every layer
     root = fx::dbox(std::move(screen));
@@ -3584,6 +3618,7 @@ void FtxuiBackend::begin_frame() {
   m.layers.clear();
   m.popups.clear();
   m.win_popups.clear();
+  m.frame_rate.clear(); // ARIADNE_SHELL.md 4.14 drawn again this frame, or not at all
   m.menubar = nullptr;
   m.tooltip.clear();
   m.last_item.clear();
@@ -3594,10 +3629,18 @@ void FtxuiBackend::begin_frame() {
   m.have_tracks = false;
   m.have_columns = false;
   m.gfx_walk.clear();
+  m.drawn_now.clear();
 }
 
 void FtxuiBackend::end_frame() {
   Impl &m = *m_;
+  // SH20 F4a a focused window this walk did not draw keeps no focus: the Runtime's successor
+  // takes it.
+  if (!m.opt.hosted && !m.focus_win.empty() && !m.drawn_now.count(m.focus_win))
+    m.focus_win.clear();
+  m.drawn_last = m.drawn_now;
+  for (auto c = m.host_closed.begin(); c != m.host_closed.end();)
+    c = m.walks > c->second + 2 ? m.host_closed.erase(c) : std::next(c);
   // An unbalanced walk (a backend throw mid-tree) leaves frames open; fold them into the root so
   // the screen still shows what was emitted.
   while (m.stack.size() > 1) {
@@ -3698,11 +3741,14 @@ bool FtxuiBackend::begin_menu(const char *label) {
     ++m.ctx_depth;
     return true;
   }
+  const bool attention = std::exchange(m.attention_next, false); // SH20 begin_menu_with
+  // Its mark, after the title and outside it: the title is what the menu is keyed by.
+  const std::string mark = !attention ? std::string() : unicode_glyphs() ? "\xE2\x80\xA2" : "*";
   if (m.top().type == Impl::Frame::Type::Menubar && m.opt.hosted) {
     // Hosted: every menu is "open" to the walk, so its items are emitted (and so can be activated)
     // and recorded into the model; nothing is drawn.
     const std::string mid = std::string("menu|") + label;
-    m.walk.menus.push_back(HostedMenu{label, {}});
+    m.walk.menus.push_back(HostedMenu{label, {}, attention});
     Impl::Frame f;
     f.type = Impl::Frame::Type::Menu;
     f.id = mid;
@@ -3714,9 +3760,9 @@ bool FtxuiBackend::begin_menu(const char *label) {
     const std::string mid = std::string("menu|") + label;
     m.walk.menu_titles.push_back(mid);
     m.claim_ids(mid);                                // §13 a menu's title stands for it
-    m.top().bar_cols += fx::string_width(label) + 2; // the tray's room is what the titles leave
-    const bool open = m.open_menu == mid;
-    fx::Element t = fx::text(std::string(" ") + label + " ");
+    m.top().bar_cols += fx::string_width(label) + 2 + fx::string_width(mark); // the tray's room
+    const bool open = m.open_menu == mid; // is what the titles leave
+    fx::Element t = fx::text(std::string(" ") + label + mark + " ");
     if (!open)
       t = t | fx::inverted; // the bar is inverted; the open menu's title stands out by NOT being
     m.add(t | fx::reflect(m.boxes[mid]));
@@ -3746,7 +3792,7 @@ bool FtxuiBackend::begin_menu(const char *label) {
       m.sub_focus_first = true;
     }
     const bool open = m.open_subs.size() > depth && m.open_subs[depth] == id;
-    fx::Element el = fx::text(std::string(" ") + label + " \xE2\x96\xB8 "); // U+25B8
+    fx::Element el = fx::text(std::string(" ") + label + mark + " \xE2\x96\xB8 "); // U+25B8
     if (m.has_focus(id) || open)
       el = el | fx::inverted;
     m.leaf(id, true, el);
@@ -3764,12 +3810,12 @@ bool FtxuiBackend::begin_menu(const char *label) {
   }
   // A submenu, or a menu outside the bar: an always-open list under a header line. Hosted, a
   // submenu's title goes into the model, and its items after it, one deeper.
-  m.add(fx::text(std::string(label) + " ▸") | fx::bold);
+  m.add(fx::text(std::string(label) + mark + " ▸") | fx::bold);
   Impl::Frame f;
   f.type = Impl::Frame::Type::InlineMenu;
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem sub;
-    sub.label = label;
+    sub.label = attention ? std::string(label) + " " + mark : std::string(label);
     sub.submenu = true;
     m.hosted_add(std::move(sub));
     ++m.hosted_depth;
@@ -4130,6 +4176,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
                                 float /*border*/, bool *p_open) {
   Impl &m = *m_;
   const std::string wid = id ? id : title;
+  m.drawn_now.insert(wid);
   Impl::Win &w = m.windows[wid];
   const bool fresh = !w.placed;
   // §11.4 apply-once seed: the persisted geometry (or the authored pos) places the window the
@@ -6373,6 +6420,7 @@ std::array<float, 4> FtxuiBackend::main_window_area() const {
   return {static_cast<float>(cols * s.opt.cell_px_w), static_cast<float>(rows) * rpx, 1.0f,
           static_cast<float>(s.opt.cell_px_h) / rpx};
 }
+void FtxuiBackend::draw_frame_rate(const std::string &text) { m_->frame_rate = text; }
 
 void FtxuiBackend::set_background(const std::string &image_name) {
   m_->background = image_name;
@@ -6846,8 +6894,55 @@ bool FtxuiBackend::feed_window(Runtime &rt, const std::string &id, const TermEve
 }
 
 void FtxuiBackend::set_window_focus(const std::string &focused, const std::string &hovered) {
-  m_->focus_win = focused;
-  m_->host_hover = hovered;
+  Impl &m = *m_;
+  // SH20 F3 the host moved its focus off a window it drew last walk to none, by the user's act (a
+  // press on its desktop): a press on the main view. Not after that window closed, nor as the
+  // host's answer to the Runtime's own ask (focus_main_view).
+  if (focused.empty() && !m.focus_win.empty() && m.drawn_last.count(m.focus_win) &&
+      !m.host_closed.count(m.focus_win) && !m.main_answer_due)
+    m.main_focused_once = true;
+  if (focused.empty() || focused != m.focus_win)
+    m.main_answer_due = false; // answered (no window), or the host picked a window since
+  m.focus_win = focused;
+  m.host_hover = hovered;
+}
+
+bool FtxuiBackend::take_main_view_focus() {
+  const bool asked = std::exchange(m_->main_focus_asked, false);
+  m_->main_answer_due = m_->main_answer_due || asked;
+  return asked;
+}
+
+void FtxuiBackend::focus_main_view() {
+  Impl &m = *m_;
+  // A window's field loses the focus, and commits on the next walk; keys typed after reach no
+  // window's field. A field of the main view's own (outside every window: hosted, on the host's
+  // desktop, where a press on it gave the main view the focus) keeps it. Hosted, the host selects
+  // no window, then says so (set_window_focus).
+  const Impl::Item *field = m.focused.empty() ? nullptr : m.find_item(m.last, m.focused);
+  if (!field || !field->win.empty())
+    m.set_focus("");
+  if (m.opt.hosted) {
+    m.main_focus_asked = true;
+    return;
+  }
+  m.focus_win.clear();
+}
+
+void FtxuiBackend::focus_no_window() {
+  m_->set_focus(""); // every field: the keys are the application's (F1)
+  focus_main_view();
+}
+
+bool FtxuiBackend::main_view_focused() { return std::exchange(m_->main_focused_once, false); }
+
+void FtxuiBackend::main_view_pressed() { m_->main_focused_once = true; }
+
+bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &look) {
+  m_->attention_next = look.attention;
+  const bool open = begin_menu(label);
+  m_->attention_next = false;
+  return open;
 }
 
 void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
@@ -6865,6 +6960,7 @@ void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
 void FtxuiBackend::close_window(Runtime &rt, const std::string &id) {
   Impl &m = *m_;
   m.close_win = id;
+  m.host_closed[id] = m.walks; // SH20 its "" after is no press on the desktop
   {
     const Impl::Feeding feeding(m);
     rt.render();
@@ -7270,9 +7366,18 @@ FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &app, const RunOptions &opts)
 
 bool FtxuiBackend::available() { return true; }
 
+namespace {
+// The cells a code point takes on the terminal (0 for a combining mark).
+int term_cells(const std::string &cp) { return std::max(0, fx::string_width(cp)); }
+} // namespace
+
 #else // !CVC_ARIADNE_FTXUI — inert stub so libcvc builds without FTXUI.
 
 struct FtxuiBackend::Impl {};
+
+namespace {
+int term_cells(const std::string &) { return 1; } // no FTXUI: a cell a code point
+} // namespace
 FtxuiBackend::FtxuiBackend() : m_(new Impl) {}
 FtxuiBackend::FtxuiBackend(const Options &) : m_(new Impl) {}
 FtxuiBackend::~FtxuiBackend() = default;
@@ -7412,6 +7517,7 @@ void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
 void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
 std::array<float, 4> FtxuiBackend::main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
+void FtxuiBackend::draw_frame_rate(const std::string &) {}
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }
@@ -7466,6 +7572,14 @@ FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &, const RunOptions &) { retu
 void FtxuiBackend::forward_to_document(AppRuntime &, const TermEvent &) const {}
 void FtxuiBackend::post_taken(Runtime &, const TermEvent &) const {}
 void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
+bool FtxuiBackend::take_main_view_focus() { return false; }
+void FtxuiBackend::focus_main_view() {}
+void FtxuiBackend::focus_no_window() {}
+bool FtxuiBackend::main_view_focused() { return false; }
+void FtxuiBackend::main_view_pressed() {}
+bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &) {
+  return begin_menu(label);
+}
 bool FtxuiBackend::reports_focus() const { return false; }
 bool FtxuiBackend::window_focused() const { return false; }
 bool FtxuiBackend::window_hovered() const { return false; }
@@ -7489,6 +7603,99 @@ void FtxuiBackend::route(Runtime &rt, const TermEvent &ev,
 
 void FtxuiBackend::deliver(AppRuntime &app, const TermEvent &ev) {
   route(app.runtime(), ev, nullptr, [&](const TermEvent &e) { forward_to_document(app, e); });
+}
+
+std::vector<std::string> FtxuiBackend::tooltip_rows(const std::string &text, int cols, int max_rows,
+                                                    const std::string &ellipsis) {
+  cols = std::max(1, cols);
+  max_rows = std::max(1, max_rows);
+  std::vector<std::string> rows;
+  std::size_t end = text.size(); // line breaks at its end make no rows
+  while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r'))
+    --end;
+  std::size_t from = 0;
+  while (from <= end) { // each of its own lines (a CR before the LF dropped)
+    std::size_t to = text.find('\n', from);
+    if (to == std::string::npos || to > end)
+      to = end;
+    std::string line = text.substr(from, to - from);
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    from = to + 1;
+    // Greedy: a row takes code points while they fit; one that does not breaks the row at its last
+    // space (dropped), or, with none, where it is.
+    std::string cur;
+    int used = 0;
+    std::size_t space = std::string::npos; // the last space in cur
+    for (std::size_t i = 0; i < line.size();) {
+      std::size_t j = i + 1;
+      while (j < line.size() && (static_cast<unsigned char>(line[j]) & 0xC0) == 0x80)
+        ++j;
+      const std::string cp = line.substr(i, j - i);
+      const int w = term_cells(cp);
+      if (used + w > cols && !cur.empty()) {
+        if (cp == " ") { // the break is here: the space goes
+          rows.push_back(cur);
+          cur.clear();
+          used = 0;
+          space = std::string::npos;
+          i = j;
+          continue;
+        }
+        if (space != std::string::npos && space > 0) {
+          rows.push_back(cur.substr(0, space));
+          cur.erase(0, space + 1);
+        } else {
+          rows.push_back(cur);
+          cur.clear();
+        }
+        used = 0;
+        space = std::string::npos;
+        for (std::size_t k = 0; k < cur.size();) { // what moved down: its width, its last space
+          std::size_t l = k + 1;
+          while (l < cur.size() && (static_cast<unsigned char>(cur[l]) & 0xC0) == 0x80)
+            ++l;
+          if (cur[k] == ' ')
+            space = k;
+          used += term_cells(cur.substr(k, l - k));
+          k = l;
+        }
+      }
+      if (cp == " ")
+        space = cur.size();
+      cur += cp;
+      used += w;
+      i = j;
+    }
+    rows.push_back(cur);
+    if (to == end)
+      break;
+  }
+  if (static_cast<int>(rows.size()) > max_rows) {
+    rows.resize(static_cast<std::size_t>(max_rows));
+    // The last row shown ends with the ellipsis: code points off its end until it fits.
+    std::string &last = rows.back();
+    const auto width = [](const std::string &s) {
+      int n = 0;
+      for (std::size_t k = 0; k < s.size();) {
+        std::size_t l = k + 1;
+        while (l < s.size() && (static_cast<unsigned char>(s[l]) & 0xC0) == 0x80)
+          ++l;
+        n += term_cells(s.substr(k, l - k));
+        k = l;
+      }
+      return n;
+    };
+    const int ew = width(ellipsis);
+    while (!last.empty() && width(last) + ew > cols) {
+      std::size_t k = last.size() - 1;
+      while (k > 0 && (static_cast<unsigned char>(last[k]) & 0xC0) == 0x80)
+        --k;
+      last.erase(k);
+    }
+    last += ellipsis;
+  }
+  return rows;
 }
 
 // A spinner's braille dots need a terminal that shows them: not the Linux console (its font has

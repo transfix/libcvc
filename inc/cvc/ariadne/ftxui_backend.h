@@ -143,6 +143,17 @@ public:
   bool window_focused() const override;
   bool window_hovered() const override;
   bool item_has_keyboard() const override;
+  // ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: no window keeps it, a window's focused
+  // field blurred (committed), the main view's own field kept; hosted, the host is asked
+  // (take_main_view_focus). main_view_focused: once, after the host moved its focus off a drawn
+  // window to no window (its desktop), or said its main view was pressed (main_view_pressed).
+  void focus_main_view() override;
+  // F1 an application on no window: as focus_main_view, and every field blurred, the main view's
+  // own too, so the keys go to that application.
+  void focus_no_window() override;
+  bool main_view_focused() override;
+  // SH20 F2 an application's menu marked for attention: the mark after its title, outside it.
+  bool begin_menu_with(const char *label, const MenuItemLook &look) override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
   // §5.32 a modal window opens near the middle of the screen and stays at the front, with the
   // keyboard (hosted: the host raises it each frame).
@@ -325,6 +336,11 @@ public:
   // The screen in a canvas's px (a column cell_px_w, a row a canvas row), and the pointer's
   // (cell_px_w x cell_px_h a cell) per px across and down. None on a terminal without colour.
   std::array<float, 4> main_window_area() const override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, in the top-right cells below the menu bar (a
+  // hosted backend: the desktop's top row), over the main window and under every window and menu,
+  // on cells cleared to the terminal's own colours. It takes no input. A terminal's frame is a
+  // repaint, at most RunOptions::fps a second.
+  void draw_frame_rate(const std::string &text) override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;
@@ -430,6 +446,7 @@ public:
   struct HostedMenu {
     std::string label;
     std::vector<HostedMenuItem> items;
+    bool attention = false; // SH20 F2 its application waits for the focus: a mark after its label
   };
   // §5.22 one of the tray's icons. A button's `id` is an item the host activates
   // (activate_menu_item); a menu's items are activated the same way.
@@ -445,6 +462,11 @@ public:
   std::vector<HostedTrayIcon> hosted_tray() const;  // its tray, left to right (§5.22)
   bool hosted_root() const;                         // whether body "" has any widgets
   std::string tooltip() const;                      // the focused / hovered widget's tooltip
+  // §10.2 a tooltip on a terminal: `text` word-wrapped to `cols` cells, its own line breaks kept,
+  // the space a row breaks at dropped and a word longer than `cols` cut. At most `max_rows` rows:
+  // when it needs more, the last row shown ends with `ellipsis`. At least one row.
+  static std::vector<std::string> tooltip_rows(const std::string &text, int cols, int max_rows,
+                                               const std::string &ellipsis);
   // §5.28 / §5.30 the context menu open, for a host that shows it itself
   // (Options::host_draws_context_menu): `win`, its window ("" the body outside every window), the
   // cell it hangs from in that body, and its entries: the leaf's own (ids "ctx#<i>"), then the
@@ -496,6 +518,13 @@ public:
   // The window the host's keyboard focus is in and the one under its pointer ("" its desktop,
   // outside every window), for window_focused and window_hovered (4.6).
   void set_window_focus(const std::string &focused, const std::string &hovered);
+  // ARIADNE_SHELL_SH20.md 5.4: true once after the Runtime gave the main view the focus, for the
+  // host to select no window (tvision: its desktop).
+  bool take_main_view_focus();
+  // SH20 F3 the host's user pressed its main view (tvision: the bare desktop, or a widget drawn
+  // there): main_view_focused() answers true once, whatever window the host reported before (none
+  // too, as after the Runtime gave an application the focus on no window).
+  void main_view_pressed();
   // The host's screen size in cells, which percent sizes resolve against.
   void set_screen_size(int width, int height);
 

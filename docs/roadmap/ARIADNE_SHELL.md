@@ -339,9 +339,10 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
     *Permissions...* and Restart); Escape held for a second (`Runtime::post_input`, whoever takes
     the key, the auto-repeat keeping one hold) sends the front application back. Both go through
     the gate's `set_front` as the user's, which no `override` sends back.
-  - **Input and Settings.** A press on the main view that no window takes gives the keyboard
-    focus to the front application (`ariadne.focus`, 4.6), and the pointer over the main view
-    goes to its `on_pointer:` when it holds `delegate.pointer`. `ariadne.scene_focus` names the
+  - **Input and Settings.** The front application has the keyboard focus on the main view
+    (`ariadne.focus`, 4.6) when the user put it there, and after a press on the main view (spec
+    §6.1); the pointer over the main view goes to its `on_pointer:` when it holds
+    `delegate.pointer`. `ariadne.scene_focus` names the
     scene arigl's Settings act on: the front application's (or the document's, none in front)
     after a press on the main view, and an application's whose window takes the focus while its
     scene is drawn; opening a menu moves neither. arigl's `scene_settings` (shadows, grid, axes,
@@ -571,12 +572,15 @@ root:
 ### 4.6 Input, signals and the command line
 
 - **Keys.** The parent's `keys:` bindings match first, and a key one of them binds never reaches
-  a mounted document. The parent's `on_key:` sees every key, as today. Then a key goes to at most
-  one mounted document holding `delegate.keys`: the front application while the main view has
-  focus, or the application whose window (its scene window or another of its own) has focus.
-  Ctrl+Tab, a shell binding, moves the focus from one application to the next. No mounted
-  document gets a key while a text field outside it has the keyboard, which keeps the reason
-  §6.3 gives.
+  a mounted document. The parent's `on_key:` sees every key, as today. A key then goes to at most
+  one mounted document holding `delegate.keys`: the focused application (spec §6.1), on a window
+  or on the main view. Whatever the user puts in front has the focus; an application's own
+  request takes it only as spec §6.1 rule 2 allows, and otherwise asks for attention; what goes
+  passes the focus on (*The focus*, below). No mounted document gets a key while a text field
+  outside it has the keyboard, which keeps the reason §6.3 gives, or while a modal prompt that is
+  not its own shows. The shell binds no Ctrl+Tab of its own (*As built in SH7*); ImGui's own
+  Ctrl+Tab moves between windows (*The focus*, below), and from the keyboard the Windows menu's
+  items and *Main view* move the focus.
 - **An application's key bindings** live at `<sub>.keys.<id>`, its own. The Controls window lists
   them under the application's name, after the parent's, and marks a key the parent's shadows.
 - **Pointer.** Events over the main view go to the front application's `on_pointer:`, and events
@@ -673,6 +677,36 @@ root:
   document's tests alone and mounted, and two apps side by side). `ari test --mounted` runs a
   document as a shell's application; `ari_grants_alone` and `ari_grants_mounted` run
   `src/ari/tests/grants_component.ari` both ways.
+
+**The focus (SH20; decided by Joe, 2026-12-25).** "In general, whatever is in front should get
+input focus. Use the same rules as traditional window managers for this." Spec §6.1 is the rule;
+[ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md) is the design and names the sources.
+
+| Spec §6.1 | The rule | The window managers it copies |
+|---|---|---|
+| The stack | main view, windows, the reader's sheet and questions, modal prompts, menus | EWMH's stacking order (DESKTOP at the bottom); Win32's topmost band |
+| Rule 1 | the user's act gives the focus: in front, on the main view; raised, in its windows | EWMH `_NET_ACTIVE_WINDOW` from a pager (source 2); Win32's foreground on a click or Alt+Tab; the Dock |
+| Rule 2 | an application's own request takes it only after its own input or the user's none; else attention | KWin's `allowWindowActivation` and `demandAttention`; Mutter's user-time check |
+| Rule 3 | a click focuses what it lands on; a press on the main view focuses it; the host's UI takes none | click to focus and raise (Win32 `MA_ACTIVATE`, KWin, Metacity); docks never focused |
+| Rule 4 | what goes passes the focus to the one that had it before | Mutter's and KWin's most recently used window; Windows' next in the z-order |
+| Rule 5 | a modal prompt holds the focus and gives it back as it closes | Mutter's and KWin's modal transient; Win32's disabled owner; macOS sheets |
+| Rule 6 | the host's window losing the system's focus lets every key go | X11 `FocusOut` |
+
+- **What the reader writes.** `ariadne.focus` (the focused application's scope, `""` for the
+  document), `ariadne.focus_on` (`main`, `window` or `none`), `<sub>.ariadne.focused` in each
+  document's own scope (`1` while it is the focused application; in the shell's, while no
+  application is), and `ariadne.apps.<key>.attention` while an application waits for the focus its
+  own request, raise or new window did not take (its menu is marked meanwhile).
+- **The Windows menu's *Main view*** gives the main view the focus, for the front application or
+  the document.
+- **Keyboard.** ImGui's Ctrl+Tab (Cmd+Tab on a Mac) moves the focus between windows as a click
+  does: the backend reports the new window. The main view is reached with *Main view* or a press
+  on it.
+- **arigl's camera.** The main view's camera takes keys only while the main view has the focus,
+  for the application it shows or the document, and no modal prompt shows
+  (`ImGuiOverlay::setKeyGate`, `Runtime::main_view_has_keys`): it steers a front application's
+  scene only while that application has the focus on the main view, and the shell's own scene only
+  while the shell has it there.
 
 ### 4.7 Adding to the shell: menus, right-click menus, Settings
 
@@ -1891,6 +1925,7 @@ The shell's Settings window has a page of its own:
 | *Refuse unsigned documents* | off | an unsigned document from a file or the network is not opened (4.12) |
 | *Main window* | a 3D scene | or a picture, a video, a colour, or a gradient at an angle (4.14) |
 | *Applications may take over the main window* | ask me | or always, or never (4.4, 4.14) |
+| *FPS* | off | the main view's frame rate in the main window's top-right corner (4.14) |
 | Trusted publishers | none | the publishers the user chose to always trust, each removable (4.12) |
 | Each application's *Permissions...* | its defaults | its grants, its budget, and holding its world (4.4, 4.5, 4.11) |
 | Each application's own page | while it runs | the settings it adds when it loads (4.14) |
@@ -2077,6 +2112,7 @@ main_window:
 | `gradient.at.<i>` | where colour `i` sits along the gradient, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient` takes them: 0 runs from bottom to top, 90 from left to right | 180 |
 | `override` | `never`, `ask`, `always` | `ask` |
+| `fps` | `1` / `0`: the main view's frame rate in the top-right corner (below) | `0` |
 
 - **Literal.** A document without settings writes the fields in the block itself (`show: gradient`,
   `gradient: { angle: 135, colors: ["#2b3a55", "#0b0f18"] }`) and leaves out `bind:`.
@@ -2098,6 +2134,34 @@ main_window:
 - **Themes** (*designed, not built*): [ARIADNE_THEMES.md](ARIADNE_THEMES.md) adds an *Appearance*
   section above this one (a theme's colours, style and fonts, dark, light or following the system)
   and `show: theme`, the chosen theme's own look for the main window; SH18b's LOOK refuses it too.
+- **The frame rate** (Joe, 2026-12-26: an *FPS* checkbox in the shell's display settings, and the
+  live frame rate of the main rendering in the top right, in a monospace font). `fps` is the
+  user's, as `override` and `change` are: the Settings window has it as *FPS* with the main
+  window's options, it is kept across runs with the rest of `shell.settings`, it is no literal
+  field of the block, and a LOOK cannot name it. While it is on, the backend draws the main view's
+  frame rate (` 60.0 fps`) at the main window's top right, below the menu bar: over the main
+  window and the main view, under every window and menu, taking no input.
+  - *What it measures.* The host's frame clock, `Runtime::frame_clock`: the steady clock read at
+    the top of each `render()`, which a host calls once for each frame it draws (arigl and the
+    browser builds from the main render window's ImGui pass, so once a main-view frame; the
+    terminals once a repaint), or the time the host pinned (`set_frame_clock`: `ari snapshot`, and
+    AriRuntime's fixed clock, which then read their nominal rate). Never a document's ticks or its
+    world's steps. Frames are counted over a quarter of a second, and each count is blended into
+    the shown number with a quarter-second time constant (`FrameRateMeter`, `frame_rate.h`), so it
+    changes four times a second without flickering; a frame a second or more late is shown as it
+    is, and a clock that goes back starts the count afresh. It is measured whether or not it is
+    shown, so it is right as soon as it is turned on.
+  - *Where.* ImGui (arigl, arigl-web, ariglx-web) draws it on the background draw list, on a plate
+    of the window colour, in the monospace font's regular face (`ImGuiOverlay::monoFont(io, 0)`,
+    ARIADNE_THEMES.md 3.5: the system's, else Liberation Mono, else the bundled DejaVu Sans Mono;
+    a context without it draws the current font with each character in a cell as wide as its
+    widest digit). FTXUI draws it in the cells at the right end of the row
+    below the menu bar, cleared to the terminal's own colours; tvision at the right end of its
+    desktop's top row. A terminal's frame is a repaint, at most `RunOptions::fps` a second (20 by
+    default), so that is the most it reads, and less shows the terminal falling behind.
+  - *The mirror.* `ariadne.main_window.fps` holds the number (one decimal, as text) while it is
+    shown, and is empty otherwise. Only the Runtime writes it: a value written there by anything
+    else is put back at the next frame.
 
 **How each kind is drawn.** The Runtime reads the block once a frame, before the menu bar, into a
 pure description (`MainWindow`, in a new `main_window.h`), resolves its picture, and hands the
@@ -2194,8 +2258,10 @@ the main view*. It works inside the grants model, without widening it:
 - **Changing the setting.** Set to `never`, an application that took the main window by request
   goes back to its window at the next frame; one the user put there stays. `ask` and `always`
   change nothing until the next request.
-- **The mirror.** `ariadne.apps.<id>.front` and `ariadne.apps.<id>.main_view` (`asked`, `allowed`,
-  `refused` or empty) let the Launcher and the Permissions window show it.
+- **The mirror.** `ariadne.apps.<key>.front` and `ariadne.apps.<key>.main_view` (`asked`,
+  `allowed`, `refused` or empty) let the Launcher and the Permissions window show it.
+  `ariadne.apps.<key>.attention` is `1` while an application waits for the focus that its own
+  request, a raise of its window or its new window did not take (spec §6.1, rule 2).
 - **How the work splits with SH6.** SH18 builds the gate: `front:`, `(app-request-view)`,
   `(app-view)`, the answer to each request and the mirror, which 4.4 designed and SH6 listed.
   SH6 draws the front application's scene in the main view, its menu's *Show in the main view*
@@ -2415,6 +2481,9 @@ menu item's `key:`, and `section:` and `order:` on a contributed item) in the ph
     key is live only while that application has the focus; the shell's and the backend's
     reserved keys win, with a warning.
 23. A mounted application's Quit quits that application, never the shell.
+24. Whatever the user puts in front takes the input focus, by the rules of traditional window
+    managers; an application's own request takes it only as they allow, and otherwise asks for
+    attention (Joe, 2026-12-25; spec §6.1; 4.6 *The focus*).
 
 **Still open:**
 
