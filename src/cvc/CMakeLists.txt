@@ -2039,6 +2039,17 @@ endif()
 list(APPEND SOURCE_FILES ariadne/arena_world.cpp ariadne/conference/room_arena.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/arena_world.h
                           ../../inc/cvc/ariadne/conference/room_arena.h)
+# A document's arena, played alone (ARIADNE_CANVAS_CV10.md 6.10, BK3b): its arena: block, a control
+# scheme's bindings in state (which cvcGL's walk_controls reads too), the local player's input, the
+# game's leaves for the canvas, and the host that runs them.
+list(APPEND SOURCE_FILES ariadne/arena_spec.cpp ariadne/control_bindings.cpp
+                         ariadne/arena_player.cpp ariadne/arena_picture.cpp
+                         ariadne/arena_host.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/arena_spec.h
+                          ../../inc/cvc/ariadne/control_bindings.h
+                          ../../inc/cvc/ariadne/arena_player.h
+                          ../../inc/cvc/ariadne/arena_picture.h
+                          ../../inc/cvc/ariadne/arena_host.h)
 # A document's settings kept across runs (ARIADNE_SHELL.md 4.13, saved:): the format, the
 # owner-only file natively and localStorage in the browser.
 list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
@@ -4011,6 +4022,19 @@ else()
     target_link_libraries(arena_world_test PRIVATE cvc GTest::gtest GTest::gtest_main)
     target_compile_features(arena_world_test PRIVATE cxx_std_20)
     target_link_options(arena_world_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
+    # A document's arena played alone, and its player's input (ARIADNE_CANVAS_CV10.md, BK3b), in
+    # the same build. Natively, CTest's arena_host_test, which has the runtime's cases too
+    # (arena_host_runtime_test.cpp), and arena_player_test.
+    add_executable(arena_host_test tests/arena_host_test.cpp)
+    target_link_libraries(arena_host_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(arena_host_test PRIVATE cxx_std_20)
+    target_link_options(arena_host_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
+    add_executable(arena_player_test tests/arena_player_test.cpp)
+    target_link_libraries(arena_player_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(arena_player_test PRIVATE cxx_std_20)
+    target_link_options(arena_player_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
       -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()

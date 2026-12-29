@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -49,6 +50,10 @@ class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
 class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
 class SandboxDecodeOnly;  // sandbox_readers.h (Runtime::sandbox_decode_only)
 class SandboxPlayerRoute; // sandbox_players.h (Runtime::sandbox_players)
+struct arena_spec;        // arena_spec.h (Runtime::send_arena)
+namespace arena {
+struct level; // arena.h (Runtime::send_arena)
+} // namespace arena
 namespace media {
 class ImageCache; // media.h (Runtime::media_cache)
 } // namespace media
@@ -225,8 +230,9 @@ public:
   // press. They stand until the next call. The next drain() writes those that are not zero, to a
   // thousandth, as a JSON object ({"A":1,"LeftX":-0.5}) at ariadne.input.pads.<slot>, and slot
   // 0's at ariadne.input.pad too, in the one scope that takes them now
-  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): a ticking mount that takes keys now
-  // (ARIADNE_SHELL_SH20.md F7), or the document itself while no application has the focus. Each is
+  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): a mount that ticks or has an arena
+  // (set_arena_scopes) and takes keys now (ARIADNE_SHELL_SH20.md F7), or the document itself while
+  // no application has the focus. Each is
   // written when it changes, and {} once as its scope stops taking them. A slot out of range is
   // ignored. Any thread.
   static constexpr int kPadSlots = 4;
@@ -305,9 +311,14 @@ public:
   // the document, and every key post_input saw go down and not up is let go: the document's on_key:
   // and the application its press went to receive its release (as post_input posts it), a hold of
   // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6), as
-  // the gamepads' leaves are (post_pad: until the host posts readings again). Host thread, outside
+  // the gamepads' leaves are (post_pad: until the host posts readings again). An arena's scope
+  // takes no input (set_arena_scopes) until the window has the focus again. Host thread, outside
   // a pump.
   void post_focus_lost();
+  // It has the focus again: arenas take input. A key down that is not the UI's says so too, for a
+  // host that reports only the loss; a gamepad does not, whatever window has the focus. A window
+  // has it until post_focus_lost(). Host thread, outside a pump.
+  void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each
@@ -371,6 +382,13 @@ public:
   // frames with no real time between them (a snapshot) pins it instead: set_frame_clock(t) holds t
   // from the next render() on; nullopt goes back to the steady clock.
   void set_frame_clock(std::optional<double> seconds);
+  // The seconds each drain is after the last one, for what plays by them: the arenas
+  // (AppRuntime::arena), and the ticks sent to the applications in processes of their own. A host
+  // with a clock of its own (fixed steps, a snapshot, a test) sets what a drain counts, from the
+  // next one on. Below 0, the default: the real time since the last drain, 0 at the first one and
+  // the first after a set_root(). frame_step() is the last drain's.
+  void set_frame_step(double seconds);
+  double frame_step() const;
   // §5.22 the tray's clock, at the menubar's right end. set_clock(on) is the host's default for
   // whether it shows: off until a host turns it on, so a snapshot's frames do not change with the
   // time of day. A document's `clock:` overrides it, and the user's choice (the state key
@@ -578,9 +596,30 @@ public:
   bool focus_on_main() const;
   bool has_focus(const std::string &scope) const;
   // F7: whether the main view's camera takes keys now: the main view has the focus, for the
-  // application it shows (or the document, with none), and no modal prompt shows. Computed once a
-  // frame; safe to read from any thread (a VTK observer's).
+  // application it shows (or the document, with none), no modal prompt shows, and the document's
+  // own arena does not read them (set_outer_arena_reads). Computed once a frame; safe to read from
+  // any thread (a VTK observer's).
   bool main_view_has_keys() const;
+  // The document's own arena reads the user's keys now (arena_host::reads_input). AppRuntime says
+  // so each drain, and a host gives nobody else the gamepad meanwhile.
+  void set_outer_arena_reads(bool on);
+  bool outer_arena_reads() const; // safe to read from any thread
+  // The scopes that have an arena here or in a process of their own
+  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): the document's own prefix, and mounts'. Each gets
+  // ariadne.input.keys and ariadne.input.pads.<slot> as a scope with an on_tick: does, with or
+  // without one, and ariadne.input.on: 1 while it takes the user's input, 0 otherwise. It takes it
+  // while it takes keys now (the document: while no application has the focus, the window with the
+  // keyboard, or a modal: window up), no message box or file picker shows, whoever opened it, the
+  // host's window has the focus (post_focus_lost), and the Controls window waits for no key or
+  // gamepad input, nor did at the drain before: what it was given is not a move. Its own modal:
+  // window does not stop it. A scope new in the set has them all before this returns; one that
+  // leaves it has them once more, at rest. Host thread, outside a pump.
+  void set_arena_scopes(const std::set<std::string> &scopes);
+  // The arena of the application at `scope`, or of a load: in it, for its own process to play
+  // (arena_message): sent when that process has the scope's state, and its ticks step it. Null: it
+  // has none any more. False: it has no process of its own, and nothing is sent. Host thread.
+  bool send_arena(const std::string &scope, const arena_spec *spec,
+                  const std::vector<arena::level> &levels);
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);
@@ -723,14 +762,22 @@ public:
   // (Widget::mount_scene), as they stand: every load: in the tree (not one under repeat:) and
   // every open mounts: entry, less the applications the user quit. `hold` is whether its world
   // holds while its scene is drawn nowhere: its load:'s in_background:, or its entry's
-  // `background` (run | hold), else its slot's in_background:. AppRuntime realizes each one's
-  // scene from this list and takes it down when it leaves the list. False (and `out` left alone)
-  // while a new tree waits for the next frame: the list would be the old tree's. Host thread.
+  // `background` (run | hold), else its slot's in_background:. `serial` numbers its runs: 0 until
+  // its state: seeds and init: have run (not yet for a load: in a window not opened), and another
+  // number each time it starts again (a restart, an entry opened again). An init: that runs in a
+  // process of its own has run once it has ended and all it wrote is in the tree, and a load:'s
+  // number waits for those of the documents above it there too. `place` is where its programs run:
+  // 0 here, else a number of the process it has, another one for each. AppRuntime realizes each
+  // one's scene, and plays its arena, from this list and takes them down when it leaves the list.
+  // False (and `out` left alone) while a new tree waits for the next frame: the list would be the
+  // old tree's. Host thread.
   struct SceneMount {
     std::string scope; // its sub-prefix
     std::string name;  // its application name
     std::shared_ptr<const MountScene> scene;
     bool hold = false;
+    std::uint64_t serial = 0;
+    std::uint64_t place = 0;
   };
   bool scene_mounts(std::vector<SceneMount> &out) const;
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): what an application keeps across runs, found again

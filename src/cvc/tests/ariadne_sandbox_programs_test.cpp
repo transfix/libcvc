@@ -31,15 +31,21 @@
 //   - SH17d-7c its streams are the shell's, opened at its calls: fed and drawn here, read by
 //     stream-info there, with nothing of them in its state; bounded; closed when its process stops
 //     or it quits (in process too, where they keep their descriptors).
+// And, with SandboxPrograms alone (no process, no shell): its arenas (docs/roadmap/
+// ARIADNE_CANVAS_CV10.md 10.3) play one frame a tick message, as they do in process.
 
 #include "temp_path.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/arena_host.h>
+#include <cvc/ariadne/arena_spec.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/data.h>         // DataStore: what a granted data-load bound
 #include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
 #include <cvc/ariadne/files.h>        // picked_files: a picked file's handle
@@ -58,6 +64,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
+#include <cvc/core/text.h> // read_number
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h> // register_fn: test-stream-feed
@@ -1442,4 +1449,412 @@ TEST_F(Programs, InProcessItsStreamsKeepTheirDescriptorAndGoWhenItQuits) {
   EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }))
       << "closed when it quit";
   EXPECT_EQ(val(s.app, token), "closed");
+}
+
+// ── its arenas ──────────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+const char *const kGame = "ui.shell.includes.game";
+const char *const kInner = "ui.shell.includes.game.includes.inner"; // a document it mounts
+const char *const kGameRoom = "local:ui:shell:includes:game";       // a mount's room, by its scope
+constexpr double kFrame = 1.0 / 60.0;
+// Level 1 of the generator's default seed (arena_levels_test.cpp pins its rows).
+const char *const kLevel1 = "6eba073629c378b2d14bbe79e03a996a869ced28081738c517a63f0df7f3b5a7";
+
+ca::Value scalar(std::string text) {
+  ca::Value v;
+  v.scalar = std::move(text);
+  return v;
+}
+ca::Value list_of(const std::vector<std::string> &texts) {
+  ca::Value v;
+  v.kind = ca::Value::Kind::Sequence;
+  for (const std::string &t : texts)
+    v.items.push_back(scalar(t));
+  return v;
+}
+ca::Value map_of(std::vector<ca::Value::Entry> entries) {
+  ca::Value v;
+  v.kind = ca::Value::Kind::Map;
+  v.entries = std::move(entries);
+  return v;
+}
+// Four bots and quick balls, launched after a quarter of a second: they reach level 1's bricks
+// within 1.4 s of the start, and the lowest rows break at one hit.
+ca::Value bots_block() {
+  return map_of(
+      {{"kind", scalar("bricks@1")},
+       {"bots", list_of({"1", "2", "3", "4"})},
+       {"rules", map_of({{"ball_speed", scalar("18")}, {"autolaunch_s", scalar("0.25")}})},
+       {"draw", map_of({{"bind", scalar("board")}})}});
+}
+// The user alone, whose ball leaves the paddle only when launched.
+ca::Value player_block() {
+  return map_of({{"kind", scalar("bricks@1")},
+                 {"rules", map_of({{"autolaunch_s", scalar("0")}})},
+                 {"draw", map_of({{"bind", scalar("board")}})}});
+}
+
+// The process's side with no process: an app of its own for the replica, each message handed in as
+// its pipe hands them, and what it would send kept. When it runs is the test's to say.
+struct Child {
+  cvc::app app;
+  std::vector<se::value_t> sent;
+  std::string why;
+  std::int64_t frame = 0;
+  std::unique_ptr<ca::SandboxPrograms> programs; // goes before the app
+  Child() {
+    programs = std::make_unique<ca::SandboxPrograms>(
+        app, kGame,
+        [this](const se::value_t &m) {
+          sent.push_back(m);
+          return true;
+        },
+        std::make_shared<std::atomic<int>>((1 << ca::kSandboxPidShift) + 1));
+  }
+  bool give(const se::value_t &msg) {
+    const se::value_t got = ca::decode_sandbox_control(ca::encode_sandbox_control(msg));
+    why.clear();
+    return programs->on_control(ca::sandbox_kind(got), got, why);
+  }
+  bool arena(const std::string &scope, const ca::Value *block,
+             const std::vector<ca::arena::level> &levels = {}) {
+    return give(ca::arena_message(scope, block, levels));
+  }
+  void ticks(int n, double dt) {
+    for (int i = 0; i < n; ++i)
+      EXPECT_TRUE(give(se::make_dict(
+          {{"k", se::value_t("tick")}, {"frame", se::value_t(++frame)}, {"dt", se::value_t(dt)}})))
+          << why;
+  }
+  bool kill(const std::string &scope) {
+    return give(se::make_dict({{"k", se::value_t("kill")}, {"scope", se::value_t(scope)}}));
+  }
+  void put(const std::string &path, const std::string &value) {
+    cvc::state::instance(app)(path).value(value);
+  }
+  std::vector<se::value_t> said(const std::string &kind) const {
+    std::vector<se::value_t> out;
+    for (const se::value_t &m : sent)
+      if (ca::sandbox_kind(m) == kind)
+        out.push_back(m);
+    return out;
+  }
+  std::vector<std::string> warnings() const {
+    std::vector<std::string> out;
+    for (const se::value_t &m : said("warn")) {
+      const se::value_t text = ca::sandbox_field(m, "text");
+      const auto *t = std::get_if<std::string>(&text.v);
+      out.push_back(t ? *t : std::string("a warn with no text"));
+    }
+    return out;
+  }
+};
+
+// The same game played in process, as AppRuntime plays one: what the child's has to look like.
+struct Alone {
+  cvc::app app;
+  std::unique_ptr<ca::arena_host> host;
+  Alone(const std::string &scope, const ca::Value &block,
+        const std::vector<ca::arena::level> &levels = {}) {
+    const auto spec = std::make_shared<ca::arena_spec>();
+    std::vector<std::string> warnings;
+    EXPECT_TRUE(ca::parse_arena_spec(block, *spec, warnings)) << ::testing::PrintToString(warnings);
+    ca::arena_host::options opt;
+    opt.scope = scope;
+    opt.levels = levels;
+    std::string why;
+    host = ca::arena_host::make(app, spec, std::move(opt), &why);
+    EXPECT_TRUE(host) << why;
+  }
+  void frames(int n, double dt) {
+    for (int i = 0; host && i < n; ++i)
+      host->frame(dt);
+  }
+  std::uint32_t broken() const {
+    std::uint32_t n = 0;
+    if (host && host->game())
+      for (const ca::arena::seat &t : host->game()->state().seats)
+        n += t.bricks;
+    return n;
+  }
+};
+
+// What an arena keeps in its document's scope, by path: its canvas and its status.
+std::map<std::string, std::string> picture(cvc::app &app, const std::string &scope) {
+  std::map<std::string, std::string> out;
+  for (const char *part : {".board", ".arena"})
+    if (cvc::state *n = cvc::state::instance(app).findDescendant(scope + part))
+      n->traverse([&](std::string path) { out[path] = val(app, path); });
+  return out;
+}
+
+// The numbers of a list a canvas reads: "x,y,x,y".
+std::vector<double> numbers(const std::string &text) {
+  std::vector<double> out;
+  std::string_view rest(text);
+  while (!rest.empty()) {
+    double v = 0.0;
+    const std::size_t n = cvc::text::read_number(rest, v);
+    if (n > 0)
+      out.push_back(v);
+    rest.remove_prefix(n > 0 ? n : 1);
+  }
+  return out;
+}
+
+} // namespace
+
+// A tick is a frame of its `dt`: after as many, the child's game is where the one in process is,
+// leaf for leaf, bricks broken. It plays in the room a mount has, which it leaves before its app
+// goes.
+TEST(SandboxArena, PlaysAFrameATickAsInProcess) {
+  Child c;
+  const ca::Value block = bots_block();
+  Alone alone(kGame, block);
+  ASSERT_TRUE(alone.host);
+  ASSERT_TRUE(c.arena(kGame, &block)) << c.why;
+  EXPECT_TRUE(picture(c.app, kGame).empty()) << "nothing plays before a tick";
+  c.ticks(1, 0.0); // the first plays the start, whatever its time
+  c.programs->run();
+  alone.frames(1, 0.0);
+  EXPECT_EQ(val(c.app, std::string(kGame) + ".arena.status.digest"), kLevel1);
+  EXPECT_EQ(picture(c.app, kGame), picture(alone.app, kGame));
+  const std::vector<cvc::ariadne::conference::room_participant> here =
+      cvc::ariadne::conference::room_roster(c.app, kGameRoom);
+  ASSERT_EQ(here.size(), 1u);
+  EXPECT_EQ(here[0].pid, "you");
+  for (int i = 0; i < 240; ++i) {
+    c.ticks(1, kFrame);
+    c.programs->run();
+  }
+  alone.frames(240, kFrame);
+  EXPECT_GT(alone.broken(), 0u);
+  EXPECT_EQ(picture(c.app, kGame), picture(alone.app, kGame));
+  EXPECT_EQ(c.said("ack").size(), 241u) << "each tick is still answered";
+  EXPECT_EQ(c.warnings(), std::vector<std::string>());
+  c.programs.reset();
+  EXPECT_TRUE(cvc::ariadne::conference::room_roster(c.app, kGameRoom).empty());
+}
+
+// Ticks the pipe brings together are a frame each, not one for the run() that follows them.
+TEST(SandboxArena, TicksThatComeTogetherEachPlay) {
+  Child c;
+  const ca::Value block = bots_block();
+  Alone alone(kGame, block);
+  ASSERT_TRUE(alone.host);
+  ASSERT_TRUE(c.arena(kGame, &block)) << c.why;
+  c.ticks(1, 0.0);
+  c.programs->run();
+  for (int i = 0; i < 30; ++i) {
+    c.ticks(2, kFrame);
+    c.programs->run();
+  }
+  alone.frames(1, 0.0);
+  alone.frames(60, kFrame);
+  EXPECT_EQ(picture(c.app, kGame), picture(alone.app, kGame));
+  alone.frames(1, kFrame);
+  EXPECT_NE(picture(c.app, kGame), picture(alone.app, kGame)) << "a frame more shows";
+}
+
+// Each tick plays with the keys written before it: a launch pressed for one tick and let go for
+// the next, both there before the process runs, still launches.
+TEST(SandboxArena, APressAndItsReleaseBeforeOneRunLaunch) {
+  Child c;
+  const ca::Value block = player_block();
+  const std::string scope = kGame, keys = scope + ".ariadne.input.keys",
+                    ball = scope + ".board.shapes.balls.at";
+  c.put(scope + ".ariadne.input.on", "1");
+  c.put(keys, "[]");
+  ASSERT_TRUE(c.arena(scope, &block)) << c.why;
+  c.ticks(1, 0.0);
+  c.programs->run();
+  ASSERT_EQ(val(c.app, scope + ".arena.status.seats.s4"), "you");
+  std::vector<double> at = numbers(val(c.app, ball));
+  ASSERT_EQ(at.size(), 2u) << val(c.app, ball);
+  EXPECT_NEAR(at[1], 1.75, 1e-9) << "held on the goalie's paddle";
+  c.put(keys, "[\"Space\"]");
+  c.ticks(1, kFrame);
+  c.put(keys, "[]");
+  c.ticks(1, kFrame);
+  c.programs->run();
+  c.ticks(30, kFrame);
+  at = numbers(val(c.app, ball));
+  ASSERT_EQ(at.size(), 2u) << val(c.app, ball);
+  EXPECT_GT(at[1], 5.0) << "half a second up, at 11 a second";
+}
+
+// A tick that says no time is one of none: the game stands still, and goes on with the next.
+TEST(SandboxArena, ATickWithoutATimeMovesNothing) {
+  Child c;
+  const ca::Value block = bots_block();
+  ASSERT_TRUE(c.arena(kGame, &block)) << c.why;
+  c.ticks(1, 0.0);
+  c.ticks(60, kFrame); // the balls are in flight
+  const std::map<std::string, std::string> before = picture(c.app, kGame);
+  ASSERT_FALSE(before.empty());
+  for (int i = 0; i < 3; ++i)
+    ASSERT_TRUE(c.give(
+        se::make_dict({{"k", se::value_t("tick")}, {"frame", se::value_t(std::int64_t{100 + i})}})))
+        << c.why;
+  EXPECT_EQ(picture(c.app, kGame), before);
+  c.ticks(1, kFrame);
+  EXPECT_NE(picture(c.app, kGame), before);
+}
+
+// kill {scope} ends the arenas at the scope and under it, and no other; one sent again plays.
+TEST(SandboxArena, KillEndsTheArenasAtAndUnderAScope) {
+  Child c;
+  const ca::Value block = bots_block();
+  ASSERT_TRUE(c.arena(kGame, &block)) << c.why;
+  ASSERT_TRUE(c.arena(kInner, &block)) << c.why;
+  c.ticks(1, 0.0);
+  c.ticks(60, kFrame);
+  std::map<std::string, std::string> outer = picture(c.app, kGame), inner = picture(c.app, kInner);
+  ASSERT_FALSE(outer.empty());
+  ASSERT_FALSE(inner.empty());
+  ASSERT_TRUE(c.kill(kInner)) << c.why;
+  c.ticks(1, kFrame);
+  EXPECT_NE(picture(c.app, kGame), outer) << "the one above plays on";
+  EXPECT_EQ(picture(c.app, kInner), inner);
+  ASSERT_TRUE(c.arena(kInner, &block)) << c.why;
+  c.ticks(1, kFrame);
+  EXPECT_NE(picture(c.app, kInner), inner) << "a new game";
+  c.ticks(60, kFrame);
+  outer = picture(c.app, kGame);
+  inner = picture(c.app, kInner);
+  ASSERT_TRUE(c.kill(kGame)) << c.why;
+  c.ticks(1, kFrame);
+  EXPECT_EQ(picture(c.app, kGame), outer);
+  EXPECT_EQ(picture(c.app, kInner), inner);
+}
+
+// A second order is another game in the first one's place and its room, here on a hand-made level;
+// one without a block ends it and leaves what it drew.
+TEST(SandboxArena, ASecondOrderReplacesTheFirst) {
+  Child c;
+  const ca::Value first = bots_block();
+  ca::Value second = bots_block();
+  second.entries.emplace_back("levels", map_of({{"rows", scalar("mine")}}));
+  std::vector<ca::arena::level> mine(1);
+  std::string why;
+  ASSERT_TRUE(
+      ca::arena::parse_level_rows({"............", "............", "............", "............",
+                                   "............", "............", "............", "....1111...."},
+                                  mine[0], &why))
+      << why;
+  ASSERT_TRUE(c.arena(kGame, &first)) << c.why;
+  c.ticks(1, 0.0);
+  c.ticks(60, kFrame);
+  const std::string digest = std::string(kGame) + ".arena.status.digest";
+  ASSERT_EQ(val(c.app, digest), kLevel1);
+  ASSERT_TRUE(c.arena(kGame, &second, mine)) << c.why;
+  c.ticks(1, 0.0);
+  c.ticks(30, kFrame);
+  EXPECT_EQ(val(c.app, digest), mine[0].digest);
+  Alone alone(kGame, second, mine);
+  ASSERT_TRUE(alone.host);
+  alone.frames(1, 0.0);
+  alone.frames(30, kFrame);
+  EXPECT_EQ(picture(c.app, kGame), picture(alone.app, kGame)) << "the first plays no more";
+  EXPECT_EQ(cvc::ariadne::conference::room_roster(c.app, kGameRoom).size(), 1u);
+  EXPECT_TRUE(cvc::ariadne::conference::room_roster(c.app, std::string(kGameRoom) + "-2").empty())
+      << "the first had left its room when the second came";
+  const std::map<std::string, std::string> left = picture(c.app, kGame);
+  ASSERT_TRUE(c.arena(kGame, nullptr)) << c.why;
+  c.ticks(2, kFrame);
+  EXPECT_EQ(picture(c.app, kGame), left);
+  EXPECT_TRUE(cvc::ariadne::conference::room_roster(c.app, kGameRoom).empty());
+  EXPECT_EQ(c.warnings(), std::vector<std::string>());
+}
+
+// While its document's init: runs no tick plays it: its game starts at the first one after.
+TEST(SandboxArena, ItWaitsForAnInitOverItsScope) {
+  Child c;
+  const ca::Value block = bots_block();
+  const std::string scope = kGame;
+  ASSERT_TRUE(c.give(se::make_dict({{"k", se::value_t("scope")},
+                                    {"scope", se::value_t(scope)},
+                                    {"owner", se::value_t("ari#1:shell")},
+                                    {"root", se::value_t("ui.shell")},
+                                    {"principal", se::value_t("local")}})))
+      << c.why;
+  ASSERT_TRUE(c.give(se::make_dict({{"k", se::value_t("start")},
+                                    {"id", se::value_t(std::int64_t{7})},
+                                    {"kind", se::value_t("init")},
+                                    {"scope", se::value_t(scope)},
+                                    {"source", se::value_t("(state-set \"ran\" 1)")}})))
+      << c.why;
+  ASSERT_TRUE(c.arena(scope, &block)) << c.why;
+  c.ticks(1, 0.0); // the init: has not had a run yet
+  c.ticks(1, kFrame);
+  EXPECT_TRUE(picture(c.app, scope).empty());
+  for (int i = 0; i < 1000 && c.said("ended").empty(); ++i)
+    c.programs->run();
+  ASSERT_EQ(c.said("ended").size(), 1u);
+  ASSERT_EQ(val(c.app, scope + ".ran"), "1");
+  c.ticks(1, kFrame);
+  Alone alone(scope, block);
+  ASSERT_TRUE(alone.host);
+  alone.frames(1, kFrame);
+  EXPECT_EQ(picture(c.app, scope), picture(alone.app, scope)) << "its first frame, not its third";
+}
+
+// A block with no game here is one warning that says whose, and no error: the process answers its
+// ticks, and plays the next block. A key the block is played without is the shell's to warn of.
+TEST(SandboxArena, ABlockItCannotPlayWarnsAndTheLinkLives) {
+  Child c;
+  const ca::Value bad =
+      map_of({{"kind", scalar("chess@9")}, {"draw", map_of({{"bind", scalar("b")}})}});
+  EXPECT_TRUE(c.arena(kGame, &bad)) << c.why;
+  ASSERT_EQ(c.warnings().size(), 1u);
+  EXPECT_TRUE(contains(c.warnings()[0], "'" + std::string(kGame) + "'")) << c.warnings()[0];
+  EXPECT_TRUE(contains(c.warnings()[0], "bricks@1")) << "what it runs: " << c.warnings()[0];
+  c.ticks(2, kFrame);
+  c.programs->run();
+  EXPECT_EQ(c.said("ack").size(), 1u);
+  EXPECT_TRUE(picture(c.app, kGame).empty());
+  ca::Value odd = bots_block();
+  odd.entries.emplace_back("colour", scalar("blue"));
+  EXPECT_TRUE(c.arena(kGame, &odd)) << c.why;
+  c.ticks(1, 0.0);
+  EXPECT_EQ(val(c.app, std::string(kGame) + ".arena.status.digest"), kLevel1);
+  EXPECT_EQ(c.warnings().size(), 1u) << c.warnings().back();
+}
+
+// An arena is played at the application's scope or under it. Any other is refused as a start for a
+// scope it was not told of is: a protocol error, which closes the pipe.
+TEST(SandboxArena, AScopeOutsideTheApplicationIsRefused) {
+  Child c;
+  const ca::Value block = bots_block();
+  for (const char *scope : {"ui.shell.includes.gamer", "ui.shell.includes", "ui.shell", "other"}) {
+    EXPECT_FALSE(c.arena(scope, &block)) << scope;
+    EXPECT_TRUE(contains(c.why, scope)) << c.why;
+  }
+  EXPECT_FALSE(c.give(se::make_dict({{"k", se::value_t("arena")}}))) << "nor one that names none";
+  EXPECT_FALSE(c.why.empty());
+  c.ticks(2, kFrame);
+  EXPECT_TRUE(picture(c.app, "ui.shell.includes.gamer").empty());
+  EXPECT_TRUE(picture(c.app, "other").empty());
+}
+
+// A game that throws ends with one warning, and neither the ticks nor the other games with it.
+TEST(SandboxArena, OneThatThrowsStopsAndTheOthersPlayOn) {
+  Child c;
+  const ca::Value block = bots_block();
+  ASSERT_TRUE(c.arena(kGame, &block)) << c.why;
+  ASSERT_TRUE(c.arena(kInner, &block)) << c.why;
+  // Its room's lanes cannot be written: the first frame's throws.
+  cvc::state::instance(c.app)("conf.rooms." + std::string(kGameRoom) + ".arena.lanes")
+      .readOnly(true);
+  c.ticks(1, 0.0);
+  c.ticks(60, kFrame);
+  ASSERT_EQ(c.warnings().size(), 1u) << ::testing::PrintToString(c.warnings());
+  EXPECT_TRUE(contains(c.warnings()[0], "'" + std::string(kGame) + "'")) << c.warnings()[0];
+  Alone alone(kInner, block);
+  ASSERT_TRUE(alone.host);
+  alone.frames(1, 0.0);
+  alone.frames(60, kFrame);
+  EXPECT_EQ(picture(c.app, kInner), picture(alone.app, kInner));
 }

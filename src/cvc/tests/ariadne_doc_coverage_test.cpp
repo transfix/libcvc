@@ -231,6 +231,40 @@ TEST(AriadneDocCoverage, FixtureParsedFiguresAndLcov) {
   EXPECT_EQ(got.str(), read_text(golden)) << "CVC_UPDATE_GOLDEN=1 rewrites " << golden.string();
 }
 
+// An arena: block is only settings: each of its keys is an element, covered once a load read it.
+TEST(AriadneDocCoverage, AnArenasKeysAreConfig) {
+  SKIP_WITHOUT_YAML();
+  TempPath doc("acv4_arena.ari");
+  write_text(doc, "meta: { min_libcvc: \"0.0.0\" }\n"
+                  "arena:\n"
+                  "  kind: bricks@1\n"
+                  "  plant: kinematic\n"
+                  "  hz: 120\n"
+                  "  seats: 4\n"
+                  "  start: play\n"
+                  "  levels: { seed: 7301 }\n"
+                  "  rules: { lives: 3 }\n"
+                  "  bots: [1]\n"
+                  "  controls: { group: Wall }\n"
+                  "  draw: { bind: game }\n");
+  cvc::app walker;
+  const doc_census c = census_file(walker, doc.string());
+  ASSERT_TRUE(c.error.empty()) << c.error;
+  cvc::app app;
+  coverage_tables &cov = enable_exec_coverage(app);
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_NE(r.root.arena, nullptr);
+  std::set<std::string> keys;
+  for (const doc_element &e : c.elements)
+    if (e.kind == doc_element_kind::config && e.key_path.rfind("arena.", 0) == 0) {
+      keys.insert(e.key_path.substr(6));
+      EXPECT_EQ(cov.doc.count(e.file, e.line, e.column, e.kind), 1u) << e.key_path;
+    }
+  EXPECT_EQ(keys, (std::set<std::string>{"kind", "plant", "hz", "seats", "start", "levels", "rules",
+                                         "bots", "controls", "draw"}));
+}
+
 // A component instantiated twice is one element, parsed twice: both instances' widgets carry the
 // template's origin, and the DSL text of each instance (its args in) is credited to the
 // template's scalar.

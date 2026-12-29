@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/arena_spec.h> // an arena: block, for its application's own process
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>
@@ -2672,6 +2673,7 @@ struct Runtime::Impl {
     f.browser = net.enabled && net.browser;
     f.relay = relay_document;
     f.saved_mounted = saved_mounted;
+    f.arena = !relay_document; // a relay's server document plays none yet
     return f;
   }
   // `name` here, for the document's own programs: a grant token as the outermost document alone
@@ -3260,6 +3262,9 @@ struct Runtime::Impl {
   static constexpr int kMaxQuickStops = 8;
   static constexpr std::uint64_t kRestartMaxDelay = 64;
   std::uint64_t drains_ = 0; // drain() calls so far: the restart clock
+  // Runtime::set_frame_step: the host's seconds a drain (below 0: the real time), when the last
+  // drain began (below 0: none has since the tree was set), and what the last one counted.
+  double frame_step_ = -1.0, step_last_ = -1.0, step_now_ = 0.0;
   Resident tick_resident_, key_resident_, pointer_resident_, signal_resident_;
   // Stop a resident now (a new program, a dropped mount) and forget its restart history.
   void stop_resident(Resident &r);
@@ -3303,6 +3308,18 @@ struct Runtime::Impl {
   std::map<std::string, PadTexts> pads_written_;
   // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
   void write_pads();
+  // Runtime::set_arena_scopes: the scopes with an arena, and what each one's ariadne.input.on was
+  // last written ("?": it no longer counts). They get the keys and the gamepads as mount_ticks_'
+  // scopes do.
+  std::set<std::string> arena_scopes_;
+  std::map<std::string, std::string> arena_on_text_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
+  bool feeds_input(const std::string &sub) const { // a mount's keys and gamepads are written
+    return mount_ticks_.count(sub) != 0 || arena_scopes_.count(sub) != 0;
+  }
+  bool arena_takes_input(const std::string &scope) const;
+  void write_arena_gates();
+  void write_mount_keys();       // ariadne.input.keys of each mount feeds_input says yes to
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -3335,6 +3352,14 @@ struct Runtime::Impl {
            read_bool_or(app, resolve_bind(prefix, kKeysWindowOpen), 0) != 0;
   }
   void run_key_bindings();
+  // Whether a Change waited as the last drain read the keys, and the drain that saw one end (0:
+  // none has): what it took is no arena's move, nor one held on after it (arena_takes_input).
+  bool capture_was_ = false;
+  std::uint64_t capture_ended_ = 0;
+  // What else the keys of `b` do; write_key_clashes keeps it at key_clash_path for each binding
+  // read in focus, from a set of bindings on and after each change of one.
+  std::string key_clash(const KeyBinding &b) const;
+  void write_key_clashes();
 
   // forget_layout(): applied at the next render. Each window's and grid's first frame after it
   // (by its tree.<id>.geometry / .tracks / .columns path) seeds only what the document authored.
@@ -3411,6 +3436,13 @@ struct Runtime::Impl {
   // seed, so unlike wired_mounts this is NOT cleared on a reconcile — the fragment's init runs
   // once when the mount first appears, never re-running when the tree is rebuilt.
   std::set<std::string> ran_inits;
+  // Runtime::SceneMount::serial: each mount's run, by sub-prefix, once its seeds and init: ran
+  // (number_run, after they would have); forgotten as it quits, so it has another one after. An
+  // init: in a process of its own has only been sent by then: scene_mounts gives 0 until it is
+  // done (sets_up).
+  std::map<std::string, std::uint64_t> run_serials_;
+  std::uint64_t run_serial_ = 0;
+  void number_run(const std::string &sub, const Widget &w);
   // Run a mounted fragment's init: once at its sub-prefix (chrooted there by run_init); any error
   // is surfaced as a one-time runtime warning rather than thrown into the frame.
   // `fns`: its scope's functions, run ahead of `script` (FunctionScope::prelude).
@@ -3931,7 +3963,10 @@ struct Runtime::Impl {
   // mount's replica (`open`), what it would send waits in `queued`, so the subtree's snapshot
   // comes first.
   struct ProgramLink {
+    ProgramLink(std::shared_ptr<SandboxProcess> p, std::uint64_t n)
+        : process(std::move(p)), place(n) {}
     std::shared_ptr<SandboxProcess> process;
+    std::uint64_t place; // Runtime::SceneMount::place: this process's number (places_)
     bool open = false;
     std::vector<cvc::state_exec::value_t> queued;
     // Each scope's description as last sent (its CBOR, to send it again only when it changes),
@@ -3954,6 +3989,9 @@ struct Runtime::Impl {
     // Its init:'s start, until it ends or 5 s pass: its windows wait as starting (4.3).
     std::int64_t init_id = 0;
     std::chrono::steady_clock::time_point init_since{};
+    // By scope, each init: that ended with some of its writes still to be applied here: the drain
+    // (drains_) that applies the last of them. Gone from here at that drain.
+    std::map<std::string, std::uint64_t> inits_in;
     // The calls its programs made, each run here as a process of the shell's, by that pid.
     SandboxCallGate gate;
     struct Call {
@@ -4160,7 +4198,11 @@ struct Runtime::Impl {
   // with `held` set when `scope` is under one whose process is not running now (starting again,
   // closing, quit): its programs wait or are dropped, and never run in this process.
   ProgramLink *link_for(const std::string &scope, std::string *sub = nullptr, bool *held = nullptr);
+  std::uint64_t places_ = 0; // the links made so far
   void link_send(ProgramLink &l, cvc::state_exec::value_t msg);
+  // Whether an init: at `scope` or above it still runs in the process, or not all it wrote is in
+  // the tree yet. One below does not count: the document that loads it runs on.
+  static bool sets_up(const ProgramLink &l, const std::string &scope);
   void sync_link(const std::string &sub, MountSlot &slot);
   void describe_scope(ProgramLink &l, const std::string &scope);
   std::int64_t start_remote(ProgramLink &l, const std::string &kind, const std::string &scope,
@@ -4587,6 +4629,7 @@ struct Runtime::Impl {
   // F7 the main view's camera takes keys (main_view_has_keys, read from VTK's observer), and the
   // list each ticking mount was last written (ariadne.input.keys).
   std::atomic<bool> main_keys_{true};
+  std::atomic<bool> outer_arena_reads_{false}; // ... unless the document's own arena reads them
   std::map<std::string, std::string> mount_keys_text_;
   std::map<std::string, std::string> focused_written_; // F8 ariadne.focused, by document scope
   std::string focus_on_written_;
@@ -5621,6 +5664,14 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
 }
 
+void Runtime::Impl::number_run(const std::string &sub, const Widget &w) {
+  if (run_serials_.count(sub) != 0)
+    return;
+  if ((!w.state_seeds.empty() || !w.init_script.empty()) && ran_inits.count(sub) == 0)
+    return; // its process is not running now: they run once one is
+  run_serials_[sub] = ++run_serial_;
+}
+
 void Runtime::Impl::emit_container(const Widget &w) {
   Backend &b = *backend;
   // §12: a mount point (Widget::scope) scopes its CHILDREN — the loaded fragment — to a deeper
@@ -5660,6 +5711,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
         run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
                        w.init_script);
     }
+    number_run(sub_prefix, w);
     if (!w.tick_script.empty())
       ensure_mount_tick(sub_prefix, w); // after its init:, so the first tick sees the seed
     // §5.25 the application's name, as its menu has it: the mount's name:, else the loaded
@@ -9853,6 +9905,20 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     warn_once("ari: quitting '" + scope + "': closing its streams: " + e.what());
   }
   quit_apps.insert(scope);
+  // An init: this cuts short in its process, or whose last writes go with that process, runs again
+  // when it opens next, as after a process that stopped by itself (sync_link).
+  for (const auto &[sub, slot] : mount_slots_) {
+    if (!slot.link)
+      continue;
+    for (const auto &[id, p] : slot.link->pending)
+      if (p.kind == "init" && path_under(p.scope, scope))
+        ran_inits.erase(p.scope);
+    if (path_under(sub, scope))
+      for (const auto &[s, by] : slot.link->inits_in)
+        ran_inits.erase(s);
+  }
+  // Opened again, it is another run, though its state: and init: do not repeat.
+  std::erase_if(run_serials_, [&](const auto &r) { return path_under(r.first, scope); });
   // ARIADNE_SHELL_SH20.md F4c the focus passes on, past it and the applications nested in it (a
   // sandboxed one that stops comes here too); it asks for no attention.
   forget_focus_of(scope);
@@ -10553,6 +10619,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     if (!wrapper.init_script.empty())
       run_mount_init(sub, fns, wrapper.init_script);
   }
+  number_run(sub, wrapper);
   if (!slot.wrapper->tick_script.empty())
     ensure_mount_tick(sub, *slot.wrapper);
 }
@@ -10857,10 +10924,8 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     }
   }
   // SH17c its programs go to its process (sync_link opens the link once its replica is open).
-  if (slot.own_process && slot.process && !slot.link) {
-    slot.link = std::make_unique<ProgramLink>();
-    slot.link->process = slot.process;
-  }
+  if (slot.own_process && slot.process && !slot.link)
+    slot.link = std::make_unique<ProgramLink>(slot.process, ++places_);
   if (slot.own_process && slot.process) // it answered: open_mount badges it
     note_confinement(sub, slot);
   open_mount(slot, w);
@@ -11163,6 +11228,15 @@ Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, st
   return nullptr;
 }
 
+bool Runtime::Impl::sets_up(const ProgramLink &l, const std::string &scope) {
+  return std::any_of(l.pending.begin(), l.pending.end(),
+                     [&](const auto &p) {
+                       return p.second.kind == "init" && path_under(scope, p.second.scope);
+                     }) ||
+         std::any_of(l.inits_in.begin(), l.inits_in.end(),
+                     [&](const auto &i) { return path_under(scope, i.first); });
+}
+
 void Runtime::Impl::link_send(ProgramLink &l, cvc::state_exec::value_t msg) {
   if (!l.open)
     l.queued.push_back(std::move(msg)); // after the replica's open and snapshot
@@ -11184,9 +11258,15 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
         current_sched().reap(pid);
       } catch (const std::exception &) {
       }
+    for (const auto &[s, by] : gone->inits_in) { // the rest of what it wrote went with the process
+      ran_inits.erase(s);
+      run_serials_.erase(s);
+    }
     for (auto &[id, p] : gone->pending) {
-      if (p.kind == "init") // it never finished there: it runs again in the next process
+      if (p.kind == "init") { // it never finished there: it runs again in the next process
         ran_inits.erase(p.scope);
+        run_serials_.erase(p.scope);
+      }
       if (p.done)
         p.done("did not complete: its application's process stopped");
     }
@@ -11201,10 +11281,8 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
   }
   if (!keep)
     return;
-  if (!slot.link) {
-    slot.link = std::make_unique<ProgramLink>();
-    slot.link->process = slot.process;
-  }
+  if (!slot.link)
+    slot.link = std::make_unique<ProgramLink>(slot.process, ++places_);
   if (!slot.link->open) {
     slot.link->open = true;
     std::vector<cvc::state_exec::value_t> queued;
@@ -11379,6 +11457,7 @@ void Runtime::Impl::take_programs() {
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.link || !slot.process)
       continue;
+    std::erase_if(slot.link->inits_in, [this](const auto &i) { return i.second <= drains_; });
     for (const se::value_t &msg : slot.process->take_messages()) {
       if (!slot.link)
         break;
@@ -11398,6 +11477,12 @@ void Runtime::Impl::take_programs() {
           l.init_id = 0; // 4.3 its windows are shown now
           publish_mount_status(slot);
         }
+        // Its writes came before its end, but a drain applies only so many (apply_sandboxes).
+        if (const std::size_t left =
+                p.kind == "init" && slot.replica ? slot.replica->stats().backlog : 0;
+            left > 0)
+          l.inits_in[p.scope] =
+              drains_ + (left + kSandboxApplyPerFrame - 1) / kSandboxApplyPerFrame;
         if (p.done)
           p.done(how);
         else if (!how.empty())
@@ -11646,7 +11731,9 @@ void Runtime::Impl::pump_programs() {
       scopes.push_back(s);
     for (const std::string &s : scopes)
       describe_scope(l, s); // sent only when it changed
-    link_send(l, se::make_dict({{"k", se::value_t("tick")}, {"frame", se::value_t(++l.frame)}}));
+    link_send(l, se::make_dict({{"k", se::value_t("tick")},
+                                {"frame", se::value_t(++l.frame)},
+                                {"dt", se::value_t(step_now_)}})); // what its arenas play
   }
 }
 
@@ -11875,6 +11962,11 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
   const auto mine = [&](const se::process_info &p) {
     return p.owner == owner_ && !se::is_finished(p.status) && path_under(p.scope, rel);
   };
+  // A game it plays here (its arena:'s, or a load:'s in it) is no program's and not in its state.
+  for (const std::string &s : arena_scopes_)
+    if (s != prefix && path_under(s, sub))
+      return "it plays an arena" + (s == sub ? std::string() : " (" + s + ")") +
+             ", which a move does not carry yet";
   // One scheduler holds the family: a program of it in an action or spawn group (S3d, S3b) waits.
   for (const auto &g : action_groups_)
     for (const se::process_info &p : g->group->sched().list_processes())
@@ -11973,8 +12065,7 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     thaw();
     return "its process went";
   }
-  m.link = std::make_unique<ProgramLink>();
-  m.link->process = m.process;
+  m.link = std::make_unique<ProgramLink>(m.process, ++places_);
   m.link->open = true;
   send_budgets(*m.link, sub);
   // What each member is, so its process keeps it as the shell kept it.
@@ -13888,10 +13979,12 @@ std::vector<std::pair<std::string, cvc::state_exec::value_t>> input_fields(const
 } // namespace
 
 // A binding of the document's, or of a mount between it and `target`, that has `key`: the key is
-// theirs, and never reaches the application (4.6).
+// theirs, and never reaches the application (4.6). One read only while the document has the focus
+// (KeyBinding::in_focus) takes nothing from an application that has it.
 bool Runtime::Impl::key_bound_above(const std::string &target, const std::string &key) const {
   for (const KeyBinding &b : key_bindings_)
-    if (key_matches(read_or<std::string>(app, resolve_bind(prefix, key_binding_path(b)), ""), key))
+    if (!b.in_focus &&
+        key_matches(read_or<std::string>(app, resolve_bind(prefix, key_binding_path(b)), ""), key))
       return true;
   for (std::string up = app_of(target.substr(0, target.rfind('.'))); !up.empty();
        up = app_of(up.substr(0, up.rfind('.'))))
@@ -16048,10 +16141,21 @@ void Runtime::Impl::forget_focus_of(const std::string &sub) {
     e = path_under(e->first, sub) ? opened_serial_.erase(e) : std::next(e);
   for (auto e = input_at_.begin(); e != input_at_.end();)
     e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
-  for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
-    e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
-  // CV10 5.4 a gamepad's leaves stay in its state, which a quit keeps: what it last got no longer
-  // counts, so the next write_pads writes them again, {} while it does not take them.
+  // CV10 5.4 the keys', an arena's gate's and the gamepads' leaves stay in its state, which a quit
+  // keeps: what it last got no longer counts, so what writes them next writes them again, at rest
+  // while it does not take them.
+  for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();) {
+    if (path_under(e->first, sub) && e->second == "[]") {
+      e = mount_keys_text_.erase(e);
+      continue;
+    }
+    if (path_under(e->first, sub))
+      e->second = "?";
+    ++e;
+  }
+  for (auto &[scope, text] : arena_on_text_)
+    if (path_under(scope, sub))
+      text = "?";
   for (auto &[scope, texts] : pads_written_)
     if (path_under(scope, sub))
       for (std::string &t : texts)
@@ -19119,11 +19223,11 @@ void Runtime::Impl::write_pads() {
       pads_written_[scope] = want;
   };
   // The scopes that stop taking them first, so no two hold a reading at once: one no longer
-  // ticking (its on_tick: went) stops too.
+  // ticking (its on_tick: went), with no arena, stops too.
   std::vector<std::string> stopped;
   for (const auto &[scope, texts] : pads_written_)
     if (!move_holds(scope) && // SH17f held while frozen for a move, as its keys are
-        ((scope != prefix && mount_ticks_.count(scope) == 0) || !takes_pads_now(scope)))
+        ((scope != prefix && !feeds_input(scope)) || !takes_pads_now(scope)))
       stopped.push_back(scope);
   for (const std::string &scope : stopped)
     write_at(scope, false);
@@ -19132,10 +19236,71 @@ void Runtime::Impl::write_pads() {
   for (const auto &[sub_prefix, t] : mount_ticks_)
     if (takes_pads_now(sub_prefix) && !move_holds(sub_prefix))
       write_at(sub_prefix, true);
+  for (const std::string &scope : arena_scopes_)
+    if (scope != prefix && takes_pads_now(scope) && !move_holds(scope))
+      write_at(scope, true);
+}
+
+// Whether the arena at `scope` takes the user's input: the scope takes keys now (the document
+// itself as it takes the gamepads), the host's window has the focus, no message box or file picker
+// shows, and no Change of the Controls window waits, or ended at this drain or the one before. That
+// one more, as a gamepad's reading comes a drain after its press: what was captured is down as the
+// gate opens, and so not a move. The dialogs are asked for here, whoever opened one: it is the
+// document's (modal_owner), which then takes the gamepads, but its game rests as a mounted one
+// does. A modal: window leaves its own document's game the input.
+bool Runtime::Impl::arena_takes_input(const std::string &scope) const {
+  if (!window_focused_ || modal_runtime_ || key_capture_pending())
+    return false;
+  if (capture_ended_ != 0 && drains_ <= capture_ended_ + 1)
+    return false;
+  return takes_pads_now(scope);
+}
+
+void Runtime::Impl::write_arena_gates() {
+  if (arena_scopes_.empty())
+    return;
+  cvc::state &root = cvc::state::instance(app);
+  for (const bool on : {false, true}) // the ones that stop first, so no two take it at once
+    for (const std::string &scope : arena_scopes_) {
+      const char *const text = on ? "1" : "0";
+      std::string &was = arena_on_text_[scope];
+      if (was == text || arena_takes_input(scope) != on)
+        continue;
+      if (scope != prefix && !root.findDescendant(scope))
+        continue; // its subtree was deleted: not made again
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.on"), text);
+      was = text;
+    }
+}
+
+// ARIADNE_SHELL_SH20.md F7 a mount's: the keys held while it takes keys now, else [] (written
+// once as it stops); each when it differs from what it last got, which starts as [], so a mount
+// that never takes keys is never written.
+void Runtime::Impl::write_mount_keys() {
+  cvc::state &root = cvc::state::instance(app);
+  const std::string none = "[]";
+  const auto write_at = [&](const std::string &scope) {
+    if (move_holds(scope)) // SH17f held while frozen for a move
+      return;
+    const std::string &want = takes_keys_now(scope) ? keys_held_text_ : none;
+    const auto had = mount_keys_text_.find(scope);
+    if (had == mount_keys_text_.end() ? want == none : had->second == want)
+      return;
+    if (!root.findDescendant(scope))
+      return; // its subtree was deleted: not made again
+    mount_keys_text_[scope] = want;
+    write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), want);
+  };
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    write_at(sub_prefix);
+  for (const std::string &scope : arena_scopes_)
+    if (scope != prefix && mount_ticks_.count(scope) == 0)
+      write_at(scope);
 }
 
 void Runtime::Impl::write_frame_clock() {
   write_pads();
+  write_arena_gates();
   // The keys held, for every document whether it ticks or not: a frame's write when they changed.
   std::string keys;
   {
@@ -19149,7 +19314,7 @@ void Runtime::Impl::write_frame_clock() {
   if (keys_moved)
     keys_held_text_ = keys;
   const bool ticks = tick_resident_.pid >= 0 || !mount_ticks_.empty();
-  if (!ticks && !keys_moved)
+  if (!ticks && !keys_moved && arena_scopes_.empty())
     return;
   // The clock moves on the frames that tick: the first one's index is 1, its time and dt 0.
   double now = frame_last_, dt = 0.0;
@@ -19162,34 +19327,23 @@ void Runtime::Impl::write_frame_clock() {
     ++frame_index_;
   }
   cvc::state &root = cvc::state::instance(app);
-  // `keys_text`: the list this scope gets, null for none this frame.
-  const auto write_at = [&](const std::string &scope, bool clock, const std::string *keys_text) {
-    if (!scope.empty() && !root.findDescendant(scope))
-      return; // its subtree was deleted: the clock does not make it again
-    if (clock && ticks) {
-      write<int64_t>(app, resolve_bind(scope, "ariadne.frame.index"),
-                     static_cast<int64_t>(frame_index_));
-      write<double>(app, resolve_bind(scope, "ariadne.frame.time"), now - frame_started_);
-      write<double>(app, resolve_bind(scope, "ariadne.frame.dt"), dt);
-    }
-    if (keys_text)
-      write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), *keys_text);
+  const auto there = [&](const std::string &scope) { // its subtree deleted: not made again
+    return scope.empty() || root.findDescendant(scope);
   };
-  write_at(prefix, tick_resident_.pid >= 0, keys_moved ? &keys_held_text_ : nullptr);
-  // ARIADNE_SHELL_SH20.md F7 a mount's: the keys held while it takes keys now, else [] (written
-  // once as it stops); each when it differs from what it last got, which starts as [], so a mount
-  // that never takes keys is never written.
-  const std::string none = "[]";
-  for (const auto &[sub_prefix, t] : mount_ticks_) {
-    if (move_holds(sub_prefix)) // SH17f held while frozen for a move
-      continue;
-    const std::string &want = takes_keys_now(sub_prefix) ? keys_held_text_ : none;
-    const auto had = mount_keys_text_.find(sub_prefix);
-    const bool differs = had == mount_keys_text_.end() ? want != none : had->second != want;
-    if (differs)
-      mount_keys_text_[sub_prefix] = want;
-    write_at(sub_prefix, t.resident.pid >= 0, differs ? &want : nullptr);
-  }
+  const auto write_clock = [&](const std::string &scope) {
+    write<int64_t>(app, resolve_bind(scope, "ariadne.frame.index"),
+                   static_cast<int64_t>(frame_index_));
+    write<double>(app, resolve_bind(scope, "ariadne.frame.time"), now - frame_started_);
+    write<double>(app, resolve_bind(scope, "ariadne.frame.dt"), dt);
+  };
+  if (tick_resident_.pid >= 0 && there(prefix))
+    write_clock(prefix);
+  if (keys_moved && there(prefix))
+    write<std::string>(app, resolve_bind(prefix, "ariadne.input.keys"), keys_held_text_);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (t.resident.pid >= 0 && !move_holds(sub_prefix) && there(sub_prefix))
+      write_clock(sub_prefix);
+  write_mount_keys();
 }
 
 void Runtime::Impl::post_tick() {
@@ -19422,7 +19576,77 @@ bool Runtime::has_focus(const std::string &scope) const {
   return m_->focused_app_.empty() ? m_->focus_app_of(scope).empty()
                                   : path_under(scope, m_->focused_app_);
 }
-bool Runtime::main_view_has_keys() const { return m_->main_keys_.load(); }
+bool Runtime::main_view_has_keys() const {
+  return m_->main_keys_.load() && !m_->outer_arena_reads_.load();
+}
+void Runtime::set_outer_arena_reads(bool on) { m_->outer_arena_reads_.store(on); }
+bool Runtime::outer_arena_reads() const { return m_->outer_arena_reads_.load(); }
+
+void Runtime::set_arena_scopes(const std::set<std::string> &scopes) {
+  Impl &m = *m_;
+  if (scopes == m.arena_scopes_)
+    return;
+  cvc::state &root = cvc::state::instance(m.app);
+  const auto leaf = [&m](const std::string &scope, const std::string &key) {
+    return read_or<std::string>(m.app, resolve_bind(scope, key), "");
+  };
+  // What a scope that joins them has already, from a run before: what it was last written.
+  for (const std::string &scope : scopes) {
+    if (m.arena_scopes_.count(scope) != 0)
+      continue;
+    m.arena_on_text_[scope] = leaf(scope, "ariadne.input.on");
+    if (scope != m.prefix && m.mount_keys_text_.count(scope) == 0)
+      if (const std::string keys = leaf(scope, "ariadne.input.keys"); !keys.empty())
+        m.mount_keys_text_[scope] = keys;
+    if (m.pads_written_.count(scope) == 0) {
+      Impl::PadTexts texts;
+      for (std::size_t slot = 0; slot < texts.size(); ++slot)
+        if (const std::string text = leaf(scope, "ariadne.input.pads." + std::to_string(slot));
+            text != "{}")
+          texts[slot] = text;
+      if (texts != Impl::PadTexts())
+        m.pads_written_[scope] = std::move(texts);
+    }
+  }
+  const std::set<std::string> gone = std::exchange(m.arena_scopes_, scopes);
+  for (const std::string &scope : gone) {
+    if (scopes.count(scope) != 0)
+      continue;
+    const bool there = scope == m.prefix || root.findDescendant(scope) != nullptr;
+    const auto on = m.arena_on_text_.find(scope);
+    if (on != m.arena_on_text_.end()) {
+      if (there && on->second != "0")
+        write<std::string>(m.app, resolve_bind(scope, "ariadne.input.on"), "0");
+      m.arena_on_text_.erase(on);
+    }
+    if (scope == m.prefix || m.mount_ticks_.count(scope) != 0)
+      continue; // it gets the keys as before
+    if (const auto keys = m.mount_keys_text_.find(scope); keys != m.mount_keys_text_.end()) {
+      if (there && keys->second != "[]")
+        write<std::string>(m.app, resolve_bind(scope, "ariadne.input.keys"), "[]");
+      m.mount_keys_text_.erase(keys);
+    }
+  }
+  m.write_pads(); // {} to the ones that went, too
+  m.write_arena_gates();
+  if (scopes.count(m.prefix) != 0) { // written when it changes: not since the document before?
+    const std::string keys = leaf(m.prefix, "ariadne.input.keys");
+    if ((keys.empty() ? "[]" : keys) != m.keys_held_text_)
+      write<std::string>(m.app, resolve_bind(m.prefix, "ariadne.input.keys"), m.keys_held_text_);
+  }
+  m.write_mount_keys();
+}
+
+bool Runtime::send_arena(const std::string &scope, const arena_spec *spec,
+                         const std::vector<arena::level> &levels) {
+  Impl::ProgramLink *const l = m_->link_for(scope);
+  if (!l)
+    return false;
+  if (spec)
+    m_->describe_scope(*l, scope); // who it runs as, before anything of it is there
+  m_->link_send(*l, arena_message(scope, spec ? &spec->block : nullptr, levels));
+  return true;
+}
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 
@@ -19530,6 +19754,7 @@ void Runtime::set_root(Widget root) {
   m_->doc_functions = root.functions ? root.functions->prelude : std::string();
   m_->pending = std::move(root);
   m_->has_pending = true;
+  m_->step_last_ = -1.0;          // the time it took to load is no frame's (set_frame_step)
   m_->document_set_ = true;       // a document to place (ensure_placement)
   m_->placement_decided_ = false; // a new one is placed again, before it runs or is drawn
 }
@@ -19713,6 +19938,8 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -19769,7 +19996,10 @@ void Runtime::post_focus_lost() {
   // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
   // application's the button went down over. A browser page hears nothing of a button let go over
   // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
@@ -19793,10 +20023,39 @@ void Runtime::forget_layout() { m_->forget_layout_pending = true; }
 void Runtime::set_key_bindings(std::vector<KeyBinding> bindings) {
   m_->key_bindings_ = std::move(bindings);
   m_->have_key_bindings_.store(!m_->key_bindings_.empty());
+  m_->write_key_clashes();
   m_->placement_decided_ = false; // their programs are scanned too (s-m2)
 }
 
+std::string Runtime::Impl::key_clash(const KeyBinding &b) const {
+  const auto stored = [this](const KeyBinding &k) {
+    return read_or<std::string>(app, resolve_bind(prefix, key_binding_path(k)), "");
+  };
+  const std::vector<std::string> mine = split_keys(stored(b));
+  std::string out;
+  for (const KeyBinding &o : key_bindings_) {
+    if (&o == &b)
+      continue;
+    const std::string theirs = stored(o);
+    if (std::none_of(mine.begin(), mine.end(),
+                     [&](const std::string &k) { return key_matches(theirs, k); }))
+      continue;
+    out += out.empty() ? "also: " : ", ";
+    out += o.label.empty() ? o.id : o.label;
+    if (!o.group.empty())
+      out += " (" + o.group + ")";
+  }
+  return out;
+}
+
+void Runtime::Impl::write_key_clashes() {
+  for (const KeyBinding &b : key_bindings_)
+    if (b.in_focus)
+      write<std::string>(app, resolve_bind(prefix, key_clash_path(b)), key_clash(b));
+}
+
 void Runtime::Impl::run_key_bindings() {
+  const bool waited = capture_was_ || key_capture_pending();
   std::vector<std::string> keys, pads;
   {
     std::lock_guard<std::mutex> lock(pressed_mutex_);
@@ -19856,9 +20115,12 @@ void Runtime::Impl::run_key_bindings() {
   // What the Keys window shows for each binding, written only when it changes.
   const std::string waiting =
       key_capture_pending() ? read_or<std::string>(app, capture_path, "") : std::string();
+  bool moved = false; // a binding changed, or its Change began or ended
   const auto show = [&](const std::string &path, const std::string &shown) {
-    if (read_or<std::string>(app, path, std::string(1, '\x01')) != shown) // \x01: not there yet
+    if (read_or<std::string>(app, path, std::string(1, '\x01')) != shown) { // \x01: not there yet
       write<std::string>(app, path, shown);
+      moved = true;
+    }
   };
   for (const KeyBinding &b : key_bindings_) {
     show(resolve_bind(prefix, key_shown_path(b)),
@@ -19871,11 +20133,18 @@ void Runtime::Impl::run_key_bindings() {
                ? std::string(kPadPrompt)
                : read_or<std::string>(app, resolve_bind(prefix, b.pad_path), ""));
   }
+  if (moved)
+    write_key_clashes();
+  capture_was_ = key_capture_pending();
+  if (waited && !capture_was_)
+    capture_ended_ = drains_;
 }
 
 void Runtime::render() { m_->render(); }
 
 void Runtime::set_frame_clock(std::optional<double> seconds) { m_->pinned_clock = seconds; }
+void Runtime::set_frame_step(double seconds) { m_->frame_step_ = seconds >= 0.0 ? seconds : -1.0; }
+double Runtime::frame_step() const { return m_->step_now_; }
 void Runtime::set_clock(bool on) { m_->clock_default = on; }
 void Runtime::set_notifications(bool on) { m_->notify_default = on; }
 void Runtime::set_wall_clock(std::function<std::chrono::system_clock::time_point()> now) {
@@ -20098,6 +20367,11 @@ void Runtime::drain_begin() {
   if (!m.retired_groups_.empty())
     m.destroy_idle_retired_groups();
   ++m.drains_; // the residents' restart clock
+  const double began = steady_seconds();
+  m.step_now_ = m.frame_step_ >= 0.0  ? m.frame_step_
+                : m.step_last_ >= 0.0 ? std::max(0.0, began - m.step_last_)
+                                      : 0.0;
+  m.step_last_ = began;
   // A sign-in in progress (oidc_host.h) takes its step first: a reply, a browser's redirect, a
   // device poll that is due. It writes its status to the state tree on this thread.
   pump_oidc(m_->app);
@@ -20424,6 +20698,14 @@ bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
   if (m_->has_pending)
     return false; // the plan is the old tree's until the next frame swaps the new one in
   out.clear();
+  const auto number = [this](SceneMount &s) {
+    bool held = false; // in a process of its own that is not running now
+    const Impl::ProgramLink *const l = m_->link_for(s.scope, nullptr, &held);
+    const auto run = m_->run_serials_.find(s.scope);
+    const bool waits = held || (l && Impl::sets_up(*l, s.scope));
+    s.serial = waits || run == m_->run_serials_.end() ? 0 : run->second;
+    s.place = l ? l->place : 0;
+  };
   for (const Impl::ScenePlan &p : m_->scene_plan_) {
     if (p.repeat && p.scene) {
       // A repeated load:'s instances, as many as this frame has, each at its instance's scope.
@@ -20441,6 +20723,7 @@ bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
         s.name = p.name + " " + (live.keyed ? tok.key : std::to_string(i + 1));
         s.scene = p.scene;
         s.hold = p.scene->background == "hold";
+        number(s);
         out.push_back(std::move(s));
       }
       continue;
@@ -20468,6 +20751,7 @@ bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
       }
     }
     s.hold = bg == "hold";
+    number(s);
     out.push_back(std::move(s));
   }
   return true;

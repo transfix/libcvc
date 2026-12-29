@@ -2,14 +2,17 @@
 // widget type and top-level block in it, in the validator's subset, no key twice), what
 // validate_* and a load find (with where), what they accept, and the shipped documents, which must
 // all be valid. Also that the spec (docs/ARIADNE_SPEC.md) gives each top-level block of the schema
-// its entry.
+// its entry, and that the guide's arena documents load.
 
 #include "temp_path.h"
 
 #include <algorithm>
+#include <cvc/ariadne/arena.h> // level_rows_text
+#include <cvc/ariadne/arena_spec.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
+#include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -285,7 +288,8 @@ TEST(AriSchema, EveryGeneratorEntryIsDispatchedTo) {
   for (const njson &g : cases.back()["if"]["properties"]["generate"]["not"]["enum"])
     excluded.insert(g.get<std::string>());
   EXPECT_EQ(excluded, entries);
-  EXPECT_TRUE(entries.count("generated_world") && entries.count("sdf") && entries.count("mesh"));
+  for (const char *g : {"generated_world", "bricks_levels", "sdf", "mesh"})
+    EXPECT_EQ(entries.count(g), 1u) << g;
 }
 
 // The built-in node types (builtin_scene_node_types) are the ones the schema's node takes to
@@ -413,7 +417,136 @@ TEST(AriSpec, EveryWidgetTypeHasItsEntry) {
       want.insert("type: " + kv.key().substr(2));
   expect_entries(spec_entries("### 10.3 ", "### 10.5 "), want, "§10.3-10.4");
 }
+
+namespace {
+// Every key of the closed map `def` and of the maps in it, and, in `yaml`, the map with each of
+// them given and nothing after it, which stands for its default.
+void arena_keys(const njson &def, const std::string &indent, std::set<std::string> &keys,
+                std::string &yaml) {
+  EXPECT_EQ(def.value("additionalProperties", true), false) << yaml;
+  for (const auto &kv : def["properties"].items()) {
+    keys.insert(kv.key());
+    yaml += indent + kv.key() + ":\n";
+    if (kv.value().contains("properties"))
+      arena_keys(kv.value(), indent + "  ", keys, yaml);
+  }
+}
+} // namespace
+
+// Every key of an arena: block is in the spec's entry for it, and is one the loader reads.
+TEST(AriSpec, EveryKeyOfAnArenaIsInItsEntryAndReadByTheLoader) {
+  const njson s = schema();
+  std::set<std::string> keys;
+  std::string yaml = "arena:\n";
+  arena_keys(s["$defs"]["arena"], "  ", keys, yaml);
+  // The block's own, a rule, a shape and a frame: each level of the block is walked.
+  for (const char *k : {"kind", "autolaunch_s", "banner", "cracked"})
+    EXPECT_TRUE(keys.count(k)) << k;
+  const std::string spec = read_file(kSource / "docs" / "ARIADNE_SPEC.md");
+  const auto from = spec.find("\n#### `arena:`");
+  ASSERT_NE(from, std::string::npos);
+  const std::string entry = spec.substr(from, spec.find("\n## 9. ", from) - from);
+  for (const std::string &k : keys)
+    EXPECT_TRUE(entry.find("`" + k + "`") != std::string::npos ||
+                entry.find("`" + k + ":") != std::string::npos ||
+                entry.find("`{" + k + ":") != std::string::npos)
+        << "ARIADNE_SPEC.md's `arena:` does not name " << k;
+
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  const LoadResult r = load_string(app, yaml);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_NE(r.root.arena, nullptr) << yaml;
+  for (const std::string &w : r.warnings)
+    EXPECT_EQ(w.find("ari: arena"), std::string::npos) << w;
+}
+
+// The defaults the schema prints for the rules are ones an author may write: rounded as they are.
+TEST(AriSpec, TheDefaultsPrintedForAnArenasRulesAreTaken) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const njson s = schema();
+  std::set<std::string> printed;
+  std::string yaml = "arena:\n  rules:\n";
+  for (const auto &kv : s["$defs"]["arena"]["properties"]["rules"]["properties"].items()) {
+    const std::string text = kv.value()["description"];
+    const std::string before = "(default ";
+    const auto at = text.find(before);
+    if (at == std::string::npos)
+      continue;
+    const auto from = at + before.size();
+    const auto to = text.find_first_not_of("0123456789.", from);
+    ASSERT_NE(to, std::string::npos) << text;
+    ASSERT_GT(to, from) << text;
+    yaml += "    " + kv.key() + ": " + text.substr(from, to - from) + "\n";
+    printed.insert(kv.key());
+  }
+  for (const char *k : {"unstick_cos", "unstick_sin", "split_cos", "split_sin", "unstick_s"})
+    EXPECT_TRUE(printed.count(k)) << k;
+  cvc::app app;
+  const LoadResult r = load_string(app, yaml);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_NE(r.root.arena, nullptr) << yaml << ::testing::PrintToString(r.warnings);
+}
 #endif // CVC_SCHEMA_TEST_HAVE_JSON
+
+// The guide's arena documents (docs/ARIADNE.md §5.34) load as they are printed: the whole one with
+// no warning and with every shape that its game writes, and the hand-made level as one that the
+// kernel takes.
+TEST(AriGuide, ItsArenaDocumentsLoad) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::string guide = read_file(kSource / "docs" / "ARIADNE.md");
+  const auto from = guide.find("\n### 5.34 ");
+  ASSERT_NE(from, std::string::npos) << "docs/ARIADNE.md has no §5.34";
+  std::istringstream in(guide.substr(from, guide.find("\n## 6. ", from) - from));
+  std::vector<std::string> docs;
+  bool inside = false;
+  for (std::string line; std::getline(in, line);) {
+    if (line == "```yaml")
+      docs.emplace_back();
+    else if (inside && line != "```")
+      docs.back() += line + "\n";
+    inside = line == "```yaml" || (inside && line != "```");
+  }
+  ASSERT_EQ(docs.size(), 2u);
+
+  cvc::app app;
+  const LoadResult whole = load_string(app, docs[0]);
+  ASSERT_TRUE(whole.ok) << whole.error;
+  EXPECT_TRUE(whole.warnings.empty()) << ::testing::PrintToString(whole.warnings);
+  ASSERT_NE(whole.root.arena, nullptr);
+  EXPECT_EQ(whole.root.arena->draw.bind, "game");
+  EXPECT_EQ(whole.root.arena->game.rules.goalie_scale, 1.5);
+  // The canvas warns of a shape without a kind, which one that only the game writes has not.
+  std::set<std::string> seeded;
+  for (const auto &[key, value] : whole.state_seeds)
+    seeded.insert(key);
+  const arena_draw_spec &d = whole.root.arena->draw;
+  std::vector<std::string> shapes = {d.balls, d.paddles, d.goalie, d.bricks,
+                                     d.score, d.lives,   d.level,  d.banner};
+  for (const std::string &four : {d.lanes, d.tags})
+    for (int n = 1; n <= 4 && !four.empty(); ++n)
+      shapes.push_back(four + std::to_string(n));
+  shapes.erase(std::remove(shapes.begin(), shapes.end(), std::string()), shapes.end());
+  EXPECT_FALSE(shapes.empty());
+  for (const std::string &name : shapes)
+    EXPECT_TRUE(seeded.count("game.shapes." + name + ".kind")) << name;
+
+  const LoadResult own = load_string(app, docs[1]);
+  ASSERT_TRUE(own.ok) << own.error;
+  ASSERT_NE(own.root.arena, nullptr);
+  for (const auto &[key, value] : own.state_seeds)
+    cvc::state::instance(app)(key).value(value);
+  std::vector<arena::level> levels;
+  std::string why;
+  ASSERT_EQ(read_arena_levels(app, "", *own.root.arena, levels, &why), arena_levels::ready) << why;
+  ASSERT_EQ(levels.size(), 1u);
+  EXPECT_EQ(arena::level_rows_text(levels[0]),
+            "............\n..11111111..\n..12222221..\n..12*22*21..\n"
+            "..12222221..\n..11111111..\n..##....##..\n............");
+}
 
 // ---- what a check finds -----------------------------------------------------------------------
 
@@ -500,6 +633,9 @@ const Mistake kMistakes[] = {
     {"a misspelt param of a bundled generator",
      "data:\n  head:\n    generate: sdf\n    params:\n      mesh: stanford.bunny\n      dimm: 64\n",
      "/data/head/params", "unknown key 'dimm'", 6, 7},
+    {"a misspelt param of the arena's level generator",
+     "data:\n  walls:\n    generate: bricks_levels\n    params:\n      cuont: 2\n",
+     "/data/walls/params", "unknown key 'cuont'", 5, 7},
     {"a generator's params without the one it needs",
      "data:\n  head:\n    generate: mesh\n    params:\n      triangles: 100\n", "/data/head/params",
      "missing key 'mesh'", 0, 0},
@@ -513,6 +649,11 @@ const Mistake kMistakes[] = {
     {"a controller's empty: not in the list",
      "world:\n  controllers:\n    humanoid@1:\n      policy: {energy: {empty: sleep}}\n",
      "/world/controllers/humanoid@1/policy/energy/empty", "'sleep' is not one of the values", 0, 0},
+    // arena: (ARIADNE_SPEC.md 8.6)
+    {"a misspelt rule of an arena", "arena:\n  kind: bricks@1\n  rules: {livs: 3}\n",
+     "/arena/rules", "unknown key 'livs'", 3, 11},
+    {"a text for an arena's number", "arena:\n  rules: {lives: many}\n", "/arena/rules/lives",
+     "'many' is the wrong type here", 2, 18},
     // contributes: (ARIADNE_SHELL.md 4.7, 4.14): a settings page is checked as one, a menu's
     // entry is a list of items
     {"a misspelt key in a contributed settings page",
@@ -588,6 +729,16 @@ const char *const kValid[] = {
     // state: (§5.3): nested and dotted keys, an app-root one, a list, nothing, a flag
     "state:\n  run: {crop: 600, paused: 0, name: x}\n  view.camera: follow\n  /app.theme: dark\n"
     "  pos: [1, 2, 3]\n  empty:\n  ready: true\n",
+    // arena: (ARIADNE_SPEC.md 8.6): a seed past what a double holds, one bot, shapes left out, and
+    // hand-made levels; and the levels its generator makes, as a dataset
+    "arena:\n  kind: bricks@1\n  plant: kinematic\n  hz: 60\n  seats: 4\n  start: attract\n"
+    "  levels: {generator: bricks_levels@1, seed: 18446744073709551615}\n"
+    "  rules: {lives: 3, ball_speed: 11, autolaunch_s: 0}\n  bots: 1\n"
+    "  controls: {group: Wall}\n  draw:\n    bind: game\n"
+    "    shapes: {score: points, banner: \"\", tags: ~}\n"
+    "    frames: {brick: [0, 1, 2, 3, 4, 5], cracked: [6, 7], fast: 8}\n",
+    "arena: {bots: [1, 2], levels: {rows: data.walls}}\n"
+    "data:\n  walls: {generate: bricks_levels, params: {seed: 7, first: 1, count: 3}}\n",
     // contributes: (ARIADNE_SHELL.md 4.7, 4.14): settings pages of both kinds (SH18), menus by
     // title and by id, a right-click menu by id (SH9)
     "contributes:\n  settings:\n    - {page: Lab, root: settings, search: true}\n"

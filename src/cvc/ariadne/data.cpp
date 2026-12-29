@@ -12,12 +12,16 @@
 #include <algorithm>
 #include <atomic>
 #include <boost/any.hpp>
+#include <boost/property_tree/json_parser.hpp> // a generator's params, their numbers as text
+#include <boost/property_tree/ptree.hpp>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable> // a picked file's slices, waited for (fetch_picked)
 #include <cstdlib>
 #include <cstring>
-#include <cvc/ariadne/bind.h> // read_or
+#include <cvc/ariadne/arena.h> // the bricks_levels generator
+#include <cvc/ariadne/bind.h>  // read_or
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 a data: entry, realized as its load ends
 #include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
@@ -50,6 +54,7 @@
 #include <cvc/world/world_geometry.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -634,14 +639,65 @@ DataDecoder find_decoder(cvc::app &app, const std::string &as) {
   return it == t.decoders.end() ? DataDecoder() : it->second;
 }
 
-// The decoder a request without as: gets: files for an archive or a directory, else by the file's
-// extension.
-// An app's generators: the built-in generated_world, then what its host registered.
+// generate: bricks_levels: an arena's generated levels (arena.h, bricks_levels@1) as rows of text,
+// for a document to show, or to play by an arena's levels: {rows: data.<name>}, with no game run.
+// Its params: `seed`, as an arena's (the rules' own by default); `first`, the first level's number,
+// from 1 (the default); `count`, how many levels (1 by default, at most 64). Level n is at
+// <n>.rows, its 8 rows of 12 cells from the top, joined by commas, and <n>.digest, which is what
+// arena.status.digest reads while that level is played. It makes no files.
+std::vector<cvc::archive::file> bricks_levels_dataset(DataDecode &d) {
+  constexpr std::uint64_t kMostLevels = 64;
+  constexpr std::uint64_t kLastLevel = std::numeric_limits<std::uint32_t>::max();
+  const std::string who = "generate: " + d.spec.generate + ": ";
+  namespace pt = boost::property_tree;
+  pt::ptree params;
+  try {
+    std::istringstream in(d.spec.params.empty() ? std::string("{}") : d.spec.params);
+    pt::read_json(in, params);
+  } catch (const std::exception &e) {
+    fail(who + "params are not a JSON object: " + e.what());
+  }
+  if (!params.data().empty()) // a value alone
+    fail(who + "params are not a JSON object");
+  arena::rules rules;
+  std::uint64_t first = 1, count = 1;
+  for (const auto &[name, value] : params) {
+    std::uint64_t *into = name == "seed"    ? &rules.seed
+                          : name == "first" ? &first
+                          : name == "count" ? &count
+                                            : nullptr;
+    if (!into) {
+      if (name.rfind("x-", 0) == 0)
+        continue;
+      fail(who + "no param '" + name + "' (it takes seed, first and count)");
+    }
+    // Read from its text, which a data: block's params are and a seed of 64 bits needs.
+    const std::string &text = value.data();
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *into);
+    if (!value.empty() || error != std::errc() || end != text.data() + text.size())
+      fail(who + name + ": must be a whole number, not '" + text + "'");
+  }
+  if (count < 1 || count > kMostLevels)
+    fail(who + "count: must be 1 to " + std::to_string(kMostLevels));
+  if (first < 1 || first > kLastLevel - (count - 1))
+    fail(who + "first: the levels are numbered 1 to " + std::to_string(kLastLevel));
+  for (std::uint64_t n = first; n < first + count; ++n) {
+    const arena::level l = arena::generate_level(rules, static_cast<std::uint32_t>(n));
+    std::string rows = arena::level_rows_text(l);
+    std::replace(rows.begin(), rows.end(), '\n', ',');
+    d.out(join(std::to_string(n), "rows")).value(rows);
+    d.out(join(std::to_string(n), "digest")).value(l.digest);
+  }
+  return {};
+}
+
+// An app's generators: the built-in ones, then what its host registered.
 struct generator_table {
   static constexpr const char *app_slot = "cvc.ariadne.data-generators";
   std::mutex m;
   std::map<std::string, DataGenerator> generators = {
       {"generated_world", generated_world_dataset},
+      {"bricks_levels", bricks_levels_dataset},
   };
 };
 
@@ -661,6 +717,8 @@ std::string generator_names(cvc::app &app) {
   return s;
 }
 
+// The decoder a request without as: gets: files for an archive or a directory, else by the file's
+// extension.
 std::string default_decoder(bool many, const std::string &name) {
   if (many)
     return "files";

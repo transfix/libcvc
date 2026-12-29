@@ -167,6 +167,9 @@ std::span<const TokenRule> rules() {
                          "record beside its answers (ari run, arigl, a browser page, under an "
                          "outermost document with a saved: block)"},
        [](const HostFacts &f) { return f.saved_mounted; }},
+      {{"arena", "an arena: block runs (the arena host is built in): alone and mounted, but not in "
+                 "a relay's server document yet"},
+       [](const HostFacts &f) { return f.arena; }},
       // A script language's tokens answer from the engine a scripting host registered
       // (register_script_engine), not from HostFacts; the language name stands for itself here.
       {{"python", "an embedded Python runs the document's python: block"},

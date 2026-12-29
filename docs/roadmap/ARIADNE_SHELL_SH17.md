@@ -471,7 +471,7 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
   changes. In process, a context keeps the grants it was built with.
 - A withdrawn verb refuses at its next call. In process, it refuses in programs started after the
   change.
-- Ticks the sandbox process has not taken yet are coalesced (4.8).
+- Ticks the sandbox process has not taken yet are coalesced for its programs (4.8).
 - `state-cas`, `state-incr` and `state-swap` are atomic within the sandbox process's replica only.
   A write the shell makes to the same key (a widget edit) can interleave. The shell's copy keeps
   the last write it applies (4.5).
@@ -923,10 +923,12 @@ makes `confined()` true on a platform once the confinement above is applied and 
 **Steps and time.**
 
 - The sandbox process keeps SH1's frame account for its mount and charges it as the shell does now.
-- Each frame, the shell sends `tick {frame}`. On each tick the sandbox process starts a new frame
-  on its accounts (`wake_awaiting`), so `(await)` and the per-frame budget behave as in process.
+- Each frame, the shell sends `tick {frame, dt}` (`dt` since CV10 BK3b: the seconds a game there
+  plays). On each tick the sandbox process starts a new frame on its accounts (`wake_awaiting`), so
+  `(await)` and the per-frame budget behave as in process.
 - The sandbox process does not wait for ticks to run: it pumps whenever input arrives (4.10).
-- The shell never waits for it. Ticks it has not yet taken are coalesced into the latest.
+- The shell never waits for it. Ticks it has not yet taken wake its programs once, as the latest
+  would; a game there (CV10 BK3b) plays each one's `dt`, in order, before the programs it wakes.
 - Because the sandbox process has its own CPU, a busy one cannot hold up the shell's frame at all.
   The budget now keeps the machine fair, and an OS CPU cap backs it: the job's rate control on
   Windows, `cpu.max` on Linux.

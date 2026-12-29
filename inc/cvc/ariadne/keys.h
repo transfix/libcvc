@@ -32,6 +32,9 @@ struct KeyBinding {
   // gamepad column in the Controls window).
   std::vector<std::string> pad;
   std::string pad_path;
+  // Its reader takes the keys only while the document has the focus (an arena): an application
+  // that has it keeps its own use of them. Without `on`.
+  bool in_focus = false;
 };
 
 // The pointer and camera settings a host's camera reads, for the Controls window to change beside
@@ -40,8 +43,8 @@ struct KeyBinding {
 // the string "0" or "1", the inverts as 0 or 1, the sensitivity and distance as doubles; the host's
 // camera reads them, and seeds them (arigl's: CameraController's settings.* and orbit.distance).
 struct MouseControls {
-  std::string look;        // 1: mouse look (once the scene is clicked the mouse turns the view,
-                           // Escape gives the mouse back); 0: drag to look, click the scene
+  std::string look;  // 1: mouse look (once the scene is clicked the mouse turns the view,
+                     // Escape gives the mouse back); 0: drag to look, click the scene
   std::string steer; // 1: in drag to look, a drag on the scene steers (what the host walks faces
                      // the point under the pointer) and the right button turns the view instead
   std::string steer_label = "Drag to steer"; // its checkbox, in the host's words
@@ -90,6 +93,13 @@ inline std::string pad_shown_path(const KeyBinding &b) {
   return std::string("tree.") + kKeysWindow + ".pad_shown." + b.id;
 }
 inline constexpr const char *kPadPrompt = "press a button...";
+
+// What else its keys do, for a binding read only in_focus, whose reader does not keep them from
+// the others: "also: Strafe left (Camera)" for each other binding that has one of its keys, ""
+// for none. The runtime keeps it as it does the keys shown.
+inline std::string key_clash_path(const KeyBinding &b) {
+  return std::string("tree.") + kKeysWindow + ".clash." + b.id;
+}
 
 // A binding's keys as stored ("Right, PageDown"), and back. The comma key is stored as "Comma"
 // (stored_key_name), so a comma always separates.

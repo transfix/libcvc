@@ -1172,7 +1172,7 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu  main_window  front  contributes  dsl
+notifications  context_menu  main_window  front  contributes  dsl  arena
 ```
 
 `dsl:` says how the document's programs are written, its program blocks and its widgets',
@@ -1188,7 +1188,8 @@ the tray's bell or not (§5.24). `assets:` and
 `scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
 own items to the context menu over the main view (§5.30). `main_window:` says what the window
 shows behind every window, `front:` names the application in the main view, and `contributes:`
-adds a document's settings pages to the document that loads it (§5.31).
+adds a document's settings pages to the document that loads it (§5.31). `arena:` is a game that a
+native kernel plays, drawn in a canvas (§5.34).
 
 Any **other** top-level key is dispatched to a parser registered via
 `register_ari_block`, or, if none is registered, ignored: a document authored for a newer build
@@ -4765,6 +4766,7 @@ entry's warning already says so. An entry is one of:
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
   | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
+  | `arena` | an `arena:` block's game is played (§5.34): the arena host is in every build, and plays a document's own and a mounted one's. Not in a relay's server document yet |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
   | `image.badge` | `badge:` on `image:` and `video:` shows a label over the picture, dimmed under it, or on the line under it in a terminal (§5.11) |
@@ -5939,6 +5941,12 @@ The same params from the same directory name the same dataset: a relative path i
 documents in different directories get a dataset each. A host adds generators with
 `register_data_generator`.
 
+The other built-in one, `bricks_levels`, makes the levels of an arena's generator (§5.34) as rows of
+text, with no game: `params: { seed: 7301, first: 1, count: 2 }`, `seed` an arena's `levels: seed:`
+(7301 by default), `first` the first level's number (1) and `count` how many (1, at most 64).
+Level `n` is at `<n>.rows`, eight rows of twelve cells joined by commas, with its `<n>.digest`. An
+arena plays them, from 1, with `levels: { rows: data.<name> }`.
+
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
 `rev` one higher, and its `body:` is that dataset's world, as a data node's is.
@@ -5987,7 +5995,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 A host adds its own with `register_data_decoder`.
 
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
-`generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
+`generated_world` (core: a world, as a version 2 city bundle), `bricks_levels` (core: an arena's
+levels as rows of text, above) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
@@ -8318,6 +8327,104 @@ cell twice as tall as wide). A press is hit at its cell's middle. Without colour
 `terminal: text`, a backend draws the text form: the label, its size and count, and a line for
 each shape with a `tip` or a text, which picks that shape.
 
+### 5.34 An arena game: `arena:`
+
+An `arena:` is a game that a native kernel plays: `bricks@1`, a brick breaker for up to four
+paddles, one lane above another. The document says which game and what it looks like, and writes no
+program for it. The host steps the game, reads the user's keys and gamepad, and writes where
+everything is into the shapes of a `canvas:` (§5.33), so all it draws is the document's to style.
+This is a whole one, with one paddle and `sheet.png`, a picture beside it:
+
+```yaml
+meta: { name: Bricks, min_libcvc: 4.0.24 }
+requires:
+  - arena
+  - delegate.keys                 # its input, when another document mounts it
+saved: [arena.controls]           # the keys the user picks
+arena:
+  kind: bricks@1
+  seats: 1                        # seat 4 alone, in the goalie's lane
+  levels: { generator: bricks_levels@1, seed: 7301 }
+  rules: { lives: 3, goalie_scale: 1.5 }
+  controls: { group: Bricks }     # their heading in the Controls window
+  draw:
+    bind: game                    # it writes under game.shapes
+    shapes: { paddles: "", lanes: "", tags: "", level: "" }   # which has none of these
+state:
+  game:
+    shapes:
+      field: { kind: rect, x: 0, y: 0, w: 24, h: 32, fill: "#11151c", z: 0 }
+      bricks: { kind: sprites, src: "file://sheet.png", clip: "0,0,512,64", sheet: "8,2",
+                sampling: nearest, z: 1 }
+      goalie: { kind: sprites, src: "file://sheet.png", clip: "0,96,512,32", sheet: "4,2",
+                sampling: nearest, z: 2 }
+      balls: { kind: sprites, src: "file://sheet.png", clip: "0,128,256,64", sheet: "8,2",
+               sampling: nearest, z: 3 }
+      score: { kind: text, x: 0.5, y: 31.5, size: 16, fill: "#d8dee9", z: 4 }
+      lives: { kind: text, x: 23.5, y: 31.5, anchor: end, size: 16, fill: "#d8dee9", z: 4 }
+      banner: { kind: text, x: 12, y: 13, anchor: middle, size: 24, fill: "#ffffff", z: 5 }
+windows:
+  - window: Bricks
+    children:
+      - canvas: The field
+        bind: game
+        view: [0, 0, 24, 32]      # the field's own units
+        y_up: true
+        size: [450, 600]
+```
+
+**Drawing.** The game writes a shape's `at`, `frames`, `alphas`, `w`, `h`, `visible` or `text`, and
+only what changed; the rest of the shape is the document's. The shapes above have the names it
+expects; `draw: { shapes: { score: points } }` names another, and an empty name leaves one out.
+Give an empty name to each shape the document does not have, as above: the game writes under every
+other name, and the canvas warns of a shape with no `kind`.
+The pictures are one sheet, a band per batch: `clip` is the band and `sheet` its columns and rows,
+so each batch counts its frames from 0, and `draw: { frames: ... }` says which one is what when a
+sheet is laid out differently. The bricks' band above is 8 by 2 cells: a whole brick of 1, 2 or 3
+hits, in two tones each, then two cracked ones, one that never breaks and one that splits the ball.
+The paddles' and balls' frames are the seats', 1 to 4. With more seats, add a `paddles` batch, the
+lines `lane1` to `lane4` and the texts `tag1` to `tag4`, and take out their empty names.
+
+**Playing.** `A` and `D` or the arrows move the paddle, `Space` launches the ball and `P` pauses; a
+gamepad's stick or D-pad, `A` and `Start` do the same. The Controls window lists them under
+`controls: group:`, where the user changes them, and says when the host has the same key for
+something else. The game takes the keys only while its document has the focus and the host's window
+does too. Without them it is paused and its banner says *Click to play*; it goes on a second after
+they come back, unless the user paused it. With `start: attract` bots play until the first launch,
+which gives the user a seat; and `bots: [1, 2, 3]`, with all four seats, gives the user three
+partners for the whole game.
+
+**Levels.** `bricks_levels@1` makes them from the seed, the same on every host, and there is always
+a next one. A document can bring its own in state, eight rows of twelve cells for each, and name
+the key:
+
+```yaml
+state:
+  mine:
+    1.rows: [............, ..11111111.., ..12222221.., ..12*22*21.., ..12222221.., ..11111111..,
+             ..##....##.., ............]
+arena:
+  kind: bricks@1
+  levels: { rows: mine }
+```
+
+`data: { walls: { generate: bricks_levels, params: { seed: 7, count: 3 } } }` makes the generator's
+as such rows (§5.17), to show them, or to play those three alone with
+`levels: { rows: data.walls }`. A sandboxed document (one mounted as a `file:` or `remote:`
+principal, ARIADNE_SHELL.md 4.12) is not opened with such an entry: it brings its levels, or a
+program of its makes them with a granted `(data-generate)`.
+
+**What it tells the document.** `arena.status` has the `score`, the `lives`, the `level`, the
+`phase` (`play`, `paused`, `level_clear`, `game_over`, ...), the level's `digest` and the `seats`,
+so a label can have `bind: arena.status.score`, and a program can wait for `game_over`.
+
+**Mounted**, an arena plays in its application's own scope, in the application's process when that
+has one, and needs `delegate.keys` granted for the user's input: without it the game stays paused.
+A relay's document (`arisrv --doc`) plays none yet, and `(has? "arena")` is false there; a build
+without the kernel a document names warns and runs the document without the game. ARIADNE_SPEC.md
+§8.6 lists every key. In the core it is [`arena_host.h`](../inc/cvc/ariadne/arena_host.h), which
+`AppRuntime` runs, over the kernel in [`arena.h`](../inc/cvc/ariadne/arena.h).
+
 ## 6. Composition: include / import / load
 
 Three mechanisms compose documents. They differ in **isolation**, not in how they
@@ -9052,7 +9159,8 @@ value split at spaces (and, for
 - **Closing.** When the entry goes (or Close in its menu removes it), the mount is quit: its
   `on_tick:`, its actions and every process under its scope are stopped, its widgets and its
   budget are freed, and it is no longer an application. Its state stays under `includes.<id>`, so
-  the same entry opened again resumes it, its `state:` not written and its `init:` not run again.
+  the same entry opened again resumes it, its `state:` not written and its `init:` not run again
+  (one cut short in a process of the entry's own is, after its `state:`).
   An entry whose `uri` or `args` change is closed and the new document opened, its `state:`
   written and its `init:` run.
 - **Caching and hot reload.** A mount is parsed when it opens and again only when its `uri`, its

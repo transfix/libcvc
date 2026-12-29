@@ -6,9 +6,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cvc/ariadne/bind.h> // read_or, read_or_seed
+#include <cvc/ariadne/bind.h>             // read_or, read_or_seed
+#include <cvc/ariadne/control_bindings.h> // load_bindings
 #include <cvc/ariadne/holon.h>
-#include <cvc/ariadne/keys.h> // split_keys
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/SceneGraph.h>
@@ -135,14 +135,8 @@ walk_controls::input walk_controls::read(const room_view &view, const ari::holon
   // set is dropped while the UI has the keyboard, so typing a name never walks. The scheme's keys
   // as the Controls window has them (their defaults until the document's load seeds them): any of
   // an action's keys held.
-  const std::string keys_at = controls_path(*_view, out.scheme);
-  const std::string pad_at = pad_path(*_view, out.scheme);
-  for (const ari::control_action &a : ari::default_control_scheme(out.scheme).actions) {
-    const std::string stored = ari::read_or<std::string>(app, keys_at + a.id, std::string());
-    _controls.set_keys(a.id, stored.empty() ? a.binding.keys : ari::split_keys(stored));
-    const std::string pad = ari::read_or<std::string>(app, pad_at + a.id, std::string());
-    _controls.set_pad(a.id, pad.empty() ? a.binding.pad : ari::split_keys(pad));
-  }
+  ari::load_bindings(app, ari::default_control_scheme(out.scheme),
+                     {controls_path(*_view, out.scheme), pad_path(*_view, out.scheme)}, _controls);
   const bool pad_on = _pad && _pad->connected();
   if (_pad && _pad->name() != _pad_name) {
     _pad_name = _pad->name();

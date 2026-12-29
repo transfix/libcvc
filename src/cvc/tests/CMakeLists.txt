@@ -159,6 +159,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
   # The canvas of an application in its own process (ARIADNE_CANVAS.md section 7, CV2).
   add_executable(ariadne_sandbox_canvas_test ariadne_sandbox_canvas_test.cpp)
+  # The arena of an application in its own process (ARIADNE_CANVAS_CV10.md 10.3, BK3b).
+  add_executable(ariadne_sandbox_arena_test ariadne_sandbox_arena_test.cpp)
   # SH17e: the OS sandbox, and the probes that show what a confined process is refused (4.7).
   add_executable(ariadne_sandbox_confine_test ariadne_sandbox_confine_test.cpp)
   # SH17d-8: SH1's check of the shipped examples, each in a process of its own.
@@ -296,6 +298,10 @@ add_executable(avatar_sim_test avatar_sim_test.cpp)
 add_executable(holon_test holon_test.cpp)
 add_executable(holon_sync_test holon_sync_test.cpp)
 add_executable(arena_world_test arena_world_test.cpp)
+# A document's arena, played alone (docs/roadmap/ARIADNE_CANVAS_CV10.md 6.10, BK3b): on a bare app,
+# and under a document's runtime.
+add_executable(arena_host_test arena_host_test.cpp arena_host_runtime_test.cpp)
+add_executable(arena_player_test arena_player_test.cpp)
 add_executable(pose_stream_test pose_stream_test.cpp)
 add_executable(state_link_stats_test state_link_stats_test.cpp)
 add_executable(room_scene_test room_scene_test.cpp)
@@ -737,6 +743,8 @@ set(TEST_TARGETS
   holon_test
   holon_sync_test
   arena_world_test
+  arena_host_test
+  arena_player_test
   pose_stream_test
   state_link_stats_test
   room_scene_test
@@ -985,7 +993,7 @@ if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
        state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
        ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test
-       ariadne_sandbox_confine_test ariadne_sandbox_canvas_test
+       ariadne_sandbox_confine_test ariadne_sandbox_canvas_test ariadne_sandbox_arena_test
        ariadne_sandbox_examples_test)
 endif()
 if(TARGET state_exec_bench)
@@ -1496,6 +1504,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_canvas_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_canvas_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_canvas_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_arena_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_arena_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_arena_test ari-sandbox ari-sandbox-test)
   target_link_libraries(ariadne_sandbox_examples_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_examples_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_examples_test ari-sandbox ari-sandbox-test)
@@ -3046,6 +3057,20 @@ target_link_libraries(arena_world_test
 target_compile_definitions(arena_world_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
+target_link_libraries(arena_host_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(arena_player_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(pose_stream_test
   PRIVATE
     cvc
@@ -3762,6 +3787,8 @@ target_compile_features(avatar_sim_test PRIVATE cxx_std_17)
 target_compile_features(holon_test PRIVATE cxx_std_17)
 target_compile_features(holon_sync_test PRIVATE cxx_std_17)
 target_compile_features(arena_world_test PRIVATE cxx_std_20)
+target_compile_features(arena_host_test PRIVATE cxx_std_20)
+target_compile_features(arena_player_test PRIVATE cxx_std_20)
 target_compile_features(pose_stream_test PRIVATE cxx_std_17)
 target_compile_features(state_link_stats_test PRIVATE cxx_std_17)
 target_compile_features(room_scene_test PRIVATE cxx_std_17)
@@ -4097,6 +4124,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_move_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_canvas_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_arena_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_examples_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
@@ -4528,6 +4556,8 @@ cvc_discover_tests(avatar_sim_test)
 cvc_discover_tests(holon_test)
 cvc_discover_tests(holon_sync_test)
 cvc_discover_tests(arena_world_test)
+cvc_discover_tests(arena_host_test)
+cvc_discover_tests(arena_player_test)
 cvc_discover_tests(pose_stream_test)
 cvc_discover_tests(state_link_stats_test)
 cvc_discover_tests(room_scene_test)

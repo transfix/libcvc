@@ -11,11 +11,14 @@
 #include <cvc/ariadne/data.h> // DataSpec
 #include <cvc/ariadne/scene.h> // Scene
 #include <cvc/ariadne/value.h> // Value (its world: block)
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace cvc {
 namespace ariadne {
+
+struct arena_spec; // arena_spec.h
 
 struct MountScene {
   Scene scene;                // its scene: (empty when it has none)
@@ -35,6 +38,9 @@ struct MountScene {
   Value world;
   bool has_world = false;
   std::string dir;
+  // Its arena: block. Null: none, or refused. It needs no scene: AppRuntime plays it, or the
+  // application's own process does (arena_host.h, sandbox_programs.h).
+  std::shared_ptr<const arena_spec> arena;
   // Its requires: lists gl.scene as optional: on a host that draws no scene it opens without its
   // scene, and the warning that entry gets already says so (no second one: AppRuntime).
   bool scene_optional = false;

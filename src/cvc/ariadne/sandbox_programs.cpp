@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cvc/ariadne/arena_host.h>
+#include <cvc/ariadne/arena_spec.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 the replica's coverage
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h>
@@ -55,8 +57,8 @@ constexpr std::uint64_t kRestartMaxDelay = 64;
 constexpr double kPsInterval = 0.5; // 4.4 rows pushed at most twice a second
 
 // SH17f adds adopt, thaw and post (sandbox_move.h), and the shell takes adopted.
-const char *const kProgramKinds[] = {"scope",  "define", "start", "tick", "kill",
-                                     "budget", "answer", "adopt", "thaw", "post"};
+const char *const kProgramKinds[] = {"scope",  "define", "start", "tick", "kill", "budget",
+                                     "answer", "adopt",  "thaw",  "post", "arena"};
 const char *const kShellKinds[] = {"call", "ended", "ack", "ps", "warn", "adopted"};
 // Where a moved family's snapshot is decoded in its app's tree: outside the mount's subtree, so
 // the replica never sends it to the shell, and removed once restored.
@@ -133,6 +135,7 @@ bool sandbox_shell_takes_program_kind(const std::string &kind) {
 
 struct SandboxPrograms::Impl {
   cvc::app &app;
+  const std::string mount; // the replica's root
   Send send;
   se::async_scheduler &sched;
   se::async_host &host;
@@ -179,6 +182,8 @@ struct SandboxPrograms::Impl {
     bool given_up = false;
   };
   std::map<std::string, Resident> residents;
+  // The arenas played here, by scope.
+  std::map<std::string, std::unique_ptr<arena_host>> arenas;
   // The calls waiting for the shell's answer, by id.
   std::map<std::int64_t, std::shared_ptr<se::async_call>> calls;
   std::int64_t next_call = 0;
@@ -206,8 +211,9 @@ struct SandboxPrograms::Impl {
   // says they are written (its start's `cov`), and this process writes its own shard.
   doc_coverage *cov = nullptr;
 
-  Impl(cvc::app &a, Send s, std::shared_ptr<std::atomic<int>> pids)
-      : app(a), send(std::move(s)), sched(a.exec_scheduler()), host(a.exec_async_host()),
+  Impl(cvc::app &a, std::string m, Send s, std::shared_ptr<std::atomic<int>> pids)
+      : app(a), mount(std::move(m)), send(std::move(s)), sched(a.exec_scheduler()),
+        host(a.exec_async_host()),
         range(static_cast<std::int64_t>(pids->load()) >> kSandboxPidShift) {
     if (coverage_tables *t = exec_coverage(a)) [[unlikely]]
       cov = &t->doc;
@@ -216,6 +222,7 @@ struct SandboxPrograms::Impl {
   }
   ~Impl() {
     sched.set_wake_notifier(nullptr, nullptr);
+    arenas.clear(); // each leaves its room in the app's tree, and may still warn
     // Its processes go with it, killed and reaped: their contexts point at its policy and scope.
     for (const se::process_info &p : sched.list_processes()) {
       try {
@@ -583,6 +590,62 @@ struct SandboxPrograms::Impl {
     r.retry_at = ticks + delay;
   }
 
+  // A scope's arena, in the place of the one it had: played here from the next tick on, or none any
+  // more. The shell read the same block and gave its warnings; what is said here is only that it
+  // cannot be played.
+  bool on_arena(const se::value_t &msg, std::string &why) {
+    arena_order order;
+    if (!read_arena_message(msg, order, &why))
+      return false;
+    if (order.scope.empty() || !path_under(order.scope, mount)) {
+      why = "an arena for a scope that is not its application's (" + order.scope + ")";
+      return false;
+    }
+    arenas.erase(order.scope); // first: the new one takes the same room
+    if (!order.play)
+      return true;
+    try {
+      std::string reason;
+      std::vector<std::string> warnings;
+      const auto spec = std::make_shared<arena_spec>();
+      if (!parse_arena_spec(order.block, *spec, warnings)) {
+        arena_warn(order.scope, warnings.empty() ? "arena: no game in it" : warnings.back());
+        return true;
+      }
+      // No room of its liking: "local" is the outermost document's, and this one is mounted.
+      arena_host::options opt;
+      opt.scope = order.scope;
+      opt.levels = std::move(order.levels);
+      opt.warn = [this, scope = order.scope](const std::string &text) { arena_warn(scope, text); };
+      if (std::unique_ptr<arena_host> h = arena_host::make(app, spec, std::move(opt), &reason))
+        arenas[order.scope] = std::move(h);
+      else
+        arena_warn(order.scope, "arena: " + reason);
+    } catch (const std::exception &e) {
+      arena_warn(order.scope, std::string("arena: ") + e.what());
+    }
+    return true;
+  }
+  // As the shell says it of an arena it plays itself; it shows each text once, so whose it is is in
+  // it.
+  void arena_warn(const std::string &scope, const std::string &text) {
+    warn("ari: mount '" + scope + "': " + text);
+  }
+  // Every arena's frame, `dt` seconds after the last, but one whose document still sets itself up.
+  // One that throws goes, and the others play on.
+  void play_arenas(double dt) {
+    for (auto it = arenas.begin(); it != arenas.end();) {
+      try {
+        if (!under_init(it->first))
+          it->second->frame(dt);
+        ++it;
+      } catch (const std::exception &e) {
+        arena_warn(it->first, std::string("arena: the game stopped: ") + e.what());
+        it = arenas.erase(it);
+      }
+    }
+  }
+
   void on_tick(const se::value_t &msg) {
     ack_frame = integer(field(msg, "frame"));
     ++ticks;
@@ -593,6 +656,9 @@ struct SandboxPrograms::Impl {
       if (r.pid >= 0 && sched.pending_message_count(r.channel) == 0)
         sched.post_message(r.channel, se::value_t(std::string("tick")));
     }
+    // Here and not in run(), which runs once for all the ticks that came together: each has its
+    // own input ahead of it.
+    play_arenas(number(field(msg, "dt")));
   }
 
   void on_kill(const se::value_t &msg) {
@@ -614,6 +680,7 @@ struct SandboxPrograms::Impl {
         ++it;
       }
     }
+    std::erase_if(arenas, [&](const auto &a) { return path_under(a.first, scope); });
     std::erase_if(waiting,
                   [&](const se::value_t &m) { return path_under(text(field(m, "scope")), scope); });
     for (const se::process_info &p : sched.list_processes())
@@ -953,8 +1020,9 @@ struct SandboxPrograms::Impl {
   }
 };
 
-SandboxPrograms::SandboxPrograms(cvc::app &app, Send send, std::shared_ptr<std::atomic<int>> pids)
-    : m_(std::make_unique<Impl>(app, std::move(send), std::move(pids))) {}
+SandboxPrograms::SandboxPrograms(cvc::app &app, std::string mount, Send send,
+                                 std::shared_ptr<std::atomic<int>> pids)
+    : m_(std::make_unique<Impl>(app, std::move(mount), std::move(send), std::move(pids))) {}
 
 SandboxPrograms::~SandboxPrograms() = default;
 
@@ -976,6 +1044,8 @@ bool SandboxPrograms::on_control(const std::string &kind, const se::value_t &msg
       m_->on_tick(msg);
       return true;
     }
+    if (kind == "arena")
+      return m_->on_arena(msg, why);
     if (kind == "kill") {
       m_->on_kill(msg);
       return true;

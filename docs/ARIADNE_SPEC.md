@@ -116,7 +116,8 @@ The same file shape serves three uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
-  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks.
+  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks. It warns about an
+  `arena:`, which a library never plays.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
@@ -127,9 +128,10 @@ The same file shape serves three uses, and each reads a different part of it.
   `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
   joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
   are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
-  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
-  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
-  `python:` refuses the mount (§8.6). Its other blocks are ignored.
+  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); a
+  host that reads `world:` reads a fragment's for its scene (§8.6); and its `arena:` is read, with
+  or without a scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its other
+  blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -180,7 +182,7 @@ A reader loads a document in these steps. A refused step ends the load.
 7. **The widget tree** (§8, UI): `menubar:`, then `windows:`, then `overlays:`, then `root:` (or
    `children:`), then the widgets the settings make (`windows_menu:`, `clock:`,
    `notifications:`). Each `include:` and `load:` expands where it stands. Then the document's
-   `context_menu:`.
+   `context_menu:`, `appearance:` and `arena:`.
 8. **The widget nesting check** (§4.5). Past the limit refuses.
 9. **The scene:** `prototypes:`, `scene:`, `data:`, `assets:`, `scenes:`. Then the scene nesting
    check (§4.5). Past the limit refuses.
@@ -344,7 +346,8 @@ field names with `bind:` is resolved in the slot's scope.
   module is granted (*Grants*, above). An entry's own `grants` (a child per token, or one value
   split at spaces and commas) picks from them: of the tokens it names, only those the slot grants
   are granted, and only those the slot asks for are asked. An entry whose `grants` change is closed
-  and opened again with them, its state kept and its `init:` not run again.
+  and opened again with them, its state kept and its `init:` not run again (one cut short in the
+  entry's own process is: `processes:`, below).
 - **`grants: { grant: [...], ask: [...] }`** grants its `grant:` list (the defaults when it is
   absent) and puts the tokens in `ask:` to the user when an entry's `requires:` asks for them. A
   reader asks the user and keeps the answers for the run, with the mount's. An entry that requires
@@ -372,7 +375,9 @@ field names with `bind:` is resolved in the slot's scope.
   - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
-    opening it again starts another process.
+    opening it again starts another process. An `init:` that the stop, or a Quit or closing the
+    entry, cut short, or whose last writes went with the process, runs again then, after the
+    `state:` seeds.
   - Its programs run in its process: its `init:`, its `on_tick:`, every handler and what they
     spawn. They reach files, the network and the rest of the reader only through host verbs,
     which the reader runs for them, checked against the entry's sandbox and its grants as they
@@ -561,7 +566,8 @@ When a host runs a loaded document, it does these steps in order.
    it but MAY run its physics world on the scene clock (§9.11); it warns that the scene is ignored
    when it runs neither, unless the document's `requires:` lists `gl.scene` as optional, whose
    warning in step 1 says so already.
-9. The widget tree is handed to the next frame.
+9. The widget tree is handed to the next frame. The document's `arena:` (§8.6) starts in it, or in
+   the first one after it that finds the hand-made levels it names.
 
 Every step after the first sees the document's `args:`, so a seed, a data entry or `init:` may use
 them.
@@ -612,7 +618,9 @@ drain left. There are three exceptions, all writes the walk makes itself:
 - `on_tick:` is posted one tick, unless one is already waiting, so ticks never pile up;
 - key and pointer events are delivered to `on_key:` and `on_pointer:` in the order they happened,
   none merged or dropped;
-- the scheduler then runs every program, under the frame's budget (§7.5).
+- the scheduler then runs every program, under the frame's budget (§7.5);
+- each document's `arena:` (§8.6) plays the time since the last drain, last of all, so the walk
+  draws where it stands.
 
 **In the walk:** a pending new tree (from a reload) replaces the old one first, and the old one's
 holes are torn down. Then `mounts:` are reconciled with their slots, and the tree is drawn.
@@ -1118,10 +1126,11 @@ the token it warns and is ignored.
 - `ariadne.input.keys` holds the keys held now, by the names `on_key:` gets, in the order they
   went down, as a JSON list (`["Left","Space"]`, `[]` for none) that `(json-parse ...)` reads. It
   is written when it changes, whether or not there is an `on_key:`. The document's scope always
-  has it. A ticking mount's scope has it only while its application has the focus (§6.1), holds
-  `delegate.keys`, no modal prompt but its own shows and no text field outside it has the keyboard
-  (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
-  `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
+  has it. The scope of a mount that ticks, or has an `arena:` (§8.6), has it only while its
+  application has the focus (§6.1), holds `delegate.keys`, no modal prompt but its own shows and no
+  text field outside it has the keyboard (`keys:` above, without its bindings' check): it is written
+  the keys held as that starts, and `[]` once as it stops. A key the host's UI took is not held, and
+  a repeat is not a second key.
   When the host says its window lost the focus, every key is let go (§6.1, rule 6).
 - `ariadne.input.pads.<slot>` holds what the gamepad the host has in that slot (0 to 3) reads now:
   a JSON object of its inputs that are not zero, to a thousandth (`{"A":1,"LeftX":-0.5}`, `{}` for
@@ -1132,9 +1141,12 @@ the token it warns and is ignored.
   applied, so a stick at rest may read a few hundredths. `ariadne.input.pad` is slot 0's. Each is
   written when it changes, whether or not there is an `on_key:`, only in the one scope that has the
   focus (§6.1): the document's while no application has it and no application's modal prompt shows,
-  or a ticking mount's while it gets `ariadne.input.keys`. It is written `{}` once as that stops,
+  or that of a mount that ticks or has an `arena:` while it gets `ariadne.input.keys`. It is written
+  `{}` once as that stops,
   as it is when the host says its window lost the focus. A scope no gamepad was held in has
   neither leaf. arigl reads the first gamepad plugged in, as slot 0; a terminal has none.
+- `ariadne.input.on` is there for a document with an `arena:` alone, which says when it is `1`
+  (§8.6).
 
 **Guide:** §2.3, §6.3.
 
@@ -1831,6 +1843,128 @@ counter-clockwise.
   - `people.<name>.goal`, above.
 
 **Guide:** §5.4, §9.7, §9.8.10.
+
+#### `arena:`
+
+**Schema:** `$defs/arena`. **When:** load step 7, a `load:` fragment's as its site expands. Its game
+starts in the first frame after the document started (§5.1), and a fragment's after its `state:`
+and `init:` ran in its mount (§5.2).
+
+A 2D game that a native kernel plays, drawn through the shapes of a canvas (§10.3, `canvas:`): a
+brick breaker for up to four paddles, one lane above another. The host steps it on a clock of its
+own, in whole steps, with the user in one of its seats. It needs no scene and no `on_tick:`, and no
+program of the document runs for it. A document has at most one, and lists `arena` in `requires:`
+(§11.9), with `delegate.keys` to have the user's input when it is mounted.
+
+A mounted document's is played in its mount's scope, by the process that its programs run in
+(§4.4, `processes:`). An imported library's warns and is ignored (§2.3). So does the outermost
+document's when the document has a world to walk in: the world runs. Under `arisrv --doc` every
+one warns and is ignored: a relay plays no arena yet.
+
+- **`kind:`** (`bricks@1`): the kernel, `name@version`. This reader has `bricks@1`.
+- **`plant:`** (`kinematic`): what moves the balls: the kernel itself. This reader has no other.
+- **`hz:`** (120): the steps of a second: 60, 120 or 240.
+- **`seats:`** (4): 1 to 4. A game of fewer has the highest numbers: with `seats: 1`, seat 4 alone.
+  The taken seats have a lane each, the highest number in the bottom one, whose paddle, the
+  goalie's, is wider. The user has the highest seat that `bots:` leaves; a game played alone has
+  no other player.
+- **`start:`** (`play`): the user has a seat at once. With `attract`, bots play in every seat until
+  the user's first launch, which starts a new game with the user in a seat.
+- **`levels:`** is a map of where the levels come from:
+  - `generator` (`bricks_levels@1`, the only one) and `seed` (7301, a whole number from 0 of up to
+    64 bits). The same seed gives the same levels everywhere.
+  - `rows`, a state key, in place of a generator: hand-made levels, at most 1000, played in order
+    and then again from the first. Level `n` is at `KEY.<n>.rows`, numbered from 1 (or from 0)
+    without a gap: 8 rows, from the top, of 12 cells, as one text joined by commas (at most 1024
+    characters, with any spaces) or as a list. A cell is `.` (none), `1`, `2` or `3` (the hits it
+    takes), `#` (never breaks) or `*` (splits the ball into three); a level has at least one that
+    breaks. The game waits until they are there,
+    for a key under `data.<name>` until that dataset, which it asks for, is `ready` (§8.3, `data:`),
+    and reads them once. More than 1000, levels the kernel refuses, or a dataset that fails, warn,
+    and the game does not start.
+- **`rules:`** is a map of the kernel's numbers, by name, each its default when left out. Lengths
+  are in the field's units: it is 24 wide and 32 high, y up, the bricks' 12 by 8 grid hangs from
+  y = 28, and the lanes are under y = 8.5. Times are in seconds.
+  - `lives` (3): 1 to 5. `serve_balls` (1): the balls each seat gets with a serve, 1 or 2.
+  - `paddle_w` (3), narrower than the field, and `goalie_scale` (1.25), the goalie's width over it.
+    `paddle_speed` (16), above 0, a paddle's at a full steer.
+  - `ball_r` (0.25), a ball's radius. `brick_w` (2) and `brick_h` (0.75), at least twice it, with 12
+    bricks within the field and the grid's bottom clear of the lanes.
+  - `ball_speed` (11), a ball's at the first level's serve, from `ball_min` (9, above 0) to
+    `ball_max` (20).
+  - `angle_k` (tan 60°), above 0: the tangent of the steepest angle from upright at which a paddle
+    returns a ball. `min_vy_share` (sin 15°), between 0 and 1: the least share of a ball's speed
+    that is up or down.
+  - `autolaunch_s` (4): a held ball launches by itself after this long, or never with 0.
+  - `split_cos` and `split_sin` (20°): the turn that parts a split's balls. `unstick_s` (10), above
+    0, with `unstick_cos` and `unstick_sin` (15°): how long a ball may meet no paddle and no brick
+    that breaks, and the turn its next bounce off a wall then gets. Each pair is the cosine, above
+    0, and the sine, 0 or more, of one angle, to about three decimals: the root of their squares'
+    sum is within 0.001 of 1, and they are scaled to make it 1. One given alone goes with the
+    other's default.
+  - `hold_s` (20) and `stall_s` (2) are for a game on a relay: how long a player who left keeps the
+    seat, and how long a player may send nothing before a bot plays. Alone they do nothing.
+- **`bots:`** (none): the seats a built-in player has for the whole game, a number or a list of
+  them, never the user's. With every seat in it, the game plays itself.
+- **`controls:`** is `{group: TEXT}`: the heading of its keys in the Controls window (`Player 1`,
+  after the document's `name` when it has one).
+- **`draw:`** is a map of:
+  - `bind`, a state key: the `bind:` of the canvas it draws in. Without one nothing is drawn, and
+    only `arena.status` is written.
+  - `shapes`, the names of its shapes under `<bind>.shapes`, by what they are. An empty name is not
+    written. A shape the document does not have needs one: the game writes under every other name,
+    and the canvas leaves out a shape with no `kind` and warns (§10.3).
+    `balls` (`balls`), `paddles` (`paddles`), `goalie` (`goalie`) and `bricks` (`bricks`)
+    are `sprites` batches, and get `at`, `frames`, `w` and `h`; all but the balls also get
+    `alphas`: 0 for a cell with no brick, 0.6 for a bot's paddle. `lanes` (`lane`) and `tags`
+    (`tag`) are four shapes each, the name followed by 1 (the bottom lane) to 4: a lane gets
+    `visible`, and a tag `text`, whose lane it is. `score` (`score`), `lives` (`lives`), `level`
+    (`level`) and `banner` (`banner`) get `text`. Everything else about a shape is the document's:
+    its `kind`, `src`, `sheet`, `clip`, place, colours and `z`.
+  - `frames`, the frames of the batches' sheets, whole numbers from 0. `brick` (`[0, 1, 2, 3, 4,
+    5]`) is six: a whole brick of 1 hit in its two tones, then of 2, then of 3. `cracked` (`[6, 7]`)
+    is a brick that lost 1 hit, and 2; `steel` (8) and `split` (9) the other bricks. `paddle` (0),
+    `flash` (4, one just hit), `goalie` (0), `rescue` (4, the goalie with a rescue to spend) and
+    `ball` (0) are seat 1's, seat `n`'s `n - 1` further on. `neutral` (4) is a ball no seat has
+    touched, and `fast` (8) is added to a fast ball's.
+
+A state key that `levels:` or `draw:` names is in the document's own scope: it does not start with
+`/`, and its first segment is not `ariadne`, `tree`, `args` or `argv`. An unknown `kind:`, `plant:`
+or `generator:` (the warning names what the reader has), a state key outside the scope, a value of
+the wrong kind, or a number the kernel refuses warns once, and the document runs without an arena.
+A key the block does not have warns and is ignored.
+
+**The user's input.** The game reads the scope's `ariadne.input.keys` and `ariadne.input.pads.0`,
+which the host writes for it with or without an `on_tick:` (§8.3, `on_key:`), while
+`ariadne.input.on` there is `1`. The host keeps that leaf: `1` while the scope takes the user's
+input now (it has the focus, §6.1, no modal prompt shows but a modal window of its own, and,
+mounted, it holds `delegate.keys`), the host's window has the focus, and the Controls window waits
+for no key; `0` otherwise. So any dialog (`message_box:`, `file_dialog:` or a verb's) and the file
+picker rest the game, its own document's too.
+
+- What the user does is bound at `arena.controls.l1.keys.<action>`, keys joined by commas, and
+  `arena.controls.l1.pad.<action>`, the gamepad's inputs: `left` (`A`, `Left`; `LeftX-`,
+  `DPadLeft`), `right` (`D`, `Right`; `LeftX+`, `DPadRight`), `launch` (`Space`, `W`, `Up`; `A`) and
+  `pause` (`P`; `Start`). The outermost document's are rows of the Controls window, after the
+  host's, where the user changes them; a mounted document's have no rows yet. `saved:
+  [arena.controls]` keeps them across runs.
+- While the scope takes no input the user's game is paused, and the paddle stands still. It goes on,
+  after a countdown of a second, as the input is back, unless the user had paused it. One that bots
+  play alone does not stop. What is held down as the input comes back does nothing until it is let
+  go.
+- While the outermost document's game reads the user's keys, the main view's camera does not.
+- Its time is the frames', not the scene clock's (§9.10): a frame plays at most half a second of it,
+  and drops the rest. `in_background: hold` (§4.4) does not hold it yet.
+
+**What it writes** in the document's scope besides the shapes, each leaf only as it changes:
+`arena.status.score`, `.lives`, `.level` (from 1), `.phase` (`play`, `paused`, `countdown`,
+`attract`, `level_clear` or `game_over`), `.digest` (the SHA-256 of the level's rows) and
+`.seats.s1` to `.s4`: `you`, `bot`, or empty. The game itself is not kept: a reload or a restart of
+its document starts a new one. A `load:` fragment is read again with the document that loads it, so
+that document's reload starts the fragment's game again too, though its `state:` and `init:` do not
+run again (§5.2).
+
+**Guide:** §5.34. **Design:** [ARIADNE_CANVAS_CV10.md](roadmap/ARIADNE_CANVAS_CV10.md).
 
 ## 9. The scene
 
@@ -6434,8 +6568,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
-  guide's §5.7 says when each holds.
+  `browser`, `relay`, `saved.mounted`, `arena`, `python`, `python.<module>`, `wasm`,
+  `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

@@ -1415,7 +1415,18 @@ Far under the gate's 2000, and under the 4096 pending writes past which every re
 (`kMaxPendingWrites`, `ariadne.cpp:1644`). Each path stays within `mount_write_gate`'s limits for a
 sandboxed canvas (canvas 571-576). BK3b asserts each bound in the table.
 
+*As built, BK3b,* counted by the leaf names that change (`arena_picture::writes()`; the room's own
+leaves are apart and cross no gate). The first draw writes 40 at most, among them where the bricks
+are and every width and height, which are never written again. Steady play writes 3. Beside those 3:
+an event frame 14 at most, the fourteenth being `tag1.text`, the goalie's saves; a later level's
+start 8; a seat change 16 (four lanes, four tags, the two batches' frames and alphas, four seats),
+and 3 more when a life goes with it. In all: the press that seats the user out of attract 30 at
+most, a restart 17, and the frame a pause takes hold 5, then none.
+
 ### 10.3 The sandboxed copy
+
+*As built, BK3b:* a sandboxed child can host the arena, its holon and its room (test 9; section
+15), so Q15 is not asked. What follows is the design as it was written.
 
 The arena runs where the document's runtime runs: for a copy mounted with `processes: own` (spec
 359-381), the child process. Its inputs reach it as state in its scope (the keys, canvas 993-999,
@@ -1854,7 +1865,7 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
   that reads the leaf applies one itself.
 - *The gate for the outermost document* is that no application has the focus and none has a modal
   prompt up. `ariadne.input.keys` still reaches it always (SH20 F7), so a game there reads
-  `ariadne.focused` for its keys (5.4).
+  `ariadne.focused` for its keys (5.4). An arena's own gate is stricter ("As built, BK3b").
 - *A slot's leaf is written only where a gamepad was held.* A scope that never had one has no pad
   leaf, not `{}`, so a reader takes a missing leaf as at rest.
 - *A quit application's leaves are emptied:* a quit keeps its state, and its next run must not start
@@ -1999,6 +2010,61 @@ unless another file is named:
 17. 9.4's registration: `bricks_levels` per app with `register_data_generator`, wrapping
     `generate_level`; two apps data-generate levels 1 and 2 and match the pinned digests.
 
+*As built, BK3b (2026-12-28):*
+- *Files:* `arena_spec`, `control_bindings`, `arena_player`, `arena_picture` and `arena_host`, each
+  a header in `inc/cvc/ariadne/` and a source in `src/cvc/ariadne/`; `arena_player_test.cpp`,
+  `arena_host_test.cpp` (no Runtime; also in CI's wasm guests), `arena_host_runtime_test.cpp` (the
+  same executable natively) and `ariadne_sandbox_arena_test.cpp`.
+- *The host knows no Runtime.* It takes an app, a scope, the parsed block and the hand-made levels,
+  so an application's own process runs the same class. AppRuntime runs one for the outermost
+  document and each mount here; it plays after the frame's programs, by one `dt` a drain
+  (`Runtime::set_frame_step`; cvcGL's fixed clock sets it).
+- *Its clock.* The host pumps its own holon on the thread that calls `frame()`, with `server_pump`
+  advancing it by `dt`; 6.10's `world_worker` is not used (it stays for the relay). A frame plays at
+  most half a second and drops the rest.
+- *Input has one gate,* `ariadne.input.on` in the scope: 1 while the scope takes the user's input,
+  the host's window has the focus (`post_focus_lost`, and `post_focus_gained`, which is new), no
+  message box or file picker shows, whoever opened it, and no *Change* of the Controls window waits
+  or has just ended. Missing or anything else is 0. A `modal:` window of the document's own does not
+  shut it. The Runtime works it out (`set_arena_scopes`) from the focus; `front_scope()` is not
+  read, and its comment waits for the main canvas's half (BK5).
+- *Pause is a wish,* asked of the room whenever it changes, while the user has a seat: the player's
+  own, or a shut gate. So their game stops when the window loses the focus and goes on, after the
+  kernel's second, when it has it again; the player's own pause stays. With nobody seated (attract,
+  or a bot in every seat) nothing pauses: the bots play on behind another window.
+- *What is down as the gate opens counts only once let go.* A key let go stops the paddle at once:
+  the 0.1 s ramp is for a press alone. No heartbeat: alone, an intent is written when it changes.
+- *The press that starts a game launches nothing.*
+- *What it says.* The banner reads `Level 2` between levels, `Paused` (alone it names nobody), `Get
+  ready` while it counts down, `Game over`, `Press launch`, and `Click to play` with the gate shut,
+  for the outermost document too.
+- *A clash of keys* is marked on the arena's rows alone, not on the host's row with the same key.
+- *The room* is `local` for the outermost document when nobody is in it, else, and for every mount,
+  `local:<scope, with ':' for '.'>`, and `-2`, `-3`, ... after a name that is taken.
+- *A game starts once its document is set up:* its `state:` seeds and `init:` have run, for an
+  application in its own process with all that `init:` wrote applied, and its levels are whole. An
+  `init:` whose process stopped, or whose application was closed, before it ended or before all it
+  wrote was applied runs again when the application opens next; one stopped by its own limit does
+  not. The levels are read once: at most 1000, a text of at most 1024 characters for each, and a
+  lazy dataset is asked for.
+- *An application in its own process:* `{k: arena, scope, block, levels}` starts or replaces its
+  game, or ends it when it has no block, and `{k: tick, frame, dt}` plays one frame of it, before
+  the programs that the tick wakes. Ticks that come together are each played. Moving a running
+  application with a game to another process is refused.
+- *The camera and the walker* get neither the keys nor the gamepad while the outermost document's
+  arena reads them (`Runtime::outer_arena_reads`, `AriRuntime::walk_gamepad`). A key or a button
+  held as the arena starts reading counts for the game only once let go, and a button held as it
+  stops counts for the walker only once let go. A key held then does not wait: its next auto-repeat
+  is the camera's. The overlay lets go of the camera's keys at the next key or mouse event, not in
+  the frame itself.
+- *A relay's server document plays none* and says so. Nor does the outermost document when it has a
+  world to walk; a mounted document with one plays its arena.
+- *Moved to BK5:* tests 13, 15 and 16, the gate's half about the main canvas being shown, Controls
+  rows of mounted arenas, `in_background: hold`, and a warning when a document's levels never come.
+- *Known:* `levels: { rows: KEY }` of a key nobody ever writes waits for good, with no warning.
+  While a mounted document's arena reads input, a walking user still gets the gamepad, and an
+  application in front with a scene of its own has its camera moved by the keys of its paddle.
+
 **BK4, the example.** `examples/ariadne/documents/canvas_tierwall.ari` (appendix B), with its
 join panel, its *Main view* button and 6.2's grant tokens in `requires:`; `tierwall/sheet.png` and
 the `arena_sheet` tool that makes it; `tierwall/tierwall_server.ari` for BK6, loaded and validated
@@ -2118,6 +2184,7 @@ Tests:
 2. **The holon seam** touches One World's core. It is additive (no arena, no change), its own PR
    (BK3a), and guarded by the existing holon tests and the plant gate.
 3. **The sandboxed child** may not be able to host the arena host and a holon (BK3b test 9; Q15).
+   As built, it can (BK3b).
 4. **Tree snapshots at 30 Hz** are unmeasured against a path arisrv uses at 1 Hz (6.6).
 5. **Bit-exactness** is fragile: one contracted multiply or libm call parts the runs; the gate
    catches it only for paths the scripts reach.

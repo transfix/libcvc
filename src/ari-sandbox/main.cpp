@@ -634,9 +634,9 @@ int main(int argc, char **argv) {
       replica->shard->set_transport(&transport);
       replica->shard->attach();
       transport.register_shard(replica->shard.get());
-      // SH17c its programs, over the replica.
+      // SH17c its programs, over the replica, and the arenas its documents have.
       replica->programs = std::make_unique<ca::SandboxPrograms>(
-          replica->app,
+          replica->app, root,
           [&transport](const se::value_t &out) {
             return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
           },
@@ -662,7 +662,7 @@ int main(int argc, char **argv) {
       }
       return players->on_control(kind, msg, why);
     }
-    if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
+    if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks, answers and arenas
       if (!replica) {
         why = "a " + kind + " before open";
         return false;

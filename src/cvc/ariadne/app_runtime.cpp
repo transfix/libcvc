@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/arena_host.h> // a document's arena, played here
 #include <cvc/ariadne/backend.h>     // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>        // resolve_bind / read_or_seed / write
 #include <cvc/ariadne/doc_args.h>    // the document's command line
@@ -170,6 +171,7 @@ AppRuntime::~AppRuntime() {
   mountLocks_.clear();
   stop_world_holon();          // its thread stops before anything else goes
   stop_mount_holons();         // and the mounted worlds' (OW7g)
+  arenas_.clear();             // each game leaves its room
   rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
@@ -514,6 +516,10 @@ Widget keys_window(const std::vector<KeyBinding> &bindings, const MouseControls 
       pad.layout.col_widths = {Track{Unit::Px, 90.0f}, Track{}};
       cells.push_back(std::move(pad));
     }
+    // What else its keys do, where its reader takes them only in focus (key_clash_path): another
+    // reader has them too, and nothing here says whose they are.
+    if (b.in_focus)
+      cells.push_back(text_bound("", key_clash_path(b)));
     Widget row = group(std::move(cells));
     row.id = "key_" + b.id; // each row's Change button its own
     row.layout.kind = LayoutKind::Grid;
@@ -521,6 +527,11 @@ Widget keys_window(const std::vector<KeyBinding> &bindings, const MouseControls 
     if (!b.pad_path.empty())
       row.layout.col_widths = {Track{Unit::Px, 150.0f}, Track{Unit::Px, 110.0f},
                                Track{Unit::Px, 70.0f}, Track{}};
+    if (b.in_focus) {
+      if (!b.pad_path.empty()) // the gamepad's column no longer the last
+        row.layout.col_widths.back() = Track{Unit::Px, 160.0f};
+      row.layout.col_widths.push_back(Track{});
+    }
     kids.push_back(std::move(row));
   }
   Widget w = window("Controls", std::move(kids));
@@ -548,19 +559,29 @@ void AppRuntime::seed_keys(const std::vector<KeyBinding> &own, bool new_document
   }
 }
 
-void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys) {
+void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys, const std::string &title) {
   keys.insert(keys.end(), hostKeys_.begin(), hostKeys_.end());
+  const auto add_seeded = [&](const KeyBinding &b) {
+    if (!b.keys.empty())
+      read_or_seed<std::string>(app_, resolve_bind(prefix_, key_binding_path(b)),
+                                join_keys(b.keys));
+    if (!b.pad_path.empty() && !b.pad.empty())
+      read_or_seed<std::string>(app_, resolve_bind(prefix_, b.pad_path), join_keys(b.pad));
+    keys.push_back(b);
+  };
   // A world to walk in: the avatar's keys after the host's, seeded as the host's are.
   const bool walk = hostWalk_ && avatarRules_;
   if (walk)
-    for (const KeyBinding &b : hostWalkKeys_) {
-      if (!b.keys.empty())
-        read_or_seed<std::string>(app_, resolve_bind(prefix_, key_binding_path(b)),
-                                  join_keys(b.keys));
-      if (!b.pad_path.empty() && !b.pad.empty())
-        read_or_seed<std::string>(app_, resolve_bind(prefix_, b.pad_path), join_keys(b.pad));
-      keys.push_back(b);
-    }
+    for (const KeyBinding &b : hostWalkKeys_)
+      add_seeded(b);
+  // An arena: its player's after them all, seeded only now, over none that saved: brought back.
+  if (root.arena) {
+    std::string heading = root.arena->group;
+    if (heading.empty())
+      heading = title.empty() ? "Player 1" : title + ", player 1";
+    for (const KeyBinding &b : arena_key_bindings(1, heading))
+      add_seeded(b);
+  }
   write<std::string>(app_, resolve_bind(prefix_, kKeyCapture), ""); // no Change waiting
   for (const KeyBinding &b : keys) { // shown from the first frame; the runtime keeps it after
     write<std::string>(app_, resolve_bind(prefix_, key_shown_path(b)),
@@ -1875,6 +1896,20 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   std::error_code same_ec;
   const bool new_document =
       docPath_.empty() || !std::filesystem::equivalent(docPath_, path, same_ec);
+  // The last document's game is over, before this one's state is written. Another document has none
+  // of what it left (the bindings the user chose, its score), once the last one's are kept.
+  arenas_.erase(prefix_);
+  if (new_document && hadArena_) {
+    hadArena_ = false;
+    keep_settings(true);
+    if (kept_)
+      kept_->active = false; // written: restore_settings does not write them again, without it
+    try {
+      cvc::state &root = cvc::state::instance(app_);
+      (prefix_.empty() ? root : root(prefix_)).removeChild("arena");
+    } catch (const std::exception &) {
+    }
+  }
   seed_keys(lr.keys, new_document);
 
   // §5.3 state: the document's literal seeds, just before init:, which reads and may override them.
@@ -2040,7 +2075,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   }
   add_host_menus(lr.root, hostMenus_);
   add_host_windows(lr.root);
-  add_keys(lr.root, std::move(lr.keys));
+  take_arena(lr.root, [&lr](std::string w) { lr.warnings.push_back(std::move(w)); });
+  add_keys(lr.root, std::move(lr.keys), lr.meta.name);
   { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
     std::vector<std::string> elsewhere = {lr.init_script};
     for (const TestSpec &t : lr.tests)
@@ -2067,7 +2103,8 @@ void AppRuntime::set_root(Widget root) {
   add_host_menus(root, hostMenus_);
   add_host_windows(root);
   seed_keys({}, /*new_document=*/false);
-  add_keys(root, {});
+  take_arena(root, [this](std::string w) { add_warning(std::move(w)); });
+  add_keys(root, {}, std::string());
   rt_.set_root(std::move(root));
 }
 
@@ -2194,6 +2231,7 @@ void AppRuntime::drain_end() {
     }
   }
   drive_mount_worlds();
+  play_arenas();
   collect_warnings();
   collect_prints();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
@@ -2522,8 +2560,11 @@ std::string AppRuntime::keep_settings(bool now) {
 // <sub>.ariadne.scene is 1, which shows its scene window.
 void AppRuntime::sync_mount_scenes() {
   std::vector<Runtime::SceneMount> now;
-  if (!rt_.scene_mounts(now))
-    return; // a new tree waits for the next frame
+  if (!rt_.scene_mounts(now)) { // a new tree waits for the next frame
+    sync_arenas(nullptr);
+    return;
+  }
+  sync_arenas(&now);
   for (auto it = mountScenes_.begin(); it != mountScenes_.end();) {
     const auto x = std::find_if(now.begin(), now.end(),
                                 [&](const Runtime::SceneMount &m) { return m.scope == it->first; });
@@ -2541,7 +2582,7 @@ void AppRuntime::sync_mount_scenes() {
   }
   for (const Runtime::SceneMount &m : now) {
     if (!m.scene || !m.scene->has_scene())
-      continue; // datasets alone
+      continue; // datasets or an arena alone
     auto it = mountScenes_.find(m.scope);
     if (it == mountScenes_.end()) {
       it = mountScenes_.emplace(m.scope, RealizedMount{}).first; // its scene stays where it is
@@ -2585,6 +2626,148 @@ void AppRuntime::sync_mount_scenes() {
         scene_->hold_mount(m.scope, m.hold);
     }
   }
+}
+
+// ── the documents' arenas (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4, 6.10) ────────────────────────
+
+const arena_host *AppRuntime::arena(const std::string &scope) const {
+  const auto it = arenas_.find(scope);
+  return it == arenas_.end() ? nullptr : it->second.host.get();
+}
+
+void AppRuntime::arena_warning(const std::string &scope, const std::string &text) {
+  add_warning("ari: " + (scope == prefix_ ? std::string() : "mount '" + scope + "': ") + text);
+}
+
+// The game of the document whose tree `root` is, in the place of the last one's: made at the next
+// drain (sync_arenas). A block that does not run here goes from the tree, before the Controls
+// window lists its keys.
+void AppRuntime::take_arena(Widget &root, const std::function<void(std::string)> &warn) {
+  arenas_.erase(prefix_); // the last one leaves its room first
+  if (root.arena && !rt_.host_facts().arena) {
+    warn("ari: arena: a relay plays no arena yet: the document runs without it");
+    root.arena.reset();
+  } else if (root.arena && avatarRules_) {
+    warn("ari: arena: the document has a world to walk in, which has the user's keys: the world "
+         "runs, and the arena does not");
+    root.arena.reset();
+  }
+  if (!root.arena)
+    return;
+  hadArena_ = true;
+  arenas_[prefix_].spec = root.arena;
+}
+
+// Each drain: the mounts' arenas as `mounts` has them, and every one not started yet, the outermost
+// document's too, once what it needs is there.
+void AppRuntime::sync_arenas(const std::vector<Runtime::SceneMount> *mounts) {
+  if (mounts) {
+    const auto plays = [](const Runtime::SceneMount &m) {
+      return m.serial != 0 && m.scene && m.scene->arena;
+    };
+    // The ones that went, or start again, before any is made: the next one takes its room.
+    for (auto it = arenas_.begin(); it != arenas_.end();) {
+      const PlayedArena &a = it->second;
+      if (it->first == prefix_ ||
+          std::any_of(mounts->begin(), mounts->end(), [&](const Runtime::SceneMount &m) {
+            return m.scope == it->first && plays(m) && m.scene->arena == a.spec &&
+                   m.serial == a.serial && m.place == a.place;
+          })) {
+        ++it;
+        continue;
+      }
+      if (a.sent)
+        rt_.send_arena(it->first, nullptr, {});
+      it = arenas_.erase(it);
+    }
+    for (const Runtime::SceneMount &m : *mounts)
+      if (plays(m)) {
+        const auto [it, added] = arenas_.try_emplace(m.scope);
+        if (added) {
+          it->second.spec = m.scene->arena;
+          it->second.serial = m.serial;
+          it->second.place = m.place;
+        }
+      }
+  }
+  std::map<std::string, std::vector<arena::level>> starting;
+  for (auto &[scope, a] : arenas_) {
+    if (a.settled)
+      continue;
+    if (!rt_.host_facts().arena) {
+      a.settled = true;
+      arena_warning(scope, "arena: a relay plays no arena yet: the document runs without it");
+      continue;
+    }
+    std::vector<arena::level> levels;
+    std::string why;
+    arena_levels have = arena_levels::refused;
+    try {
+      have = read_arena_levels(app_, scope, *a.spec, levels, &why);
+    } catch (const std::exception &e) { // a listener, as it asks for a lazy dataset
+      why = std::string("arena: ") + e.what();
+    } catch (...) {
+      why = "arena: an unknown error";
+    }
+    if (have == arena_levels::waiting)
+      continue;
+    a.settled = true;
+    if (have == arena_levels::refused)
+      arena_warning(scope, why);
+    else
+      starting.emplace(scope, std::move(levels));
+  }
+  const auto playing = [&] {
+    std::set<std::string> scopes;
+    for (const auto &[scope, a] : arenas_)
+      if (a.host || a.sent || starting.count(scope) != 0)
+        scopes.insert(scope);
+    return scopes;
+  };
+  rt_.set_arena_scopes(playing()); // the user's input is there as a game starts
+  if (starting.empty())
+    return;
+  for (auto &[scope, levels] : starting) {
+    PlayedArena &a = arenas_.at(scope);
+    std::string why;
+    bool refused = false;
+    try {
+      if (a.place != 0) {
+        a.sent = rt_.send_arena(scope, a.spec.get(), levels);
+        a.settled = a.sent; // not: its process went meanwhile, and the next one gets it
+        continue;
+      }
+      arena_host::options o;
+      o.scope = scope;
+      if (scope == prefix_)
+        o.room = "local";
+      o.levels = std::move(levels);
+      o.warn = [this, scope = scope](const std::string &text) { arena_warning(scope, text); };
+      a.host = arena_host::make(app_, a.spec, std::move(o), &why);
+      refused = !a.host;
+    } catch (const std::exception &e) { // a listener on what it writes as it joins its room
+      refused = true;
+      why = e.what();
+    } catch (...) {
+      refused = true;
+      why = "an unknown error";
+    }
+    if (refused) // settled: said once, and not tried again
+      arena_warning(scope, "arena: " + why);
+  }
+  starting.clear();
+  rt_.set_arena_scopes(playing()); // less the ones that could not start
+}
+
+void AppRuntime::play_arenas() {
+  for (auto &[scope, a] : arenas_)
+    if (a.host) {
+      a.host->frame(rt_.frame_step());
+      if (!a.host->game()) // it threw, and said so: over for good (settled), and its scope at rest
+        a.host.reset();
+    }
+  const arena_host *const own = arena(prefix_);
+  rt_.set_outer_arena_reads(own && own->reads_input()); // the camera's keys rest meanwhile
 }
 
 // ARIADNE_WORLDS.md section 14, "Headless first": a mounted scene that no adapter draws still runs
