@@ -47,6 +47,7 @@
 #include <cvc/ariadne/net_host.h>      // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>     // pump_oidc
 #include <cvc/ariadne/principal.h>     // set_scope_principal: what a mount runs as (SH11)
+#include <cvc/ariadne/proc_host.h>     // ARIADNE_STDIO.md 5.10 (IO-9a): proc-run
 #include <cvc/ariadne/program_host.h>  // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
 #include <cvc/ariadne/requires.h>      // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>     // §5.20 parse_text_style
@@ -2090,7 +2091,7 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
   if (!why_not_shown(g, id).empty())
     return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
   MainViewGate::Ask &ask = g.asks[app_scope];
-  if (ov == MainWindowOverride::Always || ask.allowed) {
+  if (ov == MainWindowOverride::Allow || ask.allowed) {
     set_front(g, app, id, true);
     return "granted";
   }
@@ -2672,6 +2673,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken) // ARIADNE_STDIO.md 5.10: the host passed --proc-allow-any
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
   // `name` as (has? ...) answers it in init:, whose env has no runtime verbs
@@ -2681,6 +2684,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken)
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_init_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
 
@@ -3155,10 +3160,13 @@ struct Runtime::Impl {
   // the document's channel policy and resource scope, the intrinsics, the host's action intrinsic
   // providers (by kind) and has?, and the with-lock default (nullopt: a request with no :timeout
   // waits as long as it takes). `in`: an action group submit_action placed it in (S3d), whose
-  // scheduler and host it gets instead of the document's group's.
+  // scheduler and host it gets instead of the document's group's. `guest`: a guest's activation
+  // (LaneProcess::no_programs); it, and a load whose mount was never registered, runs no program
+  // (ProgramContext::no_programs), which is decided here, on the host thread.
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
                                                      std::optional<double> lock_default_timeout,
-                                                     cvc::state_exec::exec_group *in = nullptr);
+                                                     cvc::state_exec::exec_group *in = nullptr,
+                                                     bool guest = false);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?
   // (ProgramHost::finish).
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
@@ -3185,10 +3193,13 @@ struct Runtime::Impl {
   // context. It runs on the pumping thread (a worker in an `any` group). The child's process
   // keeps it alive, and the child keeps the document's owner (intrinsic_spawn), so ~Impl's
   // kill_owner reaps it. `notify` is its parent's notify scope, taken on the host thread, and
-  // `held` its parent's grants (ActionContext::held).
+  // `held` its parent's grants (ActionContext::held), and `no_programs` and `proc_grant` its
+  // parent's.
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
                                            std::shared_ptr<const NotifyScope> notify,
-                                           std::shared_ptr<const std::set<std::string>> held);
+                                           std::shared_ptr<const std::set<std::string>> held,
+                                           bool no_programs,
+                                           std::shared_ptr<const ProcGrant> proc_grant);
 
   // Submit a program `on:` as a process on the document's scheduler (owner-tagged, chrooted
   // to `prefix`), keeping its ActionContext alive in live_actions_. Returns immediately.
@@ -4518,6 +4529,13 @@ struct Runtime::Impl {
   std::string app_of(const std::string &scope) const;
   // What a program at `scope` holds: its mount's tokens (null: the document's own scope).
   std::shared_ptr<const std::set<std::string>> held_at(const std::string &scope) const;
+  // Whether `scope` is inside a load no mount was registered for: deeper in "includes" than the
+  // mount app_of finds (an instance of a repeated load:, which plan_windows_menu does not list).
+  // held_at can't say what it holds, so the proc-* verbs fail closed there (ARIADNE_STDIO.md 5.10).
+  bool unregistered_load(const std::string &scope) const;
+  // The lines the proc.run grant of the mount `scope` is under covers (ARIADNE_STDIO.md 5.10), or
+  // null: none, or the outermost document's own scope. Host thread (make_action_context).
+  std::shared_ptr<const ProcGrant> proc_grant_at(const std::string &scope) const;
   // Whether grant token `name` holds at `scope` (the read lane's has?).
   bool grant_holds(const std::string &scope, const std::string &name) const {
     const std::string sub = app_of(scope);
@@ -5207,7 +5225,7 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
     rq.decode_apart = apart && icons_apart(rq.scope);
     media::ImageView v;
     const std::string name = media_picture(rq, v);
-    if (v.status == media::Status::Ready)
+    if (v.status == media::LoadStatus::Ready)
       look.icon = name;
     else if (w.menu_icons)
       look.letter = icon_letter(shown);
@@ -7107,7 +7125,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         rq.w = 3 * std::max(16, static_cast<int>(std::lround(w.icon_size)));
         media::ImageView v;
         const std::string name = media_picture(rq, v);
-        if (v.status == media::Status::Ready)
+        if (v.status == media::LoadStatus::Ready)
           look.icon = name;
       } else if (!icon.empty() && !media::is_uri(icon)) {
         look.icon = icon; // a host-published picture
@@ -7402,9 +7420,9 @@ int Runtime::Impl::fill_width(const Widget &w) {
 
 std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::ImageView &v) {
   v = image_cache().image(rq);
-  drew_loading = drew_loading || v.status == media::Status::Loading;
+  drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
   std::string name;
-  if (v.status == media::Status::Ready) {
+  if (v.status == media::LoadStatus::Ready) {
     name = v.name;
     if (v.animation) {
       // An animated GIF or WebP: the frame for now on a loop every widget showing it shares, a
@@ -7426,7 +7444,7 @@ std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::I
     }
   } else {
     // One placeholder per box shape and state, shared by every widget with that box.
-    const bool failed = v.status == media::Status::Failed;
+    const bool failed = v.status == media::LoadStatus::Failed;
     const int ph = media::placeholder_height(rq.w, rq.h, rq.shape);
     name = std::string("media:placeholder:") + (failed ? "failed:" : "loading:") +
            std::to_string(rq.w) + "x" + std::to_string(ph) +
@@ -7465,7 +7483,8 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
     const media::ImageView seen = image_cache().peek(rq);
     float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
                    static_cast<float>(rq.w);
-    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+    if (seen.status == media::LoadStatus::Ready && seen.image.width() > 0 &&
+        seen.image.height() > 0) {
       const double a = static_cast<double>(seen.image.height()) / seen.image.width();
       aspect = static_cast<float>(a);
       if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
@@ -7490,7 +7509,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
   // is drawn in the box it allows, fitted by fit:, its placeholder that box's while it loads.
-  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::Status::Ready &&
+  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::LoadStatus::Ready &&
       v.image.width() > 0 && v.image.height() > 0) {
     const double a = static_cast<double>(v.image.height()) / v.image.width();
     const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
@@ -7504,7 +7523,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   if (rq.h > 0 && w.img_h <= 0)
     aspect = static_cast<float>(rq.h) / static_cast<float>(rq.w); // max_aspect's box
   else if (rq.h <= 0)
-    aspect = v.status == media::Status::Ready && v.image.width() > 0
+    aspect = v.status == media::LoadStatus::Ready && v.image.width() > 0
                  ? static_cast<float>(v.image.height()) / static_cast<float>(v.image.width())
                  : static_cast<float>(media::placeholder_height(rq.w, 0, rq.shape)) /
                        static_cast<float>(rq.w);
@@ -7512,12 +7531,12 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   const std::string caption = (label && *label) ? std::string(label) : std::string("image");
   if (!backend->draw_image(name.c_str(), width)) // a backend with no image path: say what it is
     backend->text_value(caption.c_str(),
-                        v.status == media::Status::Ready
+                        v.status == media::LoadStatus::Ready
                             ? uri
                             : std::string("(") + media::status_name(v.status) + ")");
   else
     offer_save(w, uri, /*video=*/false); // §5.29 Save image... in its context menu
-  if (v.status == media::Status::Failed)
+  if (v.status == media::LoadStatus::Failed)
     backend->set_tooltip((caption + ": " + v.error).c_str());
   write_media_status(w.media_status, v);
 }
@@ -7895,8 +7914,8 @@ bool Runtime::Impl::backdrop_of(const Widget &w, bool window, bool cell, Backdro
     rq.w = std::max(1, image_cache().limits().max_image_px / 2);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
-    if (v.status == media::Status::Ready) {
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+    if (v.status == media::LoadStatus::Ready) {
       publish_media(v);
       bd.image = v.name;
     }
@@ -8127,8 +8146,8 @@ void Runtime::Impl::emit_player(const Widget &w, const char *label) {
       rq.fit = w.img_fit;
       rq.shape = w.img_shape;
       const media::ImageView v = image_cache().image(rq);
-      drew_loading = drew_loading || v.status == media::Status::Loading;
-      if (v.status == media::Status::Ready) {
+      drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+      if (v.status == media::LoadStatus::Ready) {
         publish_media(v);
         name = v.name;
         if (v.image.width() > 0)
@@ -9170,7 +9189,7 @@ std::string Runtime::Impl::tray_picture(const Widget &w) {
   rq.shape = media::Shape::Circle;
   media::ImageView v;
   const std::string name = media_picture(rq, v);
-  return v.status == media::Status::Ready ? name : std::string();
+  return v.status == media::LoadStatus::Ready ? name : std::string();
 }
 
 namespace {
@@ -11141,8 +11160,11 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   std::vector<std::string> yes, init_yes;
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
-    const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
-                                      n == "spawn-isolated");
+    const bool denied =
+        (sandboxed &&
+         ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) || n == "spawn-isolated")) ||
+        // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
+        (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
       yes.push_back(n);
     // init:'s, as run_mount_init answers it.
@@ -11359,7 +11381,12 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
-    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    // SH17d-10 a reference to one of its data's outputs reads as the store's payload.
+    std::optional<SandboxOutputLookup> outputs;
+    se::cbor_options o = cbor_symbols();
+    if (slot.replica)
+      o.handles = &outputs.emplace(*slot.replica);
+    const se::value_t list = se::decode_cbor(args->data, o);
     const auto *items = std::get_if<se::list_ptr>(&list.v);
     if (!items || !*items)
       throw std::invalid_argument("not a list");
@@ -13164,10 +13191,13 @@ void Runtime::Impl::adopt_family(const std::string &sub, MountSlot &slot) {
           if (mm.kind == "action") {
             ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
           } else {
-            ac->ictx.spawn_context = [this, notify = ac->notify,
-                                      held = ac->held](const se::intrinsics_context &parent) {
-              return spawn_child(parent, notify, held);
-            };
+            // ARIADNE_STDIO.md 5.10 its mark and grant are this ari's, made from its scope
+            // here (make_action_context), as ensure_resident's.
+            ac->ictx.spawn_context =
+                [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                 grant = ac->proc_grant](const se::intrinsics_context &parent) {
+                  return spawn_child(parent, notify, held, no, grant);
+                };
             ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
           }
           ac->script = "(moved here)";
@@ -13453,6 +13483,11 @@ std::string Runtime::Impl::app_of(const std::string &scope) const {
     if (sub.size() > best.size() && path_under(scope, sub))
       best = sub;
   return best;
+}
+
+bool Runtime::Impl::unregistered_load(const std::string &scope) const {
+  const std::string sub = app_of(scope);
+  return mount_depth(scope, prefix) != (sub.empty() ? 0 : mount_depth(sub, prefix));
 }
 
 std::shared_ptr<const std::set<std::string>>
@@ -15235,9 +15270,9 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
     main_window_status(media::status_name(v.status), v.error);
-    if (v.status != media::Status::Ready)
+    if (v.status != media::LoadStatus::Ready)
       return std::string();
     publish_media(v);
     return v.name;
@@ -17960,6 +17995,8 @@ bool Runtime::Impl::has_snapshot(const std::string &name) const {
     std::lock_guard<std::mutex> lock(names_mutex);
     return capability_holds(name, facts_snapshot_);
   }
+  if (name == kProcAnyToken) // the app's slot, behind its own lock: safe on any thread
+    return proc_allows_any(app) && scope_principal(app, prefix).local();
   if (cvc::state_exec::stackless_evaluator::all_special_forms().count(name))
     return true;
   {
@@ -17984,7 +18021,7 @@ Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
 std::shared_ptr<Runtime::Impl::ActionContext>
 Runtime::Impl::make_action_context(const std::string &scope_prefix,
                                    std::optional<double> lock_default_timeout,
-                                   cvc::state_exec::exec_group *in) {
+                                   cvc::state_exec::exec_group *in, bool guest) {
   namespace se = cvc::state_exec;
   // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
   // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
@@ -17997,10 +18034,18 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
     used_scheduler_ = true;
   // Its group's host (S1.9, S1.10), its notify scope, under a mounts: entry its frame budget, and
   // what its mount holds (ARIADNE_SHELL.md 4.5), each taken here on the host thread.
-  return programs_.make_context(scope_prefix, sched, group ? group->host() : app.exec_async_host(),
-                                lock_default_timeout,
-                                std::make_shared<const NotifyScope>(notify_scope(scope_prefix)),
-                                account_for(scope_prefix), held_at(scope_prefix), group);
+  return programs_.make_context(
+      scope_prefix, sched, group ? group->host() : app.exec_async_host(), lock_default_timeout,
+      std::make_shared<const NotifyScope>(notify_scope(scope_prefix)), account_for(scope_prefix),
+      held_at(scope_prefix), group, guest || unregistered_load(scope_prefix),
+      proc_grant_at(scope_prefix));
+}
+
+std::shared_ptr<const ProcGrant> Runtime::Impl::proc_grant_at(const std::string &scope) const {
+  const MountGrants *g = grants_of(app_of(scope));
+  if (!g || !g->holds("proc.run"))
+    return nullptr;
+  return std::make_shared<const ProcGrant>(ProcGrant{g->every_program, g->proc_programs});
 }
 
 void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_group *group) {
@@ -18015,10 +18060,43 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
     install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
+    // document's own programs (`held` is null for them: no mount's) with every line the host
+    // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
+    // own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from a
+    // sandbox child run in such a context; a sandbox's grant of lines is IO-9c). None where it
+    // runs no program (no_programs: a guest's activation, a load whose mount was never registered,
+    // such as a repeated load:'s instance, which has a null `held` too, and their children).
+    if (!ac.no_programs && scope_principal(app, prefix).local() &&
+        scope_principal(app, ac.scope).local()) {
+      if (!ac.held)
+        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
+      else if (ac.held->count("proc.run") && ac.proc_grant) // taken on the host thread
+        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path, ac.proc_grant);
+    }
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
-    return program_has(group, ac.held);
+    std::function<bool(const std::string &)> has = program_has(group, ac.held);
+    // The document's names include proc-run when the host allows programs (load_names probes the
+    // outermost document's env); a mount's programs have it only with a proc.run grant, as
+    // program_hooks' fill binds it, and never proc.any. One that runs no program has none of it,
+    // nor proc.run's token.
+    if (ac.no_programs)
+      return std::function<bool(const std::string &)>([has](const std::string &n) {
+        return !is_proc_verb(n) && n != kProcAnyToken && n != "proc.run" && has(n);
+      });
+    if (ac.held) {
+      const bool runs = ac.held->count("proc.run") && ac.proc_grant &&
+                        scope_principal(app, prefix).local() &&
+                        scope_principal(app, ac.scope).local();
+      return std::function<bool(const std::string &)>([has, runs](const std::string &n) {
+        if (is_proc_verb(n))
+          return runs && has(n);
+        return n != kProcAnyToken && has(n);
+      });
+    }
+    return has;
   };
   return hooks;
 }
@@ -19109,14 +19187,15 @@ std::string resident_process_name(const std::string &channel) {
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
-                           std::shared_ptr<const std::set<std::string>> held) {
+                           std::shared_ptr<const std::set<std::string>> held, bool no_programs,
+                           std::shared_ptr<const ProcGrant> proc_grant) {
   namespace se = cvc::state_exec;
   // The document's group its parent runs in, an action group included (S3d); null: group 0. The
   // child is recorded where it runs (S3d: two groups' steps run at once, each writes its own list),
   // so the drain reaps it once it finishes.
   se::exec_group *const group = group_for(parent.sched);
-  return programs_.spawn_child(parent, std::move(notify), std::move(held), group,
-                               &children_in(group));
+  return programs_.spawn_child(parent, std::move(notify), std::move(held), no_programs,
+                               std::move(proc_grant), group, &children_in(group));
 }
 
 void Runtime::Impl::submit_action(const QueuedAction &action) {
@@ -19185,9 +19264,9 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
         make_action_context(action_prefix, action_lock_timeout(root), in);
     se::async_scheduler &sched = in ? in->sched() : current_sched(); // ... else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                              grant = ac->proc_grant](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no, grant);
     };
     // §4.6 event scope: a widget pointer handler runs with an `event` dict of the item's local
     // pointer coords, so the program can read (get-attr event "x"/"y"/"dx"/"dy"/"button").
@@ -19534,9 +19613,9 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     // A child it spawns runs in the resident's scope (its document's or its mount's); one it forks
     // shares the resident's context, which lives until the Runtime does. Both are reaped once they
     // end.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                              grant = ac->proc_grant](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no, grant);
     };
     ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
     // Park-then-run loop on `channel`: msg-recv parks the process between deliveries and BINDS each
@@ -19839,6 +19918,8 @@ void Runtime::Impl::load_names() const {
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
     install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
+      bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
@@ -20435,10 +20516,11 @@ int Runtime::start_process(LaneProcess p) {
   }
   std::shared_ptr<Impl::ActionContext> ac = m_->make_action_context(
       p.scope.empty() ? m_->prefix : p.scope,
-      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt);
-  ac->ictx.spawn_context = [this, notify = ac->notify,
-                            held = ac->held](const se::intrinsics_context &parent) {
-    return m_->spawn_child(parent, notify, held);
+      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt, nullptr,
+      p.no_programs);
+  ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                            grant = ac->proc_grant](const se::intrinsics_context &parent) {
+    return m_->spawn_child(parent, notify, held, no, grant);
   };
   ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
   ac->done = std::move(p.done); // without one, the sweep warns of a failure as it does an action's
