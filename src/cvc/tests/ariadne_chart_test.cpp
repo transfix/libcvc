@@ -6,6 +6,8 @@
 // chart: and plot: as the canvases the core lays out for a backend that draws pictures (CV8a):
 // their boxes, their legend's clicks, the pick, the pointer's readout and what is kept.
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -636,6 +638,7 @@ struct PictureBackend : ChartBackend {
   CanvasEvent pointer;
   std::string tooltip;
   std::map<UiRole, CanvasColor> themed; // what a theme's look gave some roles
+  float letter_em = 0.6f; // a letter's width: another font's differ where its digits do not
 
   PictureBackend() { use_default_chart = true; }
   bool ui_rgba(UiRole role, float rgba[4]) const override {
@@ -663,6 +666,12 @@ struct PictureBackend : ChartBackend {
         d.prims = *p;
     canvases.push_back(std::move(d));
     return ev;
+  }
+  std::array<float, 2> measure_text(const std::string &t, float size_px) const override {
+    float w = 0.0f;
+    for (const char ch : t)
+      w += ((ch >= 'a' && ch <= 'z') ? letter_em : 0.6f) * size_px;
+    return {w, 1.2f * size_px};
   }
   void set_tooltip(const char *t) override { tooltip = t ? t : ""; }
 };
@@ -815,7 +824,11 @@ TEST(AriadneChart, ThePointersReadoutAndWhatIsKept) {
   EXPECT_GT(over.prims.size(), still.size());
   const CanvasText *readout = text_with(over.prims, "held-out: ");
   ASSERT_NE(readout, nullptr) << "the readout names each shown series";
-  EXPECT_NE(readout->text.find("train: "), std::string::npos);
+  ASSERT_FALSE(readout->pieces.empty());
+  EXPECT_EQ(readout->pieces[0].rgba, canvas_pack({1.0f, 1.0f, 1.0f, 1.0f}))
+      << "in the text's colour: a slot's is a line's, too faint to read on a light panel";
+  EXPECT_NE(text_with(over.prims, "train: "), nullptr);
+  EXPECT_EQ(strokes(over.prims, 2.0f), strokes(still, 2.0f) + 2) << "each beside its swatch";
   const std::uint64_t hovered = over.revision;
   d.frame();
   EXPECT_EQ(d.be.canvases[1].revision, hovered) << "the same pointer: the same drawing";
@@ -833,6 +846,39 @@ TEST(AriadneChart, ThePointersReadoutAndWhatIsKept) {
   put(d.app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.05");
   d.frame();
   EXPECT_NE(d.be.canvases[1].revision, rev) << "new data: built again";
+}
+
+// The readout stays inside the chart, and clear of the pointer wherever a side of it has the room;
+// where neither has quite, it moves over the pointer no farther than it must.
+TEST(AriadneChart, TheReadoutKeepsClearOfThePointer) {
+  const CanvasColor panel{0.1f, 0.2f, 0.3f, 1.0f};
+  PicDoc d(chart("Loss", "learn"));
+  seed_two(d.app);
+  d.be.themed = {{UiRole::raised, panel}};
+  d.be.pointer_on = 1;
+  d.be.pointer.hovered = true;
+  d.be.pointer.y = 80.0f;
+  int right = 0, left = 0;
+  for (float px = 60.0f; px <= 380.0f; px += 5.0f) { // within the axes
+    d.be.pointer.x = px;
+    d.frame();
+    float x0 = 1e9f, x1 = -1e9f;
+    for (const CanvasPrim &p : d.be.canvases[1].prims)
+      if (const auto *f = std::get_if<CanvasFill>(&p.what);
+          f && canvas_pack(f->color) == canvas_pack(panel))
+        for (const std::vector<float> &c : f->contours)
+          for (std::size_t i = 0; i + 1 < c.size(); i += 2)
+            x0 = std::min(x0, c[i]), x1 = std::max(x1, c[i]);
+    ASSERT_LT(x0, x1) << "no panel at " << px;
+    EXPECT_TRUE(x0 >= 0.0f && x1 <= 400.0f) << px << ": " << x0 << ".." << x1;
+    const float over = std::max(0.0f, std::min(px - x0, x1 - px));
+    const float need = std::max(0.0f, x1 - x0 - std::max(px, 400.0f - px));
+    EXPECT_NEAR(over, need, 0.01f) << px << ": " << x0 << ".." << x1;
+    right += x0 >= px;
+    left += x1 <= px;
+  }
+  EXPECT_GT(right, 0);
+  EXPECT_GT(left, 0);
 }
 
 // The backend's slot colours (ImGui: its look's c0 to c7) are the series' and a plot's; a series'
@@ -875,6 +921,78 @@ TEST(AriadneChart, AThemedLookColoursItsSeries) {
   const std::uint64_t themed = d.be.canvases[1].revision;
   d.frame();
   EXPECT_EQ(d.be.canvases[1].revision, themed) << "the same look: the drawing kept";
+
+  PicDoc p(plot("Signal", "sig", 0.0, 1.0, "", 50.0));
+  put(p.app, "doc.sig", "0,1,0,1");
+  p.be.themed = {{UiRole::c0, c0}};
+  p.frame();
+  ASSERT_EQ(p.be.canvases.size(), 1u);
+  int line = 0;
+  for (const CanvasPrim &q : p.be.canvases[0].prims)
+    if (const auto *s = std::get_if<CanvasStroke>(&q.what))
+      line += s->rgba == canvas_pack(c0) ? 1 : 0;
+  EXPECT_EQ(line, 1) << "a plot's line is the look's c0";
+}
+
+// A readout taller or wider than the box is a tooltip, whole: the canvas would cut it.
+TEST(AriadneChart, AReadoutTooBigForTheChartIsATooltip) {
+  const CanvasColor panel{0.1f, 0.2f, 0.3f, 1.0f};
+  const auto panels = [&](const std::vector<CanvasPrim> &prims) {
+    int n = 0;
+    for (const CanvasPrim &p : prims)
+      if (const auto *f = std::get_if<CanvasFill>(&p.what))
+        n += canvas_pack(f->color) == canvas_pack(panel);
+    return n;
+  };
+  std::vector<ChartSeriesBind> many;
+  PicDoc few(chart("Few", "", {{"s0", "s0", ""}, {"s1", "s1", ""}}));
+  std::vector<std::string> names;
+  for (int i = 0; i < 12; ++i) {
+    names.push_back("s" + std::to_string(i));
+    many.push_back({names.back(), names.back(), ""});
+  }
+  PicDoc d(chart("Many", "", many));
+  for (PicDoc *p : {&few, &d}) {
+    for (const std::string &n : names)
+      put(p->app, "doc." + n, "1,2,3");
+    p->be.themed = {{UiRole::raised, panel}};
+    p->be.pointer_on = 1;
+    p->be.pointer.hovered = true;
+    p->be.pointer.x = 200.0f;
+    p->be.pointer.y = 30.0f;
+    p->frame();
+  }
+  EXPECT_EQ(few.be.tooltip, "");
+  EXPECT_EQ(panels(few.be.canvases[1].prims), 1);
+  EXPECT_EQ(panels(d.be.canvases[1].prims), 0);
+  for (const std::string &n : names)
+    EXPECT_NE(d.be.tooltip.find("\n" + n + ": "), std::string::npos) << n;
+
+  PicDoc p(plot("Spark", "sig", 0.0, 1.0, "", 16.0)); // a sparkline a line tall
+  put(p.app, "doc.sig", "0,1,0,1");
+  p.be.pointer_on = 0;
+  p.be.pointer.hovered = true;
+  p.be.pointer.x = 5.0f;
+  p.be.pointer.y = 8.0f;
+  p.frame();
+  EXPECT_EQ(p.be.tooltip, "0: 0");
+  EXPECT_EQ(text_with(p.be.canvases[0].prims, "0: 0"), nullptr);
+}
+
+// A new font (a `font:` around the chart, a theme's, another UI size) lays a kept chart out again,
+// even one whose digits are as wide as the last one's.
+TEST(AriadneChart, ANewFontLaysAKeptChartOutAgain) {
+  Widget w = chart("Loss", "learn");
+  w.x_label = "step";
+  PicDoc d(std::move(w));
+  seed_two(d.app);
+  d.frame();
+  const std::uint64_t rev = d.be.canvases[1].revision;
+  const float width = text_with(d.be.canvases[1].prims, "step")->box_w;
+  d.be.letter_em = 0.75f;
+  d.frame();
+  EXPECT_NE(d.be.canvases[1].revision, rev);
+  EXPECT_GT(text_with(d.be.canvases[1].prims, "step")->box_w, width);
 }
 
 // legend: right puts the legend in a column inside the chart's one canvas, which carries the

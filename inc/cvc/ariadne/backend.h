@@ -550,7 +550,8 @@ struct CanvasSpec {
   // A fixed widget's canvas (CV8a: chart:, plot:; ARIADNE_CANVAS.md 13.2). `line_width`: the box
   // is the line's width (the room across, as fill:'s) by h px, and w px where the layout has no
   // room to give (a terminal's window that fits its content). `label_beside`: the label goes where
-  // the backend puts a control's (ImGui: at the right, as a slider's; a terminal keeps it above).
+  // the backend puts a control's (ImGui: at the right, as a slider's; a terminal keeps it above),
+  // and the box has a control's frame (ImGui: a look's control_border).
   bool line_width = false;
   bool label_beside = false;
   // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
@@ -1091,6 +1092,13 @@ public:
   // text is text_rgb, muted and border are it fainter, c0..c7 ui_theme.h's dark slots, and the
   // surfaces none.
   virtual bool ui_rgba(UiRole role, float rgba[4]) const;
+  // A plot's line, and its point under the pointer (`hovered`): c0, unless the backend has a colour
+  // of its own for them (ImGui: its style's PlotLines and PlotLinesHovered). False: the line takes
+  // c0's slot, the point the line's colour.
+  virtual bool plot_rgba(bool hovered, float rgba[4]) const {
+    (void)hovered;
+    return ui_rgba(UiRole::c0, rgba);
+  }
   // A control's corner radius, px (a chart's and a plot's frame).
   virtual float control_rounding() const { return 0.0f; }
   // A table's header cell (Kind::Table), in the cell grid_next_cell just opened: its column's

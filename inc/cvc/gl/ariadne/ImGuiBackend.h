@@ -122,6 +122,7 @@ public:
   float canvas_text_size() const override;
   void text_rgb(float rgb[3]) const override;
   bool ui_rgba(cvc::ariadne::UiRole role, float rgba[4]) const override;
+  bool plot_rgba(bool hovered, float rgba[4]) const override;
   float control_rounding() const override;
   // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
   // 13.4: work counts are asserted, times only recorded).
@@ -622,10 +623,14 @@ private:
     bool pushed = false;
   };
   std::vector<FontScope> m_fontScopes;
-  std::unordered_set<std::string> m_missingFamilies;
+  mutable std::unordered_set<std::string> m_missingFamilies;
   // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
   // its own file for exactly that style, or null where it has none (or no such family is loaded).
-  ImFont *family_face(const std::string &family, unsigned style);
+  ImFont *family_face(const std::string &family, unsigned style) const;
+  // What a rich text's and a canvas's runs draw in, by text_style bits (bold 1, italic 2), null
+  // where a style has no file of its own: `own` the current font and its family's other faces,
+  // `mono` the monospace font's, for code.
+  void text_faces(ImFont *own[4], ImFont *mono[4]) const;
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);

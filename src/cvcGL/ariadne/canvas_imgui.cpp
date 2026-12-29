@@ -26,8 +26,8 @@
 //   one-px line in its colour, so the edge is smooth and the seams between triangles never show
 //   (an opaque fill's only: over a translucent one the line would draw a darker rim);
 // - a hairline as ImGui's antialiased polyline;
-// - a text's pieces in their faces (the UI font's own bold and italic where it has them, else
-//   drawn as rich_text draws them), placed from its anchor and turned there by its angle;
+// - a text's pieces in the faces rich_text draws them in (ImGuiBackend::text_faces), placed from
+//   its anchor and turned there by its angle;
 // - a picture on its quad, and a sprite batch's instances, each from its cell of the sheet.
 //
 // Each primitive's vertices go straight from canvas units to the screen, one affine a vertex: no
@@ -49,9 +49,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cvc/ariadne/canvas.h>
-#include <cvc/core/text.h>       // for_each_drawable: the characters a face draws
-#include <cvc/gl/ImGuiOverlay.h> // uiFontFace: the UI font's own bold and italic
-#include <cvc/gl/TouchScroll.h>  // keepTouchDrag: a finger's drag on a canvas is the canvas's
+#include <cvc/core/text.h>      // for_each_drawable: the characters a face draws
+#include <cvc/gl/TouchScroll.h> // keepTouchDrag: a finger's drag on a canvas is the canvas's
 #include <cvc/gl/ariadne/ImGuiBackend.h>
 #include <cvc/gl/ariadne/ui_theme_imgui.h> // ui_color_rgba: the look's chart slots
 #include <string>
@@ -121,8 +120,9 @@ ImTextureRef texture_ref(unsigned int tex) {
   return ImTextureRef(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)));
 }
 
-// The faces a text's styles draw with (as rich_text's): the UI font's own file for a style where
-// it has one, else the nearest, what is left synthesized (bold drawn twice, italic slanted).
+// The faces a text's styles draw with, as rich_text's (ImGuiBackend::text_faces): the font's own
+// file for a style where it has one, else the nearest, what is left synthesized (bold drawn twice,
+// italic slanted); code in the monospace font where there is one.
 struct Face {
   ImFont *font = nullptr;
   bool bold = false, italic = false;
@@ -139,26 +139,19 @@ template <class Emit> void for_each_drawable(const Face &f, std::string_view t, 
 }
 struct Faces {
   ImFont *own[4] = {nullptr, nullptr, nullptr, nullptr}; // by bold | italic
+  ImFont *mono[4] = {nullptr, nullptr, nullptr, nullptr};
 
-  explicit Faces(ImFont *font) {
-    own[0] = font;
-    ImGuiIO &io = ImGui::GetIO();
-    const ImFont *ui =
-        io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
-    if (font && font == ui)
-      for (unsigned st = 1; st < 4; ++st)
-        own[st] = ImGuiOverlay::uiFontFace(io, st);
-  }
   Face of(unsigned style) const {
     constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
     const unsigned st = style & (kBold | kItalic);
-    if (own[st])
-      return Face{own[st], false, false};
-    if (st == (kBold | kItalic) && own[kBold])
-      return Face{own[kBold], false, true};
-    if (st == (kBold | kItalic) && own[kItalic])
-      return Face{own[kItalic], true, false};
-    return Face{own[0], (st & kBold) != 0, (st & kItalic) != 0};
+    ImFont *const *faces = (style & ariadne::text_style::code) && mono[0] ? mono : own;
+    if (faces[st])
+      return Face{faces[st], false, false};
+    if (st == (kBold | kItalic) && faces[kBold])
+      return Face{faces[kBold], false, true};
+    if (st == (kBold | kItalic) && faces[kItalic])
+      return Face{faces[kItalic], true, false};
+    return Face{faces[0], (st & kBold) != 0, (st & kItalic) != 0};
   }
 };
 
@@ -175,14 +168,9 @@ float width_in(const Face &f, float fs, std::string_view text) {
   return w;
 }
 
-// A text measured as the canvas draws it (measure_text, measure_styled_text), in document px.
-std::array<float, 2> measure_in(const std::string &text, float size_px, unsigned style) {
-  if (!ImGui::GetCurrentContext() || !ImGui::GetFont() || !(size_px > 0.0f))
-    return ariadne::canvas_measure_default(text, size_px);
-  const float s = ui_scale();
-  const Faces faces(ImGui::GetFont());
-  const float w = width_in(faces.of(style), size_px * s, text);
-  return {w / s, size_px};
+// Whether there is a font to measure a text of that size in.
+bool measurable(float size_px) {
+  return ImGui::GetCurrentContext() && ImGui::GetFont() && size_px > 0.0f;
 }
 
 // The clip rect ImGui's text drawing culls glyphs by, opened wide while a text that turns after is
@@ -478,7 +466,11 @@ unsigned int ImGuiBackend::canvas_texture(const char *name, int &W, int &H) {
 
 std::array<float, 2> ImGuiBackend::measure_text(const std::string &text, float size_px) const {
 #ifdef CVC_ENABLE_IMGUI
-  return measure_in(text, size_px, 0u);
+  if (measurable(size_px)) { // the current font: a plain text's own face, its others not looked up
+    const float s = ui_scale();
+    return {width_in(Face{ImGui::GetFont(), false, false}, size_px * s, text) / s, size_px};
+  }
+  return ariadne::canvas_measure_default(text, size_px);
 #else
   return Backend::measure_text(text, size_px);
 #endif
@@ -487,7 +479,13 @@ std::array<float, 2> ImGuiBackend::measure_text(const std::string &text, float s
 std::array<float, 2> ImGuiBackend::measure_styled_text(const std::string &text, float size_px,
                                                        unsigned style) const {
 #ifdef CVC_ENABLE_IMGUI
-  return measure_in(text, size_px, style);
+  if (measurable(size_px)) { // as the canvas draws it, in document px
+    const float s = ui_scale();
+    Faces faces;
+    text_faces(faces.own, faces.mono);
+    return {width_in(faces.of(style), size_px * s, text) / s, size_px};
+  }
+  return ariadne::canvas_measure_default(text, size_px);
 #else
   return Backend::measure_styled_text(text, size_px, style);
 #endif
@@ -561,6 +559,20 @@ bool ImGuiBackend::ui_rgba(ariadne::UiRole role, float rgba[4]) const {
   return Backend::ui_rgba(role, rgba);
 }
 
+// A plot's line is ImGui's own, which a look sets from c0 or its `imgui:` entry and the `default`
+// look leaves as the host has it (imgui_style_for_look).
+bool ImGuiBackend::plot_rgba(bool hovered, float rgba[4]) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext()) {
+    const ImVec4 &c =
+        ImGui::GetStyle().Colors[hovered ? ImGuiCol_PlotLinesHovered : ImGuiCol_PlotLines];
+    rgba[0] = c.x, rgba[1] = c.y, rgba[2] = c.z, rgba[3] = c.w;
+    return true;
+  }
+#endif
+  return Backend::plot_rgba(hovered, rgba);
+}
+
 float ImGuiBackend::control_rounding() const {
 #ifdef CVC_ENABLE_IMGUI
   if (ImGui::GetCurrentContext())
@@ -586,6 +598,7 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
     ImGui::PopID();
     if (beside) {
       ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+      ImGui::AlignTextToFramePadding(); // on the line a slider's label is on
       ImGui::TextUnformatted(label, end);
     }
   };
@@ -657,7 +670,8 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   pen.s = s;
   pen.to = to_screen(spec.map_for(bw / s, bh / s), s, p0);
   pen.white = dl->_Data->TexUvWhitePixel;
-  const Faces faces(ImGui::GetFont());
+  Faces faces;
+  text_faces(faces.own, faces.mono);
   std::size_t prims = 0;
   // A picture's texture and size by its src, looked up once a canvas (a sheet's sprites share it).
   struct Tex {
@@ -764,6 +778,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
         cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned int>(idx0))
       ++st.draw_calls;
   }
+  // The frame a control beside its label has: a look's control_border, none in ImGui's own styles.
+  if (spec.label_beside)
+    ImGui::RenderFrameBorder(p0, p1, ImGui::GetStyle().FrameRounding);
   finish();
   return ev;
 #else
