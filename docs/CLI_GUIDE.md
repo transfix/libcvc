@@ -512,7 +512,9 @@ cvc exec --print sexp -f pipeline.clew       # (let ((pi 3.14159) (r 5)) (* pi r
 A script has the state intrinsics an Ariadne program has: `@path` reads a node, `(<- @path v)`
 writes one, and `state-ref`, `state-set` and the rest
 ([STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). The tree is this `cvc`
-process's own, so what a script writes is gone when it ends.
+process's own, so what a script writes is gone when it ends. A process it spawns has them too,
+in a scope of its own, so it can send messages, and the script can move it with `snapshot` and
+`restore` (the guide's section 9).
 
 ```bash
 cvc exec -e '(<- @t.x 5) (+ @t.x 1)'        # → 6
