@@ -1280,7 +1280,9 @@ before anything is fetched. A theme that is refused reads as `default`.
   what the theme changes over it. Only a built-in theme may say `native: true`; any other's warns
   and is ignored. A theme built on a native theme is native.
 - **`imgui:`** has one key, `colors:`: a map from an `ImGuiCol_` name, without its prefix, to a
-  colour, which wins over the roles' mapping. The names are not checked.
+  colour, which wins over the roles' mapping. The names are not checked. `PlotLines` and
+  `PlotLinesHovered` are a `plot:`'s line and its point under the pointer; a `chart:`'s series are
+  `c0` to `c7` whatever they say.
 - **Warnings and errors.** A theme is also refused when it does not parse as YAML, is not a map,
   has a top-level key besides `meta:`, `theme:`, `dsl:` and `x-` keys, has a `dsl:` other than
   `sexp` or `clew`, lacks `theme:`, has a `theme:` or `variants:` that is not a map, or has a

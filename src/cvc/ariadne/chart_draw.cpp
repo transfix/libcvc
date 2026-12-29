@@ -33,6 +33,8 @@
 
 #include "chart_draw.h"
 
+#include "canvas_emit.h" // canvas_text_probe
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -64,18 +66,20 @@ constexpr float kNear = 6.0f; // a marker this near the pointer is read out
 // The width a terminal's window that fits its content gives a chart and a plot (60 and 32
 // columns of 8 px).
 constexpr float kChartW = 480.0f, kPlotW = 256.0f;
-// A plot's values inset from its frame, as ImGui's frame padding.
-constexpr float kPlotPadX = 4.0f, kPlotPadY = 3.0f;
+// A plot's values inset from its frame, as ImGui's frame padding, and its line through the pixels'
+// centres, as ImGui draws one.
+constexpr float kPlotPadX = 4.0f, kPlotPadY = 3.0f, kPixelCentre = 0.5f;
 
 // The colours, read from the backend once a call.
 struct Look {
   CanvasColor text, muted, border, control, raised;
   bool has_control = false, has_raised = false;
   CanvasColor slots[8];
+  CanvasColor plot, plot_hovered; // a plot's line, and its point under the pointer
   float rounding = 0.0f;
   float ts = 13.0f;   // the text size
   float lh = 15.6f;   // a line of text: 1.2 sizes, as a canvas's paragraph sets one
-  float digit = 0.0f; // a digit's width, so a new font lays the chart out again
+  float probe = 0.0f; // the font (canvas_text_probe), so a new one lays the chart out again
 };
 
 CanvasColor color_of(const float v[4]) { return CanvasColor{v[0], v[1], v[2], v[3]}; }
@@ -106,7 +110,9 @@ Look look_of(const Backend &b) {
   lk.rounding = b.control_rounding();
   lk.ts = b.canvas_text_size();
   lk.lh = 1.2f * lk.ts;
-  lk.digit = b.measure_text("0", lk.ts)[0];
+  lk.probe = canvas_text_probe(b, lk.ts);
+  lk.plot = b.plot_rgba(false, v) ? color_of(v) : lk.slots[0];
+  lk.plot_hovered = b.plot_rgba(true, v) ? color_of(v) : lk.plot;
   return lk;
 }
 
@@ -122,7 +128,7 @@ std::string look_key(const Look &lk) {
   for (const CanvasColor &c : lk.slots)
     add(c);
   char buf[96];
-  std::snprintf(buf, sizeof buf, "%g,%g,%g", lk.rounding, lk.ts, lk.digit);
+  std::snprintf(buf, sizeof buf, "%g,%g,%.9g", lk.rounding, lk.ts, lk.probe);
   return k + buf;
 }
 
@@ -585,59 +591,68 @@ std::string x_text(const ChartSpec &spec, const ChartLayout &L, double x) {
                                         : chart_tick_text(x);
 }
 
-// A readout of lines (each line its runs) beside the pointer at (px, py), inside the box: a panel
-// in the raised colour where the backend has one, framed.
-void readout(Shapes &sh, const Backend &b, const Look &lk, float px, float py, float bw, float bh,
-             const std::vector<std::vector<CanvasRun>> &lines) {
+// A line of a readout: its text, after a series' swatch where it has one. A slot's colour is chosen
+// to be seen as a line, not read as text, so a name is never written in it.
+struct ReadoutLine {
+  std::string text;
+  CanvasColor color;
+  bool has_swatch = false;
+  CanvasColor swatch_color;
+  ChartLine line = ChartLine::Solid;
+};
+
+// A readout beside the pointer at (px, py), inside the box: a panel in the raised colour where the
+// backend has one, framed. One the box has no room for is not drawn but returned as text, for the
+// backend's tooltip, which the box does not cut.
+std::string readout(Shapes &sh, const Backend &b, const Look &lk, float px, float py, float bw,
+                    float bh, const std::vector<ReadoutLine> &lines) {
   if (lines.empty())
-    return;
+    return {};
+  const auto indent = [](const ReadoutLine &l) {
+    return l.has_swatch ? kSwatchW + kSwatchGap : 0.0f;
+  };
   float w = 0.0f;
-  std::vector<CanvasRun> runs;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    std::string whole;
-    for (const CanvasRun &r : lines[i])
-      whole += r.text;
-    w = std::max(w, text_w(b, lk, whole));
-    runs.insert(runs.end(), lines[i].begin(), lines[i].end());
-    if (i + 1 < lines.size())
-      runs.push_back(CanvasRun{"\n", "", "", 0, false, {}, 0.0f});
-  }
+  for (const ReadoutLine &l : lines)
+    w = std::max(w, indent(l) + text_w(b, lk, l.text));
   const float padx = 6.0f, pady = 4.0f, off = 12.0f;
   const float pw = w + 2.0f * padx, ph = static_cast<float>(lines.size()) * lk.lh + 2.0f * pady;
-  float x = px + off, y = py + off;
-  if (x + pw > bw)
-    x = std::max(0.0f, px - off - pw);
-  if (y + ph > bh)
-    y = std::max(0.0f, bh - ph);
-  if (lk.has_raised) {
-    const CanvasColor bg = alpha(lk.raised, 0.94f * lk.raised.a);
-    const CanvasColor edge = alpha(lk.border, 0.6f);
-    sh.rect(x, y, pw, ph, &bg, &edge, lk.rounding);
+  if (pw > bw || ph > bh) {
+    std::string tip;
+    for (const ReadoutLine &l : lines)
+      tip += (tip.empty() ? "" : "\n") + l.text;
+    return tip;
   }
-  CanvasShape &t = sh.text(x + padx, y + pady, "", lk.text);
-  t.runs = std::move(runs);
-}
-
-CanvasRun run(std::string text, const CanvasColor &c) {
-  CanvasRun r;
-  r.text = std::move(text);
-  r.color_given = true;
-  r.color = c;
-  return r;
+  float x = px + off, y = py + off;
+  // Right of the pointer, else left of it; where neither has the room, against the edge that leaves
+  // less of it over the pointer.
+  if (const float over = x + pw - bw, left = px - off - pw; over > 0.0f)
+    x = left > -over ? std::max(0.0f, left) : bw - pw;
+  y = std::min(y, bh - ph);
+  if (lk.has_raised)
+    sh.rect(x, y, pw, ph, &lk.raised, &lk.border, lk.rounding);
+  float ly = y + pady;
+  for (const ReadoutLine &l : lines) {
+    if (l.has_swatch)
+      swatch(sh, x + padx, ly, lk.lh, l.swatch_color, l.line);
+    sh.text(x + padx + indent(l), ly, l.text, l.color);
+    ly += lk.lh;
+  }
+  return {};
 }
 
 // What the pointer at (px, py) adds over the chart: a crosshair, each shown series' nearest point
-// and their readout.
-void chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const ChartSpec &spec,
-                   const std::vector<char> &shown, const ChartLayout &L, float px, float py) {
+// and their readout (returned where the box has no room for it).
+std::string chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const ChartSpec &spec,
+                          const std::vector<char> &shown, const ChartLayout &L, float px,
+                          float py) {
   sh.line(px, L.y0, px, L.y1, alpha(lk.text, 0.35f));
   const double xm = L.x_at(px);
-  std::vector<std::vector<CanvasRun>> lines;
+  std::vector<ReadoutLine> lines;
   if (spec.x_time != ChartTime::Off)
-    lines.push_back({run(x_text(spec, L, xm), lk.text)});
+    lines.push_back({x_text(spec, L, xm), lk.text});
   else
     lines.push_back(
-        {run((spec.x_label.empty() ? "x" : spec.x_label) + " " + chart_tick_text(xm), lk.text)});
+        {(spec.x_label.empty() ? "x" : spec.x_label) + " " + chart_tick_text(xm), lk.text});
   for (std::size_t i = 0; i < spec.series.size(); ++i) {
     if (!shown[i])
       continue;
@@ -651,20 +666,19 @@ void chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const ChartSpec
     if (lk.has_control)
       sh.circle(x, y, 4.0, lk.control);
     sh.circle(x, y, 3.0, c);
-    std::string row = ": " + chart_tick_text(s.y[u]);
+    std::string row = series_name(s, i) + ": " + chart_tick_text(s.y[u]);
     if (u < s.lo.size() && u < s.hi.size() && std::isfinite(s.hi[u]))
       row += "  [" + chart_tick_text(s.lo[u]) + ", " + chart_tick_text(s.hi[u]) + "]";
     if (s.x[u] != xm)
       row += "  at " + x_text(spec, L, s.x[u]);
-    lines.push_back({run(series_name(s, i), c), run(row, lk.text)});
+    lines.push_back({std::move(row), lk.text, true, c, s.line});
   }
   for (const ChartMarker &m : spec.markers)
     if (m.x >= L.xlo && m.x <= L.xhi && std::fabs(L.X(m.x) - px) <= kNear)
-      lines.push_back(
-          {run(std::string(chart_marker_kind_name(m.kind)) +
-                   (m.label.empty() ? "" : " " + m.label) + " at " + x_text(spec, L, m.x),
-               lk.muted)});
-  readout(sh, b, lk, px, py, L.box_w, L.box_h, lines);
+      lines.push_back({std::string(chart_marker_kind_name(m.kind)) +
+                           (m.label.empty() ? "" : " " + m.label) + " at " + x_text(spec, L, m.x),
+                       lk.muted});
+  return readout(sh, b, lk, px, py, L.box_w, L.box_h, lines);
 }
 
 // The x of the nearest point of a shown series to x, or false.
@@ -731,9 +745,9 @@ std::string box_key(float w, float h) {
 
 // A plot in a box of bw x bh px: its frame, its curve and its overlay; under the pointer the value
 // nearest it, marked and read out.
-void plot_shapes(Shapes &sh, const Backend &b, const Look &lk, const std::vector<float> &values,
-                 double lo, double hi, const std::string &overlay, float bw, float bh,
-                 const CanvasEvent *ev) {
+std::string plot_shapes(Shapes &sh, const Backend &b, const Look &lk,
+                        const std::vector<float> &values, double lo, double hi,
+                        const std::string &overlay, float bw, float bh, const CanvasEvent *ev) {
   sh.rect(0.0, 0.0, bw, bh, lk.has_control ? &lk.control : nullptr, nullptr, lk.rounding);
   const std::size_t n = values.size();
   double a = lo, z = hi;
@@ -742,8 +756,8 @@ void plot_shapes(Shapes &sh, const Backend &b, const Look &lk, const std::vector
     for (float v : values)
       a = std::min<double>(a, v), z = std::max<double>(z, v);
   }
-  const float x0 = kPlotPadX, x1 = std::max(bw - kPlotPadX, x0 + 1.0f);
-  const float y0 = kPlotPadY, y1 = std::max(bh - kPlotPadY, y0 + 1.0f);
+  const float x0 = kPlotPadX + kPixelCentre, x1 = std::max(bw - kPlotPadX + kPixelCentre, x0 + 1);
+  const float y0 = kPlotPadY + kPixelCentre, y1 = std::max(bh - kPlotPadY + kPixelCentre, y0 + 1);
   const auto X = [&](std::size_t i) {
     return n > 1 ? x0 + (x1 - x0) * static_cast<float>(i) / static_cast<float>(n - 1) : x0;
   };
@@ -752,7 +766,6 @@ void plot_shapes(Shapes &sh, const Backend &b, const Look &lk, const std::vector
     f = std::clamp(f, 0.0, 1.0);
     return static_cast<float>(y1 - f * (y1 - y0));
   };
-  const CanvasColor c = lk.slots[0];
   if (n >= 2) {
     std::vector<double> xy;
     xy.reserve(2 * n);
@@ -760,21 +773,22 @@ void plot_shapes(Shapes &sh, const Backend &b, const Look &lk, const std::vector
       xy.insert(xy.end(), {X(i), Y(values[i])});
     CanvasShape &p = sh.add(CanvasKind::Polyline);
     p.points = chart_thin(xy);
-    Shapes::paint(p, nullptr, &c);
+    Shapes::paint(p, nullptr, &lk.plot);
   }
   if (!overlay.empty())
-    sh.text(0.5 * bw, y0, overlay, lk.text, CanvasAnchor::Middle);
+    sh.text(0.5 * bw, kPlotPadY, overlay, lk.text, CanvasAnchor::Middle);
   if (ev && ev->hovered && n > 0 && ev->x >= 0.0f && ev->x <= bw && ev->y >= 0.0f && ev->y <= bh) {
     const float f = n > 1 ? (ev->x - x0) / (x1 - x0) * static_cast<float>(n - 1) : 0.0f;
     const std::size_t i =
         static_cast<std::size_t>(std::clamp(std::lround(f), 0L, static_cast<long>(n) - 1));
     const float x = X(i), y = Y(values[i]);
     sh.line(x, y0, x, y1, alpha(lk.text, 0.35f));
-    sh.circle(x, y, 3.0, c);
+    sh.circle(x, y, 3.0, lk.plot_hovered);
     char buf[64];
     std::snprintf(buf, sizeof buf, "%zu: %.4g", i, static_cast<double>(values[i]));
-    readout(sh, b, lk, ev->x, ev->y, bw, bh, {{run(buf, lk.text)}});
+    return readout(sh, b, lk, ev->x, ev->y, bw, bh, {{buf, lk.text}});
   }
+  return {};
 }
 
 } // namespace
@@ -1010,13 +1024,14 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (with_legend(spec) && spec.legend == ChartLegend::Right)
     cs.h = std::max(cs.h, static_cast<float>(n) * (lk.lh + kRowSpace));
   cs.line_width = true;
+  std::string tip; // the readout, where the chart has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     return kept_prims(
         d.chart, data, key_of() + "|" + box_key(ev.box_w, ev.box_h), *this, lk,
         [&](Shapes &sh) { return chart_shapes(*this, lk, spec, shown, ev.box_w, ev.box_h, sh); },
         [&](Shapes &sh, const ChartLayout &L) {
           if (ev.hovered && L.ok && L.inside(ev.x, ev.y))
-            chart_pointer(sh, *this, lk, spec, shown, L, ev.x, ev.y);
+            tip = chart_pointer(sh, *this, lk, spec, shown, L, ev.x, ev.y);
         },
         rev);
   };
@@ -1026,6 +1041,8 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
     return CanvasEvent{};
   };
   const CanvasEvent e = canvas(name, cs);
+  if (!tip.empty())
+    set_tooltip(tip.c_str());
   pop_id();
 
   ChartEvent out;
@@ -1065,9 +1082,10 @@ void Backend::plot_lines(const char *label, const std::vector<float> &values, do
   cs.line_width = true;
   cs.label_beside = true;
   std::vector<CanvasPrim> prims;
+  std::string tip; // the readout, where the plot has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     Shapes sh;
-    plot_shapes(sh, *this, lk, values, lo, hi, overlay, ev.box_w, ev.box_h, &ev);
+    tip = plot_shapes(sh, *this, lk, values, lo, hi, overlay, ev.box_w, ev.box_h, &ev);
     prims = build(*this, lk, sh);
     rev = canvas_geometry_hash(prims);
     return &prims;
@@ -1077,6 +1095,8 @@ void Backend::plot_lines(const char *label, const std::vector<float> &values, do
     return CanvasEvent{};
   };
   canvas(label, cs);
+  if (!tip.empty())
+    set_tooltip(tip.c_str());
 }
 
 } // namespace ariadne

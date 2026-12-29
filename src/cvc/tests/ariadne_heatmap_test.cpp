@@ -7,6 +7,7 @@
 // and legend, what is kept), and in a terminal its coloured cells (a snapshot), its pointer, its
 // keyboard, its picked cell, and without colour the text form.
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cvc/ariadne/ariadne.h>
@@ -18,6 +19,7 @@
 #include <cvc/state/state.h>
 #include <gtest/gtest.h>
 #include <limits>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -614,12 +616,28 @@ struct PicHeat : HeatBackend {
   std::vector<Drawn> canvases;
   CanvasEvent pointer;
   bool terminal = false; // lay it out on whole cells, as a terminal
+  std::map<UiRole, CanvasColor> themed; // the roles a look gives, else the base's answer
+  float letter_em = 0.6f; // a letter's width: another font's differ where its digits do not
 
   PicHeat() { use_default = true; }
   Capabilities capabilities() const override {
     Capabilities c;
     c.terminal = terminal;
     return c;
+  }
+  bool ui_rgba(UiRole role, float rgba[4]) const override {
+    const auto it = themed.find(role);
+    if (it == themed.end())
+      return HeatBackend::ui_rgba(role, rgba);
+    rgba[0] = it->second.r, rgba[1] = it->second.g;
+    rgba[2] = it->second.b, rgba[3] = it->second.a;
+    return true;
+  }
+  std::array<float, 2> measure_text(const std::string &t, float size_px) const override {
+    float w = 0.0f;
+    for (const char ch : t)
+      w += ((ch >= 'a' && ch <= 'z') ? letter_em : 0.6f) * size_px;
+    return {w, 1.2f * size_px};
   }
   CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
     CanvasEvent ev = pointer;
@@ -847,6 +865,24 @@ TEST(AriadneHeatmap, TheDrawingIsKeptUntilItsCellsChange) {
   put(d.app, "doc.sel.row", "0");
   put(d.app, "doc.sel.col", "0");
   EXPECT_NE(d.frame().revision, written);
+}
+
+// ... and after a new look: each of the roles it takes (text, muted, control) and the font, even
+// one whose digits are as wide as the last one's.
+TEST(AriadneHeatmap, ANewLookDrawsItAgain) {
+  PicDoc d(heatmap("Quality", "m", traffic()));
+  fill(d.app);
+  put(d.app, "doc.m.cells.1.2.text", "n/a"); // no value: muted, on the control's colour
+  std::uint64_t last = d.frame().revision;
+  for (const UiRole role : {UiRole::text, UiRole::muted, UiRole::control}) {
+    d.be.themed[role] = kGreen;
+    const std::uint64_t now = d.frame().revision;
+    EXPECT_NE(now, last) << "role " << static_cast<int>(role);
+    EXPECT_EQ(d.frame().revision, now) << "the same look: kept";
+    last = now;
+  }
+  d.be.letter_em = 0.75f;
+  EXPECT_NE(d.frame().revision, last) << "another font";
 }
 
 // With a pick the terminal's canvas takes the focus: a press on a cell focuses it and moves the
