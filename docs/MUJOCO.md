@@ -677,29 +677,31 @@ Three things run the G1 in a browser:
   were predicted for, how many were further off than `reconcile_tol` and corrected, and the
   error's mean, RMS and largest.
 
-**Measured** (2026-12-27: Windows 11 on 22 logical CPUs shared with other builds; MuJoCo 4.0.0+cvc.5,
-emsdk 5.0.7, node 22.16, Chrome 156):
+**Measured** (2026-12-29, the 35 kg G1 with its battery: Windows 11 on 22 logical CPUs shared with
+other builds; MuJoCo 4.0.0+cvc.5, emsdk 5.0.7, node 22.16, Chrome 156):
 
 | | native (MSVC) | node (wasm) | Chrome (wasm) |
 |---|---|---|---|
-| a 20 ms period (the policy and 10 MuJoCo steps), the gate's schedule | 0.65–1.07 ms | 0.94–1.87 ms | 0.92 ms |
-| a period walking at 0.6 m/s for 60 s (`g1.bench()`) | | | 1.20 ms |
-| a bare MuJoCo step of the G1 (2 ms, standing) | 0.15–0.16 ms | 0.21–0.25 ms | 0.17 ms |
-| compiling the G1 from its files | 0.6–0.8 s | 2.6–2.9 s | 1.5–1.9 s |
+| a 20 ms period (the policy and 10 MuJoCo steps), the gate's schedule | 0.89–0.94 ms | 1.18–1.30 ms | 1.13 ms |
+| a period walking at 0.6 m/s for 60 s (`g1.bench()`) | | | 1.12 ms |
+| a bare MuJoCo step of the G1 (2 ms, standing; 2026-12-27) | 0.15–0.16 ms | 0.21–0.25 ms | 0.17 ms |
+| compiling the G1 from its files (2026-12-27; Chrome 1.35 s on 12-29) | 0.6–0.8 s | 2.6–2.9 s | 1.5–1.9 s |
 
-The times move with the box's load: run back to back, the native gate took 0.81–1.06 ms a period
-and node's 1.39–1.87 ms: wasm costs 1.5 to 1.8 times native.
+The times move with the box's load. Run back to back, the native gate took 0.89–0.94 ms a period
+and node's 1.18–1.30 ms: wasm cost 1.3 to 1.4 times native (1.5 to 1.8 on 2026-12-27, the box
+busier, before the battery).
 
 - **A frame.** Stepped every 20 ms of real time at 60 frames a second (a period on five frames
-  of six), the robot took 1.26 ms a frame on the mean in Chrome: p50 1.5 ms, p95 1.8, p99 2.3,
-  worst 5.6. That is 7.6% of a frame. These ran with the browser in the background, which
-  slows its frames (4 to 12 a second) but not a period's cost.
-- **The download.** `g1_web.wasm` is 3.66 MB (1.40 MB gzip, 1.07 MB brotli) and its JS 67 KB
+  of six), the robot took 0.92 ms a frame on the mean in Chrome: p50 1.1 ms, p95 1.3, p99 1.4,
+  worst 2.1. That is 5.5% of a frame (7.6% on 2026-12-27). These ran with the browser in the
+  background, which slows its frames (4 to 12 a second) but not a period's cost.
+- **The download.** `g1_web.wasm` is 3.67 MB (1.40 MB gzip, 1.07 MB brotli) and its JS 67 KB
   (19 KB gzip). The G1's files are larger than the code: 19.7 MB in 37 files (8.7 MB gzip,
   7.1 MB brotli), most of it the 35 STL meshes, which MuJoCo collides with. A precompiled MJB
-  is 80 MB, so it does not help. arigl-web (single-threaded, built twice from this tree) is
-  3.44 MB larger with MuJoCo and the robot: 60.1 MB against 56.6 MB raw, 20.2 against 18.9 MB
-  gzip, 14.2 against 13.2 MB brotli (6–7% more). A page that runs no robot pays only that.
+  is 80 MB, so it does not help. arigl-web (single-threaded, built twice from this branch on
+  2026-12-27) is 3.44 MB larger with MuJoCo and the robot: 60.1 MB against 56.6 MB raw, 20.2
+  against 18.9 MB gzip, 14.2 against 13.2 MB brotli (6–7% more). A page that runs no robot pays
+  only that.
 - **The bindings.** The package's own JS bindings (`share/mujoco/wasm/mujoco.wasm`) shipped
   3.3 MB of DWARF in a 9.8 MB module until `+cvc.6` (cy-pca/cvcpkg#720) stripped it: 6.5 MB
   (1.27 MB brotli). libcvc does not use them; `g1_web` links `libmujoco.a`.
@@ -724,41 +726,44 @@ under node too) says how far the G1 goes apart from itself between builds:
   (wasm and wasm-mt), and records the `[humanoid-gate]` lines.
 
 Replayed on wasm (under node 22.16 and in Chrome 156) against the trace recorded natively
-(MSVC, x86_64), the digests part at period 1: the first 20 ms do not give the same bits. But the
-robot does not go apart. The most it had been apart up to each time:
+(MSVC, x86_64; the 35 kg G1 with its battery, 2026-12-29), the digests part at period 1: the
+first 20 ms do not give the same bits. But the robot does not go apart. The most it had been
+apart up to each time:
 
 | up to | pelvis in plan | pelvis height | heading | joints |
 |---|---|---|---|---|
-| 1 s | 2.1e-16 m | 8.9e-16 m | 1.0e-16 rad | 2.7e-15 rad |
-| 5 s | 8.2e-15 m | 1.4e-15 m | 1.4e-15 rad | 9.2e-15 rad |
-| 10 s | 2.6e-14 m | 4.1e-15 m | 6.6e-15 rad | 2.6e-14 rad |
-| 30 s | 2.1e-12 m | 1.1e-13 m | 1.4e-12 rad | 1.4e-12 rad |
-| 60 s | 2.1e-12 m | 1.1e-13 m | 1.4e-12 rad | 1.4e-12 rad |
+| 1 s | 2.2e-17 m | 2.2e-16 m | 7.1e-17 rad | 3.0e-16 rad |
+| 5 s | 1.2e-14 m | 1.2e-15 m | 3.5e-15 rad | 7.9e-15 rad |
+| 10 s | 1.1e-12 m | 7.9e-14 m | 3.7e-13 rad | 1.0e-12 rad |
+| 30 s | 2.7e-11 m | 3.8e-13 m | 7.9e-12 rad | 5.4e-12 rad |
+| 60 s | 2.7e-11 m | 3.8e-13 m | 7.9e-12 rad | 5.4e-12 rad |
 
 Node and Chrome give the same figures to the last digit: wasm's floating point is the same bits
-in both engines.
+in both engines. Replayed natively on the build that recorded it, every digest matches.
 
 - **The walking robot pulls rounding back in.** Under its policy on this floor, the gap was at
   its largest by 30 s (in the 1 m/s run) and no larger in the 30 s after. A rounding difference
-  does not grow into another gait. 2e-12 m is ten orders of magnitude under `reconcile_tol`
+  does not grow into another gait. 3e-11 m is nine orders of magnitude under `reconcile_tol`
   (5 cm): a wasm client of a native relay predicts the robot as well as a native client does.
+  The robot before its battery (2026-12-27) went 2.1e-12 m apart in the same way.
 - **Lockstep across builds is out.** Peers that each step the robot and compare digests part in
   the first period. Bit-equal peers would need one build everywhere: the same wasm module in
   every browser and on the relay.
-- **Not measured:** stairs, pushes, other bodies, a fall. Near a fall or an edge a 1e-12 m
+- **Not measured:** stairs, pushes, other bodies, a fall. Near a fall or an edge a 3e-11 m
   difference can still fall the other way.
 
 ### A client's robot against the relay's
 
 `HolonHumanoidTest.AClientsG1AgainstTheRelay` (`holon_test`) runs a server holon and a client
 holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, with the relay's
-60 Hz samples. Each sample is checked against what the client predicted for its tick:
+60 Hz samples. Each sample is checked against what the client predicted for its tick (the 35 kg
+G1, 2026-12-29):
 
 | the client predicts with | checked | corrected | mean | RMS | largest |
 |---|---|---|---|---|---|
-| the walker's box, joined | 3589 | 127 (3.5%) | 26.1 mm | 29.4 mm | 72.1 mm |
-| the full model, joined | 3589 | 69 (1.9%) | 24.5 mm | 28.2 mm | 61.3 mm |
-| the walker's box, in step | 3597 | 128 (3.6%) | 25.8 mm | 29.1 mm | 71.0 mm |
+| the walker's box, joined | 3589 | 150 (4.2%) | 24.3 mm | 28.3 mm | 71.8 mm |
+| the full model, joined | 3589 | 85 (2.4%) | 24.3 mm | 28.3 mm | 58.4 mm |
+| the walker's box, in step | 3597 | 133 (3.7%) | 24.3 mm | 28.1 mm | 72.3 mm |
 | the full model, in step | 3597 | 0 | 0 | 0 | 0 |
 
 - **In step** (the client runs its lead before the relay starts, so both robots take every
@@ -767,18 +772,19 @@ holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, wi
   stepped through the ticks it skips, and from then on it is in another phase of its gait. A
   correction moves only the root, so it stays there, and the full model misses about as much as
   the box.
-- **Live, a browser against a relay.** arigl-web built with MuJoCo (this branch, single-threaded)
-  in Chrome 156, joined to a local native `arisrv` (`--mujoco-menagerie`, a room whose avatars are
-  G1s on humanoid@1) on the same box, walked through 60 s of keys (forward, stop, an arc, back,
-  a turn, forward, a side arc, stop) with `CVC_ARIGL_PREDICTION_LOG=1`:
+- **Live, a browser against a relay** (2026-12-27, the robot before its battery). arigl-web built
+  with MuJoCo (this branch, single-threaded) in Chrome 156, joined to a local native `arisrv`
+  (`--mujoco-menagerie`, a room whose avatars are G1s on humanoid@1) on the same box, walked
+  through 60 s of keys (forward, stop, an arc, back, a turn, forward, a side arc, stop) with
+  `CVC_ARIGL_PREDICTION_LOG=1`:
 
   | the page predicts with | checked | corrected | mean | largest |
   |---|---|---|---|---|
   | the full model | 5283 | 76 (1.4%) | 24.2 mm | 67.5 mm |
   | the walker's box | 3481 | 673 (19.3%) | 27.9 mm | 97.1 mm |
 
-  The full model's figures are the test's joined ones: a wasm client of a native relay predicts
-  as a native client does. The box's mean error is close, but its misses run further past
+  The full model's figures are close to the test's joined ones: a wasm client of a native relay
+  predicts as a native client does. The box's mean error is close, but its misses run further past
   `reconcile_tol`: it was corrected 14 times as often. Each run's 10 s windows are summed; the
   page joined, sat for its first window or two and then walked.
 - **So prediction needs the robot's state at join.** The relay would send the joiner its robot's
@@ -790,8 +796,8 @@ holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, wi
 - **Other participants' robots: replay**, as pages do now: the relay's joint blocks, no MuJoCo.
 - **A page's own robot: prediction with the full model.** Even joined as now, it is corrected
   on 1.4% of samples where the box is on 19%; once a joiner gets the robot's state it should be
-  exact. It costs 1.2–1.7 ms a period and the download above, and only pages that run the robot
-  pay it. The build does not matter: the floating point keeps wasm and native 1e-12 m apart.
+  exact. It costs about 1.1–1.3 ms a period and the download above, and only pages that run the
+  robot pay it. The build does not matter: the floating point keeps wasm and native 3e-11 m apart.
 - **Not full in-browser simulation** (a page as the robot's authority, or pages in lockstep).
   The cost would allow it, but lockstep needs equal bits, which builds do not give, and a page
   as authority gives up the relay's checks for no gain the prediction does not already give.
