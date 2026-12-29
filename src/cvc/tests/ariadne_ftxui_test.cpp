@@ -4860,6 +4860,37 @@ TEST(AriadneFtxui, TfEditorPictureLeavesDeleteToTheFocusElsewhere) {
   EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before) << t.screen;
 }
 
+// CV8c: a document's tooltip on the editor, with options or without, is its picture's: it shows
+// with the pointer on the canvas, not on the rows drawn under it.
+TEST(AriadneFtxui, TfEditorTooltipIsItsPictures) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  for (const bool styled : {false, true}) {
+    Widget w = tf_editor("Transfer", "tf");
+    w.tooltip = "About this curve";
+    if (styled)
+      w.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+    Term t(group({w}), o);
+    cvc::state::instance(t.app)("tf").value(tf_sample_model());
+    t.height = 60;
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "") << "nothing pointed at";
+    int lx = 0, ly = 0, rx = 0, ry = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, lx + 4, ly + 6); // empty canvas
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "About this curve") << styled << "\n" << t.screen;
+    EXPECT_EQ(t.be.tooltip_styled(), styled);
+    // The last row's last item, a layer's checkbox.
+    ASSERT_TRUE(find_cell(t.screen, "[ ] contour tree", rx, ry)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, rx + 1, ry);
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
+    EXPECT_FALSE(t.be.tooltip_styled());
+  }
+}
+
 // CV8c: without colour (NO_COLOR, a monochrome terminal) the editor stays the composed one: its
 // rows and the preview's luminance ramp, no picture.
 TEST(AriadneFtxui, TfEditorOnAMonochromeTerminalIsComposed) {
@@ -5576,6 +5607,25 @@ TEST(AriadneFtxui, AFieldInACardOffersItsOwnEntriesThenTheCards) {
   t.key("Escape");
   t.draw();
   EXPECT_FALSE(t.shows(" Open card ")) << t.screen;
+}
+
+// A context menu's rows are no items of the walk: their tooltips, with options or not, have none to
+// attach to, and never show as the tooltip of the widget the menu was opened over.
+TEST(AriadneFtxui, AContextMenusRowsShowNoTooltip) {
+  REQUIRE_FTXUI();
+  for (const bool styled : {false, true}) {
+    Widget item = noting_item("Open card", "got");
+    item.tooltip = "the row's";
+    if (styled)
+      item.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+    Widget card = with_context_menu(group({checkbox("A", "a")}), {item});
+    Term t(group({window("W", {card})}));
+    ASSERT_TRUE(t.rclick("[ ] A")) << t.screen;
+    ASSERT_TRUE(t.shows("Open card")) << t.screen;
+    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
+    EXPECT_FALSE(t.be.tooltip_styled()) << styled;
+    EXPECT_FALSE(t.shows("the row's")) << t.screen;
+  }
 }
 
 // §5.30 hosted with Options::host_draws_context_menu (tvision's), the menu is not drawn in the

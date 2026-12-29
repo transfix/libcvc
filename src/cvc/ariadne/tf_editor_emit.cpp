@@ -686,7 +686,10 @@ void emit_tf_editor(TfEditorContext &ctx, const Widget &w) {
       rows.model = &pictured;
     if (e.view_changed)
       rows.view = e.view;
+    // The picture stays the last item: the document's tooltip and pointer handlers are its.
+    b.begin_trailer();
     const TfEdit r = compose_editor(ctx, cache, w, key, rows, true);
+    b.end_trailer();
     if (r.committed) {
       e.model = r.model;
       e.changed = e.committed = true;

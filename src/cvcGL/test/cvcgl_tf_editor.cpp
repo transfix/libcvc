@@ -1128,6 +1128,55 @@ void hover_readout() {
   h.log_text = false;
 }
 
+// The tooltip on the screen (not one a later tooltip of the frame replaced), null with none.
+const ImGuiWindow *shown_tooltip() {
+  for (const ImGuiWindow *w : GImGui->Windows)
+    if ((w->Flags & ImGuiWindowFlags_Tooltip) && w->Active && !w->Hidden)
+      return w;
+  return nullptr;
+}
+
+bool draws_colour(const ImGuiWindow *w, ImU32 c) {
+  for (int i = 0; w && i < w->DrawList->VtxBuffer.Size; ++i)
+    if (w->DrawList->VtxBuffer[i].col == c)
+      return true;
+  return false;
+}
+
+// A document's `tooltip:` with options (§10.2) on the editor is its canvas's, whatever the editor
+// draws under it, and its look stays its own: the editor's readout after it has the theme's.
+void document_tooltip() {
+  Host h;
+  h.put("ui.tf_a", tf::to_string(kSeed));
+  h.put("ui.tree.ed_a.view.info", "1"); // the information table, under the canvas
+  ari::Widget w = editor("tf_a", "ed_a");
+  w.tooltip = "About this curve";
+  w.tooltip_spec.look.background = ari::ItemColor{true, {0.8f, 0.2f, 0.6f}};
+  const ImU32 fill = ImGui::GetColorU32(ImVec4(0.8f, 0.2f, 0.6f, 1.0f));
+  h.root({w});
+  h.log_text = true;
+  const auto rest = [&h](float x, float y) {
+    h.move(x, y);
+    for (int i = 0; i < 30; ++i)
+      h.frame();
+  };
+  const tf::layout l = h.layout();
+  const float x = tf::x_of(l, tf::view(), 0.35), y = l.canvas_y + 0.5f * l.canvas_h;
+  chk(shown_tooltip() == nullptr, "no tooltip with the pointer elsewhere");
+  rest(x, y);
+  chk(h.text.find("About this curve") != std::string::npos && draws_colour(shown_tooltip(), fill),
+      "a tooltip with options on the editor shows over its canvas, in its own fill");
+  rest(x, l.canvas_y + l.canvas_h + 40.0f);
+  chk(shown_tooltip() == nullptr && h.text.find("About this curve") == std::string::npos,
+      "...and not over what the editor draws under the canvas");
+
+  h.root({editor("tf_a", "ed_a")});
+  rest(x, y);
+  chk(h.text.find("Right-click") != std::string::npos && shown_tooltip() != nullptr &&
+          !draws_colour(shown_tooltip(), fill),
+      "the editor's own readout after it is in the theme's look");
+}
+
 // tf::simplify_ramp: a sampled piecewise-linear ramp comes back as its knots; the cap holds.
 void simplify_ramp_fits() {
   std::vector<tf::color_node> dense;
@@ -1174,6 +1223,7 @@ int main() {
   overlays_and_isocontours();
   interval_band();
   hover_readout();
+  document_tooltip();
   a_new_look();
   simplify_ramp_fits();
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
