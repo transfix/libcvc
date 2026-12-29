@@ -588,7 +588,7 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
 // An x read out: a time on a time axis.
 std::string x_text(const ChartSpec &spec, const ChartLayout &L, double x) {
   return spec.x_time != ChartTime::Off ? chart_time_text(x, spec.x_time, L.xhi - L.xlo)
-                                        : chart_tick_text(x);
+                                       : chart_tick_text(x);
 }
 
 // A line of a readout: its text, after a series' swatch where it has one. A slot's colour is chosen
