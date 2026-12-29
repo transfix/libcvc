@@ -1313,15 +1313,15 @@ a terminal's (FTXUI's and tvision's) dim `·` is the muted grey. The golden `hea
 before and after.
 
 *As built, CV8c (2026-12-26).* `tf_editor_draw.cpp` holds `Backend::tf_editor`. It draws the editor
-on three canvases: the zoom strip with the label above it, the editor's canvas (`height:`, 160 px
-by default) inside the right-click menu's area, and an axis line under it. The spectrum's legend,
-the overlay status and the information table follow. The canvas stays the backend's last item
-(`begin_trailer` and `end_trailer`, new), so a document's tooltip, `on_click` and `on_hover` after
-the editor attach to it. The drawing is the old ImGui editor's, ported call by call: rectangles are
-`Hard`, outlines are rings of four rectangles, lines are strokes cut to the canvas, and the ramp's
-segments are gradient rectangles. The handles overhang the canvas by `bleed`. The ramp, histogram
-and overlays are cut at the box (`CanvasPrim::clip_to_box`, new), as ImGui's clip rect cut them,
-since a line's width and antialiasing reach past the edge its centre is cut at.
+on three canvases: the zoom strip with the label above it, the editor's canvas (`height:`, 160 px by
+default) inside the right-click menu's area, and an axis line under it. The spectrum's legend, the
+overlay status and the information table (its rows no longer striped) follow. The canvas stays the
+backend's last item (`begin_trailer` and `end_trailer`, new), so a document's tooltip, `on_click`
+and `on_hover` after the editor attach to it. The drawing is the old ImGui editor's, ported call by
+call: rectangles are `Hard`, outlines are rings of four rectangles, lines are strokes cut to the
+canvas, and the ramp's segments are gradient rectangles. The handles overhang the canvas by `bleed`.
+The ramp, histogram and overlays are cut at the box (`CanvasPrim::clip_to_box`, new), as ImGui's
+clip rect cut them, since a line's width and antialiasing reach past the edge its centre is cut at.
 
 The pointer goes through `tf::hit_test` and `tf::gesture` as before, on one layout for both
 canvases. ImGui hands `prims_for` the frame's press, drag, release and key (`CanvasEvent::input`),

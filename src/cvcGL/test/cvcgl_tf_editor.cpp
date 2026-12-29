@@ -943,6 +943,27 @@ void interval_band() {
   chk(vertices_of(band).count == 4, "...and back with them");
 }
 
+// The drawings kept between frames follow the look: a new border colour is on the frames, a new
+// muted one on the axis's numbers, the frame after it changes, and the old ones are gone.
+void a_new_look() {
+  Host h;
+  h.put("ui.tf_a", tf::to_string(kSeed));
+  h.root({editor("tf_a", "ed_a")});
+  h.frame();
+  ImVec4 *const col = ImGui::GetStyle().Colors;
+  for (const ImGuiCol which : {ImGuiCol_Border, ImGuiCol_TextDisabled}) {
+    const ImVec4 was = col[which];
+    const ImU32 before = ImGui::GetColorU32(which);
+    const std::string name = ImGui::GetStyleColorName(which);
+    chk(vertices_of(before).count > 0, name + ": drawn in the style's colour");
+    col[which] = ImVec4(0.2f, 0.9f, 0.4f, 1.f);
+    h.frame();
+    chk(vertices_of(ImGui::GetColorU32(which)).count > 0 && vertices_of(before).count == 0,
+        name + ": a new colour is drawn the next frame, and the old one is gone");
+    col[which] = was;
+  }
+}
+
 // Over empty canvas the bin under the pointer lights up at once; once the pointer settles a
 // readout gives the bin's count and share, the spectrum's values and the tree's components (each
 // while shown), and how to reach the menu. Over a handle, the handle's own tooltip shows instead.
@@ -1063,6 +1084,7 @@ int main() {
   overlays_and_isocontours();
   interval_band();
   hover_readout();
+  a_new_look();
   simplify_ramp_fits();
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

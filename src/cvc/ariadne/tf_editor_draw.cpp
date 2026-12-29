@@ -39,6 +39,8 @@
 
 #include "tf_editor_draw.h"
 
+#include "canvas_emit.h" // canvas_text_probe
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -71,6 +73,7 @@ struct Look {
   float ts = 13.0f; // the text size (ImGui's line, the font's size)
   bool terminal = false;
   float col = 8.0f, row = 16.0f; // a terminal's column and row, px
+  float probe = 0.0f;            // the font (canvas_text_probe), so a new one lays it out again
 };
 
 CanvasColor color_of(const float v[4]) { return CanvasColor{v[0], v[1], v[2], v[3]}; }
@@ -89,6 +92,7 @@ Look look_of(const Backend &b) {
   lk.terminal = b.capabilities().terminal;
   lk.col = std::max(1.0f, b.measure_text("0", lk.ts)[0]);
   lk.row = std::max(1.0f, 1.2f * lk.ts);
+  lk.probe = canvas_text_probe(b, lk.ts);
   return lk;
 }
 
@@ -123,6 +127,7 @@ struct Hash {
     i(lk.terminal ? 1 : 0);
     f(lk.col);
     f(lk.row);
+    f(lk.probe);
   }
   void ramp(const tf::model &m) {
     i(static_cast<long long>(m.color.size()));
