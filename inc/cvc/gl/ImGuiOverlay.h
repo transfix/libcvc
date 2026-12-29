@@ -9,6 +9,7 @@ struct ImGuiContext; // Dear ImGui (global namespace) — forward-declared so th
                      // header stays imgui-free for consumers that don't draw UI.
 struct ImGuiIO;
 struct ImFont;
+struct ImGuiStyle;
 
 namespace cvc {
 class app;
@@ -97,8 +98,9 @@ public:
   //   1. setUiFontMemory() if set (for wasm / an embedded font), else
   //   2. setUiFontPath(), else 3. the CVC_UI_FONT environment variable, else
   //   4. a search of common system fonts (DejaVu / Noto / Arial Unicode / …),
-  //   5. the bundled DejaVu Sans Mono (share/libcvc/fonts: a browser build's font),
-  //   6. fall back to the ASCII face.
+  //   5. Liberation Sans from cvcpkg's liberation-fonts (a browser build's font; fonts/README.md),
+  //   6. the bundled DejaVu Sans Mono (share/libcvc/fonts),
+  //   7. fall back to the ASCII face.
   // An unfound or unloadable font is a logged fallback, never a hard failure.
   // Under that font it merges the fallbacks (setUiFontFallbacks): DejaVu Sans Mono's symbols, and
   // emoji in colour (the bundled Twemoji, else the system's colour emoji font) where ImGui draws
@@ -128,6 +130,25 @@ public:
   // those among `io`'s fonts (an io loadUiFonts filled), or null where the UI font has no such file
   // and a rich text synthesizes it. Without imgui, null.
   static ImFont *uiFontFace(ImGuiIO &io, unsigned style);
+
+  // The monospace font: a rich text's code runs (§5.20) and a widget's `font: mono` are drawn in
+  // it. loadUiFonts loads it after the UI font, from the first of: this path, the CVC_MONO_FONT
+  // environment variable, the system's (Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, Noto
+  // Sans Mono, Courier New), Liberation Mono from cvcpkg's liberation-fonts, the bundled DejaVu
+  // Sans Mono; with its faces beside it and the UI font's fallbacks, as the UI font's. Call it
+  // before constructing an overlay.
+  static void setMonoFontPath(cvc::app &app, const std::string &ttfPath);
+
+  // The monospace font's face for `style` (text_style bits, bold 1, italic 2; 0 its regular face)
+  // among `io`'s fonts, or null where it has none. Without imgui, null.
+  static ImFont *monoFont(ImGuiIO &io, unsigned style);
+
+  // An installed family's face for `style` (0 its regular face), for a widget's `font: {family}`:
+  // the family's files in the font directories (fonts/README.md: "Liberation Sans" is
+  // LiberationSans-Regular.ttf and its faces beside it), loaded into `io`'s fonts the first time
+  // it is asked for, with the fallbacks the UI font has. Null where no directory has the family,
+  // where the family has no file for `style`, or where the atlas is locked. Without imgui, null.
+  static ImFont *familyFont(ImGuiIO &io, const std::string &family, unsigned style);
 
   // Your UI. Called once per rendered frame between ImGui::NewFrame() and
   // Render(); just call ImGui::* inside it.
@@ -199,6 +220,15 @@ public:
   // copy — and never animate it.
   void setUiScale(float scale);
   float uiScale() const;
+
+  // The unscaled style the UI is drawn in (docs/roadmap/ARIADNE_THEMES.md 5.2, a look's colours
+  // and metrics): it replaces the one the overlay captured, and the next frame derives the scaled
+  // style from it, at the UI size times the pixel ratio, as it does at a scale change. The live
+  // style is never scaled again in place, so applying a style five times gives the sizes of
+  // applying it once; touch mode's hit slop is kept. hostStyle() is the overlay's own, unscaled
+  // (ImGui's dark colours and its sizes, the UI font's size): what a look is built on.
+  void setBaseStyle(const ImGuiStyle &style);
+  const ImGuiStyle *hostStyle() const; // nullptr without ImGui
 
   // Device pixels per logical pixel. The browser build sizes its canvas in
   // device pixels (VTK: CSS size x window.devicePixelRatio, about 3 on a phone),

@@ -1,14 +1,17 @@
 // ImGuiBackend's chart (Kind::Chart) on a bare ImGui context (no GL): the canvas is the last item
 // and as tall as `height`, it draws its series, a click on a legend entry hides that series (and
 // another shows it again), hovering adds a crosshair, and with `pick:` a click at the plot's right
-// edge writes the last x, on a numeric axis and on a time axis (x_time:).
+// edge writes the last x, on a numeric axis and on a time axis (x_time:). A look's c0 to c7 are its
+// series' colours, but for a series with a colour of its own.
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <cvc/state/state.h>
+#include <map>
 #include <string>
 #include <utility>
 #ifdef CVC_ENABLE_IMGUI
@@ -33,6 +36,7 @@ void chk(bool ok, const std::string &what) {
 struct RecordingBackend : cvc::gl::ImGuiBackend {
   ImVec2 start, canvas_min, canvas_max;
   int vertices = 0;
+  std::map<ImU32, int> colors; // the opaque vertices the chart drew, by colour
   ari::ChartEvent event;
   ari::ChartEvent chart(const char *label, const ari::ChartSpec &spec) override {
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -42,6 +46,10 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     canvas_min = ImGui::GetItemRectMin();
     canvas_max = ImGui::GetItemRectMax();
     vertices = dl->VtxBuffer.Size - v0;
+    colors.clear();
+    for (int i = v0; i < dl->VtxBuffer.Size; ++i)
+      if ((dl->VtxBuffer[i].col >> IM_COL32_A_SHIFT) == 0xff)
+        ++colors[dl->VtxBuffer[i].col];
     return event;
   }
 };
@@ -183,7 +191,40 @@ int main() {
     chk(tst("ui.seek").value() == "1796742000",
         "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
   }
-  ImGui::SetCurrentContext(s.ctx); // the time-axis session's destructor left none current
+  // A theme's look (docs/roadmap/ARIADNE_THEMES.md 5.2): its slots are the series' and a plot's.
+  {
+    ari::Widget lc = ari::chart("Rates", "", {{"a", "A", "#ff8000"}, {"b", "B", ""}});
+    ari::Widget lw = ari::window("Themed", {lc});
+    lw.has_pos = true;
+    lw.size.w = {ari::Unit::Px, 600.0f};
+    lw.size.h = {ari::Unit::Px, 400.0f};
+    Session ls(lw);
+    cvc::state &lst = cvc::state::instance(ls.app);
+    lst("ui.a").value("1,2,4,3");
+    lst("ui.b").value("4,3,1,2");
+    for (int f = 0; f < 3; ++f)
+      ls.frame();
+    const ImU32 own = IM_COL32(0xff, 0x80, 0, 0xff);
+    const auto drew = [&](ImU32 c) { return ls.be.colors.count(c) != 0; };
+    chk(ls.be.ui_look() != nullptr, "the document's look reaches the backend");
+    if (ls.be.ui_look()) {
+      ari::UiLook look = *ls.be.ui_look();
+      const auto role = [&](ari::UiRole r) -> ari::UiColor & {
+        return look.roles[static_cast<std::size_t>(r)];
+      };
+      const ImU32 before = cvc::gl::ui_color_u32(role(ari::UiRole::c1));
+      chk(drew(own) && drew(before), "a series' own colour, and the look's slot for the next one");
+      role(ari::UiRole::c0) = {0x12, 0xd0, 0x6e, 0xff};
+      role(ari::UiRole::c1) = {0xc0, 0x4b, 0xff, 0xff};
+      ls.be.apply_ui_look(look);
+      ls.frame();
+      chk(drew(IM_COL32(0xc0, 0x4b, 0xff, 0xff)) && !drew(before),
+          "another look's c1 is the second series' colour");
+      chk(drew(own) && !drew(IM_COL32(0x12, 0xd0, 0x6e, 0xff)),
+          "a series' own colour wins over the look's c0");
+    }
+  }
+  ImGui::SetCurrentContext(s.ctx); // the sessions' destructors left none current
   cvc::gl::ImGuiBackend::setImGuiContext(s.ctx);
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");

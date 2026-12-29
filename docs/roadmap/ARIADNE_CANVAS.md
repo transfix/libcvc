@@ -1251,7 +1251,9 @@ frame. Two fields make a fixed widget's box: `line_width` (the line's width, as 
 `label_beside` (ImGui puts the label after it, as a plot always had it). `text_form` is the
 widget's text form, which `Backend::canvas`'s default prints (a terminal without colour, a backend
 with no canvas): the text chart and sparkline exactly as before. The colours come from
-`Backend::ui_rgba` (ImGui: its style's; a terminal: its own text and greys), the rounding from
+`Backend::ui_rgba` (ImGui: its style's, and the look's `c0` to `c7` for the series; a terminal:
+its own text and greys), so a theme colours a chart and a series' own colour still wins, the
+rounding from
 `control_rounding`. A chart's drawing is kept until its data, box, look or shown series change;
 the pointer's crosshair and readout are added on top. A top legend is a canvas of its own above
 the chart's, and a click on it hides the series in the same frame. `chart_imgui.cpp`,

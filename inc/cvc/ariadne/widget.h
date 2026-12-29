@@ -210,6 +210,16 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// ARIADNE_SPEC.md 10.2 `font:` the font a widget and everything inside it are drawn in. Each field
+// left unset keeps the font around it (the UI font at the top).
+struct WidgetFont {
+  std::string family; // "ui", "mono" or an installed family's name; "" the surrounding one
+  Extent size;        // Px: px at UI size 100 %; Percent: of the surrounding size; Auto: kept
+  int weight = 0;     // 100 to 900, bold from 600; 0 kept
+  int italic = -1;    // 1 italic, 0 upright; -1 kept
+  bool any() const { return !family.empty() || size.is_set() || weight != 0 || italic >= 0; }
+};
+
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
 // document's sizes with it, and a table its columns' widths from state (columns: {bind}).
@@ -714,6 +724,9 @@ struct WidgetNode {
 
   // §5.12 a Window / Group's background picture (any() false: none).
   Background background;
+
+  // ARIADNE_SPEC.md 10.2 `font:` (any() false: the surrounding font).
+  WidgetFont font;
 
   // §5.13 Kind::Video / Kind::Audio: `src` (a URI, or a computed expression giving one) and
   // `media_auth` name the source; img_size / img_h / img_fit the picture's box; `bind` the state

@@ -1278,6 +1278,7 @@ struct FtxuiBackend::Impl {
   std::string shown_plain;
   std::vector<Layer> layers;
   fx::Elements popups;
+  std::string frame_rate; // ARIADNE_SHELL.md 4.14 this frame's draw_frame_rate, "" for none
   fx::Element menubar;
   fx::Element root = fx::text("");
   std::string tooltip;
@@ -3398,6 +3399,14 @@ struct FtxuiBackend::Impl {
     return std::make_shared<HalfBlockImage>(background_scaled, cols, rows, opt.image_color);
   }
 
+  // ARIADNE_SHELL.md 4.14 the frame rate at the right end of row `y`; nullptr while it is off.
+  fx::Element frame_rate_el(int y) const {
+    if (frame_rate.empty())
+      return nullptr;
+    const int w = fx::string_width(frame_rate);
+    return place(fx::text(frame_rate) | fx::clear_under, std::max(0, term_w - w), y);
+  }
+
   void compose() {
     fx::Elements base = stack.empty() ? fx::Elements{} : std::move(stack.front().items);
     fx::Element backdrop_el = backdrop();
@@ -3405,6 +3414,8 @@ struct FtxuiBackend::Impl {
       root = base.empty() ? fx::emptyElement() : fx::vbox(std::move(base));
       if (backdrop_el)
         root = fx::dbox({backdrop_el, root});
+      if (fx::Element fps = frame_rate_el(0))
+        root = fx::dbox({root, fps}); // the desktop's top right, under tvision's windows
       walk.bodies[""] = Walk::Body{"", false, root, std::move(win_popups[""])};
       return;
     }
@@ -3415,7 +3426,10 @@ struct FtxuiBackend::Impl {
     fx::Elements screen;
     if (backdrop_el)
       screen.push_back(backdrop_el); // under everything; widgets draw over it
+    const bool bar = menubar != nullptr;
     screen.push_back(fx::vbox(std::move(column)));
+    if (fx::Element fps = frame_rate_el(bar ? 1 : 0))
+      screen.push_back(fps); // over the main window, under the windows and the menus
     std::stable_sort(layers.begin(), layers.end(),
                      [](const Layer &a, const Layer &b) { return a.z < b.z; });
     for (Layer &l : layers)
@@ -3524,6 +3538,7 @@ void FtxuiBackend::begin_frame() {
   m.layers.clear();
   m.popups.clear();
   m.win_popups.clear();
+  m.frame_rate.clear(); // ARIADNE_SHELL.md 4.14 drawn again this frame, or not at all
   m.menubar = nullptr;
   m.tooltip.clear();
   m.last_item.clear();
@@ -6214,6 +6229,8 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   s.main_bg = kMainWindowImage;
 }
 
+void FtxuiBackend::draw_frame_rate(const std::string &text) { m_->frame_rate = text; }
+
 void FtxuiBackend::set_background(const std::string &image_name) {
   m_->background = image_name;
   m_->background_scaled = cvc::image();
@@ -7262,6 +7279,7 @@ ColorEdit FtxuiBackend::color(const char *, const float[3]) { return {}; }
 void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
 void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
+void FtxuiBackend::draw_frame_rate(const std::string &) {}
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }
