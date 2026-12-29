@@ -230,8 +230,9 @@ TEST(AriadneGrants, TheTokensAndWhatADocumentAloneHolds) {
   EXPECT_TRUE(is_grant_token("access.settings.read"));
   EXPECT_FALSE(is_grant_token("gl.scene")) << "a host's capability, not a grant";
   EXPECT_FALSE(is_grant_token("delegate.nothing"));
-  for (const char *t : {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar",
-                        "extend.tray", "extend.context_menu", "extend.settings", "net.origin"})
+  for (const char *t :
+       {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar", "extend.tray",
+        "extend.context_menu", "extend.settings", "net.origin", "proc.run"})
     EXPECT_TRUE(held_alone(t)) << t;
   for (const char *t : {"access.settings", "access.settings.read", "request.main_view",
                         "request.main_window", "request.open"})
@@ -328,6 +329,118 @@ TEST(AriadneGrants, AGrantNeverWidensDownTheTree) {
   EXPECT_FALSE(passed.has("access.settings")) << "it did not ask for it, so it does not hold it";
 }
 
+// ── proc.run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a) ────────────────────────────────────────
+
+// An entry names a program, meaning every one of the host's lines for it, or one of the host's
+// lines as written; its words are compared with one space between them.
+TEST(AriadneGrants, ProcRunEntriesAreProgramsOrLines) {
+  EXPECT_EQ(proc_entry("  git   log -n {int} "), "git log -n {int}");
+  EXPECT_EQ(proc_entry("\tgit\n"), "git");
+  EXPECT_EQ(proc_entry_program("git log -n {int}"), "git");
+  EXPECT_EQ(proc_entry_program("C:/tools/x.exe a"), "C:/tools/x.exe");
+  EXPECT_TRUE(proc_entry_covers("git", "git log -n {int}")) << "a program covers its lines";
+  EXPECT_TRUE(proc_entry_covers("git", "git"));
+  EXPECT_TRUE(proc_entry_covers("git log -n {int}", "git  log -n {int}"));
+  EXPECT_FALSE(proc_entry_covers("git log -n {int}", "git")) << "a line does not cover its program";
+  EXPECT_FALSE(proc_entry_covers("git log -n {int}", "git status"));
+  EXPECT_FALSE(proc_entry_covers("gitk", "git status"));
+  EXPECT_FALSE(proc_entry_covers("", "git"));
+}
+
+TEST(AriadneGrants, ProcRunIsATokenThatTakesAList) {
+  EXPECT_TRUE(is_grant_token("proc.run"));
+  GrantBuilder b;
+  const std::vector<std::string> lines{"git", "convert  {path} -resize {int}x{int} {path}"};
+  EXPECT_EQ(b.add("proc.run", &lines), "");
+  const GrantSet g = b.take();
+  EXPECT_TRUE(g.has("proc.run"));
+  EXPECT_FALSE(g.every_program);
+  EXPECT_EQ(g.programs,
+            (std::vector<std::string>{"git", "convert {path} -resize {int}x{int} {path}"}));
+  EXPECT_TRUE(g.covers_program("git status --short"));
+  EXPECT_TRUE(g.covers_program("convert {path} -resize {int}x{int} {path}"));
+  EXPECT_FALSE(g.covers_program("convert")) << "one of its lines is not the whole program";
+  EXPECT_FALSE(g.covers_program("rm *"));
+  GrantBuilder bare;
+  bare.add("proc.run");
+  EXPECT_TRUE(bare.take().every_program) << "a bare token covers what the document asks for";
+  GrantBuilder bad;
+  const std::vector<std::string> empty{"  "};
+  EXPECT_NE(bad.add("proc.run", &empty), "") << "an empty entry";
+  EXPECT_FALSE(bad.take().every_program) << "a list of nothing grants nothing";
+  EXPECT_TRUE(bad.take().programs.empty());
+}
+
+// A mount holds the entries it asks for that its grant covers. A program it asks for, from a grant
+// that lists only some of that program's lines, is narrowed to those lines.
+TEST(AriadneGrants, AMountHoldsTheProgramsItAsksForAndIsGranted) {
+  GrantBuilder b;
+  const std::vector<std::string> lines{"git", "convert {path} -resize {int}x{int} {path}"};
+  b.add("proc.run", &lines);
+  const GrantSet granted = b.take();
+  const MountGrants m = hold_grants(
+      granted, asks({{"proc.run", false, {}, {"git status --short", "convert", "rm *"}}}));
+  EXPECT_TRUE(m.holds("proc.run"));
+  EXPECT_FALSE(m.every_program);
+  EXPECT_EQ(m.proc_programs,
+            (std::vector<std::string>{"git status --short",
+                                      "convert {path} -resize {int}x{int} {path}"}));
+  EXPECT_EQ(m.refused, (std::vector<std::string>{"proc.run rm *"}));
+
+  const MountGrants optional = hold_grants(granted, asks({{"proc.run", true, {}, {"rm *"}}}));
+  EXPECT_FALSE(optional.holds("proc.run"));
+  EXPECT_TRUE(optional.refused.empty()) << "optional: left out, not refused";
+
+  const MountGrants bare_ask = hold_grants(granted, asks({{"proc.run"}}));
+  EXPECT_TRUE(bare_ask.holds("proc.run"));
+  EXPECT_EQ(bare_ask.proc_programs, lines) << "a bare ask: what its grant lists";
+  GrantBuilder all;
+  all.add("proc.run");
+  const MountGrants every = hold_grants(all.take(), asks({{"proc.run"}}));
+  EXPECT_TRUE(every.every_program) << "a bare ask of a bare grant: whatever its parent may run";
+  EXPECT_TRUE(every.proc_programs.empty());
+
+  const MountGrants none = hold_grants(GrantSet{}, asks({{"proc.run", false, {}, {"git"}}}));
+  EXPECT_FALSE(none.holds("proc.run"));
+  EXPECT_EQ(none.refused, (std::vector<std::string>{"proc.run git"}));
+  EXPECT_EQ(hold_grants(GrantSet{}, asks({{"proc.run"}})).refused,
+            (std::vector<std::string>{"proc.run"}));
+  EXPECT_FALSE(hold_grants(granted, asks({})).holds("proc.run")) << "not asked for, not held";
+
+  const MountGrants back = withdraw_tokens(m, {"proc.run"});
+  EXPECT_FALSE(back.holds("proc.run"));
+  EXPECT_TRUE(back.proc_programs.empty()) << "its programs go with it";
+}
+
+TEST(AriadneGrants, AProcRunGrantNeverWidensDownTheTree) {
+  GrantBuilder ob;
+  const std::vector<std::string> outer_lines{"git log -n {int}"};
+  ob.add("proc.run", &outer_lines);
+  const MountGrants outer = hold_grants(ob.take(), asks({{"proc.run"}}));
+  ASSERT_EQ(outer.proc_programs, outer_lines);
+
+  GrantBuilder bare;
+  bare.add("proc.run");
+  const GrantSet b1 = bound_grants(bare.take(), &outer);
+  EXPECT_FALSE(b1.every_program);
+  EXPECT_EQ(b1.programs, outer_lines) << "a bare grant passes on what the outer holds";
+  GrantBuilder wide;
+  const std::vector<std::string> wider{"git", "make"};
+  wide.add("proc.run", &wider);
+  const GrantSet b2 = bound_grants(wide.take(), &outer);
+  EXPECT_EQ(b2.programs, outer_lines) << "git narrowed to the outer's git line; make dropped";
+
+  const MountGrants plain = hold_grants(GrantSet{}, asks({}));
+  EXPECT_FALSE(bound_grants(wide.take(), &plain).has("proc.run")) << "it holds none to pass on";
+
+  GrantBuilder ab;
+  ab.add("proc.run");
+  const MountGrants all = hold_grants(ab.take(), asks({{"proc.run"}}));
+  EXPECT_EQ(bound_grants(wide.take(), &all).programs, wider) << "an outer that may run them all";
+  EXPECT_TRUE(bound_grants(bare.take(), &all).every_program);
+  EXPECT_EQ(bound_grants(wide.take(), nullptr).programs, wider) << "the outermost document";
+}
+
 TEST(AriadneGrants, PolicyOriginsAndSignalNames) {
   // As the network policy reads an origin (cvc::net::parse_origin_spec), which SH11's net host
   // reads net_origins with: one it would refuse is refused at grant time, with its reason.
@@ -348,6 +461,55 @@ TEST(AriadneGrants, PolicyOriginsAndSignalNames) {
 }
 
 // ── the loader: a load:'s grants:, deny:, argv: and its fragment's input ────────────────────────
+
+// requires: {name: proc.run, programs: [...]} asks for programs, and grants: {proc.run: [...]}
+// grants them (docs/roadmap/ARIADNE_STDIO.md 5.10); programs: on another name is warned of.
+TEST(AriadneGrantsLoader, AProcRunAskAndItsGrant) {
+  const TempPath dir("ariadne_grants_loader_proc");
+  write_doc(dir, "tool.ari", R"(meta: { name: Tool, min_libcvc: "0.0.0" }
+requires:
+  - {name: proc.run, programs: ["git status --short", convert]}
+  - {name: delegate.keys, optional: true, programs: [git]}
+root:
+  - text: tool
+)");
+  const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
+root:
+  - load: tool.ari
+    as: tool
+    grants: [{proc.run: [git, "convert {path} -resize {int}x{int} {path}"]}]
+  - load: tool.ari
+    as: ungranted
+    grants: []
+)");
+  cvc::app app;
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::map<std::string, const Widget *> mounts;
+  for (const Widget &w : r.root.children)
+    if (!w.scope.empty())
+      mounts[w.scope] = &w;
+  ASSERT_TRUE(mounts.count("includes.tool"));
+  const Widget &tool = *mounts.at("includes.tool");
+  ASSERT_TRUE(tool.grants);
+  EXPECT_TRUE(tool.grants->holds("proc.run"));
+  EXPECT_EQ(tool.grants->proc_programs,
+            (std::vector<std::string>{"git status --short",
+                                      "convert {path} -resize {int}x{int} {path}"}));
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(r.warnings.begin(), r.warnings.end(),
+                       [&](const std::string &w) { return w.find(needle) != std::string::npos; });
+  };
+  EXPECT_TRUE(warned("'delegate.keys' takes no programs:"));
+  ASSERT_TRUE(mounts.count("includes.ungranted"));
+  const Widget &ungranted = *mounts.at("includes.ungranted");
+  ASSERT_TRUE(ungranted.grants);
+  EXPECT_FALSE(ungranted.grants->holds("proc.run"));
+  EXPECT_EQ(ungranted.grants->refused,
+            (std::vector<std::string>{"proc.run git status --short", "proc.run convert"}))
+      << "required, and not granted: the Runtime refuses the mount, naming them";
+  fs::remove_all(dir);
+}
 
 TEST(AriadneGrantsLoader, ALoadsGrantsAreWhatItsFragmentHolds) {
   const TempPath dir("ariadne_grants_loader");

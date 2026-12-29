@@ -21,6 +21,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
 #include <cvc/ariadne/conference/room_write_gate.h> // may_write: a client program's writes
 #include <cvc/ariadne/loader.h>                     // load_file, register_ari_block, LoadResult
+#include <cvc/ariadne/proc_host.h>                  // is_proc_verb: a client never runs a program
 #include <cvc/ariadne/script_engine.h>              // a client guest's engine and its work
 #include <cvc/ariadne/server_document.h>
 #include <cvc/ariadne/value.h>
@@ -444,6 +445,9 @@ void ServerDocument::start_client(
     p.allow.emplace_back(name);
   for (const ClientWriter &w : kClientWriters)
     p.allow.emplace_back(w.name);
+  // ARIADNE_STDIO.md 5.10 (IO-9a, IO-P3): a client's program never runs an OS program, whatever
+  // the lists above come to hold; the document's own proc-run is not a client's.
+  std::erase_if(p.allow, [](const std::string &name) { return is_proc_verb(name); });
   p.extend = [gate, pid, scope, args = std::move(args), result,
               bind = std::move(bind)](const se::environment_ptr &env, se::intrinsics_context &) {
     env->set("args", args.is_nil() ? se::make_list() : args);

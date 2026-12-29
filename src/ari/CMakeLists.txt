@@ -278,7 +278,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # below, and the HLS demo, whose tests need its scene (arigl_test_command_test runs them).
   ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                          EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
-                                 tests/sandbox_media.ari
+                                 tests/sandbox_media.ari tests/proc_run.ari
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
@@ -394,6 +394,29 @@ endif()
 # The network flags end to end (ari_net_test.cpp): the built ari, run as a launcher would, against
 # localhost servers (ari_run.h runs it). In-tree only, beside the GTest of the libcvc build, and not in a browser build.
 if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  # proc-run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a; tests/proc_run.ari): the outermost
+  # document runs proc_echo (src/cvc/tests) under --proc-allow lines, and with no --proc-* flag
+  # has no proc-run. proc_echo is the test build's, hence here. Two --proc-env values are outside
+  # Windows' ANSI code page (1252 on CI): 'café 日本' reads 'caf\xe9 ??' in a narrow argv and
+  # 'Łęczyca' plain 'Leczyca', and each must arrive as given.
+  set(_echo "$<TARGET_FILE:proc_echo>")
+  add_test(NAME ari_proc_run
+           COMMAND ari test --set "proc_echo=${_echo}"
+                   --proc-allow "${_echo} print {word}" --proc-allow "${_echo} echo"
+                   --proc-allow "${_echo} exit {int}" --proc-allow "${_echo} sleep {int}"
+                   --proc-allow "${_echo} env {word}" --proc-env CVC_PROC_RUN_TEST=yes
+                   --proc-env "CVC_PROC_RUN_TEXT=café 日本" "--proc-env=CVC_PROC_RUN_JOIN=Łęczyca"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_run.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_proc_run_off
+           COMMAND ari test "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_run.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_proc_run ari_proc_run_off PROPERTIES
+                       SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+  # Without a flag `ari test` fails the document, whose tests call proc-run: the load warns.
+  set_tests_properties(ari_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION
+                       "calls \\(proc-run \\.\\.\\.\\), which this host does not provide")
+  ari_document_tests_cover(tests/proc_run.ari BY ari_proc_run ari_proc_run_off)
   add_executable(ari_net_test ari_net_test.cpp)
   target_link_libraries(ari_net_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   # The sign-in tests' document and fake browser (tests/oidc_probe.ari, tests/fake_browser.py).
