@@ -631,6 +631,7 @@ int main(int argc, char **argv) {
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);
+      ca::register_sandbox_codecs(replica->shard->codecs()); // SH17d-10 its data's outputs
       replica->shard->set_transport(&transport);
       replica->shard->attach();
       transport.register_shard(replica->shard.get());
