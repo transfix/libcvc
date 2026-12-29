@@ -7156,7 +7156,7 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
       media::ImageView v;
       const std::string shown = media_picture(rq, v);
       write_media_status(sp.image_status, v);
-      if (v.status == media::Status::Ready) {
+      if (v.status == media::LoadStatus::Ready) {
         o.image = shown;
         o.image_scale = rq.scale;
       }

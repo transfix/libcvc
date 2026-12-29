@@ -1884,7 +1884,7 @@ TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
   o.pad_x = 16.0f; // 2 cells
   o.pad_y = 0.0f;
   FtxuiBackend::Options opts;
-  opts.palette = FtxuiBackend::Options::Palette::TrueColor;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
   Term t(group({window("Edge", {c})}), opts);
   t.key("Tab");
   t.draw();
@@ -1935,7 +1935,7 @@ TEST(AriadneFtxui, AStyledTooltipsPictureIsHalfBlocksAboveTheText) {
   cvc::image img(32, 32, cvc::image::pixel_format::RGB, cvc::image::data_type::u8, px.data());
   FtxuiBackend::Options opts;
   opts.image_color = FtxuiBackend::Options::ImageColor::Color;
-  opts.palette = FtxuiBackend::Options::Palette::TrueColor;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
   Widget c = checkbox("Pic", "pic");
   c.tooltip = "A caption.";
   c.tooltip_spec.image_src = "photo";
