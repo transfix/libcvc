@@ -62,6 +62,7 @@ struct CanvasBackend : Backend {
   bool use_default = false;
   std::string press_line;
   std::string open_menu, pick_item; // a context menu opened this frame, and the item it picks
+  float bold_em = 0.6f;             // a bold character's width: another font's may differ alone
 
   Capabilities capabilities() const override { return {}; }
   bool begin_main_menu_bar() override { return true; }
@@ -105,6 +106,13 @@ struct CanvasBackend : Backend {
   IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
   StringEdit input_text(const char *, const char *, const std::string &, bool) override {
     return {};
+  }
+  std::array<float, 2> measure_styled_text(const std::string &t, float size_px,
+                                           unsigned style) const override {
+    std::array<float, 2> m = measure_text(t, size_px);
+    if (style & text_style::bold)
+      m[0] = bold_em * size_px * static_cast<float>(t.size());
+    return m;
   }
   void set_tooltip(const char *t) override { tips.emplace_back(t ? t : ""); }
   CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
@@ -215,6 +223,26 @@ CanvasEvent click(float x, float y) {
 }
 
 // ── 1. reading the list ─────────────────────────────────────────────────────────────────────────
+
+// The backend's font can change under a kept canvas (a `font:` around it, a theme): the texts are
+// laid out again, from the shapes as read, even where only one style of it measures another width.
+TEST(AriadneCanvas, ANewFontLaysTheTextsOutAgain) {
+  Doc d(plan());
+  put(d.app, "doc.plan.shapes.t.kind", "text");
+  put(d.app, "doc.plan.shapes.t.x", "10");
+  put(d.app, "doc.plan.shapes.t.y", "10");
+  put(d.app, "doc.plan.shapes.t.runs.0.text", "bold");
+  put(d.app, "doc.plan.shapes.t.runs.0.style", "bold");
+  put(d.app, "doc.plan.shapes.t.runs.1.text", " and plain");
+  const Seen first = d.frame();
+  EXPECT_EQ(first.prims, 1u);
+  EXPECT_EQ(d.frame().revision, first.revision);
+  d.be.bold_em = 0.7f;
+  const Seen other = d.frame();
+  EXPECT_NE(other.revision, first.revision) << "the plain run starts where the wider bold ends";
+  EXPECT_EQ(other.shapes_read, first.shapes_read) << "nothing read again";
+  EXPECT_EQ(d.frame().revision, other.revision);
+}
 
 // The list is read once; a frame with no write reads nothing; a write to one shape reads that shape
 // alone; adding or deleting a shape reads the names again and only the new shape.

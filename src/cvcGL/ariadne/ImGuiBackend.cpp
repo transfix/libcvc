@@ -2714,7 +2714,7 @@ void ImGuiBackend::end_disabled() {
 #endif
 }
 
-ImFont *ImGuiBackend::family_face(const std::string &family, unsigned style) {
+ImFont *ImGuiBackend::family_face(const std::string &family, unsigned style) const {
 #ifdef CVC_ENABLE_IMGUI
   ImGuiIO &io = ImGui::GetIO();
   if (family == "ui" || family.empty()) {
@@ -2743,6 +2743,23 @@ ImFont *ImGuiBackend::family_face(const std::string &family, unsigned style) {
 #endif
 }
 
+// The font's faces where it is its family's regular face (the UI font, or a `font:` scope's
+// family); a face a widget pushed for its weight or style has none here.
+void ImGuiBackend::text_faces(ImFont *own[4], ImFont *mono[4]) const {
+  for (unsigned st = 0; st < 4; ++st)
+    own[st] = mono[st] = nullptr;
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  own[0] = ImGui::GetFont();
+  const std::string family = m_fontScopes.empty() ? "ui" : m_fontScopes.back().family;
+  if (family_face(family, 0) == own[0])
+    for (unsigned st = 1; st < 4; ++st)
+      own[st] = family_face(family, st);
+  for (unsigned st = 0; st < 4; ++st)
+    mono[st] = ImGuiOverlay::monoFont(io, st);
+#endif
+}
+
 // ARIADNE_SPEC.md 10.2: the scope's family and style are the widget's where it sets them, else the
 // surrounding scope's. Its face is the family's own for that style, else the nearest it has (bold
 // for bold italic, then upright), else its regular face: a widget is not synthesized, as a rich
@@ -2752,7 +2769,7 @@ void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
   constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
   FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
   s.pushed = false;
-  if (!f.family.empty())
+  if (!f.family.empty() && family_face(f.family, 0)) // else the surrounding family, with its faces
     s.family = f.family;
   if (f.weight != 0)
     s.style = (s.style & ~kBold) | (f.weight >= 600 ? kBold : 0u);
@@ -3134,23 +3151,15 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   if (o.max_width > 0.0f)
     width = std::min(width, ui_px(o.max_width));
   width = std::max(width, fs); // a line holds at least a glyph or two
-  // Each style's face: the font's own file for it, else the nearest, what is left synthesized. The
-  // font's faces where it is its family's regular face (the UI font, or a `font:` scope's family);
-  // a face a widget pushed for its weight or style has none here. Code's: the monospace font's.
+  // Each style's face: the font's own file for it, else the nearest, what is left synthesized.
+  // Code's: the monospace font's.
   struct Face {
     ImFont *font;
     bool bold, italic; // drawn as the face's synthesized
   };
-  ImGuiIO &io = ImGui::GetIO();
   constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
-  ImFont *own[4] = {font, nullptr, nullptr, nullptr}; // by bold | italic
-  const std::string family = m_fontScopes.empty() ? "ui" : m_fontScopes.back().family;
-  if (family_face(family, 0) == font)
-    for (unsigned st = 1; st < 4; ++st)
-      own[st] = family_face(family, st);
-  ImFont *mono[4] = {nullptr, nullptr, nullptr, nullptr};
-  for (unsigned st = 0; st < 4; ++st)
-    mono[st] = ImGuiOverlay::monoFont(io, st);
+  ImFont *own[4], *mono[4]; // by bold | italic
+  text_faces(own, mono);
   const auto face_of = [&](unsigned style) {
     const unsigned st = style & (kBold | kItalic);
     ImFont *const *faces = (style & ariadne::text_style::code) && mono[0] ? mono : own;

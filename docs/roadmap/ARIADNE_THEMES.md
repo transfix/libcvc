@@ -280,7 +280,9 @@ only the frame's line style (3.8) means anything there.
 | `indent` | 0 to 48 | `IndentSpacing` |
 | `scrollbar` | 6 to 32 | `ScrollbarSize` |
 
-A metric a theme leaves out keeps ImGui's default, which is today's value.
+A metric a theme leaves out keeps ImGui's default, which is today's value. `chart:` and `plot:`,
+drawn as canvases (ARIADNE_CANVAS.md, CV8a), take `control_rounding`, and a `plot:` also
+`control_border`; their insides keep fixed spacing and padding.
 
 ### 3.5 Fonts
 
@@ -1204,4 +1206,4 @@ rows are coloured, from `ansi`. tvision's column names groups of its application
 | `info`, `success`, `warning`, `error` | the tray badge's tones, status dots | the tray's tones, the failure notice | the tray badge | `--bad` from `error` |
 | `code` | code runs' background | code runs (greys 23 and 37 today) | code runs | |
 | `scrim` | `ModalWindowDimBg`, `NavWindowingDimBg`, the backdrops behind pictures | | | |
-| `c0` to `c7` | the chart's slots, `PlotLines*` from `c0` | the chart's text form | | |
+| `c0` to `c7` | the chart's slots, `PlotLines*` (a plot's line) from `c0` | the chart's text form | | |

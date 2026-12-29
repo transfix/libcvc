@@ -911,9 +911,10 @@ nearest sampler through Dear ImGui 1.92.9's standard draw callbacks
 (`ImGuiPlatformIO::DrawCallback_SetSamplerNearest` and `..._SetSamplerLinear`, which
 `imgui_impl_opengl3` answers with sampler objects on GL 3.3 and WebGL2), only when it changes, and
 asks for the linear one again before anything else and at the canvas's end. A text is drawn upright
-from its anchor, piece by piece in its faces (the UI font's own bold and italic where it has them,
-else drawn as `rich_text` draws them: bold twice, italic slanted, code on a tinted box, a link
-underlined), then its vertices are turned about the anchor; ImGui culls glyphs by the draw list's
+from its anchor, piece by piece in the faces `rich_text` draws them in (`text_faces`: the font's own
+bold and italic where it has them, a `font:` family's included, else bold twice and italic slanted;
+code in the monospace font, on a tinted box; a link underlined), then its vertices are turned about
+the anchor; ImGui culls glyphs by the draw list's
 clip rect, so while a turned text is laid out that rect is opened wide (the commands keep the box's
 clip, and a command ImGui starts meanwhile gets it back). A paragraph is laid out with the same
 measure it is drawn with: `Backend::measure_styled_text` (new, by default `measure_text`) is
@@ -1244,26 +1245,30 @@ unchanged; its ImGui goldens are regenerated, before and after shown in the PR; 
 becomes the picture, its text form stays. CV8a supersedes CV7's first item.
 
 *As built, CV8a (2026-12-25).* `chart_draw.cpp` holds `Backend::chart` and `Backend::plot_lines`.
-Each lays its widget out in px for the box the backend gives it and builds it with
-`build_canvas`, then calls `Backend::canvas`. The backend asks for the prims through
-`CanvasSpec::prims_for` once it knows the box and the pointer, so hovering draws in the same
-frame. Two fields make a fixed widget's box: `line_width` (the line's width, as a slider's) and
-`label_beside` (ImGui puts the label after it, as a plot always had it). `text_form` is the
-widget's text form, which `Backend::canvas`'s default prints (a terminal without colour, a backend
-with no canvas): the text chart and sparkline exactly as before. The colours come from
-`Backend::ui_rgba` (ImGui: its style's, and the look's `c0` to `c7` for the series; a terminal:
-its own text and greys), so a theme colours a chart and a series' own colour still wins, the
-rounding from
-`control_rounding`. A chart's drawing is kept until its data, box, look or shown series change;
-the pointer's crosshair and readout are added on top. A top legend is a canvas of its own above
-the chart's, and a click on it hides the series in the same frame. `chart_imgui.cpp`,
-`ImGuiBackend::chart`, `ImGuiBackend::plot_lines` and `m_chartHidden` are gone. The two backend
-calls stay virtual, as seams for tests, and no backend overrides them. The hidden series live on
-the Runtime (never swept, so a closed window's chart keeps them). A curve keeps at most four
-points a px column, a band's edges the same, and a points series the dots that do not overlap, so
-a dense series stays within the builder's caps. A terminal keeps a stroke wider than a hairline at
-its share of the raster. The three FTXUI text-chart tests now ask for Mono;
-their expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
+Each lays its widget out in px for the box the backend gives it and builds it with `build_canvas`,
+then calls `Backend::canvas`. The backend asks for the prims through `CanvasSpec::prims_for` once it
+knows the box and the pointer, so hovering draws in the same frame. Two fields make a fixed widget's
+box: `line_width` (the line's width, as a slider's) and `label_beside` (ImGui puts the label after
+it, as a plot always had it). `text_form` is the widget's text form, which `Backend::canvas`'s
+default prints (a terminal without colour, a backend with no canvas): the text chart and sparkline
+exactly as before. The colours come from `Backend::ui_rgba` (ImGui: its style's, and the look's `c0`
+to `c7` for the series; a terminal: its own text and greys), so a theme colours a chart and a
+series' own colour still wins; a plot's line from `plot_rgba` (ImGui: its style's `PlotLines`, which
+a look sets from `c0` and `default` leaves as it was; a terminal: `c0`); the rounding from
+`control_rounding`. ImGui frames a plot as its other controls (a look's `control_border`) and puts
+its label on their line. A chart's drawing is kept until its data, box, look, font
+(`canvas_text_probe`) or shown series change; the pointer's crosshair and readout are added on top,
+each series in the readout beside its swatch and in the text's colour, since a slot's is chosen for
+a line and reads too faintly as text; a readout the box has no room for is the backend's tooltip
+instead. ImGui's fade of a disabled widget is not applied to these pictures. A top legend is a
+canvas of its own above the chart's, and a click on it hides the series in the same frame.
+`chart_imgui.cpp`, `ImGuiBackend::chart`, `ImGuiBackend::plot_lines` and `m_chartHidden` are gone.
+The two backend calls stay virtual, as seams for tests, and no backend overrides them. The hidden
+series live on the Runtime (never swept, so a closed window's chart keeps them). A curve keeps at
+most four points a px column, a band's edges the same, and a points series the dots that do not
+overlap, so a dense series stays within the builder's caps. A terminal keeps a stroke wider than a
+hairline at its share of the raster. The three FTXUI text-chart tests now ask for Mono; their
+expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
 
 *As built, CV8b (2026-12-25).* `heatmap_draw.cpp` holds `Backend::heatmap`. It lays the heatmap out
 in px where the backend has pixels (the numbers `heatmap_imgui.cpp` used), or on whole terminal
