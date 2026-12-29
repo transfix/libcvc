@@ -42,6 +42,8 @@
 
 #include "heatmap_draw.h"
 
+#include "canvas_emit.h" // canvas_text_probe
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +78,7 @@ struct Look {
   float ts = 13.0f; // the text size (ImGui's line, the font's size)
   bool terminal = false, unicode = true;
   float col = 8.0f, row = 16.0f; // a terminal's column and row, px
+  float probe = 0.0f;            // the font (canvas_text_probe), so a new one lays it out again
 };
 
 CanvasColor color_of(const float v[4]) { return CanvasColor{v[0], v[1], v[2], v[3]}; }
@@ -96,16 +99,17 @@ Look look_of(const Backend &b) {
   lk.unicode = b.unicode_glyphs();
   lk.col = std::max(1.0f, b.measure_text("0", lk.ts)[0]);
   lk.row = std::max(1.0f, 1.2f * lk.ts);
+  lk.probe = canvas_text_probe(b, lk.ts);
   return lk;
 }
 
 // Everything the look adds to a drawing's key.
 std::string look_key(const Look &lk) {
   char buf[192];
-  std::snprintf(buf, sizeof buf, "%u,%u,%u,%d,%.9g,%d,%d,%.9g,%.9g", canvas_pack(lk.text),
+  std::snprintf(buf, sizeof buf, "%u,%u,%u,%d,%.9g,%d,%d,%.9g,%.9g,%.9g", canvas_pack(lk.text),
                 canvas_pack(lk.muted), lk.has_control ? canvas_pack(lk.control) : 0u,
                 lk.has_control ? 1 : 0, lk.ts, lk.terminal ? 1 : 0, lk.unicode ? 1 : 0, lk.col,
-                lk.row);
+                lk.row, lk.probe);
   return buf;
 }
 
