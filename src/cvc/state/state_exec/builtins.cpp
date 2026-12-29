@@ -1,9 +1,11 @@
 #if defined(_WIN32) && !defined(_CRT_RAND_S)
 #define _CRT_RAND_S // rand_s: the CRT's CSPRNG (RtlGenRandom), for random-token
 #endif
+#include "assign_forms.h" // join_state_path
 #include "builtin_class.h"
 #include "closure_body.h"
 #include "number_compare.h"
+#include "special_forms.h" // special_form_of
 
 #include <algorithm>
 #include <array>
@@ -1387,6 +1389,31 @@ value_t builtin_or(std::span<const value_t> args) {
 
 void builtins::register_fn(environment_ptr env, const std::string &name, native_fn fn) {
   env->set(name, value_t{std::move(fn)});
+}
+
+void builtins::mark_path_args(environment_ptr env, const std::string &name, std::uint32_t paths) {
+  const value_t *bound = env->lookup(name);
+  const native_fn *fn = bound ? std::get_if<native_fn>(&bound->v) : nullptr;
+  if (!fn || paths == 0)
+    return;
+  native_fn marked = with_path_args(*fn, paths); // a copy: set() may replace the binding
+  env->set(name, value_t{std::move(marked)});
+}
+
+std::optional<std::string> literal_state_path(const value_t &arg) {
+  if (const auto *s = std::get_if<std::string>(&arg.v))
+    return *s;
+  const auto *form = std::get_if<list_ptr>(&arg.v);
+  if (!form || !*form || (*form)->size() < 2)
+    return std::nullopt;
+  const auto *head = std::get_if<symbol>(&(**form)[0].v);
+  if (!head || detail::special_form_of(head->name) != detail::special_form::ref)
+    return std::nullopt;
+  const std::span<const value_t> segments((*form)->data() + 1, (*form)->size() - 1);
+  for (const value_t &s : segments)
+    if (!std::holds_alternative<std::string>(s.v) && !std::holds_alternative<int64_t>(s.v))
+      return std::nullopt;
+  return detail::join_state_path(segments, "ref");
 }
 
 environment_ptr builtins::make_default_environment() {

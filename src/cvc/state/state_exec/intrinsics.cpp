@@ -2315,32 +2315,36 @@ execute_options detail::restore_options(intrinsics_context *ctx, std::span<const
 // ---------------------------------------------------------------------------
 
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
-  auto reg = [&](const std::string &name, auto fn) {
-    builtins::register_fn(env, name, [ctx, fn](call_args args) { return fn(ctx, args); });
+  // `paths` marks the arguments that are state paths (path_native): @a.b written there is the
+  // path, not a read of the node.
+  auto reg = [&](const std::string &name, auto fn, std::uint32_t paths = 0) {
+    builtins::register_fn(
+        env, name, with_path_args([ctx, fn](call_args args) { return fn(ctx, args); }, paths));
   };
+  constexpr std::uint32_t kPath = 1; // argument 0 is a state path
 
   // State tree
-  reg("state-get", intrinsic_state_get);
-  reg("state-set", intrinsic_state_set);
-  reg("state-children", intrinsic_state_children);
-  reg("state-exists", intrinsic_state_exists);
-  reg("state-child-names", intrinsic_state_child_names);
-  reg("state-info", intrinsic_state_info);
-  reg("state-set-typed", intrinsic_state_set_typed);
-  reg("state-ref", intrinsic_state_ref);
-  reg("state-put", intrinsic_state_put);
-  reg("state-delete", intrinsic_state_delete);
-  reg("state-data-get", intrinsic_state_data_get);
-  reg("state-data-set", intrinsic_state_data_set);
-  reg("state-json", intrinsic_state_json);
-  reg("state-from-json", intrinsic_state_from_json);
-  reg("state-set-tree", intrinsic_state_set_tree);
+  reg("state-get", intrinsic_state_get, kPath);
+  reg("state-set", intrinsic_state_set, kPath);
+  reg("state-children", intrinsic_state_children, kPath);
+  reg("state-exists", intrinsic_state_exists, kPath);
+  reg("state-child-names", intrinsic_state_child_names, kPath);
+  reg("state-info", intrinsic_state_info, kPath);
+  reg("state-set-typed", intrinsic_state_set_typed, kPath);
+  reg("state-ref", intrinsic_state_ref, kPath);
+  reg("state-put", intrinsic_state_put, kPath);
+  reg("state-delete", intrinsic_state_delete, kPath);
+  reg("state-data-get", intrinsic_state_data_get, kPath);
+  reg("state-data-set", intrinsic_state_data_set, kPath);
+  reg("state-json", intrinsic_state_json, kPath);
+  reg("state-from-json", intrinsic_state_from_json, kPath);
+  reg("state-set-tree", intrinsic_state_set_tree, kPath);
   reg("state-root-path", intrinsic_state_root_path);
-  reg("state-watch", intrinsic_state_watch);
+  reg("state-watch", intrinsic_state_watch, kPath);
   reg("state-unwatch", intrinsic_state_unwatch);
-  reg("state-incr", intrinsic_state_incr);
-  reg("state-cas", intrinsic_state_cas);
-  reg("state-swap", intrinsic_state_swap);
+  reg("state-incr", intrinsic_state_incr, kPath);
+  reg("state-cas", intrinsic_state_cas, kPath);
+  reg("state-swap", intrinsic_state_swap, kPath);
 
   // Scheduler
   reg("spawn", intrinsic_spawn);
@@ -2378,19 +2382,19 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("scheduler-stats", intrinsic_scheduler_stats);
 
   // Expiry
-  reg("state-expire", intrinsic_state_expire);
-  reg("state-expire-at", intrinsic_state_expire_at);
-  reg("state-has-expiry", intrinsic_state_has_expiry);
-  reg("state-is-expired", intrinsic_state_is_expired);
-  reg("state-clear-expiry", intrinsic_state_clear_expiry);
-  reg("state-sweep-expired", intrinsic_state_sweep);
+  reg("state-expire", intrinsic_state_expire, kPath);
+  reg("state-expire-at", intrinsic_state_expire_at, kPath);
+  reg("state-has-expiry", intrinsic_state_has_expiry, kPath);
+  reg("state-is-expired", intrinsic_state_is_expired, kPath);
+  reg("state-clear-expiry", intrinsic_state_clear_expiry, kPath);
+  reg("state-sweep-expired", intrinsic_state_sweep, kPath);
 
   // Messaging
-  reg("msg-send", intrinsic_msg_send);
-  reg("msg-recv", intrinsic_msg_recv);
-  reg("msg-pending", intrinsic_msg_pending);
-  reg("msg-close", intrinsic_msg_close); // IO-1
-  reg("msg-stats", intrinsic_msg_stats); // IO-1
+  reg("msg-send", intrinsic_msg_send, kPath);
+  reg("msg-recv", intrinsic_msg_recv, kPath);
+  reg("msg-pending", intrinsic_msg_pending, kPath);
+  reg("msg-close", intrinsic_msg_close, kPath); // IO-1
+  reg("msg-stats", intrinsic_msg_stats, kPath); // IO-1
 
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)

@@ -1133,6 +1133,7 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(true);
             });
+        se::builtins::mark_path_args(env, "data-save", 1); // PATH: @a.b is the path
         se::builtins::register_fn(
             env, "data-save-files",
             [app, text, name, entry, writable,

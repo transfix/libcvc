@@ -499,6 +499,24 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 - With `parse_options::coverage` set, the list `@` makes starts at the `@`.
 - `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
   so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- @n 1)` it is `1`.
+- Where a form or a built-in wants a path, `@x` is that path and nothing is read, so the node
+  need not exist:
+  - the place of `<-`;
+  - `with-lock`'s `KEY`, or an element of a `(list ...)` `KEY`
+    ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1);
+  - an argument a built-in takes as a state path: the first argument of every `state-*` and
+    `msg-*` function (`state-root-path` and `state-unwatch` take none), `lock-query`'s prefix, a
+    job's inputs and its `-start` target, `data-save`'s path, and the data argument of the
+    `mol.*`, `point-classes.*`, `grid-contours.*` and `contours.info` functions that take a path.
+    `(state-get @cfg)` is `(state-get "cfg")`, and `(msg-send @jobs.inbox x)` sends to
+    `jobs.inbox`.
+
+  Written anywhere else, `@x` reads the node. Inside another expression,
+  `(state-get (or @cfg "ui.default"))` reads `cfg` and gets the node its value names. A segment, `(ref "t" @i)`, reads `i`. A function of the
+  program's gets the value, so after `(defun g (p) (state-get p))`, `(g @cfg)` reads `cfg` first.
+  A host marks its own natives' path arguments (`builtins::mark_path_args`,
+  [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). Until 2026-12-27 a built-in got
+  the node's value here too; no script in the repository passed `@x` to one.
 - A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
   script fails when it runs instead of reading another path.
 - Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
