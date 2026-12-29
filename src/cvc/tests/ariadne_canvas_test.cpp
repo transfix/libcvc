@@ -989,7 +989,7 @@ void box(cvc::app &app, const std::string &bind, const std::string &name, int x,
 FtxuiBackend::Options colour() {
   FtxuiBackend::Options o;
   o.image_color = ImageColor::Color;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   return o;
 }
 
