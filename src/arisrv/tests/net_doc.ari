@@ -1,0 +1,9 @@
+# A server document that reaches the network only as the relay's --net-allow says
+# (arisrv_net_allow_doc, arisrv_net_off_doc): with --net-allow https://cvcpkg.org it quits 5 (the
+# network is on, cvcpkg.org is allowed and example.org is not); without it, 6 (the network is off).
+meta: { name: arisrv net allow, min_libcvc: 4.0.23 }
+init: |
+  (quit (if (has? "net")
+            (if (net-allowed? "https://example.org/") 7
+                (if (net-allowed? "https://cvcpkg.org/v1/packages") 5 8))
+            6))

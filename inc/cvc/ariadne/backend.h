@@ -44,6 +44,9 @@ class app;
 class image;
 namespace ariadne {
 
+struct UiLook;        // appearance.h / ui_theme.h: the look a backend draws with
+struct UiLookSupport; // ... and what it does with one
+
 struct BoolEdit {
   bool changed = false;
   bool committed = false;
@@ -201,8 +204,8 @@ struct TfEdit {
 enum class ChartLine { Solid, Dashed, Dotted, Points };
 enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
 // A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
-// shown as a time in UTC or in the local zone. None: plain numbers.
-enum class ChartTime { None, Utc, Local };
+// shown as a time in UTC or in the local zone. Off: plain numbers.
+enum class ChartTime { Off, Utc, Local };
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -225,7 +228,7 @@ struct ChartSpec {
   bool log_y = false;
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
-  ChartTime x_time = ChartTime::None; // x is Unix seconds, ticked and read out as times
+  ChartTime x_time = ChartTime::Off; // x is Unix seconds, ticked and read out as times
   double cursor = 0.0; // the play-head's x, when has_cursor
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
@@ -689,6 +692,14 @@ public:
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
 
+  // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
+  // first frame and then only when the look changes (the theme, the variant, an override, the
+  // system's mode). Default: nothing, so the backend keeps its own look.
+  virtual void apply_ui_look(const UiLook &look);
+  // 5.1 what this backend does with a look, mirrored to ariadne.appearance.honours. Default:
+  // nothing of it.
+  virtual UiLookSupport ui_look_support() const;
+
   // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
   // its content is to be drawn now, closed with end_section(). The default draws a rule and the
   // title and is always open; ImGui draws a collapsing header, open at first.
@@ -1028,6 +1039,12 @@ public:
   // so a text's box (its anchor and its hit test) matches what it draws. By default 0.6 em a
   // character by 1.2 em a line (canvas_measure_default).
   virtual std::array<float, 2> measure_text(const std::string &text, float size_px) const;
+  // The same in a style (text_style bits), for a backend whose bold, italic or code is wider than
+  // its plain text: what a canvas's paragraph is laid out with
+  // (CanvasBuildOptions::measure_styled), so a run's box matches what the backend draws. By default
+  // measure_text, the style ignored.
+  virtual std::array<float, 2> measure_styled_text(const std::string &text, float size_px,
+                                                   unsigned style) const;
   // A canvas's text size when a text gives none, px, and its text colour: the default fill of a
   // closed shape and stroke of an open one with neither (ARIADNE_CANVAS.md 3.2).
   virtual float canvas_text_size() const { return 13.0f; }

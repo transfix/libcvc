@@ -359,6 +359,10 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/cvc/physics inc/cvc/physics \
                    src/cvc/tests/physics_replay.cpp src/cvc/tests/data/physics_replay_trace.json \
                    src/cvc/tests/plant_gate.cpp src/cvc/tests/data/plant_gate_trace.json \
+                   inc/cvc/ariadne/arena.h src/cvc/ariadne/arena_internal.h \
+                   src/cvc/ariadne/arena_step.cpp src/cvc/ariadne/arena_levels.cpp \
+                   src/cvc/ariadne/arena_codec.cpp inc/cvc/lsys/rng.h \
+                   src/cvc/tests/arena_gate_test.cpp src/cvc/tests/data/arena_gate_trace.json \
                    src/cvc/ariadne/vehicle_kinematics.cpp src/cvc/ariadne/vehicle_dynamics.cpp \
                    inc/cvc/ariadne/vehicle_kinematics.h inc/cvc/ariadne/vehicle_dynamics.h \
                    inc/cvc/ariadne/vehicle_drive.h inc/cvc/nav/detail src/cvc/algo inc/cvc/algo \
@@ -417,7 +421,8 @@ jobs:
             | tee configure.log
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the $FLAVOR configure did not find Jolt"; exit 1; }
-          cmake --build build-wasm --target physics_replay_test plant_gate_test -j"$(nproc)"
+          cmake --build build-wasm --target physics_replay_test plant_gate_test arena_gate_test \
+            -j"$(nproc)"
 
       - name: Replay the native trace under node
         if: steps.paths.outputs.run == 'true'
@@ -438,6 +443,16 @@ jobs:
         run: |
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" build-wasm/bin/plant_gate_test.js src/cvc/tests/data/plant_gate_trace.json
+
+      - name: The Tierwall arena kernel against its gate under node
+        if: steps.paths.outputs.run == 'true'
+        # ARIADNE_CANVAS_CV10.md 7.8 (BK1): every step's hash at 60, 120 and 240 Hz against the
+        # native trace (its chain every 120 ticks), and copies decoded mid-run; the [arena-gate]
+        # lines say what ran, and the first window that differs lists its step hashes.
+        timeout-minutes: 10
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" build-wasm/bin/arena_gate_test.js src/cvc/tests/data/arena_gate_trace.json
 
   # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
   #
@@ -1838,15 +1853,18 @@ jobs:
   # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
   # and (save-url) must download the file (arigl_web_save.mjs); still pictures must be decoded by
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
-  # (arigl_web_pictures.mjs). Two mounted applications with
+  # (arigl_web_pictures.mjs); a canvas must draw its shapes in WebGL2 and a click on one name it,
+  # 2000 sprites' frame time is printed, and ari's page must show the canvas
+  # (arigl_web_canvas.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
   # against the catalog's arisrv. Two relay: documents must send the page's mic and camera on
   # their link, and the voice be heard with either tab hidden (arigl_web_links.mjs, CR2c).
   # xterm.js for ari's page comes from the prefix's xterm-js packages when installed, else the
   # pinned npm download. Only when the pages, their document loader, the clipboard, the overlay's
   # keys, the recipe, how a viewport widget's view draws (it draws into a WebGL2 framebuffer of its
-  # own: the orthoslicer's and volume_grid's slice views), the media on a link or this file
-  # changed: it builds libcvc and cvcGL for wasm.
+  # own: the orthoslicer's and volume_grid's slice views), the canvas (its core and ImGui's drawing
+  # of it, with the split of a frame's draw lists past 16-bit indices), the media on a link or this
+  # file changed: it builds libcvc and cvcGL for wasm.
   arigl-web:
     name: arigl-web shell + ari page (wasm, headless Chrome)
     runs-on: ubuntu-24.04
@@ -1896,7 +1914,10 @@ jobs:
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
-                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvc/ariadne/components/shell.ari \
+                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvcGL/ariadne/canvas_imgui.cpp \
+                   inc/cvc/core/text.h src/cvcGL/ImGuiVtxSplit.cpp \
+                   inc/cvc/gl/ImGuiVtxSplit.h inc/cvc/ariadne/canvas.h src/cvc/ariadne/canvas.cpp \
+                   src/cvc/ariadne/canvas_emit.cpp src/cvc/ariadne/components/shell.ari \
                    examples/ariadne/documents/apps/counter.ari \
                    examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
@@ -2013,6 +2034,14 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
+
+      - name: A canvas drawn, picked and timed in headless Chrome, and in ari's page
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_canvas.mjs --web stage-arigl-web/share/arigl-web \
+            --docset src/cvc/tests/data/ariadne_docset --chrome "$chrome"
 
       # Media on a relay: link in the page (ARIADNE_CALLS.md §3.2, CR2c): two relay: documents send
       # the browser's fake mic and camera with link: "relay" through the catalog's arisrv, and the
@@ -3243,7 +3272,16 @@ jobs:
   # state_exec_channel_flow_test to every leg; its router cases are in state_exec_router_test.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    # A pull request from a branch of this repository runs these lanes on its self-hosted sanitizer
+    # runners (label libcvc-noble: two incus containers on prettyhatemachine, Ubuntu 24.04 with
+    # gcc 13 and clang 18, 8 CPUs and 32 GiB each, below the host's own work in CPU priority) while
+    # the repository variable LIBCVC_SELF_HOSTED, a comma-separated list of lane families with no
+    # spaces, names `sanitizers`. On the account's hosted runners they queued 10-15 hours
+    # (2026-12-20: the hosted pool ran its 40 jobs all day). Pushes (master, ci/full/**, tags) and
+    # pull requests from forks keep ubuntu-24.04; a fork's workflows also wait for approval (all
+    # external contributors). Emptying the variable puts the lanes back on hosted runners without
+    # a commit. The job's name, the check branch protection requires, is the same on both.
+    runs-on: ${{ (contains(format(',{0},', vars.LIBCVC_SELF_HOSTED), ',sanitizers,') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux", "X64", "libcvc-noble"]') || 'ubuntu-24.04' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -4083,15 +4121,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The dependency prefix: fetch-cvcpkg's default, $HOME/libcvc-deps, on a hosted runner, which
+      # starts each job with an empty home; $RUNNER_TEMP's on a self-hosted one, whose home outlives
+      # the job (the runner empties $RUNNER_TEMP before each), so no job builds against what an
+      # earlier one installed.
       - name: Fetch cvcpkg
         id: libcvc-deps
         uses: ./.github/actions/fetch-cvcpkg
         with:
           build_type: Release
           link: shared
+          prefix: ${{ runner.environment == 'self-hosted' && format('{0}/libcvc-deps', runner.temp) || '' }}
 
       - name: Install build tools (cvcpkg)
         uses: ./.github/actions/cvcpkg-build-tools
+        with:
+          tools: ${{ runner.environment == 'self-hosted' && 'cmake ninja pkg-config ccache' || 'cmake ninja pkg-config' }}
+
+      # A self-hosted runner keeps a compiler cache between jobs, in the directory its environment
+      # names in LIBCVC_CCACHE_DIR (/ccache, a volume both sanitizer runners mount). A hosted runner
+      # has none and builds without one, as before. The build took 37-56 of these lanes' 49-107
+      # minutes on hosted runners (2026-12-20). Each lane's flags differ, so the three share the
+      # directory but not entries. Both runners build in the same paths (the checkout, and
+      # $RUNNER_TEMP's dependency prefixes), so each hits what the other compiled.
+      #   No CCACHE_BASEDIR: ccache would rewrite the absolute paths under it to relative ones,
+      #     __FILE__ among them, and the tests that find their data beside their source
+      #     (path(__FILE__).parent_path(), e.g. LocksModel.PythonTraces) would look for it relative
+      #     to the repository root that run.sh runs them from.
+      #   CCACHE_COMPILERCHECK=content: the compiler's contents, not its mtime, so a reinstalled
+      #     gcc or clang of the same build keeps the cache.
+      #   CCACHE_STATSLOG: this job's hits and misses alone (the directory's own counters are
+      #     every job's), shown after the build.
+      - name: Set up the compiler cache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${LIBCVC_CCACHE_DIR:-}" ]; then
+            echo "This runner names no LIBCVC_CCACHE_DIR: building without a compiler cache."
+            exit 0
+          fi
+          {
+            echo "CCACHE_DIR=$LIBCVC_CCACHE_DIR"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=${LIBCVC_CCACHE_MAXSIZE:-50G}"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/ccache-stats.log"
+            echo "SAN_CCACHE=1"
+          } >> "$GITHUB_ENV"
+          ccache --version | sed -n 1p
 
       # Its own prefix, as in pycvc-linux: the interpreter bundle's zlib, openssl and friends must
       # not shadow the deps bundle's.
@@ -4105,9 +4183,32 @@ jobs:
           echo "PY_PREFIX=$py_prefix" >> "$GITHUB_ENV"
 
       # ubuntu-24.04's kernel randomizes mmap with 32 bits, more than gcc 13's sanitizer runtimes
-      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping").
+      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping"). A hosted runner
+      # narrows it to 28 bits for its whole VM. A self-hosted runner is a container, which can't
+      # set the host kernel's sysctl, and the host keeps its own: there, whatever runs a sanitized
+      # program (the TSan check, the build, the suites) runs under `setarch -R`, with randomization
+      # off for those processes alone.
+      # It runs them on every CPU of its container too (taskset). A self-hosted runner's process can
+      # hold an affinity mask narrower than the container's CPUs, and its jobs inherit it: 3 CPUs
+      # of 8 on 2026-12-27, where exec_pool_test skipped a case these lanes require (three workers
+      # beside the caller: 4 CPUs). Naming every CPU replaces that mask; the kernel keeps to the
+      # container's. SAN_RUN is the whole prefix, empty on a hosted runner.
       - name: Narrow mmap randomization for the sanitizer runtimes
-        run: sudo sysctl vm.mmap_rnd_bits=28
+        shell: bash
+        run: |
+          if [ "${{ runner.environment }}" = self-hosted ]; then
+            run="taskset -c 0-1023 setarch $(uname -m) -R"
+            mask() { "$@" sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status; }
+            echo "The runner's CPUs: $(mask). The lane's: $(mask $run)."
+            cpus=$($run nproc)
+            if [ "$cpus" -lt 4 ]; then
+              echo "::error::this runner gives the lane $cpus CPU(s); its suites need 4"
+              exit 1
+            fi
+            echo "SAN_RUN=$run" >> "$GITHUB_ENV"
+          else
+            sudo sysctl vm.mmap_rnd_bits=28
+          fi
 
       # clang-tsan: the runner's clang must link -fsanitize=thread. Its runtime ships in
       # libclang-rt-<major>-dev, installed for that clang if the image lacks it.
@@ -4124,7 +4225,7 @@ jobs:
             sudo apt-get install -y "libclang-rt-$major-dev"
             clang -fsanitize=thread "$RUNNER_TEMP/tsan_check.c" -o "$RUNNER_TEMP/tsan_check"
           fi
-          "$RUNNER_TEMP/tsan_check"
+          ${SAN_RUN:-} "$RUNNER_TEMP/tsan_check"
           # The leg's --gcc-install-dir must name an installed gcc 13 (its libstdc++).
           test -d /usr/lib/gcc/x86_64-linux-gnu/13 ||
             { echo "::error::/usr/lib/gcc/x86_64-linux-gnu/13 is missing"; exit 1; }
@@ -4146,6 +4247,9 @@ jobs:
           compilers=()
           if [ -n "${{ matrix.cc }}" ]; then
             compilers=(-DCMAKE_C_COMPILER="${{ matrix.cc }}" -DCMAKE_CXX_COMPILER="${{ matrix.cxx }}")
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            compilers+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
           fi
           cmake -B build -G Ninja "${compilers[@]}" \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -4170,7 +4274,19 @@ jobs:
           SAN_CXX_TESTS: ${{ matrix.cxx_tests || env.SAN_CXX_TESTS }}
         # -k 0: build on past a failing object, so one run lists every error (a new compiler leg
         # such as clang-tsan otherwise shows them one push at a time).
-        run: cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+        run: ${SAN_RUN:-} cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+
+      - name: Compiler cache statistics (self-hosted)
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          # Reports only: an older ccache without --show-log-stats does not fail the lane.
+          if [ -n "${SAN_CCACHE:-}" ] && [ -f "${CCACHE_STATSLOG:-}" ]; then
+            ccache --show-log-stats -v || true
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            ccache --show-stats || true
+          fi
 
       - name: Run the suites under ${{ matrix.name }}
         shell: bash
@@ -4192,7 +4308,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3C }}
             ${{ env.SAN_REQUIRED_S2C }}
             ${{ env.SAN_REQUIRED_NET }}
-        run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
+        run: ${SAN_RUN:-} bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
       - name: Upload the sanitizer logs
         if: always()

@@ -974,8 +974,8 @@ TEST_F(ScriptEngineTest, ASlicedCallsCallsAndAwaitsAreTheProgramsOwn) {
 
 // ARIADNE_STDIO.md 5.10: a sliced call's calls run in the calling program's own process, so there a
 // guest may not spawn by any spawn verb (the child would get that process's verbs; IO-2's
-// spawn-opts and spawn-isolated-opts included), nor fork (the child would be a copy of that
-// process, going on with the program's code), nor run a program.
+// spawn-opts and spawn-isolated-opts included, and restore), nor fork (the child would be a copy of
+// that process, going on with the program's code), nor run a program.
 TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
   cvc::app app;
   AppRuntime art(app, "ui.se");
@@ -1019,6 +1019,12 @@ TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
         s.call("spawn-isolated-opts", {se::make_dict(), child});
         break;
       }
+      case 6: { // refused by name, before what it was given is looked at
+        const se::value_t snap[] = {se::make_bytes("a snapshot")};
+        EXPECT_FALSE(s.call_now("restore", snap)) << "call_now neither";
+        s.call("restore", {se::make_bytes("a snapshot")});
+        break;
+      }
       default:
         s.finish(se::value_t(std::string("done")));
       }
@@ -1036,7 +1042,7 @@ TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
   EXPECT_EQ(how, "");
   EXPECT_EQ(val(app, "ui.se.r"), "done");
   EXPECT_EQ(after, 1) << "no fork child went on with the program";
-  ASSERT_EQ(got.size(), 6u);
+  ASSERT_EQ(got.size(), 7u);
   for (const std::string &g : got) {
     EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
     EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;

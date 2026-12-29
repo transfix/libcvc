@@ -708,6 +708,13 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
                           {"skin", std::move(skin)}});
   });
   register_dock_intrinsics(env, ictx, app);
+  // A molecule, its points or a run's results may be a state path: @a.b is the path
+  // (path_native).
+  for (const char *name :
+       {"mol.info", "mol.dock-results", "mol.dock-poses", "mol.dock-pose", "mol.apply-pose"})
+    se::builtins::mark_path_args(env, name, 1);
+  se::builtins::mark_path_args(env, "mol.pose-rmsd", 3);
+  se::builtins::mark_path_args(env, "mol.f2d", 3);
 }
 
 void install_molecule_intrinsics(cvc::app &app) {

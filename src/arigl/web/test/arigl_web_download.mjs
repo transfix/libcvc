@@ -69,6 +69,14 @@ const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src
 // (the first request breaks off at a third, the rest are whole), 'always' (every request breaks
 // off at a third) or 404. Each request is counted, with whether it asked past the cache (Chrome's
 // cache: 'reload' sends Pragma: no-cache).
+//
+// A request that breaks off sends its third, waits BREAK_AFTER, then closes the connection. Chrome
+// drops the bytes a page has not read yet once it sees the connection fail, so a close that comes
+// with the bytes leaves the page with none of them whenever its main thread is busy for a moment
+// as they arrive (a loaded machine): the page then says the file broke off, with no size. On a
+// real network a page reads the bytes as they come, well before the connection drops; the wait
+// gives it that time. A FIN instead of the close does not help: the bytes are lost in Chrome.
+const BREAK_AFTER = 1000; // ms
 let mode = {};
 let hits = {};
 function serveBlob(name, body, req, res) {
@@ -88,7 +96,8 @@ function serveBlob(name, body, req, res) {
     res.end(body);
     return;
   }
-  res.write(body.subarray(0, body.length / 3), () => res.socket.destroy());
+  res.write(body.subarray(0, body.length / 3),
+            () => setTimeout(() => res.socket.destroy(), BREAK_AFTER));
 }
 
 const server = http.createServer((req, res) => {
