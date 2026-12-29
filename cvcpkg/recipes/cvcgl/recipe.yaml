@@ -144,6 +144,7 @@ depends:
     # which keeps the LGPL's terms. No wasm build exists or is wanted: the pages play through the
     # browser's own <video> / <audio>.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
     # Liberation Sans and Mono (noarch, share/fonts/truetype/liberation): the UI font where the
     # system has none and the monospace font after the system's (src/cvcGL/fonts/README.md). The
@@ -163,6 +164,7 @@ depends:
     - name: sdl3
     # cvcMedia's FFmpeg libraries (private, shared): loaded at run time.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
     # The overlay's UI and monospace fonts, found beside cvcGL in the same prefix.
     - name: liberation-fonts

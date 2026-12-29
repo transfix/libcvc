@@ -83,6 +83,7 @@ depends:
     # FFmpeg's LGPL build, cvcMedia's decoders (linked shared), as in cvcgl. No
     # wasm build exists or is wanted.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows]
     # Liberation Sans and Mono (noarch), the overlay's UI and monospace fonts, as
     # in cvcgl.
@@ -98,6 +99,7 @@ depends:
     - name: sdl3
     # cvcMedia's FFmpeg libraries (private, shared): loaded at run time.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows]
     # The overlay's UI and monospace fonts, found beside cvcGL in the same prefix.
     - name: liberation-fonts

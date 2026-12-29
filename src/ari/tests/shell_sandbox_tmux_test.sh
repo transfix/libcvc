@@ -3,8 +3,9 @@
 #
 # The Ariadne shell (cvc://components/shell.ari) on a real terminal, with a sandboxed application
 # in a process of its own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.12, SH17c): `ari run --backend
-# BACKEND` in a 160x40 tmux pane, its "Run sandboxed documents in their own process" setting on,
-# and a document from a file (not a catalog's, so it runs as file:<dir>) opened as an entry.
+# BACKEND` in a 160x40 tmux pane, its "Run each in a process of its own" setting at Always (1,
+# whatever the platform confines), and a document from a file (not a catalog's, so it runs as
+# file:<dir>) opened as an entry.
 #   1. The application works: its window draws, with what its on_tick:, run in its process, wrote;
 #      and (SH17d-4b) `ari` shows a picture: its image:, decoded in its process, is on the screen in
 #      half-block cells.
