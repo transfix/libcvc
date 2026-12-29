@@ -35,6 +35,7 @@
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 the runtime layer of document coverage
 #include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
+#include <cvc/ariadne/frame_rate.h> // ARIADNE_SHELL.md 4.14 the main view's frame rate
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
 #include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
@@ -4377,6 +4378,11 @@ struct Runtime::Impl {
   UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
   void mirror_appearance(const std::string &leaf, const std::string &text);
   std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
+  // 4.14 the main view's frame rate (the main window's fps leaf): measured on the frame clock
+  // every frame, drawn and mirrored to ariadne.main_window.fps while the leaf is on.
+  FrameRateMeter frame_rate_;
+  std::string frame_rate_written_; // the value last mirrored, "" while off
+  void emit_frame_rate();
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
   // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
@@ -6093,6 +6099,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   };
   if (dis)
     b.begin_disabled();
+  if (w.font.any()) // ARIADNE_SPEC.md 10.2 its font, over its subtree; closed in emit_node_tail
+    b.begin_font(w.font);
   const char *label = w.label.c_str();
   bool inner_click = false; // a group: something inside it took this walk's click
   switch (w.kind) {
@@ -7167,6 +7175,8 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
     if (!tip.empty())
       b.set_tooltip(tip.c_str());
   }
+  if (w.font.any())
+    b.end_font();
   if (dis)
     b.end_disabled();
 }
@@ -8464,6 +8474,7 @@ void Runtime::Impl::render() {
     }
     if (blocked)
       backend->end_disabled();
+    emit_frame_rate(); // 4.14 over the main window, under every window and menu
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
@@ -14054,6 +14065,28 @@ void Runtime::Impl::emit_main_window() {
   backend->draw_main_window(d);
 }
 
+// ARIADNE_SHELL.md 4.14 the main view's frame rate: the frame clock read at the top of this
+// render() (frame_t: the host calls render() once for each frame it draws, or pins the time it
+// draws at) is measured every frame, so the number is ready when the user turns it on. While the
+// main window's `fps` leaf is on (the user's, beside override and change; never a LOOK's) the
+// backend draws it in the top-right corner, and it is mirrored to ariadne.main_window.fps, which
+// only the Runtime writes: a value written there by anyone else is put back at the next frame.
+void Runtime::Impl::emit_frame_rate() {
+  frame_rate_.tick(frame_t);
+  if (look_key_.empty() && frame_rate_written_.empty())
+    return; // no main_window: bind:, so no leaf to turn it on, and nothing mirrored
+  const bool on =
+      !look_key_.empty() && read_bool_or(app, look_key_ + cvc::state::SEPARATOR + "fps", 0) != 0;
+  const std::string mirror = resolve_bind(prefix, "ariadne.main_window.fps");
+  const std::string value = on ? frame_rate_value(frame_rate_) : std::string();
+  if (value != frame_rate_written_ || read_string(app, mirror) != value) {
+    frame_rate_written_ = value;
+    write<std::string>(app, mirror, value);
+  }
+  if (on)
+    backend->draw_frame_rate(frame_rate_text(frame_rate_));
+}
+
 // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ---------------------------------------
 
 namespace {
@@ -14244,6 +14277,7 @@ void Runtime::Impl::update_appearance() {
                       : theme.first_variant() == UiVariant::dark ? UiMode::dark
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame

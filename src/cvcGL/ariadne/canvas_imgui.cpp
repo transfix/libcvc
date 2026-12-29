@@ -53,6 +53,7 @@
 #include <cvc/gl/ImGuiOverlay.h> // uiFontFace: the UI font's own bold and italic
 #include <cvc/gl/TouchScroll.h>  // keepTouchDrag: a finger's drag on a canvas is the canvas's
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h> // ui_color_rgba: the look's chart slots
 #include <string>
 #include <string_view>
 #include <variant>
@@ -513,8 +514,9 @@ void ImGuiBackend::text_rgb(float rgb[3]) const {
   Backend::text_rgb(rgb);
 }
 
-// The style's colours for the roles a fixed widget draws with (CV8a: a chart's, a plot's), and the
-// chart slots stepped for the window's background (ui_theme.h's, as chart_imgui.cpp chose them).
+// The style's colours for the roles a fixed widget draws with (CV8a: a chart's, a plot's), which
+// the look gave it, and the chart slots: the look's c0 to c7 (docs/roadmap/ARIADNE_THEMES.md 5.2);
+// with no look yet, ui_theme.h's set for the window's luminance.
 bool ImGuiBackend::ui_rgba(ariadne::UiRole role, float rgba[4]) const {
 #ifdef CVC_ENABLE_IMGUI
   if (ImGui::GetCurrentContext()) {
@@ -543,6 +545,10 @@ bool ImGuiBackend::ui_rgba(ariadne::UiRole role, float rgba[4]) const {
     }
     const int slot = static_cast<int>(role) - static_cast<int>(UiRole::c0);
     if (slot >= 0 && slot < 8) {
+      if (m_look) {
+        ui_color_rgba(m_look->role(role), rgba);
+        return true;
+      }
       const ImVec4 &bg = cs[ImGuiCol_WindowBg];
       const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
       const unsigned c = (light ? ariadne::kUiSlotsLight : ariadne::kUiSlotsDark)[slot];
