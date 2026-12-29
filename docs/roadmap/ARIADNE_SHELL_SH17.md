@@ -3345,6 +3345,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
     shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - It closes every descriptor it inherited before it waits. Two launchers that fork at the same
+    moment can each leave their child the write end of the other's pipe, and two children that
+    waited with those open both stayed there until the 15 s limit for `Hello`.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
     the scope share none the user may write (an ssh session's, a system service's), the user's
     systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
