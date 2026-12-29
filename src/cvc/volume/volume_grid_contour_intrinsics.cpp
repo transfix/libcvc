@@ -299,6 +299,10 @@ void register_grid_contour_intrinsics(se::environment_ptr env, se::intrinsics_co
           throw std::invalid_argument(std::string(fn) + ": " + problems.front());
         return grid_contours_value(std::move(g));
       });
+  // A grid's contours or a stack may be a state path: @a.b is the path (path_native).
+  for (const char *name : {"grid-contours.info", "grid-contours.stack", "grid-contours.add-curve"})
+    se::builtins::mark_path_args(env, name, 1);
+  se::builtins::mark_path_args(env, "grid-contours.from-stack", 3);
 }
 
 void install_grid_contour_intrinsics(cvc::app &app) {

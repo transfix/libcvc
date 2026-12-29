@@ -306,6 +306,9 @@ void register_lock_intrinsics(environment_ptr env, intrinsics_context *ctx) {
         {{"held", make_list(std::move(held))}, {"waiting", make_list(std::move(waiting))}});
   });
 
+  // lock-query's prefix is a state path: (lock-query @a) asks about a's subtree (path_native).
+  builtins::mark_path_args(env, "lock-query", 1);
+
   // Called by a program directly, with no lock form's token, it refuses (LW-2).
   builtins::register_fn(env, "%lock-wait", [ctx](call_args args) -> value_t {
     return lock_wait_call(lock_ops{ctx, nullptr}, args, nullptr); // a program's: no token

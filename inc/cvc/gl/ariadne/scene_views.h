@@ -53,6 +53,11 @@
 // renderer for the length of its draw (main_view_begin / main_view_end), so the views still have
 // them.
 //
+// The nodes a host draws into the document's main scene itself, outside its scene: (a relay's
+// entities, relay_entities_view.h; AriRuntime::set_scene_extras), are the scene's for this: a
+// view's show: / hide: and override:, and the main_view:, reach them by their tags and ids as
+// they do the scene's own (SceneSlot::extra).
+//
 // A document mounted in the Ariadne shell (docs/roadmap/ARIADNE_SHELL.md 4.3, SH3) keeps its
 // scene, realized by the host at the mount's sub-prefix. Its own viewports (in its own windows)
 // show its scene, as when it runs alone: a viewport with no `scene:`, or `scene: <id>` naming one
@@ -67,6 +72,7 @@
 // AriRuntime owns one and registers the widget, so every AriRuntime host (arigl, pycvc_gl) has it.
 #pragma once
 
+#include <cvc/gl/ariadne/scene_tagged.h> // SceneSlot::extra
 #include <functional>
 #include <map>
 #include <memory>
@@ -109,6 +115,9 @@ struct SceneSlot {
   std::string source;                      // the viewport its views mirror
   bool anchor = false; // `source` is the scene's own, never shown: while one of its views shows it
                        // draws a pixel into a texture of its own, so its shadow maps are baked
+  // The tagged nodes the host draws into it outside the realized scene (null: none), which the
+  // views reach as they do `realized`'s nodes: the main scene's from AriRuntime::set_scene_extras.
+  std::shared_ptr<const std::vector<SceneTaggedNode>> extra;
 };
 
 class SceneViews {

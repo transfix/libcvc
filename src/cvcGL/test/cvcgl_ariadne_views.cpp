@@ -19,7 +19,10 @@
 //     raycast of its own (its camera, its size), on a quad of its own; a view whose camera does
 //     not move does not raycast again, one whose camera moves does and leaves the others be; on
 //     CUDA every view's job runs on the device; a view released, or gone, takes its raycast and
-//     quad with it.
+//     quad with it;
+//   - a node the host draws into the scene itself, outside the document's scene: (a relay's
+//     entities), handed over with AriRuntime::set_scene_extras: show: / hide: and override: reach
+//     it by its tags as they do the scene's own, and once its list lapses it is untagged again.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
@@ -31,6 +34,7 @@
 #include <cstdlib>
 #include <cvc/ariadne/bind.h> // resolve_bind
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/ImGuiOverlay.h>
@@ -41,6 +45,7 @@
 #include <cvc/gl/VolRenNode.h>
 #include <cvc/gl/ariadne/AriRuntime.h>
 #include <cvc/gl/ariadne/scene_realize.h> // has_scene_node_type
+#include <cvc/gl/ariadne/scene_tagged.h>  // set_scene_extras
 #include <cvc/gl/ariadne/scene_views.h>
 #include <cvc/state/state.h>
 #include <cvc/volren/raycaster_cuda.h> // raycast_cuda_available
@@ -417,6 +422,69 @@ int main() {
           std::to_string(az) + " " + std::to_string(el));
   } else {
     check(false, "the restyled view exists");
+  }
+
+  // A node the host draws into the scene itself (as relay_entities_view draws a relay's entities),
+  // tagged debug through the runtime's scene extras: out of the sim view, in the nosim view,
+  // restyled by the restyled view's debug: entry; and once the host lets its list go, untagged
+  // (in every view, restyled only by "*").
+  {
+    // How many nodes the restyled view's override: entries reach (debug: the antenna and the
+    // yellow ball; "*" is not counted), as the view writes it beside its camera.
+    const std::string reachedKey =
+        cvc::ariadne::resolve_bind("views", "viewers.restyled.override_nodes");
+    const auto reached = [&] {
+      try {
+        return st(reachedKey).value<std::string>();
+      } catch (...) {
+        return std::string();
+      }
+    };
+    check(reached() == "2", "override_nodes: debug: reaches the scene's two debug nodes",
+          reached());
+    cvc::geometry quad;
+    for (int k = 0; k < 4; ++k)
+      quad.points().push_back({0.6 * (k & 1), 0.6 * ((k >> 1) & 1), -2.0});
+    quad.tris() = {{{0, 1, 3}}, {{0, 3, 2}}};
+    std::shared_ptr<cvc::gl::GraphicsNode> hostNode = sg.addGraphics("host_quad", quad);
+    auto extras = std::make_shared<std::vector<cvc::gl::ariadne::SceneTaggedNode>>();
+    cvc::gl::ariadne::SceneTaggedNode t;
+    t.id = "host_quad";
+    t.tags = {"debug"};
+    t.node = hostNode;
+    extras->push_back(t);
+    rt.set_scene_extras(extras);
+    for (int f = 0; f < 4; ++f)
+      rt.step(kDt);
+    vtkProp *hostProp = hostNode ? hostNode->prop() : nullptr;
+    check(hostProp && has_prop(view.renderer(), hostProp), "the main view draws the host's node");
+    check(!has_prop(sim.renderer(), hostProp),
+          "show [sim]: the host's node tagged debug is out, as the scene's own are");
+    check(has_prop(nosim.renderer(), hostProp), "hide sim: the host's node tagged debug is in");
+    if (vm.hasViewport("restyled")) {
+      vtkActor *a = vtkActor::SafeDownCast(hostProp);
+      vtkActor *twin = nullptr;
+      vtkPropCollection *props = vm.viewport("restyled").renderer()->GetViewProps();
+      vtkCollectionSimpleIterator it;
+      props->InitTraversal(it);
+      while (vtkProp *p = props->GetNextProp(it))
+        if (vtkActor *b = vtkActor::SafeDownCast(p))
+          if (a && b != a && b->GetMapper() == a->GetMapper())
+            twin = b;
+      check(twin && twin->GetProperty()->GetRepresentation() == VTK_WIREFRAME,
+            "override debug: reaches the host's node by its tag (a wireframe twin)");
+    }
+    check(reached() == "3", "override_nodes: the host's node counted with the scene's", reached());
+    extras.reset(); // the host lets its list go: the runtime's hold was weak
+    for (int f = 0; f < 4; ++f)
+      rt.step(kDt);
+    check(has_prop(sim.renderer(), hostProp),
+          "once the list lapses the host's node is untagged: in the sim view too");
+    check(reached() == "2", "override_nodes: and no longer counted", reached());
+    rt.set_scene_extras({});
+    sg.removeGraphics("host_quad");
+    for (int f = 0; f < 2; ++f)
+      rt.step(kDt);
   }
 
   // The pixels: the sim view's rect shows red and blue and no yellow (the main view's yellow ball

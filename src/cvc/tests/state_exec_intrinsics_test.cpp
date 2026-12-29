@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_host.h> // HZ-4: a future
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -27,6 +28,9 @@
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8
 #include <cvc/state/state_exec/stdlib.h>
+#include <cvc/state/state_exec/value_cbor.h> // msg-send: a value on the state bus
+#include <cvc/state/state_message.h>
+#include <cvc/state/state_message_bus.h>
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -1415,6 +1419,171 @@ TEST_F(MsgSendIntrinsicsTest, SendStringDeliversTextEnvelope) {
   EXPECT_EQ(std::get<std::string>(pl->v), "hello");
 }
 
+// msg-send carries any value that is data, not only a string or bytes: a receiver's payload is the
+// value sent, with its type, and the envelope says application/cbor (how it crossed the state bus).
+class MsgSendValueTest : public MsgSendIntrinsicsTest {
+protected:
+  // Send `v` on `ch`, then receive it there: the payload, and the content type beside it.
+  value_t round_trip(const std::string &ch, const value_t &v, std::string *content_type = nullptr) {
+    call("msg-send", {ch, v});
+    const value_t got = call("msg-recv", {ch});
+    const dict_ptr *d = std::get_if<dict_ptr>(&got.v);
+    EXPECT_NE(d, nullptr);
+    if (!d)
+      return value_t();
+    if (content_type) {
+      const value_t *ct = dict_field(*d, "content_type");
+      *content_type = ct ? std::get<std::string>(ct->v) : std::string();
+    }
+    const value_t *pl = dict_field(*d, "payload");
+    EXPECT_NE(pl, nullptr);
+    return pl ? *pl : value_t();
+  }
+
+  // The dsl_error msg-send raises for `args`, by class and message.
+  std::pair<std::string, std::string> refusal(std::vector<value_t> args) {
+    try {
+      call("msg-send", std::move(args));
+    } catch (const dsl_error &e) {
+      return {e.class_name(), e.what()};
+    }
+    ADD_FAILURE() << "msg-send did not raise";
+    return {};
+  }
+};
+
+TEST_F(MsgSendValueTest, IntStaysInt) {
+  std::string ct;
+  const value_t got = round_trip("msg.int", value_t(int64_t{42}), &ct);
+  ASSERT_TRUE(std::holds_alternative<int64_t>(got.v)) << got.type_name();
+  EXPECT_EQ(std::get<int64_t>(got.v), 42);
+  EXPECT_EQ(ct, "application/cbor");
+  EXPECT_EQ(proc->message_count, 1u);
+}
+
+TEST_F(MsgSendValueTest, FloatStaysFloat) {
+  const value_t got = round_trip("msg.float", value_t(2.0));
+  ASSERT_TRUE(std::holds_alternative<double>(got.v)) << got.type_name(); // 2.0 is not the int 2
+  EXPECT_EQ(std::get<double>(got.v), 2.0);
+  const value_t neg = round_trip("msg.float", value_t(-0.125));
+  ASSERT_TRUE(std::holds_alternative<double>(neg.v));
+  EXPECT_EQ(std::get<double>(neg.v), -0.125);
+}
+
+TEST_F(MsgSendValueTest, SymbolStaysSymbol) {
+  const value_t got = round_trip("msg.sym", value_t(symbol{"ready"}));
+  ASSERT_TRUE(std::holds_alternative<symbol>(got.v)) << got.type_name();
+  EXPECT_EQ(std::get<symbol>(got.v).name, "ready");
+}
+
+TEST_F(MsgSendValueTest, NilAndBoolCross) {
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(round_trip("msg.nil", value_t()).v));
+  const value_t f = round_trip("msg.bool", value_t(false));
+  ASSERT_TRUE(std::holds_alternative<bool>(f.v));
+  EXPECT_FALSE(std::get<bool>(f.v));
+}
+
+// A list holding a dict holding a list, with every kind of data in it: the receiver gets an equal
+// value, and a copy: the sender changing its list afterwards changes nothing the receiver holds.
+TEST_F(MsgSendValueTest, NestedListAndDictArriveEqualAndCopied) {
+  const value_t inner = make_list({value_t(true), value_t(), value_t(symbol{"s"})});
+  const value_t dict = make_dict({{"n", value_t(int64_t{-7})},
+                                  {"x", value_t(1.5)},
+                                  {"inner", inner},
+                                  {"raw", make_bytes(std::string("\x00\xff", 2))}});
+  const value_t sent = make_list({value_t(int64_t{1}), value_t(std::string("two")), dict});
+  std::string ct;
+  const value_t got = round_trip("msg.nested", sent, &ct);
+  EXPECT_EQ(ct, "application/cbor");
+  EXPECT_TRUE(values_equal(got, sent)) << got.type_name();
+
+  const list_ptr &sent_list = std::get<list_ptr>(sent.v);
+  const list_ptr *got_list = std::get_if<list_ptr>(&got.v);
+  ASSERT_NE(got_list, nullptr);
+  EXPECT_NE(got_list->get(), sent_list.get());
+  const dict_ptr &got_dict = std::get<dict_ptr>((**got_list)[2].v);
+  EXPECT_NE(got_dict.get(), std::get<dict_ptr>(dict.v).get());
+  const value_t *raw = dict_field(got_dict, "raw");
+  ASSERT_NE(raw, nullptr);
+  ASSERT_TRUE(std::holds_alternative<bytes_value>(raw->v)); // bytes inside stay bytes
+  EXPECT_EQ(std::get<bytes_value>(raw->v).data, std::string("\x00\xff", 2));
+
+  sent_list->push_back(value_t(int64_t{4}));
+  std::get<list_ptr>(inner.v)->clear();
+  EXPECT_EQ((*got_list)->size(), 3u);
+  const value_t *got_inner = dict_field(got_dict, "inner");
+  ASSERT_NE(got_inner, nullptr);
+  EXPECT_EQ(std::get<list_ptr>(got_inner->v)->size(), 3u);
+}
+
+// A closure is not data: msg-send raises a TypeError that names it, and sends nothing.
+TEST_F(MsgSendValueTest, ClosureIsRefusedByName) {
+  const value_t fn(std::make_shared<closure>());
+  const auto [cls, msg] = refusal({std::string("msg.fn"), fn});
+  EXPECT_EQ(cls, "TypeError");
+  EXPECT_NE(msg.find("msg-send: a closure can't be sent"), std::string::npos) << msg;
+
+  const auto [cls2, msg2] =
+      refusal({std::string("msg.fn"), make_list({value_t(int64_t{1}), make_dict({{"f", fn}})})});
+  EXPECT_EQ(cls2, "TypeError");
+  EXPECT_NE(msg2.find("a closure (nested in a dict) can't be sent"), std::string::npos) << msg2;
+
+  EXPECT_EQ(proc->message_count, 0u);
+  const value_t pending = call("msg-pending", {std::string("msg.fn")});
+  EXPECT_EQ(std::get<int64_t>(pending.v), 0);
+}
+
+// A list that holds itself is too deep to send: a ValueError, not a hang.
+TEST_F(MsgSendValueTest, SelfHoldingListIsRefused) {
+  const value_t loop = make_list({value_t(int64_t{1})});
+  std::get<list_ptr>(loop.v)->push_back(loop);
+  const auto [cls, msg] = refusal({std::string("msg.loop"), loop});
+  std::get<list_ptr>(loop.v)->clear(); // break the cycle, so the list is freed
+  EXPECT_EQ(cls, "ValueError");
+  EXPECT_NE(msg.find("nested deeper than"), std::string::npos) << msg;
+}
+
+// A value sent as CBOR keeps a content type that says CBOR: application/cbor, or a +cbor type.
+TEST_F(MsgSendValueTest, ContentTypeOfAValueSaysCbor) {
+  const value_t d = make_dict({{"a", value_t(int64_t{1})}});
+  std::string ct;
+  call("msg-send", {std::string("msg.ct"), d, std::string("application/x-scores+cbor")});
+  const value_t got = call("msg-recv", {std::string("msg.ct")});
+  const value_t *ctv = dict_field(std::get<dict_ptr>(got.v), "content_type");
+  ASSERT_NE(ctv, nullptr);
+  EXPECT_EQ(std::get<std::string>(ctv->v), "application/x-scores+cbor");
+
+  const auto [cls, msg] = refusal({std::string("msg.ct"), d, std::string("application/json")});
+  EXPECT_EQ(cls, "ValueError");
+  EXPECT_NE(msg.find("not 'application/json'"), std::string::npos) << msg;
+}
+
+// On the state bus a value goes as its CBOR, in the bytes field, labelled application/cbor; a host
+// subscriber reads it back with decode_cbor (symbols on). A string still goes as text.
+TEST_F(MsgSendValueTest, StateBusCarriesCbor) {
+  cvc::state_cluster_shard shard(app_ctx, "alpha", "node_1");
+  shard.attach();
+  std::vector<cvc::state_message> seen;
+  const auto sub = shard.message_bus().subscribe(
+      "bus", [&seen](const cvc::state_message &m) { seen.push_back(m); });
+
+  const value_t sent = make_dict({{"k", value_t(symbol{"v"})}, {"n", value_t(int64_t{3})}});
+  const value_t r = call("msg-send", {std::string("bus.values"), sent});
+  EXPECT_EQ(std::get<std::string>(dict_field(std::get<dict_ptr>(r.v), "status")->v), "delivered");
+  call("msg-send", {std::string("bus.values"), std::string("plain")});
+  shard.message_bus().unsubscribe(sub);
+  shard.detach();
+
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0].content_type, "application/cbor");
+  EXPECT_TRUE(seen[0].string_value.empty());
+  const std::string wire(seen[0].bytes.begin(), seen[0].bytes.end());
+  EXPECT_TRUE(values_equal(decode_cbor(wire, cbor_options{nullptr, true}), sent));
+  EXPECT_EQ(seen[1].content_type, "text/plain");
+  EXPECT_EQ(seen[1].string_value, "plain");
+  EXPECT_TRUE(seen[1].bytes.empty());
+}
+
 TEST_F(MsgSendIntrinsicsTest, WrongArgCount) {
   EXPECT_THROW(call("msg-send", {std::string("only-path")}), std::runtime_error);
 }
@@ -2795,6 +2964,274 @@ TEST_F(IsolatedSpawn, AChildsAccountIsItsOwn) {
   EXPECT_EQ(result(kids[1]), "#f");
 }
 
+// --- A spawned child's caps (child_options) ---
+//
+// A child has each of its parent's caps as its own, as a forked child does: its steps, run time,
+// step time, memory and messages are counted from nothing, and its async calls are charged at the
+// parent's rate. These cases run on both schedulers and through both spawns (spawn-isolated's
+// fallback, with no spawn set; state_exec_groups_test's SC-1 carries the caps to a set's group).
+// Before, a child had none of them: under `cvc exec --max-steps 5000` a child ran 320,015 steps.
+
+namespace {
+
+// The natives a parent and each child get: (my-caps), the running process's caps as a list
+// (max_steps max_time max_step_time max_memory max_messages max_message_bytes rate), the rate nil
+// when unset; and (spin-for SECONDS), which runs that long unless its step's deadline cuts it.
+void bind_caps_natives(const environment_ptr &env, intrinsics_context *c) {
+  builtins::register_fn(env, "my-caps", [c](std::span<const value_t>) -> value_t {
+    const process_ptr &p = c->sched->current_process();
+    if (!p)
+      return nil_value();
+    return make_list(
+        {value_t(static_cast<int64_t>(p->max_steps)), value_t(p->max_time),
+         value_t(p->max_step_time), value_t(static_cast<int64_t>(p->max_memory)),
+         value_t(static_cast<int64_t>(p->max_messages)),
+         value_t(static_cast<int64_t>(p->max_message_bytes)),
+         p->async_steps_per_cpu_ms ? value_t(*p->async_steps_per_cpu_ms) : nil_value()});
+  });
+  builtins::register_fn(env, "spin-for", [](call_args a) -> value_t {
+    double seconds = 0.0;
+    if (const auto *d = a.size() == 1 ? std::get_if<double>(&a[0].v) : nullptr)
+      seconds = *d;
+    else if (const auto *i = a.size() == 1 ? std::get_if<int64_t>(&a[0].v) : nullptr)
+      seconds = static_cast<double>(*i);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < until)
+      eval_deadline_check(a.context(), "spin-for");
+    return value_t(true);
+  });
+}
+
+// (my-caps)'s list as numbers, -1 for an unset rate; empty for anything else.
+std::vector<double> caps_of(const std::optional<value_t> &v) {
+  std::vector<double> out;
+  const list_ptr *l = v ? std::get_if<list_ptr>(&v->v) : nullptr;
+  if (!l || !*l)
+    return out;
+  for (const value_t &x : **l) {
+    if (const auto *i = std::get_if<int64_t>(&x.v))
+      out.push_back(static_cast<double>(*i));
+    else if (const auto *d = std::get_if<double>(&x.v))
+      out.push_back(*d);
+    else
+      out.push_back(-1.0);
+  }
+  return out;
+}
+
+// `s` as a DSL string literal.
+std::string caps_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// Which scheduler runs the parent, and which spawn makes its child.
+struct caps_param {
+  bool async;
+  const char *spawn;
+};
+
+std::string caps_param_name(const ::testing::TestParamInfo<caps_param> &i) {
+  return std::string(i.param.async ? "Async" : "Sync") +
+         (std::string(i.param.spawn) == "spawn" ? "Spawn" : "SpawnIsolated");
+}
+
+} // namespace
+
+class SpawnCaps : public SpawnContext, public ::testing::WithParamInterface<caps_param> {
+protected:
+  async_scheduler async;
+
+  void SetUp() override {
+    SpawnContext::SetUp();
+    if (GetParam().async)
+      ictx.sched = &async;
+    ictx.spawn_context = make_spawn_context(
+        nullptr, [](const environment_ptr &e, intrinsics_context &c) { bind_caps_natives(e, &c); });
+  }
+
+  // A child once every process has ended: its row and its value.
+  struct ran_child {
+    process_info info{};
+    std::optional<value_t> value;
+  };
+
+  // The child `script` that a parent run under `opts` spawns, named "kid".
+  ran_child run_child(const std::string &script, execute_options opts) {
+    env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    bind_caps_natives(env, &ictx);
+    opts.env = env;
+    const std::string program =
+        std::string("(") + GetParam().spawn + " " + caps_lit(script) + " \"kid\")";
+    std::optional<value_t> parent;
+    if (GetParam().async) {
+      const int pid = async.execute(program, opts);
+      async.sync_run(std::nullopt, 60.0);
+      parent = async.get_result(pid);
+    } else {
+      const int pid = sched.execute(program, opts);
+      sched.run(std::nullopt, 60.0);
+      parent = sched.get_result(pid);
+    }
+    ran_child out;
+    const auto *pid = parent ? std::get_if<int64_t>(&parent->v) : nullptr;
+    if (!pid) {
+      ADD_FAILURE() << "the parent made no child";
+      return out;
+    }
+    const int child = static_cast<int>(*pid);
+    scheduler_base &on = GetParam().async ? static_cast<scheduler_base &>(async) : sched;
+    if (const std::optional<process_info> info = on.get_process_info(child))
+      out.info = *info;
+    else
+      ADD_FAILURE() << "no row for the child " << child;
+    out.value = GetParam().async ? async.get_result(child) : sched.get_result(child);
+    return out;
+  }
+
+  // What ended the child: its exit error, or its value.
+  static std::string how(const ran_child &kid) {
+    if (kid.info.exit_error)
+      return *kid.info.exit_error;
+    return kid.value ? to_string(*kid.value) : std::string("<no value>");
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(BothSchedulersBothSpawns, SpawnCaps,
+                         ::testing::Values(caps_param{false, "spawn"},
+                                           caps_param{false, "spawn-isolated"},
+                                           caps_param{true, "spawn"},
+                                           caps_param{true, "spawn-isolated"}),
+                         caps_param_name);
+
+// The child has each cap its parent has, and a parent with none gives it none. The sync scheduler
+// ignores max_step_time, so none of its processes has one.
+TEST_P(SpawnCaps, TheChildHasItsParentsCaps) {
+  execute_options opts;
+  opts.max_steps = 50000;
+  opts.max_time = 30.0;
+  opts.max_step_time = 5.0;
+  opts.max_memory = std::uint64_t{64} << 20;
+  opts.max_messages = 50;
+  opts.max_message_bytes = 65536;
+  opts.async_steps_per_cpu_ms = 1000.0;
+  const ran_child kid = run_child("(my-caps)", opts);
+  EXPECT_EQ(caps_of(kid.value),
+            (std::vector<double>{50000, 30.0, GetParam().async ? 5.0 : 0.0,
+                                 double(std::uint64_t{64} << 20), 50, 65536, 1000.0}))
+      << how(kid);
+  const ran_child free = run_child("(my-caps)", {});
+  EXPECT_EQ(caps_of(free.value), (std::vector<double>{0, 0, 0, 0, 0, 0, -1})) << how(free);
+}
+
+// cvc exec's case: a parent held to 5000 steps spawns a loop of 100,000 rounds. The child is
+// killed at its own 5000th step, where it ran to its end before.
+TEST_P(SpawnCaps, AChildCannotOutrunTheStepCap) {
+  execute_options opts;
+  opts.max_steps = 5000;
+  const ran_child kid = run_child("(begin (set i 0) (while (< i 100000) (set i (+ i 1))) i)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "max_steps_exceeded");
+  EXPECT_LE(kid.info.step_count, 5000u + 16u) << "at most a slice over (Stage S)";
+}
+
+// A loop of 3,000,000 rounds takes far more than 50 ms of running time.
+TEST_P(SpawnCaps, AChildCannotOutrunTheTimeCap) {
+  execute_options opts;
+  opts.max_time = 0.05;
+  const ran_child kid =
+      run_child("(begin (set i 0) (while (< i 3000000) (set i (+ i 1))) i)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "time_limit_exceeded");
+}
+
+// One step of 5 s, under a step time cap of 0.25 s (the async scheduler's alone).
+TEST_P(SpawnCaps, AChildCannotOutrunTheStepTimeCap) {
+  if (!GetParam().async)
+    GTEST_SKIP() << "the sync scheduler has no step time cap";
+  execute_options opts;
+  opts.max_step_time = 0.25;
+  const auto t0 = std::chrono::steady_clock::now();
+  const ran_child kid = run_child("(spin-for 5)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "time_limit_exceeded");
+  EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), 4.0);
+}
+
+// HeapBudgetTest's program, which keeps more than 256 KiB: killed over the budget, or failed by
+// the allocation limit that the budget sets. Either way it was measured, which only a process
+// with a memory cap is.
+TEST_P(SpawnCaps, AChildCannotOutrunTheMemoryCap) {
+  execute_options opts;
+  opts.max_memory = 256 * 1024;
+  const ran_child kid = run_child("(begin (set keep (list)) (set i 0) (while (< i 60) "
+                                  "(begin (append keep (collections.range 200)) (set i (+ i 1)))) "
+                                  "(length keep))",
+                                  opts);
+  const std::string error = kid.info.exit_error.value_or("");
+  EXPECT_TRUE(error == "memory_limit_exceeded" ||
+              error.find("allocation limit") != std::string::npos)
+      << how(kid);
+  EXPECT_GT(kid.info.heap_measurements, 0u);
+}
+
+// Ten sends under a cap of three, and one send of 500 bytes under a cap of 100.
+TEST_P(SpawnCaps, AChildCannotOutrunTheMessageCaps) {
+  execute_options count;
+  count.max_messages = 3;
+  const ran_child many =
+      run_child("(begin (for i (range 10) (msg-send \"caps.out\" \"x\")) 10)", count);
+  EXPECT_EQ(many.info.status, process_status::killed) << how(many);
+  EXPECT_EQ(many.info.exit_error.value_or(""), "message_limit_exceeded");
+  EXPECT_EQ(many.info.message_count, 3u);
+  execute_options bytes;
+  bytes.max_message_bytes = 100;
+  const ran_child big = run_child("(begin (set s \"\") (for i (range 50) (set s (str-concat s "
+                                  "\"0123456789\"))) (msg-send \"caps.out\" s) 1)",
+                                  bytes);
+  EXPECT_EQ(big.info.status, process_status::killed) << how(big);
+  EXPECT_EQ(big.info.exit_error.value_or(""), "message_bytes_exceeded");
+}
+
+// A forked child copies its parent's caps, the charge rate of its async calls included.
+TEST_F(SpawnContext, AForkedChildKeepsEveryCap) {
+  async_scheduler async;
+  const std::string program = "(begin (set k (fork)) (if (= k 0) (my-caps) k))";
+  const auto start = [&](scheduler_base &s) {
+    ictx.sched = &s;
+    env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    bind_caps_natives(env, &ictx);
+    execute_options opts;
+    opts.env = env;
+    opts.max_steps = 50000;
+    opts.max_messages = 50;
+    opts.async_steps_per_cpu_ms = 1000.0;
+    return s.execute(program, opts);
+  };
+  const std::vector<double> want{50000, 0, 0, 0, 50, 0, 1000.0};
+  {
+    const int parent = start(sched);
+    sched.run(std::nullopt, 10.0);
+    const std::optional<value_t> child = sched.get_result(parent);
+    ASSERT_TRUE(child && std::holds_alternative<int64_t>(child->v));
+    EXPECT_EQ(caps_of(sched.get_result(static_cast<int>(std::get<int64_t>(child->v)))), want);
+  }
+  {
+    const int parent = start(async);
+    async.sync_run(std::nullopt, 10.0);
+    const std::optional<value_t> child = async.get_result(parent);
+    ASSERT_TRUE(child && std::holds_alternative<int64_t>(child->v));
+    EXPECT_EQ(caps_of(async.get_result(static_cast<int>(std::get<int64_t>(child->v)))), want);
+  }
+}
+
 // make_spawn_context's own default base is frozen and shared by its children, which are movable
 // only with no after_register (MV-1); a host's base is left as it is and its children are not
 // movable; spawn_flags{movable} is the host's promise, whatever the base and hook.
@@ -3131,6 +3568,77 @@ TEST_P(AssignFormsTest, AnAtPathIsARef) {
             "#t");
   EXPECT_EQ(text_of("(begin (<- @t.p \"t.i\") @@t.p)"), "7") << "t.p holds the path";
   EXPECT_EQ(text_of("@t.nothing"), "nil");
+}
+
+// @path in every state-path argument (Joe, 2026-12-27): written directly where a built-in takes a
+// state path (path_native), @a.b is the path, as "a.b" is, and the node isn't read; anywhere else
+// it reads the node. t.p holds a path, so a read and the path give different answers.
+TEST_P(AssignFormsTest, AnAtPathWhereABuiltInTakesAPathIsThePath) {
+  text_of(R"((begin (<- @t.p "t.i") (<- @t.i 7)))");
+  EXPECT_EQ(text_of("(state-get @t.p)"), R"("t.i")") << "t.p itself, not the node it names";
+  EXPECT_EQ(text_of("(state-exists @no.such)"), "#f") << "no node needed";
+  EXPECT_EQ(text_of(R"((begin (state-set @t.new "x") (state-get "t.new")))"), R"("x")");
+  EXPECT_EQ(text_of(R"((begin (<- i 3) (state-set @t.row.{i} "z") (state-get "t.row.3")))"),
+            R"("z")")
+      << "segments are evaluated";
+  EXPECT_EQ(text_of(R"((begin (<- @t.k "row") (state-set (ref "t" @t.k 4) "w") )"
+                    R"((state-get "t.row.4")))"),
+            R"("w")")
+      << "a segment's @t.k is a read";
+  EXPECT_EQ(text_of(R"((state-get (string.join (list @t.p) "")))"), R"("7")")
+      << "inside another call, a read";
+  EXPECT_EQ(text_of(R"((state-get (or @t.p "t.none")))"), R"("7")")
+      << "the grammar's example: inside another expression, a read";
+  EXPECT_EQ(text_of("(begin (defun g (p) (state-get p)) (g @t.p))"), R"("7")")
+      << "a function of the program's gets the value";
+  EXPECT_EQ(text_of(R"((begin (<- @box "elsewhere") (msg-send @box "hi") )"
+                    R"((list (msg-pending @box) (msg-pending "elsewhere"))))"),
+            "(1 0)")
+      << "a channel is a path argument too";
+}
+
+TEST(PathNative, AMarkIsKeptReplacedAndRead) {
+  const native_fn plain = [](call_args) -> value_t { return value_t(); };
+  EXPECT_EQ(path_args_of(plain), 0u);
+  const native_fn marked = with_path_args(plain, 1);
+  EXPECT_EQ(path_args_of(marked), 1u);
+  EXPECT_EQ(path_args_of(with_path_args(marked, 4)), 4u) << "replaced, not nested";
+  EXPECT_EQ(path_args_of(with_path_args(marked, 0)), 0u) << "0 unmarks";
+  EXPECT_TRUE(is_path_arg(1, 0, 3));
+  EXPECT_FALSE(is_path_arg(1, 1, 3));
+  EXPECT_TRUE(is_path_arg(kLastPathArg, 2, 3)) << "the last, whatever the count";
+  EXPECT_FALSE(is_path_arg(kLastPathArg, 1, 3));
+  environment_ptr env = builtins::make_default_environment();
+  builtins::register_fn(env, "f", plain);
+  builtins::mark_path_args(env, "f", 2);
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("f")->v)), 2u);
+  builtins::mark_path_args(env, "unbound", 1);
+  EXPECT_EQ(env->lookup("unbound"), nullptr) << "nothing to mark, nothing bound";
+  // The intrinsics declare theirs.
+  scheduler sched;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  register_intrinsics(env, &ictx);
+  for (const char *name : {"state-get", "state-set", "state-data-get", "msg-send", "msg-recv",
+                           "state-expire", "lock-query"})
+    EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup(name)->v)), 1u) << name;
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("state-unwatch")->v)), 0u)
+      << "a watch id, not a path";
+}
+
+// A lint reads the path a program names in its text: a string, or @a.b / (ref seg ...) whose
+// segments are all written out.
+TEST(PathNative, ALiteralPathIsReadFromAProgramsText) {
+  const auto lit = [](const std::string &src) {
+    return literal_state_path(parse(src)).value_or("<none>");
+  };
+  EXPECT_EQ(lit(R"("a.b")"), "a.b");
+  EXPECT_EQ(lit("@a.b"), "a.b");
+  EXPECT_EQ(lit(R"((ref "t" "row" 3))"), "t.row.3");
+  EXPECT_EQ(lit("@t.row.{i}"), "<none>") << "a computed segment";
+  EXPECT_EQ(lit("@{p}"), "<none>");
+  EXPECT_EQ(lit("(f)"), "<none>");
+  EXPECT_EQ(lit("x"), "<none>");
 }
 
 // The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is

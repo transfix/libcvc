@@ -241,7 +241,7 @@ then `state_exec.defaults.data.step_nodes`, then the scheduler's built-in defaul
 A node is an element visited: a list element or a dict entry walked, or an element freed. With
 `step_nodes` = N:
 
-- **Native calls.** `=`, `!=`, `str`, `str-concat`, `print`, `json-parse`, `json-encode`,
+- **Native calls.** `=`, `!=`, `str`, `str-concat`, `str-fmt`, `print`, `json-parse`, `json-encode`,
   `state-data-get`, `state-json`, `state-from-json`, `state-set-tree` and `state-set` of a list
   or dict (printed into the node) hand their walk to
   the evaluator (`run_data_job`). It does one slice inside the call's step; if the walk isn't
@@ -499,6 +499,24 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 - With `parse_options::coverage` set, the list `@` makes starts at the `@`.
 - `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
   so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- @n 1)` it is `1`.
+- Where a form or a built-in wants a path, `@x` is that path and nothing is read, so the node
+  need not exist:
+  - the place of `<-`;
+  - `with-lock`'s `KEY`, or an element of a `(list ...)` `KEY`
+    ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1);
+  - an argument a built-in takes as a state path: the first argument of every `state-*` and
+    `msg-*` function (`state-root-path` and `state-unwatch` take none), `lock-query`'s prefix, a
+    job's inputs and its `-start` target, `data-save`'s path, and the data argument of the
+    `mol.*`, `point-classes.*`, `grid-contours.*` and `contours.info` functions that take a path.
+    `(state-get @cfg)` is `(state-get "cfg")`, and `(msg-send @jobs.inbox x)` sends to
+    `jobs.inbox`.
+
+  Written anywhere else, `@x` reads the node. Inside another expression,
+  `(state-get (or @cfg "ui.default"))` reads `cfg` and gets the node its value names. A segment, `(ref "t" @i)`, reads `i`. A function of the
+  program's gets the value, so after `(defun g (p) (state-get p))`, `(g @cfg)` reads `cfg` first.
+  A host marks its own natives' path arguments (`builtins::mark_path_args`,
+  [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). Until 2026-12-27 a built-in got
+  the node's value here too; no script in the repository passed `@x` to one.
 - A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
   script fails when it runs instead of reading another path.
 - Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
@@ -552,6 +570,13 @@ parser, so they work in clew too, inside parentheses or not.
   `[ ]` or `{ }` before they close.
 - **Comments.** A comment inside `[ ]` or `{ }` reads as usual, but a conversion that keeps
   comments (`convert_source`, `ari fmt`) refuses it: the printer writes these on one line.
+- **Template placeholders.** An `.ari` template fills in its placeholders in the text before the
+  text is read, so `(shell-open {i})` runs as `(shell-open 3)`, and a `{i}` left unfilled is the
+  group, `i`. A converter (`convert_source`, `clew_to_sexp`, `ari fmt`) reads a `{name}` that
+  stands alone as a placeholder (`parse_options::placeholders`) and writes it back as `{name}`, so
+  converting a template keeps it. A name is a letter or `_`, then letters, digits, `_`, `-` or
+  `.`; a group with more in it (`{a + b}`, `{g x}`), or one with a token right after it, is a
+  group.
 - **The C operators.** `<<`, `>>`, `&`, `|`, `^` and `~` are names for `shift-left`,
   `shift-right`, `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for the
   special forms `and` and `or`. In parentheses they are prefix calls, as any call is:
