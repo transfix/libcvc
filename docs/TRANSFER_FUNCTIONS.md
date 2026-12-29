@@ -175,7 +175,7 @@ show, and optionally the **contour information** table.
 | drag a bar's red handle / the bar | move a colour node (between its neighbours; endpoints pinned) |
 | drag a green isocontour bar | move an isocontour (anywhere; its id is kept) |
 | double-click empty canvas | add an opacity node there |
-| Delete / Backspace (hovered) | delete the selected node (not an endpoint) |
+| Delete / Backspace (hovered, its window focused) | delete the selected node (not an endpoint) |
 | right-click | Add ▸ alpha / colour / isocontour · Edit colour… · Use ramp colour · Delete · Display ▸ layers · Presets ▸ · Opacity cubed · Reset · Import / Export .vinay… |
 | hover empty canvas | light the histogram bin under the pointer; once the pointer settles, a readout |
 

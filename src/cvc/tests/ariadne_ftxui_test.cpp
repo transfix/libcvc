@@ -4710,6 +4710,47 @@ TEST(AriadneFtxui, TfEditorPictureTakesADoublePressAndDelete) {
   EXPECT_FALSE(t.key("Delete")) << "nothing selected: the key goes on to the document";
 }
 
+// CV8c: with the focus on the main view (SH20: the application in front has the keys), Delete with
+// the pointer resting on an editor in a window is not the editor's: it goes on, and the selected
+// node stays. The window pressed again, it is the editor's.
+TEST(AriadneFtxui, TfEditorPictureLeavesDeleteToTheFocusElsewhere) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({window("Colours", {tf_editor("Transfer", "tf")})}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0, wx = 0, wy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Colours", wx, wy)) << t.screen;
+  const int x = lx + 4, y = ly + 6; // empty canvas, as above
+  const std::size_t before = tf_model(t.app, "tf").alpha.size();
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, x, y);
+    t.mouse(TermEvent::Mouse::Release, x, y);
+    t.draw();
+  }
+  ASSERT_EQ(tf_model(t.app, "tf").alpha.size(), before + 1) << t.screen;
+
+  t.be.focus_main_view(); // as the Runtime does
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  for (const char *k : {"Delete", "Backspace"}) {
+    EXPECT_FALSE(t.key(k)) << k;
+    t.draw();
+  }
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before + 1) << t.screen;
+
+  t.mouse(TermEvent::Mouse::Press, wx, wy);
+  t.mouse(TermEvent::Mouse::Release, wx, wy);
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  EXPECT_TRUE(t.key("Delete"));
+  t.draw();
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before) << t.screen;
+}
+
 // CV8c: without colour (NO_COLOR, a monochrome terminal) the editor stays the composed one: its
 // rows and the preview's luminance ramp, no picture.
 TEST(AriadneFtxui, TfEditorOnAMonochromeTerminalIsComposed) {

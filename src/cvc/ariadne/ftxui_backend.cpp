@@ -6099,7 +6099,8 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
     focused = m.has_focus(id);
   }
   // CV8c: a fixed widget's Delete or Backspace with the pointer over its cells (tf_editor removes
-  // the node it selected), unless a text field has the keyboard. Its leaf may be wider than its
+  // the node it selected), unless a text field has the keyboard, or the focus is not in its window:
+  // a key typed for the application in front is that application's. Its leaf may be wider than its
   // cells (its container's width): a key there is not the canvas's, as a press there is not.
   const auto over_cells = [&] {
     const fx::Box &shown = m.boxes["cvp|" + id], &origin = m.boxes["cvo|" + id];
@@ -6108,7 +6109,7 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   };
   if (spec.hover_keys && key.empty() && m.ev_live && m.ev.kind == TermEvent::Kind::Key &&
       m.hovered == id && !m.is_disabled() && (m.ev.key == "Delete" || m.ev.key == "Backspace") &&
-      over_cells()) {
+      m.focus_win == (m.wins.empty() ? std::string() : m.wins.back()) && over_cells()) {
     bool field = false;
     for (const Impl::Item &it : m.shown.items)
       field = field || (it.id == m.focused && it.ctx == Impl::Menu::Field);

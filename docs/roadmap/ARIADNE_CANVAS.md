@@ -1424,8 +1424,11 @@ the canvas:
   same cell within half a second);
 - `CanvasEvent::held`: the press that began on the canvas goes on, so a drag lost while the editor
   was hidden is released;
-- `CanvasSpec::hover_keys`: Delete and Backspace with the pointer over the canvas. The editor asks
-  for them only while a node is selected, since a terminal takes the key it is given.
+- `CanvasSpec::hover_keys`: Delete and Backspace with the pointer over the canvas, while its window
+  has the focus (or the main view, for a canvas in no window). A key typed for another window, or
+  for the application in front (SH20), is not the editor's though the pointer rests on it; before
+  CV8c it deleted the selected node. The editor asks for them only while a node is selected, since a
+  terminal takes the key it is given.
 
 New backend calls, each with a default that draws nothing or falls back:
 - `begin_popup`, `end_popup` and `close_popup` (`Capabilities::popups`);

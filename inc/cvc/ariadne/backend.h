@@ -534,12 +534,13 @@ struct CanvasEvent {
   bool held = false;                // CV8c: the press that began on it goes on, dragged or not
   // CV8c: the press that began this frame (drag_started) is the user's how-manyth in a row at one
   // place: 1, 2 a double-click (ImGui's own count and time; a terminal's double press); 0 no press.
+  // Backend::canvas reports held and clicks; the main window's canvas (CV5) leaves them unset.
   int clicks = 0;
   int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
   // A fixed widget's canvas that takes the keyboard (CanvasSpec::focusable, CV8b): whether it has
   // the focus, and the key it took this frame ("Left", "Right", "Up", "Down", "Return" or
   // "Space"; "" none). CV8c: or, with CanvasSpec::hover_keys, "Delete" or "Backspace" pressed with
-  // the pointer over it.
+  // the pointer over it and the focus in its window.
   bool focused = false;
   std::string key;
   // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
@@ -602,8 +603,9 @@ struct CanvasSpec {
   float bleed = 0.0f;
   bool solid_cells = false;
   // CV8c (tf_editor:): where a canvas takes no focus of its own (ImGui), Delete and Backspace
-  // pressed while the pointer is over the box, and no text field has the keyboard, reach
-  // CanvasEvent::key: a selected node is deleted under the pointer.
+  // pressed while the pointer is over the box, its window has the focus (the main view, for a box
+  // in no window), and no text field has the keyboard, reach CanvasEvent::key: a selected node is
+  // deleted under the pointer, and never by a key typed for another window or application.
   bool hover_keys = false;
   // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
   // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a

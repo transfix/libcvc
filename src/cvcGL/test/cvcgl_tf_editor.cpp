@@ -143,7 +143,22 @@ public:
       ImGui::LogFinish();
     }
     ImGui::End();
+    if (other) {
+      ImGui::SetNextWindowPos(ImVec2(740.0f, 10.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(200.0f, 200.0f), ImGuiCond_Always);
+      ImGui::Begin("other", nullptr, ImGuiWindowFlags_NoSavedSettings);
+      ImGui::End();
+    }
     ImGui::Render();
+  }
+
+  // Set to draw a second window beside the host's, at (740, 10), 200 x 200.
+  bool other = false;
+  // The main view takes the focus (SH20), as the Runtime asks for it: ImGui's focused window is
+  // cleared at the next frame.
+  void focus_main_view() {
+    be.focus_main_view();
+    frame();
   }
 
   // Set to capture each frame's submitted text in `text`.
@@ -713,6 +728,77 @@ void outside_insert_keeps_targets() {
   chk(!h.popup_open(), "Cancel still closes the picker");
 }
 
+// Delete and Backspace are the editor's only while its window has the focus (SH20): with the focus
+// in another window, or on the main view for an editor in a window, the pointer resting on the
+// editor deletes nothing. A click in its window makes them the editor's again.
+void delete_needs_the_focus() {
+  const auto keys = [](Host &h) {
+    h.key(ImGuiKey_Delete);
+    h.key(ImGuiKey_Backspace);
+  };
+  {
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.other = true;
+    h.root({editor("tf_a", "ed_a")});
+    const std::string seed = h.get("ui.tf_a");
+    float x, y;
+    at_alpha(h.layout(), kSeed.alpha[1], x, y);
+    h.click(x, y);
+    h.click(840.0f, 110.0f);
+    chk(GImGui->NavWindow && std::string(GImGui->NavWindow->Name) == "other",
+        "a click in another window gives it the focus");
+    h.move(x, y);
+    keys(h);
+    chk(h.get("ui.tf_a") == seed,
+        "Delete and Backspace with the focus in another window leave the selected node");
+    h.click(x, y);
+    h.key(ImGuiKey_Backspace);
+    chk(h.model("ui.tf_a").alpha.size() == 3, "...and a click back in the editor's makes them its");
+  }
+  {
+    // In no window (the main view's own): the main view having the focus is the editor's having it.
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.root({editor("tf_a", "ed_a")});
+    float x, y;
+    at_alpha(h.layout(), kSeed.alpha[1], x, y);
+    h.click(x, y);
+    h.focus_main_view();
+    chk(GImGui->NavWindow == nullptr, "the main view takes the focus: ImGui has no focused window");
+    h.key(ImGuiKey_Delete);
+    chk(h.model("ui.tf_a").alpha.size() == 3, "...and an editor in the main view keeps its Delete");
+  }
+  {
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.root({ari::window("Colours", {editor("tf_a", "ed_a")})});
+    const ImGuiWindow *w = nullptr;
+    for (const ImGuiWindow *it : GImGui->Windows)
+      if (std::string(it->Name).rfind("Colours", 0) == 0 && !it->ParentWindow)
+        w = it;
+    chk(w != nullptr, "the editor's window is drawn");
+    if (!w)
+      return;
+    // Empty canvas in the window: a double-click there adds a node and selects it.
+    const float x = std::floor(w->Pos.x + 0.4f * w->Size.x), y = std::floor(w->Pos.y + 120.0f);
+    h.click(x, y);
+    h.press();
+    h.release();
+    const std::string added = h.get("ui.tf_a");
+    chk(h.model("ui.tf_a").alpha.size() == 5, "a double-click in the window's editor adds a node");
+    h.focus_main_view();
+    h.move(x, y);
+    keys(h);
+    chk(h.get("ui.tf_a") == added,
+        "Delete and Backspace with the focus on the main view leave the window's editor alone");
+    h.click(w->Pos.x + 0.5f * w->Size.x, w->Pos.y + 6.0f); // its title bar
+    h.move(x, y);
+    h.key(ImGuiKey_Delete);
+    chk(h.model("ui.tf_a").alpha.size() == 4, "...and its window focused again, Delete is its");
+  }
+}
+
 // The editor's own Add (menu) inserts a node ahead of the selected one: the Delete key must still
 // remove the node that was selected.
 void own_insert_keeps_selection() {
@@ -1076,6 +1162,7 @@ int main() {
   pinned_endpoints();
   zoom_strip();
   double_click_and_delete();
+  delete_needs_the_focus();
   context_menu();
   colour_edit();
   vinay_files();

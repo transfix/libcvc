@@ -734,9 +734,15 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   ev.dy = drag.y / s;
   ev.button = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ev.clicked || ev.drag_ended ? 1 : 0;
   // CV8c: the press's count (2: a double-click, within ImGui's time and distance), and a fixed
-  // widget's Delete or Backspace with the pointer over it while no field takes the keyboard.
+  // widget's Delete or Backspace with the pointer over it, while its window has the focus and no
+  // field takes the keyboard: a key typed for another window, or for the application in front, is
+  // not its. In no window of Ariadne's it is the main view's, which has the focus when ImGui has no
+  // focused window (focus_main_view).
   ev.clicks = ev.drag_started ? io.MouseClickedCount[ImGuiMouseButton_Left] : 0;
-  if (spec.hover_keys && ev.hovered && !io.WantTextInput) {
+  const bool window_has_focus =
+      ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+      (m_windowStylePushes.empty() && ImGui::GetCurrentContext()->NavWindow == nullptr);
+  if (spec.hover_keys && ev.hovered && window_has_focus && !io.WantTextInput) {
     if (ImGui::IsKeyPressed(ImGuiKey_Delete, false))
       ev.key = "Delete";
     else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false))
