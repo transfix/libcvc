@@ -27,9 +27,9 @@
  * receive-only. msg-recv and msg-pending refuse a bound stdout or stderr, and msg-send a bound
  * stdin, with PermissionError. msg-close and msg-stats take all three.
  *
- * spawn, spawn-isolated and fork copy the binding; spawn-opts and spawn-isolated-opts override it
- * per name (parse_spawn_stdio). A process with a binding is refused by a move until IO-1's codec
- * part carries it (IO-Q6 (b)).
+ * spawn, spawn-isolated, fork and restore copy the caller's; spawn-opts and spawn-isolated-opts
+ * override it per name (parse_spawn_stdio). A process with a binding is refused by a move until
+ * IO-1's codec part carries it (IO-Q6 (b)).
  */
 #ifndef CVC_STATE_EXEC_STDIO_BINDING_H
 #define CVC_STATE_EXEC_STDIO_BINDING_H

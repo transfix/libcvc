@@ -237,6 +237,10 @@ public:
   bool pause(int pid);
   bool resume(int pid);
   bool kill(int pid);
+  /// kill(pid) with `reason` as the process's exit error (get_exit_error), as
+  /// async_scheduler::kill(pid, reason): a process the snapshot verb ends is "moved"
+  /// (kMovedExitError). False for an unknown or finished pid.
+  bool kill(int pid, const std::string &reason);
 
   /// Put a process to sleep for the given number of seconds.
   /// The process enters `waiting` status and is automatically woken
@@ -465,6 +469,14 @@ public:
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
   /// a process with channel state the codec can't carry yet (channel_move_refusal).
   bool snapshot(int pid, cvc::state &node) const;
+  /// Why process `pid` can't be snapshotted now, as async_scheduler::can_snapshot says for a
+  /// family of one, or "" when it can: it is not here, or is being stepped; it has deep-data work
+  /// in flight; it waits for a lock or holds one; it has channel state the codec can't carry yet
+  /// (channel_move_refusal); or the isolation walk finds something it holds reached by another
+  /// process here, or by a message waiting on a channel. `what`, when given, gets the refusal's
+  /// name as to_string(move_refusal) gives it ("unknown", "current", "data work", "lock wait",
+  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps.
+  std::string snapshot_refusal(int pid, std::string *what = nullptr) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
   /// the process ran with (execute_options::env) or null for none. Returns the new pid.

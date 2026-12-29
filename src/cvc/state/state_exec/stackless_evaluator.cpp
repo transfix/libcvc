@@ -280,6 +280,75 @@ void join_path_args(std::vector<value_t> &args, std::size_t segments, const char
   args[0] = std::move(path);
 }
 
+// A ref frame's extra_strs[0] when the form names a path rather than reads it (path_place):
+// applying it gives the joined path and calls nothing. Not a name a program can bind or call.
+constexpr const char *kPathPlace = "%path-place";
+
+// Whether `form` is the argument `call` evaluates now, and `call` an ordinary call (no special
+// form) whose callee declares that argument a state path (path_native).
+bool path_argument(const eval_frame &call, const std::vector<value_t> *form) {
+  if (call.phase != eval_phase::eval_args)
+    return false;
+  const auto *expr = std::get_if<list_ptr>(&call.expr.v);
+  if (!expr || !*expr || (*expr)->empty())
+    return false;
+  const auto *head = std::get_if<symbol>(&(**expr)[0].v);
+  if (!head || detail::special_form_of(head->name) != detail::special_form::none)
+    return false;
+  const auto i = static_cast<std::size_t>(call.index);
+  if (i >= call.extra_vals.size())
+    return false;
+  const auto *arg = std::get_if<list_ptr>(&call.extra_vals[i].v);
+  if (!arg || arg->get() != form)
+    return false;
+  const value_t *callee = callee_of(call, head->name);
+  const auto *fn = callee ? std::get_if<native_fn>(&callee->v) : nullptr;
+  return fn && is_path_arg(path_args_of(*fn), i, call.extra_vals.size());
+}
+
+// Whether the top frame's ref form, `@a.b` or `(ref seg ...)`, names a path where it stands, so
+// its segments are evaluated and joined and its node isn't read (docs/STATE_EXEC_GRAMMAR.md,
+// State references):
+// - an argument a native declares a state path (path_native): the frame below is an ordinary
+//   call evaluating that argument, and this form is it (path_argument);
+// - a with-lock KEY (STATE_EXEC_LOCKS.md 4.1), or an element of a `(list ...)` KEY: the frame
+//   below is the lock form evaluating KEY (lock_enter at index 0, KEY in extra_lists[0][0]) and
+//   KEY is this form; or the frame below is KEY's call of `list`, evaluating its arguments, and
+//   the one below that the lock form.
+// A ref anywhere else (a segment of one of these, an argument a native takes as a value, an
+// argument of a function of the program's) reads its node.
+bool path_place(const evaluator_state &state) {
+  const std::size_t n = state.stack.size();
+  const auto key_of = [&](std::size_t i) -> const std::vector<value_t> * {
+    const eval_frame &f = state.stack[i];
+    if (f.phase != eval_phase::lock_enter || f.index != 0 || f.extra_lists.size() != 1 ||
+        f.extra_lists[0].empty())
+      return nullptr;
+    const auto *key = std::get_if<list_ptr>(&f.extra_lists[0][0].v);
+    return key && *key ? key->get() : nullptr;
+  };
+  const auto *form = n >= 2 ? std::get_if<list_ptr>(&state.stack[n - 1].expr.v) : nullptr;
+  if (!form || !*form)
+    return false;
+  if (const std::vector<value_t> *key = key_of(n - 2))
+    return key == form->get();
+  if (path_argument(state.stack[n - 2], form->get()))
+    return true;
+  if (n < 3 || state.stack[n - 2].phase != eval_phase::eval_args)
+    return false;
+  const std::vector<value_t> *key = key_of(n - 3);
+  const auto *call = std::get_if<list_ptr>(&state.stack[n - 2].expr.v);
+  if (!key || key->empty() || !call || call->get() != key)
+    return false;
+  const auto *head = std::get_if<symbol>(&(*key)[0].v);
+  if (!head || head->name != "list")
+    return false;
+  for (std::size_t i = 1; i < key->size(); ++i)
+    if (const auto *e = std::get_if<list_ptr>(&(*key)[i].v); e && e->get() == form->get())
+      return true;
+  return false;
+}
+
 // The state's result becomes `result`; the old one, in a slicing step, goes to its backlog.
 void set_result(exec_context &ctx, evaluator_state &state, value_t &&result) {
   value_t old = std::exchange(state.result, std::move(result));
@@ -988,7 +1057,11 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     if (!call) {
       const std::size_t before = job.nodes();
       job.bind(&cx);
-      const bool finished = job.step(slicing ? data->remaining() : 0);
+      bool finished;
+      {
+        const detail::data_job_running running(cx);
+        finished = job.step(slicing ? data->remaining() : 0);
+      }
       count_data_nodes(&cx, job.nodes() - before);
       if (finished)
         break;
@@ -1010,6 +1083,7 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     await_slot parked(cx);
     state.native_site = "native"; // a function the job called: no call site at hand (S2a.7)
     {
+      const detail::data_job_running running(cx);
       native_call_scope scope(cx, data, waiting_env(state, *work));
       value = (*fn)(call_args(call->args, &cx));
     }
@@ -1540,6 +1614,18 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   }
   case detail::special_form::ref: { // (ref seg ...): (state-ref PATH)
     detail::check_ref(args);
+    if (path_place(state)) [[unlikely]] {
+      // A path where it stands (a path argument, a with-lock KEY): its segments are evaluated
+      // and joined (step_apply), and the node isn't read.
+      frame.callee = nullptr;
+      set_one_string(ctx(), frame.extra_strs, kPathPlace);
+      fill_values(ctx(), frame.extra_vals, args);
+      make_room(ctx(), frame.results, args.size());
+      frame.phase = eval_phase::eval_args;
+      frame.index = 0;
+      push_frame(state, frame.extra_vals[0], env); // last: the stack may move `frame`
+      return;
+    }
     begin_form_call(state, frame, detail::kStateRef, args, nullptr);
     return;
   }
@@ -1861,9 +1947,14 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
       sf != detail::special_form::none) [[unlikely]] {
     name = &frame.extra_strs.at(0);
     site = form_call_site(*name);
-    if (sf == detail::special_form::ref)
+    if (sf == detail::special_form::ref) {
       join_path_args(evaled, evaled.size(), "ref");
-    else if (*name == detail::kStatePut)
+      if (*name == kPathPlace) { // a path where it stands (step_init): the path, not the node
+        value_t path = std::move(evaled[0]);
+        hand_up(ctx(), state, std::move(path));
+        return;
+      }
+    } else if (*name == detail::kStatePut)
       join_path_args(evaled, evaled.size() - 1, "<-");
   }
 

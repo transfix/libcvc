@@ -203,6 +203,9 @@ struct spawn_setup {
   /// default base with no after_register, or when the host passes spawn_flags{movable}. Ignored by
   /// a plain spawn and by spawn-isolated's fallback (the child then never moves).
   bool movable = false;
+  /// The intrinsics_context `context` holds, or null: the restore verb pins a restored process's
+  /// watches at its root and records them in its registry (restore_env::context). Optional.
+  intrinsics_context *intrinsics = nullptr;
 };
 
 /// Stage 3 (S3-Q5): what a host promises of the children of a make_spawn_context it builds.
@@ -271,7 +274,7 @@ static_assert(std::is_aggregate_v<intrinsics_context>); // hosts may brace-initi
 /// context per process and injects intrinsics before execution begins.
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx);
 
-/// The verbs that start a child process: spawn, spawn-opts, fork, spawn-isolated and
+/// The verbs that start a child process: spawn, spawn-opts, fork, restore, spawn-isolated and
 /// spawn-isolated-opts. A host that confines who starts children (a sandbox's process cap and its
 /// refusal of an isolated child, has?'s answers, a guest that may not start programs) takes the
 /// names from here, so a new spawn verb can't be missed. A constant table: no process-wide state

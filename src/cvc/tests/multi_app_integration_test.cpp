@@ -268,7 +268,7 @@ void document_registries(cvc::app &app, int index, std::ostringstream &t) {
 // Media (Ariadne part 2b): even apps play always, odd ones never, and only app 0 has a player.
 void media(cvc::app &app, int index, std::ostringstream &t) {
   namespace am = cvc::ariadne::media;
-  am::set_play_policy(app, index % 2 == 0 ? am::PlayPolicy::Always : am::PlayPolicy::Never);
+  am::set_play_policy(app, index % 2 == 0 ? am::PlayPolicy::Allow : am::PlayPolicy::Never);
   if (index == 0)
     am::register_player_factory(
         app, [](const am::PlayerSource &) { return std::unique_ptr<am::Player>(); });

@@ -71,7 +71,7 @@ constexpr std::string_view kSafeVerbs[] = {
     "ws-send",
 };
 
-constexpr std::string_view kConfined[] = {"inspect", "kill", "pause", "ps", "resume"};
+constexpr std::string_view kConfined[] = {"inspect", "kill", "pause", "ps", "resume", "snapshot"};
 
 // The major brands of an MP4 video's ftyp box (ISO/IEC 14496-12 and -14, DASH, Apple's M4V).
 constexpr std::string_view kMp4Brands[] = {"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7",

@@ -55,7 +55,7 @@ using steady = std::chrono::steady_clock;
 constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
 
 // What a guest may not call where its calls run in a program's own process (an exported call, a
-// read lane's call_now): a proc-* verb; any spawn verb (spawn_verbs(): spawn, spawn-opts,
+// read lane's call_now): a proc-* verb; any spawn verb (spawn_verbs(): spawn, spawn-opts, restore,
 // spawn-isolated and spawn-isolated-opts), whose child would get that process's verbs; and fork,
 // also one of spawn_verbs(), whose child would be a copy of that process, going on with the
 // program's own code and verbs. (A sliced call's call() of fork finds the call's data work in
