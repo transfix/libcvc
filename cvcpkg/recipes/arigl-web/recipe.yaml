@@ -4,7 +4,9 @@ recipe:
   upstream_version: "4.0.24"
   # Bumped 1 -> 2: the contour tiler (cvc::planar's clipper2, cdt and shewchuk-predicates).
   # Reset to 1 for the 4.0.24 upstream version: a version bump restarts cvc_revision.
-  cvc_revision: 1
+  # Bumped 1 -> 2: MuJoCo linked in and the Menagerie's G1 shipped (4.0.24+cvc.1 is published
+  # without them).
+  cvc_revision: 2
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
   maintainer_url: "https://cvcpkg.org"
