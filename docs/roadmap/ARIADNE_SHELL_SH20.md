@@ -1033,8 +1033,8 @@ beside its input pump (master:src/arigl/main.cpp:2644-2665).
   the menu's shortcut column. ImGui's Ctrl+Tab windowing
   (master:src/cvcGL/ImGuiOverlay.cpp:1161-1165) moves the focus as a click does: the backend
   reports the new window. arigl's own panels are host UI and take no focus. arigl-web is the same
-  backend and main; its page's blur and `visibilitychange` should call `post_focus_lost`, which
-  CV10's BK2 plans, and SH20 makes that call release the applications' keys too.
+  backend and main; since CV10's BK2 its page's blur and `visibilitychange` reach `post_focus_lost`
+  through SDL's focus events, and SH20 makes that call release the applications' keys too.
 - **FTXUI (ari).** It reports `focus_win` (master:src/cvc/ariadne/ftxui_backend.cpp:1459, 2729,
   3629, 3702-3707). A click outside every window already clears it and reaches the document unmarked
   (2793-2795). `focus_main_view()`, unhosted, clears `focus_win` and calls `set_focus("")`, which

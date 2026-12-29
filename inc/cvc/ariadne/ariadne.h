@@ -218,8 +218,9 @@ public:
   // focus keys) hands them to post_input instead.
   bool key_capture_pending() const;
   // A gamepad input newly pressed, by its name (controls.h: "A", "RT", "LeftY-", ...): the new
-  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), and nothing otherwise
-  // (a host reads its gamepad for itself). Taken at the next drain(), as a key is.
+  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), taken at the next
+  // drain(), as a key is. Otherwise only the user's input, as a key-down is, for whether an
+  // application may take the focus (ARIADNE_SPEC.md §6.1); a host reads its gamepad for itself.
   void post_pad_press(const std::string &input);
   // The gamepad in `slot` (from 0, kPadSlots of them) as it reads now, by its inputs' names
   // (controls.h): a button 1, a trigger 0 to 1, a stick's axis as a whole ("LeftX") -1 to 1. A

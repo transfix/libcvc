@@ -1821,10 +1821,10 @@ ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorde
 `paddle` enumerator. A `Runtime` entry that takes held pad readings by slot and writes
 `ariadne.input.pads.<slot>` and `ariadne.input.pad` (near `write_frame_clock`,
 `ariadne.cpp:17811-17854`) with 5.4's gating: for a mount the rule SH20 gives its held keys (SH20
-F7; until SH20 merges, BK2 applies the same test to master's focus), the leaves emptied once as it
-stops passing. arigl feeds slot 0 from `SdlGamepad` (`src/arigl/main.cpp:2666-2678`) through
-`AriRuntime::set_gamepad`; arigl calls `post_focus_lost` when SDL reports focus lost, and arigl-web
-when the page becomes hidden. The browser pad checked by hand and recorded. Tests:
+F7), the leaves emptied once as it stops passing. arigl feeds slot 0 from `SdlGamepad`
+(`src/arigl/main.cpp:2666-2678`) through `AriRuntime::set_gamepad`; arigl calls `post_focus_lost`
+when SDL reports focus lost, and arigl-web when the page becomes hidden. The browser pad checked by
+hand and recorded. Tests:
 
 1. `ControlSchemes.PaddleSchemeHasItsBindings`, beside `EachSchemeHasItsOwnBindings`
    (`src/cvc/tests/holon_sync_test.cpp:1339`); `default_control_schemes()` still returns walk,

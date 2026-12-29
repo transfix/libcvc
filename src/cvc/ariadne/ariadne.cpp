@@ -19896,7 +19896,11 @@ void Runtime::post_focus_lost() {
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
 void Runtime::post_pad_press(const std::string &input) {
-  if (input.empty() || !m_->have_key_bindings_.load())
+  if (input.empty())
+    return;
+  if (m_->window_focused_)
+    ++m_->input_serial_; // SH20 F2 (c) the user's input, as a key-down and a press are
+  if (!m_->have_key_bindings_.load())
     return;
   std::lock_guard<std::mutex> lock(m_->pressed_mutex_);
   m_->pressed_pads_.push_back(input);
