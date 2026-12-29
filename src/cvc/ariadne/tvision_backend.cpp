@@ -69,7 +69,7 @@ TvisionBackend::TvisionBackend(Options opts)
         opts.host_draws_context_menu = true; // a popup of tvision's own (Host::show_context)
         // Bodies at full colour: tvision draws each as the nearest the terminal has (§5.26).
         if (opts.palette == Options::Palette::Auto)
-          opts.palette = Options::Palette::TrueColor;
+          opts.palette = Options::Palette::Rgb24;
         return opts;
       }()) {}
 
