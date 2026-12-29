@@ -2042,10 +2042,11 @@ TEST(MainWindowFrontCanvas, WithoutTheTokenItIsRefused) {
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
 }
 
-// ARIADNE_SHELL_SH20.md F1-F3 for a canvas in front as for a scene: the shell's (app-view AS
-// "main") is the user's act and gives it the keyboard focus on the main view; a request granted
-// without the user asks for attention instead, until a press on its canvas over no window gives
-// it the focus.
+// ARIADNE_SHELL_SH20.md for a canvas in front as for a scene: the shell's (app-view AS "main") is
+// the user's act and gives it the keyboard focus on the main view (F1); its own request, with no
+// input to anything since it opened, takes it too (F2 (c)), with no attention asked; and once
+// (app-focus "") has left the main view to no application, a press on its canvas over no window
+// gives it the focus back (F3, by front_shown).
 TEST(MainWindowFrontCanvas, TheFocusFollowsItInFrontAsItFollowsAScene) {
   if (!FtxuiBackend::available())
     GTEST_SKIP() << "libcvc built without FTXUI";
@@ -2067,13 +2068,17 @@ TEST(MainWindowFrontCanvas, TheFocusFollowsItInFrontAsItFollowsAScene) {
     put(s.app, "ui.shell.shell.settings.main_window.override", "always");
     ASSERT_EQ(s.ask(), "granted");
     ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
-    ASSERT_TRUE(s.until([&] { return peek(s.app, attention) == "1"; })) << peek(s.app, attention);
-    EXPECT_NE(peek(s.app, focus), "includes.desk") << "a request takes no focus";
+    EXPECT_TRUE(s.until([&] { return peek(s.app, focus) == "includes.desk"; }))
+        << peek(s.app, focus);
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+    EXPECT_NE(peek(s.app, attention), "1") << "no input since it opened: nothing to ask";
+    ASSERT_EQ(run_in(s.rt(), "ui.shell", "(app-focus \"\")"), "");
+    ASSERT_TRUE(s.until([&] { return peek(s.app, focus).empty(); })) << peek(s.app, focus);
     s.click(60, 18); // its square, over no window
     EXPECT_TRUE(s.until([&] { return peek(s.app, focus) == "includes.desk"; }))
         << peek(s.app, focus);
     EXPECT_EQ(peek(s.app, focus_on), "main");
-    EXPECT_EQ(peek(s.app, attention), "0");
+    EXPECT_EQ(s.clicked(), "+home") << "the press is its canvas's click too";
   }
 }
 
