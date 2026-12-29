@@ -1608,7 +1608,9 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
 // one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
 // never an expression). An entry at or above a key the document's main_window: reads the user's
 // answers to applications from (its bind: + ".override", 4.14, and + ".change", SH18b) is refused:
-// never theirs to change. Null when it shares nothing.
+// never theirs to change; so is one at or above its canvas's list key (+ ".canvas.bind",
+// docs/roadmap/ARIADNE_CANVAS.md 5.1), which decides what the document's own handlers act on.
+// Null when it shares nothing.
 CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
                                                             const YAML::Node &main_window,
                                                             const std::string &where) {
@@ -1619,14 +1621,25 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
     return nullptr;
   }
   // The override and change keys, without a leading '/': whether applications may take over the
-  // main window, and change its look.
-  std::vector<std::pair<std::string, const char *>> guarded;
+  // main window, and change its look; and the canvas's list key, which list the document's own
+  // handlers act on. Each with why it is never shared.
+  struct Guarded {
+    std::string key, leaf, why;
+  };
+  std::vector<Guarded> guarded;
   if (main_window && main_window.IsMap())
     if (const YAML::Node b = main_window["bind"];
         b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(') {
       const std::string at = b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar();
-      guarded.emplace_back(at + ".override", "take over the main window");
-      guarded.emplace_back(at + ".change", "change the main window");
+      const auto answer = [](const char *what) {
+        return std::string("whether applications may ") + what +
+               " is the user's answer, never shared";
+      };
+      guarded.push_back({at + ".override", "override", answer("take over the main window")});
+      guarded.push_back({at + ".change", "change", answer("change the main window")});
+      guarded.push_back({at + ".canvas.bind", "canvas.bind",
+                         "which list its canvas shows decides what the document's own handlers "
+                         "act on, never shared"});
     }
   auto out = std::make_shared<Shares>();
   for (const auto &kv : n) {
@@ -1658,14 +1671,12 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
                  "expression) — refused");
         continue;
       }
-      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const auto &g) {
-        return to == g.first || g.first.rfind(to + ".", 0) == 0;
+      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const Guarded &g) {
+        return to == g.key || g.key.rfind(to + ".", 0) == 0;
       });
       if (above != guarded.end()) {
-        const std::string leaf = above->first.substr(above->first.rfind('.') + 1);
-        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->first +
-                 ", which main_window: reads " + leaf + " from — refused: whether applications " +
-                 "may " + above->second + " is the user's answer, never shared");
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->key +
+                 ", which main_window: reads " + above->leaf + " from — refused: " + above->why);
         continue;
       }
       if (std::any_of(out->settings.begin(), out->settings.end(),
@@ -2138,12 +2149,15 @@ CVC_ARI_NOINLINE void parse_settings(Ctx &ctx, const YAML::Node &n, const std::s
 // subtree read each frame, and the literal fields, as leaves (main_window.h), the defaults for
 // leaves the subtree does not hold. `image:` and `video:` may be a URI alone; a colour may be
 // written as text or [r, g, b]; a gradient's colours as a list, each a colour or {color, at}.
+// `canvas:` (docs/roadmap/ARIADNE_CANVAS.md 5.1) gives leaves (bind, view as [x, y, w, h], fit,
+// y_up) and, as a canvas: widget of the block's own, the handlers, pick:, pointer:, tooltip: and
+// a view: that is a key or an expression.
 CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ctx,
                                                                          const YAML::Node &n) {
   auto spec = std::make_shared<MainWindowSpec>();
   if (!n.IsMap()) {
     ctx.warn("ari: main_window: must be a map (show:, image:, video:, color:, gradient:, "
-             "override:, bind:) — ignored");
+             "canvas:, override:, bind:) — ignored");
     return spec;
   }
   const auto scalar_text = [](const YAML::Node &v) -> std::string {
@@ -2196,6 +2210,42 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
       }
+    } else if (key == "canvas") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: canvas: is { bind, view, fit, y_up, and a canvas:'s "
+                 "handlers } — ignored");
+        continue;
+      }
+      // The handlers and what else is the document's own: a canvas: widget's keys, parsed as one.
+      // Its bind: is a stand-in, so it parses as a canvas with a list: the list it shows is the
+      // canvas.bind leaf's, which emit_main_canvas sets on it each frame.
+      YAML::Node own(YAML::NodeType::Map);
+      own["canvas"] = "main window";
+      own["bind"] = "main_window.canvas";
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk == "bind" || fk == "fit" || fk == "y_up") {
+          put("canvas." + fk, f.second);
+        } else if (fk == "view") {
+          if (f.second.IsSequence()) {
+            std::string t;
+            for (const YAML::Node &c : f.second)
+              t += (t.empty() ? "" : ",") + (c.IsScalar() ? c.Scalar() : std::string("?"));
+            spec->defaults.emplace_back("canvas.view", t);
+          } else {
+            own["view"] = f.second; // a key or an expression, read each frame
+          }
+        } else if (fk == "pick" || fk == "pointer" || fk == "on" || fk == "tooltip" ||
+                   fk == "on_click" || fk == "on_hover" || fk == "on_hover_end" ||
+                   fk == "on_drag" || fk == "on_drag_start" || fk == "on_drag_end") {
+          own[fk] = f.second;
+        } else if (!ext(fk)) {
+          ctx.warn("ari: main_window: canvas: has no key '" + fk + "' — ignored");
+        }
+      }
+      auto cw = std::make_shared<Widget>();
+      parse_widget(ctx, own, *cw);
+      spec->canvas = std::move(cw);
     } else if (key == "gradient") {
       if (!v.IsMap()) {
         ctx.warn("ari: main_window: gradient: is { angle, colors } — ignored");
@@ -4972,6 +5022,13 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
 // §12 the mount, `w`, around its parsed fragment (its child): its id, scope and name, the scripts
 // and requirements the fragment carries for the Runtime, the holes and channels the mount grants,
 // and the needs the fragment declares. The fragment's warnings go to the host document's.
+// docs/roadmap/ARIADNE_CANVAS.md 5.2 a mounted fragment's main_window: that says show: canvas: read
+// (MountScene::main_window), as what the main view shows while its application is in front.
+bool mounted_main_canvas(const YAML::Node &frag) {
+  const YAML::Node mw = frag.IsMap() ? frag["main_window"] : YAML::Node();
+  return mw && mw.IsMap() && mw["show"] && mw["show"].IsScalar() && mw["show"].Scalar() == "canvas";
+}
+
 CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::string &uri,
                                    const YAML::Node &frag, Ctx &sub, Widget &w) {
   for (const std::string &m : sub.warnings)
@@ -5100,9 +5157,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   w.grants = std::move(grants);
   // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
   // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
-  // the Settings window of the document that loads it while it runs.
+  // the Settings window of the document that loads it while it runs. A main_window: that shows a
+  // canvas is read (ARIADNE_CANVAS.md 5.2): what the main view shows while it is in front.
   for (const char *k : {"main_window", "front"})
-    if (frag.IsMap() && frag[k])
+    if (frag.IsMap() && frag[k] && !(std::string(k) == "main_window" && mounted_main_canvas(frag)))
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
   // ARIADNE_THEMES.md 4.1 (Q11) so is the look: the shell's, never a module's.
@@ -5442,8 +5500,9 @@ void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommand
 }
 
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
-// `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
-// (its keys: are its grants', finish_mount). Null when the fragment has none of them.
+// `sub`: its scene:, scenes:, data: and assets:, its main_window: when it shows a canvas, and the
+// load: node's view: and in_background: (its keys: are its grants', finish_mount). Null when the
+// fragment has none of them.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
                                                                const YAML::Node &frag, Ctx &sub,
@@ -5474,7 +5533,11 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     else
       ctx.warn("ari: load '" + uri + "': in_background: is run or hold — it runs");
   }
-  if (!ms->has_scene() && ms->data.empty())
+  // ARIADNE_CANVAS.md 5.2 its main canvas, in its own context (its bind: and its canvas's are its
+  // own keys).
+  if (mounted_main_canvas(frag))
+    ms->main_window = parse_main_window(sub, frag["main_window"]);
+  if (!ms->has_scene() && ms->data.empty() && !ms->main_window)
     return nullptr;
   return ms;
 }
