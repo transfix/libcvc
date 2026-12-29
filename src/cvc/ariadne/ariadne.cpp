@@ -2011,7 +2011,7 @@ std::string app_id_of(const std::string &app_scope) {
 // (ARIADNE_SHELL_SH20.md F1, F2) says who put it there, for the focus: the user (Allow included),
 // or its own request granted without the user. Does nothing without a front: key.
 void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request,
-               MainViewGate::FrontBy by = MainViewGate::FrontBy::User) {
+               MainViewGate::FrontBy by) {
   if (g.front_key.empty())
     return;
   write<std::string>(app, g.front_key, id);
@@ -2020,6 +2020,11 @@ void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_re
     g.last_by = by;
     ++g.serial;
   }
+}
+// The same, put there by its own request when `by_request`, else by the user.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+  set_front(g, app, id, by_request,
+            by_request ? MainViewGate::FrontBy::Request : MainViewGate::FrontBy::User);
 }
 // Application `id` out of the main view if it is there, and no longer there by request (call with
 // g.m held).
@@ -2051,7 +2056,7 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
     return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
   MainViewGate::Ask &ask = g.asks[app_scope];
   if (ov == MainWindowOverride::Always || ask.allowed) {
-    set_front(g, app, id, true, MainViewGate::FrontBy::Request); // SH20 F2: not the user's act
+    set_front(g, app, id, true);
     return "granted";
   }
   // Ask the user, once while the question stands: a dismissed notice may be asked again.
@@ -15748,7 +15753,8 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         if (it->second.notice != 0)
           cvc::notify_clear(app, it->second.notice);
         it->second.notice = 0;
-        set_front(g, app, app_id_of(scope), true); // SH20 F1 the user's: it takes the focus
+        // SH20 F1 the user's own click, so it takes the focus
+        set_front(g, app, app_id_of(scope), true, MainViewGate::FrontBy::User);
       }
       return true;
     }
