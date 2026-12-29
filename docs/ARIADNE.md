@@ -13239,9 +13239,12 @@ Measured in CI (2026-10-20):
   finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
   have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
   The 20 helices and 2 sheets are the same.
+- canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
+  They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
+  lines and dashes, and of the turned text. The shapes' insides are within 2.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
-  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features` and
+  `canvas` have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
