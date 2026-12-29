@@ -398,7 +398,7 @@ void register_verbs(const std::shared_ptr<se::environment> &env, se::async_host 
                               const std::string c = conv_arg(args, 1, verb);
                               const cvc::net::E2eeMessage m = message_of(arg(args, 2, verb), verb);
                               const cvc::net::E2eeOpened o = store->open_message(h, c, m);
-                              using S = cvc::net::E2eeOpened::Status;
+                              using S = cvc::net::E2eeOpened::OpenStatus;
                               const bool ok = o.status == S::ok || o.status == S::cached;
                               return se::make_dict({{"ok", se::value_t(ok)},
                                                     {"status", cvc::net::to_string(o.status)},
