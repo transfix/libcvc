@@ -1813,7 +1813,7 @@ TEST(MainWindowTerminal, FtxuiDrawsTheCanvasBehindTheWindowsAndAClickNamesTheSha
   cvc::app app;
   AppRuntime art(app, "ui.desk");
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   FtxuiBackend be(o);
   art.set_backend(be);
   const std::vector<std::string> warns = art.load(doc.string());
@@ -1869,7 +1869,7 @@ TEST(MainWindowTerminal, TvisionDrawsTheCanvasAsItsDesktop) {
   cvc::app app;
   AppRuntime art(app, "ui.desk");
   FtxuiBackend::Options o;
-  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
   TvisionBackend tv(o);
   art.set_backend(tv);
   EXPECT_TRUE(art.load(doc.string()).empty());
