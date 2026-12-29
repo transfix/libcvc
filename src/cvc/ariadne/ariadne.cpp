@@ -80,6 +80,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h> // parse, parse_error
 #include <cvc/state/state_exec/process.h>
+#include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
@@ -693,8 +694,9 @@ uint64_t action_max_memory(cvc::state &root) {
 // 5000) and ariadne.limits.action_max_time (seconds, default 0.1), read on every submission like
 // the memory budget; 0 = no limit. The action's async calls are charged to both
 // (docs/STATE_EXEC_EXCEPTIONS.md 3.8), so a host whose documents call long-running async verbs
-// raises them. They are app-wide, outside any document's prefix, so a document can't raise its
-// own. A missing or unparsable value keeps the default.
+// raises them. These, at the application's root, are the outermost document's caps, which the host
+// sets, or that document's state: (§8.3); a mounted document's are its outer document's
+// (Runtime::Impl::action_caps). A missing or unparsable value keeps the default.
 uint64_t action_max_steps(cvc::state &root) {
   return limit_setting(root, "ariadne.limits.action_max_steps", 5000);
 }
@@ -726,6 +728,43 @@ double action_max_time(cvc::state &root) {
   const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
   return end == v.c_str() + v.size() && std::isfinite(seconds) && seconds >= 0.0 ? seconds
                                                                                  : kDefault;
+}
+
+// §7.5 the caps an action runs under: its steps, its seconds and its bytes; 0 is no cap.
+struct ActionCaps {
+  uint64_t steps = 0;
+  double time = 0.0;
+  uint64_t memory = 0;
+};
+
+// The tighter of two caps, where 0 is none.
+template <typename T> T tighter_cap(T a, T b) { return a == 0 ? b : b == 0 ? a : std::min(a, b); }
+
+// The cap the tree setting `key` holds, as action_max_steps and action_max_memory read theirs: a
+// decimal integer. nullopt when it is missing or unparsable.
+std::optional<uint64_t> count_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  uint64_t n = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (v.empty() || ec != std::errc() || end != v.data() + v.size())
+    return std::nullopt;
+  return n;
+}
+
+// ... and as action_max_time reads its: seconds, finite and not negative.
+std::optional<double> seconds_cap(cvc::state &root, const std::string &key) {
+  cvc::state *node = root.findDescendant(key);
+  if (!node)
+    return std::nullopt;
+  const std::string v = node->value();
+  char *end = nullptr;
+  const double seconds = v.empty() ? -1.0 : std::strtod(v.c_str(), &end);
+  if (end != v.c_str() + v.size() || !std::isfinite(seconds) || seconds < 0.0)
+    return std::nullopt;
+  return seconds;
 }
 
 // §13.8 a resident's per-step time cap: the tree setting ariadne.limits.resident_max_step_time
@@ -927,12 +966,22 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   return true;
 }
 
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds) {
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds, bool nested) {
   // ARIADNE_SHELL.md 4.12 a sandboxed document seeds nothing at the app root. Its loader leaves
   // such a seed out, named; this holds wherever the seeds came from. -1: not asked yet.
   int sandboxed = -1;
   // A write through a link hole reaches its target.
   for (const auto &[path, value] : seeds) {
+    // §7.5 a nested document's action caps are its outer document's to give: its
+    // /ariadne.limits.action_max_* is its own ariadne.limits.action_max_*, in its scope, which its
+    // mounts: entry's limits.own_max lets count (Runtime::Impl::action_caps). A sandboxed
+    // document's loader already made it that relative key.
+    if (nested &&
+        (path == "/ariadne.limits.action_max_steps" || path == "/ariadne.limits.action_max_time" ||
+         path == "/ariadne.limits.action_max_memory")) {
+      write<std::string>(app, resolve_bind(prefix, path.substr(1)), value);
+      continue;
+    }
     if (!path.empty() && path[0] == '/') {
       if (sandboxed < 0)
         sandboxed = !prefix.empty() && !scope_principal(app, prefix).local() ? 1 : 0;
@@ -1515,16 +1564,18 @@ private:
         return;
       }
       se::native_fn inner = *fn;
-      env_->set(name,
-                se::value_t(se::native_fn([this, inner, live](se::call_args args) -> se::value_t {
-                  if (rec_) {
-                    if (live)
-                      rec_->live = true;
-                    else
-                      note_read(args);
-                  }
-                  return inner(args);
-                })));
+      const std::uint32_t paths = se::path_args_of(inner); // @a.b stays a path (path_native)
+      env_->set(name, se::value_t(se::with_path_args(
+                          [this, inner, live](se::call_args args) -> se::value_t {
+                            if (rec_) {
+                              if (live)
+                                rec_->live = true;
+                              else
+                                note_read(args);
+                            }
+                            return inner(args);
+                          },
+                          paths)));
     };
     for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
                              "state-json", "state-child-names", "state-info", "state-ref"})
@@ -1823,9 +1874,9 @@ int spawn_groups_on(cvc::state &root) {
   return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
-// The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
-// channel lint reads them. The walk
+// The channels a program names statically: the first argument of each (msg-send ...),
+// (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...) written as a string or a
+// literal @path (literal_state_path), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1839,8 +1890,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
         if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
             head->name == "msg-close" || head->name == "msg-stats")
-          if (const auto *s = std::get_if<std::string>(&l[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = se::literal_state_path(l[1]))
+            out.push_back(std::move(*s));
     stack.emplace_back(&l, 0);
   };
   enter(v);
@@ -2039,7 +2090,7 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
   if (!why_not_shown(g, id).empty())
     return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
   MainViewGate::Ask &ask = g.asks[app_scope];
-  if (ov == MainWindowOverride::Always || ask.allowed) {
+  if (ov == MainWindowOverride::Allow || ask.allowed) {
     set_front(g, app, id, true);
     return "granted";
   }
@@ -4197,6 +4248,8 @@ struct Runtime::Impl {
                               const std::string &canonical, bool catalog) const;
   Runtime::MountBudget mount_budget(const MountSlot &slot) const;
   void apply_mount_budget(MountSlot &slot);
+  // §7.5 the caps an action in `scope` runs under: its outer document's, as below.
+  ActionCaps action_caps(const std::string &scope) const;
   void measure_mounts(); // their memory, their time held at the limit, the notice, the mirror
   void emit_budget_window();
   // ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----
@@ -5088,7 +5141,7 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
     rq.decode_apart = apart && icons_apart(rq.scope);
     media::ImageView v;
     const std::string name = media_picture(rq, v);
-    if (v.status == media::Status::Ready)
+    if (v.status == media::LoadStatus::Ready)
       look.icon = name;
     else if (w.menu_icons)
       look.letter = icon_letter(shown);
@@ -5481,7 +5534,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
     // state: seeds (§5.3) just before. Kept in ran_inits, NOT cleared on reconcile — a one-shot
     // seed, never re-run per frame/rebuild.
     if ((!w.state_seeds.empty() || !w.init_script.empty()) && ran_inits.insert(sub_prefix).second) {
-      seed_state(app, sub_prefix, w.state_seeds);
+      seed_state(app, sub_prefix, w.state_seeds, /*nested=*/true);
       if (!w.init_script.empty())
         run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
                        w.init_script);
@@ -6989,7 +7042,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         rq.w = 3 * std::max(16, static_cast<int>(std::lround(w.icon_size)));
         media::ImageView v;
         const std::string name = media_picture(rq, v);
-        if (v.status == media::Status::Ready)
+        if (v.status == media::LoadStatus::Ready)
           look.icon = name;
       } else if (!icon.empty() && !media::is_uri(icon)) {
         look.icon = icon; // a host-published picture
@@ -7284,9 +7337,9 @@ int Runtime::Impl::fill_width(const Widget &w) {
 
 std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::ImageView &v) {
   v = image_cache().image(rq);
-  drew_loading = drew_loading || v.status == media::Status::Loading;
+  drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
   std::string name;
-  if (v.status == media::Status::Ready) {
+  if (v.status == media::LoadStatus::Ready) {
     name = v.name;
     if (v.animation) {
       // An animated GIF or WebP: the frame for now on a loop every widget showing it shares, a
@@ -7308,7 +7361,7 @@ std::string Runtime::Impl::media_picture(const media::ImageRequest &rq, media::I
     }
   } else {
     // One placeholder per box shape and state, shared by every widget with that box.
-    const bool failed = v.status == media::Status::Failed;
+    const bool failed = v.status == media::LoadStatus::Failed;
     const int ph = media::placeholder_height(rq.w, rq.h, rq.shape);
     name = std::string("media:placeholder:") + (failed ? "failed:" : "loading:") +
            std::to_string(rq.w) + "x" + std::to_string(ph) +
@@ -7347,7 +7400,8 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
     const media::ImageView seen = image_cache().peek(rq);
     float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
                    static_cast<float>(rq.w);
-    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+    if (seen.status == media::LoadStatus::Ready && seen.image.width() > 0 &&
+        seen.image.height() > 0) {
       const double a = static_cast<double>(seen.image.height()) / seen.image.width();
       aspect = static_cast<float>(a);
       if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
@@ -7372,7 +7426,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
   // is drawn in the box it allows, fitted by fit:, its placeholder that box's while it loads.
-  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::Status::Ready &&
+  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::LoadStatus::Ready &&
       v.image.width() > 0 && v.image.height() > 0) {
     const double a = static_cast<double>(v.image.height()) / v.image.width();
     const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
@@ -7386,7 +7440,7 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   if (rq.h > 0 && w.img_h <= 0)
     aspect = static_cast<float>(rq.h) / static_cast<float>(rq.w); // max_aspect's box
   else if (rq.h <= 0)
-    aspect = v.status == media::Status::Ready && v.image.width() > 0
+    aspect = v.status == media::LoadStatus::Ready && v.image.width() > 0
                  ? static_cast<float>(v.image.height()) / static_cast<float>(v.image.width())
                  : static_cast<float>(media::placeholder_height(rq.w, 0, rq.shape)) /
                        static_cast<float>(rq.w);
@@ -7394,12 +7448,12 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   const std::string caption = (label && *label) ? std::string(label) : std::string("image");
   if (!backend->draw_image(name.c_str(), width)) // a backend with no image path: say what it is
     backend->text_value(caption.c_str(),
-                        v.status == media::Status::Ready
+                        v.status == media::LoadStatus::Ready
                             ? uri
                             : std::string("(") + media::status_name(v.status) + ")");
   else
     offer_save(w, uri, /*video=*/false); // §5.29 Save image... in its context menu
-  if (v.status == media::Status::Failed)
+  if (v.status == media::LoadStatus::Failed)
     backend->set_tooltip((caption + ": " + v.error).c_str());
   write_media_status(w.media_status, v);
 }
@@ -7777,8 +7831,8 @@ bool Runtime::Impl::backdrop_of(const Widget &w, bool window, bool cell, Backdro
     rq.w = std::max(1, image_cache().limits().max_image_px / 2);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
-    if (v.status == media::Status::Ready) {
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+    if (v.status == media::LoadStatus::Ready) {
       publish_media(v);
       bd.image = v.name;
     }
@@ -8009,8 +8063,8 @@ void Runtime::Impl::emit_player(const Widget &w, const char *label) {
       rq.fit = w.img_fit;
       rq.shape = w.img_shape;
       const media::ImageView v = image_cache().image(rq);
-      drew_loading = drew_loading || v.status == media::Status::Loading;
-      if (v.status == media::Status::Ready) {
+      drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
+      if (v.status == media::LoadStatus::Ready) {
         publish_media(v);
         name = v.name;
         if (v.image.width() > 0)
@@ -9042,7 +9096,7 @@ std::string Runtime::Impl::tray_picture(const Widget &w) {
   rq.shape = media::Shape::Circle;
   media::ImageView v;
   const std::string name = media_picture(rq, v);
-  return v.status == media::Status::Ready ? name : std::string();
+  return v.status == media::LoadStatus::Ready ? name : std::string();
 }
 
 namespace {
@@ -9837,6 +9891,42 @@ void Runtime::Impl::apply_mount_budget(MountSlot &slot) {
   slot.account->max_memory.store(slot.budget.memory, std::memory_order_relaxed);
 }
 
+// §7.5 the caps an action in `scope` runs under. Outside every mounts: entry, the application's:
+// the settings ariadne.limits.action_max_steps, _time and _memory at the root (the host's, or the
+// outermost document's state:). In one, its outer document's, those of the scope its slot is in,
+// unless the entry's leaves limits.<cap> give others; and where its leaf limits.own_max.<cap> lets
+// it, the entry's own ariadne.limits.<cap> in its scope, held to that most. The entry's leaves are
+// under the slot's key, in the outer document's scope, where the entry cannot write. Whatever they
+// say, a cap is never more than the outer document's, so no document passes a mount of its own,
+// or itself mounted again, more than it has. Read on every submission, as the settings are.
+ActionCaps Runtime::Impl::action_caps(const std::string &scope) const {
+  cvc::state &root = cvc::state::instance(app);
+  const std::string *sub = nullptr;
+  const MountSlot *in = nullptr;
+  for (const auto &[s, slot] : mount_slots_) // the deepest entry the scope is under
+    if (path_under(scope, s) && (!sub || s.size() > sub->size())) {
+      sub = &s;
+      in = &slot;
+    }
+  if (!in)
+    return {action_max_steps(root), action_max_time(root), action_max_memory(root)};
+  const ActionCaps outer = action_caps(in->parent_scope);
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string leaves = in->slot_key + sep + in->as + sep + "limits" + sep;
+  const std::string most = leaves + "own_max" + sep;
+  const std::string own = *sub + sep + "ariadne" + sep + "limits" + sep;
+  const auto pick = [&](const char *name, auto outer_cap, auto read) {
+    auto cap = read(root, leaves + name).value_or(outer_cap);
+    if (const auto allowed = read(root, most + name))
+      if (const auto asked = read(root, own + name))
+        cap = tighter_cap(*asked, *allowed);
+    return tighter_cap(cap, outer_cap);
+  };
+  return {pick("action_max_steps", outer.steps, count_cap),
+          pick("action_max_time", outer.time, seconds_cap),
+          pick("action_max_memory", outer.memory, count_cap)};
+}
+
 std::shared_ptr<cvc::state_exec::frame_account>
 Runtime::Impl::account_for(const std::string &scope) const {
   // The deepest mounts: entry the scope is under: a mount's own nested mounts run on its budget.
@@ -10220,7 +10310,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
-    seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
+    // Just before init:, which may override them.
+    seed_state(app, sub, wrapper.state_seeds, /*nested=*/true);
     if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
@@ -11176,7 +11267,12 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
-    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    // SH17d-10 a reference to one of its data's outputs reads as the store's payload.
+    std::optional<SandboxOutputLookup> outputs;
+    se::cbor_options o = cbor_symbols();
+    if (slot.replica)
+      o.handles = &outputs.emplace(*slot.replica);
+    const se::value_t list = se::decode_cbor(args->data, o);
     const auto *items = std::get_if<se::list_ptr>(&list.v);
     if (!items || !*items)
       throw std::invalid_argument("not a list");
@@ -11227,9 +11323,10 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
     opts.owner = owner_;
     own_scope(opts, *ac);
     opts.account = nullptr; // the shell's work on its behalf: the gate's quantities bound it
-    opts.max_steps = action_max_steps(root);
-    opts.max_time = action_max_time(root);
-    opts.max_memory = action_max_memory(root);
+    const ActionCaps caps = action_caps(scope);
+    opts.max_steps = caps.steps;
+    opts.max_time = caps.time;
+    opts.max_memory = caps.memory;
     const int pid = current_sched().execute(program, opts);
     l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac), std::move(files)};
   } catch (const std::exception &e) {
@@ -13877,9 +13974,9 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
-    drew_loading = drew_loading || v.status == media::Status::Loading;
+    drew_loading = drew_loading || v.status == media::LoadStatus::Loading;
     main_window_status(media::status_name(v.status), v.error);
-    if (v.status != media::Status::Ready)
+    if (v.status != media::LoadStatus::Ready)
       return std::string();
     publish_media(v);
     return v.name;
@@ -17779,11 +17876,12 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   }
   if (l) {
     cvc::state &root = cvc::state::instance(app);
+    const ActionCaps caps = action_caps(action_prefix);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(
-                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
-        {"max_time", se::value_t(action_max_time(root))},
-        {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
+        {"max_steps",
+         se::value_t(static_cast<std::int64_t>(action.max_steps ? *action.max_steps : caps.steps))},
+        {"max_time", se::value_t(caps.time)},
+        {"max_memory", se::value_t(static_cast<std::int64_t>(caps.memory))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
     std::vector<std::pair<std::string, se::value_t>> event;
     if (action.has_event) {
@@ -17816,7 +17914,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   // writes chrooted to the action's mount prefix.
   try {
     cvc::state &root = cvc::state::instance(app);
-    const uint64_t max_bytes = action_max_memory(root);
+    const ActionCaps caps = action_caps(action_prefix);
+    const uint64_t max_bytes = caps.memory;
     // Placed first (a move retires the action groups), then put in an action group or the
     // document's group (S3d, S3-Q11: place_action).
     ensure_placement(/*submitting=*/true);
@@ -17858,8 +17957,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
-    opts.max_time = action_max_time(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : caps.steps;
+    opts.max_time = caps.time;
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
     const int pid = sched.execute(action.functions + script, opts);
@@ -17909,9 +18008,9 @@ void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vect
     const auto info = on.get_process_info(pid);
     if (info && !se::is_finished(info->status))
       return false; // still in flight
-    if (info && info->status == se::process_status::killed)
-      warn_once(std::string("ari: on: spawned program did not complete: ") +
-                on.get_exit_error(pid).value_or("killed"));
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
+      warn_once("ari: on: spawned program did not complete: " + why); // a moved one goes on
     else if (info && info->status == se::process_status::failed)
       warn_once(std::string("ari: on: spawned program failed: ") +
                 failure_report(info->exit_exception, info->exit_error));
@@ -18044,11 +18143,12 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
       done(how);
       return true;
     }
-    if (info && info->status == se::process_status::killed)
+    const std::string why = on.get_exit_error(pid).value_or("killed");
+    if (info && info->status == se::process_status::killed && why != se::kMovedExitError)
       // The exit error says why: a syntax error (scripts are read inside the process), a runtime
-      // error or a resource limit.
-      warn_once(std::string("ari: on: ") + what + " did not complete: " +
-                on.get_exit_error(pid).value_or("killed") + program_tag(script));
+      // error or a resource limit. A moved one goes on where it was restored: no warning.
+      warn_once(std::string("ari: on: ") + what + " did not complete: " + why +
+                program_tag(script));
     else if (info && info->status == se::process_status::failed)
       // An exception the program didn't catch: its class, message and where it was raised.
       warn_once(std::string("ari: on: ") + what + " failed: " +
@@ -19092,9 +19192,10 @@ int Runtime::start_process(LaneProcess p) {
       cap("max_time", lower(5.0, p.max_time));
       cap("max_memory", static_cast<std::int64_t>(p.max_memory));
     } else if (action) {
-      cap("max_steps", static_cast<std::int64_t>(lower(action_max_steps(root), p.max_steps)));
-      cap("max_time", lower(action_max_time(root), p.max_time));
-      cap("max_memory", static_cast<std::int64_t>(lower(action_max_memory(root), p.max_memory)));
+      const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+      cap("max_steps", static_cast<std::int64_t>(lower(caps.steps, p.max_steps)));
+      cap("max_time", lower(caps.time, p.max_time));
+      cap("max_memory", static_cast<std::int64_t>(lower(caps.memory, p.max_memory)));
     } else {
       cap("max_steps", static_cast<std::int64_t>(p.max_steps));
       cap("max_time", p.max_time);
@@ -19144,9 +19245,10 @@ int Runtime::start_process(LaneProcess p) {
     opts.max_time = lower(5.0, p.max_time);
     opts.max_memory = p.max_memory;
   } else if (action) {
-    opts.max_steps = lower(action_max_steps(root), p.max_steps);
-    opts.max_time = lower(action_max_time(root), p.max_time);
-    opts.max_memory = lower(action_max_memory(root), p.max_memory);
+    const ActionCaps caps = m_->action_caps(p.scope.empty() ? m_->prefix : p.scope);
+    opts.max_steps = lower(caps.steps, p.max_steps);
+    opts.max_time = lower(caps.time, p.max_time);
+    opts.max_memory = lower(caps.memory, p.max_memory);
   } else {
     opts.max_steps = p.max_steps;
     opts.max_time = p.max_time;

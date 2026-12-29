@@ -3024,10 +3024,10 @@ TEST(Groups, S3bI_AHostProxiedWrapperFollowsThePumpingGroup) {
 }
 
 // spawn-isolated with a set registered for the caller's owner hands the set a request (S3-Q4's
-// split): the script, a plain spawn's options with no account, the copied args (a later change
-// to the parent's list unseen) or none, and the parent's context; the pid is the set's. The copy
-// is the request's alone when the set gets it: the copy job, still alive then, keeps no owner of
-// it (a movable child's walk at its target would see one).
+// split): the script, a plain spawn's options (the parent's caps among them) with no account, the
+// copied args (a later change to the parent's list unseen) or none, and the parent's context; the
+// pid is the set's. The copy is the request's alone when the set gets it: the copy job, still
+// alive then, keeps no owner of it (a movable child's walk at its target would see one).
 TEST(Groups, S3bI_SpawnIsolatedPlacesThroughTheOwnersSet) {
   s2a_app w(0, 1000);
   s2a_group gw(w.app, w.tree, "s3bi-o");
@@ -3049,6 +3049,7 @@ TEST(Groups, S3bI_SpawnIsolatedPlacesThroughTheOwnersSet) {
   EXPECT_EQ(r.opts.priority, 3);
   EXPECT_EQ(r.opts.owner, "s3bi-o");
   EXPECT_EQ(r.opts.parent_pid, parent);
+  EXPECT_EQ(r.opts.max_time, kProcessCeiling) << "the parent's caps";
   EXPECT_EQ(r.opts.account, nullptr);
   EXPECT_EQ(r.opts.env, nullptr) << "the set makes the child's env";
   EXPECT_EQ(r.parent, &gw.ictx);
@@ -3378,11 +3379,12 @@ public:
   ~is_parent() { env.reset(); }
 
   async_scheduler &sched() { return group->sched(); }
-  // Before the group is attached, or under its token.
-  int submit(const std::string &script) {
-    execute_options o;
+  // Before the group is attached, or under its token. With `o`'s caps, and the ceiling for its
+  // time when it gives none.
+  int submit(const std::string &script, execute_options o = {}) {
     o.env = environment::extend(env);
-    o.max_time = kProcessCeiling;
+    if (o.max_time == 0.0)
+      o.max_time = kProcessCeiling;
     return group->execute(script, o);
   }
   std::vector<int> children() {
@@ -3663,6 +3665,55 @@ TEST(Groups, IS_IO2_ABoundIsolatedChildStaysInItsCallersGroup) {
       EXPECT_EQ(c.group, p.group.get()) << "a bound child runs in its caller's group";
     else
       EXPECT_GE(is_index_of(gs, c.group), 0) << "an unbound child is placed by the set";
+  }
+}
+
+// SC-1: a spawn-isolated child that a spawn set places in one of its groups has its parent's caps
+// there, and that group holds it to them. A parent with 5000 steps, a step time cap and 50
+// messages spawns a loop of 100,000 rounds: the set's group kills it at its 5000th step, and its
+// row has the parent's caps. Before, it ran to its end there (child_options gave it no caps).
+TEST(Groups, SC01_AnIsolatedChildKeepsItsParentsCapsInASetsGroup) {
+  is_app w(0);
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, "sc01p", "sc01p", make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "sc01p", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  const std::string child =
+      R"((begin (where "kid") (set i 0) (while (< i 100000) (set i (+ i 1))) i))";
+  execute_options caps;
+  caps.max_steps = 5000;
+  caps.max_step_time = 5.0;
+  caps.max_messages = 50;
+  const int pid = p.submit("(note-child (spawn-isolated " + is_lit(child) + " \"kid\"))", caps);
+  ASSERT_TRUE(is_pump_listed(w.pool, all, 97, [&] { return is_quiet(all); }))
+      << "the processes never ended";
+  EXPECT_EQ(p.sched().get_process_info(pid)->status, process_status::terminated);
+  const std::vector<int> kids = p.children();
+  ASSERT_EQ(kids.size(), 1u);
+  const std::vector<is_where::call> calls = where->get();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_GE(is_index_of(gs, calls[0].group), 0) << "the child ran outside the set's groups";
+  std::optional<process_info> info;
+  for (exec_group *g : gs)
+    if (!info)
+      info = g->sched().get_process_info(kids[0]);
+  if (info) {
+    EXPECT_EQ(info->status, process_status::killed);
+    EXPECT_EQ(info->exit_error.value_or(""), "max_steps_exceeded");
+    EXPECT_LE(info->step_count, 5000u + 16u);
+    EXPECT_EQ(info->max_messages, 50u);
+    EXPECT_EQ(info->max_time, kProcessCeiling);
+  } else {
+    const std::optional<published_process> row = set->ended(kids[0]);
+    ASSERT_TRUE(row) << "the child is in no group and not in the set's ring";
+    EXPECT_EQ(row->status, process_status::killed);
+    EXPECT_LE(row->steps, 5000u + 16u);
+    EXPECT_EQ(row->max_messages, 50u);
+    EXPECT_EQ(row->max_time, kProcessCeiling);
   }
 }
 

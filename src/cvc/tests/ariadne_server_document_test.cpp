@@ -955,6 +955,17 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   ASSERT_TRUE(origin->outcome.ok) << origin->outcome.code << ": " << origin->outcome.message;
   EXPECT_EQ(text(origin->outcome.value), text(cvc::state_exec::value_t(std::string("builtin"))))
       << "a built-in's exception (ARIADNE_SPEC.md 11.3), not the writer's name";
+
+  // @pose is the path pose (path_native), so the gate checks it as it checks "pose": a gate
+  // that dropped the mark would read the node ("relay") and write somewhere else.
+  const auto at_pose = run_client(doc, "p1", "(state-set @pose \"teleported\")");
+  step_until_done(doc, {at_pose});
+  ASSERT_TRUE(at_pose->done);
+  EXPECT_FALSE(at_pose->outcome.ok);
+  EXPECT_NE(at_pose->outcome.message.find("PermissionError"), std::string::npos)
+      << at_pose->outcome.message;
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.relay"), "<absent>");
 }
 
 // T1-1: (<- @path v) writes through state-put, which the gate wraps as it wraps state-set, and

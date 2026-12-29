@@ -47,8 +47,8 @@ class scheduler_base;
 /// 64 KiB of payload bytes.
 channel_flow_policy default_stdio_policy(stdio_name n) noexcept;
 
-/// The bytes a stdio message carries: a string's or bytes' own; a msg-send envelope's (a dict
-/// with a string or bytes `payload`) its payload's; anything else as it prints (to_string).
+/// The bytes a stdio message carries: a string's or bytes' own, and any other value as it prints
+/// (to_string); a msg-send envelope's (a dict with a `payload`) its payload's.
 std::string stdio_payload(const value_t &msg);
 
 /// A stdin message as an edge posts it: the envelope a msg-send makes ({status "delivered" path

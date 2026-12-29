@@ -22,7 +22,7 @@
 #include <cvc/ariadne/ariadne.h>    // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
-#include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
+#include <cvc/ariadne/fmt.h> // kClewProgramBlocks, for_each_clew_handler: what dsl: clew makes clew
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -36,6 +36,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/builtins.h>     // literal_state_path: a channel written @chan
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
@@ -3843,8 +3844,10 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewProgramBlocks; each test of tests:). A !clew on a map or a list warns and is
-// ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
+// program blocks (kClewProgramBlocks; each test of tests:) and of its widgets', menus', keys' and
+// scene nodes' handlers and predicates (for_each_clew_handler). A !clew on a map or a list warns
+// and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor
+// clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
   const auto at = [&file](const YAML::Mark &m) {
@@ -3924,7 +3927,15 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
         return false;
     }
   }
-  return true;
+  bool ok = true;
+  for_each_clew_handler(root, [&](YAML::Node t) {
+    if (!ok || t.Tag() == "!clew") // a text tagged !clew was read above
+      return;
+    if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
+      return;
+    ok = read_clew_field(ctx, t, file, error);
+  });
+  return ok;
 }
 
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse
@@ -7461,7 +7472,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     if (type == "string")
       spec.type = ArgSpec::Type::String;
     else if (type == "bool")
-      spec.type = ArgSpec::Type::Bool;
+      spec.type = ArgSpec::Type::Boolean;
     else if (type == "int")
       spec.type = ArgSpec::Type::Int;
     else if (type == "float")
@@ -7483,7 +7494,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
         ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
     }
     if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Bool) {
+      if (spec.type == ArgSpec::Type::Boolean) {
         error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
         return out;
       }
@@ -7534,7 +7545,7 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
                ": a key that is not a name — left out");
       continue;
     }
-    const std::string key = kv.first.Scalar();
+    std::string key = kv.first.Scalar();
     // A leading '/' is the app root (§7.1), so only a top-level key may start with one; and no
     // segment may be empty (a.b..c, a trailing dot).
     const std::string seg = key[0] == '/' ? key.substr(1) : key;
@@ -7545,10 +7556,17 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
       continue;
     }
     // ARIADNE_SHELL.md 4.12 a sandboxed document writes nothing at the app root (the shell's keys).
+    // Its own action caps, asked for as /ariadne.limits.action_max_* (each one key), are kept in
+    // its own scope, where a mounted document's are read (ARIADNE_SPEC.md 7.5).
     if (key[0] == '/' && ctx.sandbox) {
-      ctx.warn("ari: " + where + "state: " +
-               sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
-      continue;
+      if (key == "/ariadne.limits.action_max_steps" || key == "/ariadne.limits.action_max_time" ||
+          key == "/ariadne.limits.action_max_memory") {
+        key = seg;
+      } else {
+        ctx.warn("ari: " + where + "state: " +
+                 sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
+        continue;
+      }
     }
     const std::string path = at.empty() ? key : at + "." + key;
     const YAML::Node &v = kv.second;
@@ -7747,8 +7765,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
         if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
              head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
-          if (const auto *s = std::get_if<std::string>(&lst[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
+            out.push_back(std::move(*s)); // "chan" or @chan
       }
     }
     stack.push_back({&lst, 0});

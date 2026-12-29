@@ -161,7 +161,10 @@ parent's lock default, so an action's child gives up after `ariadne.exec.lock_ti
 context is made from its parent's (`Runtime::Impl::spawn_child`), not looked up again by path: it
 runs on its parent's scheduler (an isolated document's group, §2.5), and a child of a chroot that
 was deleted meanwhile writes into the detached node its parent still holds, never a new node at the
-old path. It keeps the document's owner, so it is reaped with the document. A
+old path. It keeps the document's owner, so it is reaped with the document. It keeps its parent's
+caps too, each as its own (developer guide §7, "A child's caps"): an action's child has 5000 steps,
+0.1 s and 4 MiB of its own (§2.2), a resident's has no total budget and the resident's step time
+cap (§2.3), and so a program can't leave its bounds by spawning. A
 `(spawn-isolated ...)` child is made the same way, with its own copy of its arguments and no value
 of its parent's, and for a spawn group when the document has them (§2.5, "Spawn groups"), where
 it has no document resources (no streams). A child an `init:` script spawns runs under the
@@ -255,9 +258,17 @@ per-activation caps (`action_max_steps`, `action_max_time` and `action_max_memor
 | time cap | tree setting `ariadne.limits.action_max_time` | `0.1 s` by default; `0` = no limit |
 | memory budget | tree setting `ariadne.limits.action_max_memory` | `4 MiB` by default; `0` = no limit |
 
-The settings are read on every submission, from the app's tree: they are the host's, outside any
-document's prefix, so a document can't raise its own. A missing or unparsable value keeps the
-default.
+The settings are read on every submission. At the app's root they are the outermost document's
+caps: the host's, or that document's own `state:` (`/ariadne.limits.action_max_steps: 0`). A
+mounted document runs under its outer document's caps (`Runtime::Impl::action_caps`): the outer
+document gives it others with its entry's leaves `limits.action_max_steps`, `limits.action_max_time`
+and `limits.action_max_memory`, and lets it set its own, up to a most, with
+`limits.own_max.<cap>`: the mounted document's own `ariadne.limits.<cap>` (in its `state:`, or
+written by its programs) then counts, held to that most (§6.8). No cap is ever more than the outer
+document's, so a document cannot give a mount of its own, or itself mounted again, more than it
+has. A fragment's or a mounted document's `/ariadne.limits.action_max_*` seed is written in its own
+scope, never at the root, and a `load:` fragment's actions run under its document's caps. A missing
+or unparsable value keeps the default.
 
 The step and time caps cover the action's async calls (§10.1; developer guide, "Async
 Functions"): a call's run time and CPU time count against the time cap, and its CPU time as steps
@@ -1146,7 +1157,8 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks and its widgets',
+menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -2246,11 +2258,16 @@ it drifts with as `sky.drift_az` (degrees) and `sky.drift_speed` (m/s).
 
 The sun is the light rig's key once the scene has one (`lighting.key_azimuth` /
 `key_elevation`, the Stage lighting panel), followed live: a new sun relights the cloud maps and
-re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. A
-`water` node listed in `receivers:` takes the shade too: its sunlight and glints dim under a cloud.
+re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. On a
+turned deck or a tangent plane the sun is the scene's light instead (below, "The sea and the
+clouds in another frame"). A `water` node listed in `receivers:` takes the shade too: its sunlight
+and glints dim under a cloud. A receiver need not share the deck's frame: it reads the shade, the
+rain and the fog at its own fragments' places on the deck's plane, the fog over the metres from
+the eye.
 
 Storms (OCEAN-AND-WEATHER-ROADMAP.md §9 F2, O18). `sky.storms` holds storm discs, `"x y r
-intensity"` entries split by `;` in world metres, as a `weather` node writes them. Each cell takes
+intensity"` entries split by `;` in metres on the deck's plane (the world's, on an untransformed
+deck: "The sea and the clouds in another frame", below), as a `weather` node writes them. Each cell takes
 the discs' field over it: a stormy cell gathers cloud, is held besides the `coverage` (which is the
 fair weather's), and its shade and far opacity deepen (up to 2.5 and 1.8 times). Its near volume
 thickens and darkens with it. The far clouds and the receivers read up to four discs as uniforms:
@@ -2400,7 +2417,8 @@ turns it off, and `weather.wetness` publishes the wetness it last applied.
 
 **Water.** `water` draws everything below `level` on a ground (`ground:` a `generated_world` or
 any height-field node; `world:` is the scene world the water is in, as on any node, not its
-ground) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
+ground), or with no `ground:` the open sea (below, "The sea and the clouds in another frame"), as
+the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
 three wave cascades for the wind (`wind_speed`, `wind_dir`, `fetch`), and a swell
 (`swell_height` m, 0 for none; `swell_period`, `swell_dir`) carried by the shore layer, which
 refracts it over the bottom, shoals it, and breaks it on the beaches that face it; a quarter of it
@@ -2497,6 +2515,101 @@ receivers. Each wave's front runs up to the shore layer's runup and drains back,
 with a lace of foam under it, the sand dark and glossy behind it until it dries. The physics sea
 carries the same swash, so a body on the sand is lifted by the film drawn there. `swash: 0` leaves
 it out of both.
+
+**The sea and the clouds in another frame.** `water` and `cloud_sky` work in metres on a flat
+plane, z up: the waves' tiles, the clouds' cells, the wind, the fog and every distance they read
+are metres. Where that plane is in the scene is the node's ([`node_frame.h`](../src/cvcGL/ariadne/node_frame.h)),
+so a scene whose frame and units are not theirs can still have them: a globe in units of its
+radius, a map in kilometres, a deck of a ship that rolls.
+
+```yaml
+- node: earth                      # a WGS 84 globe at the origin, z up the pole, its unit the
+  type: group                      #   equatorial radius (turned by the date, as its parents say)
+  children:
+    - node: sea
+      type: water                  # no ground: the open sea
+      metres_per_unit: 6378137
+      anchor: tangent              # the plane tangent to the globe under the camera
+      radii: [1, 1, 0.99664718933525]
+    - node: sky
+      type: cloud_sky
+      metres_per_unit: 6378137
+      anchor: tangent
+      radii: [1, 1, 0.99664718933525]
+      area: 6000                   # m of deck round the camera's sub-point
+      base: 2500
+      top: 3100
+      receivers: [sea]
+```
+
+- **The node's frame.** Each draws under its group, which takes the node's `transform:` (and its
+  parents') as any node does: moved, turned so that its z is not the world's, scaled. Its meshes,
+  volumes and slices are under the group's `frame` child, in the plane's metres. Every frame the
+  camera's eye and focal point, the view (the receivers' view-to-plane matrix, the swash's), the
+  sun, the wake's window and the spray's grid are taken into those metres. The group carries the
+  node's id, so a `visible:` or a live transform reaches all of it (a cloud_sky's near volumes are
+  `<id>_near0` ... under it, its far slices `<id>_far`).
+- **`metres_per_unit`** (1): the metres in one of the node's units. The plane's metres are drawn at
+  1 / `metres_per_unit` of them, so a scene in kilometres says 1000 and a globe whose unit is its
+  radius says 6378137. The props stay in metres (`level`, `near`, `outer`, `depth`, `base`, `top`,
+  `area`, `extent`, `far_reach`), as do the live keys, so a `metres_per_unit` scales every one of
+  them and no clamp is in the node's units. A near cloud's volume keeps its opacity a metre at any
+  scale (VolumeNode's `setOpacityUnitScale`).
+- **`anchor`** says where the plane's origin is:
+  - `none` (the default): at the node's origin, the plane its z = 0.
+  - `camera`: on that plane, following the camera's foot on it. It moves once the foot is
+    `anchor_step` metres (500) from it, so the patch stays under the camera and its coordinates
+    stay small enough for the GPU's float precision anywhere on a large plane.
+  - `tangent`: the node's origin is a body's centre and `radii` its ellipsoid, in the node's units
+    (one number is a sphere; a WGS 84 globe in units of its equatorial radius is
+    `[1, 1, 0.99664718933525]`). The sea and the deck are laid on that ellipsoid round the camera's
+    sub-point (its nearest point, so the normal there points at the camera). Their coordinates are
+    metres east (x) and north (y) of that point on the plane tangent there, which moves as
+    `camera` does. The surface lies `bend(x, y)` below the plane: the ellipsoid's second fundamental
+    form there (half its curvature east, 1 / 2N on a spheroid, half its curvature north, 1 / 2M, and
+    its twist), so the surface and its normal are the ellipsoid's to second order in the distance.
+    On the earth that is within a millimetre out to 40 km and a few centimetres at 100 km. It keeps
+    float precision where the ellipsoid's own equation, 6378 km out, cannot.
+    - The sea: the still level is `level` metres over the ellipsoid. Each wave's height is along
+      the ellipsoid's normal there and its sideways move along the surface, so the waves wrap the
+      globe and its horizon is the globe's. The shading's normal is the ellipsoid's, tilted by the
+      waves.
+    - The deck: `base` and `top` are heights over the ellipsoid, so the deck is two curved shells.
+      Each near volume sits on them where its cloud is, turned to the normal there; a cloud's few
+      hundred metres are flat to a millimetre. The far slices and the receivers' shade measure
+      every height over the ellipsoid, and a ray's run through the shells is a parabola's. Far
+      clouds sink toward the horizon as on a globe.
+    - The FFT tiles a plane, and no tiling of a plane wraps an ellipsoid without seams, so the
+      waves are only ever drawn round the camera, in that chart. Its east and north turn by under
+      a hundredth of a degree from one anchor to the next, and the anchor moves every
+      `anchor_step` metres.
+- **The pattern stays on the plane.** The waves' tiles, their noise, the foam and the clouds' cells
+  are drawn at the plane's own coordinate, which the anchor carries: on `camera` it is the node's
+  plane itself; on `tangent` the camera's ground track, east and north carried from each anchor to
+  the next. So nothing swims as the anchor moves. The cascades' offsets are wrapped into their tiles
+  and the noise's every 65 km (in double precision, so the GPU keeps 4 mm at worst); the noise is
+  the unanchored sea's within 32 km of the plane's origin and changes once in each 65 km past it.
+- **The sun.** The water's is the scene's first directional light, taken into the plane. The deck's
+  is the rig's key (`lighting.key_azimuth` / `key_elevation`), else `sun_az` / `sun_el`, while the
+  node's axes are the world's; on a turned node or a tangent plane it is the scene's first
+  directional light (else that world sun) in the plane, and its maps are lit again once it has
+  moved half a degree there, as the camera crosses a globe or the day goes by.
+- **The open sea.** A `water` with no `ground:` is still water `depth` metres deep everywhere (1000:
+  deep, the waves unfaded), its far grid `outer` metres (6000) each way round the camera, moving
+  with it. There is no coast: no shore layer, swash or lee, and the spray's weights are the deep
+  sea's. `anchor:` is for the open sea: a water on a ground keeps its coast where the ground is (so
+  give the ground and the water the same transform), and an anchor there warns and is dropped.
+- **What stays in the world's metres.** `body:` (the physics sea, the wake and the hulls) wants a
+  water in the world's metres: on a ground, untransformed, unanchored and `metres_per_unit: 1`; on
+  any other it warns and the sea is drawn without them. A deck's `sky.storms`, `sky.rain` and
+  `sky.flash` are metres on its plane (with `anchor: tangent`, along the ground track from the first
+  anchor). An anchored deck covers `area` round the camera's foot, not its `ground:`'s extent, and
+  does not read the ground's relief (`orographic`); the ground still takes its shade.
+- `sea_frame.ari` is a tilted plane in kilometres with an open sea and a deck, both `anchor:
+  camera`. `cvcgl_ariadne_node_frame` checks the anchors by their numbers, then draws each case
+  against its twin in its own frame (turned, moved and in kilometres; anchored and not; a WGS 84
+  tangent plane against a flat one) under both poly-data mappers, VTK's and WebGL2's low-memory
+  one, and requires the pictures to match.
 
 **Boats.** `type: boat` is a boat on the water: a hull, a propeller and a rudder or an outboard in
 the scene's physics world, afloat on a `water` node's sea (OCEAN-AND-WEATHER-ROADMAP.md D6;
@@ -2887,8 +3000,25 @@ scene:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
 - **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
-  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
-  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
+  contacts never change them, and it pushes the dynamic bodies it meets. A document poses one by
+  writing its node's pose under the physics key: `physics.bodies.<node>.pose.x`, `.y` and `.z`
+  (m, all three), `.heading`, `.pitch` and `.roll` (rad, R = Rz Ry Rx, 0 when not given), or
+  `.matrix` (16 numbers, row-major, its scale divided out) in their place, and `.t` (s) to time
+  it. The world reads them before each step (`SceneWorld::impl::pose_nodes`,
+  [`scene_world.cpp`](../src/cvc/ariadne/scene_world.cpp)) and moves the body as a pose entity's
+  chassis moves (below): to an untimed pose by the end of the next step, pushing what it passes;
+  to a timed one along the way, over the span since the last timed pose; at once past 20 m; and
+  then holds it still. Only a node whose id is a key segment can be posed, and a pose stops its
+  start velocity. The keys are inputs (`kPhysicsInputs`), so an application in a process of its
+  own may write them while its world runs.
+
+  ```yaml
+  - button: Lift
+    on: |
+      (state-set "physics.bodies.lift.pose.x" 0)
+      (state-set "physics.bodies.lift.pose.y" 0)
+      (state-set "physics.bodies.lift.pose.z" 3)
+  ```
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -6053,7 +6183,7 @@ windows:
 | `show` | Tags, as a list or one string (`show: "sim debug"`). The view draws the untagged nodes and the nodes that carry one of these tags. When unset, it draws every tag. |
 | `hide` | Tags the view leaves out, whatever `show` says. |
 | `bind` | A state key whose value is the tag list to show (space- or comma-separated), read every frame. Use it for a layers menu: a widget writes the key, and the view follows. |
-| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) |
+| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) `track:` also takes `entity:<name>`, a vehicle a `relay:` block's `entities: true` draws, by its name (§9.8.3): it follows that vehicle whatever id the relay gives it. |
 | `axis` | With `mode: slice`, the axis it looks down: `x`, `y` or `z`, or a view's name, `xy` (z), `xz` (y) or `zy` (x). `axis: { bind: <key> }` reads it from a state key every frame, so one view follows a switch. Defaults to `z`. |
 | `camera` | Draw from a named camera instead of its own: one the scene declares (`scene: cameras:`, below), or `main`, the main view's. |
 | `scene` | The scene it shows: a `scenes:` entry's name (below). Unset (or `""`): the document's `scene:`. |
@@ -6179,10 +6309,14 @@ untagged mesh_lab's skeleton without its surface, and `hide: [surface]` drops ev
 surface and keeps its skeleton. A view with a `show:` list that names neither leaves a mesh_lab
 out, as it would any tagged node. A view that names tags to show is framed on the nodes it lets
 in, so it waits until one of them has bounds: `show: [skeleton]` is framed on the skeleton once
-the run has made one, not on what else the view held before.
+the run has made one, not on what else the view held before. Nodes the host draws into the scene
+itself carry tags too, and the views treat them as the scene's own: the vehicles a `relay:`
+block's `entities: true` draws are tagged `entities` and `team<N>` (§9.8.3).
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
-`"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
+`"*"` (everything); a relay's vehicles (§9.8.3) by their node ids (`entity_<id>`) or tags
+(`entities`, `team<N>`), not by `entity:<name>`, which only a camera's `track:` takes. It sets
+any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
 `color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
 on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
@@ -6201,6 +6335,11 @@ to the ones before it field by field:
 
 An entry with `mode: replace` starts over from the node's own look: the entries before it no longer
 apply to the nodes it covers (`"*"`'s included), and the ones after it add to it as usual.
+
+Each frame the view counts the nodes its entries reach, one for each entry and node it names
+(`"*"` is not counted), and writes the count to `viewers.<view>.override_nodes`, beside its
+camera, when it changes: a document or a test sees an entry reach nodes that arrive later, such
+as a relay's vehicles.
 
 An entry's `transform: { position, rotation, scale }` moves, turns and scales what it covers in
 that view, spelled and composed as a node's `transform:` is (§5.4, Transforms: rotation in
@@ -7960,7 +8099,7 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
   ```yaml
   saved: [favorites]
   init: |
-    (if (has? "saved.mounted") #f
+    (if (has? "saved.mounted") nil
         (state-set "note" "Favorites last until you close the app."))
   ```
 
@@ -8563,7 +8702,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`: it starts each entry, which so has `on_tick`'s bounds and not the Run action's (§2.3), and `(exec-console-run ID SOURCE)` returns the entry's number. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -8861,6 +9000,10 @@ shell.apps.<id>.catalog           1: one of the document's catalog, run as `loca
 shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
 shell.apps.<id>.budget.time
 shell.apps.<id>.budget.memory
+shell.apps.<id>.limits.action_max_steps   its actions' caps, when not the slot's document's
+shell.apps.<id>.limits.action_max_time      own (§2.2; never more than those)
+shell.apps.<id>.limits.action_max_memory
+shell.apps.<id>.limits.own_max.<cap>      the most it may set that cap to itself (§2.2)
 shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
 shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
 shell.apps.<id>.argv              its command line (§5.6)
@@ -9548,8 +9691,9 @@ messages and drops a message past that, as it always has, and keeps no other sta
 `channels:` entry with `capacity:` or `full:` gives it a policy
 ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
 
-- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
-  one message, so a large one still passes, alone.
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`): a string's or bytes'
+  length, any other value's CBOR length. An empty channel takes any one message, so a large one
+  still passes, alone.
 - `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
   `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
   until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
@@ -9644,8 +9788,8 @@ program binds a child with **`(spawn-opts opts script)`** or
   does, and so does a grandchild's that takes it on as its `stdin`.
 - `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
   option raises `ValueError`.
-- `spawn`, `spawn-isolated` and `fork` copy the caller's binding. `(stdio)` gives it as a dict:
-  each name's key, `"null"`, or nil for a name that keeps today's path.
+- `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `(stdio)` gives it as
+  a dict: each name's key, `"null"`, or nil for a name that keeps today's path.
 
 Through a bound name:
 
@@ -9655,13 +9799,15 @@ Through a bound name:
   `RuntimeError` with the close's code and reason.
 - `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
   close and raises after any other.
-- `msg-send` on `stdout` sends raw text or bytes, on the scheduler only (no state node). `stdout`
-  and `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
+- `msg-send` on `stdout` sends what it sends on a channel, any data, on the scheduler only (no
+  state node); a string goes as it is, without the quotes and newline `print` adds. `stdout` and
+  `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
   `msg-close` and `msg-stats` take all three.
 - A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
 
 A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
-refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet.
+refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet:
+`snapshot` of one is a `RuntimeError` (`reason` `"channel flow"`).
 
 ---
 
@@ -11168,6 +11314,10 @@ relay:
     `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
     `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
     main view only.
+  - Their names, teams and looks are tree state, the room's `conf.rooms.<room>.entities`
+    section; their poses are not. A server program with a read scope (`host.read_scope`, §9.8.5)
+    must let its watchers read that section, or they draw the vehicles unnamed (`~e<id>`), as
+    `team0`, in one colour, and `track: "entity:<name>"` finds none.
   - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
     the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
     not). There is no area of interest for a watcher yet.
@@ -11183,9 +11333,35 @@ relay:
     `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
     `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
   - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
-  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
-    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
-    cannot single them out.
+  - A document addresses them as it does its own nodes:
+    - **By name.** Each vehicle's `entity_<id>` node is also `entity:<name>` (its callsign, as the
+      relay's world names it: `ALPHA 1`), so a viewport follows one with
+      `track: "entity:ALPHA 1"` (or the main camera, `viewers.main.camera.track.target`). The
+      name holds across the relay's rebuilds of its world, which give the vehicle another id.
+      It is an alias of the node, not a node: it finds nothing while that vehicle is not drawn
+      as a node of its own (it has left, or is one of the batch past 32), and the camera waits
+      there until it is. Of two vehicles with one name the lower id has it. Past 32, the one the
+      main camera follows by name is drawn as a node of its own, as `entity_<id>` would be.
+    - **By tag.** Each vehicle's node carries the view tags `entities` and `team<N>`, its team
+      (`team0` when its world sets none), so a viewport's `show:` and `hide:`, its `override:`,
+      and the scene's `main_view:` reach them as they do tagged nodes of the document's scene
+      (§5.18). A map draws them larger with
+      `override: { entities: { transform: { scale: 14 } } }`, and `hide: [team2]` leaves one
+      side out. As for any tagged node, a viewport that names tags to `show:` draws the vehicles
+      only when it names `entities` (or their team) among them. The batch drawn at scale past 32
+      vehicles (`room_entities`) is not tagged: a `transform:` override on it would scale the
+      whole batch, the positions in it too. So past 32, tags reach only the vehicles drawn as
+      nodes of their own (the nearest few, and one a camera follows); every view draws the batch,
+      whatever its `show:` and `hide:`, and no `override:` but `"*"` restyles it (a `"*"`
+      `transform:` scales the positions in it too).
+    - A viewport whose `show:` names only the vehicles' tags is framed once, as any view is: if
+      it is framed before the first vehicle arrives, it is framed on the rest of what it shows.
+      Give a map its framing (`range:`, or a `track:`) when the vehicles may come late.
+    - Their callsigns float over them in the main view, whatever its `main_view:` hides.
+    - `arigl`'s conference mode gives the vehicles it draws their `entity:<name>` names but no
+      tags, so a conference document's `show:` lists draw them as before. A world link (§9.8.10)
+      tags the vehicles it draws only for a document whose `relay:` block asked for
+      `entities: true`.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -11311,9 +11487,12 @@ def scope(principal):                 # sync and quick
   - a delete of each subtree it could read and no longer can (a node above a path it can still
     read stays);
   - then one snapshot of what it can newly read.
-- **Not scoped.** Conference media and avatar poses are link-level, not tree state, so they are not
-  scoped. A blob a client fetches by its digest is not checked either; a client learns a digest
-  only from an entry it may read.
+- **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
+  they are not scoped. The room's entities' names, teams and looks are tree state
+  (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  client fetches by its digest is not checked either; a client learns a digest only from an entry
+  it may read.
 - **Rules.**
   - It needs `host.authenticate`. Without it, a program fails to start, and `arisrvx check` reports
     it.
@@ -13213,9 +13392,12 @@ Measured in CI (2026-10-20):
   finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
   have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
   The 20 helices and 2 sheets are the same.
+- canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
+  They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
+  lines and dashes, and of the turned text. The shapes' insides are within 2.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
-  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features` and
+  `canvas` have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
@@ -13341,9 +13523,9 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
 allows, and `0` lifts it.
 
-The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
-document cannot raise for its actions. A test that needs more (a long computation checked in one
-go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §2.2). A test that
+needs more (a long computation checked in one go, where an app would spread it over its ticks)
+says so itself, with the map form of its entry:
 its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
 
 ```yaml

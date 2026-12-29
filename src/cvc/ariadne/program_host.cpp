@@ -10,6 +10,7 @@
 
 // The Ariadne program host (program_host.h; docs/roadmap/ARIADNE_SHELL_SH17.md 4.3, SH17c).
 
+#include <algorithm>                  // std::max: a pid verb's arguments
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 count_program
 #include <cvc/ariadne/principal.h> // scope_principal: who a program's scope runs as (SH11, SH12)
 #include <cvc/ariadne/program_host.h>
@@ -215,21 +216,25 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
   // core verb would post it to whatever group the directory has it in for the owner, which every
   // action group shares. The priority verbs alike, in the forms that name a pid: since S2c the
   // core set-priority posts across groups and get-priority reads another group's published row
-  // (R2b SF-1); get-priority's unknown pid is nil.
+  // (R2b SF-1); get-priority's unknown pid is nil. A snapshot holds its process's values, so only
+  // its own processes' (snapshot pid [end]); an unknown pid is nil.
   struct pid_verb {
     const char *name;
     std::size_t arity; // the form that names a pid, first
     bool nil;          // an unknown pid gives nil rather than #f
+    std::size_t most = 0; // with more arguments after the pid, the most it takes (0: arity only)
   };
-  for (const pid_verb v :
-       {pid_verb{"kill", 1, false}, pid_verb{"pause", 1, false}, pid_verb{"resume", 1, false},
-        pid_verb{"set-priority", 2, false}, pid_verb{"get-priority", 1, true}})
+  for (const pid_verb v : {pid_verb{"kill", 1, false}, pid_verb{"pause", 1, false},
+                           pid_verb{"resume", 1, false}, pid_verb{"set-priority", 2, false},
+                           pid_verb{"get-priority", 1, true}, pid_verb{"snapshot", 1, true, 2}})
     if (se::native_fn fn = core_fn(v.name))
       se::builtins::register_fn(
           env, v.name,
           [fn, c, mine, not_mine, v, foreign = hooks_.foreign_pid](se::call_args args) {
             const std::int64_t *n =
-                args.size() == v.arity ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+                args.size() >= v.arity && args.size() <= std::max(v.arity, v.most)
+                    ? std::get_if<std::int64_t>(&args[0].v)
+                    : nullptr;
             if (n && c->sched) {
               const std::optional<se::process_info> p =
                   c->sched->get_process_info(static_cast<int>(*n));
@@ -242,8 +247,8 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
             }
             return fn(args);
           });
-  // ... and at most kSandboxMaxProcesses of them live at once (spawn-opts too, IO-2: its "stdio"
-  // channels are checked as the sandbox's msg verbs check them).
+  // ... and at most kSandboxMaxProcesses of them live at once, a restored one too (and spawn-opts',
+  // IO-2: its "stdio" channels are checked as the sandbox's msg verbs check them).
   for (const std::string_view name : se::spawn_verbs()) {
     if (se::is_isolated_spawn_verb(name))
       continue; // refused below
@@ -329,7 +334,9 @@ ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   // Recorded where it runs, so its host reaps it once it finishes: its process keeps `pc` alive. A
   // child it forks shares `pc`, which the fork's process keeps alive too (process::keep_alive).
   pc->ictx.on_child = [record](int pid) { record->push_back(pid); };
-  return se::spawn_setup{pc->env, pc, [record](int pid) { record->push_back(pid); }};
+  se::intrinsics_context *const own = &pc->ictx;
+  return se::spawn_setup{pc->env, std::move(pc), [record](int pid) { record->push_back(pid); },
+                         false, own};
 }
 
 void count_program(doc_coverage &cov, const cvc::state_exec::scheduler_base &on, int pid,

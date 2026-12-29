@@ -12,6 +12,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_message_bus.h>
 #include <functional>
@@ -359,6 +360,61 @@ TYPED_TEST(ChannelFlow, AByteCapacityCountsPayloadBytesAndTakesOneLargeMessageAl
                          (get-attr s "unit") (get-attr s "capacity"))))))S");
   this->run();
   EXPECT_EQ(this->text(pid), R"(["ok","full","ok","ok","full",2,4,"bytes",4])");
+}
+
+// A value that is not a string or bytes counts the bytes of its CBOR, which is what msg-send puts
+// on the state bus for it: 1000 is 3 bytes, (list 1) 2 and nil 1. (Counted as 0, a byte capacity
+// never filled with them.)
+TYPED_TEST(ChannelFlow, AByteCapacityCountsATypedPayloadsCborBytes) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("b"), {4, true, channel_full::refuse}));
+  const int pid = this->start(R"S((begin
+    (set three (why (msg-send "b" 1000)))
+    (set two (why (msg-send "b" (list 1))))
+    (set one (why (msg-send "b" nil)))
+    (let ((s (msg-stats "b")))
+      (json-encode (list three two one (get-attr s "queued") (get-attr s "bytes"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["ok","full","ok",2,4])");
+  const int r = this->start(R"S((begin
+    (set a (get-attr (msg-recv "b") "payload")) (set c (get-attr (msg-recv "b") "payload"))
+    (json-encode (list a c))))S");
+  this->run();
+  EXPECT_EQ(this->text(r), R"([1000,null])");
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("b")).bytes, 0u);
+}
+
+// A typed send that parks on a full `wait` channel is admitted as an open one is sent: the
+// receiver gets its own copy of the list, and the state bus gets its CBOR, once it is admitted.
+TYPED_TEST(ChannelFlow, AParkedTypedSendIsAdmittedAsACopyAndGoesOnTheBusAsCbor) {
+  cvc::state_cluster_shard shard(this->app, "alpha", "node_1");
+  shard.attach();
+  std::vector<cvc::state_message> seen;
+  shard.message_bus().subscribe("doc", [&seen](const cvc::state_message &m) { seen.push_back(m); });
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  this->start(R"S((msg-send "p" "1"))S");
+  this->run();
+  const int sender = this->start(R"S((begin
+    (<- l (list 1 (list "two" 3.5)))
+    (set r (msg-send "p" l))
+    (<- (nth l 0) 99)
+    (json-encode (list (get-attr r "status") l))))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + this->key("p"));
+  ASSERT_EQ(seen.size(), 1u) << "published when it parked";
+  const int receiver = this->start(R"S((begin
+    (set a (get-attr (msg-recv "p") "payload"))
+    (set m (msg-recv "p"))
+    (json-encode (list a (get-attr m "payload") (get-attr m "content_type")))))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), R"(["delivered",[99,["two",3.5]]])");
+  EXPECT_EQ(this->text(receiver), R"(["1",[1,["two",3.5]],"application/cbor"])")
+      << "the receiver's list is not the sender's";
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[1].content_type, "application/cbor");
+  const std::string wire(seen[1].bytes.begin(), seen[1].bytes.end());
+  EXPECT_TRUE(values_equal(
+      decode_cbor(wire, cbor_options{nullptr, true}),
+      make_list({value_t(int64_t{1}), make_list({value_t(std::string("two")), value_t(3.5)})})));
 }
 
 // D3 (a default Joe can override): the wait that outlives time_left ends the process as the time

@@ -222,6 +222,11 @@ struct restore_env {
   std::shared_ptr<void> keep_alive;
   intrinsics_context *context = nullptr;
   std::shared_ptr<frame_account> account;
+  /// restore_with only: called with the process as decoded, its natives bound and its keep_alive
+  /// and account set, just before it is restored. The restore verb sets what its restorer gives
+  /// the process here (its identity, caps, priority and parent), and refuses the restore by
+  /// throwing, with nothing restored. restore_family does not call it.
+  std::function<void(process &)> admit;
 };
 /// Called before a decoded process is restored, with the process as decoded and the pid it gets:
 /// once for restore_with, once per context group for restore_family (with the group's first

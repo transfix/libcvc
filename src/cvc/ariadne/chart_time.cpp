@@ -156,7 +156,7 @@ std::string plain(double v) {
 
 std::vector<ChartTick> chart_time_ticks(double lo, double hi, ChartTime zone, int max_ticks) {
   std::vector<ChartTick> out;
-  if (zone == ChartTime::None || !(hi > lo) || !in_range(lo) || !in_range(hi))
+  if (zone == ChartTime::Off || !(hi > lo) || !in_range(lo) || !in_range(hi))
     return out;
   const double span = hi - lo;
   const double most = std::max(1, max_ticks);
@@ -243,7 +243,7 @@ std::vector<ChartTick> chart_time_ticks(double lo, double hi, ChartTime zone, in
 }
 
 std::string chart_time_text(double t, ChartTime zone, double span) {
-  if (zone == ChartTime::None || !in_range(t))
+  if (zone == ChartTime::Off || !in_range(t))
     return plain(t);
   const long long s = static_cast<long long>(std::floor(t));
   const Wall a = wall_of(s + zone_offset(s, zone));
@@ -251,7 +251,7 @@ std::string chart_time_text(double t, ChartTime zone, double span) {
 }
 
 std::string chart_time_range(double lo, double hi, ChartTime zone) {
-  if (zone == ChartTime::None || !in_range(lo) || !in_range(hi))
+  if (zone == ChartTime::Off || !in_range(lo) || !in_range(hi))
     return plain(lo) + ".." + plain(hi);
   const long long l = static_cast<long long>(std::floor(lo)),
                   h = static_cast<long long>(std::floor(hi));
@@ -279,7 +279,7 @@ ChartTime chart_time_named(const std::string &text) {
     return ChartTime::Utc;
   if (s == "local")
     return ChartTime::Local;
-  return to_bool_int(s, 0) != 0 ? ChartTime::Utc : ChartTime::None;
+  return to_bool_int(s, 0) != 0 ? ChartTime::Utc : ChartTime::Off;
 }
 
 } // namespace ariadne

@@ -31,8 +31,9 @@
 //     planted read-write; nothing below it). The world's while a world runs (set_world_running):
 //     scene.world, physics, vehicles, entities and spawns. viewers.main.camera.* is written by
 //     both, and the last write the shell applies wins. A reset or a delete that would take one of
-//     these with it is refused too. A dataset's status, error and progress (set_datasets, SH17d-9)
-//     are the shell's store's: no write at or below one, and no reset or delete that takes one.
+//     these with it is refused too. A dataset's status, error, progress and rev (set_datasets,
+//     SH17d-9) and its outputs (set_dataset_outputs, SH17d-10) are the shell's store's: no write
+//     at or below one, and no reset or delete that takes one.
 // On the shell's thread, against its tree, just before the mutation is applied (check_apply):
 //   - links: the path is walked through the tree, and each link node on it is judged by where the
 //     write lands, as in process (state::childThroughLinks, value(v)). Through a writable
@@ -76,8 +77,9 @@ constexpr std::size_t kMountWriteValueMax = std::size_t{1} << 20; // 1 MiB
 
 // SH17d-9 the store's own keys of a dataset that its sandbox process reads as in process
 // (sandbox_replica.h set_datasets), under the dataset's entry: written by the shell's store alone.
-inline constexpr std::array<std::string_view, 3> kDatasetStatusLeaves = {"status", "error",
-                                                                         "progress"};
+// SH17d-10 rev too, which a program polls to see an output change.
+inline constexpr std::array<std::string_view, 4> kDatasetStatusLeaves = {"status", "error",
+                                                                         "progress", "rev"};
 
 class MountWriteGate final : public cvc::state_inbound_gate {
 public:
@@ -103,10 +105,13 @@ public:
   // application's windows and the shell's own among them. None by default.
   void set_own_windows(std::vector<std::string> windows, std::vector<std::string> tabs);
   // SH17d-9 the datasets bound under the mount, by their entries (<scope>.data.<name>, absolute):
-  // each one's status, error and progress (kDatasetStatusLeaves) are the shell's store's. A write
-  // at or below one is refused, and so is a reset or a delete that would take one with it. None
-  // by default.
+  // each one's status, error, progress and rev (kDatasetStatusLeaves) are the shell's store's. A
+  // write at or below one is refused, and so is a reset or a delete that would take one with it.
+  // None by default.
   void set_datasets(std::vector<std::string> entries);
+  // SH17d-10 the outputs of those datasets that its process holds (<entry>.<item>, absolute), as
+  // the store has them: refused as the status leaves are. None by default.
+  void set_dataset_outputs(std::vector<std::string> paths);
   // Whether a world runs for the mount now: its keys are then the world's.
   void set_world_running(bool running) noexcept { _world.store(running); }
   bool world_running() const noexcept { return _world.load(); }
@@ -151,7 +156,8 @@ private:
   // PATH's segments below the root (none for the root itself), or false when it is not at or below
   // the root, or is not canonical, or is too deep or long below it.
   bool below_root(const std::string &path, std::vector<std::string> &rest) const;
-  // SH17d-9 why `m` may not write a dataset's status leaf, or "" (with _mu held).
+  // SH17d-9 why `m` may not write a dataset's status leaf or (SH17d-10) output, or "" (with _mu
+  // held).
   std::string dataset_refusal(const cvc::state_mutation &m) const;
 
   std::string _root;
@@ -161,6 +167,7 @@ private:
   std::vector<Hole> _holes;
   std::vector<std::string> _windows, _tabs; // set_own_windows
   std::vector<std::string> _datasets;       // set_datasets
+  std::vector<std::string> _outputs;        // set_dataset_outputs
   std::set<std::string> _codecs;
   cvc::buffer_caps _caps;
   std::map<std::string, std::uint64_t> _data; // applied payloads' decoded bytes, by path

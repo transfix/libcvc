@@ -12,10 +12,13 @@
 // mjchar.locomotion (0.2.0) RlGymG1, Corrector and Walker.control, in the same order of operations,
 // in double precision over the float32 weights, as mjchar's numpy runs them.
 
+#include "g1_arms_weights.h"
 #include "g1_rlgym_weights.h"
+#include "g1_rough_weights.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cvc/core/exception.h>
 #include <cvc/physics/walk_policy.h>
 
@@ -198,6 +201,42 @@ void require_weights() {
                                      "the G1 walking policy's weights (CVC_WITH_MUJOCO)");
 }
 
+#ifdef CVC_WITH_MUJOCO
+#define CVC_G1_NETWORK(prefix)                                                                     \
+  detail::prefix##_lstm_wi, detail::prefix##_lstm_wh, detail::prefix##_lstm_b,                     \
+      detail::prefix##_mlp0_w, detail::prefix##_mlp0_b, detail::prefix##_mlp1_w,                   \
+      detail::prefix##_mlp1_b
+#else
+#define CVC_G1_NETWORK(prefix) nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+#endif
+
+const g1_network kRlgym{"g1-rlgym",
+                        "unitreerobotics/unitree_rl_gym deploy/pre_train/g1/motion.pt @ 276801e4",
+                        47,
+                        64,
+                        32,
+                        12,
+                        CVC_G1_NETWORK(g1_rlgym)};
+const g1_network kRough{"g1-rough",
+                        detail::g1_rough_source,
+                        detail::g1_rough_inputs,
+                        detail::g1_rough_units,
+                        detail::g1_rough_hidden,
+                        detail::g1_rough_outputs,
+                        CVC_G1_NETWORK(g1_rough)};
+const g1_network kArms{"g1-arms",
+                       detail::g1_arms_source,
+                       detail::g1_arms_inputs,
+                       detail::g1_arms_units,
+                       detail::g1_arms_hidden,
+                       detail::g1_arms_outputs,
+                       CVC_G1_NETWORK(g1_arms)};
+#undef CVC_G1_NETWORK
+
+constexpr std::array<int, g1_walk_policy::arm_count> kArmJoints = {15, 16, 18, 22, 23, 25};
+constexpr std::array<double, g1_walk_policy::arm_count> kArmPose = {0.0, 0.1,  1.15,
+                                                                    0.0, -0.1, 1.15};
+
 } // namespace
 
 const char *g1_joint_name(int i) { return i >= 0 && i < g1_joint_count ? kJointNames[i] : nullptr; }
@@ -266,21 +305,53 @@ const walk_servo &g1_walk_policy::servo() { return kServo; }
 vec3 g1_walk_policy::command_min() { return {-0.8, -0.5, -1.0}; }
 vec3 g1_walk_policy::command_max() { return {1.0, 0.5, 1.0}; }
 
-g1_walk_policy::g1_walk_policy() { require_weights(); }
+const g1_network &g1_network_rlgym() { return kRlgym; }
+const g1_network &g1_network_rough() { return kRough; }
+const g1_network &g1_network_arms() { return kArms; }
+const g1_network *g1_network_named(const char *name) {
+  if (name == nullptr)
+    return nullptr;
+  for (const g1_network *n : {&kRlgym, &kRough, &kArms})
+    if (std::strcmp(n->name, name) == 0)
+      return n;
+  return nullptr;
+}
+
+const std::array<int, g1_walk_policy::arm_count> &g1_walk_policy::arm_joints() {
+  return kArmJoints;
+}
+const std::array<double, g1_walk_policy::arm_count> &g1_walk_policy::arm_pose() { return kArmPose; }
+
+g1_walk_policy::g1_walk_policy(const g1_network &network) : _net(&network) {
+  require_weights();
+  const bool legs = network.inputs == inputs && network.outputs == g1_leg_joint_count;
+  const bool arms =
+      network.inputs == inputs + 3 * arm_count && network.outputs == g1_leg_joint_count + arm_count;
+  if (!(legs || arms) || network.units != units || network.hidden != hidden || !network.lstm_wi ||
+      !network.lstm_wh || !network.lstm_b || !network.mlp0_w || !network.mlp0_b ||
+      !network.mlp1_w || !network.mlp1_b)
+    throw cvc::physics_error("g1_walk_policy: a network must have 47 inputs, 64 units, 32 hidden "
+                             "and 12 outputs (65 inputs and 18 outputs with the arms), and all "
+                             "its weights");
+  _arm_targets = kArmPose;
+}
 
 void g1_walk_policy::reset() {
   _h.fill(0.0);
   _c.fill(0.0);
   _last.fill(0.0);
+  _last_arms.fill(0.0);
+  _arm_targets = kArmPose;
 }
 
 g1_legs g1_walk_policy::act(const walk_observation &o, const vec3 &cmd, double t) {
   g1_legs out{};
 #ifdef CVC_WITH_MUJOCO
-  using namespace detail;
+  const g1_network &n = *_net;
   const double ph = 2.0 * kPi * (std::fmod(t, gait_period) / gait_period);
   const vec3 g = walk_gravity(o);
-  std::array<double, inputs> x;
+  const int n_in = n.inputs, n_out = n.outputs;
+  std::array<double, inputs + 3 * arm_count> x;
   x[0] = o.pelvis_spin.x * 0.25;
   x[1] = o.pelvis_spin.y * 0.25;
   x[2] = o.pelvis_spin.z * 0.25;
@@ -297,22 +368,29 @@ g1_legs g1_walk_policy::act(const walk_observation &o, const vec3 &cmd, double t
   }
   x[45] = std::sin(ph);
   x[46] = std::cos(ph);
+  if (n_out > g1_leg_joint_count)
+    for (int k = 0; k < arm_count; ++k) {
+      const int j = kArmJoints[static_cast<std::size_t>(k)];
+      x[47 + k] = o.q[j] - kArmPose[static_cast<std::size_t>(k)];
+      x[47 + arm_count + k] = o.dq[j] * 0.05;
+      x[47 + 2 * arm_count + k] = _last_arms[static_cast<std::size_t>(k)];
+    }
 
   // The LSTM: gates = x Wi + h Wh + b, in the order i, f, g, o.
   constexpr int G = 4 * units;
   std::array<double, G> a{}, b{};
-  for (int i = 0; i < inputs; ++i) {
-    const float *w = g1_rlgym_lstm_wi + i * G;
+  for (int i = 0; i < n_in; ++i) {
+    const float *w = n.lstm_wi + i * G;
     for (int k = 0; k < G; ++k)
       a[k] += x[i] * static_cast<double>(w[k]);
   }
   for (int i = 0; i < units; ++i) {
-    const float *w = g1_rlgym_lstm_wh + i * G;
+    const float *w = n.lstm_wh + i * G;
     for (int k = 0; k < G; ++k)
       b[k] += _h[i] * static_cast<double>(w[k]);
   }
   for (int k = 0; k < G; ++k)
-    a[k] = a[k] + b[k] + static_cast<double>(g1_rlgym_lstm_b[k]);
+    a[k] = a[k] + b[k] + static_cast<double>(n.lstm_b[k]);
   for (int u = 0; u < units; ++u) {
     const double ig = a[u], fg = a[units + u], gg = a[2 * units + u], og = a[3 * units + u];
     _c[u] = sigmoid(fg) * _c[u] + sigmoid(ig) * std::tanh(gg);
@@ -322,21 +400,26 @@ g1_legs g1_walk_policy::act(const walk_observation &o, const vec3 &cmd, double t
   // Linear(64, 32), ELU, Linear(32, 12).
   std::array<double, hidden> y{};
   for (int i = 0; i < units; ++i) {
-    const float *w = g1_rlgym_mlp0_w + i * hidden;
+    const float *w = n.mlp0_w + i * hidden;
     for (int k = 0; k < hidden; ++k)
       y[k] += _h[i] * static_cast<double>(w[k]);
   }
   for (int k = 0; k < hidden; ++k)
-    y[k] = elu(y[k] + static_cast<double>(g1_rlgym_mlp0_b[k]));
-  g1_legs z{};
+    y[k] = elu(y[k] + static_cast<double>(n.mlp0_b[k]));
+  std::array<double, g1_leg_joint_count + arm_count> z{};
   for (int i = 0; i < hidden; ++i) {
-    const float *w = g1_rlgym_mlp1_w + i * g1_leg_joint_count;
-    for (int k = 0; k < g1_leg_joint_count; ++k)
+    const float *w = n.mlp1_w + i * n_out;
+    for (int k = 0; k < n_out; ++k)
       z[k] += y[i] * static_cast<double>(w[k]);
   }
   for (int k = 0; k < g1_leg_joint_count; ++k) {
-    _last[k] = z[k] + static_cast<double>(g1_rlgym_mlp1_b[k]);
+    _last[k] = z[k] + static_cast<double>(n.mlp1_b[k]);
     out[k] = _last[k] * action_scale + kServo.pose[k];
+  }
+  for (int k = g1_leg_joint_count; k < n_out; ++k) {
+    const std::size_t a = static_cast<std::size_t>(k - g1_leg_joint_count);
+    _last_arms[a] = z[k] + static_cast<double>(n.mlp1_b[k]);
+    _arm_targets[a] = _last_arms[a] * action_scale + kArmPose[a];
   }
 #else
   (void)o;
@@ -347,16 +430,22 @@ g1_legs g1_walk_policy::act(const walk_observation &o, const vec3 &cmd, double t
 }
 
 std::uint64_t g1_walk_policy::digest(std::uint64_t h) const {
+  // The default network's digests are as they were before there was a choice of networks.
+  if (_net != &kRlgym)
+    for (const char *c = _net->name; *c; ++c)
+      h = fnv(h, *c);
   h = fnv(h, _h);
   h = fnv(h, _c);
+  if (swings_arms())
+    h = fnv(h, _last_arms);
   return fnv(h, _last);
 }
 
 // --- g1_walk_controller --------------------------------------------------------------------------
 
 g1_walk_controller::g1_walk_controller(const walk_limits &limits, const walk_correction &correction,
-                                       const walk_stand &stand)
-    : _limits(limits), _correction(correction), _stand(stand) {
+                                       const walk_stand &stand, const g1_network &network)
+    : _policy(network), _limits(limits), _correction(correction), _stand(stand) {
   if (!std::isfinite(limits.accel.x) || !std::isfinite(limits.accel.y) ||
       !std::isfinite(limits.accel.z) || limits.accel.x < 0.0 || limits.accel.y < 0.0 ||
       limits.accel.z < 0.0)
@@ -389,8 +478,36 @@ void g1_walk_controller::reset() {
   _stood = _standing ? _stand.ease + _stand.settle : 0.0;
   // The policy's last leg targets: the stand pose until it runs.
   std::copy(kServo.pose.begin(), kServo.pose.begin() + g1_leg_joint_count, _legs.begin());
-  _from = _hold = _legs;
+  _hold = _legs;
+  _lead = {};
   _last_v = _last_w = vec3{};
+}
+
+void g1_walk_controller::reset_standing(const walk_observation &o, const g1_legs &legs) {
+  reset();
+  if (!_stand.enabled)
+    return;
+  _stood = 0.0;
+  _legs = legs;
+  take_stance(o);
+}
+
+void g1_walk_controller::take_stance(const walk_observation &o) {
+  // The stance it stopped in: the legs' angles now (not the policy's targets, nor the torques they
+  // pushed with: mid-step those carry the step on, and the body with it), each foot turned flat on
+  // the ground by its ankle (a foot caught on its edge rocks the body).
+  for (int j = 0; j < g1_leg_joint_count; ++j) {
+    _hold[j] = o.q[j];
+    _lead[j] = _legs[j] - o.q[j];
+  }
+  const auto poses = g1_body_poses(vec3{}, quat{}, o.q); // the bodies in the pelvis's axes
+  const vec3 up{o.pelvis_rotation[6], o.pelvis_rotation[7], o.pelvis_rotation[8]};
+  for (int f = 0; f < 2; ++f) {
+    const quat &r = poses[static_cast<std::size_t>(6 + 6 * f)].rotation; // ankle-roll link
+    const vec3 u = qrotate(quat{r.w, -r.x, -r.y, -r.z}, up); // the world's up in the foot's axes
+    _hold[6 * f + 4] += std::atan2(u.x, u.z);                // pitch, about the foot's y
+    _hold[6 * f + 5] -= std::atan2(u.y, u.z);                // roll, about its x
+  }
 }
 
 double g1_walk_controller::stand_blend() const {
@@ -421,7 +538,7 @@ std::uint64_t g1_walk_controller::digest(std::uint64_t h) const {
   h = fnv(h, static_cast<std::uint8_t>(_standing));
   h = fnv(h, _quiet);
   h = fnv(h, _stood);
-  h = fnv(h, _from);
+  h = fnv(h, _lead);
   h = fnv(h, _hold);
   for (const vec3 *v : {&_last_v, &_last_w}) {
     h = fnv(h, v->x);
@@ -506,29 +623,24 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
     if (quiet && _quiet >= st.after && calm && o.feet_down[0] && o.feet_down[1]) {
       _standing = true;
       _quiet = _stood = 0.0;
-      _from = _legs;
-      // The stance it stopped in: the legs' angles now (not the policy's targets, nor the torques
-      // they pushed with: mid-step those carry the step on, and the body with it), each foot turned
-      // flat on the ground by its ankle (a foot caught on its edge rocks the body).
-      for (int j = 0; j < g1_leg_joint_count; ++j)
-        _hold[j] = o.q[j];
-      const auto poses = g1_body_poses(vec3{}, quat{}, o.q); // the bodies in the pelvis's axes
-      const vec3 up{o.pelvis_rotation[6], o.pelvis_rotation[7], o.pelvis_rotation[8]};
-      for (int f = 0; f < 2; ++f) {
-        const quat &r = poses[static_cast<std::size_t>(6 + 6 * f)].rotation; // ankle-roll link
-        const vec3 u =
-            qrotate(quat{r.w, -r.x, -r.y, -r.z}, up); // the world's up in the foot's axes
-        _hold[6 * f + 4] += std::atan2(u.x, u.z);     // pitch, about the foot's y
-        _hold[6 * f + 5] -= std::atan2(u.y, u.z);     // roll, about its x
-      }
+      take_stance(o);
     }
   }
   if (_standing) { // the policy rests, and its clock with it; the legs ease to the stance
     _stood += dt;
     const double s = stand_blend();
     g1_joints targets = kServo.pose;
-    for (int j = 0; j < g1_leg_joint_count; ++j)
-      targets[j] = (1.0 - s) * _from[j] + s * _hold[j]; // the stance itself at the end
+    // Each leg's torque goes from the policy's to the stance's (walk_stand: the ease).
+    for (int j = 0; j < g1_leg_joint_count; ++j) {
+      const double kp0 = kServo.kp[j], kp1 = st.kp[static_cast<std::size_t>(j % 6)];
+      const double kp = (1.0 - s) * kp0 + s * kp1; // as g1_walker::stand_gains sets them
+      targets[j] = _hold[j] + (kp > 0.0 ? (1.0 - s) * kp0 / kp : 0.0) * _lead[j];
+    }
+    if (_policy.swings_arms()) // the arms ease from where they swung to their walking pose
+      for (int k = 0; k < g1_walk_policy::arm_count; ++k) {
+        const std::size_t a = static_cast<std::size_t>(k);
+        targets[kArmJoints[a]] = (1.0 - s) * _policy.arm_targets()[a] + s * kArmPose[a];
+      }
     ++_periods;
     return targets;
   }
@@ -537,6 +649,10 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
   const double t = static_cast<double>(_gait + 1) * dt;
   const g1_legs legs = _policy.act(o, cmd, t);
   std::copy(legs.begin(), legs.end(), targets.begin());
+  if (_policy.swings_arms())
+    for (int k = 0; k < g1_walk_policy::arm_count; ++k)
+      targets[kArmJoints[static_cast<std::size_t>(k)]] =
+          _policy.arm_targets()[static_cast<std::size_t>(k)];
   _legs = legs;
   ++_gait;
   ++_periods;

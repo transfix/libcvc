@@ -514,6 +514,82 @@ TYPED_TEST(StdioBinding, MsgSendOnABoundStdioNameMakesNoStateNode) {
   EXPECT_EQ(this->tree.findDescendantShared("stdout"), nullptr);
 }
 
+// A bound stdout takes any value that is data, as a channel does: the receiver gets it with its
+// type, and a list or dict as a copy of its own.
+TYPED_TEST(StdioBinding, MsgSendOnABoundStdoutCarriesAnyData) {
+  const std::string child = R"((begin
+    (<- l (list 1 (list \"two\" 3.5)))
+    (msg-send \"stdout\" l)
+    (<- (nth l 0) 99)
+    (msg-send \"stdout\" 42)
+    (msg-send \"stdout\" nil)
+    (msg-send \"stdout\" \"text\")))";
+  const std::string script = R"((begin
+    (spawn-opts (dict "stdio" (dict "stdout" "out")) ")" +
+                             child + R"(")
+    (set got (list))
+    (while (< (length got) 4) (set got (append got (msg-recv "out"))))
+    (json-encode (list (get-attr (nth got 0) "payload") (get-attr (nth got 0) "content_type")
+                       (get-attr (nth got 1) "payload") (get-attr (nth got 1) "content_type")
+                       (get-attr (nth got 2) "payload") (get-attr (nth got 3) "payload")
+                       (get-attr (nth got 3) "content_type")))))";
+  const int pid = this->start(script);
+  this->run_until_done(pid, 5.0);
+  EXPECT_EQ(
+      this->text(pid),
+      R"([[1,["two",3.5]],"application/cbor",42,"application/cbor",null,"text","text/plain"])");
+}
+
+// One that parks on a full stdout is counted by its CBOR and admitted with its value: the sender's
+// later change to the list doesn't reach the message.
+TYPED_TEST(StdioBinding, ATypedSendParksOnAFullStdoutAndIsAdmittedAsACopy) {
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {3, true, channel_full::wait}));
+  const int pid = this->start(R"S((begin
+    (msg-send "stdout" 1000)
+    (set before (get-attr (msg-stats "stdout") "bytes"))
+    (<- l (list 1 2))
+    (set r (msg-send "stdout" l))
+    (<- (nth l 0) 99)
+    (json-encode (list before (get-attr r "status") l))))S",
+                              edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  EXPECT_EQ(this->waiting_on(pid), "send " + kOut);
+  const std::optional<value_t> first = this->sched.pop_pending_message(kOut);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(stdio_payload(*first), "1000");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"([3,"delivered",[99,2]])") << "1000 is 3 bytes of CBOR";
+  const std::optional<value_t> second = this->sched.pop_pending_message(kOut);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(field_text(*second, "content_type"), "\"application/cbor\"");
+  EXPECT_EQ(stdio_payload(*second), "(1 2)");
+}
+
+// What is not data, a content type that doesn't say CBOR for a value sent as CBOR, and a value a
+// receiver couldn't be given (a symbol inside 64 lists, which encodes but doesn't decode) are
+// refused before anything is sent or counted, through a "null" stdout too.
+TYPED_TEST(StdioBinding, MsgSendOnABoundStdoutRefusesWhatIsNotData) {
+  const std::string tries = R"S((begin
+    (set f (try (begin (msg-send "stdout" (lambda () 1)) "sent") (catch (TypeError e) "TypeError")))
+    (set c (try (begin (msg-send "stdout" 42 "text/plain") "sent")
+                (catch (ValueError e) "ValueError")))
+    (set v (quote x))
+    (for i (range 0 64) (set v (list v)))
+    (set d (try (begin (msg-send "stdout" v) "sent") (catch (ValueError e) "ValueError")))
+    (json-encode (list f c d (get-attr (msg-send "stdout" 42) "status")))))S";
+  const int bound = this->start(tries, edge_binding());
+  const int null =
+      this->start(tries, std::make_shared<stdio_binding>(stdio_slot::null(), stdio_slot::null(),
+                                                         stdio_slot::null()));
+  this->run();
+  EXPECT_EQ(this->text(bound), R"(["TypeError","ValueError","ValueError","delivered"])");
+  EXPECT_EQ(this->text(null), R"(["TypeError","ValueError","ValueError","delivered"])");
+  EXPECT_EQ(this->sched.pending_message_count(kOut), 1u) << "only the last send";
+  EXPECT_EQ(this->sched.get_process_info(bound)->message_count, 1u)
+      << "a refused one isn't counted";
+}
+
 TYPED_TEST(StdioBinding, ABoundStdoutAndStderrAreSendOnlyAndStdinReceiveOnly) {
   const int pid = this->start(R"S((begin
     (defun refused (f) (try (begin (f) "allowed") (catch (PermissionError e) "refused")))
@@ -652,6 +728,73 @@ TYPED_TEST(StdioBinding, ForkInheritsTheBinding) {
   this->run();
   EXPECT_EQ(this->text(pid), "done");
   EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"\"f\"\n", "\"f\"\n"}));
+}
+
+// A snapshot carries no binding (its process may have none), so a restored child takes its
+// restorer's, as a spawned one does: what the restorer's output was bound to, its child's is.
+TYPED_TEST(StdioBinding, RestoreInheritsTheRestorersBinding) {
+  // The snapshot is of an unbound process, mid-wait: a bound one can't be taken.
+  const int pid = this->start(R"S((begin
+    (set c (spawn-opts (dict "name" "kid") "(begin (msg-recv \"go\") (print 9) (eprint 10))"))
+    (sleep 0) (sleep 0)
+    (snapshot c #t)))S");
+  this->run_until_done(pid, 5.0);
+  const std::optional<value_t> snap = this->sched.get_result(pid);
+  ASSERT_TRUE(snap) << this->text(pid);
+  ASSERT_TRUE(std::holds_alternative<bytes_value>(snap->v)) << this->text(pid);
+  for (const bool context : {true, false}) { // and where the host gives no spawn context
+    if (!context)
+      this->ictx.spawn_context = {};
+    this->env->set("snap", *snap);
+    const int restorer =
+        this->start(R"S((begin (set r (restore snap)) (msg-send "go" "1") r))S", edge_binding());
+    this->run();
+    const std::optional<value_t> child = this->sched.get_result(restorer);
+    ASSERT_TRUE(child) << this->text(restorer);
+    this->run_until_done(static_cast<int>(std::get<int64_t>(child->v)), 5.0);
+    EXPECT_EQ(this->take(kOut), std::vector<std::string>{"9\n"}) << "context " << context;
+    EXPECT_EQ(this->take(kErr), std::vector<std::string>{"10\n"}) << "context " << context;
+  }
+}
+
+// The snapshot verb refuses a bound process, and it goes on, `end` or not.
+TYPED_TEST(StdioBinding, TheSnapshotVerbRefusesABoundProcess) {
+  const int pid = this->start(R"S((begin
+    (set c (spawn "(begin (msg-recv \"go\") (print 9))"))
+    (sleep 0) (sleep 0)
+    (set why (try (snapshot c #t) (catch (RuntimeError e) (get-attr e "reason"))))
+    (msg-send "go" "1")
+    why))S",
+                              edge_binding());
+  // Its sleeps and the snapshot settle in the async scheduler's drain, which one run() may end
+  // before; the child's print may come after it is done.
+  this->run_until_done(pid, 5.0);
+  this->run();
+  EXPECT_EQ(this->text(pid), "channel flow");
+  EXPECT_EQ(this->take(kOut), std::vector<std::string>{"9\n"});
+}
+
+// The reserved names need no declaration under a strict policy, so a process that waits on one,
+// unbound, may be restored by a program that could wait there itself. (At the app's root the key
+// is the name; under a chroot it is the program's own.)
+TYPED_TEST(StdioBinding, RestoreTakesAWaitOnAReservedNameUnderAStrictPolicy) {
+  apply_chroot(this->ictx, this->tree, "");
+  this->policy.enforce = true;
+  this->ictx.channels = &this->policy;
+  execute_options opts;
+  opts.env = this->env;
+  const std::string script = R"S((begin
+    (set c (spawn "(begin (msg-recv \"stdin\") 5)"))
+    (sleep 0) (sleep 0)
+    (restore (snapshot c #t))))S";
+  const int pid = this->sched.execute(script, opts);
+  this->run_until_done(pid, 5.0);
+  const std::optional<value_t> child = this->sched.get_result(pid);
+  ASSERT_TRUE(child) << this->text(pid);
+  ASSERT_TRUE(std::holds_alternative<int64_t>(child->v)) << this->text(pid);
+  const int moved = static_cast<int>(std::get<int64_t>(child->v));
+  EXPECT_NE(this->waiting_on(moved).find("stdin"), std::string::npos) << this->waiting_on(moved);
+  this->sched.kill(moved);
 }
 
 // --- spawn-opts ---
