@@ -794,6 +794,32 @@ cursor: Dec 08 14:45 UTC
   (and arigl-web) and a terminal that draws the chart as a picture take the wheel, the drag and
   the double-click; the text chart takes none, and the document's own controls on the `x_view`
   still work there.
+- **`overview: true`** makes the chart a range selector: a strip of the whole x extent (its
+  series uncut, with x ticks, no y axis, legend, markers or cursor), 48 px tall by default, under a
+  brush over the window its `x_view` holds. Dragging the brush moves the window, which holds it
+  still (its `hi` set), until its right edge comes back to the newest x; dragging either edge
+  resizes it; a press outside it centres it there; a double-click follows the newest x again. The
+  brush writes the `x_view`, so the charts on that view show what it selects, an overview and
+  detail pair. Give the overview the charts' `x_span:` too, so it shows their window until the
+  view has a span of its own; one without an `x_view` warns, as it moves no other chart. The text
+  chart prints it as a line, the brush's range of the data's (`Overview: 14:30..15:00 UTC of
+  14:00..15:00 UTC`).
+
+  ```yaml
+  - chart: Overview                  # one strip for every host's chart
+    bind: hosts.0.rx
+    x_time: utc
+    x_span: 300
+    x_view: views.hosts
+    overview: true
+  - chart: '(state-get "hosts.{i}.name")'
+    bind: hosts.{i}.rx
+    x_time: utc
+    x_span: 300
+    x_view: views.hosts
+    repeat: (int (state-get "hosts.n"))
+  ```
+
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.

@@ -1670,6 +1670,167 @@ windows:
   EXPECT_FALSE(be.charts[1].second.x_zoom);
 }
 
+// ---- overview: a range selector over the x_view's window ----------------------------------
+
+namespace {
+
+// An overview of the ramp (x 0..100) over doc.view, and a chart on the same view below it.
+struct BrushDoc : PicDoc {
+  float x0 = 0.0f, x1 = 0.0f; // the overview's plot, px
+  BrushDoc()
+      : PicDoc([] {
+          Widget o = chart("O", "p");
+          o.overview = true;
+          o.x_span = "40";
+          o.x_view = "view";
+          o.plot_height = 48.0;
+          Widget c = chart("C", "p");
+          c.x_span = "40";
+          c.x_view = "view";
+          return group({o, c});
+        }()) {
+    seed_ramp(app);
+    frame();
+    x0 = 1e9f;
+    x1 = -1e9f;
+    for (const CanvasPrim &p : be.canvases.at(0).prims)
+      if (const auto *s = std::get_if<CanvasStroke>(&p.what); s && s->width_px == 1.0f)
+        for (std::size_t k = 0; k + 1 < s->xy.size(); k += 2) {
+          x0 = std::min(x0, s->xy[k]);
+          x1 = std::max(x1, s->xy[k]);
+        }
+  }
+  float px(double x) const { return x0 + static_cast<float>(x / 100.0) * (x1 - x0); }
+  float per(double dx) const { return static_cast<float>(dx / 100.0) * (x1 - x0); }
+  void event(const CanvasEvent &e) {
+    be.pointer_on = 0;
+    be.pointer = e;
+    be.pointer.hovered = true;
+    be.pointer.y = 24.0f;
+    frame();
+  }
+  // A press at x, dragged by dx of x, then released; then a frame for the view to apply.
+  void drag(double x, double dx) {
+    CanvasEvent e;
+    e.x = px(x);
+    e.drag_started = true;
+    event(e);
+    e = CanvasEvent{};
+    e.x = px(x + dx);
+    e.dx = per(dx);
+    e.dragging = true;
+    event(e);
+    e.dragging = false;
+    e.drag_ended = true;
+    event(e);
+    be.pointer_on = -1;
+    frame();
+  }
+  const ChartSpec &overview() const { return be.charts.at(0).second; }
+  const ChartSpec &below() const { return be.charts.at(1).second; }
+  std::string view(const char *k) const { return get(const_cast<cvc::app &>(app), k); }
+};
+
+} // namespace
+
+// An overview is the whole extent (its series uncut), one canvas with no legend, under a brush
+// over the x_view's window; the chart on the same view shows that window.
+TEST(AriadneChart, AnOverviewShowsTheWholeExtentUnderItsBrush) {
+  BrushDoc d;
+  const ChartSpec &o = d.overview();
+  EXPECT_TRUE(o.overview);
+  EXPECT_FALSE(o.has_x_window);
+  EXPECT_EQ(o.series[0].x.size(), 11u) << "uncut";
+  EXPECT_EQ(o.x_lo, 60.0);
+  EXPECT_EQ(o.x_hi, 100.0);
+  const ChartBounds b = chart_bounds(o);
+  EXPECT_EQ(b.x0, 0.0);
+  EXPECT_EQ(b.x1, 100.0);
+  EXPECT_EQ(d.be.canvases.size(), 2u) << "the overview's canvas, then the chart's";
+  EXPECT_EQ(d.below().x_lo, 60.0);
+}
+
+// Dragging the brush moves it (held: the view's hi set), the chart below with it; dragging its
+// left edge widens it, still following; dragging its right edge in holds it; a press outside
+// centres it there; a double-click follows the newest x again.
+TEST(AriadneChart, AnOverviewsBrushMovesResizesAndFollows) {
+  BrushDoc d;
+  d.drag(80.0, -20.0);
+  EXPECT_EQ(d.view("doc.view.span"), "40");
+  EXPECT_NEAR(std::stod(d.view("doc.view.hi")), 80.0, 1e-6);
+  EXPECT_NEAR(d.below().x_lo, 40.0, 1e-6) << "the chart on the view follows the brush";
+  EXPECT_NEAR(d.overview().x_lo, 40.0, 1e-6);
+
+  put(d.app, "doc.view.hi", "");
+  put(d.app, "doc.view.span", "40");
+  d.frame();
+  d.drag(60.0, -10.0); // the left edge
+  EXPECT_NEAR(std::stod(d.view("doc.view.span")), 50.0, 1e-6);
+  EXPECT_EQ(d.view("doc.view.hi"), "") << "its right edge still at the newest x: following";
+
+  d.drag(100.0, -10.0); // the right edge
+  EXPECT_NEAR(std::stod(d.view("doc.view.hi")), 90.0, 1e-6);
+  EXPECT_NEAR(std::stod(d.view("doc.view.span")), 40.0, 1e-6);
+
+  CanvasEvent e;
+  e.x = d.px(10.0); // outside the brush: centred there, kept inside the extent
+  e.drag_started = true;
+  d.event(e);
+  d.be.pointer_on = -1;
+  d.frame();
+  EXPECT_NEAR(std::stod(d.view("doc.view.hi")), 40.0, 1e-6) << "[0, 40]: no further left";
+
+  CanvasEvent dbl;
+  dbl.x = d.px(20.0);
+  dbl.double_clicked = true;
+  d.event(dbl);
+  d.be.pointer_on = -1;
+  d.frame();
+  EXPECT_EQ(d.view("doc.view.hi"), "");
+  EXPECT_EQ(d.below().x_hi, 100.0);
+}
+
+// The text form is one line, the brush's range of the data's; from a document, overview: true
+// is 48 px tall by default and warns without an x_view.
+TEST(AriadneChart, AnOverviewsTextFormAndItsLoad) {
+  Widget o = chart("Overview", "p");
+  o.overview = true;
+  o.x_span = "40";
+  o.x_view = "view";
+  Doc d(std::move(o));
+  d.be.use_default_chart = true;
+  seed_ramp(d.app);
+  d.frame();
+  EXPECT_EQ(d.be.lines, (std::vector<std::string>{"Overview: x 60..100 of 0..100"}));
+
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  LoadResult r = load_string(app, R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - chart: Lone
+        bind: p
+        overview: true
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  bool warned = false;
+  for (const std::string &m : r.warnings)
+    warned = warned || m.find("chart 'Lone' overview: has no x_view:") != std::string::npos;
+  EXPECT_TRUE(warned);
+  ChartBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_root(r.root);
+  put(app, "doc.p.s.0.y", "1,2");
+  rt.render();
+  ASSERT_EQ(be.charts.size(), 1u);
+  EXPECT_TRUE(be.charts[0].second.overview);
+  EXPECT_FLOAT_EQ(be.charts[0].second.height, 48.0f);
+}
+
 // The axis' ticks: nice steps; on a log axis whole decades (plain near 1, else 1e<e>), with the
 // 2..9 between as unlabelled minor ticks over four decades or less; never "-0".
 TEST(AriadneChart, AxisTicks) {

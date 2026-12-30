@@ -1437,6 +1437,10 @@
           "$ref": "#/$defs/string",
           "description": "A key holding the chart's view: <x_view>.span (over x_span) and <x_view>.hi, a right edge that holds the window still (empty: it follows the newest x)."
         },
+        "overview": {
+          "$ref": "#/$defs/flag",
+          "description": "A range selector: the whole x extent under a brush over the x_view's window. Dragging the brush moves it, an edge resizes it, a press outside centres it there and a double-click follows the newest x again; height 48 by default."
+        },
         "x_zoom": {
           "$ref": "#/$defs/flag",
           "description": "The wheel over the plot zooms the x window, a drag pans it (holding it still) and a double-click follows the newest x again, written to the x_view."

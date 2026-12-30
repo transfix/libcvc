@@ -781,6 +781,7 @@ struct WidgetNode {
   std::string x_span;
   std::string x_view;
   bool x_zoom = false;
+  bool overview = false; // a range selector over the x_view's window (ChartSpec::overview)
   std::string cursor;
   std::string pick;
 

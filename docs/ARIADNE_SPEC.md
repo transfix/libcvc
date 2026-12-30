@@ -3612,6 +3612,13 @@ and a play-head.
   is written to `<x_view>.span` and `<x_view>.hi` (empty while following), or kept by the runtime
   for the chart without `x_view:`. The wheel over a chart with `x_zoom` does not scroll its
   window.
+- **`overview:`** (a flag, default false) makes the chart a range selector: the whole x extent
+  (series uncut; no y axis, legend, markers or cursor; `height:` 48 by default) under a brush over
+  the window. A drag on the brush moves it, a drag on an edge (within 6 px) resizes it, a press
+  elsewhere centres it there first, and a double-click follows the newest x; the brush stays within
+  the data's extent, at least a thousandth of it wide, and the view is written as `x_zoom:`
+  writes it. One without `x_view:` warns. Its text form is a line: the brush's range of the
+  data's.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.

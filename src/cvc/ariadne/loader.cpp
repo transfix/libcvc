@@ -2087,12 +2087,18 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   }
   w.x_view = str(n, "x_view");
   w.x_zoom = flag(n, "x_zoom", false); // the wheel zooms the window, a drag pans it
+  // overview: a range selector, a strip of the whole extent with a brush on the x_view's window.
+  w.overview = flag(n, "overview", false);
+  if (w.overview && w.x_view.empty())
+    ctx.warn("ari: chart '" + label + "' overview: has no x_view: — it moves no other chart");
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
-  const double height = num(n, "height", 160.0);
+  const double dflt_height = w.overview ? 48.0 : 160.0;
+  const double height = num(n, "height", dflt_height);
   if (!(height > 0.0))
-    ctx.warn("ari: chart '" + label + "' height must be > 0 — 160");
-  w.plot_height = height > 0.0 ? height : 160.0;
+    ctx.warn("ari: chart '" + label + "' height must be > 0 — " +
+             std::to_string(static_cast<int>(dflt_height)));
+  w.plot_height = height > 0.0 ? height : dflt_height;
   w.on = action(n); // optional: fired after a pick's write
 }
 
