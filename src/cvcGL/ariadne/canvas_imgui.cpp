@@ -597,9 +597,17 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   const auto finish = [&] {
     ImGui::PopID();
     if (beside) {
+      const ImGuiLastItemData box = ImGui::GetCurrentContext()->LastItemData;
       ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
       ImGui::AlignTextToFramePadding(); // on the line a slider's label is on
       ImGui::TextUnformatted(label, end);
+      // One item, as a slider and its label are: a tooltip set next is for the pointer on either.
+      ImGuiLastItemData &item = ImGui::GetCurrentContext()->LastItemData;
+      const ImRect text = item.Rect;
+      item = box;
+      item.Rect.Add(text);
+      if (ImGui::IsMouseHoveringRect(item.Rect.Min, item.Rect.Max))
+        item.StatusFlags |= ImGuiItemStatusFlags_HoveredRect;
     }
   };
   ImGui::PushID(label ? label : "canvas");
