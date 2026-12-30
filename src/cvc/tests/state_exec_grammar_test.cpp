@@ -34,7 +34,7 @@ namespace dump = cvc::state_exec::grammar_dump;
 namespace {
 
 // Phases whose cases must hold. Add a phase here in the PR that lands it.
-const std::set<std::string> kLanded = {"P0", "P1b", "T1-6", "S1", "S2"};
+const std::set<std::string> kLanded = {"P0", "P1b", "T1-6", "S1", "S2", "S3"};
 
 enum class mode { all, one }; // parse_all() or parse()
 
@@ -153,6 +153,17 @@ const std::vector<grammar_case> &cases() {
       {"S2", "group part", mode::all, "{a == b == c}", "!error 1:13"},
       {"S2", "index part", mode::all, "row[i +]", "!error 1:8"},
       {"S2", "group part", mode::all, "{f a b + c}", "!error 1:11"},
+
+      // --- S3: ++ and -- joined to a place, in either dialect (Joe, 2026-12-25) --------------
+      {"S3", "datum step", mode::all, "x++ x-- row[i]++ (nth xs 0)++ @a.b++ @t.{i}--",
+       "(post++ x)\n(post-- x)\n(post++ (at row i))\n(post++ (nth xs 0))\n(post++ (ref \"a.b\"))\n"
+       "(post-- (ref \"t\" i))"},
+      {"S3", "prefix_step datum", mode::all, "++x --x ++row[i] ++(nth xs 0) --@a.b",
+       "(++ x)\n(-- x)\n(++ (at row i))\n(++ (nth xs 0))\n(-- (ref \"a.b\"))"},
+      {"S3", "tilde step index", mode::all, "~x++ x++[0] (f i++ ++j)",
+       "(~ (post++ x))\n(at (post++ x) 0)\n(f (post++ i) (++ j))"},
+      {"S3", "token constituent symbol", mode::all, "++ a++b +++ --5 x+++",
+       "++\na++b\n+++\n--5\nx+++"},
 
       // --- P2: parser built from the grammar, numbers included -----------------------------
       {"P2", "program", mode::all, "a)", "!error"},

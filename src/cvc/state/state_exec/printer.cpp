@@ -73,6 +73,12 @@ bool symbol_reads_back(std::string_view name) {
       return false;
   if (name == "nil" || name == "#t" || name == "#f" || name == "true" || name == "false")
     return false;
+  // ++x and x++ read as steps (parser.h, step_prefix_start and step_postfix_name).
+  if (name.size() > 2 && (name.starts_with("++") || name.starts_with("--")) &&
+      detail::step_prefix_start(name[2]))
+    return false;
+  if (detail::step_postfix_name(name))
+    return false;
   return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
 }
 
@@ -100,7 +106,7 @@ bool path_token(std::string_view path) {
   for (char c : path)
     if (!detail::token_char(c))
       return false;
-  return true;
+  return !detail::step_suffix(path); // @a.b++ is (post++ @a.b)
 }
 
 // `(quote x)`, written 'x.
@@ -124,6 +130,52 @@ bool index_sugar(const list_t &l) { return l.size() >= 3 && is_symbol(l[0], "at"
 // `(~ x)`, written ~x.
 bool tilde_sugar(const list_t &l) { return l.size() == 2 && is_symbol(l[0], "~"); }
 
+// `(++ p)` and `(-- p)`, written ++p and --p when p allows (step_place).
+bool prefix_step(const list_t &l) {
+  return l.size() == 2 && (is_symbol(l[0], "++") || is_symbol(l[0], "--"));
+}
+
+// `(post++ p)` and `(post-- p)`, written p++ and p-- when p allows (step_place).
+bool postfix_step(const list_t &l) {
+  return l.size() == 2 && (is_symbol(l[0], "post++") || is_symbol(l[0], "post--"));
+}
+
+// Whether `c` starts a name that a ++ or -- before it joins (step_prefix_start, not `@` or `(`).
+bool step_name_start(char c) { return c != '@' && c != '(' && detail::step_prefix_start(c); }
+
+// Whether `v` is written starting with what a ++ or -- before it joins: a name, an @path, or a
+// list in parentheses; an index by what it indexes. A quote, a ~ or a step: no.
+bool starts_step_place(const value_t &v) {
+  if (const std::string *name = symbol_name(v))
+    return symbol_reads_back(*name) && step_name_start((*name)[0]);
+  const list_t *l = as_list(v);
+  if (!l || quote_sugar(*l) || tilde_sugar(*l) || prefix_step(*l) || postfix_step(*l))
+    return false;
+  return l->empty() || !index_sugar(*l) || starts_step_place((*l)[1]);
+}
+
+// Whether a ++ or -- joined before `p` (prefix) or after it reads back as a step on p: a name, an
+// @path, x[i ...], (nth xs i) or (get-attr d k), the places plan_step takes, when the ++ joins it.
+bool step_place(const value_t &p, bool prefix) {
+  if (const std::string *name = symbol_name(p))
+    return symbol_reads_back(*name) &&
+           (prefix ? step_name_start((*name)[0]) : detail::step_postfix_name(*name + "++"));
+  const list_t *l = as_list(p);
+  if (!l || l->empty())
+    return false;
+  if (is_symbol((*l)[0], "ref")) {
+    if (prefix)
+      return true;
+    // @a.b++: a path's last text gives up the ++ only when it doesn't end in `+`, `-` or `.`
+    const auto *text = std::get_if<std::string>(&l->back().v);
+    return !text || !path_token(*text) ||
+           (text->back() != '+' && text->back() != '-' && text->back() != '.');
+  }
+  if (is_symbol((*l)[0], "at"))
+    return !prefix || !index_sugar(*l) || starts_step_place((*l)[1]);
+  return (is_symbol((*l)[0], "nth") || is_symbol((*l)[0], "get-attr")) && l->size() == 3;
+}
+
 // `(ref seg ...)` that ref_sugar doesn't write, written as an @path with `{}` segments:
 // (ref "a" i) is @a.{i}, (ref i) is @{i}.
 bool path_sugar(const list_t &l) {
@@ -141,12 +193,15 @@ bool text_segment(const value_t &s, bool after_text) {
 // would split: 'x[0] reads as (at 'x 0), and @~x as the path "~x".
 bool prefix_splits(const list_t &l) {
   const list_t *x = as_list(l[1]);
-  return x && (index_sugar(*x) || (is_symbol(l[0], "ref") && tilde_sugar(*x)));
+  const bool ref = is_symbol(l[0], "ref");
+  return x &&
+         (index_sugar(*x) || postfix_step(*x) || (ref && (tilde_sugar(*x) || prefix_step(*x))));
 }
 
 // Lists written with sugar that the reader rebuilds whole, so never as a clew line.
 bool item_sugar(const list_t &l) {
-  return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l);
+  return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l) ||
+         prefix_step(l) || postfix_step(l);
 }
 
 // Whether a value, as an item of a clew line, would change how the line reads: an operator (rule
@@ -245,11 +300,15 @@ const char *no_text_kind(const value_t &v) {
 
 // What a datum may not be written with where it stands: x[...] where a prefix before it would
 // take x alone ('x[0] is (at 'x 0)), ~x where it is indexed or after an @ (~x[0] is (~ (at x 0));
-// @~x is the path "~x"). At namespace scope, not in flat_writer: GCC and Clang can't use a nested
-// class's member initializers in a default argument of the class that encloses it.
+// @~x is the path "~x"), ++x the same (pre: ++x[0] is (++ (at x 0)), @++x a path), and x++ after
+// a ' or @ (post: 'x++ is (post++ 'x)). At namespace scope, not in flat_writer: GCC and Clang
+// can't use a nested class's member initializers in a default argument of the class that
+// encloses it.
 struct no_sugar {
   bool index = false;
   bool tilde = false;
+  bool pre = false;
+  bool post = false;
 };
 
 // Writes a value on one line, iteratively.
@@ -370,12 +429,13 @@ public:
 
 private:
   enum class mode : std::uint8_t {
-    paren,  // (a b c)
-    bare,   // a line's items: no ")" after them
-    prefix, // 'x, @x or ~x: one datum after the prefix
-    index,  // x[i, j]
-    path,   // @a.{i}.b
-    infix,  // a op b (clew), in { } when grouped
+    paren,   // (a b c)
+    bare,    // a line's items: no ")" after them
+    prefix,  // 'x, @x or ~x: one datum after the prefix
+    index,   // x[i, j]
+    path,    // @a.{i}.b
+    infix,   // a op b (clew), in { } when grouped
+    postfix, // p++ or p--: the place, then the ++ or --
   };
   struct frame {
     const list_t *list;
@@ -395,11 +455,22 @@ private:
       if (out.size() > cap)
         break;
       frame &f = _stack.back();
-      if (f.kind == mode::prefix) { // 'x, @x or ~x: the one datum after the prefix, then done
+      if (f.kind == mode::postfix) { // p++: the place, then the ++ or -- joined to it
+        if (f.next == 1) {
+          f.next = 2;
+          visit(out, (*f.list)[1]); // may push, invalidating f
+        } else {
+          out += symbol_name((*f.list)[0])->substr(4); // post++ -> ++
+          close();
+        }
+        continue;
+      }
+      if (f.kind == mode::prefix) { // 'x, @x, ~x or ++x: the one datum after the prefix, then done
         if (f.next == 1) {
           f.next = 2;
           const bool at = is_symbol((*f.list)[0], "ref");
-          const no_sugar ns{!is_symbol((*f.list)[0], "~"), at};
+          const bool quote = is_symbol((*f.list)[0], "quote");
+          const no_sugar ns{quote || at, at, at, quote || at};
           visit(out, (*f.list)[1], ns); // may push, invalidating f
         } else {
           close();
@@ -418,7 +489,7 @@ private:
         else if (i > 2)
           out += ", ";
         if (i == 1)
-          visit(out, (*f.list)[i], no_sugar{false, true}); // may push
+          visit(out, (*f.list)[i], no_sugar{false, true, true}); // may push
         else
           part(out, (*f.list)[i]); // may push
         continue;
@@ -560,6 +631,11 @@ private:
         open(l, 1, mode::prefix);
       } else if (index_sugar(*l) && !ns.index) {
         open(l, 1, mode::index);
+      } else if (prefix_step(*l) && !ns.pre && step_place((*l)[1], true)) {
+        out += *symbol_name((*l)[0]);
+        open(l, 1, mode::prefix);
+      } else if (postfix_step(*l) && !ns.post && step_place((*l)[1], false)) {
+        open(l, 1, mode::postfix);
       } else if (tilde_sugar(*l) && !ns.tilde) {
         out += '~';
         open(l, 1, mode::prefix);

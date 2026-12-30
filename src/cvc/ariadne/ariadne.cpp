@@ -1124,11 +1124,13 @@ public:
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
-    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
-    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
-        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
-        "return", "quote", "yield", "break", "<-", "ref"}));
+    // call the lane's builtins govern (a write finds no state-put here), and so are ++x, --x, x++
+    // and x-- (no state-incr or incr-at here); ref reads through state-ref; `<<-` stays out, since
+    // it writes a scope that encloses the predicate's own.
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
+        std::set<std::string>{"if",  "begin",  "and",   "or",  "&&",     "||",    "let",   "while",
+                              "for", "lambda", "defun", "set", "return", "quote", "yield", "break",
+                              "<-",  "ref",    "++",    "--",  "post++", "post--"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
