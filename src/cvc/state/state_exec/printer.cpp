@@ -155,11 +155,14 @@ bool steers_a_line(const value_t &v) {
   return infix::is_operator(v) || is_symbol(v, "=") || is_assign_symbol(v);
 }
 
-// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7). An
+// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7), and
+// `(.. a b c ...)`, which it writes `a .. b .. c`, since the reader makes one call of a chain. An
 // operand that would steer the line keeps the call prefix.
 bool infix_call(const list_t &l) {
-  return l.size() == 3 && infix::binary_level(l[0]) != infix::not_binary && !steers_a_line(l[1]) &&
-         !steers_a_line(l[2]);
+  const infix::level lvl = l.empty() ? infix::not_binary : infix::binary_level(l[0]);
+  if (lvl == infix::not_binary || l.size() < 3 || (l.size() > 3 && lvl != infix::concat))
+    return false;
+  return std::none_of(l.begin() + 1, l.end(), steers_a_line);
 }
 
 void write_hex_byte(std::string &out, unsigned char b) {
@@ -420,18 +423,17 @@ private:
           part(out, (*f.list)[i]); // may push
         continue;
       }
-      if (f.kind == mode::infix) { // a op b
+      if (f.kind == mode::infix) { // a op b, or a .. b .. c
         const list_t *l = f.list;
         const auto lvl = infix::binary_level((*l)[0]);
-        if (f.next == 1) {
-          f.next = 2;
-          operand(out, (*l)[1], lvl, true); // may push, invalidating f
-        } else if (f.next == 2) {
-          f.next = 3;
-          out += ' ';
-          out += *symbol_name((*l)[0]);
-          out += ' ';
-          operand(out, (*l)[2], lvl, false); // may push, invalidating f
+        if (f.next < l->size()) {
+          const std::size_t i = f.next++;
+          if (i > 1) {
+            out += ' ';
+            out += *symbol_name((*l)[0]);
+            out += ' ';
+          }
+          operand(out, (*l)[i], lvl, i == 1); // may push, invalidating f
         } else {
           const bool grouped = f.grouped;
           close();
@@ -530,12 +532,13 @@ private:
 
   // An operand of an infix call at level `parent`: an infix call itself, in { } when it binds
   // looser than `parent` (on the right, no tighter, since every operator is left-associative; a
-  // comparison in a comparison either way, since they don't chain), else as an item.
+  // comparison in a comparison either way, since they don't chain; a `..` in a `..` either way,
+  // since the reader makes one call of a chain), else as an item.
   void operand(std::string &out, const value_t &v, infix::level parent, bool left) {
     if (const list_t *l = infix_list(v)) {
       const infix::level lvl = infix::binary_level((*l)[0]);
-      const bool group = (left ? lvl < parent : lvl <= parent) ||
-                         (lvl == infix::compare && parent == infix::compare);
+      const bool same_kept_apart = lvl == parent && (lvl == infix::compare || lvl == infix::concat);
+      const bool group = (left ? lvl < parent : lvl <= parent) || same_kept_apart;
       infix(out, l, group);
       return;
     }

@@ -694,6 +694,11 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
+  // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
+  // corner, below the menu bar, in a monospace font, over the main window and under every window
+  // and menu, taking no input. Default: nothing.
+  virtual void draw_frame_rate(const std::string &text) { (void)text; }
 
   // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
   // first frame and then only when the look changes (the theme, the variant, an override, the
@@ -908,6 +913,14 @@ public:
   // BeginDisabled()/EndDisabled().
   virtual void begin_disabled() {}
   virtual void end_disabled() {}
+
+  // Font scope (ARIADNE_SPEC.md 10.2 `font:`). The core wraps a widget whose `font:` sets anything,
+  // and its subtree, in begin_font()/end_font(), inside its disabled scope: the backend draws them
+  // in that font, each field the widget leaves unset kept from the scope around it (the UI font
+  // at the top). Balanced like the other begin/end pairs. NO-OP defaults: a terminal draws in its
+  // own font.
+  virtual void begin_font(const WidgetFont &) {}
+  virtual void end_font() {}
 
   // Attach a hover tooltip to the item JUST emitted (§4 read-lane `tooltip`). Called
   // immediately after a widget's primitive. Non-pure NO-OP default so a backend with no

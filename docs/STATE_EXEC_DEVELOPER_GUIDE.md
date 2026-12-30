@@ -258,6 +258,12 @@ float too, and false with NaN)
 **Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
 (code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
+**Join:** `..` joins two or more strings, lists or byte strings of one kind into a new one, or
+merges dicts, and converts nothing: `(.. "a" "b")` is `"ab"`, `(.. (list 1) (list 2))` is `(1 2)`,
+and `(.. "n=" 5)` is a `TypeError`. A dict merge keeps each key where it first appeared, with the
+last dict's value for it: `(.. (dict "w" 1 "h" 2) (dict "h" 3))` holds `"w"` 1, then `"h"` 3. No argument
+changes, and a list or dict inside one is shared, not copied. Clew writes it infix, `"a" .. "b"` ([CLEW.md](CLEW.md#operators)); `str-concat`
+converts its arguments
 **List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`.
 `(append l x)` adds `x` to the end of `l` in place, as one element, and gives `l`, as Python's
 `list.append` does. A list `x` is one element: `(append (list 1) (list 2 3))` is `(1 (2 3))`.
