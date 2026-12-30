@@ -882,7 +882,10 @@ gates the fragment. `test_only`, a flag, marks a library only a test run imports
 
 How the file's programs are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)). With
 `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`
-and each test of `tests:` are clew, and so is each `$defs/program` or `$defs/predicate` field of
+and each test of `tests:` are clew, and so is the code inside a test: the `run:` of a test written
+as a map, and in a scripted test each `run:` step's program and each `wait:` step's expression
+(`wait: EXPR` and `until:`), while a step's keys, typed text, targets and numbers are read as
+written (`tests:`, *Scripted input*). So is each `$defs/program` or `$defs/predicate` field of
 the widgets, menu items, key bindings and scene nodes under the blocks that hold them (`on:`,
 `on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`, `on_drag_end:`,
 `on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`, `on_pick:`,
@@ -1177,7 +1180,8 @@ application. A document with one passes signals on itself, with
 
 A map of test name to test. A test is a program; or a map of `run:`, its program, and
 `max_steps:`, a whole number, the step cap it runs under in place of the run's (§7.5; 0 for no
-cap); or a list of input steps (*Scripted input*, below). A `tests:` that is not a map, and an
+cap); or a list of input steps (*Scripted input*, below). Each program is written as the
+document's are (`dsl:`): clew under `dsl: clew`. A `tests:` that is not a map, and an
 entry that is none of these, warns and is ignored. In the map form, a key other than `run:` and
 `max_steps:` warns and is ignored, and a `max_steps:` that is not a whole number warns, and the
 test runs under the run's cap.
@@ -1206,7 +1210,7 @@ of one key:
 | `hover: TARGET` | moves the pointer there, with no button held |
 | `wheel: {at: TARGET, up: N}`, `wheel: {at: TARGET, down: N}` | turns the wheel N notches there, N from 1; one notch down when it gives neither |
 | `wait: N`, `wait: {frames: N}` | lets N frames be drawn, N from 0 |
-| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§7.5) is truthy |
+| `wait: (EXPR)`, `wait: @PATH`, `wait: {until: EXPR}` | until a read-lane expression (§7.5) is truthy |
 | `wait: {text: TEXT}`, `wait: {gone: TEXT}`, `wait: {id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
 | `run: PROGRAM` | runs the program as a test is run, and waits until it ends |
 
@@ -1228,11 +1232,17 @@ of one key:
   in the same frame.
 - Under `ari test --mounted`, waits read the mount's scope and `run:` runs in it. A script has no
   `max_steps:`: its `run:` steps run under the run's cap.
+- A step's code is written as the document's programs are: under `dsl: clew`, a `run:` step's
+  program and a `wait:` step's expression are clew (`- run: assert {@ui.n == 2} "two"`,
+  `- wait: '@ui.n == 2'`, `- wait: {until: '@ui.n == 2'}`), and a `!clew` tag makes one of them
+  clew in any document. A `wait:` that is a whole number is a frame count in either. Written as
+  s-expressions, a `wait:` expression is in parentheses or is a state path (`'@ui.done'`, which
+  `(ref "ui.done")` prints as).
 - A step that does not happen fails its test: a target or a wait still not met at its timeout, a
   `run:` that raises or is killed, or a step that sends input on a host that takes none
   (`arigl test`: `this host takes no scripted input`). The report names the step, by its number
-  from 1 and as written (a `run:` step as `run`), gives why (`not on the screen after 10 s`,
-  `still on the screen after …`, `still false after …`,
+  from 1 and as written (a `run:` step as `run`, a clew `wait:` in clew), gives why
+  (`not on the screen after 10 s`, `still on the screen after …`, `still false after …`,
   `no widget with that id on the screen after …`, or the program's exception), and shows the
   screen as last laid out. A run that times out during a scripted test names its step and shows
   the screen too.
