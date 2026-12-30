@@ -64,16 +64,12 @@ template <typename T> void read_triple(const std::string &s, std::array<T, 3> &o
 // The ids under the section's subtree, from their keys (e<id>).
 std::vector<std::uint64_t> section_ids(cvc::app &app, const std::string &base) {
   std::vector<std::uint64_t> out;
-  cvc::state *n = app.root().findDescendant(base);
+  // Pinned: a client reads while its connection's thread may be applying the relay's deletes.
+  const cvc::state::state_ptr n = app.root().findDescendantShared(base);
   if (!n)
     return out;
-  const std::string prefix = base + cvc::state::SEPARATOR;
-  for (const std::string &full : n->children()) {
-    if (full.rfind(prefix, 0) != 0)
-      continue;
-    const std::string rel = full.substr(prefix.size());
-    if (rel.size() < 2 || rel.find(cvc::state::SEPARATOR) != std::string::npos ||
-        rel.rfind(kKeyPrefix, 0) != 0)
+  for (const std::string &rel : n->childNames()) {
+    if (rel.size() < 2 || rel.rfind(kKeyPrefix, 0) != 0)
       continue;
     const std::string digits = rel.substr(1);
     if (!std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))

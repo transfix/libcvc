@@ -640,10 +640,11 @@ struct relay_session::impl {
     const std::string room_path = "conf.rooms." + join.room;
     if (!watch_written || t >= next_watch) {
       next_watch = t + std::chrono::seconds(1);
-      if (app.root().findDescendant(room_path)) {
-        cvc::state *leaf = app.root().findDescendant(room_participant_path(join.room, pid) +
-                                                     cvc::state::SEPARATOR + "watch" +
-                                                     cvc::state::SEPARATOR + "entities");
+      // Pinned: the relay's delete of the node arrives on this link's own thread.
+      if (app.root().findDescendantShared(room_path)) {
+        const cvc::state::state_ptr leaf = app.root().findDescendantShared(
+            room_participant_path(join.room, pid) + cvc::state::SEPARATOR + "watch" +
+            cvc::state::SEPARATOR + "entities");
         if (!watch_written || !leaf || leaf->value() != "1")
           room_watch(app, join.room, pid, true);
         watch_written = true;
