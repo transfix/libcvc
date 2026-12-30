@@ -180,6 +180,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
           PASS_REGULAR_EXPRESSION "which the C runtime read as")
       endif()
     endif()
+    # cvc exec in pipelines (IO-2d): proc_echo writes its stdin or reads its stdout, or leaves
+    # before it is done (cvc_exec_stdio_pipeline.cmake says what each case checks).
+    foreach(_case lines bytes gone gone-result)
+      add_test(NAME cvc_exec_stdio_pipeline_${_case}
+               COMMAND ${CMAKE_COMMAND} "-DCVC=$<TARGET_FILE:cvc-cli>" "-DECHO=${_echo}"
+                       "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_stdio_pipeline/${_case}"
+                       "-DCASE=${_case}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cvc_exec_stdio_pipeline.cmake")
+      set_tests_properties(cvc_exec_stdio_pipeline_${_case} PROPERTIES TIMEOUT 240)
+    endforeach()
+    # cvc_cli_test runs proc_echo at the other end of a shell's pipe too.
+    target_compile_definitions(cvc_cli_test PRIVATE CVC_PROC_ECHO="$<TARGET_FILE:proc_echo>")
     add_dependencies(cvc_cli_test proc_echo) # so `check` builds what these run
   endif()
 endif()
