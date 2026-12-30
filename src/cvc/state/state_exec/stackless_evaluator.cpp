@@ -48,9 +48,9 @@ stackless_evaluator::stackless_evaluator(environment_ptr global_env)
 namespace {
 // The special forms' names (read-only data).
 constexpr std::string_view kSpecialFormNames[] = {
-    "if",    "begin", "while", "for",      "set",  "quote", "lambda", "return",   "yield",
-    "break", "let",   "defun", "defmacro", "eval", "root",  "super",  "defclass", "try",
-    "raise", "and",   "or",    "<-",       "<<-",  "ref",   "&&",     "||"};
+    "if",  "begin", "while",    "for",  "set",  "quote", "lambda",   "return", "yield",  "break",
+    "let", "defun", "defmacro", "eval", "root", "super", "defclass", "try",    "raise",  "and",
+    "or",  "<-",    "<<-",      "ref",  "&&",   "||",    "++",       "--",     "post++", "post--"};
 } // namespace
 
 std::set<std::string> stackless_evaluator::all_special_forms() {
@@ -263,7 +263,8 @@ const value_t *callee_of(const eval_frame &frame, const std::string &name) {
 // A form call's native_site (S2a.7): the callee's name, as a string that outlives the step.
 const char *form_call_site(const std::string &callee) {
   for (const char *c :
-       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt})
+       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt,
+        detail::kStateIncr, detail::kStateFetchIncr, detail::kIncrAt, detail::kFetchIncrAt})
     if (callee == c)
       return c;
   return "native";
@@ -1621,6 +1622,24 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     begin_form_call(state, frame, detail::kStateRef, args, nullptr);
     return;
   }
+  case detail::special_form::incr:        // ++x, assign_forms.h (plan_step)
+  case detail::special_form::decr:        // --x
+  case detail::special_form::post_incr:   // x++
+  case detail::special_form::post_decr: { // x--
+    const bool up = form == detail::special_form::incr || form == detail::special_form::post_incr;
+    const bool post =
+        form == detail::special_form::post_incr || form == detail::special_form::post_decr;
+    const int64_t delta = up ? 1 : -1;
+    const char *spelled = detail::step_form_name(delta, post);
+    const detail::assign_plan plan = detail::plan_step(args, spelled, post);
+    if (plan.name) { // changed where it is bound, in this step
+      pop_frame(state, detail::step_name(*env, plan.name->name, delta, post, &ctx(), spelled));
+      return;
+    }
+    const value_t by(delta); // copied into the frame
+    begin_form_call(state, frame, plan.callee, plan.operands, &by);
+    return;
+  }
   case detail::special_form::quote: {
     if (args.size() != 1)
       throw dsl_error("TypeError", "quote: expected 1 arg");
@@ -1948,6 +1967,12 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
       }
     } else if (*name == detail::kStatePut)
       join_path_args(evaled, evaled.size() - 1, "<-");
+    else if (*name == detail::kStateIncr || *name == detail::kStateFetchIncr)
+      join_path_args(
+          evaled, evaled.size() - 1,
+          detail::step_form_name(
+              sf == detail::special_form::incr || sf == detail::special_form::post_incr ? 1 : -1,
+              *name == detail::kStateFetchIncr));
   }
 
   const value_t *func_val = callee_of(frame, *name);

@@ -338,6 +338,22 @@ TEST_F(StateTreeIntrinsicsTest, StateSetTypedChangesTheTypeAloneAsAChange) {
   EXPECT_EQ(fired, 2);
 }
 
+// state-fetch-incr (x++ on @path) is state-incr giving the number the node held before.
+TEST_F(StateTreeIntrinsicsTest, FetchIncrGivesTheNumberBefore) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  EXPECT_EQ(std::get<int64_t>(call("state-fetch-incr", {std::string("f.n")}).v), 0);
+  EXPECT_EQ(root("f.n").value(), "1");
+  EXPECT_EQ(
+      std::get<int64_t>(call("state-fetch-incr", {std::string("f.n"), value_t(int64_t{4})}).v), 1);
+  EXPECT_EQ(std::get<int64_t>(call("state-incr", {std::string("f.n")}).v), 6);
+  EXPECT_EQ(std::get<int64_t>(call("state-fetch-incr", {std::string("f.n"), value_t(0.5)}).v), 6)
+      << "the number before, as it was";
+  EXPECT_EQ(root("f.n").value(), "6.5");
+  root("f.s").value(std::string("x"));
+  EXPECT_THROW(call("state-fetch-incr", {std::string("f.s")}), dsl_error);
+  EXPECT_EQ(root("f.s").value(), "x") << "left as it was";
+}
+
 // state-incr, state-swap and state-cas keep a node's type when the new text is that type's stored
 // form, and make it text otherwise, as they made every node before.
 TEST_F(StateTreeIntrinsicsTest, AtomicUpdatesKeepATypeTheValueFits) {
@@ -3672,6 +3688,55 @@ TEST_P(AssignFormsTest, APathSegmentInBracesIsAValue) {
   EXPECT_EQ(text_of("(begin (<- p \"t.row.3\") @{p})"), "7");
 }
 
+// ++x, --x, x++ and x-- (Joe, 2026-12-25): C's values, ++x the new and x++ the old, on a name, a
+// state node and an element.
+TEST_P(AssignFormsTest, StepsGiveCsValues) {
+  EXPECT_EQ(text_of("(begin (<- i 5) (list (post++ i) i (++ i) i (post-- i) (-- i) i))"),
+            "(5 6 7 7 7 5 5)");
+  // Joined; arguments run left to right, so i++ + i++ is defined.
+  EXPECT_EQ(text_of("(begin (<- i 1) (list (+ i++ i++) i))"), "(3 3)");
+  EXPECT_EQ(text_of("(begin (<- f 1.5) (list f++ f))"), "(1.5 2.5)");
+  // In a function, n++ changes n where it is bound.
+  EXPECT_EQ(text_of("(begin (<- n 0) (defun bump () n++) (bump) (bump) n)"), "2");
+  EXPECT_ERROR("(begin (<- m 9223372036854775807) m++)", "ArithmeticError", "integer overflow");
+  EXPECT_ERROR("(begin (<- s \"a\") s++)", "TypeError", "not a number");
+  EXPECT_ERROR("nobody++", "NameError", "'nobody' isn't bound");
+  EXPECT_ERROR("(post++ 5)", "TypeError", "post++: can't assign to 5");
+  EXPECT_ERROR("(++ x y)", "TypeError", "++: expected one place, got 2");
+  EXPECT_ERROR("(-- \"t.n\")", "TypeError", "--: a string isn't a place");
+}
+
+TEST_P(AssignFormsTest, StepsOnAStateNodeAreOneAtomicUpdate) {
+  EXPECT_EQ(text_of("(list @t.n++ ++@t.n)"), "(0 2)") << "a node never written counts as 0";
+  EXPECT_EQ(root()("t.n").value(), "2");
+  EXPECT_EQ(text_of("(list @t.n-- --@t.n)"), "(2 0)");
+  EXPECT_EQ(text_of("(begin (<- k \"n\") (list @t.{k}++ @t.{k}++))"), "(0 1)");
+  EXPECT_EQ(root()("t.n").value(), "2");
+  root()("t.c").value(5);
+  EXPECT_EQ(text_of("(list @t.c++ @t.c)"), "(5 6)");
+  EXPECT_EQ(root()("t.c").valueTypeName(), "int") << "an int counter stays an int";
+  // A segment's @path is read, as in any (ref seg ...), and the call form takes @path as the path.
+  EXPECT_EQ(text_of("(begin (<- @t.key \"r\") (list @t.{@t.key}++ ++(ref \"t\" @t.key)))"),
+            "(0 2)");
+  EXPECT_EQ(root()("t.r").value(), "2");
+  EXPECT_EQ(text_of("(list (state-fetch-incr @t.r) (state-incr @t.r 5) @t.r)"), "(2 8 \"8\")")
+      << "both give numbers; the node has no type, so it reads as text";
+  EXPECT_EQ(text_of("(state-fetch-incr @t.made)"), "0") << "the path, not the node's value";
+  EXPECT_EQ(root()("t.made").value(), "1");
+}
+
+TEST_P(AssignFormsTest, StepsOnAnElement) {
+  EXPECT_EQ(text_of("(begin (<- xs (list 1 2)) (list xs[0]++ ++xs[1] xs))"), "(1 3 (2 3))");
+  EXPECT_EQ(text_of("(begin (<- d (dict \"w\" 640)) "
+                    "(list d[\"w\"]-- (-- (get-attr d \"w\")) (get-attr d \"w\")))"),
+            "(640 638 638)");
+  EXPECT_EQ(text_of("(begin (<- r (list (list 0 0) (list 0 0))) (<- x 1) (<- y 0) r[x, y]++ "
+                    "++r[x, y] (++ (nth (nth r 0) 1)) r)"),
+            "((0 1) (2 0))");
+  EXPECT_ERROR("(post++ (at '(1 2) 0))", "TypeError", "would change the program");
+  EXPECT_ERROR("(begin (<- xs (list \"a\")) xs[0]++)", "TypeError", "not a number");
+}
+
 TEST_P(AssignFormsTest, AStringIsNotAPlace) {
   EXPECT_ERROR("(<- \"ui.page\" 2)", "TypeError", "write @ui.page <- value");
   EXPECT_ERROR("(<- \"ui.page\" 2)", "TypeError", "(<- (ref \"ui.page\") value)");
@@ -3729,6 +3794,11 @@ TEST(AssignFormsSteps, EachFormTakesTheStepsOfTheCallItStandsFor) {
             steps("(begin (<- l (list 1)) (set-nth l 0 2))"));
   EXPECT_EQ(steps("(begin (<- d (dict)) (<- (get-attr d \"k\") 2))"),
             steps("(begin (<- d (dict)) (set-attr d \"k\" 2))"));
+  // ++x and x++ step as the calls they stand for, the delta (1 or -1) their last argument.
+  EXPECT_EQ(steps("(++ @t.a)"), steps("(state-incr \"t.a\" 1)"));
+  EXPECT_EQ(steps("@t.a++"), steps("(state-fetch-incr \"t.a\" 1)"));
+  EXPECT_EQ(steps("(begin (<- l (list 1)) l[0]++)"),
+            steps("(begin (<- l (list 1)) (fetch-incr-at l 0 1))"));
 }
 
 TEST(StateRefAndPut, AValueIsReadAsItsTypeSays) {
