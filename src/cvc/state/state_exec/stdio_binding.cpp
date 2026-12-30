@@ -103,6 +103,20 @@ bool stdio_pump::stdin_used() const {
   return st.declared || st.receivers > 0;
 }
 
+bool stdio_pump::waits_on_edge(const process_info &p) const {
+  if (p.status != process_status::waiting || !p.waiting_on)
+    return false;
+  // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender.
+  const std::string &on = *p.waiting_on;
+  const auto is = [&on](const char *verb, std::size_t verb_size, const std::string &key) {
+    return on.size() == verb_size + key.size() && on.compare(0, verb_size, verb) == 0 &&
+           on.compare(verb_size, key.size(), key) == 0;
+  };
+  // A read of stdin ends with a message or the input's end (end_stdin); a print parked on stdout
+  // or stderr with the writer's room (drain) or its consumer gone (close_out).
+  return is("msg ", 4, keys_.in) || is("send ", 5, keys_.out) || is("send ", 5, keys_.err);
+}
+
 std::size_t stdio_pump::feed(std::deque<value_t> &held) {
   if (keys_.in.empty())
     held.clear(); // no stdin: nobody reads it
