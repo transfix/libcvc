@@ -35,12 +35,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/bind.h>           // resolve_bind
 #include <cvc/ariadne/scene_world.h>    // the hidden world's vehicles (entities)
 #include <cvc/ariadne/world_vehicles.h> // entity_info
 #include <cvc/core/app.h>
+#include <cvc/core/world_clock.h> // the hidden world's tick
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/GraphicsNode.h>
@@ -1124,7 +1126,34 @@ int main() {
           }
         return n;
       };
+      // The world steps on its holon's thread, so on a slow machine (Linux CI's software GL) the
+      // pause lands some frames late: step until the frame stops changing before taking the one
+      // the checks below compare against.
+      {
+        std::vector<unsigned char> last = view.frameRGB();
+        int still = 0, f = 0;
+        for (; f < 300 && still < 3; ++f) {
+          rt.step(kDt);
+          std::vector<unsigned char> now = view.frameRGB();
+          still = differ(last, now) == 0 ? still + 1 : 0;
+          last = std::move(now);
+        }
+        check(still >= 3, "hidden world: the paused world's frame settles",
+              std::to_string(f) + " frames");
+      }
       const std::vector<unsigned char> drawn = view.frameRGB();
+      // Where the world's vehicles are, and the clock's tick: if the main view is not as it was
+      // once the world is drawn again, these say whether the world moved meanwhile.
+      const auto poses = [&] {
+        std::vector<double> out;
+        for (const cvc::ariadne::entity_info &e : rs->world->vehicles()->entities()) {
+          out.push_back(e.x);
+          out.push_back(e.y);
+        }
+        return out;
+      };
+      const std::vector<double> drawn_poses = poses();
+      const std::uint64_t drawn_tick = app.world_clock().tick();
       // Inside the main renderer's own draw: an observer after the main view's (lower priority)
       // counts the vehicles' props the draw holds.
       struct peek_t {
@@ -1192,8 +1221,16 @@ int main() {
                 in(map.renderer()) == in_map && !has_prop(nostatic.renderer(), ground),
             "hidden world: drawn again, the map draws its vehicles and hide: still holds");
       const long back = differ(drawn, view.frameRGB());
+      double moved = 0.0;
+      if (const std::vector<double> now = poses(); now.size() == drawn_poses.size())
+        for (std::size_t i = 0; i < now.size(); ++i)
+          moved += std::fabs(now[i] - drawn_poses[i]);
+      else
+        moved = -1.0; // the fleet changed size
       check(back >= 0 && back <= 20, "hidden world: drawn again, the main view is as it was",
-            std::to_string(back) + " pixels differ");
+            std::to_string(back) + " pixels differ; the vehicles moved " + std::to_string(moved) +
+                " m in all, the clock " + std::to_string(app.world_clock().tick() - drawn_tick) +
+                " ticks");
 
       // Promoted while hidden: a camera that follows the farthest gives it a node, not drawn.
       double eye[3];
