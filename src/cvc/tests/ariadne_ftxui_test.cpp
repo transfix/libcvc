@@ -3564,10 +3564,8 @@ TEST(AriadneFtxui, ANotificationsEntryCopiesItsWholeMessage) {
 TEST(AriadneFtxui, APicturesMenuSavesItIntoTheDownloadsFolder) {
   REQUIRE_FTXUI();
   namespace fs = std::filesystem;
-  const fs::path dir =
-      fs::temp_directory_path() /
-      ("cvc_ftxui_save_" +
-       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  // This process's own: a copy of the test in the same folder would save beside this one's file.
+  const TempPath dir("cvc_ftxui_save");
   fs::create_directories(dir / "dl");
   const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + "the picture's own bytes";
   std::ofstream(dir / "cat.png", std::ios::binary) << png;
@@ -3602,22 +3600,39 @@ TEST(AriadneFtxui, APicturesMenuSavesItIntoTheDownloadsFolder) {
     t.draw();
     return true;
   };
+  // A save is over when the notification naming its file is there: a worker writes the file, then
+  // hands the outcome to a later drain, which posts it. Before that the file may be there with only
+  // some of its bytes. The deadline is for a machine that is busy; a save takes milliseconds.
   const auto saved = [&](const fs::path &p) {
-    for (int i = 0; i < 2000 && !fs::exists(p); ++i) {
+    const std::string want = "Saved " + p.filename().string() + " to " + p.string();
+    const auto told = [&] {
+      const std::vector<cvc::notification_entry> all = cvc::notifications(t.app);
+      return std::any_of(all.begin(), all.end(),
+                         [&](const cvc::notification_entry &n) { return n.text == want; });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!told() && std::chrono::steady_clock::now() < deadline) {
       t.rt.drain();
       t.draw();
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    for (int i = 0; i < 5; ++i) // the notification comes from the drain after the write
-      t.rt.drain();
-    return fs::exists(p);
+    return told() && fs::exists(p);
+  };
+
+  // What the user was told so far, for a save that did not come.
+  const auto told_so_far = [&] {
+    std::string out;
+    for (const cvc::notification_entry &n : cvc::notifications(t.app))
+      out += "\n  " + n.text;
+    return out.empty() ? std::string("\n  no notification") : out;
   };
 
   ASSERT_TRUE(under("first")) << t.screen;
   ASSERT_TRUE(t.shows(" Save image... ")) << "its menu\n" << t.screen;
   ASSERT_TRUE(t.click(" Save image... "));
   EXPECT_FALSE(t.shows(" Save image... ")) << "picked: closed\n" << t.screen;
-  ASSERT_TRUE(saved(dir / "dl" / "cat (1).png")) << "a new file beside the one there";
+  ASSERT_TRUE(saved(dir / "dl" / "cat (1).png"))
+      << "a new file beside the one there" << told_so_far();
   {
     std::ifstream in(dir / "dl" / "cat (1).png", std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), png);
@@ -3633,7 +3648,7 @@ TEST(AriadneFtxui, APicturesMenuSavesItIntoTheDownloadsFolder) {
   ASSERT_TRUE(under("fourth"));
   ASSERT_TRUE(t.shows(" Save video... ")) << "a video's\n" << t.screen;
   ASSERT_TRUE(t.click(" Save video... "));
-  ASSERT_TRUE(saved(dir / "dl" / "clip.webm"));
+  ASSERT_TRUE(saved(dir / "dl" / "clip.webm")) << told_so_far();
 
   // The keyboard: Tab to the picture that opens full screen, then Shift+F10.
   for (int i = 0; i < 12 && !t.shows(" Save image... "); ++i) {
@@ -3648,8 +3663,6 @@ TEST(AriadneFtxui, APicturesMenuSavesItIntoTheDownloadsFolder) {
   EXPECT_TRUE(t.shows(" Save image... ")) << "Shift+F10 on the focused picture\n" << t.screen;
   t.key("Escape");
   t.draw();
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 // §5.28 hosted, there is no terminal to ask for the clipboard: Paste says to paste with the
