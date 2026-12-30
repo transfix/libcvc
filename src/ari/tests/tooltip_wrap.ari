@@ -3,7 +3,9 @@
 #
 # Tab focuses the first checkbox, near the bottom-right corner: its tooltip is several screens
 # wide and wraps to the terminal's columns, its first and last words both on the screen. Tab again
-# focuses the second, whose short tooltip is one row as it always was.
+# focuses the second, whose short tooltip is one row as it always was. Tab a third time focuses
+# the third, whose tooltip has options (§10.2 `tooltip:` as a map): no wider than 320 px (40
+# cells), in a red frame with two cells of padding each side.
 
 meta:
   name: Tooltip wrap
@@ -26,3 +28,12 @@ windows:
       - checkbox: Short
         bind: ui.short
         tooltip: A short tip
+      - checkbox: Styled
+        bind: ui.styled
+        tooltip:
+          text: >-
+            Framed starts. The quick brown fox jumps over the lazy dog. The quick brown fox jumps
+            over the lazy dog. Framed ends.
+          max_width: 320
+          border: "#ff0000"
+          padding: [16, 0]

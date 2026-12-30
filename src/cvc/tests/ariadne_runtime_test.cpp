@@ -3059,6 +3059,69 @@ TEST(AriadneInput, WidgetOnClickFiresWhenBackendReportsClick) {
   EXPECT_EQ(cvc::state::instance(app)("widget.clicked").value(), "yes");
 }
 
+// §10.2 a tooltip with options reaches the backend through set_tooltip_styled, its colours read
+// from their keys each frame and its picture named from its bind: key, looked up only while the
+// tooltip can show. One with no options is set_tooltip, as before.
+namespace {
+struct StyledTipBackend : MockBackend {
+  std::vector<std::pair<std::string, TooltipOptions>> styled;
+  void set_tooltip_styled(const char *t, const TooltipOptions &o) override {
+    styled.emplace_back(t ? t : "", o);
+  }
+};
+} // namespace
+
+TEST(AriadneRuntime, ATooltipsOptionsAreResolvedEachFrame) {
+  cvc::app app;
+  Runtime rt(app, "");
+  StyledTipBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tip_colour").value("1,0,0");
+  cvc::state::instance(app)("pic_key").value("avatar");
+  Widget styled = text("Styled");
+  styled.tooltip = "hello";
+  styled.tooltip_spec.look.max_width.value = 240.0f;
+  styled.tooltip_spec.look.pad_x = styled.tooltip_spec.look.pad_y = 6.0f;
+  styled.tooltip_spec.color_src = "tip_colour";
+  styled.tooltip_spec.image_src = "fallback";
+  styled.tooltip_spec.image_bind = "pic_key";
+  Widget plain = text("Plain");
+  plain.tooltip = "just words";
+  rt.set_root(group({styled, plain}));
+
+  mb.item_hovered_flag = true;
+  rt.render();
+  EXPECT_TRUE(mb.saw("tooltip:just words")) << "no options: set_tooltip, as before";
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_EQ(mb.styled[0].first, "hello");
+  const TooltipOptions &o = mb.styled[0].second;
+  EXPECT_FLOAT_EQ(o.max_width.value, 240.0f);
+  EXPECT_FLOAT_EQ(o.pad_x, 6.0f);
+  ASSERT_TRUE(o.color.set) << "read from tip_colour";
+  EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
+  EXPECT_FLOAT_EQ(o.color.rgb[1], 0.0f);
+  EXPECT_EQ(o.image, "avatar") << "bind: names the picture, over src:";
+  EXPECT_DOUBLE_EQ(o.image_scale, 1.0) << "a published image's pixels are px";
+
+  // The key changes: the next frame follows it.
+  cvc::state::instance(app)("tip_colour").value("0,0,1");
+  cvc::state::instance(app)("pic_key").value("badge");
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[2], 1.0f);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[0], 0.0f);
+  EXPECT_EQ(mb.styled[0].second.image, "badge");
+
+  // Not hovered: the picture is not looked up (a URI would not be fetched); the text still goes,
+  // for the backend to show or not.
+  mb.item_hovered_flag = false;
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_TRUE(mb.styled[0].second.image.empty());
+}
+
 // §4.6 widget-level on_hover: the CONTINUOUS counterpart of on_click — the walk enqueues on_hover
 // every frame the backend reports the item hovered (Backend::item_hovered -> ImGui::IsItemHovered).
 // Uses the bare-name host-handler seam (no state_exec needed) and counts invocations to prove it
@@ -8587,8 +8650,10 @@ TEST(AriadneRuntime, WindowsMenuJoinsTheDocumentsOwnMenuOfThatName) {
                       window_with_id("Beta", "b", true)}));
   rt2.render();
   EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "begin_menu:Windows"), 2);
-  EXPECT_FALSE(mb2.saw("separator"));
-  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "toggle:Beta"));
+  // ARIADNE_SHELL_SH20.md F1 the bar's own begins with Main view and its separator: no other.
+  EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "separator"), 1);
+  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "menu_action:Main view"));
+  EXPECT_LT(log_index(mb2, "menu_action:Main view"), log_index(mb2, "toggle:Beta"));
 }
 
 TEST(AriadneRuntime, WindowsMenuCanBePlacedOrTurnedOff) {
@@ -9972,7 +10037,8 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   for (int i = windows + 1; i < static_cast<int>(mb.log.size()) && mb.log[i] != "end_menu"; ++i)
     if (mb.log[i].rfind("toggle:", 0) == 0 || mb.log[i].rfind("menu_action:", 0) == 0)
       in.push_back(mb.log[i]);
-  const std::vector<std::string> want{"toggle:Main",
+  const std::vector<std::string> want{"menu_action:Main view", // ARIADNE_SHELL_SH20.md F1
+                                      "toggle:Main",
                                       "menu_action:Lab",
                                       "toggle:Bench",
                                       "menu_action:Lab \xE2\x80\xBA Tools",

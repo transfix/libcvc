@@ -15,12 +15,14 @@
 namespace cvc::state_exec::infix {
 
 /// How tightly a binary operator binds, tightest highest (Rust's and Python's order, not C's: `&`,
-/// `^` and `|` bind tighter than the comparisons). All are left-associative.
+/// `^` and `|` bind tighter than the comparisons). All are left-associative; a chain of `..` is
+/// one call, `(.. a b c)`, since joining is associative.
 enum level : int {
   not_binary = 0,
   logical_or,     // ||
   logical_and,    // &&
   compare,        // < <= > >= == !=   (they don't chain)
+  concat,         // ..   (Joe, 2026-12-25: below every number operator, as Lua's and Haskell's)
   bit_or,         // |
   bit_xor,        // ^
   bit_and,        // &
@@ -61,6 +63,8 @@ inline level binary_level(std::string_view name) {
       return compare;
     if (name == "&&")
       return logical_and;
+    if (name == "..")
+      return concat;
     if (name == "||")
       return logical_or;
     return not_binary;
@@ -129,6 +133,7 @@ value_t read(std::vector<value_t> &items, std::size_t begin, std::size_t end, st
     std::size_t first, last; // the items it is made of
     std::size_t depth;       // how deeply calls made here nest in it
     bool comparison;         // a comparison made here
+    bool chain;              // a `..` call made here, which a `..` after it extends
   };
   struct pending {
     value_t op;
@@ -144,7 +149,8 @@ value_t read(std::vector<value_t> &items, std::size_t begin, std::size_t end, st
     if (p.lvl == unary) {
       operand x = std::move(values.back());
       values.pop_back();
-      made = {make_list({std::move(p.op), std::move(x.v)}), p.at, x.last, x.depth + 1, false};
+      made = {
+          make_list({std::move(p.op), std::move(x.v)}), p.at, x.last, x.depth + 1, false, false};
     } else {
       operand b = std::move(values.back());
       values.pop_back();
@@ -152,8 +158,24 @@ value_t read(std::vector<value_t> &items, std::size_t begin, std::size_t end, st
       values.pop_back();
       if (p.lvl == compare && (a.comparison || b.comparison))
         fail("comparisons don't chain: write a < b && b < c", p.at);
-      made = {make_list({std::move(p.op), std::move(a.v), std::move(b.v)}), a.first, b.last,
-              (a.depth > b.depth ? a.depth : b.depth) + 1, p.lvl == compare};
+      if (p.lvl == concat && a.chain) { // a .. b .. c: one call, the operand added to it
+        std::get<list_ptr>(a.v.v)->push_back(std::move(b.v));
+        a.last = b.last;
+        if (b.depth + 1 > a.depth)
+          a.depth = b.depth + 1;
+        if (a.depth > max_depth)
+          fail("an infix expression nested deeper than " + std::to_string(max_depth) +
+                   " levels (state_exec setting parser.max_depth)",
+               p.at);
+        values.push_back(std::move(a));
+        return;
+      }
+      made = {make_list({std::move(p.op), std::move(a.v), std::move(b.v)}),
+              a.first,
+              b.last,
+              (a.depth > b.depth ? a.depth : b.depth) + 1,
+              p.lvl == compare,
+              p.lvl == concat};
     }
     if (made.depth > max_depth)
       fail("an infix expression nested deeper than " + std::to_string(max_depth) +
@@ -173,7 +195,7 @@ value_t read(std::vector<value_t> &items, std::size_t begin, std::size_t end, st
       }
       if (binary_level(item) != not_binary)
         fail("`" + *symbol_name(item) + "` needs a value before it", i);
-      values.push_back({std::move(item), i, i, 0, false});
+      values.push_back({std::move(item), i, i, 0, false, false});
       want_value = false;
       continue;
     }

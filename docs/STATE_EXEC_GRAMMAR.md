@@ -389,7 +389,7 @@ classified, in this order:
    `0x1G`, `0b102`, `#xyz` or `0x`. A typo in a hex literal is reported, not read as a symbol.
    So is a `leading_zero` token such as `017` or `00`: C reads `017` as octal, so it is refused
    rather than read as 17.
-4. Every other token is a `symbol`. That includes `+`, `-`, `...`, `->`, `1+`, `#foo`, `inf`,
+4. Every other token is a `symbol`. That includes `+`, `-`, `..`, `...`, `->`, `1+`, `#foo`, `inf`,
    `nan`, and C's operators `<<`, `>>`, `&`, `|`, `^`, `~`, `==`, `&&` and `||`.
 
 **Symbols** may use any character except whitespace, `other_space`, the delimiters
@@ -598,11 +598,14 @@ and braces, and never inside parentheses. `infix.h` reads it for the clew reader
 | `&` | |
 | `^` | |
 | `\|` | |
+| `..` | `(.. a b c)`: a chain is one call |
 | `<` `<=` `>` `>=` `==` `!=` | comparisons don't chain |
 | `&&` | the special form `and` |
 | `\|\|` | the special form `or` |
 
-Every binary operator is left-associative: `a - b - c` is `(- (- a b) c)`. `&`, `^` and `|` bind
+Every binary operator is left-associative: `a - b - c` is `(- (- a b) c)`. `..` (Joe, 2026-12-25)
+makes one call of a chain instead, `a .. b .. c` being `(.. a b c)`, since joining is associative;
+a `{ }` group keeps its own call. `&`, `^` and `|` bind
 tighter than the comparisons, as in Rust and Python and unlike C, so `n & 1 == 1` is
 `(== (& n 1) 1)`. An operator call is the same call its prefix form makes, so `a == b` is
 `(== a b)`, which is `=`, and `a && b` is `(&& a b)`, which stops early as `and` does.
