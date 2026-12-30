@@ -9231,7 +9231,10 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
   it answers, stops the entry (`stopped`, its `error` the reason): it is never opened in the
-  shell's process instead.
+  shell's process instead. The applications' windows stack in the order they were asked for,
+  whichever process answers first, as they do in the shell's process: one that answers after an
+  application asked for later opens behind that one's windows, without the keyboard. Entries that
+  are there together count in the slot's order, that of their ids.
 - **Running.** The application runs only while its process does. If the process crashes or exits,
   the application stops as Quit stops it: its programs, windows, menus and tray icons go and its
   state stays. Its entry is `stopped`, with the reason (`it crashed (signal 11, SIGSEGV)`,

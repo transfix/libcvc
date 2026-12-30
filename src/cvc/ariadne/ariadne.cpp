@@ -4015,6 +4015,12 @@ struct Runtime::Impl {
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
     std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL_SH17.md 4.2 its place in the order the entries were asked for (the entry seen,
+    // or its process started again), whenever its process answers; whether the walk has drawn it
+    // since, and the backend ids of its windows that have a place among the others (opens_behind).
+    std::uint64_t asked = 0;
+    bool drawn = false;
+    std::set<std::string> placed;
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -4363,6 +4369,13 @@ struct Runtime::Impl {
   void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  // ARIADNE_SHELL_SH17.md 4.2 ... and in the order they were asked for, with that of each window
+  // of theirs drawn in the last frame, and in this one, by the backend's id for it.
+  std::uint64_t mounts_asked_ = 0;
+  std::map<std::string, std::uint64_t> windows_asked_, windows_asked_now_;
+  MountSlot *slot_around(const std::string &scope); // the innermost open mounts: entry, or null
+  std::vector<std::string> opens_behind(const std::string &id, const std::string &backend_id,
+                                        bool keeps_front);
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
   // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
@@ -5028,9 +5041,15 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
       emit_path.push_back(k);
       backend->push_id(sub.c_str());
-      push_then([this] { // after the mount
+      push_then([this, sub] { // after the mount
         backend->pop_id();
         emit_path.pop_back();
+        if (const auto s = mount_slots_.find(sub); s != mount_slots_.end() && app_running(sub)) {
+          s->second.drawn = true;
+          // Its scene in the main view: the window it comes back to is in front, as any new one.
+          if (read_string(app, resolve_bind(sub, "ariadne.scene")) == "main")
+            s->second.placed.insert(std::string(kSceneWindowId) + "@" + sub);
+        }
       });
       begin_emit(*wrapper);
     });
@@ -6313,6 +6332,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         raise = false;
       }
     }
+    const bool raised_by_name = raise || lift;
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6351,15 +6371,19 @@ void Runtime::Impl::emit_node(const Widget &w) {
       modal_now_[mid] = since == modal_since_.end() ? ++modal_seq_ : since->second;
       b.next_window_modal();
     }
-    if (raise)
+    // The backend's identity for it: a mounted document's window is its own, apart from the same
+    // id in the document or in another mount of the same document (§5.25: one loaded twice).
+    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
+    if (const std::vector<std::string> behind =
+            opens_behind(id, backend_id, w.modal || raised_by_name);
+        !behind.empty())
+      b.next_window_behind(behind); // maximized as it starts, too
+    else if (raise)
       b.focus_next_window();
     else if (lift)
       b.raise_next_window();
     b.next_window_resizable(w.resizable);
     b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
-    // The backend's identity for it: a mounted document's window is its own, apart from the same
-    // id in the document or in another mount of the same document (§5.25: one loaded twice).
-    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
     const bool visible = b.begin_window(wtitle.c_str(), backend_id.c_str(), w.size, w.frame_border,
                                         w.closable ? &open : nullptr);
     note_window(b); // ARIADNE_SHELL.md 4.6 whose window has the focus, and the pointer
@@ -8527,6 +8551,8 @@ void Runtime::Impl::render() {
   autofocus_now.clear();
   maximized_shown.swap(maximized_now);
   maximized_now.clear();
+  windows_asked_.swap(windows_asked_now_);
+  windows_asked_now_.clear();
   // §4.6 on_hover_end: an item hovered last walk and not this one (the pointer left, or the item
   // went), in its own scope.
   for (const auto &[key, h] : hovered_last)
@@ -9940,6 +9966,41 @@ Runtime::Impl::account_for(const std::string &scope) const {
   return account;
 }
 
+Runtime::Impl::MountSlot *Runtime::Impl::slot_around(const std::string &scope) {
+  MountSlot *best = nullptr;
+  std::size_t deepest = 0;
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > deepest && path_under(scope, sub)) {
+      deepest = sub.size();
+      best = &slot;
+    }
+  return best;
+}
+
+// ARIADNE_SHELL_SH17.md 4.2 the windows that window `id` of the scope being walked (`backend_id`)
+// opens behind: those of the applications asked for after its own that are drawn already, because
+// its process was slower to start than theirs. Only as it opens with its application: at the walk
+// that first draws the application, and its scene's window when its scene is first drawn, which is
+// some frames later. A window it opens after that is in front, as any new one is, and so is one
+// that `keeps_front` (a modal one, or one raised by name).
+std::vector<std::string> Runtime::Impl::opens_behind(const std::string &id,
+                                                     const std::string &backend_id,
+                                                     bool keeps_front) {
+  std::vector<std::string> out;
+  MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(current_prefix());
+  if (!slot)
+    return out;
+  const bool opens =
+      slot->placed.insert(backend_id).second && (!slot->drawn || id == kSceneWindowId);
+  if (opens && !keeps_front)
+    for (const auto *windows : {&windows_asked_, &windows_asked_now_})
+      for (const auto &[other, asked] : *windows)
+        if (asked > slot->asked)
+          out.push_back(other);
+  windows_asked_now_[backend_id] = slot->asked;
+  return out;
+}
+
 // The entry's status for the slot's document to show: <slot_key>.<as>.status (open, refused) and
 // .error (why it was refused), .principal and .name.
 void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
@@ -10716,6 +10777,9 @@ void Runtime::Impl::watch_sandboxes() {
       }
       quit_apps.insert(sub);
       slot.holding = true;
+      slot.asked = ++mounts_asked_; // 4.2 asked for now, after those that are open
+      slot.drawn = false;
+      slot.placed.clear();
       publish_mount_status(slot);
       continue;
     }
@@ -12055,6 +12119,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
+      const MountSlot *const in = slot_around(x.scope);
+      slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;

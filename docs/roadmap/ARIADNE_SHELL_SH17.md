@@ -464,6 +464,13 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
 
 - `init:` no longer completes inside the frame that opens the mount. The windows wait as
   *starting*, so the document's first drawing is the same as before, a frame or two later.
+- Which process answers first does not change what is in front. Each entry has its place in the
+  order they were asked for (`MountSlot::asked`: when the shell first sees it, or starts its
+  process again), and an application that opens after one asked for later opens its windows
+  behind that one's, without the focus (`Runtime::Impl::opens_behind`,
+  `Backend::next_window_behind`): those of its first walk, and its scene's window when its scene
+  is first drawn. What it opens after that is in front, as any new window is, and so are a modal
+  window and one raised by name.
 - A synchronous host verb, such as `notify` returning an id, becomes a call that parks the
   program. Where parking is forbidden (`park_forbidden`, `stackless_evaluator.cpp:754`), the call
   raises a `RuntimeError` saying the verb needs the shell.

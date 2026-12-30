@@ -838,6 +838,12 @@ public:
   // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
   // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
   virtual void raise_next_window() {}
+  // The NEXT window begun opens behind the windows named (their begin_window ids): directly behind
+  // the one of them drawn furthest back, without the focus. The core calls it for a window of an
+  // application that opens after applications asked for later than it, as one whose process was
+  // slow to start does, so the windows stack in the order the applications were asked for
+  // (ARIADNE_SHELL_SH17.md 4.2). Default no-op: a backend with no window z-order.
+  virtual void next_window_behind(const std::vector<std::string> & /*ids*/) {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;
