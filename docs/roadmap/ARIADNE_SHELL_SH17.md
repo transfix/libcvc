@@ -3557,6 +3557,66 @@ turn both on where they land without a change here.
   after the mark stays; a `--set` `0` is the host's and not marked; a store that kept nothing is
   marked at its first load.
 
+### 5.8 As built in SH17g
+
+**The golden with SH17 on.** This covers SH15's `shell_remote_golden` and its picture,
+`cvcgl_shell_remote_golden`. Both now load the shell with its settings as they ship:
+`processes.own` is `confined`.
+
+- **Where the platform confines its processes** (`sandbox_processes_confined()`: Windows, Linux
+  since SH17e-2 and macOS since SH17e-4), each application a post's link opens runs in a process
+  of its own. SH15's checks hold there.
+- **Elsewhere,** the applications run in the shell's process, as SH15 has them.
+
+SH17e-6's pins to `own` `0` are gone. The GL-free golden starts `ari-sandbox-test`, which has the
+probes; the picture starts `ari-sandbox`.
+
+**SH15's checks, as they were, with its waits longer and one reading changed:**
+
+- **Its waits.** A minute, up from 15 s, as the sandbox suites wait for a process. Each opening now
+  starts a process, and on a loaded machine (this one at 100% CPU with other builds) one sat in
+  `starting` past 15 s.
+- **The busy loop's notice.** In a process of its own, the application's readings come as its
+  process sends them, not with the frame.
+  - The runtime host draws its fifty frames in well under a second, before three held frames'
+    readings have come.
+  - So the check steps on, a frame and a 5 ms wait at a time (at most 400 frames), until the
+    notice is posted, as `ariadne_sandbox_programs_test`'s does.
+
+**Two checks more** (`shell_remote_golden`, both hosts). Both skip where the platform confines
+none.
+
+- `ItsProcessIsConfinedAndRefusedWhatTheSandboxForbids`:
+  - The opened application's process is its own, confined, and `ari-sandbox-test`. The feed, a
+    local application, is in the shell's process. The application's badge has no *not isolated*.
+  - From inside the process, SH17e's probes are refused (4.7):
+    - the user's file (the feed the test wrote);
+    - a file of its own making;
+    - a socket to its own site;
+    - starting a process, and opening the shell's;
+    - the clipboard;
+    - executable memory (printed, not checked, on macOS: SH17e-4's `MAP_JIT`).
+  - It runs on afterwards, and its `http-get` to its site, which goes through the shell, still
+    answers 200.
+- `KillingItsProcessLeavesTheShellAndTheFeedRunning`:
+  - The application's process is killed from outside (`TerminateProcess`, `SIGKILL`).
+  - Its entry stops with its reason, and the shell posts it.
+  - The shell draws on. The feed, nicotina's stand-in, still answers, and its credential still
+    works.
+  - Another post's link opens that application in a confined process of its own.
+
+**The picture.** `cvcgl_shell_remote_golden` checks that the application runs in a confined
+process of its own where the platform confines one. It compares its scene window with the same
+golden. On Windows (Intel Arc) the picture with the process matched the one with the application in
+the shell's process: largest channel difference 4, and 14866 pixels differing at all, the same both
+ways.
+
+**Found.** In a process of its own, a document's programs read `data.<name>` as the link node's own
+value. So `(state-get "data.sun.status")` returned nothing there, though the document's windows
+showed the status, since the shell draws them. SH17d-9 (transfix/libcvc#2027, 5.5) sends a dataset's
+status, error and progress to its process, read-only. So the golden reads the status as SH15 does,
+from a program in the application's scope, which runs in its process.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled
