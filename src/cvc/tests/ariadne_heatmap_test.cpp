@@ -917,6 +917,65 @@ TEST(AriadneHeatmap, FtxuiTheKeyboardsCellIsInverted) {
   EXPECT_NE(up.find(sgr_bg(255, 255, 255)), std::string::npos);
 }
 
+// A colour is its palette's nearest from when it is made, so the cells kept from a plain draw on a
+// terminal of few colours are not those of a full-colour draw after it (a kitty terminal's).
+TEST(AriadneHeatmap, FtxuiAFullColourDrawAfterAPlainOneKeepsNoPaletteColour) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  using Palette = FtxuiBackend::Options::Palette;
+  for (const Palette palette : {Palette::Colors16, Palette::Colors256}) {
+    SCOPED_TRACE(palette == Palette::Colors16 ? "16 colours" : "256 colours");
+    FtxuiBackend::Options opts;
+    opts.image_color = FtxuiBackend::Options::ImageColor::Kitty;
+    opts.palette = palette;
+    Term t(heatmap("Links", "m", traffic()), opts);
+    fill_term(t.app);
+    t.draw();
+    const std::string ansi = t.draw(true);
+    EXPECT_NE(ansi.find(sgr_bg(255, 0, 0)), std::string::npos) << "0: red";
+    EXPECT_NE(ansi.find(sgr_bg(255, 255, 0)), std::string::npos) << "10: yellow";
+    EXPECT_NE(ansi.find(sgr_bg(0, 255, 0)), std::string::npos) << "20: green";
+  }
+}
+
+// A terminal of 256 or 16 colours draws each cell in the nearest it has to the ramp's, as it does
+// every colour of the UI: the ramp's three stay apart, and the keyboard's cell is black on yellow's
+// place there too.
+TEST(AriadneHeatmap, FtxuiASmallerPaletteTakesItsNearestColours) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  using Palette = FtxuiBackend::Options::Palette;
+  struct Want {
+    Palette palette;
+    std::string red, yellow, green, black;
+  };
+  for (const Want &p : {Want{Palette::Colors256, "48;5;196", "48;5;226", "48;5;46", "48;5;16"},
+                        Want{Palette::Colors16, "101", "103", "102", "40"}}) {
+    SCOPED_TRACE(p.red);
+    const auto on = [](const std::string &code) { return "\x1b[" + code + "m"; };
+    FtxuiBackend::Options opts;
+    opts.image_color = FtxuiBackend::Options::ImageColor::Color;
+    opts.palette = p.palette;
+    Widget w = heatmap("Links", "m", traffic());
+    w.pick = "sel";
+    Term t(std::move(w), opts);
+    fill_term(t.app);
+    const std::string ansi = t.draw(true);
+    EXPECT_NE(ansi.find(on(p.red)), std::string::npos) << "0: red";
+    EXPECT_NE(ansi.find(on(p.yellow)), std::string::npos) << "10: yellow";
+    EXPECT_NE(ansi.find(on(p.green)), std::string::npos) << "20: green";
+    EXPECT_EQ(ansi.find("48;2;"), std::string::npos) << "no colour it does not have";
+    EXPECT_EQ(ansi.find(on(p.black)), std::string::npos) << "no focus yet";
+    int x = 0, y = 0;
+    const std::string screen = t.draw();
+    ASSERT_TRUE(find_cell(screen, "b ", x, y)) << screen;
+    t.be.feed(t.rt, TermEvent::mouse_event(TermEvent::Mouse::Press, x + 2, y));
+    t.be.feed(t.rt, TermEvent::mouse_event(TermEvent::Mouse::Release, x + 2, y));
+    t.draw();
+    EXPECT_NE(t.draw(true).find(on(p.black)), std::string::npos) << "(1, 0): its body black";
+  }
+}
+
 // The picked cell's text is bold and underlined across its body, spaces and all; a cell of one
 // colour is a space on it, not a half-block.
 TEST(AriadneHeatmap, FtxuiThePickedCellIsUnderlined) {
@@ -1033,6 +1092,6 @@ TEST(AriadneHeatmap, FtxuiAWideHeatmapIsDrawnWhole) {
   EXPECT_NE(plain.find("LAST"), std::string::npos) << "column 255, past 1024 cells";
   EXPECT_EQ(plain.find("\xF4\x8E\xBB\xAE"), std::string::npos) << "no kitty placeholder";
   const std::string ansi = t.be.render_to_string(t.rt, 1400, 4, true);
-  EXPECT_EQ(ansi.find("\x1b_G"), std::string::npos) << "no kitty graphics";
+  EXPECT_EQ(t.be.take_graphics().find("\x1b_G"), std::string::npos) << "no kitty graphics";
   EXPECT_NE(ansi.find(sgr_bg(0, 255, 0)), std::string::npos) << "20: green, drawn as cells";
 }
