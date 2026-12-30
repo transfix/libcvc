@@ -26,6 +26,7 @@
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ari_move.h>
@@ -800,6 +801,30 @@ bool set_access_list(const fs::path &p, const std::wstring &sddl) {
   ::LocalFree(sd);
   return ok;
 }
+// The SIDs the file's access list allows, as "S-1-5-..." text. SDDL's own text names some SIDs by
+// an alias instead: the machine's Administrator account (RID 500), which GitHub's Windows runners
+// run as, is "LA", so the user's SID can't be looked for in it.
+std::vector<std::wstring> allowed_sids(const fs::path &p) {
+  std::vector<std::wstring> out;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  PACL dacl = nullptr;
+  if (::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                              nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
+    return out;
+  for (DWORD i = 0; dacl != nullptr && i < dacl->AceCount; ++i) {
+    void *ace = nullptr;
+    if (!::GetAce(dacl, i, &ace) ||
+        static_cast<const ACE_HEADER *>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE)
+      continue;
+    LPWSTR text = nullptr;
+    if (::ConvertSidToStringSidW(&static_cast<ACCESS_ALLOWED_ACE *>(ace)->SidStart, &text)) {
+      out.emplace_back(text);
+      ::LocalFree(text);
+    }
+  }
+  ::LocalFree(sd);
+  return out;
+}
 std::size_t count_of(const std::wstring &s, const std::wstring &part) {
   std::size_t n = 0;
   for (std::size_t at = s.find(part); at != std::wstring::npos; at = s.find(part, at + 1))
@@ -824,9 +849,10 @@ TEST_F(AriMoveToken, AnAcceptingAriMakesItForTheUserAlone) {
   const std::wstring me = me_sid();
   ASSERT_FALSE(me.empty());
   EXPECT_EQ(acl.rfind(L"D:P", 0), 0u) << "its own list, nothing inherited";
-  EXPECT_EQ(count_of(acl, L"(A;"), 2u) << "the user and SYSTEM, no one else";
-  EXPECT_EQ(count_of(acl, L";;;SY)"), 1u);
-  EXPECT_EQ(count_of(acl, L";;;" + me + L")"), 1u);
+  EXPECT_EQ(count_of(acl, L"(A;"), 2u) << "the user and SYSTEM, no one else: " << acl;
+  const std::vector<std::wstring> sids = allowed_sids(file);
+  EXPECT_EQ(std::count(sids.begin(), sids.end(), L"S-1-5-18"), 1) << "SYSTEM: " << acl;
+  EXPECT_EQ(std::count(sids.begin(), sids.end(), me), 1) << "the user, " << me << ": " << acl;
 #else
   struct stat st {};
   ASSERT_EQ(::stat(file.c_str(), &st), 0);
