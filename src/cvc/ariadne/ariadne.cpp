@@ -2535,6 +2535,8 @@ struct Runtime::Impl {
   cvc::state_exec::async_scheduler *waiting_in_ = nullptr;
   // The binding a process at `scope` starts with; null with no stdio.
   cvc::state_exec::stdio_ptr stdio_for(const std::string &scope);
+  // Whether any of `pids` can still go on, on the scheduler they run on (programs_live()).
+  bool any_goes_on(cvc::state_exec::async_scheduler &sched, const std::vector<int> &pids) const;
   // `scope` under the document's prefix ("" for the document's own).
   std::string mount_of(const std::string &scope) const;
   bool pump_stdio();
@@ -20859,15 +20861,64 @@ bool Runtime::finish_stdio(double seconds) {
   }
 }
 
-bool Runtime::programs_live() const {
+bool Runtime::Impl::any_goes_on(cvc::state_exec::async_scheduler &sched,
+                                const std::vector<int> &pids) const {
+  namespace se = cvc::state_exec;
+  if (pids.empty())
+    return false;
+  std::optional<se::async_scheduler::pump_owner_scope> token;
+  try {
+    token.emplace(sched);
+  } catch (const std::runtime_error &) {
+    return true; // another thread runs it now
+  }
+  // A sleeper, a timed wait or a message on its way: something there goes on by itself.
+  if (sched.next_deadline() || sched.has_pending_ingress())
+    return true;
+  return std::any_of(pids.begin(), pids.end(), [&](int pid) {
+    const std::optional<se::process_info> p = sched.get_process_info(pid);
+    if (!p || p->status != se::process_status::waiting || !p->waiting_on)
+      return true; // ready, awaiting a call or a frame, or ended and not reaped yet
+    // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender.
+    const std::string &on = *p->waiting_on;
+    const bool receives = on.rfind("msg ", 0) == 0;
+    if (!receives && on.rfind("send ", 0) != 0)
+      return true;
+    for (const auto &[scope, s] : stdio_)
+      if (s.pump->waits_on_edge(*p))
+        return true;
+    if (!receives)
+      return false;
+    const std::string key = on.substr(4);
+    // What no program sends: a reply of the host's (a pool task's, a lane's, a sign-in's), on a
+    // channel with a '#' (resolve_channel_key), and a stream's two channels (stream.cpp).
+    return sched.pending_message_count(key) > 0 || key.find('#') != std::string::npos ||
+           key.rfind("streams.", 0) == 0 || key.find(".streams.") != std::string::npos;
+  });
+}
+
+bool Runtime::programs_live(bool others_send) const {
   const Impl &m = *m_;
-  if (!m.queued_events.empty() || !m.live_actions_.empty() || !m.spawned_children_.empty())
+  if (!m.queued_events.empty())
+    return true;
+  const auto goes_on = [&](cvc::state_exec::async_scheduler &sched, const std::vector<int> &pids) {
+    return others_send ? !pids.empty() : m.any_goes_on(sched, pids);
+  };
+  for (const auto &[pid, ac] : m.live_actions_) {
+    cvc::state_exec::exec_group *const in = m.group_for(ac->ictx.sched);
+    std::vector<int> pids = ac->children;
+    if (!ac->ended)
+      pids.push_back(pid);
+    if (pids.empty() || goes_on(in ? in->sched() : m_->current_sched(), pids))
+      return true; // with none, its sweep is to come
+  }
+  if (!m.spawned_children_.empty() && goes_on(m_->current_sched(), m.spawned_children_))
     return true;
   for (const auto &ag : m.action_groups_)
-    if (!ag->children.empty())
+    if (goes_on(ag->group->sched(), ag->children))
       return true;
   for (const auto &sg : m.spawn_groups_)
-    if (!sg->children.empty())
+    if (!sg->children.empty() && (!sg->group || goes_on(sg->group->sched(), sg->children)))
       return true;
   if (!m.tick_script_.empty() && !m.tick_resident_.given_up)
     return true;
@@ -20887,7 +20938,8 @@ bool Runtime::programs_live() const {
       return true;
     const auto info = sched.get_process_info(r.pid);
     return info && !cvc::state_exec::is_finished(info->status) &&
-           info->waiting_on != std::optional<std::string>("msg " + channel);
+           info->waiting_on != std::optional<std::string>("msg " + channel) &&
+           goes_on(sched, {r.pid});
   };
   return busy(m.key_resident_, m.key_channel()) || busy(m.pointer_resident_, m.pointer_channel()) ||
          busy(m.signal_resident_, m.signal_channel());

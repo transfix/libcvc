@@ -54,8 +54,9 @@ struct HeadlessExit {
 /// - it calls (quit), or its window would close;
 /// - a signal comes that no on_signal: program takes;
 /// - stdout's reader leaves, unless an on_signal: program takes the "SIGPIPE" that says so;
-/// - nothing is left that could run: no program, no on_tick:, no call in flight. A document that
-///   only reads stdin ends when its reading program does, at the input's end or before it.
+/// - nothing is left that could run: no program that can go on (Runtime::programs_live), no
+///   on_tick:, no call in flight. A document that only reads stdin ends when its reading program
+///   does, at the input's end or before it.
 ///
 /// A program that failed doesn't change the status: its warning says so.
 HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options);

@@ -899,6 +899,11 @@ public:
   const memory_tracker &mem_tracker() const { return mem_tracker_; }
   int process_count() const { return static_cast<int>(procs_.size()); }
   bool has_runnable() const;
+  /// The earliest sleeper's or timed wait's deadline, or nullopt, as scheduler::next_deadline().
+  /// Pump owner only.
+  std::optional<std::chrono::steady_clock::time_point> next_deadline() {
+    return procs_.next_timer();
+  }
 
   /// PID / process pointer of the process currently being stepped (-1 / nullptr
   /// if none).  Set around evaluator_.step() so intrinsics can query `self`.
