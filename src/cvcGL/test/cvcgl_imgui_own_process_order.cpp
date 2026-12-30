@@ -46,8 +46,8 @@ root:
     processes: { own: true }
 )";
 
-// A host that draws every application's scene, as far as the shell can tell: each one's scene window
-// shows once it has, some frames after the application opens.
+// A host that draws every application's scene, as far as the shell can tell: each one's scene
+// window shows once it has, some frames after the application opens.
 struct Scenes : ari::SceneAdapter {
   void realize(const ari::Scene &, const std::string &, std::vector<std::string> *) override {}
   bool draws_mounts() const override { return true; }
