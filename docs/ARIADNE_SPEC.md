@@ -1338,9 +1338,11 @@ What the main window shows behind every window: `show:` is `scene` (the default)
 state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
 answers an application's request to take the main window over. The subtree's leaf `change`, with the
 same values (`ask` when unset), answers its request to change what the window shows (§11.7,
-*Applications*, `app-set-main-window`). A host draws what its capabilities allow and shows the
-colour in place of the rest. Only the outermost document's counts: a fragment's warns and is
-ignored. **Guide:** §5.31.
+*Applications*, `app-set-main-window`). The bound leaf `fps` (`1`/`0`, the user's; no literal field)
+shows the main view's frame rate at the main window's top right, and `ariadne.main_window.fps` holds
+it, read-only, while it shows. A host draws what its capabilities allow and shows the colour in place
+of the rest. Only the outermost document's counts: a fragment's warns and is ignored. **Guide:**
+§5.31.
 
 #### `appearance:`
 
