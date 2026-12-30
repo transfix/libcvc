@@ -22,7 +22,7 @@
 #include <cvc/ariadne/ariadne.h>    // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
-#include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
+#include <cvc/ariadne/fmt.h> // kClewProgramBlocks, for_each_clew_handler: what dsl: clew makes clew
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -36,6 +36,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/builtins.h>     // literal_state_path: a channel written @chan
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
@@ -3525,6 +3526,69 @@ void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style. A
+// value that is not one warns and is left unset, so the widget keeps the font around it.
+void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
+  WidgetFont &f = w.font;
+  if (n.IsScalar()) {
+    double size = 0.0;
+    if (n.Scalar().empty() || number_into(n, size))
+      ctx.warn("ari: font: '" + n.Scalar() +
+               "' is not a family's name (a size is {size: N}) — ignored");
+    else
+      f.family = n.Scalar();
+    return;
+  }
+  if (!n.IsMap()) {
+    ctx.warn("ari: font: must be a family's name or a map (family, size, weight, style) — ignored");
+    return;
+  }
+  for (const auto &kv : n) {
+    const std::string k = kv.first.Scalar();
+    const YAML::Node v = kv.second;
+    const std::string s = v.IsScalar() ? v.Scalar() : std::string();
+    double x = 0.0;
+    if (k == "family") {
+      if (s.empty() || number_into(v, x))
+        ctx.warn("ari: font family: is a family's name (ui, mono or an installed one) — ignored");
+      else
+        f.family = s;
+    } else if (k == "size") {
+      if (!s.empty() && s.back() == '%') {
+        const YAML::Node pct(s.substr(0, s.size() - 1));
+        if (number_into(pct, x) && x > 0.0)
+          f.size = Extent{Unit::Percent, static_cast<float>(x)};
+        else
+          ctx.warn("ari: font size: '" + s + "' is not a percent above 0 — ignored");
+      } else if (number_into(v, x) && x > 0.0) {
+        f.size = Extent{Unit::Px, static_cast<float>(x)};
+      } else {
+        ctx.warn("ari: font size: '" + s + "' is not px above 0 or a percent — ignored");
+      }
+    } else if (k == "weight") {
+      if (s == "normal" || s == "regular")
+        f.weight = 400;
+      else if (s == "bold")
+        f.weight = 700;
+      else if (number_into(v, x) && x >= 100.0 && x <= 900.0)
+        f.weight = static_cast<int>(x);
+      else
+        ctx.warn("ari: font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
+    } else if (k == "style") {
+      if (s == "normal")
+        f.italic = 0;
+      else if (s == "italic")
+        f.italic = 1;
+      else
+        ctx.warn("ari: font style: '" + s + "' is not normal or italic — ignored");
+    } else {
+      ctx.warn("ari: font: has no key '" + k + "' (family, size, weight, style) — ignored");
+    }
+  }
+  if (n.size() == 0)
+    ctx.warn("ari: font: {} sets nothing — ignored");
+}
+
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
 // phone (maximized only where the view is a phone's).
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label) {
@@ -3568,6 +3632,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   // A custom type's background: is one of its props, its handler's to read (ARIADNE_SPEC.md 10.4).
   if (has(n, "background") && w.kind != Kind::Custom)
     parse_background(ctx, n["background"], w);
+  // Its font: too; on any other widget the font it and its subtree are drawn in (10.2).
+  if (has(n, "font") && w.kind != Kind::Custom)
+    parse_font(ctx, n["font"], w);
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
   if (has(n, "color") && (w.kind == Kind::Text || w.kind == Kind::Radio || w.kind == Kind::Button ||
@@ -3842,8 +3909,10 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewProgramBlocks; each test of tests:). A !clew on a map or a list warns and is
-// ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
+// program blocks (kClewProgramBlocks; each test of tests:) and of its widgets', menus', keys' and
+// scene nodes' handlers and predicates (for_each_clew_handler). A !clew on a map or a list warns
+// and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor
+// clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
   const auto at = [&file](const YAML::Mark &m) {
@@ -3923,7 +3992,15 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
         return false;
     }
   }
-  return true;
+  bool ok = true;
+  for_each_clew_handler(root, [&](YAML::Node t) {
+    if (!ok || t.Tag() == "!clew") // a text tagged !clew was read above
+      return;
+    if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
+      return;
+    ok = read_clew_field(ctx, t, file, error);
+  });
+  return ok;
 }
 
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse
@@ -5264,13 +5341,15 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     }
     spec->opening = std::move(o);
   }
-  // processes: { bind: <key>, own: bool, max: int } (ARIADNE_SHELL_SH17.md 4.2, SH17a): whether a
-  // top-level document from a file or the network runs in a process of its own, and how many may.
+  // processes: { bind: <key>, own: bool | confined, refuse_unconfined: bool, max: int }
+  // (ARIADNE_SHELL_SH17.md 4.2, SH17a; SH17e-6): whether a top-level document from a file or the
+  // network runs in a process of its own, whether one that would run not isolated is refused, and
+  // how many may.
   if (const YAML::Node pr = n["processes"]) {
     auto p = std::make_shared<ProcessesSpec>();
     if (!pr.IsMap()) {
-      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, max }) — documents run in "
-               "this process");
+      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, refuse_unconfined, max }) — "
+               "documents run in this process");
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
@@ -5281,19 +5360,29 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
           p->bind = v.Scalar();
         } else if (key == "own" && v.IsScalar() &&
                    (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
+                    v.Scalar() == "0" || v.Scalar() == "confined")) {
+          p->own = v.Scalar() == "confined"                    ? ProcessesSpec::Own::confined
+                   : v.Scalar() == "true" || v.Scalar() == "1" ? ProcessesSpec::Own::on
+                                                               : ProcessesSpec::Own::off;
+        } else if (key == "refuse_unconfined" && v.IsScalar() &&
+                   (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
                     v.Scalar() == "0")) {
-          p->own = v.Scalar() == "true" || v.Scalar() == "1";
+          p->refuse_unconfined = v.Scalar() == "true" || v.Scalar() == "1";
         } else if (key == "max" && v.IsScalar()) {
           try {
             p->max = std::clamp(std::stoi(v.Scalar()), 0, 127);
           } catch (const std::exception &) {
             ctx.warn("ari: mounts: processes: max: is a whole number — 16");
           }
-        } else if (key == "bind" || key == "own") {
+        } else if (key == "bind" || key == "own" || key == "refuse_unconfined") {
           ctx.warn("ari: mounts: processes: " + key +
-                   (key == "bind" ? ": is a state key" : ": is true or false") + " — ignored");
+                   (key == "bind"  ? ": is a state key"
+                    : key == "own" ? ": is true, false or confined"
+                                   : ": is true or false") +
+                   " — ignored");
         } else {
-          ctx.warn("ari: mounts: processes: '" + key + "' is not one of bind, own, max — ignored");
+          ctx.warn("ari: mounts: processes: '" + key +
+                   "' is not one of bind, own, refuse_unconfined, max — ignored");
         }
       }
     }
@@ -7417,7 +7506,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     if (type == "string")
       spec.type = ArgSpec::Type::String;
     else if (type == "bool")
-      spec.type = ArgSpec::Type::Bool;
+      spec.type = ArgSpec::Type::Boolean;
     else if (type == "int")
       spec.type = ArgSpec::Type::Int;
     else if (type == "float")
@@ -7439,7 +7528,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
         ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
     }
     if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Bool) {
+      if (spec.type == ArgSpec::Type::Boolean) {
         error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
         return out;
       }
@@ -7490,7 +7579,7 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
                ": a key that is not a name — left out");
       continue;
     }
-    const std::string key = kv.first.Scalar();
+    std::string key = kv.first.Scalar();
     // A leading '/' is the app root (§7.1), so only a top-level key may start with one; and no
     // segment may be empty (a.b..c, a trailing dot).
     const std::string seg = key[0] == '/' ? key.substr(1) : key;
@@ -7501,10 +7590,17 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
       continue;
     }
     // ARIADNE_SHELL.md 4.12 a sandboxed document writes nothing at the app root (the shell's keys).
+    // Its own action caps, asked for as /ariadne.limits.action_max_* (each one key), are kept in
+    // its own scope, where a mounted document's are read (ARIADNE_SPEC.md 7.5).
     if (key[0] == '/' && ctx.sandbox) {
-      ctx.warn("ari: " + where + "state: " +
-               sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
-      continue;
+      if (key == "/ariadne.limits.action_max_steps" || key == "/ariadne.limits.action_max_time" ||
+          key == "/ariadne.limits.action_max_memory") {
+        key = seg;
+      } else {
+        ctx.warn("ari: " + where + "state: " +
+                 sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
+        continue;
+      }
     }
     const std::string path = at.empty() ? key : at + "." + key;
     const YAML::Node &v = kv.second;
@@ -7616,6 +7712,23 @@ std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                      " — it cannot be granted (write https://host[:port])");
         }
       }
+      // ARIADNE_STDIO.md 5.10 {name: proc.run, programs: [...]}: the programs, or the host's lines
+      // as written, it asks to run.
+      if (const YAML::Node pg = e["programs"]) {
+        if (req.name != "proc.run")
+          ctx.warn("ari: " + where + "requires: '" + req.name +
+                   "' takes no programs: (only proc.run does) — they are ignored");
+        else if (pg.IsScalar())
+          req.programs.push_back(pg.Scalar());
+        else if (pg.IsSequence())
+          for (const YAML::Node &x : pg)
+            if (x.IsScalar())
+              req.programs.push_back(x.Scalar());
+        for (const std::string &x : req.programs)
+          if (proc_entry(x).empty())
+            ctx.warn("ari: " + where +
+                     "requires: proc.run: an empty program — it cannot be granted");
+      }
     }
     if (req.name.empty()) {
       ctx.warn("ari: " + where + "requires: entry with no name — ignored");
@@ -7686,8 +7799,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
         if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
              head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
-          if (const auto *s = std::get_if<std::string>(&lst[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
+            out.push_back(std::move(*s)); // "chan" or @chan
       }
     }
     stack.push_back({&lst, 0});

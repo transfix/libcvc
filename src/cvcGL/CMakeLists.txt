@@ -393,10 +393,59 @@ set(CVCGL_FONT_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/fonts/README.md")
 install(FILES ${CVCGL_FONT_FILES} DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/fonts)
 file(COPY ${CVCGL_FONT_FILES} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
-set(CVCGL_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fonts" CACHE INTERNAL
-    "cvcGL's fallback fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 target_compile_definitions(cvcGL PRIVATE
                            CVC_GL_FONT_DIR="${CMAKE_INSTALL_FULL_DATADIR}/libcvc/fonts")
+
+# Liberation Sans and Liberation Mono (OFL-1.1), from cvcpkg's liberation-fonts (noarch, in
+# <prefix>/share/fonts/truetype/liberation, its licence in <prefix>/share/doc/liberation-fonts):
+# the UI font where the system has none of its own (a browser build's) and the monospace font
+# after the system's (fonts/README.md). The first of CVC_LIBERATION_FONT_DIR, the package under
+# CMAKE_PREFIX_PATH or CMAKE_FIND_ROOT_PATH, and the system's. Optional: without it the overlay
+# keeps the bundled DejaVu Sans Mono. Not installed with cvcGL: the package sits in the same
+# prefix, where the overlay finds it beside cvcGL; a build tree gets a copy beside the bundled
+# fonts, and the program built here the directory it was found in.
+set(_cvcgl_liberation_dirs "")
+if(CVC_LIBERATION_FONT_DIR)
+  list(APPEND _cvcgl_liberation_dirs "${CVC_LIBERATION_FONT_DIR}")
+endif()
+foreach(_p IN LISTS CMAKE_PREFIX_PATH CMAKE_FIND_ROOT_PATH)
+  list(APPEND _cvcgl_liberation_dirs "${_p}/share/fonts/truetype/liberation")
+endforeach()
+if(NOT EMSCRIPTEN)
+  list(APPEND _cvcgl_liberation_dirs /usr/share/fonts/truetype/liberation
+       /usr/share/fonts/liberation-sans /usr/local/share/fonts/liberation)
+endif()
+set(CVCGL_LIBERATION_FONT_DIR "")
+foreach(_d IN LISTS _cvcgl_liberation_dirs)
+  if(EXISTS "${_d}/LiberationSans-Regular.ttf" AND EXISTS "${_d}/LiberationMono-Regular.ttf")
+    set(CVCGL_LIBERATION_FONT_DIR "${_d}")
+    break()
+  endif()
+endforeach()
+if(CVCGL_LIBERATION_FONT_DIR)
+  set(_cvcgl_liberation_files "")
+  foreach(_family LiberationSans LiberationMono)
+    foreach(_face Regular Bold Italic BoldItalic)
+      if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+        list(APPEND _cvcgl_liberation_files "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+      endif()
+    endforeach()
+  endforeach()
+  file(COPY ${_cvcgl_liberation_files} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
+  if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE")
+    configure_file("${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE"
+                   "${CMAKE_BINARY_DIR}/share/libcvc/fonts/LICENSE.Liberation" COPYONLY)
+  endif()
+  target_compile_definitions(cvcGL
+                             PRIVATE CVC_GL_LIBERATION_FONT_DIR="${CVCGL_LIBERATION_FONT_DIR}")
+  message(STATUS "cvcGL: Liberation Sans and Mono from ${CVCGL_LIBERATION_FONT_DIR}")
+else()
+  message(STATUS "cvcGL: no liberation-fonts (cvcpkg) -- the UI falls back on DejaVu Sans Mono")
+endif()
+# The fonts in the build tree (the bundled ones, and Liberation's where it was found), for the wasm
+# hosts to embed at /usr/share/libcvc/fonts.
+set(CVCGL_FONT_DIR "${CMAKE_BINARY_DIR}/share/libcvc/fonts" CACHE INTERNAL
+    "cvcGL's fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 
 # ---------------------------------------------------------------------------
 # SDL3 (optional): the input + peripheral seam — keyboard/mouse/gamepad and later
@@ -1131,6 +1180,14 @@ add_test(NAME cvcgl_ariadne_realize COMMAND cvcgl_ariadne_realize)
 # Its own budget, as cvcgl_ewave's and cvcgl_volren_node's, so only a real hang fails.
 set_tests_properties(cvcgl_ariadne_realize PROPERTIES TIMEOUT 1200)
 
+# The water and the cloud_sky in a frame and units not theirs (ariadne/node_frame.h): a node's
+# transform, metres_per_unit and anchor (camera, tangent), checked by the numbers and by pictures
+# that must match their untransformed twins, under both poly-data mappers.
+add_executable(cvcgl_ariadne_node_frame test/cvcgl_ariadne_node_frame.cpp)
+target_link_libraries(cvcgl_ariadne_node_frame PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_node_frame COMMAND cvcgl_ariadne_node_frame)
+set_tests_properties(cvcgl_ariadne_node_frame PROPERTIES TIMEOUT 900)
+
 # Ariadne §5.4 repeat: on a scene node: copies made and taken as the count (a number, a key, a
 # read-lane expression) changes, with RealizedScene's lists kept in step. Part 2 runs a document in
 # AriRuntime and skips without an ImGui overlay unless CVC_REQUIRE_RENDER=1.
@@ -1283,6 +1340,12 @@ add_test(NAME cvcgl_imgui_fullscreen COMMAND cvcgl_imgui_fullscreen)
 add_executable(cvcgl_imgui_maximize test/cvcgl_imgui_maximize.cpp)
 target_link_libraries(cvcgl_imgui_maximize PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_maximize COMMAND cvcgl_imgui_maximize)
+# Tooltips (§10.2): a long one wraps to fit the viewport and stays inside it, by each corner and
+# edge of the screen and when it is taller than the screen; a short one is as it was. No window,
+# no GL.
+add_executable(cvcgl_imgui_tooltip test/cvcgl_imgui_tooltip.cpp)
+target_link_libraries(cvcgl_imgui_tooltip PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
 # A picture's badge: (§5.11): the picture dimmed and the text centred on it, on the window's draw
 # list, so a tap on the label is the picture's click. No window, no GL.
 add_executable(cvcgl_imgui_badge test/cvcgl_imgui_badge.cpp)
@@ -1314,6 +1377,14 @@ add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
+# ImGuiBackend's canvas, by its pixels (its draw data rasterized in the test, pictures sampled as
+# the renderer's sampler callbacks say): each kind of shape, a gradient's ends, a hairline at two
+# scales, a turned text, sampling per picture, a click naming a shape, the draw calls a run of one
+# picture and a sprite batch take, and a canvas past 65,535 vertices drawn whole by a renderer with
+# no base vertex once ImGuiVtxSplit has split it (a bare ImGui context, no GL).
+add_executable(cvcgl_imgui_canvas test/cvcgl_imgui_canvas.cpp)
+target_link_libraries(cvcgl_imgui_canvas PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_canvas COMMAND cvcgl_imgui_canvas)
 # ImGuiBackend's settings editor: a slider dragged writes its key, a reset puts its default back,
 # and a text field applies on Enter only (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_settings test/cvcgl_imgui_settings.cpp)
@@ -1603,6 +1674,19 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_imgui_colors test/cvcgl_imgui_colors.cpp)
   target_link_libraries(cvcgl_imgui_colors PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_colors COMMAND cvcgl_imgui_colors)
+endif()
+
+# A look as ImGui draws it (docs/roadmap/ARIADNE_THEMES.md 5.2, TH3): a row for every ImGuiCol_,
+# `default` as ImGui's own style, the premade themes' text on ImGui's fills, a theme's imgui: table
+# and metrics, the page's variables; then, offscreen, a look's pixels, its sizes at UI size 2 and a
+# scale leaf. The built-in themes are read from the source tree. The offscreen half skips where
+# nothing rasterises unless CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_ui_theme test/cvcgl_imgui_ui_theme.cpp)
+  target_link_libraries(cvcgl_imgui_ui_theme PRIVATE cvcGL)
+  target_compile_definitions(cvcgl_imgui_ui_theme
+                             PRIVATE CVCGL_UI_THEME_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+  add_test(NAME cvcgl_imgui_ui_theme COMMAND cvcgl_imgui_ui_theme)
 endif()
 
 # Click-to-world picking in a viewport: an `input: pick` view's left button picks what it draws,

@@ -210,6 +210,16 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// ARIADNE_SPEC.md 10.2 `font:` the font a widget and everything inside it are drawn in. Each field
+// left unset keeps the font around it (the UI font at the top).
+struct WidgetFont {
+  std::string family; // "ui", "mono" or an installed family's name; "" the surrounding one
+  Extent size;        // Px: px at UI size 100 %; Percent: of the surrounding size; Auto: kept
+  int weight = 0;     // 100 to 900, bold from 600; 0 kept
+  int italic = -1;    // 1 italic, 0 upright; -1 kept
+  bool any() const { return !family.empty() || size.is_set() || weight != 0 || italic >= 0; }
+};
+
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
 // document's sizes with it, and a table its columns' widths from state (columns: {bind}).
@@ -309,6 +319,9 @@ struct HostRequirement {
   std::string name;
   bool optional = false;
   std::vector<std::string> origins;
+  // proc.run's (docs/roadmap/ARIADNE_STDIO.md 5.10): the programs, or the host's lines as written,
+  // it asks to run ({name: proc.run, programs: [...]}).
+  std::vector<std::string> programs;
 };
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
@@ -715,6 +728,9 @@ struct WidgetNode {
   // §5.12 a Window / Group's background picture (any() false: none).
   Background background;
 
+  // ARIADNE_SPEC.md 10.2 `font:` (any() false: the surrounding font).
+  WidgetFont font;
+
   // §5.13 Kind::Video / Kind::Audio: `src` (a URI, or a computed expression giving one) and
   // `media_auth` name the source; img_size / img_h / img_fit the picture's box; `bind` the state
   // prefix its player reports to and takes playing / seek / muted from; `poster` a picture (a URI)
@@ -1037,11 +1053,17 @@ struct OpeningSpec {
 // from a file or the network runs in an OS process of its own (a sandbox process), and how many of
 // those may run at once. `bind` names the subtree read each time one opens (the shell's
 // shell.settings.processes); the literal fields are the defaults for the leaves it does not hold.
-//   own   1: such a document opens only once its sandbox process has started and answered
+//   own   1: such a document opens only once its sandbox process has started and answered; 0: it
+//         runs in the shell's process; `confined` (the default, SH17e-6, SH17-Q10): 1 where the
+//         platform confines the processes the shell starts (sandbox_processes_confined()), else 0
+//   refuse_unconfined  1: such a document that would run not isolated (SH17-Q9: its process is
+//         not confined, or the shell starts none) is refused instead, saying why
 //   max   the most sandbox processes at once (SH17-Q19: 16); past it, one is refused
 struct ProcessesSpec {
+  enum class Own { off, on, confined };
   std::string bind;
-  bool own = false;
+  Own own = Own::confined;
+  bool refuse_unconfined = false;
   int max = 16;
 };
 struct MountsSpec {

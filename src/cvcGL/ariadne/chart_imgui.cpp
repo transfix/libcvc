@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <limits>
 #include <string>
 #include <utility>
@@ -39,6 +40,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_tooltip.h"          // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #include <imgui_internal.h> // FindRenderedTextEnd: the label up to its "##"
 #endif
@@ -70,14 +73,19 @@ ImU32 with_alpha(ImU32 c, float a) {
   return (c & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
 }
 
-ImU32 series_color(const ariadne::ChartSeries &s, std::size_t i) {
+// A series' colour: its own, else its slot's, the look's c0 to c7 (docs/roadmap/ARIADNE_THEMES.md
+// 5.2); with no look yet, the set for the window's luminance.
+ImU32 series_color(const ariadne::ChartSeries &s, std::size_t i, const ariadne::UiLook *look) {
   if (s.has_rgb)
     return ImGui::GetColorU32(ImVec4(s.rgb[0], s.rgb[1], s.rgb[2], 1.0f));
-  const ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
-  const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
   const std::size_t slot = s.color >= 0 ? static_cast<std::size_t>(s.color) : i;
   if (slot >= kSlots)
     return ImGui::GetColorU32(ImGuiCol_TextDisabled);
+  if (look)
+    return ui_color_u32(look->role(
+        static_cast<ariadne::UiRole>(static_cast<std::size_t>(ariadne::UiRole::c0) + slot)));
+  const ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+  const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
   const unsigned rgb = (light ? kLight : kDark)[slot];
   return IM_COL32((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, 0xff);
 }
@@ -250,7 +258,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
   std::vector<ImU32> colors(n);
   for (std::size_t i = 0; i < n; ++i) {
     shown[i] = hidden.count(series_key(spec.series[i], i)) ? 0 : 1;
-    colors[i] = series_color(spec.series[i], i);
+    colors[i] = series_color(spec.series[i], i, ui_look());
   }
 
   const ImGuiStyle &style = ImGui::GetStyle();
@@ -279,7 +287,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       shown[i] = !shown[i];
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(shown[i] ? "Click to hide %s" : "Click to show %s", name.c_str());
+      fit_tip::showf(shown[i] ? "Click to hide %s" : "Click to show %s", name.c_str());
     ImGui::PopID();
     swatch(dl, at, sw_w, line_h, shown[i] ? colors[i] : with_alpha(colors[i], 0.3f),
            spec.series[i].line);
@@ -337,7 +345,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
   }
 
   // The axes: data ranges (a flat one widened), y padded by 5%.
-  const bool timed = spec.x_time != ariadne::ChartTime::None;
+  const bool timed = spec.x_time != ariadne::ChartTime::Off;
   double xlo = b.x0, xhi = b.x1, ylo = b.y0, yhi = b.y1;
   if (!(xhi > xlo)) { // half an hour either side of one time
     const double half = timed ? 1800.0 : 0.5;
@@ -489,7 +497,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       dl->AddCircleFilled(pt, px(3.0f), colors[i], 12);
     }
     dl->PopClipRect();
-    ImGui::BeginTooltip();
+    fit_tip::begin();
     if (timed)
       ImGui::TextUnformatted(x_text(xm).c_str());
     else
@@ -513,7 +521,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       if (std::fabs(X(m.x) - mouse.x) <= px(6.0f))
         ImGui::TextDisabled("%s %s at %s", ariadne::chart_marker_kind_name(m.kind), m.label.c_str(),
                             x_text(m.x).c_str());
-    ImGui::EndTooltip();
+    fit_tip::end();
   } else {
     dl->PopClipRect();
   }

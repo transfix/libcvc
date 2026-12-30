@@ -2233,6 +2233,23 @@ TEST_F(CvcCliTest, ExecStepLimitKillsProcess) {
   EXPECT_NE(std::string::npos, r.output.find("cvc exec: ")) << r.output;
 }
 
+// A child the script spawns has the script's caps: under --max-steps 5000 a loop of 100,000
+// rounds is killed at its own 5000th step. It once ran to its end (320,015 steps, uncapped).
+TEST_F(CvcCliTest, ExecASpawnedChildKeepsTheStepLimit) {
+  const std::string file = path("spawns.sx");
+  {
+    std::ofstream f(file);
+    f << "(set c (spawn \"(begin (set i 0) (while (< i 100000) (set i (+ i 1))) i)\"))\n"
+         "(set st \"ready\")\n"
+         "(while (or (= st \"ready\") (= st \"running\"))\n"
+         "  (begin (sleep 0.01) (set st (get-attr (inspect c) \"status\"))))\n"
+         "(print (str-concat \"child: \" st \" \" (str (get-attr (inspect c) \"steps\"))))\n";
+  }
+  auto r = cvc("exec -f " + file + " --max-steps 5000");
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("child: killed 5000")) << r.output;
+}
+
 // An error the script doesn't catch ends it: what ran before it ran, nothing after it does, the
 // error is on stderr and the exit status is 1. (It once ended the script with no word and 0.)
 TEST_F(CvcCliTest, ExecSaysWhatErrorEndedTheScript) {
@@ -2252,6 +2269,32 @@ TEST_F(CvcCliTest, ExecSaysWhatErrorEndedTheScript) {
   auto caught = cvc("exec -e " + sq("(try (no-such-function 1) (catch (Exception e) 7))"));
   EXPECT_EQ(0, caught.exit_code) << caught.output;
   EXPECT_NE(std::string::npos, caught.output.find("7")) << caught.output;
+}
+
+// A script moves a busy child mid-run with snapshot and restore, and the moved child ends as one
+// left alone does: the same sum, after the same number of steps. Spawned children have the
+// intrinsics (msg-send) and share no scope with each other, so the second child can be taken.
+TEST_F(CvcCliTest, ExecMovesAProcessAndItEndsAsAnUnmovedOne) {
+  const std::string file = path("move.sx");
+  {
+    std::ofstream f(file);
+    f << R"S((set busy "(begin (set n 0) (set i 0)
+             (while (< i 300) (begin (set i (+ i 1)) (set n (+ n i))))
+             (msg-send \"sums\" (str n))
+             (msg-send \"steps\" (str (get-attr (inspect (self-pid)) \"steps\"))))")
+(spawn busy)
+(set alone (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(set c (spawn busy))
+(sleep 0)
+(set moved (restore (snapshot c #t)))
+(set after (list (get-attr (msg-recv "sums") "payload") (get-attr (msg-recv "steps") "payload")))
+(list (nth after 0) (if (= alone after) "as unmoved" "not as unmoved")
+      (get-attr (inspect c) "exit_error"))
+)S";
+  }
+  auto r = cvc("exec -f " + file);
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("(\"45150\" \"as unmoved\" \"moved\")")) << r.output;
 }
 
 // A script reads and writes this app's state tree, with @path and the state intrinsics, from an

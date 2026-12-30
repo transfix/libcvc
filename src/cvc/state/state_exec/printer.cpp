@@ -76,6 +76,22 @@ bool symbol_reads_back(std::string_view name) {
   return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
 }
 
+// Whether `name` is a placeholder the reader keeps (parse_options::placeholders): `{`, a letter or
+// `_`, then letters, digits, `_`, `-` or `.`, and `}`.
+bool placeholder_symbol(std::string_view name) {
+  if (name.size() < 3 || name.front() != '{' || name.back() != '}')
+    return false;
+  const auto letter = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+  };
+  if (!letter(name[1]))
+    return false;
+  for (std::size_t i = 2; i + 1 < name.size(); ++i)
+    if (!letter(name[i]) && !(name[i] >= '0' && name[i] <= '9') && name[i] != '-' && name[i] != '.')
+      return false;
+  return true;
+}
+
 // Whether `@` and then `path` reads as (ref "path"): a token after the `@`, which doesn't start
 // with another `@` (that would be @@).
 bool path_token(std::string_view path) {
@@ -139,11 +155,14 @@ bool steers_a_line(const value_t &v) {
   return infix::is_operator(v) || is_symbol(v, "=") || is_assign_symbol(v);
 }
 
-// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7). An
+// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7), and
+// `(.. a b c ...)`, which it writes `a .. b .. c`, since the reader makes one call of a chain. An
 // operand that would steer the line keeps the call prefix.
 bool infix_call(const list_t &l) {
-  return l.size() == 3 && infix::binary_level(l[0]) != infix::not_binary && !steers_a_line(l[1]) &&
-         !steers_a_line(l[2]);
+  const infix::level lvl = l.empty() ? infix::not_binary : infix::binary_level(l[0]);
+  if (lvl == infix::not_binary || l.size() < 3 || (l.size() > 3 && lvl != infix::concat))
+    return false;
+  return std::none_of(l.begin() + 1, l.end(), steers_a_line);
 }
 
 void write_hex_byte(std::string &out, unsigned char b) {
@@ -404,18 +423,17 @@ private:
           part(out, (*f.list)[i]); // may push
         continue;
       }
-      if (f.kind == mode::infix) { // a op b
+      if (f.kind == mode::infix) { // a op b, or a .. b .. c
         const list_t *l = f.list;
         const auto lvl = infix::binary_level((*l)[0]);
-        if (f.next == 1) {
-          f.next = 2;
-          operand(out, (*l)[1], lvl, true); // may push, invalidating f
-        } else if (f.next == 2) {
-          f.next = 3;
-          out += ' ';
-          out += *symbol_name((*l)[0]);
-          out += ' ';
-          operand(out, (*l)[2], lvl, false); // may push, invalidating f
+        if (f.next < l->size()) {
+          const std::size_t i = f.next++;
+          if (i > 1) {
+            out += ' ';
+            out += *symbol_name((*l)[0]);
+            out += ' ';
+          }
+          operand(out, (*l)[i], lvl, i == 1); // may push, invalidating f
         } else {
           const bool grouped = f.grouped;
           close();
@@ -514,12 +532,13 @@ private:
 
   // An operand of an infix call at level `parent`: an infix call itself, in { } when it binds
   // looser than `parent` (on the right, no tighter, since every operator is left-associative; a
-  // comparison in a comparison either way, since they don't chain), else as an item.
+  // comparison in a comparison either way, since they don't chain; a `..` in a `..` either way,
+  // since the reader makes one call of a chain), else as an item.
   void operand(std::string &out, const value_t &v, infix::level parent, bool left) {
     if (const list_t *l = infix_list(v)) {
       const infix::level lvl = infix::binary_level((*l)[0]);
-      const bool group = (left ? lvl < parent : lvl <= parent) ||
-                         (lvl == infix::compare && parent == infix::compare);
+      const bool same_kept_apart = lvl == parent && (lvl == infix::compare || lvl == infix::concat);
+      const bool group = (left ? lvl < parent : lvl <= parent) || same_kept_apart;
       infix(out, l, group);
       return;
     }
@@ -597,7 +616,8 @@ private:
     } else if (const auto *bytes = std::get_if<bytes_value>(&v.v)) {
       write_bytes(out, bytes->data);
     } else if (const std::string *name = symbol_name(v)) {
-      if (_opts.strict && !symbol_reads_back(*name))
+      if (_opts.strict && !symbol_reads_back(*name) &&
+          !(_opts.placeholders && placeholder_symbol(*name)))
         throw std::invalid_argument("the symbol `" + *name +
                                     "` can't be written as text that reads back as it");
       out += *name;
@@ -1089,13 +1109,15 @@ std::string to_clew(const value_t &form, std::size_t width) {
 std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap) {
   parse_options read;
   read.dialect = text_dialect::clew;
+  read.placeholders = true; // a template's {i} stays {i}: it is filled in before the text runs
   std::vector<source_literal> literals;
   read.literals = &literals;
   // Each literal as it was written in the clew text (none, when they don't pair up with the forms:
   // the text then still runs, as the printer writes it).
   const auto written_as = [&](const std::vector<value_t> &forms) {
     const spelling_index spell = spellings_of(forms, literals);
-    const print_options opts;
+    print_options opts;
+    opts.placeholders = true;
     layout out(opts, nullptr, &spell);
     for (const value_t &f : forms) {
       out.form(f);
@@ -1167,6 +1189,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   in.dialect = from;
   in.trivia = &trivia;
   in.literals = &literals;
+  in.placeholders = true; // a template's {i} is written back as {i}
   const std::vector<value_t> forms = parse_all(text, in);
   // Each literal is written as it was: 0xFF stays 0xFF, and 1.50 stays 1.50.
   bool paired = false;
@@ -1221,7 +1244,9 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
     }
   }
 
-  layout out(to, &index, &spell);
+  print_options how = to;
+  how.placeholders = true;
+  layout out(how, &index, &spell);
   out.script(forms);
   std::string result = out.take();
 
@@ -1232,6 +1257,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   re.dialect = to.dialect;
   re.trivia = &back;
   re.literals = &literals_back;
+  re.placeholders = true;
   std::vector<value_t> forms_back;
   try {
     forms_back = parse_all(result, re);
@@ -1242,6 +1268,7 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   print_options canon;
   canon.width = kNoLimit / 2;
   canon.strict = to.strict;
+  canon.placeholders = true;
   if (print_script(forms_back, canon) != print_script(forms, canon))
     throw std::runtime_error("convert_source: the result reads back as other forms");
   // The same forms, so the same literals in the same order: each written as it was, unless it is

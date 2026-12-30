@@ -1986,6 +1986,77 @@ windows:
   EXPECT_TRUE(pic.background.color.set);
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` on any widget: a family's name, or a map of family, size (px at UI
+// size 100 %, or a percent), weight (100 to 900, normal or bold) and style. What it can't read
+// warns and stays unset, so the widget keeps the font around it.
+TEST(AriadneLoader, FontParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"ari(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: W
+    font: Liberation Sans
+    children:
+      - type: group
+        font: mono
+        children:
+          - text: inside
+      - type: group
+        font: { size: 24, weight: bold, style: italic }
+      - type: group
+        font: { family: ui, size: "50%", weight: 300, style: normal }
+      - type: group
+        font: { size: -3, weight: heavy, style: oblique, colour: red }
+      - text: sized
+        font: 20
+      - text: plain
+)ari");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *win = find(r.root, Kind::Window);
+  ASSERT_NE(win, nullptr);
+  EXPECT_EQ(win->font.family, "Liberation Sans");
+  EXPECT_FALSE(win->font.size.is_set());
+  ASSERT_EQ(win->children.size(), 6u);
+  const WidgetFont &mono = win->children[0].font;
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(win->children[0].children[0].font.any()); // inherited at draw time, not copied
+  const WidgetFont &big = win->children[1].font;
+  EXPECT_TRUE(big.family.empty());
+  EXPECT_EQ(big.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(big.size.value, 24.0f);
+  EXPECT_EQ(big.weight, 700);
+  EXPECT_EQ(big.italic, 1);
+  const WidgetFont &half = win->children[2].font;
+  EXPECT_EQ(half.family, "ui");
+  EXPECT_EQ(half.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(half.size.value, 50.0f);
+  EXPECT_EQ(half.weight, 300);
+  EXPECT_EQ(half.italic, 0);
+  EXPECT_FALSE(win->children[3].font.any());
+  EXPECT_TRUE(has_warning(r, "font size: '-3' is not px above 0"));
+  EXPECT_TRUE(has_warning(r, "font weight: 'heavy' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "font style: 'oblique' is not normal or italic"));
+  EXPECT_TRUE(has_warning(r, "font: has no key 'colour'"));
+  EXPECT_FALSE(win->children[4].font.any());
+  EXPECT_TRUE(has_warning(r, "font: '20' is not a family's name"));
+  EXPECT_FALSE(win->children[5].font.any());
+  EXPECT_EQ(loader_warnings(r).size(), 5u) << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) reports the bad ones, and nothing about the forms it takes.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    EXPECT_TRUE(schema_at("/windows/0/children/3/font"));
+    EXPECT_TRUE(schema_at("/windows/0/children/4/font"));
+    for (const char *ok : {"/windows/0/font", "/windows/0/children/0/font",
+                           "/windows/0/children/1/font", "/windows/0/children/2/font"})
+      EXPECT_FALSE(schema_at(ok)) << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
+}
+
 TEST(AriadneLoader, BareScalarsAndLiteralVsBoundText) {
   SKIP_WITHOUT_YAML();
   LoadResult r = fresh_load(R"(
@@ -8317,6 +8388,14 @@ TEST(AriadneChannelLint, InitScriptLinted) {
   EXPECT_NE(r.error.find("'b'"), std::string::npos);
 }
 
+// A channel written @b is the channel b (a path argument, path_native), so the lint reads it.
+TEST(AriadneChannelLint, AnAtPathChannelIsLinted) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("channels:\n  - a\ninit: '(msg-send @b \"x\")'\nwindows: []\n");
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("'b'"), std::string::npos) << r.error;
+}
+
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
 // (string.split (state-get "cam.devices") "\n")). The Layer-2 schema accepts both.
 TEST(AriadneLoader, ComboOptionsMayBeAReactiveExpression) {
@@ -9920,7 +9999,7 @@ root:
   ASSERT_NE(m, nullptr);
   ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
   EXPECT_EQ(m->mounts->opening->open, "catalog");
-  EXPECT_TRUE(m->mounts->processes->own);
+  EXPECT_EQ(m->mounts->processes->own, ProcessesSpec::Own::on);
   const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
 root:
   - mounts: apps
@@ -10578,6 +10657,58 @@ windows:
   ASSERT_FALSE(lisp.ok);
   EXPECT_NE(lisp.error.find("<string>:2:6: dsl: is sexp or clew, not 'lisp'"), std::string::npos)
       << lisp.error;
+}
+
+// docs/CLEW.md: under dsl: clew the handlers and predicates of the widgets and key bindings are
+// clew too (kClewHandlerFields), a bare host name stays that name, and a data block (state:) and a
+// widget's other fields are read as written.
+TEST(AriadneLoader, ADslClewDocumentReadsItsHandlersAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+state:
+  flags:
+    on: a b c
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: state-set "n" (+ 1 2)
+        visible_when: '@ui.shown'
+      - button: Quit
+        on: quit
+      - text: plain
+        enabled_when: = (state-get "mode") "edit"
+keys:
+  save: { label: Save, key: Ctrl+S, on: state-set "saved" 1 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const Widget *go = find(r.root, Kind::Button, "Go");
+  const Widget *quit = find(r.root, Kind::Button, "Quit");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(go, nullptr);
+  ASSERT_NE(quit, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(go->on, "(state-set \"n\" (+ 1 2))");
+  EXPECT_EQ(go->visible_when, "@ui.shown");
+  EXPECT_EQ(quit->on, "quit") << "a bare name a host handles";
+  EXPECT_EQ(plain->enabled_when, "(= (state-get \"mode\") \"edit\")");
+  ASSERT_EQ(r.keys.size(), 1u);
+  EXPECT_EQ(r.keys[0].on, "(state-set \"saved\" 1)");
+  const StateSeeds want{{"flags.on", "a b c"}};
+  EXPECT_EQ(r.state_seeds, want) << "state: is data, not a handler";
+
+  // Under dsl: sexp (the default) the same texts are read as written.
+  const LoadResult plain_doc =
+      fresh_load("windows:\n  - window: W\n    children:\n      - button: Go\n"
+                 "        on: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain_doc.ok) << plain_doc.error;
+  const Widget *go2 = find(plain_doc.root, Kind::Button, "Go");
+  ASSERT_NE(go2, nullptr);
+  EXPECT_EQ(go2->on, "(state-set \"n\" 1)");
 }
 
 // A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a

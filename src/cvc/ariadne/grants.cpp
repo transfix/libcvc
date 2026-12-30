@@ -44,6 +44,10 @@ constexpr GrantToken kTokens[] = {
      "it reaches the network origins it names in requires: ({name: net.origin, origins: [...]}) "
      "beyond its own",
      "reach other sites on the network"},
+    {"proc.run",
+     "it runs the programs it names in requires: ({name: proc.run, programs: [...]}), of the "
+     "host's lines; a list in grants: limits which",
+     "run programs on this computer"},
 };
 
 constexpr const char *kDefaults[] = {"extend.tray", "extend.settings"};
@@ -57,6 +61,27 @@ bool contains(const std::vector<std::string> &v, const std::string &x) {
 void add_once(std::vector<std::string> &v, const std::string &x) {
   if (!contains(v, x))
     v.push_back(x);
+}
+
+// proc.run's `entries` narrowed to what `holders` cover, in order: an entry a holder covers, else,
+// for an entry that is a bare program, the holders' own lines of it (ARIADNE_STDIO.md 5.10).
+std::vector<std::string> narrow_programs(const std::vector<std::string> &entries,
+                                         const std::vector<std::string> &holders) {
+  std::vector<std::string> out;
+  for (const std::string &raw : entries) {
+    const std::string e = proc_entry(raw);
+    if (e.empty())
+      continue;
+    if (std::any_of(holders.begin(), holders.end(),
+                    [&](const std::string &h) { return proc_entry_covers(h, e); })) {
+      add_once(out, e);
+    } else if (e.find(' ') == std::string::npos) {
+      for (const std::string &h : holders)
+        if (proc_entry_program(h) == e)
+          add_once(out, proc_entry(h));
+    }
+  }
+  return out;
 }
 
 // `a` with only what is in `b` too, in `a`'s order.
@@ -83,8 +108,8 @@ std::vector<std::string> default_grants() {
 }
 
 bool held_alone(const std::string &name) {
-  return is_grant_token(name) &&
-         (starts_with(name, "delegate.") || starts_with(name, "extend.") || name == "net.origin");
+  return is_grant_token(name) && (starts_with(name, "delegate.") || starts_with(name, "extend.") ||
+                                  name == "net.origin" || name == "proc.run");
 }
 
 bool GrantSet::covers_signal(const std::string &signal) const {
@@ -96,6 +121,13 @@ bool GrantSet::covers_origin(const std::string &origin) const {
     return true;
   const std::string o = policy_origin(origin);
   return !o.empty() && contains(origins, o);
+}
+
+bool GrantSet::covers_program(const std::string &entry) const {
+  if (every_program)
+    return !proc_entry(entry).empty();
+  return std::any_of(programs.begin(), programs.end(),
+                     [&](const std::string &p) { return proc_entry_covers(p, entry); });
 }
 
 bool GrantSet::covers_setting(const std::string &name) const {
@@ -110,9 +142,10 @@ std::string GrantBuilder::add(const std::string &token, const std::vector<std::s
   if (!is_grant_token(token))
     return "'" + token + "' is not a grant token";
   const bool settings = token == "access.settings" || token == "access.settings.read";
-  if (covers && token != "delegate.signals" && token != "net.origin" && !settings)
+  if (covers && token != "delegate.signals" && token != "net.origin" && token != "proc.run" &&
+      !settings)
     return "'" + token +
-           "' takes no list (only delegate.signals, net.origin and access.settings do)";
+           "' takes no list (only delegate.signals, net.origin, access.settings and proc.run do)";
   g_.tokens.insert(token);
   std::string why;
   if (settings) {
@@ -146,6 +179,19 @@ std::string GrantBuilder::add(const std::string &token, const std::vector<std::s
           add_once(g_.origins, p);
       }
     }
+  } else if (token == "proc.run") {
+    if (!covers)
+      bare_programs_ = true;
+    else {
+      listed_programs_ = true;
+      for (const std::string &e : *covers) {
+        const std::string p = proc_entry(e);
+        if (p.empty())
+          why += (why.empty() ? "" : "; ") + std::string("an empty program");
+        else
+          add_once(g_.programs, p);
+      }
+    }
   }
   return why;
 }
@@ -163,6 +209,9 @@ GrantSet GrantBuilder::take() const {
   g.every_origin = bare_origins_ || !listed_origins_;
   g.every_setting = bare_settings_ || !listed_settings_;
   g.every_read_setting = bare_read_settings_ || !listed_read_settings_;
+  g.every_program = bare_programs_ || !listed_programs_;
+  if (g.every_program)
+    g.programs.clear();
   if (g.every_signal)
     g.signals.clear();
   if (g.every_origin)
@@ -257,6 +306,13 @@ GrantSet bound_grants(GrantSet granted, const MountGrants *parent) {
   granted.origins =
       granted.every_origin ? parent->net_origins : intersect(granted.origins, parent->net_origins);
   granted.every_origin = false;
+  // proc.run passes on only the programs the parent may run itself (ARIADNE_STDIO.md 5.10).
+  if (!parent->every_program) {
+    granted.programs = granted.every_program
+                           ? parent->proc_programs
+                           : narrow_programs(granted.programs, parent->proc_programs);
+    granted.every_program = false;
+  }
   return granted;
 }
 
@@ -295,6 +351,42 @@ MountGrants hold_grants(const GrantSet &granted, const std::vector<HostRequireme
         add_once(g.refused, "net.origin");
       if (any)
         g.held.insert("net.origin");
+      continue;
+    }
+    // ARIADNE_STDIO.md 5.10 proc.run: the entries it asks for that the grant covers, a program
+    // narrowed to the lines of it the grant lists; a bare ask, what the grant covers.
+    if (req.name == "proc.run" && !granted.has("proc.run") && granted.asks("proc.run")) {
+      add_once(g.asking, req.name);
+      if (!req.optional)
+        add_once(g.waiting, req.name);
+      continue;
+    }
+    if (req.name == "proc.run") {
+      std::vector<std::string> got;
+      bool missing = false;
+      if (req.programs.empty()) {
+        if (granted.has("proc.run") && granted.every_program)
+          g.every_program = true;
+        else if (granted.has("proc.run"))
+          got = granted.programs;
+        missing = !g.every_program && got.empty();
+        if (missing && !req.optional)
+          add_once(g.refused, "proc.run");
+      }
+      for (const std::string &e : req.programs) {
+        const std::vector<std::string> one = !granted.has("proc.run") ? std::vector<std::string>{}
+                                             : granted.every_program
+                                                 ? narrow_programs({e}, {proc_entry_program(e)})
+                                                 : narrow_programs({e}, granted.programs);
+        if (one.empty() && !req.optional)
+          add_once(g.refused, "proc.run " + proc_entry(e));
+        for (const std::string &p : one)
+          add_once(got, p);
+      }
+      for (const std::string &p : got)
+        add_once(g.proc_programs, p);
+      if (g.every_program || !g.proc_programs.empty())
+        g.held.insert("proc.run");
       continue;
     }
     // Reading the shared settings is part of reading and writing them.
@@ -344,6 +436,10 @@ MountGrants withdraw_tokens(MountGrants g, const std::set<std::string> &withdraw
   }
   if (!g.holds("net.origin"))
     g.net_origins.clear();
+  if (!g.holds("proc.run")) {
+    g.every_program = false;
+    g.proc_programs.clear();
+  }
   return g;
 }
 
@@ -361,6 +457,37 @@ std::string signal_name(const std::string &spelled) {
   if (!s.empty() && s.rfind("SIG", 0) != 0)
     s = "SIG" + s;
   return s;
+}
+
+std::string proc_entry(const std::string &entry) {
+  std::string out;
+  std::size_t i = 0;
+  while (i < entry.size()) {
+    while (i < entry.size() && std::isspace(static_cast<unsigned char>(entry[i])))
+      ++i;
+    std::size_t j = i;
+    while (j < entry.size() && !std::isspace(static_cast<unsigned char>(entry[j])))
+      ++j;
+    if (j > i) {
+      if (!out.empty())
+        out += ' ';
+      out.append(entry, i, j - i);
+    }
+    i = j;
+  }
+  return out;
+}
+
+std::string proc_entry_program(const std::string &entry) {
+  const std::string e = proc_entry(entry);
+  return e.substr(0, e.find(' '));
+}
+
+bool proc_entry_covers(const std::string &holder, const std::string &entry) {
+  const std::string h = proc_entry(holder), e = proc_entry(entry);
+  if (h.empty() || e.empty())
+    return false;
+  return h == e || (h.find(' ') == std::string::npos && proc_entry_program(e) == h);
 }
 
 } // namespace ariadne

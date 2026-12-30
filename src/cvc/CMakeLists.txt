@@ -121,6 +121,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/mujoco_robot.h
   ../../inc/cvc/physics/walk_policy.h
   ../../inc/cvc/physics/g1_walker.h
+  ../../inc/cvc/physics/getup_policy.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -158,9 +159,11 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/async_evaluator.h
   ../../inc/cvc/state/state_exec/async_stackless_evaluator.h
   ../../inc/cvc/state/state_exec/state_value_codec.h
+  ../../inc/cvc/state/state_exec/snapshot_digest.h
   ../../inc/cvc/state/state_exec/data_job.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
+  ../../inc/cvc/state/state_exec/process_snapshot.h
   ../../inc/cvc/state/state_exec/memory_tracker.h
   ../../inc/cvc/state/state_exec/scheduler_base.h
   ../../inc/cvc/state/state_exec/scheduler.h
@@ -195,6 +198,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/server_clock.h
   ../../inc/cvc/core/job_intrinsics.h
   ../../inc/cvc/core/process.h
+  ../../inc/cvc/core/proc_policy.h
   ../../inc/cvc/core/text.h
   ../../inc/cvc/core/thread_pool.h
   ../../inc/cvc/core/thread_class.h
@@ -369,6 +373,7 @@ set(SOURCE_FILES
   core/notify.cpp
   core/job_intrinsics.cpp
   core/process.cpp
+  core/proc_policy.cpp
   core/text.cpp
   core/thread_pool.cpp
   core/thread_class.cpp
@@ -487,6 +492,7 @@ set(SOURCE_FILES
   state/state_exec/async_stackless_evaluator.cpp
   state/state_exec/state_value_codec.cpp
   state/state_exec/value_cbor.cpp
+  state/state_exec/snapshot_digest.cpp
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
@@ -515,6 +521,9 @@ set(SOURCE_FILES
   state/state_exec/lock_manager.cpp
   state/state_exec/lock_home.cpp
   state/state_exec/lock_intrinsics.cpp
+  state/state_exec/process_snapshot.cpp
+  state/state_exec/snapshot_intrinsics.cpp
+  state/state_exec/snapshot_intrinsics.h
   state/state_exec/priority.cpp
   core/world_clock.cpp
   core/world_clock_binding.cpp
@@ -561,6 +570,10 @@ set(SOURCE_FILES
   # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
   physics/walk_policy.cpp
   physics/g1_rlgym_weights.cpp
+  physics/g1_rough_weights.cpp # trained on from it (tools/walk_policies/gen_g1_trained_weights.py)
+  physics/g1_arms_weights.cpp # and on from that to swing the arms
+  physics/getup_policy.cpp # the G1 getting up after a fall, and its weights
+  physics/g1_getup_weights.cpp
   physics/g1_walker.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
@@ -1968,13 +1981,15 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
 list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_socket_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_people.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/world_people.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/canvas_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
-# A viewer's camera from its keys (camera_rig.h): cvcGL's CameraController and a renderer with no
-# cvcGL (an Unreal backend) both drive theirs with it.
-list(APPEND SOURCE_FILES ariadne/camera_rig.cpp)
+# A renderer with no cvcGL (an Unreal backend): a viewer's camera from its keys (camera_rig.h) and the
+# scene as a retained neutral node tree (scene_mirror.h) that a SceneAdapter of its own keeps.
+list(APPEND SOURCE_FILES ariadne/camera_rig.cpp ariadne/scene_mirror.cpp ariadne/mirror_scene_adapter.cpp ariadne/mirror_nodes.cpp)
 # §13 scripted input for a document test and a snapshot: its steps and the player (input_script.h).
 list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 # SH17d-6b procedural nodes' parameter caps for an application in a process of its own
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
+# ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
+list(APPEND SOURCE_FILES ariadne/proc_host.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
@@ -2017,6 +2032,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# The main view's frame rate as the main window's fps overlay shows it (ARIADNE_SHELL.md 4.14).
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/frame_rate.h)
 # A canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1): the display list in state,
 # its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
 list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)
@@ -2118,6 +2135,8 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/camera_rig.h
+  ../../inc/cvc/ariadne/scene_mirror.h
+  ../../inc/cvc/ariadne/mirror_scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
   ../../inc/cvc/ariadne/uri.h
@@ -2126,6 +2145,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/uri_http_cache.h
   ../../inc/cvc/ariadne/net_intrinsics.h
   ../../inc/cvc/ariadne/net_host.h
+  ../../inc/cvc/ariadne/proc_host.h
   ../../inc/cvc/ariadne/files.h
   ../../inc/cvc/ariadne/data.h
   ../../inc/cvc/ariadne/world_model_packages.h
@@ -2491,6 +2511,24 @@ if(CVC_ENABLE_RTC)
   endif()
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_RTC)
   message(STATUS "cvc::net: WebRTC fast lane ENABLED")
+endif()
+
+# cvc::process::run (core/process.cpp, ARIADNE_STDIO.md 6.5.1): pipe2 makes a pipe close-on-exec at
+# once where there is one (Linux, the BSDs, Haiku from R1/beta6); closefrom closes a child's
+# descriptors where there is one (the BSDs). Haiku's closefrom is libbsd's alone, which libcvc does
+# not link, so it is not looked for there.
+if(UNIX AND NOT EMSCRIPTEN)
+  include(CheckCXXSymbolExists)
+  check_cxx_symbol_exists(pipe2 "unistd.h;fcntl.h" CVC_HAVE_PIPE2)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    check_cxx_symbol_exists(closefrom "unistd.h" CVC_HAVE_CLOSEFROM)
+  endif()
+  if(CVC_HAVE_PIPE2)
+    target_compile_definitions(cvc PRIVATE CVC_HAVE_PIPE2)
+  endif()
+  if(CVC_HAVE_CLOSEFROM)
+    target_compile_definitions(cvc PRIVATE CVC_HAVE_CLOSEFROM)
+  endif()
 endif()
 
 # Device keys (state_device_key.h): a device proves its id with an Ed25519 key the relay pins on
@@ -3667,6 +3705,15 @@ install(FILES ${PROJECT_BINARY_DIR}/inc/cvc/ariadne/sandbox_build.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cvc/ariadne
   COMPONENT libcvc
 )
+# ARIADNE_SHELL_SH17.md 5.7 (SH17e-6) the shell's sandbox test hooks: SandboxOptions::
+# platform_confines, which stands for a platform a test does not run on, is honoured only in a
+# build with the tests; any other build takes the platform's own answer
+# (sandbox_processes_confined()), so no caller can say a platform confines when it does not. On the
+# one file that reads it, so turning the tests on rebuilds no more.
+if(CVC_BUILD_TESTS)
+  set_property(SOURCE ariadne/ariadne.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               CVC_SANDBOX_TEST_HOOKS=1)
+endif()
 
 # ARIADNE_SHELL_SH17.md 4.2, 4.7 (SH17a) win32k lockdown (SH17e) needs a sandbox process that loads
 # neither user32 nor gdi32. ari-sandbox links libcvc, and libcvc reaches them only through these:

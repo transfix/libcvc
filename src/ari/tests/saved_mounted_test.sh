@@ -27,7 +27,7 @@ init: |
   (print (str-concat "child run " (state-get "x.k")))
 on_tick: |
   (state-set "x.t" (str (+ 1 (int (if (is-null (state-get "x.t")) "0" (state-get "x.t"))))))
-  (if (> (int (state-get "x.t")) 20) (quit 0) #f)
+  (if (> (int (state-get "x.t")) 20) (quit 0) nil)
 root:
   - text: ""
     bind: x.k
@@ -40,7 +40,7 @@ init: |
   (state-set "o.t" "0")
 on_tick: |
   (state-set "o.t" (str (+ 1 (int (state-get "o.t")))))
-  (if (> (int (state-get "o.t")) 40) (quit 0) #f)
+  (if (> (int (state-get "o.t")) 40) (quit 0) nil)
 root:
   - mounts: apps
 EOF

@@ -370,11 +370,15 @@ value_t evaluator::eval_form(const value_t &expr, const environment_ptr &env) {
   if (detail::lock_ops_of(*func_val))
     throw dsl_error("TypeError", "with-lock needs a scheduler");
 
-  // Evaluate arguments
+  // Evaluate arguments: one a native declares a state path is path_argument's.
+  const auto *callee_native = std::get_if<native_fn>(&func_val->v);
+  const std::uint32_t paths = callee_native ? path_args_of(*callee_native) : 0;
   spare_values evaled_values(spare_vectors_, args.size());
   std::vector<value_t> &evaled = evaled_values.values;
-  for (auto &a : args)
-    evaled.push_back(eval_internal(a, env));
+  for (std::size_t i = 0; i < args.size(); ++i)
+    evaled.push_back(paths != 0 && is_path_arg(paths, i, args.size())
+                         ? path_argument(args[i], env)
+                         : eval_internal(args[i], env));
 
   // native_fn
   if (auto *fn = std::get_if<native_fn>(&func_val->v))
@@ -509,6 +513,23 @@ value_t evaluator::do_assign_outer(const std::vector<value_t> &args, const envir
 value_t evaluator::do_ref(const std::vector<value_t> &args, const environment_ptr &env) {
   detail::check_ref(args);
   return call_form(detail::kStateRef, args, nullptr, args.size(), "ref", env);
+}
+
+value_t evaluator::path_argument(const value_t &arg, const environment_ptr &env) {
+  const auto *form = std::get_if<list_ptr>(&arg.v);
+  const auto *head =
+      form && *form && !(*form)->empty() ? std::get_if<symbol>(&(**form)[0].v) : nullptr;
+  if (!head || detail::special_form_of(head->name) != detail::special_form::ref)
+    return eval_internal(arg, env);
+  const std::span<const value_t> segments((*form)->data() + 1, (*form)->size() - 1);
+  detail::check_ref(segments);
+  spare_values segment_values(spare_vectors_, segments.size());
+  std::vector<value_t> &evaled = segment_values.values;
+  for (const value_t &s : segments)
+    evaled.push_back(eval_internal(s, env));
+  if (evaled.size() == 1 && std::holds_alternative<std::string>(evaled[0].v))
+    return std::move(evaled[0]);
+  return value_t(detail::join_state_path(evaled, "ref"));
 }
 
 value_t evaluator::call_form(const char *callee, std::span<const value_t> operands,
