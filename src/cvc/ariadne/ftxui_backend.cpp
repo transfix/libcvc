@@ -294,7 +294,7 @@ struct TermLook {
   fx::Decorator bar_open() const { return painted(UiRole::on_accent, UiRole::focus, fx::nothing); }
   // The tooltip line (inverse under `own`), a menu's items, a window's body, an input's field.
   fx::Decorator tip() const { return painted(UiRole::text, UiRole::raised, fx::inverted); }
-  // Whether tip() is two colours, not inverse video: a tooltip's own colour goes over them.
+  // Whether tip() is two colours, not inverse video: a tooltip's own colour is drawn over them.
   bool tip_painted() const {
     return theme && !ui_term_pair(look, UiRole::text, UiRole::raised, depth).inverse;
   }
@@ -6823,13 +6823,14 @@ fx::Element FtxuiBackend::Impl::tooltip_block(int cols, int screen_rows, int max
     body = fx::vbox(std::move(stack));
   }
   if (o.color.set || o.background.set) {
-    // ARIADNE_THEMES.md 5.4 under `terminal: theme` the side they leave out is the theme's
-    if (tl().tip_painted())
-      body = body | tl().tip();
     if (o.color.set)
       body = body | fx::color(rgb_color(o.color.rgb));
     if (o.background.set)
       body = body | fx::bgcolor(rgb_color(o.background.rgb));
+    // ARIADNE_THEMES.md 5.4 under `terminal: theme` the side they leave out is the theme's: it
+    // goes outside them, since FTXUI draws an element's own colours over those around it.
+    if (tl().tip_painted())
+      body = body | tl().tip();
   } else {
     body = body | tl().tip();
   }
