@@ -19,6 +19,7 @@
 #include <cvc/ariadne/headless.h>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/core/app.h>
+#include <cvc/core/async_task.h>
 #include <cvc/core/exec_pool.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
@@ -709,6 +710,109 @@ TEST(Headless, EndsWhenNothingIsLeftToRun) {
     h.read_all();
     EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
     EXPECT_EQ(h.got, "\"late\"\n");
+  }
+}
+
+// A SIGTERM once the run has gone on for `seconds`: one that never ends by itself fails with 143
+// and doesn't hang the suite.
+void end_after(Headless &h, double seconds) {
+  h.options.take_signal = [seconds, sent = false,
+                           from = std::chrono::steady_clock::now()]() mutable {
+    if (sent || std::chrono::steady_clock::now() - from < std::chrono::duration<double>(seconds))
+      return std::string();
+    sent = true;
+    return std::string("SIGTERM");
+  };
+}
+
+// Nothing left that can run (ARIADNE.md 9.9): a program that waits for a message nobody can send,
+// such as a worker whose jobs are done, doesn't hold the run. IO-2d's end rule, for a document.
+TEST(Headless, AProgramNothingCanWakeDoesNotHoldTheRun) {
+  REQUIRE_HOST();
+  const std::pair<const char *, const char *> programs[] = {
+      {"child", "(spawn \"(begin (print 1) (msg-recv \\\"never\\\") (print 2))\")"},
+      {"isolated", "(spawn-isolated \"(begin (print 1) (msg-recv \\\"never\\\") (print 2))\")"},
+      {"action", "(begin (print 1) (msg-recv \"never\") (print 2))"},
+      {"worker", "(begin (spawn \"(while t (begin (msg-recv \\\"jobs\\\") (print 1)))\")"
+                 " (msg-send \"jobs\" 1))"},
+  };
+  for (const auto &[name, program] : programs) {
+    SCOPED_TRACE(name);
+    Headless h(std::string("nothing_wakes_") + name);
+    h.doc->load("on_key: (print \"key\")\n" + std::string(kRoot));
+    h.doc->art.run_program(program);
+    h.read_all(); // stdin stays open, and nobody reads it
+    end_after(h, 4);
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_EQ(h.got, "1\n");
+  }
+}
+
+// What may still be woken holds it: by another program that sleeps, by a line of stdin, by room in
+// stdout, by the reply of work on the app's pool, which no program sends.
+TEST(Headless, AProgramSomethingWillWakeHoldsTheRun) {
+  REQUIRE_HOST();
+  {
+    Headless h("woken_by_a_program");
+    h.doc->load(kRoot);
+    h.doc->art.run_program("(begin (spawn \"(begin (msg-recv \\\"go\\\") (print \\\"woke\\\"))\")"
+                           " (spawn \"(begin (sleep 0.5) (msg-send \\\"go\\\" 1))\"))");
+    h.read_all();
+    end_after(h, 20);
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"woke\"\n");
+  }
+  {
+    Headless h("woken_by_a_line");
+    h.doc->load(kRoot);
+    h.doc->art.run_program("(spawn \"(msg-send \\\"stdout\\\" (read-line))\")");
+    std::thread late([&] {
+      std::this_thread::sleep_for(500ms);
+      put(h.in.w, "a line\n");
+    });
+    h.read_all();
+    end_after(h, 20);
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    late.join();
+    EXPECT_EQ(h.got, "a line\n");
+  }
+  {
+    Headless h("woken_by_a_job");
+    cvc::app &app = h.doc->app;
+    h.doc->art.register_function("job", [&app](const auto &) {
+      return cvc::future_pool_task(
+          app, app.exec_scheduler(), "", "test.job",
+          [] {
+            std::this_thread::sleep_for(700ms);
+            return se::value_t(std::string("done"));
+          },
+          [](const std::string &why) { return se::value_t(why); });
+    });
+    h.doc->load(kRoot);
+    h.doc->art.run_program("(print (await (job)))");
+    h.read_all();
+    end_after(h, 20);
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"done\"\n");
+  }
+  {
+    Headless h("woken_by_room");
+    // An action's time limit covers its wait for room, and is 0.1 s by default.
+    cvc::state::instance(h.doc->app)("ariadne.limits.action_max_time").value(std::string("30"));
+    h.doc->load(kRoot);
+    h.doc->art.run_program("(spawn \"(begin (set n 0) (while (< n 100) (begin (print n)"
+                           " (msg-send \\\"stdout\\\" \\\"" +
+                           std::string(4000, 'x') + "\\n\\\") (set n (+ n 1)))))\")");
+    h.hears = std::thread([&h] { h.said = slurp(h.err.r); });
+    h.reads = std::thread([&h] {
+      std::this_thread::sleep_for(500ms);
+      h.got = slurp(h.out.r);
+    });
+    end_after(h, 60);
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_NE(h.got.find("\n99\n"), std::string::npos)
+        << h.got.size() << " bytes, " << h.seconds << " s\n"
+        << h.doc->warnings() << h.said;
   }
 }
 
