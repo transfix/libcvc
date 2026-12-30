@@ -53,6 +53,9 @@ struct ChartContext {
   Backend &backend;
   std::function<std::string(const std::string &)> resolve;   // bind -> state path (this scope)
   std::function<std::string(const std::string &)> eval_text; // a computed value's text
+  // A title that is an expression: its text, or the title as written where it does not compute
+  // (plain text that only starts with '('), as a menu item's label.
+  std::function<std::string(const std::string &)> eval_title;
   std::function<void(const std::string &)> enqueue;          // fire the chart's `on:`
   std::function<void(const std::string &)> warn_once;        // a de-duplicated diagnostic
   std::unordered_map<std::string, ChartCache> &caches;

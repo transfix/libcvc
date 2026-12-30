@@ -602,7 +602,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
       ImGui::TextUnformatted(label, end);
     }
   };
-  ImGui::PushID(label ? label : "canvas");
+  // Its id: spec.id where its label is computed (a chart's or a plot's title), so a title that
+  // changes keeps a press under way.
+  ImGui::PushID(!spec.id.empty() ? spec.id.c_str() : label ? label : "canvas");
 
   // The box: its size at the UI's, or (fill:) the line's width by a share of the room left below
   // it, as a viewport's (a window that fits its content has no room to share: the size, there).

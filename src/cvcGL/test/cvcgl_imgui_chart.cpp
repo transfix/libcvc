@@ -1,8 +1,9 @@
 // ImGuiBackend's chart (Kind::Chart) on a bare ImGui context (no GL): the canvas is the last item
 // and as tall as `height`, it draws its series, a click on a legend entry hides that series (and
 // another shows it again), hovering adds a crosshair, and with `pick:` a click at the plot's right
-// edge writes the last x, on a numeric axis and on a time axis (x_time:). A look's c0 to c7 are its
-// series' colours, but for a series with a colour of its own.
+// edge writes the last x, on a numeric axis and on a time axis (x_time:). A title that is an
+// expression is drawn as the text it computes, and a press keeps its chart while it changes. A
+// look's c0 to c7 are its series' colours, but for a series with a colour of its own.
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
@@ -14,6 +15,7 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 #ifdef CVC_ENABLE_IMGUI
 #include <imgui.h>
 #endif
@@ -38,7 +40,9 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
   int vertices = 0;
   std::map<ImU32, int> colors; // the vertices the chart drew, by colour
   ari::ChartEvent event;
+  std::vector<std::string> titles, plot_titles; // the labels handed over, chart's and plot's
   ari::ChartEvent chart(const char *label, const ari::ChartSpec &spec) override {
+    titles.emplace_back(label ? label : "");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const int v0 = dl->VtxBuffer.Size;
     start = ImGui::GetCursorScreenPos();
@@ -50,14 +54,17 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     return event;
   }
   ImVec2 plot_at, plot_label; // where the last plot began, and its label (the last item)
+  float plot_label_w = 0.0f;  // and that label's width
   std::map<ImU32, int> plot_colors;
   void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                  const std::string &overlay, double height) override {
+                  const std::string &overlay, double height, const char *id) override {
+    plot_titles.emplace_back(label ? label : "");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const int v0 = dl->VtxBuffer.Size;
     plot_at = ImGui::GetCursorScreenPos();
-    ImGuiBackend::plot_lines(label, values, lo, hi, overlay, height);
+    ImGuiBackend::plot_lines(label, values, lo, hi, overlay, height, id);
     plot_label = ImGui::GetItemRectMin();
+    plot_label_w = ImGui::GetItemRectSize().x;
     count(dl, v0, plot_colors);
   }
   static void count(const ImDrawList *dl, int v0, std::map<ImU32, int> &by_color) {
@@ -203,6 +210,53 @@ int main() {
     ts.click(ImVec2(ts.be.canvas_max.x - 15.0f, tmid.y));
     chk(tst("ui.seek").value() == "1796742000",
         "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
+  }
+  // A title that is an expression (docs/ARIADNE.md §4): worked out each frame, a row's own under
+  // repeat: ({i} filled in first). ImGui draws the text it computed, and a press keeps its chart
+  // while the title changes before the release (the canvas keeps its id, CanvasSpec::id).
+  {
+    ari::Widget hc =
+        ari::chart(R"((state-get "hosts.{i}.name"))", "", {{"hosts.{i}.rx", "rx", ""}}, 60.0);
+    hc.pick = "hosts.{i}.seek";
+    hc.repeat = "2";
+    ari::Widget hp = ari::plot(R"((string.join (list (state-get "hosts.{i}.name") "tx") " "))",
+                               "hosts.{i}.tx", 0.0, 5.0, "", 40.0);
+    hp.repeat = "2";
+    ari::Widget hw = ari::window("Hosts", {hc, hp});
+    hw.has_pos = true;
+    hw.size.w = {ari::Unit::Px, 600.0f};
+    hw.size.h = {ari::Unit::Px, 560.0f};
+    Session hs(hw);
+    cvc::state &hst = cvc::state::instance(hs.app);
+    hst("ui.hosts.0.name").value("web01");
+    hst("ui.hosts.0.rx").value("1,2,3");
+    hst("ui.hosts.0.tx").value("1,3");
+    hst("ui.hosts.1.name").value("web02");
+    hst("ui.hosts.1.rx").value("4,5,6");
+    hst("ui.hosts.1.tx").value("2,4");
+    for (int f = 0; f < 3; ++f) {
+      hs.be.titles.clear();
+      hs.be.plot_titles.clear();
+      hs.frame();
+    }
+    chk(hs.be.titles == std::vector<std::string>{"web01", "web02"},
+        "each row's chart is titled with its host's name");
+    chk(hs.be.plot_titles == std::vector<std::string>{"web01 tx", "web02 tx"},
+        "each row's plot is titled with its host's name and tx");
+    chk(std::fabs(hs.be.plot_label_w - ImGui::CalcTextSize("web02 tx").x) < 0.5f,
+        "the label ImGui draws beside the plot is the computed text (" +
+            std::to_string(hs.be.plot_label_w) + " px)");
+    // A press at the second chart's right edge, then a new name before the release.
+    const ImVec2 at(hs.be.canvas_max.x - 15.0f, 0.5f * (hs.be.canvas_min.y + hs.be.canvas_max.y));
+    hs.move(at);
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    hs.frame();
+    hst("ui.hosts.1.name").value("web03");
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    hs.frame();
+    chk(hs.be.titles.back() == "web03", "the new name is the next frame's title");
+    chk(hst("ui.hosts.1.seek").value() == "2",
+        "a press keeps its chart while its title changes (" + hst("ui.hosts.1.seek").value() + ")");
   }
   // A theme's look (docs/roadmap/ARIADNE_THEMES.md 5.2): its slots are the series' and a plot's.
   {

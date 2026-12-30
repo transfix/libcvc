@@ -969,6 +969,9 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   const char *name = label ? label : "";
   const bool top = with_legend(spec) && spec.legend == ChartLegend::Top;
   push_id(d.id.empty() ? "chart" : d.id.c_str());
+  // Its canvases' ids under the chart's own (pushed above), whatever its title reads this frame: a
+  // computed title that changes keeps the press, the layout and the picture (CanvasSpec::id).
+  const std::string canvas_id = d.id.empty() ? std::string() : std::string("canvas");
 
   // The legend on top: a canvas of its own the line's width, as many rows tall as its entries
   // took at last frame's width.
@@ -979,6 +982,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
     ls.w = kChartW;
     ls.h = top_legend(nullptr, *this, lk, spec, shown, wrap, probe);
     ls.line_width = true;
+    ls.id = canvas_id;
     ls.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
       d.legend_w = ev.box_w;
       return kept_prims(
@@ -1024,6 +1028,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (with_legend(spec) && spec.legend == ChartLegend::Right)
     cs.h = std::max(cs.h, static_cast<float>(n) * (lk.lh + kRowSpace));
   cs.line_width = true;
+  cs.id = canvas_id;
   std::string tip; // the readout, where the chart has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     return kept_prims(
@@ -1074,13 +1079,15 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
 }
 
 void Backend::plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                         const std::string &overlay, double height) {
+                         const std::string &overlay, double height, const char *id) {
   const Look lk = look_of(*this);
   CanvasSpec cs;
   cs.w = kPlotW;
   cs.h = static_cast<float>(std::max(height, 1.0));
   cs.line_width = true;
   cs.label_beside = true;
+  if (id) // the title as written, where `label` is the one computed this frame
+    cs.id = id;
   std::vector<CanvasPrim> prims;
   std::string tip; // the readout, where the plot has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {

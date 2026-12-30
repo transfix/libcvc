@@ -561,6 +561,10 @@ struct CanvasSpec {
   // and the box has a control's frame (ImGui: a look's control_border).
   bool line_width = false;
   bool label_beside = false;
+  // Its identity where its label is not one (empty: the label): a chart's or a plot's title may be
+  // computed each frame (docs/ARIADNE.md §4), and a backend keys what it keeps (ImGui's id, a
+  // terminal's press, layout and picture) on this, so a title that changes keeps them.
+  std::string id;
   // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
   // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a
   // chart lays its axes out for the box it gets, and draws its crosshair under the pointer with
@@ -1087,9 +1091,11 @@ public:
   // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. No backend draws
   // it itself (CV8a, chart_draw.cpp): it is a canvas the line's width, its label beside it, that
   // reads out the value under the pointer, through Backend::canvas; its text form, where no
-  // picture is drawn, a text sparkline of the last 32 with the newest value and the range.
+  // picture is drawn, a text sparkline of the last 32 with the newest value and the range. ID is
+  // its identity (CanvasSpec::id): the title as written, where LABEL is the one computed this
+  // frame; null, LABEL.
   virtual void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                          const std::string &overlay, double height);
+                          const std::string &overlay, double height, const char *id);
   // Read-only curves (Kind::Chart), `spec.height` pixels tall where the backend has pixels; see
   // ChartSpec. Returns a pick when the user clicked an x. No backend draws it itself (CV8a,
   // chart_draw.cpp): the core lays out its axes, curves, markers, cursor and legend as canvases
@@ -1098,8 +1104,9 @@ public:
   // Backend::canvas. Its text form, where no picture is drawn: a heading with the x
   // range, a 32-column sparkline for each series binned on the shared x and y with its newest
   // value and its range, a gap for a column with no finite value, then a line for each marker and
-  // for the cursor, so every backend has one. Defined in chart_draw.cpp (its text form in
-  // chart_emit.cpp).
+  // for the cursor, so every backend has one. LABEL is the title as shown this frame (computed,
+  // where the document's is an expression); its canvases keep spec.draw's id whatever it reads.
+  // Defined in chart_draw.cpp (its text form in chart_emit.cpp).
   virtual ChartEvent chart(const char *label, const ChartSpec &spec);
   // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. By
   // default text: the label, a line of column labels, then a line for each row, its label and

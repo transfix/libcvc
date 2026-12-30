@@ -21,6 +21,9 @@
 //      As built note records. Times are printed, never asserted (13.4).
 //   3. When the package has ari's terminal page (ari.html), canvas.ari there: the terminal must
 //      show the canvas's text, and the line under it.
+//   4. And app/chart_titles.ari there: a chart and a plot per host under repeat:, each titled with
+//      an expression (docs/ARIADNE.md §4). The terminal must show each host's name as its chart's
+//      title and its name and "tx" as its plot's, and no expression's text.
 //
 // --isolated serves the pages cross-origin isolated, for a threaded (wasm-mt) package. Exit status
 // 0 when every step passes.
@@ -359,6 +362,18 @@ try {
     step(shown, 'ari\'s page shows the canvas\'s text in its cells, and the line under it' +
                 (shown ? '' : ': ' + JSON.stringify((await evaluate('ariadneWeb.text()')) || '')
                                        .slice(0, 400)));
+
+    // 4. chart_titles.ari: each host's chart and plot titled with its name, computed.
+    await page.send('Page.navigate', {url: `${ORIGIN}/canvas/ari.html?src=chart_titles.ari`});
+    const text = async () => (await evaluate('window.ariadneWeb && ariadneWeb.text()')) || '';
+    const titled = t => ['web01', 'web02'].every(h => new RegExp(`${h}(?! tx)`).test(t) &&
+                                                       t.includes(`${h} tx`)) &&
+                        !t.includes('state-get');
+    const computed = await until('ari\'s page shows each host\'s titles', async () =>
+      (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running' &&
+      titled(await text()), 60000).catch(() => false);
+    step(computed, 'ari\'s page titles each host\'s chart and plot with its name, computed' +
+                   (computed ? '' : ': ' + JSON.stringify(await text()).slice(0, 600)));
   }
 } catch (e) {
   step(false, e.message);
