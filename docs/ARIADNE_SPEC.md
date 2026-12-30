@@ -5451,6 +5451,9 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 - `init:`'s `stdin` is at its end. What it writes goes out as it runs, in order with what follows.
 - When `stdout`'s reader leaves, the channel closes with the code `gone`, and a headless run ends
   with status 141, unless an `on_signal:` program takes the `SIGPIPE` that says so.
+- A headless run also ends once none of its programs can go on. One that waits, with no time limit,
+  for what only another program would send or receive doesn't hold it; one that waits for `stdin`,
+  or for room in `stdout` or `stderr`, does.
 
 | Call | Result |
 |---|---|

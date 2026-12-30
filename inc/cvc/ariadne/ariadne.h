@@ -527,11 +527,15 @@ public:
   // Write what waits, for at most `seconds`: an exit's last output. True when it all went.
   bool finish_stdio(double seconds);
 
-  // Whether a program of the document, or of a module it mounts, is still there to run: an action
-  // or a child that hasn't ended, an on_tick:, an application in a process of its own, a queued
-  // event. An on_key:, on_pointer: or on_signal: program waiting for its next event is not, as
-  // only its host's input wakes it. What a headless host ends its run on. Host thread.
-  bool programs_live() const;
+  // Whether a program of the document, or of a module it mounts, can still go on: an action or a
+  // child that hasn't ended, an on_tick:, an application in a process of its own, a queued event.
+  // An on_key:, on_pointer: or on_signal: program waiting for its next event is not, as only its
+  // host's input wakes it. Nor is one parked with no time limit on a message, or on room in a
+  // channel, that only another program would bring: that one counts for itself. stdin, stdout and
+  // stderr are the host's to move, so a wait on them counts. With `others_send`, code that is no
+  // program here may send at any time, and every program that hasn't ended counts. What a headless
+  // host ends its run on. Host thread.
+  bool programs_live(bool others_send = false) const;
   // pump() between two frames: what is runnable goes on and what stdio holds moves, but no frame
   // starts, so a program waiting in (await nil) for the next one keeps waiting. For a host whose
   // programs work faster than its frames (ari run --headless).

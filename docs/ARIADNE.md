@@ -12071,7 +12071,10 @@ So no module can write a line that isn't labelled as its own. The outermost docu
 its own output: it can print any text it likes, `[includes.kid]` included.
 
 A program that writes faster than the reader reads waits, as in any pipeline: `stdout` holds 64 KiB.
-A full `stderr` drops what doesn't fit instead, and never holds a program up.
+A full `stderr` drops what doesn't fit instead, and never holds a program up. An action keeps its
+caps (`ariadne.limits.action_max_time`, 0.1 s by default, covers its wait for room too, and
+`action_max_steps`), and so do the programs it spawns. An `on_tick:` program and what it spawns have
+no such limit, so write a filter there.
 
 **The end.** The run ends, and gives what is left of its output 2 seconds to go out, when:
 
@@ -12086,10 +12089,13 @@ A full `stderr` drops what doesn't fit instead, and never holds a program up.
   `stdout`'s reader left. On Windows Ctrl-C and Ctrl-Break are `SIGINT`, and closing the console,
   logging off or shutting down are `SIGTERM`.
 - "Nothing is left" means no program that can go on: one that waits for a key, a pointer or a
-  signal doesn't count, and neither does one that waits for a message nobody can send. An
-  `on_tick:` always counts, and so does a call in flight, a relay the document joined, a scene with
-  a world in it and an application in a process of its own. A filter that reads its input in a
-  spawned program ends when that program does.
+  signal doesn't count. Neither does one that waits, with no time limit, for a message or for room
+  in a channel, when every other program does too: a worker whose jobs are done doesn't hold the
+  run. Waiting for `stdin`, for room in `stdout` or `stderr`, or for a reply of the host's, does
+  count. An `on_tick:` always counts, and so does a call in flight, a relay the document joined, a
+  scene with a world in it and an application in a process of its own. With a `python:` block every
+  program that hasn't ended counts, as a thread of the block may send to it. A filter that reads
+  its input in a spawned program ends when that program does.
 - A warning, a program's failure included, doesn't change the status. `init:`'s does, as nothing
   else may ever run.
 

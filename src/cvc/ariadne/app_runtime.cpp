@@ -267,7 +267,10 @@ bool AppRuntime::idle() const {
 }
 
 bool AppRuntime::live() const {
-  if (rt_.programs_live() || !idle() || running_world() || frameWork_)
+  // A document's own block (python:) may have threads that send to its programs.
+  const bool blocks =
+      std::any_of(engines_.begin(), engines_.end(), [](const EngineUse &e) { return e.loaded; });
+  if (rt_.programs_live(blocks) || !idle() || running_world() || frameWork_)
     return true;
   for (const EngineUse &e : engines_)
     if (e.lane->runs_each_frame())
