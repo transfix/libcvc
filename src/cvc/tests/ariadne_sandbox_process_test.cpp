@@ -53,6 +53,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -841,6 +842,30 @@ TEST(AriSandbox, EachDrawsItsPidsFromARangeOfItsOwn) {
     EXPECT_EQ(h.pid_base, std::int64_t{p->slot()} << 24);
     EXPECT_GE(h.warm_pid, h.pid_base);
     EXPECT_LT(h.warm_pid, h.pid_base + (std::int64_t{1} << 24));
+  }
+}
+
+// SH17e-3: launchers of one shell program that fork at the same moment. A child in a cgroup of its
+// own waits until the shell has moved it there; one that waited while it held another's pipe open
+// kept that one waiting too, so neither said Hello. Each launcher's scope is open first, so the
+// starts that follow fork together.
+TEST(AriSandbox, LaunchersThatForkAtOnceAllStart) {
+  constexpr int kLaunchers = 4, kRounds = 4;
+  std::vector<std::unique_ptr<ca::SandboxLauncher>> launchers;
+  std::vector<std::shared_ptr<ca::SandboxProcess>> ps;
+  for (int i = 0; i < kLaunchers; ++i) {
+    launchers.push_back(std::make_unique<ca::SandboxLauncher>(test_options()));
+    ps.push_back(launchers.back()->start("first"));
+  }
+  for (const auto &p : ps)
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  for (int round = 0; round < kRounds; ++round) {
+    ps.clear();
+    for (const auto &l : launchers)
+      ps.push_back(l->start("together"));
+    for (const auto &p : ps)
+      ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0))
+          << "round " << round << ": " << p->reason();
   }
 }
 
