@@ -4,7 +4,8 @@
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
 # buffers it sends); a canvas's display list (ARIADNE_CANVAS.md section 7); a UI theme document
-# (ARIADNE_THEMES.md 10); and a rich text's layout (ARIADNE_CANVAS.md 13.3).
+# (ARIADNE_THEMES.md 10); a rich text's layout (ARIADNE_CANVAS.md 13.3); and the Tierwall arena's
+# snapshot and hand-made level rows (ARIADNE_CANVAS_CV10.md 6.6 and 9.5).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -122,3 +123,12 @@ cvc_document_host_stack(${CVC_FUZZERS})
 # malformed UTF-8, its caps and max_lines. Its layout runs on no deep stack, so it is after the
 # list above.
 cvc_add_fuzzer(fuzz_rich_text)
+
+# 11. The Tierwall arena's snapshot (docs/roadmap/ARIADNE_CANVAS_CV10.md 6.6, BK1): the `dyn` and
+# `bricks` leaves a relay writes, decoded, checked against the rules and stepped. Seeds built in
+# code from served, mid-play, paused, held and game-over states.
+cvc_add_fuzzer(fuzz_arena_snapshot)
+
+# 12. A hand-made level's rows (ARIADNE_CANVAS_CV10.md 9.5, BK1): rows to grid, its alphabet, its
+# shape and its digest. Seeded with generated levels' rows and the fallbacks.
+cvc_add_fuzzer(fuzz_arena_level)

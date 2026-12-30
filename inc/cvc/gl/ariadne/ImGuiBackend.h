@@ -58,6 +58,10 @@ public:
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
   void raise_next_window() override; // the same, without the focus (behind a sheet, 4.12)
+  // ARIADNE_SHELL_SH20.md 5.4: no window keeps the focus from the next frame; the next window
+  // opens without it.
+  void focus_main_view() override;
+  void next_window_unfocused() override;
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
   // begin_window) and the text field just drawn (post input_text / message_input).
   bool reports_focus() const override { return true; }
@@ -112,6 +116,29 @@ public:
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
                                      const cvc::ariadne::HeatmapSpec &spec) override;
+  // Kind::Canvas (canvas_imgui.cpp, docs/roadmap/ARIADNE_CANVAS.md section 6): the primitives on
+  // the window's draw list inside one item, the box: fills as triangles with an antialiased edge,
+  // hairlines, texts in their faces (turned where they turn), pictures and sprite batches, each
+  // run of one picture one draw call, sampled as each says. Its texts are measured as it draws
+  // them. The core maps the pointer and hit tests.
+  cvc::ariadne::CanvasEvent canvas(const char *label,
+                                   const cvc::ariadne::CanvasSpec &spec) override;
+  std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
+  std::array<float, 2> measure_styled_text(const std::string &text, float size_px,
+                                           unsigned style) const override;
+  float canvas_text_size() const override;
+  void text_rgb(float rgb[3]) const override;
+  // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
+  // 13.4: work counts are asserted, times only recorded).
+  struct CanvasDrawStats {
+    std::size_t prims = 0;      // primitives drawn
+    std::size_t vertices = 0;   // ImDrawVerts written
+    std::size_t indices = 0;    // ImDrawIdx written
+    std::size_t draw_calls = 0; // draw commands holding them (consecutive ones of a texture merge)
+    std::size_t samplers = 0;   // sampler changes asked of the renderer (sampling: nearest)
+    std::size_t pictures = 0;   // pictures and sprite batches drawn (their textures were ready)
+  };
+  const CanvasDrawStats &last_canvas_draw() const { return m_canvasDraw; }
   // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
   // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
@@ -384,6 +411,10 @@ protected:
   virtual void field_menu_arm(const cvc::gl::clipboard::Field *field);
   virtual bool field_menu_taken(unsigned id);
   virtual bool field_menu_poll(cvc::gl::clipboard::Field &out);
+  // A canvas's picture (canvas_imgui.cpp): the texture the picture published as `name` is drawn
+  // from, and its W x H; 0 when there is none yet. By default the published image's GL texture
+  // (image_texture). A test without GL stands in its own textures here.
+  virtual unsigned int canvas_texture(const char *name, int &W, int &H);
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
@@ -498,6 +529,8 @@ private:
   bool m_dragAnywhere = false; // §5.9 the next window's `drag_anywhere:`
   bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
   bool m_lift = false;     // the next window to the front, not focused (raise_next_window)
+  bool m_focusMain = false; // SH20 focus_main_view: FocusWindow(nullptr) at the next begin_frame
+  bool m_unfocused = false; // SH20 next_window_unfocused: the next Begin, NoFocusOnAppearing
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;
@@ -665,6 +698,8 @@ private:
   // A settings editor's number while its slider is held (settings_imgui.cpp), by key path: the
   // value the slider shows when `commit: release` keeps it out of state until the release.
   std::unordered_map<std::string, double> m_settingNumbers;
+  // What drawing the last canvas put on the draw list (canvas_imgui.cpp): last_canvas_draw.
+  CanvasDrawStats m_canvasDraw;
 
   // Per-key in-progress InputText / InputInt text. Follows the value in state while no field is
   // active and holds the edit while one is — the string counterpart of cache_int/cache_float.

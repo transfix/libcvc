@@ -3093,6 +3093,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
+    env.admit(*proc);
   const int pid = proc->pid;
   return restore_at(std::move(proc), pid, false, env.context).pid;
 }
@@ -3442,6 +3444,7 @@ int async_scheduler::fork(int pid) {
   child->heap_check_steps = parent.heap_check_steps;
   child->max_messages = parent.max_messages;
   child->max_message_bytes = parent.max_message_bytes;
+  child->async_steps_per_cpu_ms = parent.async_steps_per_cpu_ms; // what its async calls cost
   child->signal_handlers = parent.signal_handlers;
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;

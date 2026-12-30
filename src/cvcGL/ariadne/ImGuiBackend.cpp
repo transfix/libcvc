@@ -79,76 +79,15 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
-// §5.20 a rich text's characters as a face draws them, with no shaping engine:
-//   - one never drawn (cvc::text::default_ignorable: a ZWJ, a variation selector) is left out,
-//     whatever glyph the face has for it;
-//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
-//     that one, which the font positions better than ImGui does a mark;
-//   - a character the face has no glyph for, which ImGui would draw as its fallback ('?' or
-//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
-//     lacks is left out.
-// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
-// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
+// §5.20 a rich text's characters as `face` draws them, with no shaping engine
+// (cvc::text::for_each_drawable, which canvas_imgui.cpp's texts use too).
 template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
-  const auto has = [face](char32_t cp) {
-    return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
-  };
-  std::size_t from = 0, i = 0;
-  const auto flush = [&](std::size_t to) {
-    if (from < to)
-      emit(t.substr(from, to - from), char32_t(0));
-  };
-  constexpr std::size_t kNone = std::string_view::npos;
-  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
-  char32_t base_cp = 0;
-  while (i < t.size()) {
-    const unsigned char b = static_cast<unsigned char>(t[i]);
-    if (b < 0x80) { // ASCII: every UI font has it
-      base = i++;
-      base_cp = b;
-      continue;
-    }
-    std::size_t j = i;
-    const char32_t cp = cvc::text::decode(t, j);
-    if (cvc::text::default_ignorable(cp)) {
-      flush(i);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    if (char32_t c = base != kNone ? cvc::text::compose(base_cp, cp) : 0) {
-      std::size_t k = j; // past the marks composed so far
-      while (k < t.size()) {
-        std::size_t n = k;
-        const char32_t more = cvc::text::compose(c, cvc::text::decode(t, n));
-        if (more == 0)
-          break;
-        c = more;
-        k = n;
-      }
-      if (has(c)) {
-        flush(base);
-        std::string one;
-        cvc::text::encode(c, one);
-        emit(std::string_view(one), char32_t(0));
-        from = i = k;
-        base = kNone;
-        continue;
-      }
-    }
-    if (!has(cp)) {
-      flush(i);
-      if (cvc::text::codepoint_width(cp) != 0)
-        emit(t.substr(i, j - i), cp);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    base = i;
-    base_cp = cp;
-    i = j;
-  }
-  flush(t.size());
+  cvc::text::for_each_drawable(
+      t,
+      [face](char32_t cp) {
+        return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+      },
+      emit);
 }
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
@@ -1793,6 +1732,12 @@ void ImGuiBackend::focus_next_window() {
 // the active field) stays with the window that had it.
 void ImGuiBackend::raise_next_window() { m_lift = true; }
 
+// ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: ImGui's focused window is cleared at the
+// next begin_frame, inside ImGui's frame and before any Begin, so no Ariadne window reports it
+// until a click (or focus_next_window) gives it to one.
+void ImGuiBackend::focus_main_view() { m_focusMain = true; }
+void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1806,6 +1751,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_modal = false;
   const bool lift = m_lift; // raise_next_window
   m_lift = false;
+  const bool unfocused = m_unfocused; // SH20 next_window_unfocused
+  m_unfocused = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2147,7 +2094,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // maximized state (above, and after Begin).
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
-                                 (resizable ? 0 : ImGuiWindowFlags_NoResize);
+                                 (resizable ? 0 : ImGuiWindowFlags_NoResize) |
+                                 (unfocused ? ImGuiWindowFlags_NoFocusOnAppearing : 0);
   // §5.8 a drag of a fitting window's edge or corner (fit_grips), going on: the size the pointer
   // gives it. Begun on a frame the window still fitted, it is the user's size from the next.
   if (m_fitDrag.grip != 0 && m_fitDrag.window == id) {
@@ -3835,20 +3783,31 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
 #endif
 }
 
-// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column; and
+// (ARIADNE_SHELL_SH20.md F2) the attention mark, a dot after its label, outside the label.
 bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+  const bool drawn = (tex != 0 && W > 0 && H > 0) || !look.letter.empty();
+  if (!drawn && !look.attention)
     return begin_menu(label);
   // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
   // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImDrawList *dl = ImGui::GetWindowDrawList();
-  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  const bool in_bar = ImGui::GetCurrentWindow()->DC.LayoutType == ImGuiLayoutType_Horizontal;
+  const bool open = ImGui::BeginMenuEx(label, drawn ? menu_icon_room().c_str() : nullptr);
   probe_menu_item(label);
-  draw_menu_look(dl, at, tex, W, H, look.letter);
+  const ImRect row(GImGui->LastItemData.Rect);
+  if (drawn)
+    draw_menu_look(dl, at, tex, W, H, look.letter);
+  if (look.attention) { // in the bar, in the gap after its title; in a menu, before its arrow
+    const float r = std::max(2.0f, ImGui::GetFontSize() * 0.17f);
+    const float x = in_bar ? row.Max.x + r + 1.0f : row.Max.x - ImGui::GetFontSize() * 1.25f - r;
+    dl->AddCircleFilled(ImVec2(x, row.Min.y + r + 2.0f), r,
+                        ImGui::GetColorU32(ImGuiCol_PlotHistogram));
+  }
   return open;
 #else
   (void)look;
@@ -5000,6 +4959,13 @@ bool ImGuiBackend::ask_save_path(const cvc::ariadne::SavePathRequest &req,
 void ImGuiBackend::begin_frame() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().begin_frame(); // §5.28 a long press
+  if (m_focusMain) { // SH20 focus_main_view, unless a modal prompt's shade holds the focus
+    m_focusMain = false;
+    const ImGuiWindow *shade =
+        ImGui::GetCurrentContext() ? ImGui::FindWindowByName(kModalShade) : nullptr;
+    if (ImGui::GetCurrentContext() != nullptr && !(shade && shade->WasActive))
+      ImGui::FocusWindow(nullptr);
+  }
 #endif
   m_fontScopes.clear(); // ARIADNE_SPEC.md 10.2 the walk balances them; a frame starts with none
   if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
