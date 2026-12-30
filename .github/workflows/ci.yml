@@ -1338,6 +1338,9 @@ jobs:
                    src/cvc/tests/physics_mujoco_robot_test.cpp src/cvc/tests/CMakeLists.txt \
                    src/cvc/tests/physics_g1_walk_test.cpp \
                    src/cvc/tests/data/g1_rlgym_walk_trace.json \
+                   src/cvc/tests/physics_legged_test.cpp src/cvc/tests/data/legged_policies \
+                   tools/legged_policies bindings/pycvc/test_pycvc_legged.py \
+                   src/cvc/nav inc/cvc/nav bindings/pycvc/pycvc_physics.i \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
@@ -1388,7 +1391,7 @@ jobs:
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
-            cvc-cli pycvc -j"$(nproc)"
+            physics_legged_test cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
         if: steps.paths.outputs.run == 'true'
@@ -1411,6 +1414,16 @@ jobs:
           if grep -q '^\[  SKIPPED \]' ph_mech_test.txt; then
             echo "::error::ph_mech_test's MuJoCo check skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # The Go2 lab: the checkpoint format against torch, the stand-in trot, pushes, energy and
+          # nav on Go2s (docs/MUJOCO.md, "The Go2 lab"); the converter against its fixtures.
+          # MeasurePushLimits is the opt-in push table (CVC_LEGGED_MEASURE=1); nothing else may skip.
+          build-mj/bin/physics_legged_test --gtest_filter='-Go2Lab.MeasurePushLimits' 2>&1 \
+            | tee legged_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' legged_test.txt; then
+            echo "::error::Go2 lab tests skipped in the lane that builds MuJoCo"; exit 1
+          fi
+          "$MJ_DEPS/bin/python3.12" tools/legged_policies/test_convert_policy.py
           go2="$MJ_DEPS/share/mujoco-menagerie/unitree_go2/scene.xml"
           build-mj/bin/cvc mujoco info "$go2"
           build-mj/bin/cvc mujoco stand "$go2" --slope 10 --push 0,60,0 | tee stand.json
@@ -1425,6 +1438,11 @@ jobs:
           if grep -q 'skipping\|built without MuJoCo' pycvc_mujoco.txt; then
             echo "::error::test_pycvc_mujoco.py skipped in the lane that builds MuJoCo"; exit 1
           fi
+          PYTHONFAULTHANDLER=1 ctest --test-dir build-mj -R '^pycvc_legged$' -V --timeout 600 \
+            2>&1 | tee pycvc_legged.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -q 'pycvc legged: [0-9]* checks passed$' pycvc_legged.txt \
+            || { echo "::error::test_pycvc_legged.py skipped or did not run"; exit 1; }
           {
             echo "### MuJoCo robot (Go2)"
             echo '```'
@@ -1436,6 +1454,9 @@ jobs:
             cat stand.json
             echo
             grep -E '(stand|books|trial|checks passed)' pycvc_mujoco.txt || true
+            echo
+            echo "### Go2 lab"
+            grep -E '^  ' legged_test.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
