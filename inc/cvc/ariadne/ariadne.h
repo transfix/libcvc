@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/appearance.h> // UiLook, UiThemeFolders (ARIADNE_THEMES.md section 4)
+#include <cvc/ariadne/document_stdio.h> // DocumentStdio (set_stdio)
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
 #include <cvc/ariadne/input_script.h> // InputScript — a mount's scripted tests (§13)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
@@ -502,17 +503,53 @@ public:
   // degraded fail-safe. Not part of render()'s hot path beyond a moved-out vector.
   std::vector<std::string> take_reactive_warnings();
 
-  // ---- a program's print (the ariadne-stdio design, IO-Q10) ----
-  // Where a program's print goes. Off, the default: to stdout, as the builtin writes it (escaped
-  // on a terminal, cvc::state_exec::print_to_stdout). On: to this Runtime's print queue, which
-  // keeps the newest kPrintLines lines and counts those it drops, for take_print_lines(). Every
-  // program's env binds its `print` to it, and that reads the switch at each call, so a resident
-  // already running follows a change. Any thread, as print is.
-  static constexpr std::size_t kPrintLines = 1000;
-  void set_print_capture(bool on);
-  // The lines queued since the last call, oldest first, and in `dropped` (when given) how many
-  // the bound pushed out since then. Any thread.
-  std::vector<std::string> take_print_lines(std::size_t *dropped = nullptr);
+  // ---- a program's stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3) ----
+  // Give the document's programs stdio (document_stdio.h). From now on each process it starts, in
+  // its own scope or a mounted module's, and each init: it runs has the three names bound to
+  // channels of its scope: what they send is written to io.sink's sink for that scope at each
+  // drain, and the document's stdin is read from io.in. Set it before the load, so init:'s first
+  // line takes the same path. With none, the default, print writes to stdout and a program has no
+  // stdin. Again, it replaces the host's ends: what still waits goes to the old ones first. Host
+  // thread, outside a pump, as all of these are.
+  void set_stdio(DocumentStdio io);
+  // Take it away: what waits goes to the old sink, a program started from now on prints to stdout,
+  // and one that runs already does so too, at each drain. io.in may go once this returns.
+  void clear_stdio();
+  // The sink a scope's stdout and stderr go to now, for a run_init there; none without stdio.
+  std::optional<cvc::state_exec::stdio_sink> stdio_sink_for(const std::string &scope) const;
+  // Move what stdin, stdout and stderr can move now, as each drain does: true when anything did.
+  bool pump_stdio();
+  // Whether stdout or stderr, the document's or a mounted module's, holds something its sink has
+  // not taken (it is full, say), its consumer still there.
+  bool stdio_waits() const;
+  // Whether the consumer of the document's own stdout has left (its sink's `gone`).
+  bool stdout_gone() const;
+  // Write what waits, for at most `seconds`: an exit's last output. True when it all went.
+  bool finish_stdio(double seconds);
+
+  // Whether a program of the document, or of a module it mounts, can still go on: an action or a
+  // child that hasn't ended, an on_tick:, an application in a process of its own, a queued event.
+  // An on_key:, on_pointer: or on_signal: program waiting for its next event is not, as only its
+  // host's input wakes it. Nor is one parked with no time limit on a message, or on room in a
+  // channel, that only another program would bring: that one counts for itself. stdin, stdout and
+  // stderr are the host's to move, so a wait on them counts. With `others_send`, code that is no
+  // program here may send at any time, and every program that hasn't ended counts. What a headless
+  // host ends its run on. Host thread.
+  bool programs_live(bool others_send = false) const;
+  // pump() between two frames: what is runnable goes on and what stdio holds moves, but no frame
+  // starts, so a program waiting in (await nil) for the next one keeps waiting. For a host whose
+  // programs work faster than its frames (ari run --headless).
+  void pump_between_frames();
+  // Wait, at most until `until`, for work that pump_between_frames() would do: a post, a reply, a
+  // sleeper's deadline. True when there is some. The edge's own work (input read, room in an
+  // output) wakes it through wake(). Host thread, outside a pump.
+  bool wait_for_work(std::chrono::steady_clock::time_point until);
+  // End a wait_for_work(), or the next one at once. Any thread.
+  void wake();
+  // The document asked to quit: no on_tick: of it runs again, not the tick that waits already
+  // either (one posted while the program was still in the last). The programs that run go on.
+  // Host thread, inside a pump or not.
+  void stop_ticks();
 
   // ---- what this host provides (requires:, has?; cvc/ariadne/requires.h) ----
   // Whether a program could call `name` here: it resolves in the env this Runtime's programs run
@@ -854,11 +891,16 @@ bool has_widget_type(cvc::app &app, const std::string &type);
 // 4.11/4.12): past it the script is stopped, as its programs would be. `cov_text`, when not empty,
 // is the script's own text, which document coverage counts the run against when `script` has its
 // scope's functions ahead of it (FunctionScope::prelude).
+// `out`, when set, is where the script's stdout and stderr go (DocumentStdio::sink's for its scope):
+// print, eprint and (msg-send "stdout" ...) of it and its children, as they come; its stdin is at
+// its end. The time a full sink makes it wait isn't the script's. Without one, print writes to
+// stdout.
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},
               const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0,
-              const std::string &cov_text = std::string());
+              const std::string &cov_text = std::string(),
+              const cvc::state_exec::stdio_sink *out = nullptr);
 
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`

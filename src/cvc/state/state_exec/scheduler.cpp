@@ -1982,14 +1982,49 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
   return s;
 }
 
-std::string scheduler::channel_move_refusal(int pid) const {
+namespace {
+// The snapshot verb's rule for a stdio binding (IO-2d): every slot a channel key its host made
+// for its own edge, or the stdin it left at its end (stdio_pump::binding). A snapshot carries no
+// binding, and the verb's restore gives the process its restorer's, so a process bound to its
+// host's edge alone loses nothing; a slot rebound to another channel, or to null, would be lost,
+// and so would one left on today's path. Hosts' own snapshots and the coordinator's migrate have
+// no restorer to give one, and keep refusing any binding.
+bool only_host_edge(const stdio_binding &b) {
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if (!b[n].host_owned)
+      return false;
+  return true;
+}
+
+// Whether `key` is one of the edge keys `b` binds (its host's own).
+bool host_edge_key(const stdio_binding *b, const std::string &key) {
+  if (!b)
+    return false;
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if ((*b)[n].k == stdio_slot::kind::channel && (*b)[n].host_owned && (*b)[n].key == key)
+      return true;
+  return false;
+}
+} // namespace
+
+std::string scheduler::channel_move_refusal(int pid, bool by_verb) const {
   const process *p = procs_.find(pid);
   if (!p)
     return {};
-  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a move can't carry yet.
-  if (p->stdio && p->stdio->any_bound())
-    return "pid " + std::to_string(pid) +
-           " has a stdio binding (its stdin, stdout or stderr is bound; a move can't carry it yet)";
+  // IO-2's own Q6 (b): a binding names keys of this host's edge, which a move can't carry yet.
+  // The verb takes one that names nothing else (only_host_edge), since its restore gives the
+  // process a binding again, but not a read of the edge's stdin under way: that key may have no
+  // state yet, and a move can't carry the wait.
+  if (p->stdio && p->stdio->any_bound()) {
+    if (!by_verb || !only_host_edge(*p->stdio))
+      return "pid " + std::to_string(pid) +
+             " has a stdio binding (its stdin, stdout or stderr is bound; a move can't carry it "
+             "yet)";
+    if (p->status == process_status::waiting && p->recv_path &&
+        host_edge_key(p->stdio.get(), *p->recv_path))
+      return "pid " + std::to_string(pid) + " waits on its host's " + *p->recv_path +
+             " (a move can't carry a wait on the edge yet)";
+  }
   if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(pid); on && parked_sender(*p, *on))
@@ -1998,12 +2033,15 @@ std::string scheduler::channel_move_refusal(int pid) const {
   if (p->status == process_status::waiting && p->recv_path && channels_.find(*p->recv_path))
     return "pid " + std::to_string(pid) + " waits on the channel " + *p->recv_path +
            ", which has a policy or an end (a move can't carry them yet)";
+  // An unchrooted process has every key under its root, the edge's too; for the verb those are
+  // its host's, which a move leaves where they are.
   if (channels_.any_under(p->root_path))
     for (const auto &[key, e] : channels_.all())
-      if (p->root_path.empty() || key == p->root_path ||
-          (key.size() > p->root_path.size() &&
-           key.compare(0, p->root_path.size(), p->root_path) == 0 &&
-           key[p->root_path.size()] == '.'))
+      if ((p->root_path.empty() || key == p->root_path ||
+           (key.size() > p->root_path.size() &&
+            key.compare(0, p->root_path.size(), p->root_path) == 0 &&
+            key[p->root_path.size()] == '.')) &&
+          !(by_verb && host_edge_key(p->stdio.get(), key)))
         return "pid " + std::to_string(pid) + "'s channel " + key +
                " has a policy or an end (a move can't carry them yet)";
   return {};
@@ -2123,17 +2161,17 @@ int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx, int at) {
   return pid;
 }
 
-bool scheduler::snapshot(int pid, cvc::state &node) const {
+bool scheduler::snapshot(int pid, cvc::state &node, bool by_verb) const {
   const auto it = procs_.all().find(pid);
   if (it == procs_.all().end())
     return false;
-  if (!channel_move_refusal(pid).empty())
+  if (!channel_move_refusal(pid, by_verb).empty())
     return false; // IO-1: the codec carries no channel flow yet
   encode_process(node, *it->second);
   return true;
 }
 
-std::string scheduler::snapshot_refusal(int pid, std::string *what) const {
+std::string scheduler::snapshot_refusal(int pid, std::string *what, bool by_verb) const {
   const auto refuse = [&](const char *name, const std::string &why) {
     if (what)
       *what = name;
@@ -2150,7 +2188,7 @@ std::string scheduler::snapshot_refusal(int pid, std::string *what) const {
     return refuse("lock wait", "waits for a lock");
   if (detail::lock_home::holds_locks(*p))
     return refuse("holder", "holds locks: " + detail::lock_home::describe_holds(*p));
-  if (std::string why = channel_move_refusal(pid); !why.empty()) { // "pid 12 is a sender ..."
+  if (std::string why = channel_move_refusal(pid, by_verb); !why.empty()) { // "pid 12 is a ..."
     if (what)
       *what = "channel flow";
     return "snapshot: " + why;

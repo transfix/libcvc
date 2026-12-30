@@ -5,8 +5,11 @@
 // outermost document's told from the rest, an end that doesn't wait for the consumer for ever,
 // and a real console on Windows.
 
+#include "os_pipe.h"
+
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -18,8 +21,10 @@
 #include <cvc/state/state_exec/stdio_edge.h>
 #include <cvc/state/state_exec/stdio_pump.h>
 #include <deque>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -41,84 +46,8 @@
 namespace {
 
 using namespace cvc::state_exec;
+using namespace cvc_test; // os_pipe.h
 using namespace std::chrono_literals;
-
-// An OS pipe as two C library descriptors, closed at the end.
-struct os_pipe {
-  int r = -1, w = -1;
-  os_pipe() {
-    int fds[2] = {-1, -1};
-#if defined(_WIN32)
-    EXPECT_EQ(_pipe(fds, 1 << 16, _O_BINARY | _O_NOINHERIT), 0);
-#else
-    EXPECT_EQ(::pipe(fds), 0);
-#endif
-    r = fds[0];
-    w = fds[1];
-  }
-  ~os_pipe() {
-    close_r();
-    close_w();
-  }
-  static void close_fd(int &fd) {
-    if (fd >= 0) {
-#if defined(_WIN32)
-      _close(fd);
-#else
-      ::close(fd);
-#endif
-    }
-    fd = -1;
-  }
-  void close_r() { close_fd(r); }
-  void close_w() { close_fd(w); }
-};
-
-// Write all of `s`; false when the pipe's reader went away first. SIGPIPE is held in this
-// thread's mask, so a test whose reader leaves fails instead of dying; on macOS and NetBSD, whose
-// pipe write's SIGPIPE can go to another thread, the pipe raises none (as the edge's own).
-bool put(int fd, const std::string &s) {
-#if defined(F_SETNOSIGPIPE)
-  (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
-#endif
-#if !defined(_WIN32)
-  sigset_t pipe_set;
-  sigemptyset(&pipe_set);
-  sigaddset(&pipe_set, SIGPIPE);
-  pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr);
-#endif
-  std::size_t at = 0;
-  while (at < s.size()) {
-#if defined(_WIN32)
-    const int n = _write(fd, s.data() + at, static_cast<unsigned>(s.size() - at));
-#else
-    const auto n = ::write(fd, s.data() + at, s.size() - at);
-#endif
-    if (n <= 0)
-      return false;
-    at += static_cast<std::size_t>(n);
-  }
-  return true;
-}
-
-// A thread writing `data` into a pipe, then closing its write end. At the end of its scope it
-// closes the read end (a writer the test's reader never drained ends) and joins.
-struct pipe_feeder {
-  os_pipe &p;
-  std::atomic<bool> wrote{false};
-  std::thread t;
-  pipe_feeder(os_pipe &pipe, std::string data)
-      : p(pipe), t([this, d = std::move(data)] {
-          put(p.w, d);
-          wrote = true;
-          p.close_w();
-        }) {}
-  ~pipe_feeder() {
-    p.close_r();
-    if (t.joinable())
-      t.join();
-  }
-};
 
 // The sanitizer jobs set CVC_LOCKS_SANITIZER=1; their builds run several times slower.
 bool under_sanitizer() {
@@ -136,50 +65,6 @@ bool put_slowly(int fd, const std::string &s, std::size_t chunk, std::chrono::mi
   return true;
 }
 
-// Everything until EOF, read `chunk` bytes at a time with `pause` after each: a slow consumer.
-std::string slurp_slowly(int fd, std::size_t chunk, std::chrono::milliseconds pause) {
-  std::string out;
-  std::vector<char> buf(chunk);
-  for (;;) {
-#if defined(_WIN32)
-    const int n = _read(fd, buf.data(), static_cast<unsigned>(buf.size()));
-#else
-    const auto n = ::read(fd, buf.data(), buf.size());
-#endif
-    if (n <= 0)
-      return out;
-    out.append(buf.data(), static_cast<std::size_t>(n));
-    std::this_thread::sleep_for(pause);
-  }
-}
-
-// Everything until EOF.
-std::string slurp(int fd) {
-  std::string out;
-  char buf[4096];
-  for (;;) {
-#if defined(_WIN32)
-    const int n = _read(fd, buf, sizeof buf);
-#else
-    const auto n = ::read(fd, buf, sizeof buf);
-#endif
-    if (n <= 0)
-      return out;
-    out.append(buf, static_cast<std::size_t>(n));
-  }
-}
-
-// Wait for `done`, up to `limit` (a generous bound for slow CI lanes, never a fixed sleep).
-template <class F> bool eventually(F done, std::chrono::milliseconds limit = 30000ms) {
-  const auto until = std::chrono::steady_clock::now() + limit;
-  while (!done()) {
-    if (std::chrono::steady_clock::now() > until)
-      return false;
-    std::this_thread::sleep_for(2ms);
-  }
-  return true;
-}
-
 std::vector<std::string> read_all_input(stdio_edge &edge) {
   std::vector<std::string> got;
   EXPECT_TRUE(eventually([&] {
@@ -189,17 +74,6 @@ std::vector<std::string> read_all_input(stdio_edge &edge) {
     return edge.input_ended();
   }));
   return got;
-}
-
-stdio_edge_options pipes(int in, int out, int err) {
-  stdio_edge_options o;
-  o.in_fd = in;
-  o.out_fd = out;
-  o.err_fd = err;
-  o.out_terminal = false;
-  o.err_terminal = false;
-  o.in_console = false;
-  return o;
 }
 
 std::string joined(const std::vector<std::string> &v) {
@@ -786,6 +660,18 @@ protected:
   std::size_t in_chunk = 4096;
   stdio_run_stats stats;
   bool fed_all = false; // the feeder wrote all of its input before the pipe's reader left
+  // How long stdin stays open and empty before the feeder writes the input and its end; a run
+  // that ends first gets neither.
+  std::chrono::milliseconds in_delay{0};
+  // run_with_stdio's may_end: cvc exec's rule (end once no process left waits on the edge,
+  // stdio_pump::waits_on_edge), or `may_end` when it is set. may_end_asked counts the asks.
+  bool end_when_stuck = false;
+  std::function<bool()> may_end;
+  int may_end_asked = 0;
+  // A run that should end and doesn't: after this long (0: never) the processes still waiting
+  // are killed, so the test fails, and says so (watchdog_fired), instead of hanging.
+  std::chrono::milliseconds watchdog{0};
+  bool watchdog_fired = false;
 
   void SetUp() override {
     sched.set_watch_root(&cvc::state::instance(app));
@@ -799,6 +685,7 @@ protected:
   }
 
   struct result {
+    int pid = 0;
     std::string out, err;
     std::optional<process_info> info;
     std::optional<value_t> value;
@@ -817,11 +704,37 @@ protected:
       o.err_terminal = false;
     o.in_console = false;
     result r;
+    std::mutex m;
+    std::condition_variable cv;
+    bool run_over = false;
     std::thread feeder([&] {
+      if (in_delay.count() > 0) {
+        std::unique_lock<std::mutex> lk(m);
+        if (cv.wait_for(lk, in_delay, [&] { return run_over; })) {
+          in.close_w();
+          return;
+        }
+      }
       fed_all =
           in_pause.count() > 0 ? put_slowly(in.w, input, in_chunk, in_pause) : put(in.w, input);
       in.close_w();
     });
+    std::thread dog;
+    if (watchdog.count() > 0)
+      dog = std::thread([&] {
+        std::unique_lock<std::mutex> lk(m);
+        if (cv.wait_for(lk, watchdog, [&] { return run_over; }))
+          return;
+        watchdog_fired = true;
+        control_cmd c;
+        c.what = control_cmd::kind::query;
+        c.query = [](scheduler_base &s) {
+          for (const process_info &p : s.list_processes())
+            if (p.status == process_status::waiting)
+              s.kill(p.pid);
+        };
+        sched.post_control(0, std::move(c));
+      });
     std::thread out_reader, err_reader;
     if (read_out)
       out_reader = std::thread([&] {
@@ -835,10 +748,32 @@ protected:
       opts.env = env;
       opts.stdio = pump.binding();
       const int pid = sched.execute(script, opts);
-      run_with_stdio(sched, pump, edge, &stats);
+      std::function<bool()> end_rule;
+      if (end_when_stuck)
+        end_rule = [&] {
+          ++may_end_asked;
+          for (const process_info &p : sched.list_processes())
+            if (pump.waits_on_edge(p))
+              return false;
+          return true;
+        };
+      else if (may_end)
+        end_rule = [&] {
+          ++may_end_asked;
+          return may_end();
+        };
+      run_with_stdio(sched, pump, edge, &stats, end_rule);
+      {
+        std::lock_guard<std::mutex> lk(m);
+        run_over = true;
+      }
+      cv.notify_all();
+      r.pid = pid;
       r.info = sched.get_process_info(pid);
       r.value = sched.get_result(pid);
     }
+    if (dog.joinable())
+      dog.join();
     out.close_w();
     err.close_w();
     in.close_r(); // input the run never read: its writer ends
@@ -1060,12 +995,20 @@ protected:
     opts.env = s.env;
     opts.root_path = s.ictx.root_path;
     opts.stdio = s.pump->binding();
-    const int pid = sched.execute(script, opts);
+    last = sched.execute(script, opts);
+    turn();
+    EXPECT_EQ(sched.get_exit_error(last).value_or(""), "");
+  }
+  int last = -1; // run()'s process
+  void turn() {
     if constexpr (std::is_same_v<S, scheduler>)
       sched.run(1000000, 5.0);
     else
       sched.sync_run(1000000, 5.0);
-    EXPECT_EQ(sched.get_exit_error(pid).value_or(""), "");
+  }
+  bool ended() {
+    const std::optional<process_info> i = sched.get_process_info(last);
+    return !i || is_finished(i->status);
   }
 
   stdio_edge_options raw_terminal() const {
@@ -1214,6 +1157,89 @@ TYPED_TEST(StdioDriver, ASinkWithNoRoomParksTheProgramAndAGoneOneEndsIt) {
   EXPECT_FALSE(own.output_waits());
 }
 
+// IO-3: a host that gives its programs another driver over the same edge (a document loaded
+// again) takes back the input no program has read, and the next one feeds it first, in order.
+TYPED_TEST(StdioDriver, UnreadInputGoesToTheNextDriver) {
+  const auto doc = this->at("doc");
+  put(this->in.w, "one\ntwo\nthree\n");
+  this->in.close_w();
+  stdio_edge edge(pipes(this->in.r, this->out.w, this->out.w));
+  std::deque<value_t> unread;
+  {
+    stdio_driver first(this->sched, *doc->pump, stdio_edge_sink(edge), &edge);
+    this->run(*doc, "(print (read-line))");
+    ASSERT_TRUE(eventually([&] {
+      first.pass();
+      this->turn();
+      return this->ended();
+    }));
+    ASSERT_TRUE(eventually([&] {
+      first.pass();
+      return this->sched.pending_message_count(doc->pump->key(stdio_name::in)) >= 2;
+    }));
+    unread = first.take_unread();
+    EXPECT_EQ(this->sched.pending_message_count(doc->pump->key(stdio_name::in)), 0u);
+  }
+  std::string left;
+  for (const value_t &m : unread)
+    left += stdio_payload(m);
+  EXPECT_EQ(left, "two\nthree\n");
+  const auto next = this->at("next");
+  stdio_driver second(this->sched, *next->pump, stdio_edge_sink(edge), &edge);
+  second.put_unread(std::move(unread));
+  this->run(*next, "(begin (print (read-line)) (print (read-line)))");
+  ASSERT_TRUE(eventually([&] {
+    second.pass();
+    this->turn();
+    return this->ended();
+  }));
+  while (second.pass()) {
+  }
+  EXPECT_TRUE(edge.finish(10s));
+  this->out.close_w();
+  EXPECT_EQ(slurp(this->out.r), "\"one\n\"\n\"two\n\"\n\"three\n\"\n");
+}
+
+// IO-3: init:'s run. Its output goes out as it runs, however much, inside its step and time
+// bounds; the time a full sink makes it wait is not counted; and the bounds still hold.
+using InitRun = StdioDriver<scheduler>;
+TEST_F(InitRun, OutputGoesOutAsItRunsAndTheBoundsHold) {
+  const auto doc = at("doc");
+  stdio_pump pump(sched, stdio_pump::keys_t{std::string(), "doc.#out", "doc.#err"});
+  std::string got;
+  int full = 0;
+  stdio_sink sink;
+  sink.room = [&](stdio_name n) { // stdout takes something one time in three
+    return n == stdio_name::err || ++full % 3 == 0 ? std::size_t{8192} : std::size_t{0};
+  };
+  sink.write = [&](stdio_name, const value_t &m) { got += stdio_payload(m); };
+  stdio_driver io(sched, pump, sink);
+  execute_options opts;
+  opts.env = doc->env;
+  opts.root_path = doc->ictx.root_path;
+  opts.stdio = pump.binding();
+  const int pid = sched.execute(
+      std::string("(begin (set i 0) (while (< i 20000) (begin (print i) (set i (+ i 1)))) "
+                  "(read-line))"),
+      opts);
+  run_bounded_with_stdio(sched, io, 10'000'000, 60.0);
+  std::string expect;
+  for (int i = 0; i < 20000; ++i)
+    expect += std::to_string(i) + "\n";
+  EXPECT_TRUE(got == expect) << got.size() << " bytes";
+  const std::optional<process_info> info = sched.get_process_info(pid);
+  EXPECT_TRUE(info && info->status == process_status::terminated) << "read-line waited in init:";
+
+  sched.execute(std::string("(while #t (print 1))"), opts);
+  const std::uint64_t steps = run_bounded_with_stdio(sched, io, 50'000, 60.0);
+  EXPECT_GE(steps, 50'000u);
+  EXPECT_LT(steps, 100'000u);
+  sched.execute(std::string("(sleep 30)"), opts);
+  const auto from = std::chrono::steady_clock::now();
+  run_bounded_with_stdio(sched, io, 10'000'000, 0.3);
+  EXPECT_LT(std::chrono::steady_clock::now() - from, 20s);
+}
+
 TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {
   const auto t0 = std::chrono::steady_clock::now();
   const result r = run(R"S((begin (sleep 0.2) (print "woke") 1))S", "");
@@ -1223,6 +1249,196 @@ TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {
   // The loop's waits end at the sleeper's deadline, not 50 ms past it.
   EXPECT_LT(took, under_sanitizer() ? 1000ms : 245ms);
   EXPECT_EQ(stats.stalls, 0u);
+}
+
+// --- may_end: a host's rule for ending a run once nothing can wake what is left (cvc exec) ---
+
+// A process_info waiting on `on`, as list_processes gives one.
+process_info waiting_info(const std::string &on) {
+  process_info p{};
+  p.status = process_status::waiting;
+  p.waiting_on = on;
+  return p;
+}
+
+std::chrono::milliseconds watchdog_bound() { return under_sanitizer() ? 30000ms : 5000ms; }
+
+TEST_F(RunWithStdio, WaitsOnEdgeIsAStdinReaderOrASenderParkedOnStdoutOrStderr) {
+  stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+  EXPECT_TRUE(pump.waits_on_edge(waiting_info("msg stdin")));
+  EXPECT_TRUE(pump.waits_on_edge(waiting_info("send stdout")));
+  EXPECT_TRUE(pump.waits_on_edge(waiting_info("send stderr")));
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("send stdin"))) << "only a program fills stdin";
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("msg stdout"))) << "nothing sends to it for one";
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("msg stdinx")));
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("msg nobody")));
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("sleep")));
+  EXPECT_FALSE(pump.waits_on_edge(waiting_info("lock /a")));
+  process_info done = waiting_info("msg stdin");
+  done.status = process_status::terminated;
+  EXPECT_FALSE(pump.waits_on_edge(done)) << "a process that isn't waiting waits on nothing";
+
+  // What the scheduler says of real waits: a read-line, a print parked on a full stdout, and a
+  // receive on a channel of its own.
+  execute_options opts;
+  opts.env = env;
+  opts.stdio = pump.binding();
+  const int reader = sched.execute(std::string("(set l (read-line))"), opts);
+  const int printer = sched.execute(std::string(R"S((begin
+    (set line "p")
+    (set k 0)
+    (while (< k 12) (begin (set line (str-concat line line)) (set k (+ k 1))))
+    (while #t (msg-send "stdout" line))))S"),
+                                    opts);
+  const int other = sched.execute(std::string(R"S((set m (msg-recv "nobody")))S"), opts);
+  sched.run_steps(200000, std::nullopt);
+  const auto on = [&](int pid) {
+    const std::optional<process_info> i = sched.get_process_info(pid);
+    return i && i->waiting_on ? *i->waiting_on : std::string("(not waiting)");
+  };
+  const auto waits = [&](int pid) {
+    const std::optional<process_info> i = sched.get_process_info(pid);
+    return i && pump.waits_on_edge(*i);
+  };
+  EXPECT_TRUE(waits(reader)) << on(reader);
+  EXPECT_TRUE(waits(printer)) << on(printer);
+  EXPECT_FALSE(waits(other)) << on(other);
+}
+
+TEST_F(RunWithStdio, MayEndEndsTheRunAndWhatWasPrintedIsWritten) {
+  // About 200 KiB of stdout to a slow consumer, then a wait nothing ends: the run ends when
+  // may_end says so, the waiter still waiting, and every byte printed before is written.
+  out_pause = 5ms;
+  watchdog = watchdog_bound();
+  may_end = [this] {
+    for (const process_info &p : sched.list_processes())
+      if (p.status == process_status::waiting && p.waiting_on != "msg nobody")
+        return false;
+    return true;
+  };
+  const result r = run(R"S((begin
+    (set line "z")
+    (set k 0)
+    (while (< k 12) (begin (set line (str-concat line line)) (set k (+ k 1))))
+    (set line (str-concat line "\n"))
+    (set i 0)
+    (while (< i 50) (begin (msg-send "stdout" line) (set i (+ i 1))))
+    (msg-recv "nobody")))S",
+                       "");
+  EXPECT_FALSE(watchdog_fired) << "may_end's true did not end the run";
+  ASSERT_TRUE(r.info);
+  EXPECT_EQ(r.info->status, process_status::waiting);
+  EXPECT_EQ(r.info->waiting_on.value_or(""), "msg nobody");
+  EXPECT_EQ(r.out.size(), 50u * 4097u) << "what was printed before the end was not all written";
+  EXPECT_GT(may_end_asked, 0);
+}
+
+TEST_F(RunWithStdio, MayEndIsNotAskedWhileASleeperIsLeft) {
+  // A child that sleeps, then sends, and a script waiting for it with no time limit: a may_end
+  // that always says yes doesn't end the run before the sleeper wakes (cvc exec's
+  // ExecWaitsForASleepingSender, on the edge).
+  watchdog = watchdog_bound();
+  may_end = [] { return true; };
+  const result r = run(R"S((begin
+    (spawn "(begin (sleep 0.2) (msg-send \"r\" \"late\"))")
+    (get-attr (msg-recv "r") "payload")))S",
+                       "");
+  EXPECT_FALSE(watchdog_fired);
+  ASSERT_TRUE(r.value) << (r.info && r.info->waiting_on ? *r.info->waiting_on : "");
+  EXPECT_EQ(to_string(*r.value), "\"late\"");
+}
+
+TEST_F(RunWithStdio, WithoutMayEndAWaiterNothingWakesKeepsTheRun) {
+  // Empty, the loop is as it was: the run lasts until the waiter ends (here the watchdog's kill).
+  watchdog = 300ms;
+  const auto t0 = std::chrono::steady_clock::now();
+  const result r = run(R"S((set m (msg-recv "nobody")))S", "");
+  EXPECT_GE(std::chrono::steady_clock::now() - t0, 300ms);
+  EXPECT_TRUE(watchdog_fired);
+  ASSERT_TRUE(r.info);
+  EXPECT_EQ(r.info->status, process_status::killed) << r.info->exit_error.value_or("");
+  EXPECT_EQ(may_end_asked, 0);
+}
+
+TEST_F(RunWithStdio, ARawMsgRecvOnStdinStartsTheReaderAndWaitsForItsInput) {
+  // No read-line: a msg-recv on "stdin" uses stdin too, so the reader starts, and its wait is the
+  // edge's, so cvc exec's rule doesn't end the run before the input comes.
+  end_when_stuck = true;
+  watchdog = watchdog_bound();
+  in_delay = 200ms;
+  const result r = run(R"S((get-attr (msg-recv "stdin") "payload"))S", "hello\n");
+  EXPECT_FALSE(watchdog_fired);
+  ASSERT_TRUE(r.value) << (r.info && r.info->waiting_on ? *r.info->waiting_on : "");
+  EXPECT_EQ(to_string(*r.value), "\"hello\n\"");
+  EXPECT_GT(may_end_asked, 0) << "the run never waited with only the stdin reader left";
+}
+
+TEST_F(RunWithStdio, AStdinReaderKeepsTheRunUntilTheInputEndsThenAStuckChildEndsIt) {
+  // A child waits on a channel nothing sends to, and the script reads stdin to its end: the run
+  // goes on while input can still come, and ends once it has ended, the child still waiting.
+  end_when_stuck = true;
+  watchdog = watchdog_bound();
+  in_delay = 300ms;
+  const auto t0 = std::chrono::steady_clock::now();
+  const result r = run(R"S((begin
+    (spawn "(set m (msg-recv \"nobody\"))")
+    (set n 0)
+    (while (read-line) (set n (+ n 1)))
+    n))S",
+                       "a\nb\n");
+  const auto took = std::chrono::steady_clock::now() - t0;
+  EXPECT_FALSE(watchdog_fired) << "the run went on with only the stuck child left";
+  ASSERT_TRUE(r.value) << (r.info && r.info->waiting_on ? *r.info->waiting_on : "");
+  EXPECT_EQ(to_string(*r.value), "2");
+  EXPECT_GE(took, 300ms) << "the run ended before the input did";
+  int stuck = 0;
+  for (const process_info &p : sched.list_processes())
+    if (p.pid != r.pid && p.status == process_status::waiting &&
+        p.waiting_on.value_or("") == "msg nobody")
+      ++stuck;
+  EXPECT_EQ(stuck, 1);
+}
+
+TEST_F(RunWithStdio, AStdinReboundToAChannelNobodySendsToIsStuck) {
+  // A child whose stdin is a channel of its own waits on that, not on the edge: the run ends with
+  // it waiting, while the edge's stdin is still open.
+  end_when_stuck = true;
+  watchdog = watchdog_bound();
+  in_delay = watchdog_bound() + 1000ms;
+  const result r =
+      run(R"S((spawn-opts (dict "stdio" (dict "stdin" "own")) "(set l (read-line))"))S",
+          "never read\n");
+  EXPECT_FALSE(watchdog_fired) << "the child's wait on its own stdin kept the run";
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  const std::optional<process_info> kid =
+      sched.get_process_info(static_cast<int>(std::get<int64_t>(r.value->v)));
+  ASSERT_TRUE(kid);
+  EXPECT_EQ(kid->status, process_status::waiting);
+  const std::string on = kid->waiting_on.value_or("");
+  EXPECT_EQ(on.rfind("msg ", 0), 0u) << on;
+  EXPECT_NE(on, "msg stdin");
+}
+
+TEST_F(RunWithStdio, ASenderParkedOnAFullStdoutIsNeverStuck) {
+  // A slow consumer: the script parks on the full stdout again and again, with nothing else to
+  // wake it. cvc exec's rule waits for the writer's room each time.
+  out_pause = 10ms;
+  end_when_stuck = true;
+  watchdog = under_sanitizer() ? 60000ms : 20000ms;
+  const result r = run(R"S((begin
+    (set line "w")
+    (set k 0)
+    (while (< k 12) (begin (set line (str-concat line line)) (set k (+ k 1))))
+    (set line (str-concat line "\n"))
+    (set i 0)
+    (while (< i 100) (begin (msg-send "stdout" line) (set i (+ i 1))))
+    "done"))S",
+                       "");
+  EXPECT_FALSE(watchdog_fired);
+  ASSERT_TRUE(r.value) << (r.info && r.info->waiting_on ? *r.info->waiting_on : "");
+  EXPECT_EQ(to_string(*r.value), "\"done\"");
+  EXPECT_EQ(r.out.size(), 100u * 4097u);
+  EXPECT_GT(may_end_asked, 0) << "the run never waited with only the parked sender left";
 }
 
 } // namespace

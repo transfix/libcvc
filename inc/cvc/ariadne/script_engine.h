@@ -431,6 +431,8 @@ public:
   void drop_hooks();
   // The end of a drain: the frame and watch hooks' deliveries.
   void frame();
+  // Whether a hook of its runs with every frame (an on_frame one).
+  bool runs_each_frame() const;
   // The kinds of event its hooks take (Runtime::tap_key | tap_pointer | tap_signal), and one of
   // them coming: "key", "pointer" or "signal" (Runtime::set_event_tap).
   unsigned event_kinds() const;

@@ -22,8 +22,9 @@ waits for Joe. IO-2's core is built too: the binding
 scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exec/stdio_pump.h);
 [ARIADNE.md](../ARIADNE.md) §8.5). Its open questions took the recommended defaults
 (`stdio-defaults-2026-12-25`), which Joe may still change. The `cvc exec` and pycvc edges are
-IO-2b and IO-2c; until IO-3, a document's own processes have no binding, so 5.1's first bullet
-waits for it. The prior-art survey is
+IO-2b and IO-2c. IO-3 gives a document's own processes their binding, 5.1's first bullet: IO-3a is
+the edge's part, IO-3b `ari run --headless` and the full-screen rule ([ARIADNE.md](../ARIADNE.md)
+§9.9), IO-3c the other hosts. The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -621,6 +622,14 @@ Only the outermost document's (or `cvc exec`'s script's) three channels touch OS
   SH17a's logger does.
 - **The edge is the only reader of `stdout` at the top.** A program that wants to capture its own
   output rebinds a process or a mount. It doesn't race the edge.
+- **Built in IO-3b** ([ARIADNE.md](../ARIADNE.md) §9.9): `--headless` is a flag of `ari run`, not a
+  command. The runtime binds each scope's programs as they start and empties the scope's channels
+  into the host's sink at the drain (`Runtime::set_stdio`), so the two full-screen hosts and the
+  headless one differ only in the sink. `print`'s capture (`PrintQueue`, `take_print_lines`) is
+  gone: a flood waits for the drain rather than losing its oldest lines.
+- **Mounted modules until IO-4** are drained by the same edge, labelled with the mount and escaped:
+  to the log under a UI, to fds 1 and 2 under `--headless`. IO-4's `stdio:` replaces that default.
+- **`on_stdin:`** is not built. A spawned `(read-line)` loop does the same.
 
 ### 5.5 Components and sub-apps
 
@@ -1812,8 +1821,6 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
   half).
 - Whether MC.9's "moved to" forwarding covers channel keys homed in another host (6.2).
 - Which terminals the users run, for F1's reach (OSC 52 is off by default in some).
-- Whether `ari run --headless` should be its own command (`ari exec`?) or a flag. That is IO-3's
-  call, and small.
 - Whether `wait` should be the default for `stdout` of sandboxed applications too, or `drop` as
   for `stderr`. The recommendation is `wait` with the action caps as the backstop (S6). A
   sandboxed application whose shell-side reader is slow would then slow down, rather than lose

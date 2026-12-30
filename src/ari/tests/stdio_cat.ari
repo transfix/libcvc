@@ -1,0 +1,11 @@
+# cat, for ari run --headless (src/ari/tests/stdio_pipeline.cmake, ari_stdio_test.cpp): each message
+# of its stdin to its stdout, unchanged, until the input ends.
+meta: { name: stdio_cat, min_libcvc: "4.0.24" }
+on_tick: |
+  (begin
+    (set m (read-line))
+    (while (not (is-null m))
+      (begin (msg-send "stdout" m) (set m (read-line))))
+    (quit))
+root:
+  - text: cat

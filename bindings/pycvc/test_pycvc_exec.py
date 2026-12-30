@@ -466,6 +466,29 @@ def test_is02_spawned_child_calls_registered_function():
     assert ex.run('(state-get "is02")') == "child"
 
 
+def test_a_program_moves_its_child_with_snapshot_and_restore():
+    # A program moves its own child with (snapshot pid #t) and (restore s), and its stdio binding
+    # is never what refuses it. Once run() binds each program to a stdio edge of its own (IO-2c),
+    # the child is bound too, to its host's edge keys alone, which the snapshot verb takes: restore
+    # gives it the restorer's binding. The program prints first, so the stdout key has its policy
+    # by then. A plain Exec's children share its natives with their parent today (its spawn
+    # context gives every child the one environment), and the isolation walk refuses that as
+    # "shared"; once each child gets its own, the move goes through and the sum comes back.
+    app = pycvc.make_app()
+    ex = pycvc.Exec(app)
+    out = ex.run(
+        '(begin (print "moving a child") '
+        '(set c (spawn-isolated "(begin (set n 0) (set i 0) '
+        "(while (< i 300) (begin (set i (+ i 1)) (set n (+ n i)))) "
+        '(msg-send \\"sums\\" (str n)))")) '
+        "(sleep 0) "
+        "(try (begin (set moved (restore (snapshot c #t))) "
+        '(get-attr (msg-recv "sums") "payload")) '
+        '(catch (RuntimeError e) (get-attr e "reason"))))'
+    )
+    assert out in ("45150", "shared"), out
+
+
 # ── ExecPool (S1-Q5): what test_pycvc_exec_pool.py's AR-4 and IS-2 leave out ──
 
 

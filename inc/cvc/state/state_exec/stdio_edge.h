@@ -273,6 +273,12 @@ public:
   /// Whether stdin has ended: its input was all fed and it is closed, or a program closed it, or
   /// there is none.
   bool stdin_closed() const noexcept { return in_closed_; }
+  /// Take back the stdin no program has read: what waits on its channel, then what was held for
+  /// it. For a host about to release the channel, or to give stdin another one (put_unread on the
+  /// next driver over the same edge).
+  std::deque<value_t> take_unread();
+  /// Feed these before anything the edge reads. Before the first pass().
+  void put_unread(std::deque<value_t> messages);
 
 private:
   bool close_gone(stdio_name n, int i);
@@ -285,6 +291,13 @@ private:
   bool in_closed_ = false;
   bool out_closed_[2] = {false, false};
 };
+
+/// Run `sched` as scheduler::run does, with `io` passed between slices, so that what its programs
+/// print goes out as they run, however much: until nothing can run, or `max_steps` steps, or
+/// `max_seconds` of the run's own time (a time_budget). While a sink is full it waits here, which
+/// is not the programs' time. The steps taken.
+std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &io, std::uint64_t max_steps,
+                                     double max_seconds);
 
 /// What run_with_stdio did (tests and a host's diagnostics).
 struct stdio_run_stats {
@@ -310,8 +323,18 @@ struct stdio_run_stats {
 /// scheduler until a post (the edge's wake posts one, as other threads' commands do), the next
 /// sleeper's deadline, or 50 ms. A program that closes stdin stops the reader. The process steps
 /// taken; `stats`, when given, gets what the loop did.
+///
+/// `may_end`, when given, is asked each time the loop would wait with no deadline to wait for:
+/// the pump's pass and the slice moved nothing, no wake is posted, and no sleeper or timed wait
+/// is left (next_deadline()). So only processes waiting with no time limit are left, on messages
+/// or locks, and only the edge or another thread's post can wake one. True ends the run there,
+/// with those processes still waiting: stdout and stderr are drained and written as at any end.
+/// A host passes it to end a run once nothing can wake what is left (cvc exec's rule:
+/// stdio_pump::waits_on_edge says which waits the edge still ends). Empty, nothing changes: the
+/// run lasts until every process has ended, and `stats` count as without it.
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
-                             stdio_run_stats *stats = nullptr);
+                             stdio_run_stats *stats = nullptr,
+                             const std::function<bool()> &may_end = nullptr);
 
 } // namespace cvc::state_exec
 

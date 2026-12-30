@@ -2470,14 +2470,11 @@ TEST(AriadneReadLane, HasNoStdioVerbs) {
       EXPECT_STRNE(have, name);
 }
 
-// The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
-// more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
-// with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
-// a slow (Debug) build slices the loop across frames, and a drain with a listener at each would
-// take the lines a few hundred at a time.
-TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
+// IO-3: a program that prints more than its stdout holds is parked until the drain takes it, so a
+// listener hears every line of a flood, in order, and nothing is dropped.
+TEST(AriadneLivePrints, AFloodParksThePrinterAndLosesNothing) {
   REQUIRE_YAML();
-  const std::size_t extra = 5, total = Runtime::kPrintLines + extra;
+  const std::size_t total = 20000; // some 110 KB: more than the 64 KiB a stdout holds
   const fs::path doc = write(test_dir("live_print_flood"), "f.ari",
                              "meta: {min_libcvc: 3.4.0}\n"
                              "on_tick: |\n"
@@ -2494,16 +2491,16 @@ TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
   art.set_backend(be);
   std::vector<std::string> heard, warned;
   art.set_warning_listener([&](const std::string &w) { warned.push_back(w); });
-  art.runtime().set_print_capture(true);
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
   art.load(doc.string());
   // `flooded`, not `done`: reading a key makes it, and the program's guard tests that it exists.
-  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }));
-  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }))
+      << heard.size() << " lines heard";
   art.drain();
-  ASSERT_EQ(heard.size(), Runtime::kPrintLines);
-  EXPECT_EQ(heard.front(), std::to_string(extra));
-  EXPECT_EQ(heard.back(), std::to_string(total - 1));
-  EXPECT_TRUE(any_has(warned, std::to_string(extra) + " print lines dropped")) << warned.size();
+  ASSERT_EQ(heard.size(), total);
+  for (std::size_t i = 0; i < total; ++i)
+    ASSERT_EQ(heard[i], std::to_string(i));
+  EXPECT_FALSE(any_has(warned, "dropped"));
   art.set_print_listener(nullptr);
   art.set_warning_listener(nullptr);
 }

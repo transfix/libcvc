@@ -291,10 +291,13 @@ public:
   channel_stats get_channel_stats(const std::string &key) const override;
 
   /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
-  /// "": it has a stdio binding (IO-2, IO-Q6 (b)), it is parked as a sender, or it waits on a key
-  /// with state, or a key under its chroot has state (any key, unchrooted). The coordinator's
-  /// migrate and snapshot(pid) refuse it.
-  std::string channel_move_refusal(int pid) const;
+  /// "": it has a stdio binding (IO-2's own working default, its Q6 (b): a snapshot carries
+  /// none), it is parked as a sender, or it waits on a key with state, or a key under its chroot
+  /// has state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
+  /// `by_verb`, for the snapshot verb, whose restore gives the process its restorer's binding: a
+  /// binding to its host's own edge keys alone is no refusal, and those keys' state is the
+  /// host's, not the process's. A slot rebound to another channel or to null still is.
+  std::string channel_move_refusal(int pid, bool by_verb = false) const;
 
   /// Total queued messages across all paths.
   std::size_t total_pending_messages() const;
@@ -468,16 +471,18 @@ public:
   /// for can't resume: the call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
-  /// a process with channel state the codec can't carry yet (channel_move_refusal).
-  bool snapshot(int pid, cvc::state &node) const;
+  /// a process with channel state the codec can't carry yet (channel_move_refusal, `by_verb` as
+  /// there: only the snapshot verb passes it).
+  bool snapshot(int pid, cvc::state &node, bool by_verb = false) const;
   /// Why process `pid` can't be snapshotted now, as async_scheduler::can_snapshot says for a
   /// family of one, or "" when it can: it is not here, or is being stepped; it has deep-data work
   /// in flight; it waits for a lock or holds one; it has channel state the codec can't carry yet
   /// (channel_move_refusal); or the isolation walk finds something it holds reached by another
   /// process here, or by a message waiting on a channel. `what`, when given, gets the refusal's
   /// name as to_string(move_refusal) gives it ("unknown", "current", "data work", "lock wait",
-  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps.
-  std::string snapshot_refusal(int pid, std::string *what = nullptr) const;
+  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps, with
+  /// `by_verb` (channel_move_refusal).
+  std::string snapshot_refusal(int pid, std::string *what = nullptr, bool by_verb = false) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
   /// the process ran with (execute_options::env) or null for none. Returns the new pid.

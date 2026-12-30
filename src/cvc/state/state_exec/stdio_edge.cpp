@@ -1177,8 +1177,46 @@ bool stdio_driver::pass() {
   return moved;
 }
 
+std::deque<value_t> stdio_driver::take_unread() {
+  std::deque<value_t> all;
+  if (!pump_.keys().in.empty())
+    while (std::optional<value_t> m = sched_.pop_pending_message(pump_.keys().in))
+      all.push_back(std::move(*m));
+  std::move(held_.begin(), held_.end(), std::back_inserter(all));
+  held_.clear();
+  return all;
+}
+
+void stdio_driver::put_unread(std::deque<value_t> messages) {
+  std::move(held_.begin(), held_.end(), std::back_inserter(messages));
+  held_ = std::move(messages);
+}
+
+std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &io, std::uint64_t max_steps,
+                                     double max_seconds) {
+  constexpr std::uint64_t kSliceSteps = 20000;
+  constexpr double kIdleWait = 0.05;
+  time_budget budget(max_seconds);
+  std::uint64_t taken = 0;
+  for (;;) {
+    io.pass();
+    while (io.output_waits()) { // a full sink: its consumer's time, not the programs'
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      io.pass();
+    }
+    if (taken >= max_steps || budget.remaining() <= 0.0 || !sched.has_runnable())
+      return taken;
+    budget.start();
+    std::uint64_t t = sched.run_steps(std::min(kSliceSteps, max_steps - taken), std::nullopt);
+    if (t == 0) // everything sleeps: wait for the first to wake, a moment at a time
+      t = sched.run_steps(max_steps - taken, std::min(kIdleWait, max_seconds));
+    budget.stop(std::max<std::uint64_t>(t, 1));
+    taken += t;
+  }
+}
+
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
-                             stdio_run_stats *stats) {
+                             stdio_run_stats *stats, const std::function<bool()> &may_end) {
   constexpr std::uint64_t kSliceSteps = 20000;
   constexpr double kIdleWait = 0.05;
   // The edge's threads wake this loop by posting a query that ends the run it is in (or the next
@@ -1230,11 +1268,17 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     // A wake since the pass looked (the slice may have taken its query) is work for the pump.
     if (t > 0 || moved || ws->posted.load())
       continue;
-    // Nothing moved: wait in the scheduler for a post (the edge's wake, a kernel's, a lock
-    // grant's), the next sleeper's deadline, or 50 ms, whichever is first. Only a process a post
-    // woke can run inside the wait and fill stdout there; the 50 ms bound its stall.
+    // Nothing moved, and no sleeper or timed wait has a deadline to come: only processes waiting
+    // with no time limit are left, which only the edge or another thread's post can wake. The
+    // host may end the run here (may_end), and stdout and stderr are drained below as at any end.
+    const auto next = sched.next_deadline();
+    if (!next && may_end && may_end())
+      break;
+    // Wait in the scheduler for a post (the edge's wake, a kernel's, a lock grant's), the next
+    // sleeper's deadline, or 50 ms, whichever is first. Only a process a post woke can run inside
+    // the wait and fill stdout there; the 50 ms bound its stall.
     double wait = kIdleWait;
-    if (const auto next = sched.next_deadline())
+    if (next)
       wait = std::clamp(
           std::chrono::duration<double>(*next - std::chrono::steady_clock::now()).count(), 0.0,
           kIdleWait);

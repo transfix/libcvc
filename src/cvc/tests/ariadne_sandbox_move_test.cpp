@@ -43,6 +43,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/document_stdio.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/principal.h>
@@ -700,6 +701,52 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   ASSERT_TRUE(s.pump_until([&] { return s.get("rpid") != rpid; }, 30000));
   EXPECT_EQ(std::atoll(s.get("rpid").c_str()) >> ca::kSandboxPidShift, s.process()->slot())
       << "restarted there, with a pid from its own range";
+}
+
+// ariadne-stdio IO-3: in a host that takes its documents' output, an application's programs are
+// bound to that host's ends, which no snapshot carries. It moves all the same, a resident that
+// prints with it: what it printed here is heard here, and the move leaves nothing of it behind.
+TEST_F(Move, AnApplicationWhoseOutputItsHostTakesStillMoves) {
+  Shell s(dir);
+  std::string heard;
+  s.art->set_stdio(ca::line_stdio(
+      [&](cvc::state_exec::stdio_name, const std::string &mount, std::string_view line) {
+        heard += "[" + mount + "] " + std::string(line) + "\n";
+      }));
+  s.load();
+  std::string printing = kTicking;
+  const std::string tick = "(begin (state-set \"ticks\"";
+  printing.replace(printing.find(tick), tick.size(), "(begin (print 7) (state-set \"ticks\"");
+  ASSERT_TRUE(s.open(printing.c_str())) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > 3; }));
+  EXPECT_EQ(heard.rfind("[includes.boxed] 7\n[includes.boxed] 7\n", 0), 0u) << heard;
+  const std::string rpid = s.get("rpid");
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const int ticks = std::atoi(s.get("ticks").c_str());
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > ticks + 3; }))
+      << "its resident ticks there";
+  EXPECT_EQ(s.get("rpid"), rpid);
+  EXPECT_FALSE(s.rt().stdio_waits());
+}
+
+// ... and when the move fails, its output still comes here.
+TEST_F(Move, AMoveThatFailsLeavesItsOutputHere) {
+  Shell s(dir, {}, {"--test-refuse-adopt"});
+  std::size_t heard = 0;
+  s.art->set_stdio(ca::line_stdio(
+      [&](cvc::state_exec::stdio_name, const std::string &, std::string_view) { ++heard; }));
+  s.load();
+  std::string printing = kTicking;
+  const std::string tick = "(begin (state-set \"ticks\"";
+  printing.replace(printing.find(tick), tick.size(), "(begin (print 7) (state-set \"ticks\"");
+  ASSERT_TRUE(s.open(printing.c_str())) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return heard > 3; }));
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+  const std::size_t before = heard;
+  EXPECT_TRUE(s.pump_until([&] { return heard > before + 3; }, 30000)) << "its prints went nowhere";
 }
 
 // SH17d-5 an application moved out paints its rasters there, as one started in its own process

@@ -42,6 +42,7 @@
 namespace cvc::state_exec {
 
 class scheduler_base;
+struct process_info;
 
 /// Design 6.4's policy for a key an edge owns: stdin and stdout `wait`, stderr `drop`, each
 /// 64 KiB of payload bytes.
@@ -84,6 +85,14 @@ public:
   /// on its key now. A first use through a copy of the binding (a child whose binding spawn-opts
   /// rebuilt) counts too: any first use declares 6.4's policy on the key.
   bool stdin_used() const;
+
+  /// Whether `p` waits for something this pump's edge brings, which always comes or ends the
+  /// wait: input on stdin (it receives on the stdin key, "msg <key>": a message, or the input's
+  /// end), or room on stdout or stderr (a sender parked on the full key, "send <key>": the
+  /// writer's room, or its consumer gone). A host that ends a run once nothing can wake what is
+  /// left (run_with_stdio's may_end, cvc exec's) counts only these as wakeable. A wait on any
+  /// other channel, a stdin a process rebound to a channel of its own included, is not one.
+  bool waits_on_edge(const process_info &p) const;
 
   /// Deliver held stdin messages (strings, bytes, or envelopes) from the front of `held` while
   /// stdin takes them: open, with room, or a receiver waiting. Stops at the first that does not
