@@ -14689,6 +14689,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
       canvas_caches,
       chart_frame};
   ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
