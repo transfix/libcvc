@@ -4506,7 +4506,9 @@ struct Runtime::Impl {
   // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
   // over last frame, for the main view's right-click menu.
   Widget main_canvas_w_;
-  const Widget *main_canvas_from_ = nullptr;
+  // The block's own it was made from, held: a closed application's widget, freed, could give a
+  // new one its address, and so its tooltip and handlers, were the key a bare pointer.
+  std::shared_ptr<const Widget> main_canvas_from_;
   MainWindow main_canvas_look_;
   CanvasEmitted main_canvas_got_;
   // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
@@ -14656,7 +14658,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
   const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
   const Widget *own = spec ? spec->canvas.get() : nullptr;
   const MainWindow &look = d.look;
-  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_.get() ||
       look.canvas_bind != main_canvas_look_.canvas_bind ||
       look.canvas_has_view != main_canvas_look_.canvas_has_view ||
       look.canvas_fit != main_canvas_look_.canvas_fit ||
@@ -14678,7 +14680,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     }
     o.fit = look.canvas_fit;
     o.y_up = look.canvas_y_up;
-    main_canvas_from_ = own;
+    main_canvas_from_ = spec ? spec->canvas : nullptr;
     main_canvas_look_ = look;
   }
   const std::array<float, 4> area = backend->main_window_area();
