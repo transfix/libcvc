@@ -3748,7 +3748,8 @@ struct Runtime::Impl {
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
   // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
-  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  // resolved for this frame: its colours read, its picture published. None: the text alone. For
+  // the main window's canvas (main_canvas_w_), which has no item, at the pointer (§8.4).
   void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
@@ -7389,9 +7390,17 @@ void Runtime::Impl::emit_node(const Widget &w) {
 // tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
 // loaded, and when it failed, there is no picture.
 void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  // §8.4 the main window's canvas is drawn behind the windows, not as an item: its tooltip goes at
+  // the pointer, which emit_canvas gives one only while main_canvas_event says is over it and over
+  // no window (in the application's scope, for one in front).
+  const bool at_pointer = &w == &main_canvas_w_;
   const TooltipSpec &sp = w.tooltip_spec;
   if (!sp.any()) {
-    if (!text.empty())
+    if (text.empty())
+      return;
+    if (at_pointer)
+      backend->set_main_window_tooltip(text.c_str(), nullptr);
+    else
       backend->set_tooltip(text.c_str());
     return;
   }
@@ -7405,7 +7414,8 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   colour(sp.color_src, o.color);
   colour(sp.background_src, o.background);
   colour(sp.border_src, o.border);
-  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) &&
+      (at_pointer || backend->item_shows_tooltip())) {
     const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
     const std::string name =
         sp.image_bind.empty()
@@ -7434,7 +7444,10 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   }
   if (text.empty() && o.image.empty())
     return;
-  backend->set_tooltip_styled(text.c_str(), o);
+  if (at_pointer)
+    backend->set_main_window_tooltip(text.c_str(), &o);
+  else
+    backend->set_tooltip_styled(text.c_str(), o);
 }
 
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
@@ -14682,6 +14695,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
       canvas_caches,
       chart_frame};
   ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {

@@ -92,6 +92,9 @@ public:
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
   // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
   void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, at the pointer: the canvas is on the background draw list,
+  // no item, so none has to be hovered.
+  void set_main_window_tooltip(const char *text, const cvc::ariadne::TooltipOptions *o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -424,6 +427,8 @@ protected:
   virtual unsigned int canvas_texture(const char *name, int &W, int &H);
 
 private:
+  // §10.2 a tooltip with its options, shown now (set_tooltip_styled once its item is hovered).
+  void show_styled_tooltip(const char *text, const cvc::ariadne::TooltipOptions &o);
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
   struct FileDialog;
   std::shared_ptr<FileDialog> m_fileDialog;

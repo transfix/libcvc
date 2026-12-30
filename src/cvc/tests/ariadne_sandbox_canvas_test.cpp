@@ -143,6 +143,15 @@ struct MainPlanBackend : PlanBackend {
     return c;
   }
   std::array<float, 4> main_window_area() const override { return {200.0f, 200.0f, 1.0f, 1.0f}; }
+  // §8.4 the tooltip the main canvas gave at the pointer, with its options.
+  std::string tip;
+  std::optional<ca::TooltipOptions> tip_options;
+  void set_main_window_tooltip(const char *text, const ca::TooltipOptions *o) override {
+    tip = text ? text : "";
+    tip_options.reset();
+    if (o)
+      tip_options = *o;
+  }
   void draw_main_window(const ca::MainWindowDraw &mw) override {
     if (!mw.canvas)
       return;
@@ -502,4 +511,43 @@ TEST_F(SandboxCanvas, ItsMainCanvasPicturesLoadStateReachesItsProcess) {
   EXPECT_EQ(how, "");
   EXPECT_TRUE(f.pump_until([&] { return val(f.app, f.sub + ".seen") == "failed"; }))
       << "its process read: " << val(f.app, f.sub + ".seen");
+}
+
+// §8.4 its main canvas's tooltip: as one in process, read here in its scope: its shape's tip, a
+// colour and a picture named by its own keys, which its program wrote in its process, reach the
+// shell's backend with the text, at the pointer.
+TEST_F(SandboxCanvas, ItsMainCanvasTooltipComesWithItsOptions) {
+  std::string doc = kDesk;
+  const std::size_t at = doc.find("(state-set \"ran\" 1)");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(at,
+             "(state-set \"desk.shapes.a.tip\" \"the floor\") (state-set \"tip_bg\" \"#204060\")\n"
+             "    (state-set \"tip_pic\" \"tip_photo\")\n    ");
+  const std::string pick = "    pick: desk.selected\n";
+  const std::size_t pk = doc.find(pick);
+  ASSERT_NE(pk, std::string::npos);
+  doc.insert(pk + pick.size(), "    tooltip:\n"
+                               "      text: \"{shape}: {tip}\"\n"
+                               "      padding: [12, 3]\n"
+                               "      background: { bind: tip_bg }\n"
+                               "      image: { bind: tip_pic }\n");
+  FrontDesk f;
+  ASSERT_EQ(f.open(dir, doc), "");
+  ASSERT_TRUE(f.art.runtime().sandbox_process(f.sub));
+  cvc::state::instance(f.app)("ui.shell.front").value("desk");
+  ASSERT_TRUE(f.pump_until([&] { return f.be.main_names.size() == 1; }))
+      << f.be.main_canvases << " main canvases drawn";
+  ca::InputEvent e;
+  e.kind = ca::InputEvent::Kind::MouseMove;
+  e.x = e.y = 40.0f; // (20, 20) in its units: inside a
+  f.art.runtime().post_input(e);
+  ASSERT_TRUE(f.pump_until([&] { return f.be.tip == "a: the floor" && f.be.tip_options; }))
+      << "the tooltip: " << f.be.tip;
+  const ca::TooltipOptions &o = *f.be.tip_options;
+  EXPECT_FLOAT_EQ(o.pad_x, 12.0f);
+  EXPECT_FLOAT_EQ(o.pad_y, 3.0f);
+  ASSERT_TRUE(o.background.set) << "its colour, read from its key";
+  EXPECT_NEAR(o.background.rgb[0], 0x20 / 255.0f, 1e-3);
+  EXPECT_NEAR(o.background.rgb[2], 0x60 / 255.0f, 1e-3);
+  EXPECT_EQ(o.image, "tip_photo") << "its picture, named by its key";
 }
