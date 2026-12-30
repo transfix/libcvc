@@ -11,6 +11,8 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_adapter.h>
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
@@ -44,14 +46,27 @@ root:
     processes: { own: true }
 )";
 
-// An application with a window, a second one it keeps closed, and a scene, whose window shows once
-// a host says it drew it (<scope>.ariadne.scene): here the test does.
+// A host that draws every application's scene, as far as the shell can tell: each one's scene window
+// shows once it has, some frames after the application opens.
+struct Scenes : ari::SceneAdapter {
+  void realize(const ari::Scene &, const std::string &, std::vector<std::string> *) override {}
+  bool draws_mounts() const override { return true; }
+  bool realize_mount(const std::string &, const ari::Scene &, const std::vector<ari::Scene> &,
+                     const std::string &, std::vector<std::string> *) override {
+    return true;
+  }
+  void sync_visibility(cvc::app &) override {}
+  void tick() override {}
+};
+
+// An application with a window, a second one it keeps closed, and a scene.
 std::string document(const std::string &name) {
   return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
 scene:
   nodes:
     - node: ball
-      type: sphere
+      type: geometry
+      source: { sphere: 0.5 }
 windows:
   - window: )" +
          name + R"(
@@ -86,7 +101,8 @@ struct Session {
   cvc_test::TempPath dir{"cvcgl_own_process_order"};
   cvc::app app;
   cvc::gl::ImGuiBackend be;
-  ari::AppRuntime art{app, "ui.shell"};
+  Scenes scenes;
+  ari::AppRuntime art{app, "ui.shell", &scenes};
   Session() {
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
@@ -133,7 +149,7 @@ struct Session {
     ImGui::NewFrame();
     art.runtime().render();
     ImGui::Render();
-    art.runtime().drain();
+    art.drain(); // realizes the scenes of the applications that opened
   }
   void frames(int n) {
     for (int i = 0; i < n; ++i)
@@ -149,7 +165,12 @@ struct Session {
     return pred();
   }
   bool opened(const std::string &as) {
-    return until([&] { return status(as) == "open"; });
+    const bool open = until([&] { return status(as) == "open" || status(as) == "refused"; }) &&
+                      status(as) == "open";
+    if (!open)
+      std::printf("     %s: %s %s\n", as.c_str(), status(as).c_str(),
+                  val("ui.shell.apps." + as + ".error").c_str());
+    return open;
   }
 };
 #endif
@@ -173,26 +194,21 @@ int main() {
   chk(s.opened("second"), "the second application opens");
   chk(s.status("first") == "starting", "while the first one's process is held");
   ImGuiWindow *const second = window_of("second");
-  chk(second && second->WasActive && !window_of("first"), "only the second's window is drawn");
-  chk(second && GImGui->NavWindow == second, "with the keyboard");
-  s.put("ui.shell.includes.second.ariadne.scene", "1");
-  s.frames(3);
   ImGuiWindow *const second_scene = window_of("second", "ariadne_scene");
-  chk(in_front(second_scene, second), "its scene's window opens in front of it");
+  chk(in_front(second_scene, second), "its window is drawn, and its scene's in front of it");
+  chk(!window_of("first") && !window_of("first", "ariadne_scene"), "and none of the first one's");
+  chk(second_scene && GImGui->NavWindow == second_scene, "the second has the keyboard");
 
   std::ofstream(s.dir / "go").put('1');
   chk(s.opened("first"), "the first application opens once its process answers");
   ImGuiWindow *const first = window_of("first");
   chk(in_front(second, first), "behind the second, which was asked for after it");
   chk(in_front(second_scene, first), "and behind its scene's window");
-  chk(GImGui->NavWindow == second_scene, "the keyboard stays where it was");
-  s.put("ui.shell.includes.first.ariadne.scene", "1");
-  s.frames(3);
   ImGuiWindow *const first_scene = window_of("first", "ariadne_scene");
   chk(in_front(second, first_scene) && in_front(second_scene, first_scene),
-      "its scene's window, some frames later, is behind them too");
+      "its scene's window, which comes later, is behind them too");
   chk(in_front(first_scene, first), "in front of its own");
-  chk(GImGui->NavWindow == second_scene, "and the keyboard stays");
+  chk(second_scene && GImGui->NavWindow == second_scene, "the keyboard stays where it was");
 
   // From now on its windows are as any other's.
   s.put("ui.shell.includes.first.tree.details.open", "1");
