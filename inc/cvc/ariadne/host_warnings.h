@@ -87,7 +87,8 @@ public:
   // ariadne-stdio design, IO-Q10), or any part of one: to the log file as
   // "<runtime>: print: <line>", a mounted module's as "<runtime>: print [<mount>]: <line>", and
   // eprint's with "stderr" for "print"; to stderr as it comes, where a warning goes there; else
-  // held, the newest kHeldPrints of both, for summarize() to print once the screen is gone.
+  // held, the newest kHeldPrints of both, for summarize() to print once the screen is gone. A
+  // browser page hears each line too (web_document.h: report_stdout, report_stderr).
   // Escaped everywhere (cvc::state_exec::each_stdio_line): the log is read on a terminal too.
   // A newline in it starts another labelled line, so it can't write a line without the label.
   static constexpr std::size_t kHeldPrints = 200;

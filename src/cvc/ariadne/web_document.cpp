@@ -62,6 +62,14 @@ EM_JS(void, ariadne_tell_page_warning, (const char *text), {
   if (typeof Module !== 'undefined' && typeof Module.ariadneWarning === 'function')
     Module.ariadneWarning(UTF8ToString(text));
 });
+EM_JS(void, ariadne_tell_page_stdout, (const char *line), {
+  if (typeof Module !== 'undefined' && typeof Module.ariadneStdout === 'function')
+    Module.ariadneStdout(UTF8ToString(line));
+});
+EM_JS(void, ariadne_tell_page_stderr, (const char *line), {
+  if (typeof Module !== 'undefined' && typeof Module.ariadneStderr === 'function')
+    Module.ariadneStderr(UTF8ToString(line));
+});
 EM_JS(void, ariadne_tell_page_exit, (int status), {
   if (typeof Module !== 'undefined' && typeof Module.ariadneExit === 'function')
     Module.ariadneExit(status);
@@ -156,6 +164,22 @@ void report_warning(const std::string &text) {
   ariadne_tell_page_warning(text.c_str());
 #else
   (void)text;
+#endif
+}
+
+void report_stdout(const std::string &line) {
+#ifdef __EMSCRIPTEN__
+  ariadne_tell_page_stdout(line.c_str());
+#else
+  (void)line;
+#endif
+}
+
+void report_stderr(const std::string &line) {
+#ifdef __EMSCRIPTEN__
+  ariadne_tell_page_stderr(line.c_str());
+#else
+  (void)line;
 #endif
 }
 

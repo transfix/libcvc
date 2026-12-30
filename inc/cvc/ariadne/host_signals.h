@@ -47,6 +47,8 @@ public:
   // The name of one signal a trap route recorded for this app since the last call ("SIGTERM",
   // ...), or "" when none did. Each is taken once.
   std::string take_trapped();
+  // Whether one waits to be taken.
+  bool trapped() const noexcept { return trapped_.load() != 0; }
 
 private:
   friend struct signal_handlers; // host_signals.cpp's handlers set these

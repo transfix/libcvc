@@ -6,21 +6,11 @@
 #include <ctime>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/web_document.h>
-#include <cvc/state/state_exec/builtins.h> // escape_controls
+#include <cvc/state/state_exec/builtins.h> // escape_controls, fd_is_terminal
 #include <cvc/state/state_exec/stdio_edge.h>
 #include <string_view>
 #include <thread>
 #include <utility>
-
-#ifdef _WIN32
-#include <io.h>
-#define ARIADNE_ISATTY _isatty
-#define ARIADNE_FILENO _fileno
-#else
-#include <unistd.h>
-#define ARIADNE_ISATTY isatty
-#define ARIADNE_FILENO fileno
-#endif
 
 namespace cvc {
 namespace ariadne {
@@ -56,8 +46,8 @@ LiveWarnings::LiveWarnings(std::string runtime, std::string log_path, Live live)
       error_ = "--log " + logPath_ + ": " + std::strerror(errno);
   }
   summary_ = live != Live::always; // its lines are all there, in order: nothing to count
-  toStderr_ = live == Live::always ||
-              (live == Live::not_a_terminal && !ARIADNE_ISATTY(ARIADNE_FILENO(stderr)));
+  toStderr_ =
+      live == Live::always || (live == Live::not_a_terminal && !cvc::state_exec::fd_is_terminal(2));
 }
 
 LiveWarnings::~LiveWarnings() {
@@ -137,6 +127,7 @@ void LiveWarnings::operator()(const std::string &warning) {
 
 void LiveWarnings::take(const char *kind, const std::string &text, const std::string &mount,
                         std::size_t &n) {
+  const auto page = &n == &eprints_ ? report_stderr : report_stdout;
   // The mount goes before the colon a line's own text comes after, so no text can claim one.
   const std::string label =
       mount.empty() ? std::string(kind)
@@ -145,6 +136,8 @@ void LiveWarnings::take(const char *kind, const std::string &text, const std::st
   cvc::state_exec::each_stdio_line(text + "\n", [&](std::string_view line) {
     ++n;
     write_log(label, line);
+    page(mount.empty() ? std::string(line)
+                       : "[" + cvc::state_exec::stdio_label(mount) + "] " + std::string(line));
     if (toStderr_) {
       write_stderr(label, line);
       return;

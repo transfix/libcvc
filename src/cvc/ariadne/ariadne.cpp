@@ -2529,10 +2529,50 @@ struct Runtime::Impl {
   bool stdio_on_ = false;                // off after clear_stdio(): no new process is bound
   std::map<std::string, ScopeStdio> stdio_;           // by scope
   std::deque<cvc::state_exec::value_t> stdin_unread_; // for the document's next driver
+  // What stdio_writer()s were given and the host's sink has not taken yet. Shared with them, as
+  // they outlive this; `m` guards it.
+  struct StdioGuests {
+    static constexpr std::size_t kBytes = std::size_t{1} << 20;
+    struct Text {
+      std::string label;
+      std::string text;
+    };
+    struct Queue {
+      std::deque<Text> texts;
+      std::size_t bytes = 0;
+      bool fits(std::size_t n) const { return texts.empty() || bytes + n <= kBytes; }
+    };
+    std::mutex m;
+    std::condition_variable room; // for a writer on another thread
+    Impl *host = nullptr;         // whose sink takes it; null: nobody's
+    std::thread::id thread;       // the host's
+    Queue queues[2];              // stdout's and stderr's
+    std::uint64_t dropped = 0;
+    std::uint64_t warn_at = 1;
+    static std::size_t index(cvc::state_exec::stdio_name n) {
+      return n == cvc::state_exec::stdio_name::err ? 1 : 0;
+    }
+  };
+  struct GuestsHost { // no writer reaches this Impl once it goes
+    std::shared_ptr<StdioGuests> all = std::make_shared<StdioGuests>();
+    void set(Impl *host) {
+      std::lock_guard<std::mutex> lock(all->m);
+      all->host = host;
+      all->thread = std::this_thread::get_id();
+      all->room.notify_all();
+    }
+    ~GuestsHost() { set(nullptr); }
+  };
+  std::map<std::string, cvc::state_exec::stdio_sink> guest_sinks_; // by label. Host thread
+  // Give what the writers queued to the host's sink: while it has room, or all of it.
+  bool pump_guests(bool all);
+  bool guests_wait();
   // Runtime::wake(), from any thread, and the scheduler wait_for_work() is waiting in now.
   std::mutex wake_m_;
   bool woken_ = false;
   cvc::state_exec::async_scheduler *waiting_in_ = nullptr;
+  void wake();
+  GuestsHost guests_; // after what wake() uses: a writer may call it until this has gone
   // The binding a process at `scope` starts with; null with no stdio.
   cvc::state_exec::stdio_ptr stdio_for(const std::string &scope);
   // `scope` under the document's prefix ("" for the document's own).
@@ -20719,24 +20759,107 @@ bool Runtime::Impl::has_runnable() {
   return (group_ || used_scheduler_) && current_sched().has_runnable();
 }
 
-Runtime::StdioWriter Runtime::stdio_writer(const std::string &) {
-  return [](cvc::state_exec::stdio_name, std::string_view) { return false; };
+bool Runtime::Impl::pump_guests(bool all) {
+  namespace se = cvc::state_exec;
+  StdioGuests &g = *guests_.all;
+  bool moved = false;
+  std::unique_lock<std::mutex> lock(g.m);
+  for (const se::stdio_name n : {se::stdio_name::out, se::stdio_name::err}) {
+    StdioGuests::Queue &q = g.queues[StdioGuests::index(n)];
+    while (!q.texts.empty() && stdio_host_.sink) {
+      se::stdio_sink &sink = guest_sinks_[q.texts.front().label];
+      if (!sink.write)
+        sink = stdio_host_.sink(q.texts.front().label, q.texts.front().label);
+      const bool gone = sink.gone && sink.gone(n);
+      if (!gone && !all && sink.room && sink.room(n) == 0)
+        break;
+      const std::string text = std::move(q.texts.front().text);
+      q.texts.pop_front();
+      q.bytes -= text.size();
+      moved = true;
+      if (gone)
+        continue;
+      lock.unlock(); // the host's code, which may take a while
+      sink.write(n, se::value_t(text));
+      lock.lock();
+    }
+  }
+  if (moved)
+    g.room.notify_all();
+  if (g.dropped >= g.warn_at) {
+    const std::uint64_t lost = g.dropped;
+    g.warn_at = lost * 10;
+    lock.unlock();
+    warn_once("ari: " + std::to_string(lost) +
+              " bytes written beside the document's programs "
+              "dropped: more than 1 MiB waited for the host");
+  }
+  return moved;
+}
+
+bool Runtime::Impl::guests_wait() {
+  std::lock_guard<std::mutex> lock(guests_.all->m);
+  return !guests_.all->queues[0].texts.empty() || !guests_.all->queues[1].texts.empty();
+}
+
+Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
+  namespace se = cvc::state_exec;
+  using Guests = Impl::StdioGuests;
+  return [g = m_->guests_.all, label](se::stdio_name n, std::string_view text) {
+    std::unique_lock<std::mutex> lock(g->m);
+    if (!g->host)
+      return false;
+    if (text.empty())
+      return true;
+    Guests::Queue &q = g->queues[Guests::index(n)];
+    if (n == se::stdio_name::out && !q.fits(text.size())) {
+      if (std::this_thread::get_id() == g->thread) { // the host's: nobody else empties it
+        Impl &host = *g->host;                       // which goes on this thread alone
+        while (!q.fits(text.size())) {
+          lock.unlock();
+          if (!host.pump_guests(false)) {
+            if (host.stdio_host_.interrupted && host.stdio_host_.interrupted()) {
+              lock.lock();
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          lock.lock();
+        }
+      } else {
+        g->host->wake();
+        g->room.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return !g->host || q.fits(text.size()); });
+        if (!g->host)
+          return false;
+      }
+    }
+    if (!q.fits(text.size())) {
+      g->dropped += text.size();
+      return true;
+    }
+    q.texts.push_back({label, std::string(text)});
+    q.bytes += text.size();
+    g->host->wake();
+    return true;
+  };
 }
 
 bool Runtime::has_stdio() const { return m_->stdio_on_; }
 
 bool Runtime::Impl::pump_stdio() {
+  const bool guests = pump_guests(false);
   if (stdio_.empty())
-    return false;
+    return guests;
   // The keys' home is the document's scheduler: its token, as a pump of it takes. Another thread
   // may hold group 0's a moment (pump_frame); the next drain moves what waits then.
   std::optional<cvc::state_exec::async_scheduler::pump_owner_scope> token;
   try {
     token.emplace(current_sched());
   } catch (const std::runtime_error &) {
-    return false;
+    return guests;
   }
-  bool moved = false;
+  bool moved = guests;
   for (auto &[scope, s] : stdio_) {
     moved = s.driver->pass() || moved;
     // A program in another group (an action under run_in:, spawn-isolated) can't be parked by a
@@ -20790,8 +20913,11 @@ void Runtime::set_stdio(DocumentStdio io) {
   for (const auto &[scope, s] : m.stdio_)
     scopes.push_back(scope);
   m.reset_stdio();
+  m.pump_guests(true); // to the ends they were written for
+  m.guest_sinks_.clear();
   m.stdio_on_ = true;
   m.stdio_host_ = std::move(io);
+  m.guests_.set(m.stdio_host_.own_streams ? nullptr : &m);
   m.own_sink_ = m.stdio_host_.sink(m.prefix, std::string());
   for (const std::string &scope : scopes)
     m.stdio_for(scope);
@@ -20806,6 +20932,9 @@ void Runtime::clear_stdio() {
   for (const auto &[scope, s] : m.stdio_)
     scopes.push_back(scope);
   m.reset_stdio();
+  m.guests_.set(nullptr); // what writes beside the programs does it itself again
+  m.pump_guests(true);
+  m.guest_sinks_.clear();
   m.stdin_unread_.clear();
   // A process bound to the keys keeps them: they are emptied into the process's own stdout and
   // stderr from here on, as print writes with none bound.
@@ -20841,6 +20970,8 @@ bool Runtime::pump_stdio() {
 }
 
 bool Runtime::stdio_waits() const {
+  if (m_->guests_wait())
+    return true;
   for (const auto &[scope, s] : m_->stdio_)
     if (s.driver->output_waits())
       return true;
@@ -20920,14 +21051,16 @@ bool Runtime::wait_for_work(std::chrono::steady_clock::time_point until) {
   return std::exchange(m.woken_, false) || work;
 }
 
-void Runtime::wake() {
-  std::lock_guard<std::mutex> lock(m_->wake_m_);
-  if (std::exchange(m_->woken_, true) || !m_->waiting_in_)
+void Runtime::wake() { m_->wake(); }
+
+void Runtime::Impl::wake() {
+  std::lock_guard<std::mutex> lock(wake_m_);
+  if (std::exchange(woken_, true) || !waiting_in_)
     return;
   cvc::state_exec::control_cmd nothing; // a post any thread may make, to end the wait
   nothing.what = cvc::state_exec::control_cmd::kind::query;
   nothing.query = [](cvc::state_exec::scheduler_base &) {};
-  m_->waiting_in_->post_control(0, std::move(nothing));
+  waiting_in_->post_control(0, std::move(nothing));
 }
 
 // The same per-document scope submit_action/ensure_resident install on each lane as

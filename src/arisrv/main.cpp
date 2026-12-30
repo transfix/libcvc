@@ -1167,6 +1167,7 @@ int main(int argc, char **argv) {
   // The server document's server: block, read now, before anything listens: the shard below is
   // scoped by it, and a document that does not parse stops arisrv here. It runs once the room is
   // up (below the seeding).
+  std::unique_ptr<cvc::ariadne::StdioLog> docOutput; // its stdout and stderr; it outlives it
   std::unique_ptr<cvc::ariadne::ServerDocument> serverDoc;
   // The server document's world held while this thread steps it (the holon's step, the document's
   // drain) and reads it (its entities, what it has on, its wakes), so arisrvx's Python reaches it
@@ -1192,6 +1193,23 @@ int main(int argc, char **argv) {
     }
     serverDoc = std::make_unique<cvc::ariadne::ServerDocument>(app, room);
     serverDoc->runtime().set_world_hold(docWorldHold);
+    // What it and its modules print, from init:'s first line: each line of it labelled here
+    // (docs/ARIADNE.md 9.7). arisrvx check prints its own lines so.
+    {
+      cvc::ariadne::StdioLog::Options log;
+      log.label = "[arisrv] server document";
+#ifdef CVC_ARIADNE_PYTHON
+      if (checkMode)
+        log.label = "arisrvx check: --doc";
+#endif
+      log.write = [](cvc::state_exec::stdio_name n, const std::string &line) {
+        std::FILE *const to = n == cvc::state_exec::stdio_name::err ? stderr : stdout;
+        std::fprintf(to, "%s\n", line.c_str());
+        std::fflush(to);
+      };
+      docOutput = std::make_unique<cvc::ariadne::StdioLog>(std::move(log));
+      serverDoc->runtime().set_stdio(docOutput->stdio());
+    }
     std::vector<std::string> warnings;
     if (const std::string error = serverDoc->read(docPath, &warnings); !error.empty()) {
       std::fprintf(stderr, "arisrv: --doc: %s\n", error.c_str());
@@ -3151,6 +3169,7 @@ int main(int argc, char **argv) {
 #endif
     if (!serverDoc || docFailed)
       return;
+    docOutput->step(); // its log's share of this step
     serverDoc->step(server_holon->tick(), server_holon->clock().t());
     if (serverDoc->should_close() && !signals.stop_requested()) {
       std::printf("[arisrv] the server document asked to stop (quit %d)\n", serverDoc->exit_code());
@@ -3833,8 +3852,10 @@ int main(int argc, char **argv) {
 
   {
     const cvc::ariadne::ProcHostStatus procStatus = cvc::ariadne::proc_host_status(app);
-    const std::string ran =
+    std::string ran =
         procStatus.enabled ? ", " + cvc::ariadne::proc_starts_line(procStatus) : std::string();
+    if (docOutput && docOutput->dropped() > 0)
+      ran += ", " + std::to_string(docOutput->dropped()) + " of the document's lines dropped";
     std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded%s)\n",
                 relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()),
                 ran.c_str());

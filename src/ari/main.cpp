@@ -1052,8 +1052,12 @@ int main(int argc, char **argv) {
   rt.register_quit(); // on: quit and (quit [code]), e.g. from an on_signal: program
   // The document's stdio, before anything of it runs, so init:'s first line takes the path every
   // later one does: ari's own under --headless; else print's, until the screen is the UI's.
-  if (cmd == "run")
-    rt.set_stdio(edge ? ari::edge_stdio(*edge) : ari::console_stdio());
+  if (cmd == "run") {
+    ari::DocumentStdio io = edge ? ari::edge_stdio(*edge) : ari::console_stdio();
+    if (edge)
+      io.interrupted = [&app] { return ari::signals_of(app).trapped(); };
+    rt.set_stdio(std::move(io));
+  }
   // the tray's clock (§5.22): not in a snapshot's frames
   rt.runtime().set_clock(cmd == "run" && !headless);
   // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names (a snapshot or a check
@@ -1294,12 +1298,13 @@ int main(int argc, char **argv) {
       live.use_edge(nullptr); // its writer has stopped: what is said now goes to stderr itself
       // stderr's reader stopped reading: one more line would wait for it for good.
       stderr_stuck = edge->queued(cvc::state_exec::stdio_name::err) > 0;
+      const unsigned long long lost = edge->lost_bytes();
+      rt.clear_stdio(); // what comes after the run (Python's atexit) is no longer the document's
       if (stderr_stuck)
         return how.status;
       live.summarize(rt.take_warnings());
       if (!how.written)
-        std::fprintf(stderr, "ari: %llu bytes of output not written: nothing read them\n",
-                     static_cast<unsigned long long>(edge->lost_bytes()));
+        std::fprintf(stderr, "ari: %llu bytes of output not written: nothing read them\n", lost);
       return how.status;
     }
     // A program's stdout and stderr while the screen is the UI's: each line to the log, held for

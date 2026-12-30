@@ -24,7 +24,8 @@ scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exe
 (`stdio-defaults-2026-12-25`), which Joe may still change. The `cvc exec` and pycvc edges are
 IO-2b and IO-2c. IO-3 gives a document's own processes their binding, 5.1's first bullet: IO-3a is
 the edge's part, IO-3b `ari run --headless` and the full-screen rule ([ARIADNE.md](../ARIADNE.md)
-§9.9), IO-3c the other hosts. The prior-art survey is
+§9.9), IO-3c the other hosts (arigl's window, §2.4; arisrv's log, §9.7; arix's Python, §9.6; ari's
+page). The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -627,6 +628,18 @@ Only the outermost document's (or `cvc exec`'s script's) three channels touch OS
   into the host's sink at the drain (`Runtime::set_stdio`), so the two full-screen hosts and the
   headless one differ only in the sink. `print`'s capture (`PrintQueue`, `take_print_lines`) is
   gone: a flood waits for the drain rather than losing its oldest lines.
+- **Built in IO-3c**, the other hosts, each a sink of `Runtime::set_stdio`:
+  - `arigl`'s window has an edge of its own, before the document loads. It never sends raw bytes to
+    a terminal, and a reader that leaves closes the document's `stdout`, not the window.
+  - A server document has `StdioLog`: a room step writes 100 lines or 64 KiB, and the rest are
+    dropped and counted. A server's rules may not wait for their own log, so R3 gives way to S5
+    here. The labels start at `init:`, in `arisrvx check` too.
+  - Python's `sys.stdout` and `sys.stderr`, in `arix` and `ariglx`, go through
+    `Runtime::stdio_writer`: the same sink, labelled `python`. The interpreter is the process's, so
+    its lines name no document. Bytes that C code writes to fd 1 are not caught.
+  - ari's page hears each line of `stdout` and `stderr` (`Module.ariadneStdout`,
+    `Module.ariadneStderr`). A page has no stdin to give and refuses `--headless`; its edge would
+    run inline, as every Emscripten and WASI build's does.
 - **Mounted modules until IO-4** are drained by the same edge, labelled with the mount and escaped:
   to the log under a UI, to fds 1 and 2 under `--headless`. IO-4's `stdio:` replaces that default.
 - **`on_stdin:`** is not built. A spawned `(read-line)` loop does the same.
@@ -1603,7 +1616,8 @@ critical settings now, and a relay was recently found crashable by any client: u
     what F1 needs today, for `print` too.
   - Toward a pipe or a file, bytes pass unchanged (R1): the user built that pipeline, and its
     consumer decides.
-- **S4.** A full-screen UI's tty is never written by a program (5.4).
+- **S4.** A full-screen UI's tty is never written by a program (5.4). Its lines go to a log, and a
+  log is always labelled and escaped: `--stdio-raw` never applies there.
 - **S5.** Every queue is bounded (5.3, 6.4).
   - stderr drops, so error output from untrusted code never stalls a host.
   - The SH17 log keeps its 100 lines a second.

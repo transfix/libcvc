@@ -30,14 +30,118 @@ matplotlib's default backend, in a host that has lent a window: see _MatplotlibD
 
 import importlib
 import importlib.util
+import io
 import os
 import re
 import sys
+import threading
 import types
 
 KEYS = ("source", "modules", "path", "export", "console", "optional")
 
 MATPLOTLIB_BACKEND = "module://pycvc_gl.ariadne_mpl"
+
+
+class _HostBuffer(io.BufferedIOBase):
+    """The bytes of the process's stdout or stderr while a host keeps it for its own
+    (Engine::attach): under a full-screen UI it is the UI's terminal, and under --headless the
+    document's pipe. Each line goes to the document's output in that host instead, labelled
+    ``[python]`` (ARIADNE.md 9.6), from any thread. While the host takes nothing, before its run
+    and after it, ``original`` gets the bytes as it would have."""
+
+    MAX_TAIL = 4096  # a line's start waits for its end up to here, the longest line a host labels
+
+    def __init__(self, fd, original):
+        import _arihost
+
+        super().__init__()
+        self._host = _arihost  # kept: one still held as Python ends can import nothing
+        self._fd = fd
+        self._original = original
+        self._tail = b""
+        self._lock = threading.Lock()  # the tail's; never held while the host is waited for
+
+    def taken(self):
+        return self._host.takes_stdio()
+
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return not self.taken() and self._original is not None and self._original.isatty()
+
+    def fileno(self):
+        if self.taken() or self._original is None:
+            raise io.UnsupportedOperation("fileno: the document's host writes this stream")
+        return self._original.fileno()
+
+    def write(self, b):
+        data = bytes(b)
+        taken = self.taken()
+        with self._lock:
+            whole = self._tail + data
+            cut = whole.rfind(b"\n") + 1
+            if len(whole) - cut >= self.MAX_TAIL or not taken:
+                cut = len(whole)
+            self._tail = whole[cut:]
+        self._give(whole[:cut])
+        return len(data)
+
+    def finish(self):
+        """Give what is left of a line with no newline."""
+        with self._lock:
+            tail, self._tail = self._tail, b""
+        self._give(tail)
+
+    def _give(self, data):
+        if not data or self._host.write_stdio(self._fd, data) or self._original is None:
+            return
+        buffer = getattr(self._original, "buffer", None)
+        if buffer is None:  # a stream of text alone (io.StringIO)
+            self._original.write(data.decode("utf-8", "backslashreplace"))
+        else:
+            self._original.flush()
+            buffer.write(data)
+        self._original.flush()
+
+
+class _HostStream(io.TextIOWrapper):
+    """``sys.stdout`` or ``sys.stderr`` over a _HostBuffer. While the host takes nothing, text goes
+    to ``original`` itself, in its encoding and with its line ends."""
+
+    def __init__(self, fd, original):
+        self.original = original
+        self.host = _HostBuffer(fd, original)
+        super().__init__(
+            self.host, encoding="utf-8", errors="backslashreplace", newline="\n", line_buffering=True
+        )
+
+    def write(self, text):
+        if self.original is None or self.host.taken():
+            return super().write(text)
+        super().flush()
+        self.host.finish()
+        return self.original.write(text)
+
+    def flush(self):
+        super().flush()
+        if self.original is None or getattr(self.original, "closed", False) or self.host.taken():
+            return
+        self.original.flush()
+
+
+def host_streams(on):
+    """Put a _HostStream in sys.stdout and sys.stderr over what each holds, or take them out. The
+    engine calls it as it lends Python a runtime whose host has the document's stdio, and as the
+    loan ends."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        stream = getattr(sys, name)
+        if on and not isinstance(stream, _HostStream):
+            setattr(sys, name, _HostStream(fd, stream))
+        elif not on and isinstance(stream, _HostStream):
+            stream.flush()
+            stream.host.finish()
+            setattr(sys, name, stream.original)
 
 
 class _MatplotlibDefault:

@@ -389,6 +389,7 @@ which sends each one to:
 | a log file, one line each, with the time: `2026-10-30 18:31:02 ari: warning: on_tick: resident [...] stopped: ...` | `--log FILE`, or the environment variable `ARIADNE_LOG=FILE`. Appended, and flushed per line. |
 | stderr, as `ari: warning: ...` | when stderr is not the terminal: `ari run doc.ari 2>warnings.txt`, a pipe, or the browser page. On a terminal, a full-screen UI owns it, so they wait for the exit. |
 | the browser page: `Module.ariadneWarning(text)` ([`web_document.h`](../inc/cvc/ariadne/web_document.h)) | ari.html shows the latest in its header. arigl-web shows it in the canvas's corner for 8 s. Both keep them in `window.ariadneWeb.warnings`. |
+| the browser page, for what a program prints: `Module.ariadneStdout(line)` and `Module.ariadneStderr(line)` | ari.html keeps the newest 200 of each in `window.ariadneWeb.stdout` and `.stderr`. A mounted module's line starts with `[<mount>] `. |
 
 When `ari run` exits it lists every warning of the run on stderr. When they already went to stderr
 as they came, it prints only how many there were. arigl's window prints each one to stderr at the
@@ -416,6 +417,13 @@ its own, warnings' lines too, so a newline in what a program prints can't start 
 like the host's. A program that prints faster than the drain takes it waits
 (§8.5): nothing is lost. An `init:` program's lines go out before the screen starts, to stdout,
 escaped when that is a terminal. `snapshot`, `check` and `test` print to stdout as before.
+
+arigl's window leaves the terminal alone, so there the document's `stdin`, `stdout` and `stderr`
+are arigl's own, as under `ari run --headless` (§9.9): bytes to a pipe or a file, escaped on a
+terminal, a mounted module's lines labelled. The rest differs in three ways: its `stdin` is at its
+end when arigl's is a terminal, whose keys are the shell's; there is no `--stdio-raw`; and when
+`stdout`'s reader leaves the window stays open, and what the document writes from then on is
+dropped. `arigl snapshot` prints as `ari snapshot` does.
 
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
@@ -10688,6 +10696,20 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   does not warn about the console's natives (`python-console`, `python-console-clear`) that a
   skipped `console: true` block would have given. The document must not list `python` in its
   `requires:`, and no feature of it may need the block.
+- **What Python prints.** While a host has the document's `stdout` and `stderr` (`arix run`, with a
+  screen or `--headless`, and `ariglx`'s window and `--terminal`), `sys.stdout` and `sys.stderr`
+  go where a mounted module's lines go (§9.9), under the name `python`, so they never land on a
+  drawn screen or in the middle of the document's own bytes: `[python] line`, or
+  `ari: print [python]: line` in the log. The interpreter is one per process, so its lines name no
+  document.
+  - Any thread may print. Past 1 MiB that the host hasn't taken yet, `sys.stdout` waits for it (at
+    most 2 s on a thread that isn't the host's) and `sys.stderr` drops what doesn't fit; a warning
+    says what was dropped.
+  - `sys.stdout.isatty()` is false there and `fileno()` raises. A program's own bytes go out by
+    `(msg-send "stdout" ...)` in the document. C code that writes fd 1 itself, and a subprocess
+    that inherits it, still reach the terminal: capture theirs.
+  - Before the run and after it, in `snapshot`, `check` and `test`, in `arix python` and in
+    arisrvx, Python prints where it always has.
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 
@@ -10957,6 +10979,15 @@ on_tick: |
   `--set` comes after the world and the policies, so it overrides them (the worlds plan's WD0),
   and before the document, so its `ariadne.limits.*` bound `init:` too. A client that connects
   before the document has loaded still gets `init:`'s writes, live.
+- **What it prints** goes to the relay's log, `init:`'s lines included: each line as
+  `[arisrv] server document: stdout: <line>` (`stderr:` for `eprint` and `stderr`), and a mounted
+  module's as `... stdout [<mount>]: <line>`. Lines are split at every newline, escaped, and cut at
+  4 KiB (the rest follows as another line), so no text a program prints, a client's included, can
+  pass for one of the relay's own lines, such as the starts of programs (§13). A room step takes
+  100 lines or 64 KiB of them. The rest are dropped, since a program that waited for the log would
+  hold up the room's rules: the log says so at the first, the tenth and each ten times as many, and
+  the shutdown line counts them. Its `stdin` is at its end. `arisrvx check --doc` prints them as
+  `arisrvx check: --doc: stdout: <line>`.
 - **Every room step** (60 a second), `on_tick:` and the other residents run, ahead of the avatar
   holon. What they write goes out at the end of that step, which §6.5 of the roadmap calls "the
   next relay tick".
@@ -12068,8 +12099,10 @@ the UI's, and no document's bytes are written to it. Browser builds refuse `--he
 **In C++** ([`document_stdio.h`](../inc/cvc/ariadne/document_stdio.h),
 [`headless.h`](../inc/cvc/ariadne/headless.h)): `AppRuntime::set_stdio` before the load gives the
 document its stdio, `edge_stdio(edge)` over the process's descriptors, `line_stdio(fn)` as labelled
-lines for a host's log, or a sink of the host's own; `run_headless` is the loop. Each scope's keys
-are its `channels.stdin`, `channels.stdout` and `channels.stderr`.
+lines for a host's log, or a sink of the host's own; `run_headless` is the loop. `StdioLog` is
+`line_stdio` with a cap on each step, for a server's log. `Runtime::stdio_writer(label)` lets the
+host's other writers, an embedded interpreter's streams for one, print beside the document from any
+thread. Each scope's keys are its `channels.stdin`, `channels.stdout` and `channels.stderr`.
 
 ---
 

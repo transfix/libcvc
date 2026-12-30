@@ -43,6 +43,7 @@ DocumentStdio line_stdio(StdioLineFn line) {
 
 DocumentStdio console_stdio() {
   DocumentStdio io;
+  io.own_streams = true;
   io.sink = [](const std::string &, const std::string &) {
     se::stdio_sink sink;
     sink.write = [](se::stdio_name n, const se::value_t &msg) {
@@ -62,9 +63,36 @@ DocumentStdio console_stdio() {
 
 StdioLog::StdioLog(Options options) : o_(std::move(options)) {}
 
-DocumentStdio StdioLog::stdio() { return console_stdio(); }
+DocumentStdio StdioLog::stdio() {
+  return line_stdio([this](se::stdio_name n, const std::string &mount, std::string_view text) {
+    line(n, mount, text);
+  });
+}
 
-void StdioLog::step() noexcept {}
+void StdioLog::step() noexcept { step_lines_ = step_bytes_ = 0; }
+
+void StdioLog::line(se::stdio_name name, const std::string &mount, std::string_view text) {
+  if (step_lines_ >= o_.step_lines || step_bytes_ + text.size() > o_.step_bytes) {
+    // Said at the first and at each ten times as many: a flood of its own otherwise.
+    if (++dropped_ == say_at_) {
+      say_at_ *= 10;
+      o_.write(se::stdio_name::err,
+               o_.label + ": " + std::to_string(dropped_) + (dropped_ == 1 ? " line" : " lines") +
+                   " of its output dropped: more than " + std::to_string(o_.step_lines) +
+                   " lines or " + std::to_string(o_.step_bytes / 1024) + " KiB in one step");
+    }
+    return;
+  }
+  ++step_lines_;
+  step_bytes_ += text.size();
+  ++lines_;
+  std::string out = o_.label + (name == se::stdio_name::err ? ": stderr" : ": stdout");
+  if (!mount.empty())
+    out += " [" + mount + "]";
+  out += ": ";
+  out += text;
+  o_.write(name, out);
+}
 
 } // namespace ariadne
 } // namespace cvc

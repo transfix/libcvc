@@ -76,6 +76,7 @@ struct Lent {
   bool attached = false;
   bool loop_ran = false;
   int loop_status = 0;
+  Runtime::StdioWriter stdio; // the runtime's, for sys.stdout and sys.stderr; null without stdio
 };
 
 class PythonScriptEngine;
@@ -1115,7 +1116,37 @@ PyObject *arihost_stream_verdict(PyObject *self, PyObject *args) {
 }
 #endif // CVC_ARIADNE_PYTHON_SERVER
 
+// write_stdio(fd, data): sys.stdout's and sys.stderr's bytes to the document's host. False when it
+// takes none, and the caller writes them itself. Without the GIL: it may wait for room.
+PyObject *arihost_write_stdio(PyObject *self, PyObject *args) {
+  int fd = 0;
+  Py_buffer data{};
+  if (!PyArg_ParseTuple(args, "iy*:write_stdio", &fd, &data))
+    return nullptr;
+  const Runtime::StdioWriter write = state_of(self).lent.stdio;
+  bool taken = false;
+  if (write) {
+    const std::string text(static_cast<const char *>(data.buf), static_cast<std::size_t>(data.len));
+    Py_BEGIN_ALLOW_THREADS;
+    taken = write(fd == 2 ? se::stdio_name::err : se::stdio_name::out, text);
+    Py_END_ALLOW_THREADS;
+  }
+  PyBuffer_Release(&data);
+  return PyBool_FromLong(taken);
+}
+
+// takes_stdio(): whether write_stdio would take anything now.
+PyObject *arihost_takes_stdio(PyObject *self, PyObject *) {
+  const Runtime::StdioWriter &write = state_of(self).lent.stdio;
+  return PyBool_FromLong(write && write(se::stdio_name::out, std::string_view()));
+}
+
 const PyMethodDef kArihostMethods[] = {
+    {"write_stdio", arihost_write_stdio, METH_VARARGS,
+     "write_stdio(fd, data): give the document's host what sys.stdout (1) or sys.stderr (2) was "
+     "written; False when it takes none."},
+    {"takes_stdio", arihost_takes_stdio, METH_NOARGS,
+     "Whether the document's host takes sys.stdout and sys.stderr now."},
     {"add_frame_hook", arihost_add_frame_hook, METH_O,
      "Call fn() at the end of every frame of the document's runtime."},
 #ifdef CVC_ARIADNE_PYTHON_SERVER
@@ -1660,6 +1691,16 @@ bool boot_server_module(EngineState &st, std::string &error) {
 
 // ── Attachment ──────────────────────────────────────────────────────────────────────────────────
 
+namespace {
+// sys.stdout and sys.stderr to the document's host, or back (ariadne_python.py). With the GIL.
+void host_streams(EngineState &st, bool on) {
+  PyObject *r = PyObject_CallMethod(st.helper, "host_streams", "O", on ? Py_True : Py_False);
+  if (!r)
+    std::fprintf(stderr, "%s: %s\n", st.lent.host.c_str(), take_error(st.helper).c_str());
+  Py_XDECREF(r);
+}
+} // namespace
+
 Attachment::Attachment(Attachment &&other) noexcept
     : state_(std::exchange(other.state_, nullptr)) {}
 
@@ -1676,6 +1717,10 @@ Attachment::~Attachment() {
     return;
   Gil gil;
   Lent &l = state_->lent;
+  if (l.stdio) {
+    host_streams(*state_, false);
+    l.stdio = nullptr;
+  }
   l.handles = HostHandles{};
   l.attached = false;
 }
@@ -1790,6 +1835,12 @@ Attachment Engine::attach(const HostHandles &handles) {
     l.loop_ran = false;
     l.loop_status = 0;
     handles.app->slot<PythonActivity>().host_thread = std::this_thread::get_id();
+    // A host that has the document's stdout and stderr has the process's: Python's prints there
+    // would land in the middle of a full-screen UI (S4) or of a pipe's bytes.
+    if (handles.runtime && !handles.server && handles.runtime->runtime().has_stdio()) {
+      l.stdio = handles.runtime->runtime().stdio_writer("python");
+      host_streams(*state_, true);
+    }
   }
 #ifdef CVC_ARIADNE_PYTHON_SERVER
   // A server host's document runs on the relay's loop, under the DSL's own caps: they stay.

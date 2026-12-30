@@ -150,6 +150,7 @@
 #include <cvc/state/state.h>              // cvc::state::instance — conference media state keys
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // load_device_seed, state_device_signer
+#include <cvc/state/state_exec/builtins.h> // fd_is_terminal
 #include <cvc/state/state_identity.h>   // default_device_id, valid_room_token
 #if CVC_ENABLE_WS
 #include <cvc/state/state_transport_ws.h>
@@ -557,7 +558,7 @@ template <class Runtime> int load_document(Runtime &rt, const ari::HostOptions &
 
 void print_warnings(std::vector<std::string> warnings) {
   for (const std::string &w : warnings)
-    std::fprintf(stderr, "arigl: warning: %s\n", w.c_str());
+    std::fputs(ari::labelled_lines("arigl: warning", w).c_str(), stderr);
 }
 
 // The relay the document joins (relay_session.h; ARIADNE.md §9.8.3): its relay: block, or --relay,
@@ -2182,6 +2183,23 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     }
   }
 
+  // A window leaves the terminal alone, so the document's stdin, stdout and stderr are this
+  // process's (docs/ARIADNE.md 9.9), as under ari run --headless; its stdin only when it isn't a
+  // terminal, which would hold a shell's keys. Made before the app, so it outlives what writes
+  // through it. A reader that leaves closes the document's stdout and not its window.
+  std::optional<cvc::state_exec::stdio_edge> edge;
+#ifndef __EMSCRIPTEN__
+  if (!offscreen) {
+    ari::ignore_sigpipe();
+    edge.emplace(cvc::state_exec::stdio_edge_options{});
+  }
+#endif
+  // However the run ends, what its document wrote last has 2 s to go out (IO-Q5).
+  const std::shared_ptr<void> edge_ends(nullptr, [&edge](void *) {
+    if (edge)
+      edge->finish(std::chrono::seconds(2));
+  });
+
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
@@ -2283,6 +2301,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.app_runtime().register_quit(); // on: quit and (quit [code]): the exit status is the code
+  if (edge) { // before the load, so init:'s first line takes the path every later one does
+    ari::DocumentStdio io =
+        ari::edge_stdio(*edge, /*read_stdin=*/!cvc::state_exec::fd_is_terminal(0));
+    io.interrupted = [&app] { return ari::signals_of(app).trapped(); };
+    rt.app_runtime().set_stdio(std::move(io));
+  }
 #ifdef CVC_ARIADNE_PYTHON
   if (is_python_program(o.doc)) // its args are the program's: sys.argv
     rt.app_runtime().set_document_args({}, "arigl " + o.command + " " + o.doc,
@@ -2848,6 +2872,11 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     conf.stop(); // join the transport reader before the shard (owned by conf) is destroyed
     signalRoute.reset(); // the previous handlers
     cam.detach();
+    if (edge) { // the last output goes out; what comes after the run writes to stdout itself
+      rt.app_runtime().runtime().finish_stdio(1.0);
+      edge->finish(std::chrono::seconds(2));
+      rt.app_runtime().clear_stdio();
+    }
     if (!exit_signal.empty())
       return 128 + ari::signal_number(exit_signal);
     return rt.app_runtime().exit_code();
@@ -3023,6 +3052,10 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   CheckedTerminalScene scene(app, *backend, /*supersample=*/2, prefix);
   ari::AppRuntime rt(app, prefix, &scene);
   rt.set_backend(*backend);
+  // The document's stdio, before the load and before Python is lent the runtime: init:'s lines go
+  // to stdout, and from the loop on every line goes where the full-screen rule puts it.
+  if (o.command == "run")
+    rt.set_stdio(ari::console_stdio());
 #ifdef CVC_ARIADNE_PYTHON
   const ari::python::Attachment lent =
       lend_python(scripting, app, rt, o.command == "run" ? "terminal" : "headless");
@@ -3157,9 +3190,15 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
       ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
   const bool proc_any = ari::proc_allows_any(app);
   rt.set_warning_listener([&live](const std::string &w) { live(w); });
-  // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+  // What programs write while the screen is the UI's: to the log, held for the exit and counted,
   // never over the frame, as ari's (the ariadne-stdio design, IO-Q10).
-  rt.set_print_listener([&live](const std::string &line) { live.print(line); });
+  rt.set_stdio(ari::line_stdio(
+      [&live](cvc::state_exec::stdio_name n, const std::string &mount, std::string_view line) {
+        if (n == cvc::state_exec::stdio_name::err)
+          live.eprint(std::string(line), mount);
+        else
+          live.print(std::string(line), mount);
+      }));
   ari::FtxuiBackend::RunOptions run;
   if (o.fps > 0)
     run.fps = o.fps;
@@ -3184,7 +3223,7 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     how = static_cast<ari::TvisionBackend &>(*backend).run(rt, run);
   else
     how = backend->run(rt, run);
-  rt.set_print_listener(nullptr); // the screen is gone: print writes to stdout again
+  rt.clear_stdio(); // the screen is gone: print writes to stdout again
   live.summarize(rt.take_warnings());
   if (how.from_os) // an OS signal the document didn't handle: report it the way a shell expects
     return 128 + ari::signal_number(how.signal);

@@ -16,6 +16,12 @@
 // latest, ariadneWeb.warnings keeps them, and ari also prints it to stderr, so it is in the console
 // and ariadneWeb.log. The terminal's bottom line shows it for a few seconds too.
 //
+// What the document's programs write to stdout and stderr while it runs never reaches the terminal,
+// which is the document's screen. Each line comes as Module.ariadneStdout(line) or
+// Module.ariadneStderr(line), escaped, with "[<mount>] " before a mounted module's; the newest 200
+// of each are in ariadneWeb.stdout and ariadneWeb.stderr. ari prints them to its stderr too, with
+// its label.
+//
 // The document: ?src= (unless the page config pins its own), the config's src, or the page's
 // default (data-default-src; empty: the document baked into the build). A document by URL is
 // fetched by ari itself before it loads (cvc/ariadne/web_document.h).
@@ -56,7 +62,7 @@
   const needs = missingJspi();
   if (needs) {
     window.ariadneWeb = {state: 'unsupported', needs, log: [], src: '', warnings: [],
-                         text: () => needs.join('\n')};
+                         stdout: [], stderr: [], text: () => needs.join('\n')};
     setStatus('needs a newer browser');
     const box = document.getElementById('term');
     box.id = 'needs';
@@ -264,7 +270,7 @@
   const errLog = [];
   const warnings = [];
   const state = window.ariadneWeb = {
-    state: 'loading', log: errLog, src: '', warnings,
+    state: 'loading', log: errLog, src: '', warnings, stdout: [], stderr: [],
     text: () => {
       const b = term.buffer.active, out = [];
       for (let i = 0; i < b.length; ++i) out.push(b.getLine(i).translateToString(true));
@@ -336,6 +342,15 @@
       setStatus('warning: ' + text.replace(/^ari: /, '') + (n > 1 ? ' (' + n + ' warnings)' : ''));
       statusEl.title = text;
       statusEl.classList.add('warning');
+    },
+    // What the document's programs wrote (cvc/ariadne/web_document.h).
+    ariadneStdout(line) {
+      state.stdout.push(line);
+      if (state.stdout.length > 200) state.stdout.shift();
+    },
+    ariadneStderr(line) {
+      state.stderr.push(line);
+      if (state.stderr.length > 200) state.stderr.shift();
     },
     onExit(code) {
       state.state = code === 0 ? 'ended' : 'failed';
