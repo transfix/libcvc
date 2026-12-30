@@ -5118,6 +5118,11 @@ others, with no menu items to write:
   desktop's window manager, picking a window shows it in front of the others: a closed one opens,
   and an open one stays open and comes to the front. The window's X closes it, so a
   `closable: false` window can't be closed from the menu.
+- Each item is the title the window's title bar shows: what its `bind:` gives (a state path, or an
+  expression read in the window's scope), else its label. nicotina's sign-in window,
+  `window: Sign in to TX.WTF` with `bind: app.signin_title`, is listed as its title bar reads,
+  "Sign in to NAME (HOST)" for the site it is for, not by its label. libcvc 4.0.24 and earlier
+  list a repeated window (below) by its `bind:`, and every other window by its label.
 - It lists only the windows no menu item of the document already toggles. A document with its own
   "Settings" or "View" menu bound to `tree.<id>.open` (`lsystem_forest.ari`,
   `conference_roster.ari`) keeps it, and the Windows menu lists only the windows that menu leaves
