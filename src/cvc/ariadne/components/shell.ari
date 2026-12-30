@@ -429,7 +429,7 @@ windows:
   - window: Settings
     id: settings
     closable: true
-    # 36 rows of 16 px: a terminal shows the shell's own settings without a scroll bar.
+    # 36 rows of 16 px. With Appearance on top the page is longer than that, so it scrolls.
     size: [480, 576]
     children:
       - include: appearance_settings
