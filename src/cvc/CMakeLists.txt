@@ -604,6 +604,7 @@ set(SOURCE_FILES
   state/state_transport.cpp
   state/state_transport_inproc.cpp
   state/state_transport_ipc.cpp
+  state/pose_snapshot_frame.cpp
   media/media_router.cpp
   media/media_rungs.cpp
   media/media_opus.cpp
