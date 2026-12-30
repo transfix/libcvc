@@ -2290,6 +2290,13 @@ const channel_end *async_scheduler::channel_closed(const std::string &key) const
   return e && e->closed ? &e->end : nullptr;
 }
 
+bool async_scheduler::channel_declared(const std::string &key) const {
+  if (channels_.empty())
+    return false;
+  const detail::channel_table::entry *e = channels_.find(key);
+  return e && e->policy.has_value();
+}
+
 channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
   channel_stats s;
   s.policy.capacity = max_pending_messages;

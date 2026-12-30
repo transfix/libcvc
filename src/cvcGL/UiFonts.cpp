@@ -2,6 +2,7 @@
 
 #include "UiFonts.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -35,11 +36,12 @@ bool readable(const std::string &path) {
   return false;
 }
 
-// <the file holding cvcGL>/../share/libcvc/fonts: cvcGL's shared library (lib/ on POSIX, bin/ on
-// Windows) or the program that links it statically. A cvcpkg install unpacked anywhere has it, and
-// so does a build tree (<build>/bin and <build>/share), or ../../share from a multi-config build's
-// <build>/bin/<Config>. Empty where it can't be found.
-std::string beside_module() {
+// <the file holding cvcGL>/../share/<rel>: cvcGL's shared library (lib/ on POSIX, bin/ on Windows)
+// or the program that links it statically. A cvcpkg install unpacked anywhere has
+// share/libcvc/fonts, and so does a build tree (<build>/bin and <build>/share), or ../../share from
+// a multi-config build's <build>/bin/<Config>; a cvcpkg prefix holding the liberation-fonts package
+// has its share/fonts/truetype/liberation. Empty where it can't be found.
+std::string beside_module(const char *rel) {
   namespace fs = std::filesystem;
   fs::path module;
 #if defined(_WIN32)
@@ -61,8 +63,7 @@ std::string beside_module() {
     return std::string();
   for (const fs::path up : {fs::path(".."), fs::path("..") / ".."}) {
     std::error_code ec;
-    const fs::path dir =
-        fs::weakly_canonical(module.parent_path() / up / "share" / "libcvc" / "fonts", ec);
+    const fs::path dir = fs::weakly_canonical(module.parent_path() / up / "share" / rel, ec);
     if (!ec && fs::is_directory(dir, ec))
       return dir.string();
   }
@@ -78,11 +79,15 @@ std::vector<std::string> ui_font_dirs() {
 #ifdef __EMSCRIPTEN__
   dirs.push_back("/usr/share/libcvc/fonts"); // the browser hosts embed them there
 #else
-  if (std::string d = beside_module(); !d.empty())
-    dirs.push_back(d);
+  for (const char *rel : {"libcvc/fonts", "fonts/truetype/liberation"})
+    if (std::string d = beside_module(rel); !d.empty())
+      dirs.push_back(d);
 #endif
 #ifdef CVC_GL_FONT_DIR
   dirs.push_back(CVC_GL_FONT_DIR); // the install's data directory, where it was built for
+#endif
+#ifdef CVC_GL_LIBERATION_FONT_DIR
+  dirs.push_back(CVC_GL_LIBERATION_FONT_DIR); // the liberation-fonts package it was built against
 #endif
   return dirs;
 }
@@ -92,6 +97,60 @@ std::string bundled_ui_font(const char *name) {
     const std::string p = d + "/" + name;
     if (readable(p))
       return p;
+  }
+  return std::string();
+}
+
+std::string system_mono_font() {
+  static const char *const kCandidates[] = {
+      "C:\\Windows\\Fonts\\consola.ttf",                     // Windows: Consolas
+      "/System/Library/Fonts/Menlo.ttc",                     // macOS
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", // Debian/Ubuntu
+      "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",          // Fedora
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",             // Arch
+      "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", // Noto
+      "C:\\Windows\\Fonts\\cour.ttf",                            // Courier New
+  };
+  for (const char *c : kCandidates)
+    if (readable(c))
+      return c;
+  return std::string();
+}
+
+std::string family_font(const std::string &family) {
+  namespace fs = std::filesystem;
+  // A family's name as its files spell it: letters and digits, any case.
+  const auto squeeze = [](const std::string &s) {
+    std::string out;
+    for (const char c : s)
+      if (std::isalnum(static_cast<unsigned char>(c)))
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+  };
+  const std::string want = squeeze(family);
+  if (want.empty())
+    return std::string();
+  for (const std::string &d : ui_font_dirs()) {
+    std::error_code ec;
+    for (const char *suffix : {"-Regular", ""})
+      for (const char *ext : {".ttf", ".otf"})
+        for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+          const fs::path p = it->path();
+          if (p.extension().string() != ext)
+            continue;
+          std::string stem = p.stem().string();
+          const std::string s = suffix;
+          if (!s.empty()) {
+            if (stem.size() <= s.size() || stem.compare(stem.size() - s.size(), s.size(), s) != 0)
+              continue;
+            stem.resize(stem.size() - s.size());
+          } else if (stem.find('-') != std::string::npos) {
+            continue; // Family-Bold and the like: a face, not the family's regular file
+          }
+          if (squeeze(stem) == want)
+            return p.string();
+        }
   }
   return std::string();
 }

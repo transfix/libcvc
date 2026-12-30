@@ -51,6 +51,13 @@ channel_flow_policy default_stdio_policy(stdio_name n) noexcept;
 /// (to_string); a msg-send envelope's (a dict with a `payload`) its payload's.
 std::string stdio_payload(const value_t &msg);
 
+/// The scope a stdio message was sent from: its sender's root path ("" for a program with no
+/// root), which the runtime adds to the envelope of a send on a bound stdio name, or on any
+/// channel with a policy (5.3 item 4). Nothing a program sends can set it: a program's data is
+/// the envelope's payload. None when the message has none (a host's post, or a send on a key
+/// with no policy), which an edge treats as another document's, never the outermost's.
+std::optional<std::string> stdio_scope(const value_t &msg);
+
 /// A stdin message as an edge posts it: the envelope a msg-send makes ({status "delivered" path
 /// content_type payload}), text/plain for a string, application/octet-stream for bytes.
 value_t stdin_envelope(const std::string &key, value_t payload);
@@ -61,7 +68,9 @@ public:
     std::string in, out, err;
   };
 
-  /// A pump over `sched` with the host's three keys.
+  /// A pump over `sched` with the host's three keys. An empty `in` is a host with no stdin to
+  /// give (under a full-screen UI, a relay's document): the binding's stdin is a null slot, so
+  /// read-line gives nil at once, and feed, end_stdin and stdin_used do nothing.
   stdio_pump(scheduler_base &sched, keys_t keys);
 
   /// The binding for the processes the host starts: a host-owned channel slot on each key.

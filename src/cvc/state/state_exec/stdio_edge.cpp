@@ -10,6 +10,7 @@
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stdio_edge.h>
 #include <cvc/state/state_exec/stdio_pump.h>
+#include <cvc/state/state_exec/utf8.h>
 #include <iostream>
 #include <limits>
 
@@ -147,6 +148,94 @@ std::string terminal_escaper::finish() {
   return escape_controls(rest);
 }
 
+namespace {
+constexpr char kHex[] = "0123456789abcdef";
+// The longest text one character becomes: four bytes as \xNN.
+constexpr std::size_t kLongestEscape = 16;
+
+void append_hex(std::string &out, std::string_view bytes) {
+  for (const char ch : bytes) {
+    const auto c = static_cast<unsigned char>(ch);
+    out += "\\x";
+    out += kHex[c >> 4];
+    out += kHex[c & 0xf];
+  }
+}
+
+// Whether a line of a log shows `cp` as \xNN: a control but a tab, and what a log's reader may
+// take for a line's end or a change of direction (U+2028, U+2029, the bidi marks, embeddings,
+// overrides and isolates), as log_line_text writes them (proc_host.h).
+bool escaped_in_a_line(char32_t cp) {
+  return (cp < 0x20 && cp != '\t') || (cp >= 0x7f && cp <= 0x9f) || cp == 0x061c || cp == 0x200e ||
+         cp == 0x200f || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+}
+} // namespace
+
+void each_stdio_line(std::string_view text, const std::function<void(std::string_view line)> &line,
+                     std::size_t max) {
+  max = std::max(max, kLongestEscape);
+  std::string out;
+  while (!text.empty()) {
+    const std::size_t nl = text.find('\n');
+    std::string_view src = text.substr(0, nl);
+    text.remove_prefix(nl == std::string_view::npos ? text.size() : nl + 1);
+    if (nl != std::string_view::npos && !src.empty() && src.back() == '\r')
+      src.remove_suffix(1); // a CRLF ends the line as an LF does
+    out.clear();
+    for (std::size_t at = 0; at < src.size();) {
+      char32_t cp = 0;
+      std::size_t len = 1;
+      const bool escape = !utf8::decode(src, at, cp, len) || escaped_in_a_line(cp);
+      if (out.size() + (escape ? 4 * len : len) > max) {
+        line(out); // full: the rest of the source line follows as the next
+        out.clear();
+      }
+      if (escape)
+        append_hex(out, src.substr(at, len));
+      else
+        out.append(src.substr(at, len));
+      at += len;
+    }
+    line(out);
+  }
+}
+
+std::string label_stdio_lines(std::string_view label, std::string_view text, std::size_t max) {
+  std::string out;
+  out.reserve(text.size() + label.size() + 4);
+  each_stdio_line(
+      text,
+      [&](std::string_view line) {
+        out += '[';
+        out += label;
+        out += "] ";
+        out += line;
+        out += '\n';
+      },
+      max);
+  return out;
+}
+
+std::string stdio_label(std::string_view text, std::size_t max) {
+  std::string out;
+  for (std::size_t at = 0; at < text.size();) {
+    char32_t cp = 0;
+    std::size_t len = 1;
+    const bool escape =
+        !utf8::decode(text, at, cp, len) || escaped_in_a_line(cp) || cp == ']' || cp == '\t';
+    if (out.size() + (escape ? 4 * len : len) > max) {
+      out += "...";
+      break;
+    }
+    if (escape)
+      append_hex(out, text.substr(at, len));
+    else
+      out.append(text.substr(at, len));
+    at += len;
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // The OS half
 // ---------------------------------------------------------------------------
@@ -155,11 +244,14 @@ namespace {
 constexpr int index_of(stdio_name n) { return n == stdio_name::err ? 1 : 0; }
 
 #if CVC_STDIO_EDGE_THREADS && !defined(_WIN32)
-// Write all of `data` to `fd`. False when the reader has gone (EPIPE) or the write failed. A
+// Write all of `data` to `fd`. False when the reader has gone (EPIPE), the write failed, or the
+// edge gave it up (`abandoned`, between two writes). A
 // SIGPIPE the write raises is held in this thread's mask (the writer blocks it) and taken back
 // here, unless one was pending before (IO-9a's pattern, process.cpp).
-bool write_all(int fd, std::string_view data) {
+bool write_all(int fd, std::string_view data, const std::atomic<bool> &abandoned) {
   while (!data.empty()) {
+    if (abandoned.load())
+      return false;
     sigset_t pipe_set, pending;
     sigemptyset(&pipe_set);
     sigaddset(&pipe_set, SIGPIPE);
@@ -199,12 +291,15 @@ HANDLE os_handle(int fd) {
 }
 
 // Write all of `data` to `fd`'s handle, bypassing the C library's text mode (IO-Q4 (a)). False
-// when the reader has gone (ERROR_NO_DATA, ERROR_BROKEN_PIPE) or the write failed.
-bool write_all(int fd, std::string_view data) {
+// when the reader has gone (ERROR_NO_DATA, ERROR_BROKEN_PIPE), the write failed, or the edge gave
+// it up (`abandoned`: the write in progress was cancelled).
+bool write_all(int fd, std::string_view data, const std::atomic<bool> &abandoned) {
   const HANDLE h = os_handle(fd);
   if (h == INVALID_HANDLE_VALUE)
     return false;
   while (!data.empty()) {
+    if (abandoned.load())
+      return false;
     const DWORD want =
         static_cast<DWORD>(std::min<std::size_t>(data.size(), std::numeric_limits<DWORD>::max()));
     DWORD wrote = 0;
@@ -221,6 +316,70 @@ bool fd_is_console(int fd) {
     return false;
   DWORD mode = 0;
   return GetConsoleMode(h, &mode) != 0;
+}
+
+// A console's text (design 6.5): UTF-16 through WriteConsoleW, so it shows as it is whatever the
+// console's code page. A character cut across two writes waits in `carry` for its last bytes; a
+// malformed one shows as U+FFFD. False as write_all's.
+bool write_console(int fd, std::string &carry, std::string_view data,
+                   const std::atomic<bool> &abandoned) {
+  const HANDLE h = os_handle(fd);
+  std::string text = std::move(carry);
+  text.append(data);
+  const std::size_t keep = incomplete_utf8_tail(text);
+  carry.assign(text, text.size() - keep, keep);
+  text.resize(text.size() - keep);
+  constexpr std::size_t kPiece = 8192; // an older console takes 64 KiB a call at most
+  std::wstring wide;
+  for (std::string_view left = text; !left.empty();) {
+    std::string_view piece = left.substr(0, kPiece);
+    if (piece.size() < left.size())
+      piece.remove_suffix(incomplete_utf8_tail(piece));
+    left.remove_prefix(piece.size());
+    const int units =
+        MultiByteToWideChar(CP_UTF8, 0, piece.data(), static_cast<int>(piece.size()), nullptr, 0);
+    wide.resize(static_cast<std::size_t>(std::max(units, 0)));
+    MultiByteToWideChar(CP_UTF8, 0, piece.data(), static_cast<int>(piece.size()), wide.data(),
+                        units);
+    for (std::wstring_view w = wide; !w.empty();) {
+      DWORD wrote = 0;
+      if (abandoned.load() ||
+          !WriteConsoleW(h, w.data(), static_cast<DWORD>(w.size()), &wrote, nullptr))
+        return false;
+      w.remove_prefix(wrote);
+    }
+  }
+  return true;
+}
+
+// What a console's line editor gives, as UTF-8 at the end of `out` (design 6.5: ReadConsoleW, so
+// a typed character is itself whatever the console's code page); about `want` bytes. False at an
+// error, or a cancel. A Ctrl-C ends the read with nothing, and the input goes on: whether the
+// program does is the host's control handler's to say.
+bool read_console(HANDLE h, std::wstring &held, std::string &out, std::size_t want) {
+  std::wstring wide(std::clamp<std::size_t>(want / 3, 1, 8192), L'\0');
+  DWORD n = 0;
+  SetLastError(ERROR_SUCCESS);
+  if (!ReadConsoleW(h, wide.data(), static_cast<DWORD>(wide.size()), &n, nullptr))
+    return false;
+  if (n == 0)
+    return GetLastError() == ERROR_OPERATION_ABORTED;
+  wide.resize(n);
+  wide.insert(0, held); // a surrogate pair cut by the last read
+  held.clear();
+  if (wide.back() >= 0xD800 && wide.back() <= 0xDBFF) {
+    held.assign(1, wide.back());
+    wide.pop_back();
+  }
+  if (wide.empty())
+    return true;
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+  const std::size_t at = out.size();
+  out.resize(at + static_cast<std::size_t>(std::max(bytes, 0)));
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data() + at,
+                      bytes, nullptr, nullptr);
+  return true;
 }
 #else
 // No threads (WASI, Emscripten): straight to the descriptor.
@@ -261,17 +420,37 @@ struct stdio_edge::shared {
   int wake_pipe[2] = {-1, -1};
 #endif
   // stdout and stderr
+  struct chunk {
+    std::string bytes;
+    bool escape = false; // write_escaped's: toward a terminal, escaped even with `raw`
+  };
   struct output {
-    std::deque<std::string> q;
+    std::deque<chunk> q;
     std::size_t bytes = 0; // queued, and being written
-    bool writing = false;
     bool gone = false;
-    terminal_escaper esc; // the writer's alone
+    terminal_escaper esc; // the writer's alone, as `carry`
+#if defined(_WIN32)
+    bool console = false; // a real one: WriteConsoleW
+    std::string carry;    // a character cut across two writes to it
+#endif
   } out[2];
+#if defined(_WIN32)
+  bool read_in_console = false; // a real one: ReadConsoleW
+#endif
   std::uint64_t lost = 0;
   bool writer_stop = false;
+  bool writer_done = false;     // the writer thread has returned
+  bool writer_detached = false; // finish left it in a write it couldn't end
+  bool all_written = true;      // what finish or shutdown returned
+  // finish gave the output up: the writer writes nothing more.
+  std::atomic<bool> abandoned{false};
   std::thread writer;
   bool shut = false;
+
+  bool drained() const { // under m
+    return std::all_of(std::begin(out), std::end(out),
+                       [](const output &x) { return x.gone || x.bytes == 0; });
+  }
 
   void notify_wake() {
     std::lock_guard<std::mutex> lock(wake_m);
@@ -341,6 +520,7 @@ void reader_main(std::shared_ptr<stdio_edge::shared> s) {
   std::vector<std::string> msgs;
 #if defined(_WIN32)
   const HANDLE h = os_handle(s->o.in_fd);
+  std::wstring held; // half of a surrogate pair a console's read cut
 #endif
   for (;;) {
     std::size_t want = 0;
@@ -362,13 +542,19 @@ void reader_main(std::shared_ptr<stdio_edge::shared> s) {
     std::size_t got = 0;
     bool end = false;
 #if defined(_WIN32)
-    DWORD n = 0;
-    if (h == INVALID_HANDLE_VALUE ||
-        !ReadFile(h, buf.data(), static_cast<DWORD>(want), &n, nullptr))
-      end = true; // EOF on a pipe (ERROR_BROKEN_PIPE), a cancel at shutdown, or an error
-    else if (n == 0)
-      end = true; // EOF on a file, or Ctrl-Z on a console
-    got = n;
+    if (s->read_in_console) {
+      buf.clear();
+      end = !read_console(h, held, buf, want); // Ctrl-Z is a line of its own (the splitter's)
+      got = buf.size();
+    } else {
+      DWORD n = 0;
+      if (h == INVALID_HANDLE_VALUE ||
+          !ReadFile(h, buf.data(), static_cast<DWORD>(want), &n, nullptr))
+        end = true; // EOF on a pipe (ERROR_BROKEN_PIPE), a cancel at shutdown, or an error
+      else if (n == 0)
+        end = true; // EOF on a file
+      got = n;
+    }
 #else
     const int ready = wait_readable(s->o.in_fd, s->wake_pipe[0]);
     if (ready == 0)
@@ -424,6 +610,14 @@ void writer_main(std::shared_ptr<stdio_edge::shared> s) {
   sigaddset(&pipe_set, SIGPIPE);
   pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr);
 #endif
+  const auto put = [&s](int i, std::string_view data) {
+#if defined(_WIN32)
+    if (s->out[i].console)
+      return write_console(s->fd_of(i), s->out[i].carry, data, s->abandoned);
+#endif
+    return write_all(s->fd_of(i), data, s->abandoned);
+  };
+  std::deque<stdio_edge::shared::chunk> chunks;
   for (;;) {
     int i = -1;
     std::string data;
@@ -436,20 +630,27 @@ void writer_main(std::shared_ptr<stdio_edge::shared> s) {
       if (i < 0)
         break; // stopping, and nothing is left
       // Everything queued, in one write (6.4's buffering: as soon as it is queued).
-      stdio_edge::shared::output &o = s->out[i];
-      for (std::string &m : o.q)
-        data += m;
-      o.q.clear();
-      o.writing = true;
+      chunks.swap(s->out[i].q);
     }
-    const std::size_t taken = data.size();
+    std::size_t taken = 0;
     stdio_edge::shared::output &o = s->out[i];
-    if (s->term[i] && !s->o.raw)
-      data = o.esc.feed(data);
-    const bool ok = write_all(s->fd_of(i), data);
+    for (stdio_edge::shared::chunk &c : chunks) {
+      taken += c.bytes.size();
+      if (!s->term[i]) {
+        data += c.bytes;
+      } else if (s->o.raw && !c.escape) {
+        data += o.esc.finish(); // what an escaped message left held can't join a raw one
+        data += c.bytes;
+      } else {
+        data += o.esc.feed(c.bytes);
+      }
+    }
+    chunks.clear();
+    const bool ok = put(i, data);
     {
       std::lock_guard<std::mutex> lock(s->m);
-      o.writing = false;
+      if (s->abandoned.load())
+        break; // finish has counted this as lost, and nothing waits for it
       o.bytes -= std::min(o.bytes, taken);
       if (!ok && !o.gone) {
         o.gone = true; // EPIPE: the consumer has left
@@ -469,8 +670,13 @@ void writer_main(std::shared_ptr<stdio_edge::shared> s) {
       gone = s->out[i].gone;
     }
     if (!gone && s->out[i].esc.holding())
-      (void)write_all(s->fd_of(i), s->out[i].esc.finish());
+      (void)put(i, s->out[i].esc.finish());
   }
+  {
+    std::lock_guard<std::mutex> lock(s->m);
+    s->writer_done = true;
+  }
+  s->cv.notify_all();
 }
 
 } // namespace
@@ -486,7 +692,10 @@ stdio_edge::stdio_edge(stdio_edge_options options) : s_(std::make_shared<shared>
   s_->term[1] = s_->o.err_terminal.value_or(fd_is_terminal(s_->o.err_fd));
 #if CVC_STDIO_EDGE_THREADS
 #if defined(_WIN32)
-  s_->in_console = s_->o.in_console.value_or(fd_is_console(s_->o.in_fd));
+  s_->read_in_console = fd_is_console(s_->o.in_fd);
+  s_->in_console = s_->o.in_console.value_or(s_->read_in_console);
+  s_->out[0].console = fd_is_console(s_->o.out_fd);
+  s_->out[1].console = fd_is_console(s_->o.err_fd);
   // What the C library still writes to a pipe or a file (a host's own lines) is binary too, so
   // LF stays LF there as in the edge's own writes (IO-Q4 (a)). A console keeps its mode.
   std::cout.flush();
@@ -621,7 +830,13 @@ std::size_t stdio_edge::room(stdio_name n) const {
 #endif
 }
 
-bool stdio_edge::write(stdio_name n, std::string_view bytes) {
+bool stdio_edge::write(stdio_name n, std::string_view bytes) { return queue(n, bytes, false); }
+
+bool stdio_edge::write_escaped(stdio_name n, std::string_view bytes) {
+  return queue(n, bytes, true);
+}
+
+bool stdio_edge::queue(stdio_name n, std::string_view bytes, bool escape) {
   if (n == stdio_name::in)
     return false;
   const int i = index_of(n);
@@ -635,7 +850,7 @@ bool stdio_edge::write(stdio_name n, std::string_view bytes) {
     }
     if (bytes.empty())
       return true;
-    o.q.emplace_back(bytes);
+    o.q.push_back({std::string(bytes), escape});
     o.bytes += bytes.size();
   }
   s_->cv.notify_all();
@@ -646,13 +861,23 @@ bool stdio_edge::write(stdio_name n, std::string_view bytes) {
     return false;
   }
   const int fd = i == 0 ? s_->o.out_fd : s_->o.err_fd;
-  const bool ok =
-      s_->term[i] && !s_->o.raw ? write_all(fd, s_->esc[i].feed(bytes)) : write_all(fd, bytes);
+  const bool ok = s_->term[i] && (escape || !s_->o.raw)
+                      ? write_all(fd, s_->esc[i].feed(bytes))
+                      : write_all(fd, s_->esc[i].finish() + std::string(bytes));
   if (!ok) {
     s_->gone[i] = true;
     s_->lost += bytes.size();
   }
   return ok;
+#endif
+}
+
+bool stdio_edge::writer_detached() const {
+#if CVC_STDIO_EDGE_THREADS
+  std::lock_guard<std::mutex> lock(s_->m);
+  return s_->writer_detached;
+#else
+  return false;
 #endif
 }
 
@@ -692,41 +917,98 @@ std::uint64_t stdio_edge::lost_bytes() const {
 void stdio_edge::flush() {
 #if CVC_STDIO_EDGE_THREADS
   std::unique_lock<std::mutex> lock(s_->m);
-  s_->cv.wait(lock, [&] {
-    for (const shared::output &o : s_->out)
-      if (!o.gone && o.bytes > 0)
-        return false;
-    return true;
-  });
+  s_->cv.wait(lock, [&] { return s_->drained(); });
 #endif
 }
 
-void stdio_edge::shutdown() {
+void stdio_edge::shutdown() { (void)end(std::nullopt); }
+
+bool stdio_edge::finish(std::chrono::milliseconds limit) { return end(limit); }
+
+bool stdio_edge::end(std::optional<std::chrono::milliseconds> limit) {
 #if CVC_STDIO_EDGE_THREADS
+  const auto until = std::chrono::steady_clock::now() + limit.value_or(std::chrono::hours(0));
   {
-    std::lock_guard<std::mutex> lock(s_->m);
+    std::unique_lock<std::mutex> lock(s_->m);
     if (s_->shut)
-      return;
+      return s_->all_written;
+    if (!limit)
+      s_->cv.wait(lock, [&] { return s_->drained(); });
+    else
+      s_->all_written = s_->cv.wait_until(lock, until, [&] { return s_->drained(); });
   }
-  flush();
-  set_wake(nullptr);
+  set_wake(nullptr); // from here no thread calls the host
   {
     std::lock_guard<std::mutex> lock(s_->m);
     s_->shut = true;
     s_->stopping = true;
     s_->writer_stop = true;
+    if (!s_->all_written)
+      give_up();
   }
   s_->cv.notify_all();
-  if (s_->writer.joinable())
-    s_->writer.join();
+  if (s_->writer.joinable()) {
+    if (limit && !writer_ends(until)) {
+      s_->writer.detach(); // it holds only `shared`, and writes nothing more
+      std::lock_guard<std::mutex> lock(s_->m);
+      s_->writer_detached = true;
+    } else {
+      s_->writer.join();
+    }
+  }
   stop_reader();
+  std::lock_guard<std::mutex> lock(s_->m);
+  return s_->all_written;
 #else
+  (void)limit;
   // No writer thread: what the escaper holds toward a terminal (a CR, a cut sequence) goes now.
   for (int i = 0; i < 2; ++i)
-    if (s_->term[i] && !s_->o.raw && !s_->gone[i] && s_->esc[i].holding())
+    if (s_->term[i] && !s_->gone[i] && s_->esc[i].holding())
       (void)write_all(i == 0 ? s_->o.out_fd : s_->o.err_fd, s_->esc[i].finish());
+  return true;
 #endif
 }
+
+#if CVC_STDIO_EDGE_THREADS
+// Under the lock: the output isn't waited for any more. What is queued, and what is in a write
+// that hasn't ended, is lost.
+void stdio_edge::give_up() {
+  s_->all_written = false;
+  s_->abandoned.store(true);
+  for (shared::output &o : s_->out) {
+    if (!o.gone)
+      s_->lost += o.bytes;
+    o.q.clear();
+    o.bytes = 0;
+  }
+}
+
+// Whether the writer, told to stop, has returned: by `until` when nothing was given up (what an
+// escaper held is still to write), else a moment after its write was cancelled, where it can be.
+bool stdio_edge::writer_ends(std::chrono::steady_clock::time_point until) {
+  using namespace std::chrono_literals;
+  std::unique_lock<std::mutex> lock(s_->m);
+  const auto done = [&] { return s_->writer_done; };
+  if (!s_->abandoned.load()) {
+    if (s_->cv.wait_until(lock, std::max(until, std::chrono::steady_clock::now() + 100ms), done))
+      return true;
+    give_up();
+  }
+#if defined(_WIN32)
+  // A write in progress is cancelled; one about to start is caught by the next try.
+  const HANDLE thread = static_cast<HANDLE>(s_->writer.native_handle());
+  for (int tries = 0; tries < 50 && !s_->writer_done; ++tries) {
+    lock.unlock();
+    CancelSynchronousIo(thread);
+    lock.lock();
+    s_->cv.wait_for(lock, 10ms, done);
+  }
+  return s_->writer_done;
+#else
+  return s_->cv.wait_for(lock, 50ms, done); // nothing ends a blocked write but its reader
+#endif
+}
+#endif
 
 void stdio_edge::stop_reader() {
 #if CVC_STDIO_EDGE_THREADS
@@ -785,96 +1067,115 @@ bool stdio_edge::reader_detached() const {
 }
 
 // ---------------------------------------------------------------------------
-// run_with_stdio: the scheduler's thread
+// stdio_driver and run_with_stdio: the scheduler's thread
 // ---------------------------------------------------------------------------
 
-namespace {
-// What each pump pass moves between the edge and the scheduler; true when anything moved.
-struct stdio_loop {
-  scheduler &sched;
-  stdio_pump &pump;
-  stdio_edge &edge;
-  std::deque<value_t> held; // read, not yet fed
-  bool in_closed = false;
-  bool out_closed[2] = {false, false};
+stdio_sink stdio_edge_sink(stdio_edge &edge, stdio_edge_sink_options options) {
+  stdio_sink sink;
+  sink.room = [&edge](stdio_name n) { return edge.room(n); };
+  sink.gone = [&edge](stdio_name n) { return edge.gone(n); };
+  sink.write = [&edge, o = std::move(options)](stdio_name n, const value_t &msg) {
+    if (o.own_scope || o.mounted) {
+      const std::optional<std::string> from = stdio_scope(msg);
+      if (o.mounted || !from || *from != *o.own_scope) {
+        std::string label = o.label ? o.label(from.value_or(std::string())) : from.value_or("");
+        if (label.empty())
+          label = "?";
+        edge.write_escaped(n, label_stdio_lines(stdio_label(label), stdio_payload(msg)));
+        return;
+      }
+    }
+    edge.write(n, stdio_payload(msg));
+  };
+  return sink;
+}
 
-  // An output whose consumer has left: its channel closes `gone`, so a print parked there and
-  // every later one raises (IO-Q2 (a)), and what it still queued is counted as lost.
-  bool close_gone(stdio_name n, int i) {
-    if (out_closed[i])
-      return false;
-    out_closed[i] = true;
-    pump.close_out(n, "gone",
-                   n == stdio_name::out ? "the reader of stdout has gone"
-                                        : "the reader of stderr has gone");
-    pump.note_lost(pump.drain(n, std::numeric_limits<std::size_t>::max()).size());
-    return true;
+stdio_driver::stdio_driver(scheduler_base &sched, stdio_pump &pump, stdio_sink out, stdio_edge *in)
+    : sched_(sched), pump_(pump), out_(std::move(out)), in_(in),
+      in_closed_(in == nullptr || pump.keys().in.empty()) {}
+
+// An output whose consumer has left: its channel closes `gone`, so a print parked there and every
+// later one raises (IO-Q2 (a)), and what it still queued is counted as lost.
+bool stdio_driver::close_gone(stdio_name n, int i) {
+  out_closed_[i] = true;
+  pump_.close_out(n, "gone",
+                  n == stdio_name::out ? "the reader of stdout has gone"
+                                       : "the reader of stderr has gone");
+  pump_.note_lost(pump_.drain(n, std::numeric_limits<std::size_t>::max()).size());
+  return true;
+}
+
+bool stdio_driver::drain(stdio_name n) {
+  if (n == stdio_name::in)
+    return false;
+  const int i = index_of(n);
+  if (out_closed_[i]) {
+    // Sent before the close took: nowhere to go.
+    const std::size_t rest = pump_.drain(n, std::numeric_limits<std::size_t>::max()).size();
+    pump_.note_lost(rest);
+    return rest > 0;
   }
-
-  bool drain_out(stdio_name n) {
-    const int i = index_of(n);
-    bool moved = false;
-    if (edge.gone(n))
-      return close_gone(n, i);
-    if (out_closed[i]) {
-      // Sent before the close took: nowhere to go.
-      std::vector<value_t> rest = pump.drain(n, std::numeric_limits<std::size_t>::max());
-      pump.note_lost(rest.size());
-      return !rest.empty();
-    }
-    while (pump.pending(n)) {
-      const std::size_t room = edge.room(n);
-      if (room == 0)
-        break; // the writer's queue is full: stdout stays full, and its printers park
-      for (const value_t &m : pump.drain(n, room))
-        edge.write(n, stdio_payload(m));
-      moved = true;
-    }
-    return moved;
+  if (out_.gone && out_.gone(n))
+    return close_gone(n, i);
+  bool moved = false;
+  while (pump_.pending(n)) {
+    const std::size_t room = out_.room ? out_.room(n) : std::numeric_limits<std::size_t>::max();
+    if (room == 0)
+      break; // the sink is full: the channel stays full, and its printers park
+    for (const value_t &m : pump_.drain(n, room))
+      out_.write(n, m);
+    moved = true;
   }
+  return moved;
+}
 
-  bool once() {
-    bool moved = false;
-    // A program closed its stdin: nothing more is read, so the reader stops, and a terminal's lines
-    // stay the shell's. The edge doesn't own in_fd, so it stays open: a pipe's writer waits once
-    // the pipe is full and gets EPIPE only when the process exits, as with a program that stops
-    // reading without close(0). A caller that owns fd 0 (cvc exec) can close it after stop_reader.
-    if (!in_closed && sched.channel_closed(pump.key(stdio_name::in)) != nullptr) {
-      in_closed = true;
-      held.clear();
-      edge.stop_reader();
-      moved = true;
-    }
-    // stdin: the reader starts at a program's first use, and what it read is fed while stdin
-    // takes it, so nothing is posted into a full channel (IO-1 drops those).
-    if (!in_closed) {
-      if (!edge.reader_started() && pump.stdin_used())
-        edge.start_reader();
-      if (edge.reader_started()) {
-        if (held.empty()) {
-          std::deque<std::string> got;
-          if (edge.take_input(got) > 0) {
-            const bool bytes = edge.options().stdin_bytes;
-            for (std::string &m : got)
-              held.push_back(bytes ? make_bytes(std::move(m)) : value_t(std::move(m)));
-            moved = true;
-          }
-        }
-        if (!held.empty() && pump.feed(held) > 0)
-          moved = true;
-        if (held.empty() && edge.input_ended()) {
-          pump.end_stdin();
-          in_closed = true;
+bool stdio_driver::output_waits() const {
+  for (const stdio_name n : {stdio_name::out, stdio_name::err})
+    if (!out_closed_[index_of(n)] && pump_.pending(n) && !(out_.gone && out_.gone(n)))
+      return true;
+  return false;
+}
+
+bool stdio_driver::pass() {
+  bool moved = false;
+  // A program closed its stdin: nothing more is read, so the reader stops, and a terminal's lines
+  // stay the shell's. The edge doesn't own in_fd, so it stays open: a pipe's writer waits once
+  // the pipe is full and gets EPIPE only when the process exits, as with a program that stops
+  // reading without close(0). A caller that owns fd 0 (cvc exec) can close it after stop_reader.
+  if (!in_closed_ && sched_.channel_closed(pump_.key(stdio_name::in)) != nullptr) {
+    in_closed_ = true;
+    held_.clear();
+    in_->stop_reader();
+    moved = true;
+  }
+  // stdin: the reader starts at a program's first use, and what it read is fed while stdin takes
+  // it, so nothing is posted into a full channel (IO-1 drops those).
+  if (!in_closed_) {
+    if (!in_->reader_started() && pump_.stdin_used())
+      in_->start_reader();
+    if (in_->reader_started()) {
+      if (held_.empty()) {
+        std::deque<std::string> got;
+        if (in_->take_input(got) > 0) {
+          const bool bytes = in_->options().stdin_bytes;
+          for (std::string &m : got)
+            held_.push_back(bytes ? make_bytes(std::move(m)) : value_t(std::move(m)));
           moved = true;
         }
       }
+      if (!held_.empty() && pump_.feed(held_) > 0)
+        moved = true;
+      if (held_.empty() && in_->input_ended()) {
+        pump_.end_stdin();
+        in_closed_ = true;
+        moved = true;
+      }
     }
-    moved = drain_out(stdio_name::out) || moved;
-    moved = drain_out(stdio_name::err) || moved;
-    return moved;
   }
-};
-} // namespace
+  moved = drain(stdio_name::out) || moved;
+  moved = drain(stdio_name::err) || moved;
+  return moved;
+}
 
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
                              stdio_run_stats *stats) {
@@ -912,12 +1213,12 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
   stdio_run_stats &st = stats ? *stats : counted;
   st = {};
 
-  stdio_loop loop{sched, pump, edge};
+  stdio_driver loop(sched, pump, stdio_edge_sink(edge), &edge);
   std::uint64_t taken = 0;
   bool waited_out = false; // the last wait ran its whole bound with no wake
   for (;;) {
     ws->posted.store(false);
-    const bool moved = loop.once();
+    const bool moved = loop.pass();
     if (waited_out && moved)
       ++st.stalls; // work was waiting, and nothing woke the loop for it
     waited_out = false;
@@ -953,13 +1254,9 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
   // Every process has ended: what stdout and stderr hold goes out, however long the consumer
   // takes (IO-Q5 (a)).
   for (;;) {
-    bool left = false;
-    for (const stdio_name n : {stdio_name::out, stdio_name::err}) {
-      loop.drain_out(n);
-      if (pump.pending(n) && !edge.gone(n))
-        left = true;
-    }
-    if (!left)
+    loop.drain(stdio_name::out);
+    loop.drain(stdio_name::err);
+    if (!loop.output_waits())
       break;
     edge.flush();
   }

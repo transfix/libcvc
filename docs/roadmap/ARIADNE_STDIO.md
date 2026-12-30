@@ -594,6 +594,11 @@ channels:
   text can't set it.
 - The edge uses it to label lines (S10) and to decide what is escaped (S3).
 - Channels without a policy keep today's envelope.
+- **Built in IO-3a**, as the envelope's `scope`. `stdio_edge_sink` compares it with the outermost
+  document's scope: that document's own text goes out as it is (raw toward a terminal only with
+  the raw option), and any other's is split, labelled and escaped. A message with no scope (a
+  host's post) is treated as another document's. A mount's own keys are always labelled, whatever
+  scope a message there claims.
 
 ### 5.4 The host edge: where channels meet the OS
 
@@ -1360,6 +1365,9 @@ a `room-call`'s arguments. So under arisrv:
 
 - **Exit.** At a document's quit the edge drains `stdout` and `stderr` before the host exits:
   bounded by 2 s, then counted as lost, as `finish_signals(2.0)` bounds signals.
+  `stdio_edge::finish(limit)` (IO-3a) is that bound. On Windows it cancels the write that is
+  stuck. On POSIX nothing ends a blocked write but its reader, so the writer thread is left behind,
+  holding only its own state: it writes nothing more and never calls the host.
 - **A sub-app's quit** closes its `own` channels `done`.
 
 ### 6.5 Windows and POSIX
@@ -1381,7 +1389,7 @@ POSIX here means six systems: Linux, macOS, FreeBSD, OpenBSD, NetBSD and Haiku.
 | A reader that left | `SIGPIPE`, then `EPIPE`. Which thread gets the signal differs by system (6.5.1) | `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE` | the hosts ignore SIGPIPE; a process-wide `SIG_IGN` holds on all six. Close `stdout` `gone` |
 | Handing fds to a child | `O_CLOEXEC` and `dup2`, then the rest closed: `close_range` on Linux, `closefrom` on the BSDs, a loop on macOS and Haiku (6.5.1) | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | SH17a already does both, with a loop off Linux; nothing new |
 | Running a program (5.10) | `fork`, `setsid`, `dup2`, the rest closed, then `execve` of an absolute path. It dies with the host only on Linux (`PR_SET_PDEATHSIG`) and FreeBSD (`procctl(PROC_PDEATHSIG_CTL)`) | `CreateProcessW` with `lpApplicationName`, the handle list and a job per program; batch files refused | one helper in `cvc/core/process`, from SH17a's code |
-| Ctrl-C | SIGINT to the group | `CTRL_C_EVENT` to the console group | unchanged: `host_signals` and `on_signal:` |
+| Ctrl-C | SIGINT to the group | `CTRL_C_EVENT` to the console group | `host_signals` and `on_signal:`; on Windows a console control handler gives a host that traps signals SIGINT for Ctrl-C and Ctrl-Break and SIGTERM for a close, a log-off or a shutdown (IO-3a) |
 | Browser and WASI builds | — | — | xterm.js or the page console; under node, WASI fds. `proc-*` is refused, since `can_run()` is false |
 
 #### 6.5.1 The six POSIX systems
@@ -1604,6 +1612,13 @@ critical settings now, and a relay was recently found crashable by any client: u
   - A sub-app's or guest's lines in a log carry their source, added by the host and never taken
     from the text.
   - A line can't end early and fake the next label, because the escaping in S3 covers `\r`.
+  - Escaping alone was not enough: S3 leaves `\n` as it is, so a message with a newline in it
+    could start a line that looked like another source's. `each_stdio_line` (IO-3a) splits labelled
+    output at every newline and labels each piece. A piece is at most 4 KiB, and the rest of a
+    longer line follows as the next. Labelled output is escaped toward pipes and files too, and
+    covers what a log's reader may take for a line's end or a change of direction (U+2028, U+2029
+    and the bidi controls), as `proc-run`'s log lines do.
+  - A label is escaped too, `]` included, so a mount's name can't end its own label.
 - **S11. No shell, and only the programs and arguments the host named.**
   - `proc-run` takes an argument list, never a command line to parse.
   - The program must be on the host's list, fixed to an absolute path at startup. On Windows,

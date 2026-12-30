@@ -1,13 +1,16 @@
 // IO-2b (docs/roadmap/ARIADNE_STDIO.md 5.4, 6.4, 6.5, S3, S9; stdio_edge.h): the OS half of a
 // host's stdio edge over plain pipes, with the terminal checks injected. The stdin splitter, the
 // terminal escaper, the reader and writer threads, a consumer that left, shutdown with the reader
-// blocked, and run_with_stdio, cvc exec's loop, on the sync scheduler.
+// blocked, and run_with_stdio, cvc exec's loop, on the sync scheduler. IO-3a: labelled output, the
+// outermost document's told from the rest, an end that doesn't wait for the consumer for ever,
+// and a real console on Windows.
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
@@ -16,16 +19,21 @@
 #include <cvc/state/state_exec/stdio_pump.h>
 #include <deque>
 #include <gtest/gtest.h>
+#include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(_WIN32)
+#include "own_console.h"
+
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <csignal>
 #include <fcntl.h> // F_SETNOSIGPIPE (macOS, NetBSD)
+#include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -287,6 +295,60 @@ TEST(TerminalEscaper, ASequenceCutAtTheEndIsEscapedAtFinish) {
 
 // --- the reader ---
 
+// --- labelled output (S5, S10) ---
+
+TEST(StdioLabels, ANewlineInAMessageCantForgeALabel) {
+  EXPECT_EQ(label_stdio_lines("kid", "x\n[arisrv] proc:1 start /bin/sh (0 args)\n"),
+            "[kid] x\n[kid] [arisrv] proc:1 start /bin/sh (0 args)\n");
+  // The last line is whole without its newline: the next message starts a line of its own.
+  EXPECT_EQ(label_stdio_lines("kid", "no newline"), "[kid] no newline\n");
+  EXPECT_EQ(label_stdio_lines("kid", "\n\n"), "[kid] \n[kid] \n");
+  EXPECT_EQ(label_stdio_lines("kid", ""), "");
+}
+
+TEST(StdioLabels, WhatALogReaderMayTakeForALinesEndIsEscaped) {
+  // A CR alone would write over the label; one before the LF is the line's end.
+  EXPECT_EQ(label_stdio_lines("k", "a\r\nb\rc\r\r\n"), "[k] a\n[k] b\\x0dc\\x0d\n");
+  EXPECT_EQ(label_stdio_lines("k", "a\xe2\x80\xa8"
+                                   "b\xe2\x80\xa9"
+                                   "c\xc2\x85"
+                                   "d\v\f"),
+            "[k] a\\xe2\\x80\\xa8"
+            "b\\xe2\\x80\\xa9"
+            "c\\xc2\\x85"
+            "d\\x0b\\x0c\n");
+  // The bidi controls, which turn the label's text around.
+  EXPECT_EQ(label_stdio_lines("k", "\xe2\x80\xae"
+                                   "x\xe2\x81\xa6"),
+            "[k] \\xe2\\x80\\xae"
+            "x\\xe2\\x81\\xa6\n");
+  EXPECT_EQ(label_stdio_lines("k", "\x1b]2;t\x07 caf\xc3\xa9\t\xff\n"),
+            "[k] \\x1b]2;t\\x07 caf\xc3\xa9\t\\xff\n");
+}
+
+TEST(StdioLabels, ALongLineIsCutBetweenCharactersAndLosesNothing) {
+  std::string text, back;
+  for (int i = 0; i < 6000; ++i)
+    text += i % 7 == 0 ? "\x1b" : i % 3 == 0 ? "\xe2\x82\xac" : "x";
+  std::size_t lines = 0;
+  each_stdio_line(text, [&](std::string_view line) {
+    EXPECT_LE(line.size(), kStdioLineBytes);
+    EXPECT_EQ(line.find('\n'), std::string_view::npos);
+    back += line;
+    ++lines;
+  });
+  EXPECT_GE(lines, 3u);
+  EXPECT_EQ(back, escape_controls(text));
+}
+
+TEST(StdioLabels, ALabelCantCloseItself) {
+  EXPECT_EQ(stdio_label("panel"), "panel");
+  EXPECT_EQ(stdio_label("a] [arisrv\n"), "a\\x5d [arisrv\\x0a");
+  EXPECT_EQ(stdio_label(std::string(80, 'n'), 10), std::string(10, 'n') + "...");
+}
+
+// --- the edge's threads ---
+
 TEST(StdioEdge, ReadsLinesKeepingTheirNewlines) {
   os_pipe in, out;
   ASSERT_TRUE(put(in.w, "a\nb\n"));
@@ -414,6 +476,21 @@ TEST(StdioEdge, RawWritesControlsToATerminal) {
   EXPECT_EQ(slurp(out.r), "\x1b[1mbold\n");
 }
 
+TEST(StdioEdge, RawNeverCoversAnotherDocumentsText) {
+  os_pipe in, out;
+  {
+    stdio_edge_options o = pipes(in.r, out.w, out.w);
+    o.out_terminal = true;
+    o.raw = true;
+    stdio_edge edge(o);
+    edge.write(stdio_name::out, "\x1b[1mown\n");
+    edge.write_escaped(stdio_name::out, "\x1b[2mkid\n");
+    edge.write(stdio_name::out, "\x1b[3mown\n");
+  }
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), "\x1b[1mown\n\\x1b[2mkid\n\x1b[3mown\n");
+}
+
 TEST(StdioEdge, ASlowConsumerFillsTheQueueThenDrains) {
   os_pipe in, out;
   std::string data;
@@ -447,6 +524,214 @@ TEST(StdioEdge, ASlowConsumerFillsTheQueueThenDrains) {
   reader.join();
   EXPECT_EQ(got, data);
 }
+
+// Reads a pipe nobody else reads once `after` has passed, so a finish that ignored its limit
+// ends late rather than never.
+struct late_reader {
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> read{false};
+  std::thread t;
+  late_reader(int fd, std::chrono::milliseconds after)
+      : t([this, fd, after] {
+          if (!eventually([&] { return cancelled.load(); }, after)) {
+            read = true;
+            slurp(fd);
+          }
+        }) {}
+  ~late_reader() {
+    cancelled = true;
+    if (t.joinable())
+      t.join();
+  }
+};
+
+// Whether `fd`, a pipe's read end, holds anything.
+bool readable(int fd) {
+#if defined(_WIN32)
+  DWORD held = 0;
+  return PeekNamedPipe(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), nullptr, 0, nullptr, &held,
+                       nullptr) &&
+         held > 0;
+#else
+  pollfd p{fd, POLLIN, 0};
+  return ::poll(&p, 1, 0) == 1;
+#endif
+}
+
+TEST(StdioEdge, FinishGivesUpAtItsLimitAndCountsWhatIsLeft) {
+  os_pipe in, out;
+  const std::string first(1 << 20, 'a'), second = "SECOND\n";
+  std::atomic<bool> owner_gone{false}, called_late{false};
+  std::string got;
+  {
+    late_reader late(out.r, 20s);
+    auto edge = std::make_unique<stdio_edge>(pipes(in.r, out.w, out.w));
+    edge->set_wake([&] {
+      if (owner_gone)
+        called_late = true; // the host's state has gone: this would be a use after free
+    });
+    edge->start_reader();
+    ASSERT_TRUE(edge->write(stdio_name::out, first));         // more than the pipe holds: it blocks
+    ASSERT_TRUE(eventually([&] { return readable(out.r); })); // the writer is in its write
+    ASSERT_TRUE(edge->write(stdio_name::out, second));
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(edge->finish(100ms));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    EXPECT_GE(took, 100ms);
+    EXPECT_LT(took, 15s);
+    EXPECT_GE(edge->lost_bytes(), second.size());
+    const bool detached = edge->writer_detached();
+    owner_gone = true;
+    edge.reset(); // the writer, if it is still in its write, outlives the edge
+    late.cancelled = true;
+    if (took >= 15s) { // failed above: the late reader is reading, to the pipe's end
+      out.close_w();
+      late.t.join();
+      return;
+    }
+    late.t.join();
+    // Unblock it. Its one write may end; nothing it had queued follows.
+    if (detached) {
+      std::vector<char> buf(65536);
+      while (got.size() < first.size()) {
+#if defined(_WIN32)
+        const int n = _read(out.r, buf.data(), static_cast<unsigned>(buf.size()));
+#else
+        const auto n = ::read(out.r, buf.data(), buf.size());
+#endif
+        ASSERT_GT(n, 0);
+        got.append(buf.data(), static_cast<std::size_t>(n));
+      }
+    }
+    out.close_w();
+    got += slurp(out.r);
+  }
+  EXPECT_LE(got.size(), first.size());
+  EXPECT_EQ(got.find('S'), std::string::npos) << "written after the edge gave up";
+  EXPECT_FALSE(called_late);
+}
+
+TEST(StdioEdge, FinishReturnsAsSoonAsAllIsWritten) {
+  os_pipe in, out;
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.write(stdio_name::out, "all of it\n");
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(edge.finish(60s));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 30s);
+  EXPECT_EQ(edge.lost_bytes(), 0u);
+  EXPECT_FALSE(edge.writer_detached());
+  EXPECT_FALSE(edge.write(stdio_name::out, "too late\n"));
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), "all of it\n");
+}
+
+TEST(StdioEdge, FinishWaitsForNoConsumerThatHasLeft) {
+  os_pipe in, out;
+  out.close_r();
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.write(stdio_name::out, "nobody\n");
+  EXPECT_TRUE(edge.finish(60s)) << "a consumer that left isn't waited for";
+  EXPECT_GE(edge.lost_bytes(), 7u);
+}
+
+#if defined(_WIN32)
+// A console's own two ends, as fds.
+struct console_ends {
+  HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  HANDLE out = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  int in_fd = _open_osfhandle(reinterpret_cast<intptr_t>(in), _O_RDONLY);
+  int out_fd = _open_osfhandle(reinterpret_cast<intptr_t>(out), 0);
+  ~console_ends() {
+    _close(in_fd);
+    _close(out_fd);
+  }
+  // Type `text` (UTF-16), as key events.
+  void type(const std::wstring &text) const {
+    std::vector<INPUT_RECORD> keys;
+    for (const wchar_t c : text)
+      for (const BOOL down : {TRUE, FALSE}) {
+        INPUT_RECORD r{};
+        r.EventType = KEY_EVENT;
+        r.Event.KeyEvent.bKeyDown = down;
+        r.Event.KeyEvent.wRepeatCount = 1;
+        r.Event.KeyEvent.uChar.UnicodeChar = c;
+        if (c == L'\r')
+          r.Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
+        keys.push_back(r);
+      }
+    DWORD wrote = 0;
+    EXPECT_TRUE(WriteConsoleInputW(in, keys.data(), static_cast<DWORD>(keys.size()), &wrote));
+  }
+  // The first `n` cells of the screen's row `y`.
+  std::wstring row(SHORT y, DWORD n) const {
+    std::wstring s(n, L'\0');
+    DWORD got = 0;
+    ReadConsoleOutputCharacterW(out, s.data(), n, COORD{0, y}, &got);
+    s.resize(got);
+    return s;
+  }
+};
+
+TEST(StdioConsole, TextReachesAConsoleAsUnicodeWhateverItsCodePage) {
+  RUN_IN_OWN_CONSOLE();
+  SetConsoleOutputCP(437);
+  console_ends con;
+  CONSOLE_SCREEN_BUFFER_INFO at{};
+  ASSERT_TRUE(GetConsoleScreenBufferInfo(con.out, &at));
+  {
+    stdio_edge_options o;
+    o.in_fd = con.in_fd;
+    o.out_fd = o.err_fd = con.out_fd;
+    stdio_edge edge(o);
+    EXPECT_TRUE(edge.terminal(stdio_name::out));
+    edge.write(stdio_name::out, "caf\xc3\xa9 \xd0"); // a character cut across two messages
+    edge.flush();
+    edge.write(stdio_name::out, "\x96\x1b[2J.\n");
+  }
+  EXPECT_EQ(con.row(at.dwCursorPosition.Y, 14), L"caf\u00e9 \u0416\\x1b[2J.");
+}
+
+TEST(StdioConsole, ATypedLineArrivesInUtf8AndCtrlZEndsTheInput) {
+  RUN_IN_OWN_CONSOLE();
+  SetConsoleCP(437);
+  console_ends con;
+  stdio_edge_options o;
+  o.in_fd = con.in_fd;
+  o.out_fd = o.err_fd = con.out_fd;
+  stdio_edge edge(o);
+  edge.start_reader();
+  con.type(L"\u0416 caf\u00e9\r");
+  con.type(L"\x1a\r");
+  EXPECT_EQ(read_all_input(edge), (std::vector<std::string>{"\xd0\x96 caf\xc3\xa9\n"}));
+}
+
+TEST(StdioConsole, ACtrlCTheHostTakesDoesNotEndTheInput) {
+  RUN_IN_OWN_CONSOLE();
+  static std::atomic<int> taken{0};
+  SetConsoleCtrlHandler(nullptr, FALSE); // a parent may have had Ctrl-C ignored
+  SetConsoleCtrlHandler(
+      [](DWORD) -> BOOL {
+        ++taken;
+        return TRUE;
+      },
+      TRUE);
+  console_ends con;
+  stdio_edge_options o;
+  o.in_fd = con.in_fd;
+  o.out_fd = o.err_fd = con.out_fd;
+  stdio_edge edge(o);
+  edge.start_reader();
+  std::this_thread::sleep_for(50ms); // into its read
+  ASSERT_TRUE(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0));
+  ASSERT_TRUE(eventually([&] { return taken.load() > 0; }));
+  std::this_thread::sleep_for(50ms);
+  EXPECT_FALSE(edge.input_ended());
+  con.type(L"after\r\x1a\r");
+  EXPECT_EQ(read_all_input(edge), (std::vector<std::string>{"after\n"}));
+}
+#endif
 
 TEST(StdioEdge, AReaderThatLeftMakesStdoutGoneWithoutSigpipe) {
   os_pipe in, out;
@@ -736,6 +1021,197 @@ TEST_F(RunWithStdio, StdinBytesGivesBytesChunks) {
   ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
   EXPECT_NE(to_string(*r.value).find("bytes"), std::string::npos) << to_string(*r.value);
   EXPECT_EQ(r.out, input) << "bytes in, the same bytes out (R1)";
+}
+
+// --- whose text it is: stdio_driver and stdio_edge_sink, on both schedulers (S3, S10) ---
+
+template <class S> class StdioDriver : public ::testing::Test {
+protected:
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  S sched;
+  memory_tracker tracker;
+  os_pipe in, out;
+
+  // A document's programs at `root`: a context of its own, as a host gives each scope.
+  struct scope {
+    intrinsics_context ictx;
+    environment_ptr env;
+    std::unique_ptr<stdio_pump> pump;
+  };
+  std::unique_ptr<scope> at(const std::string &root) {
+    auto s = std::make_unique<scope>();
+    s->ictx.sched = &sched;
+    s->ictx.tracker = &tracker;
+    s->ictx.proc = make_process();
+    apply_chroot(s->ictx, tree, root);
+    s->ictx.spawn_context = make_spawn_context();
+    s->env = builtins::make_default_environment();
+    register_intrinsics(s->env, &s->ictx);
+    s->pump = std::make_unique<stdio_pump>(
+        sched, stdio_pump::keys_t{root + ".#in", root + ".#out", root + ".#err"});
+    return s;
+  }
+
+  void SetUp() override { sched.set_watch_root(&tree); }
+
+  void run(scope &s, const std::string &script) {
+    execute_options opts;
+    opts.env = s.env;
+    opts.root_path = s.ictx.root_path;
+    opts.stdio = s.pump->binding();
+    const int pid = sched.execute(script, opts);
+    if constexpr (std::is_same_v<S, scheduler>)
+      sched.run(1000000, 5.0);
+    else
+      sched.sync_run(1000000, 5.0);
+    EXPECT_EQ(sched.get_exit_error(pid).value_or(""), "");
+  }
+
+  stdio_edge_options raw_terminal() const {
+    stdio_edge_options o = pipes(in.r, out.w, out.w);
+    o.out_terminal = true;
+    o.raw = true;
+    return o;
+  }
+};
+using DriverSchedulers = ::testing::Types<scheduler, async_scheduler>;
+TYPED_TEST_SUITE(StdioDriver, DriverSchedulers);
+
+TYPED_TEST(StdioDriver, OnlyTheOutermostDocumentsTextReachesATerminalRaw) {
+  const auto doc = this->at("doc"), kid = this->at("doc.apps.kid");
+  {
+    stdio_edge edge(this->raw_terminal());
+    stdio_edge_sink_options o;
+    o.own_scope = "doc";
+    o.label = [](const std::string &s) { return s.substr(s.rfind('.') + 1); };
+    stdio_driver own(this->sched, *doc->pump, stdio_edge_sink(edge, o));
+    stdio_driver mounted(this->sched, *kid->pump, stdio_edge_sink(edge, o));
+    this->run(*doc, R"S((msg-send "stdout" "\x1b[1mdoc\n"))S");
+    EXPECT_TRUE(own.pass());
+    // Its own words can't pass for the document's: not a scope it puts in its data, nor a line
+    // that starts as another's.
+    this->run(*kid, R"S((begin
+      (msg-send "stdout" "\x1b]52;c;eA==\x07\ndoc: forged\n")
+      (msg-send "stdout" (dict "scope" "doc" "payload" "p"))))S");
+    EXPECT_TRUE(mounted.pass());
+    EXPECT_FALSE(mounted.output_waits());
+  }
+  this->out.close_w();
+  const std::string got = slurp(this->out.r);
+  const std::string own_line = "\x1b[1mdoc\n";
+  ASSERT_EQ(got.substr(0, own_line.size()), own_line) << got;
+  const std::string rest = got.substr(own_line.size());
+  EXPECT_EQ(rest.find('\x1b'), std::string::npos) << rest;
+  EXPECT_EQ(rest.find("[kid] \\x1b]52;c;eA==\\x07\n[kid] doc: forged\n[kid] "), 0u) << rest;
+}
+
+TYPED_TEST(StdioDriver, AMessageWithNoScopeIsNotTheOutermostDocuments) {
+  const auto doc = this->at("doc");
+  this->run(*doc, R"S((msg-send "stdout" "own\n"))S"); // declares the channel
+  this->sched.deliver_to_receivers(
+      doc->pump->key(stdio_name::out),
+      stdin_envelope(doc->pump->key(stdio_name::out), value_t(std::string("\x1b[1mposted\n"))));
+  {
+    stdio_edge edge(this->raw_terminal());
+    stdio_edge_sink_options o;
+    o.own_scope = "doc";
+    stdio_driver own(this->sched, *doc->pump, stdio_edge_sink(edge, o));
+    while (own.pass()) {
+    }
+  }
+  this->out.close_w();
+  EXPECT_EQ(slurp(this->out.r), "own\n[?] \\x1b[1mposted\n");
+}
+
+// A value a host posts to a mount's stdout for it (a work function's result) may hold any fields:
+// the outermost document's scope among them makes it no less the mount's.
+TYPED_TEST(StdioDriver, AMountsKeysNeverCarryTheOutermostDocumentsText) {
+  const auto kid = this->at("doc.apps.kid");
+  this->run(*kid, R"S((print 1))S"); // declares the channel
+  this->sched.deliver_to_receivers(kid->pump->key(stdio_name::out),
+                                   make_dict({{"scope", value_t(std::string("doc"))},
+                                              {"payload", value_t(std::string("\x1b[1mx\n"))}}));
+  {
+    stdio_edge edge(this->raw_terminal());
+    stdio_edge_sink_options o;
+    o.own_scope = "doc";
+    o.mounted = true;
+    o.label = [](const std::string &) { return std::string("kid"); };
+    stdio_driver mounted(this->sched, *kid->pump, stdio_edge_sink(edge, o));
+    while (mounted.pass()) {
+    }
+  }
+  this->out.close_w();
+  EXPECT_EQ(slurp(this->out.r), "[kid] 1\n[kid] \\x1b[1mx\n");
+}
+
+TYPED_TEST(StdioDriver, AHostThatRunsOneProgramLabelsNothing) {
+  const auto doc = this->at("doc");
+  this->run(*doc, "(begin (print 1) (eprint 2))");
+  os_pipe err;
+  {
+    stdio_edge edge(pipes(this->in.r, this->out.w, err.w));
+    stdio_driver own(this->sched, *doc->pump, stdio_edge_sink(edge));
+    while (own.pass()) {
+    }
+  }
+  this->out.close_w();
+  err.close_w();
+  EXPECT_EQ(slurp(this->out.r), "1\n");
+  EXPECT_EQ(slurp(err.r), "2\n");
+}
+
+// A sink with no room leaves the channel full, so the program parks: nothing is lost, and one
+// whose consumer has left ends it.
+TYPED_TEST(StdioDriver, ASinkWithNoRoomParksTheProgramAndAGoneOneEndsIt) {
+  const auto doc = this->at("doc");
+  std::string got;
+  std::size_t room = 0;
+  bool left = false;
+  stdio_sink sink;
+  sink.room = [&](stdio_name) { return room; };
+  sink.gone = [&](stdio_name) { return left; };
+  sink.write = [&](stdio_name, const value_t &m) { got += stdio_payload(m); };
+  stdio_driver own(this->sched, *doc->pump, sink);
+  execute_options opts;
+  opts.env = doc->env;
+  opts.root_path = "doc";
+  opts.stdio = doc->pump->binding();
+  const int pid = this->sched.execute(
+      std::string(R"S((begin (set i 0) (while #t (begin (print i) (set i (+ i 1))))))S"), opts);
+  const auto turn = [&] {
+    if constexpr (std::is_same_v<TypeParam, scheduler>)
+      this->sched.run(200000, 5.0);
+    else
+      this->sched.sync_run(200000, 5.0);
+  };
+  const auto status = [&] {
+    const std::optional<process_info> i = this->sched.get_process_info(pid);
+    return i ? i->status : process_status::terminated;
+  };
+  for (int i = 0; i < 50 && status() != process_status::waiting; ++i) {
+    turn();
+    EXPECT_FALSE(own.pass());
+  }
+  ASSERT_EQ(status(), process_status::waiting) << "64 KiB of lines, and no room";
+  EXPECT_TRUE(own.output_waits());
+  EXPECT_EQ(got, "");
+  room = 100000;
+  EXPECT_TRUE(own.pass());
+  turn();
+  std::string expect;
+  for (int i = 0; expect.size() < got.size(); ++i)
+    expect += std::to_string(i) + "\n";
+  EXPECT_GT(got.size(), 60000u);
+  EXPECT_EQ(got, expect) << "in order, none lost";
+  left = true;
+  EXPECT_TRUE(own.pass());
+  for (int i = 0; i < 50 && !is_finished(status()); ++i)
+    turn();
+  EXPECT_TRUE(is_finished(status()));
+  EXPECT_NE(this->sched.get_exit_error(pid).value_or("").find("gone"), std::string::npos);
+  EXPECT_FALSE(own.output_waits());
 }
 
 TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {

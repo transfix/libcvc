@@ -2307,6 +2307,7 @@ value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string
   count_message(ctx, payload.size());
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
+                                {"scope", value_t(ctx->root_path)}, // the sender's (5.3 item 4)
                                 {"content_type", value_t(sent.content_type)},
                                 {"payload", sent.received}});
   value_t reply =
@@ -2350,6 +2351,7 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
     throw dsl_exception(stdio_refused_error(verb, key));
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
+                                {"scope", value_t(ctx->root_path)}, // the sender's (5.3 item 4)
                                 {"content_type", value_t(std::string("text/plain"))},
                                 {"payload", value_t(std::move(line))}});
   if (gate == send_gate::park) {
@@ -2504,6 +2506,7 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     const state_ptr node = make_node(ctx, path, pins.get());
     value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                   {"path", value_t(path)},
+                                  {"scope", value_t(ctx->root_path)}, // it has a policy (5.3)
                                   {"content_type", value_t(content_type)},
                                   {"payload", sent.received}}); // as an open send's (below)
     value_t reply =
@@ -2568,6 +2571,10 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     std::vector<std::pair<std::string, value_t>> env_entries;
     env_entries.emplace_back("status", value_t(status_str));
     env_entries.emplace_back("path", value_t(result.resolved_path));
+    // A channel with a policy says who sent each message (5.3 item 4); one without keeps the
+    // envelope it always had (R8).
+    if (ctx->sched->channel_declared(key))
+      env_entries.emplace_back("scope", value_t(ctx->root_path));
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", sent.received);
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).

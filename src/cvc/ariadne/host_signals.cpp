@@ -22,6 +22,8 @@ signal_route::~signal_route() = default;
 
 int signal_number(const std::string &) { return 0; }
 
+void ignore_sigpipe() {}
+
 } // namespace ariadne
 } // namespace cvc
 
@@ -30,6 +32,16 @@ int signal_number(const std::string &) { return 0; }
 #include <csignal>
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/core/app.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace cvc {
 namespace ariadne {
@@ -50,19 +62,29 @@ std::atomic<host_signals *> g_raised{nullptr};
 constexpr int kStops[] = {SIGINT, SIGTERM};
 constexpr int kStopCount = static_cast<int>(sizeof(kStops) / sizeof(kStops[0]));
 
-#ifndef _WIN32
 // The signals a trap route records, in host_signals::trapped_'s bit order.
 struct Trap {
   int signo;
   const char *name;
 };
+#ifndef _WIN32
 constexpr Trap kTraps[] = {{SIGTERM, "SIGTERM"}, {SIGHUP, "SIGHUP"},   {SIGINT, "SIGINT"},
                            {SIGQUIT, "SIGQUIT"}, {SIGUSR1, "SIGUSR1"}, {SIGUSR2, "SIGUSR2"}};
 constexpr int kTrapCount = static_cast<int>(sizeof(kTraps) / sizeof(kTraps[0]));
 constexpr int kMaxRouted = kTrapCount;
 static_assert(kStopCount <= kMaxRouted, "a stop route saves its handlers in the same arrays");
 #else
+// A console's events, as signals.
+constexpr Trap kTraps[] = {{SIGTERM, "SIGTERM"}, {SIGINT, "SIGINT"}};
+constexpr int kTrapCount = static_cast<int>(sizeof(kTraps) / sizeof(kTraps[0]));
 constexpr int kMaxRouted = kStopCount;
+
+// Whether the newest route traps: a console's events are a stop route's std::signal handlers'
+// otherwise.
+std::atomic<bool> g_trapping{false};
+// The console handlers running now, each on a thread the system started: a route that goes waits
+// for them, so none touches an app that has gone.
+std::atomic<int> g_in_console_handler{0};
 #endif
 
 } // namespace
@@ -73,14 +95,16 @@ struct signal_handlers {
     if (host_signals *s = g_raised.load())
       s->stop_.store(true);
   }
-#ifndef _WIN32
-  static void trap(int signo) noexcept {
+  // Record `signo` for the routed app. False with no route up, or when the last one of its kind
+  // hasn't been taken yet.
+  static bool trap(int signo) noexcept {
     host_signals *s = g_raised.load();
     if (!s)
-      return;
+      return false;
     for (int i = 0; i < kTrapCount; ++i)
       if (kTraps[i].signo == signo)
-        s->trapped_.fetch_or(1u << i);
+        return (s->trapped_.fetch_or(1u << i) & (1u << i)) == 0;
+    return false;
   }
   static std::string take(host_signals &s) {
     for (int i = 0; i < kTrapCount; ++i) {
@@ -90,23 +114,29 @@ struct signal_handlers {
     }
     return {};
   }
-#endif
 };
 
 namespace {
 extern "C" void on_stop_signal(int) { signal_handlers::stop(); }
 #ifndef _WIN32
-extern "C" void on_trap_signal(int signo) { signal_handlers::trap(signo); }
+extern "C" void on_trap_signal(int signo) { (void)signal_handlers::trap(signo); }
+#else
+// A console's control handler. TRUE keeps the event from the handlers before this one, and from
+// the default, which ends the process: so an event nobody took the last of is left to it, and a
+// second Ctrl-C ends a host that has stopped polling.
+BOOL WINAPI on_console_event(DWORD event) {
+  const bool interrupt = event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+  g_in_console_handler.fetch_add(1);
+  const bool taken = g_trapping.load() && signal_handlers::trap(interrupt ? SIGINT : SIGTERM);
+  g_in_console_handler.fetch_sub(1);
+  if (taken && !interrupt)
+    Sleep(INFINITE); // the process ends when this returns: its main has about 5 s to end it first
+  return taken ? TRUE : FALSE;
+}
 #endif
 } // namespace
 
-std::string host_signals::take_trapped() {
-#ifndef _WIN32
-  return signal_handlers::take(*this);
-#else
-  return {}; // nothing is trapped on Windows
-#endif
-}
+std::string host_signals::take_trapped() { return signal_handlers::take(*this); }
 
 host_signals &signals_of(cvc::app &a) { return a.slot<host_signals>(); }
 
@@ -118,6 +148,8 @@ struct signal_route::saved {
   struct sigaction action[kMaxRouted];
 #else
   void (*action[kMaxRouted])(int) = {};
+  bool trapping = false; // the route before this one trapped
+  bool console = false;  // this one's console handler is up
 #endif
 };
 
@@ -143,9 +175,12 @@ signal_route::signal_route(cvc::app &a, mode m) : saved_(std::make_unique<saved>
       take(t.signo);
   }
 #else
-  // Windows has SIGINT (Ctrl+C) and SIGTERM (raise) to stop on, and no signals to trap. The CRT
-  // puts a handler back to SIG_DFL as it calls it, so a second Ctrl+C ends the process.
-  if (m == mode::stop)
+  // Windows has SIGINT (Ctrl+C) and SIGTERM (raise) to stop on, and a console's events to trap.
+  // The CRT puts a handler back to SIG_DFL as it calls it, so a second Ctrl+C ends the process.
+  s.trapping = g_trapping.exchange(m == mode::trap);
+  if (m == mode::trap)
+    s.console = SetConsoleCtrlHandler(on_console_event, TRUE) != FALSE;
+  else
     for (int signo : kStops) {
       void (*previous)(int) = std::signal(signo, on_stop_signal);
       if (previous != SIG_ERR) {
@@ -167,18 +202,29 @@ signal_route::~signal_route() {
     std::signal(s.signo[i], s.action[i]);
 #endif
   }
+#ifdef _WIN32
+  if (s.console)
+    SetConsoleCtrlHandler(on_console_event, FALSE);
+  g_trapping.store(s.trapping);
+#endif
   g_raised.store(s.previous);
+#ifdef _WIN32
+  while (g_in_console_handler.load() != 0) // one that loaded this route's app may still set it
+    SwitchToThread();
+#endif
 }
 
 int signal_number(const std::string &name) {
-#ifndef _WIN32
   for (const Trap &t : kTraps)
     if (name == t.name)
       return t.signo;
-#else
-  (void)name;
-#endif
   return 0;
+}
+
+void ignore_sigpipe() {
+#ifdef SIGPIPE
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
 }
 
 } // namespace ariadne

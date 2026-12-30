@@ -59,6 +59,15 @@ std::string stdio_payload(const value_t &msg) {
   return to_string(*v);
 }
 
+std::optional<std::string> stdio_scope(const value_t &msg) {
+  if (const auto *d = std::get_if<dict_ptr>(&msg.v); d && *d)
+    for (const auto &[k, field] : **d)
+      if (k == "scope")
+        if (const auto *s = std::get_if<std::string>(&field.v))
+          return *s;
+  return std::nullopt;
+}
+
 value_t stdin_envelope(const std::string &key, value_t payload) {
   const bool binary = std::holds_alternative<bytes_value>(payload.v);
   return make_dict(
@@ -79,11 +88,13 @@ value_t as_envelope(const std::string &key, value_t m) {
 
 stdio_pump::stdio_pump(scheduler_base &sched, keys_t keys)
     : sched_(sched), keys_(std::move(keys)),
-      binding_(std::make_shared<const stdio_binding>(stdio_slot::channel(keys_.in, true),
-                                                     stdio_slot::channel(keys_.out, true),
-                                                     stdio_slot::channel(keys_.err, true))) {}
+      binding_(std::make_shared<const stdio_binding>(
+          keys_.in.empty() ? stdio_slot::null() : stdio_slot::channel(keys_.in, true),
+          stdio_slot::channel(keys_.out, true), stdio_slot::channel(keys_.err, true))) {}
 
 bool stdio_pump::stdin_used() const {
+  if (keys_.in.empty())
+    return false;
   if (binding_->used(stdio_name::in))
     return true;
   // A rebuilt binding marks its own copy, never ours; but its first use declared the key's policy
@@ -93,6 +104,8 @@ bool stdio_pump::stdin_used() const {
 }
 
 std::size_t stdio_pump::feed(std::deque<value_t> &held) {
+  if (keys_.in.empty())
+    held.clear(); // no stdin: nobody reads it
   if (held.empty())
     return 0;
   // Fed before a program's first use: stdin gets its policy now, so what does not fit stays held
@@ -120,7 +133,7 @@ std::size_t stdio_pump::feed(std::deque<value_t> &held) {
 }
 
 bool stdio_pump::end_stdin(const std::string &code, const std::string &reason) {
-  return sched_.close_channel(keys_.in, code, reason) == 1;
+  return !keys_.in.empty() && sched_.close_channel(keys_.in, code, reason) == 1;
 }
 
 std::vector<value_t> stdio_pump::drain(stdio_name n, std::size_t max_bytes) {
@@ -146,7 +159,7 @@ bool stdio_pump::close_out(stdio_name n, const std::string &code, const std::str
 bool stdio_pump::release() {
   bool all = true;
   for (const std::string *k : {&keys_.in, &keys_.out, &keys_.err})
-    all = sched_.release_channel(*k) && all;
+    all = (k->empty() || sched_.release_channel(*k)) && all;
   return all;
 }
 

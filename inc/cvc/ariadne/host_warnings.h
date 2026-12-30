@@ -58,10 +58,11 @@ public:
   // IO-Q10), as AppRuntime::set_print_listener hands it: to the log file as
   // "<runtime>: print: <line>"; to stderr as it comes when stderr is not a terminal (as a warning
   // goes); else held, the newest kHeldPrints, for summarize() to print once the screen is gone.
-  // Escaped everywhere (cvc::state_exec::escape_controls): the log is read on a terminal too.
+  // Escaped everywhere (cvc::state_exec::each_stdio_line): the log is read on a terminal too.
+  // A newline in it starts another labelled line, so it can't write a line without the label.
   static constexpr std::size_t kHeldPrints = 200;
   void print(const std::string &line);
-  // How many lines print() has seen.
+  // How many lines print() has written (one for each newline in what it was given).
   std::size_t prints() const { return prints_; }
 
   // At exit, `rest` being AppRuntime::take_warnings(): each one to stderr as
