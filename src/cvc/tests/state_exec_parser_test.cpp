@@ -1001,6 +1001,26 @@ TEST(Infix, BracketsAndBracesHaveItInBothDialects) {
   EXPECT_EQ(clew("row[i + 1] <- row[i] - 1\n"), "(<- (at row (+ i 1)) (- (at row i) 1))");
 }
 
+// `..` joins (Joe, 2026-12-25): below every number operator, above the comparisons, and a chain
+// is one call. A group or a parenthesized call stays a call of its own.
+// The dump writes the symbol `..` as |..| (bars around any name that starts with a dot and then a
+// dot, as |...|); the reader reads `..` itself as that symbol.
+TEST(Infix, AJoinChainIsOneCall) {
+  EXPECT_EQ(clew("title <- name .. \" (\" .. kind .. \")\"\n"),
+            "(<- title (|..| name \" (\" kind \")\"))");
+  EXPECT_EQ(clew("a .. b == c\nx + 1 .. s\na .. b | c\nprint a .. b\n"),
+            "(== (|..| a b) c)\n(|..| (+ x 1) s)\n(|..| a (|\\|| b c))\n(print (|..| a b))");
+  EXPECT_EQ(clew("{a .. b} .. c\na .. (.. b c)\na .. b .. c .. d\n.. a b\n"),
+            "(|..| (|..| a b) c)\n(|..| a (|..| b c))\n(|..| a b c d)\n(|..| a b)");
+  EXPECT_EQ(sexp("{a .. b .. c} row[i .. j] (.. a b)"),
+            "(|..| a b c)\n(at row (|..| i j))\n(|..| a b)");
+  EXPECT_EQ(clew_error("x <- a .."), "1:8 `..` needs a value after it");
+  // A long chain is one call, so it nests no deeper.
+  parse_options opts = clew_options();
+  opts.max_depth = 2;
+  EXPECT_EQ(dump::dump_all("a .. b .. c .. d .. e", opts), "(|..| a b c d e)");
+}
+
 // The rows of CLEW_GRAMMAR.md's error table that come from infix.
 TEST(Infix, ErrorsSayWhere) {
   EXPECT_EQ(clew_error("x <- a +"), "1:8 `+` needs a value after it");
