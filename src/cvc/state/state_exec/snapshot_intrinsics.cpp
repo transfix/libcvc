@@ -128,17 +128,21 @@ taken take_snapshot(scheduler_base &s, cvc::app &app, int pid, bool end,
   };
   try {
     scratch_node scratch(app);
+    // by_verb: a process bound to its host's own edge keys may be taken, since restore gives it
+    // its restorer's binding (admit); hosts' own snapshots and migrate refuse it.
     if (auto *as = dynamic_cast<async_scheduler *>(&s)) {
-      const family_check c = as->can_snapshot(std::span<const int>(&pid, 1));
+      family_options verb;
+      verb.by_verb = true;
+      const family_check c = as->can_snapshot(std::span<const int>(&pid, 1), verb);
       if (!c.ok())
         return refuse(to_string(c.what), c.message);
-      if (!as->snapshot(pid, *scratch))
+      if (!as->snapshot(pid, *scratch, true))
         return refuse("unknown", "snapshot: pid " + std::to_string(pid) + " is not here");
     } else if (auto *ss = dynamic_cast<scheduler *>(&s)) {
       std::string what;
-      if (std::string why = ss->snapshot_refusal(pid, &what); !why.empty())
+      if (std::string why = ss->snapshot_refusal(pid, &what, true); !why.empty())
         return refuse(std::move(what), std::move(why));
-      if (!ss->snapshot(pid, *scratch))
+      if (!ss->snapshot(pid, *scratch, true))
         return refuse("unknown", "snapshot: pid " + std::to_string(pid) + " is not here");
     } else {
       return refuse("scheduler", "snapshot: this scheduler takes no snapshots");
@@ -368,7 +372,9 @@ void admit(intrinsics_context *ctx, scheduler_base &home, const execute_options 
   p.owner = opts.owner;
   p.owner_root = opts.owner_root;
   p.parent_pid = opts.parent_pid;
-  p.stdio = opts.stdio; // IO-2: its restorer's, as a spawned child's (a bound process has none)
+  // IO-2: its restorer's, as a spawned child's. A snapshot carries no binding: the verb takes a
+  // bound process only when its binding is its host's own edge keys alone.
+  p.stdio = opts.stdio;
   p.priority = opts.priority;
   p.priority_floor = opts.priority_floor;
   p.priority_floor_explicit = opts.priority_floor_explicit;
