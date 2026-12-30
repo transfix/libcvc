@@ -543,7 +543,8 @@ This is a `state_inbound_gate`, as `room_write_gate` is.
   gets an owner and a rule in SH17b, from a complete list:
   - **The shell's alone, refused from the child:** `tree.*`, `ariadne.*` (`scene`, `scene_focus`,
     `focus`, `permissions.app`, `main_window.shows`), `args`, `argv`, and the hole nodes
-    themselves.
+    themselves. The action caps the document asks for itself (`ariadne.limits.action_max_*`) are
+    the exception under `ariadne` (SH17d-11, 5.5).
   - **Both write, and the last write the shell applies wins:** `viewers.main.camera.*`. The camera
     controller writes it from input, and a program writes it from code.
   - **The world's, refused from the child while a world runs:** `scene.world`, `physics`,
@@ -2905,6 +2906,28 @@ path, and a copy of each output in the child, for a document that only passes it
     reduced, starts in its own process, and the store's `original` is the decoder's volume, the
     same object. It fails without SH17d-10.
 
+**SH17d-11: the action caps an application asks for itself.** Found in SH17d-10's trial on #2101's
+master. A mounted document may set its own action caps, up to the most its outer document allows
+(`limits.own_max.<cap>`), in its `state:` or from its programs (ARIADNE_SPEC.md 7.5, guide 2.2).
+Its `state:` counted in its own process too, as the shell writes the seeds. What its programs wrote
+did not: the gate held every key under `ariadne`.
+
+- **Taken.** A value on `ariadne.limits.action_max_steps`, `action_max_time` or
+  `action_max_memory` of the mount itself (`kOwnActionCaps`). Every other key under `ariadne` is
+  still refused, one above or below those three included, and so is anything but a value on them. A
+  document withdraws a request with an empty value.
+- **A request, no more.** `Runtime::Impl::action_caps` reads it in the shell at each submission,
+  as it reads one written in the shell's process: it counts only when the entry's
+  `limits.own_max.<cap>` is there, held to that and to the outer document's own cap. Those leaves
+  are the shell's, outside the mount, where the gate takes nothing.
+- **Tested.**
+  - `MountWriteGateCaps.ItsOwnActionCapsPassAndNothingElseUnderAriadne`
+    (`ariadne_sandbox_replica_test`): the three, their neighbours under `ariadne`, another mount's,
+    the root's and the shell's leaves;
+  - `Programs.ItsOwnActionCapsAreARequestAsInTheShellsProcess` (`ariadne_sandbox_programs_test`),
+    in the shell's process and in its own: a request not allowed, allowed, over the most, over the
+    shell's own cap, and withdrawn; and writes to another application's caps and to the shell's.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
@@ -3322,6 +3345,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
     shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - It closes every descriptor it inherited before it waits. Two launchers that fork at the same
+    moment can each leave their child the write end of the other's pipe, and two children that
+    waited with those open both stayed there until the 15 s limit for `Hello`.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
     the scope share none the user may write (an ssh session's, a system service's), the user's
     systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where

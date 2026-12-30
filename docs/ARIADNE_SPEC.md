@@ -384,11 +384,12 @@ field names with `bind:` is resolved in the slot's scope.
     which the reader runs for them, checked against the entry's sandbox and its grants as they
     are at the call. Its writes reach the reader's state only under the entry's own subtree, never
     a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
-    keys), and only within its memory cap. Two kinds of those keys take a value from it, as they
+    keys), and only within its memory cap. Three kinds of those keys take a value from it, as they
     take one from a document in the reader's process: the `open` of one of its document's own
-    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`), and,
-    while its world runs, the world's inputs, the keys the world reads and does not write (a
-    vehicle's spawn request, say).
+    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`); the
+    budget it asks for its own actions (`ariadne.limits.<cap>`, §7.5, which its outer document
+    holds to a most); and, while its world runs, the world's inputs, the keys the world reads and
+    does not write (a vehicle's spawn request, say).
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
@@ -1343,13 +1344,13 @@ change what the window shows (§11.7, *Applications*, `app-set-main-window`). Th
 (`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
 right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
 capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
-of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
-`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
-`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
-main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
-(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
-counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
-**Guide:** §5.31.
+of it, and neither does a terminal that draws without colour (`--graphics mono`, or `NO_COLOR` with
+graphics on auto), though it holds `ui.color`. What its capabilities allow is mirrored to
+`ariadne.main_window.shows` (`scene`, `image`, `video`, `color`, `gradient`, `canvas` or `none`;
+`front` while an application is in the main view; empty without the block), and how its picture
+loads to `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty with no picture) and
+`.error`. Only the outermost document's counts: a fragment's warns and is ignored, but for a mounted
+application's `show: canvas` (below). **Guide:** §5.31.
 
 `show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
 `bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps

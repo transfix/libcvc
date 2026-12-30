@@ -9320,7 +9320,9 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
   `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
-  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`) and, while its world runs, on one of the
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`), on an action cap it asks for itself
+  (`ariadne.limits.action_max_steps`, `action_max_time` and `action_max_memory`, held to what the
+  shell allows it: §2.2) and, while its world runs, on one of the
   world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
   `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
   delegation, a flag or a comment, a value
