@@ -6358,8 +6358,10 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   s.main_bg.clear();
   const ImageMode md = s.mode();
   // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
-  // a terminal without colour draws no picture behind the windows (§5.12).
-  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+  // a terminal without colour draws no picture behind the windows (§5.12): --graphics mono, or
+  // auto on a terminal FTXUI draws in one colour (NO_COLOR), as a window's background and a
+  // canvas's picture ask it (image_mode), not s.mode(), which says auto there.
+  if (mw.look.show == MainWindowShow::Scene || image_mode() == ImageMode::Mono)
     return;
   // ARIADNE_CANVAS.md 5.1 a canvas: rasterized as a window's canvas is (make_canvas), across the
   // screen's cells, with the colour under it and under its own background, so every cell is drawn;
@@ -6411,7 +6413,13 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
 
 std::array<float, 4> FtxuiBackend::main_window_area() const {
   const Impl &s = *m_;
-  if (s.mode() == ImageMode::Mono)
+  // Without colour, as draw_main_window asks it; on auto, as the last drawn walk saw the terminal
+  // (drawn_mono, set as a walk begins, so a walk's own call reads its palette), since a headless
+  // draw sets FTXUI's palette for its walk alone.
+  const bool mono = s.drawn_mono >= 0 && s.mode() == ImageMode::Auto
+                        ? s.drawn_mono == 1
+                        : image_mode() == ImageMode::Mono;
+  if (mono)
     return {0.0f, 0.0f, 1.0f, 1.0f}; // nothing drawn, nothing to point at
   int cols = 0, rows = 0;
   s.main_canvas_cells(cols, rows);
@@ -6556,6 +6564,8 @@ fx::Terminal::Color ftxui_palette(FtxuiBackend::Options::Palette p) {
     return fx::Terminal::Color::Palette256;
   case P::Colors16:
     return fx::Terminal::Color::Palette16;
+  case P::Mono:
+    return fx::Terminal::Color::Palette1;
   case P::Auto:
     break;
   }
