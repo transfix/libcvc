@@ -339,9 +339,10 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
     *Permissions...* and Restart); Escape held for a second (`Runtime::post_input`, whoever takes
     the key, the auto-repeat keeping one hold) sends the front application back. Both go through
     the gate's `set_front` as the user's, which no `override` sends back.
-  - **Input and Settings.** A press on the main view that no window takes gives the keyboard
-    focus to the front application (`ariadne.focus`, 4.6), and the pointer over the main view
-    goes to its `on_pointer:` when it holds `delegate.pointer`. `ariadne.scene_focus` names the
+  - **Input and Settings.** The front application has the keyboard focus on the main view
+    (`ariadne.focus`, 4.6) when the user put it there, and after a press on the main view (spec
+    §6.1); the pointer over the main view goes to its `on_pointer:` when it holds
+    `delegate.pointer`. `ariadne.scene_focus` names the
     scene arigl's Settings act on: the front application's (or the document's, none in front)
     after a press on the main view, and an application's whose window takes the focus while its
     scene is drawn; opening a menu moves neither. arigl's `scene_settings` (shadows, grid, axes,
@@ -571,12 +572,15 @@ root:
 ### 4.6 Input, signals and the command line
 
 - **Keys.** The parent's `keys:` bindings match first, and a key one of them binds never reaches
-  a mounted document. The parent's `on_key:` sees every key, as today. Then a key goes to at most
-  one mounted document holding `delegate.keys`: the front application while the main view has
-  focus, or the application whose window (its scene window or another of its own) has focus.
-  Ctrl+Tab, a shell binding, moves the focus from one application to the next. No mounted
-  document gets a key while a text field outside it has the keyboard, which keeps the reason
-  §6.3 gives.
+  a mounted document. The parent's `on_key:` sees every key, as today. A key then goes to at most
+  one mounted document holding `delegate.keys`: the focused application (spec §6.1), on a window
+  or on the main view. Whatever the user puts in front has the focus; an application's own
+  request takes it only as spec §6.1 rule 2 allows, and otherwise asks for attention; what goes
+  passes the focus on (*The focus*, below). No mounted document gets a key while a text field
+  outside it has the keyboard, which keeps the reason §6.3 gives, or while a modal prompt that is
+  not its own shows. The shell binds no Ctrl+Tab of its own (*As built in SH7*); ImGui's own
+  Ctrl+Tab moves between windows (*The focus*, below), and from the keyboard the Windows menu's
+  items and *Main view* move the focus.
 - **An application's key bindings** live at `<sub>.keys.<id>`, its own. The Controls window lists
   them under the application's name, after the parent's, and marks a key the parent's shadows.
 - **Pointer.** Events over the main view go to the front application's `on_pointer:`, and events
@@ -673,6 +677,36 @@ root:
   document's tests alone and mounted, and two apps side by side). `ari test --mounted` runs a
   document as a shell's application; `ari_grants_alone` and `ari_grants_mounted` run
   `src/ari/tests/grants_component.ari` both ways.
+
+**The focus (SH20; decided by Joe, 2026-12-25).** "In general, whatever is in front should get
+input focus. Use the same rules as traditional window managers for this." Spec §6.1 is the rule;
+[ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md) is the design and names the sources.
+
+| Spec §6.1 | The rule | The window managers it copies |
+|---|---|---|
+| The stack | main view, windows, the reader's sheet and questions, modal prompts, menus | EWMH's stacking order (DESKTOP at the bottom); Win32's topmost band |
+| Rule 1 | the user's act gives the focus: in front, on the main view; raised, in its windows | EWMH `_NET_ACTIVE_WINDOW` from a pager (source 2); Win32's foreground on a click or Alt+Tab; the Dock |
+| Rule 2 | an application's own request takes it only after its own input or the user's none; else attention | KWin's `allowWindowActivation` and `demandAttention`; Mutter's user-time check |
+| Rule 3 | a click focuses what it lands on; a press on the main view focuses it; the host's UI takes none | click to focus and raise (Win32 `MA_ACTIVATE`, KWin, Metacity); docks never focused |
+| Rule 4 | what goes passes the focus to the one that had it before | Mutter's and KWin's most recently used window; Windows' next in the z-order |
+| Rule 5 | a modal prompt holds the focus and gives it back as it closes | Mutter's and KWin's modal transient; Win32's disabled owner; macOS sheets |
+| Rule 6 | the host's window losing the system's focus lets every key go | X11 `FocusOut` |
+
+- **What the reader writes.** `ariadne.focus` (the focused application's scope, `""` for the
+  document), `ariadne.focus_on` (`main`, `window` or `none`), `<sub>.ariadne.focused` in each
+  document's own scope (`1` while it is the focused application; in the shell's, while no
+  application is), and `ariadne.apps.<key>.attention` while an application waits for the focus its
+  own request, raise or new window did not take (its menu is marked meanwhile).
+- **The Windows menu's *Main view*** gives the main view the focus, for the front application or
+  the document.
+- **Keyboard.** ImGui's Ctrl+Tab (Cmd+Tab on a Mac) moves the focus between windows as a click
+  does: the backend reports the new window. The main view is reached with *Main view* or a press
+  on it.
+- **arigl's camera.** The main view's camera takes keys only while the main view has the focus,
+  for the application it shows or the document, and no modal prompt shows
+  (`ImGuiOverlay::setKeyGate`, `Runtime::main_view_has_keys`): it steers a front application's
+  scene only while that application has the focus on the main view, and the shell's own scene only
+  while the shell has it there.
 
 ### 4.7 Adding to the shell: menus, right-click menus, Settings
 
@@ -2194,8 +2228,10 @@ the main view*. It works inside the grants model, without widening it:
 - **Changing the setting.** Set to `never`, an application that took the main window by request
   goes back to its window at the next frame; one the user put there stays. `ask` and `always`
   change nothing until the next request.
-- **The mirror.** `ariadne.apps.<id>.front` and `ariadne.apps.<id>.main_view` (`asked`, `allowed`,
-  `refused` or empty) let the Launcher and the Permissions window show it.
+- **The mirror.** `ariadne.apps.<key>.front` and `ariadne.apps.<key>.main_view` (`asked`,
+  `allowed`, `refused` or empty) let the Launcher and the Permissions window show it.
+  `ariadne.apps.<key>.attention` is `1` while an application waits for the focus that its own
+  request, a raise of its window or its new window did not take (spec §6.1, rule 2).
 - **How the work splits with SH6.** SH18 builds the gate: `front:`, `(app-request-view)`,
   `(app-view)`, the answer to each request and the mirror, which 4.4 designed and SH6 listed.
   SH6 draws the front application's scene in the main view, its menu's *Show in the main view*
@@ -2415,6 +2451,9 @@ menu item's `key:`, and `section:` and `order:` on a contributed item) in the ph
     key is live only while that application has the focus; the shell's and the backend's
     reserved keys win, with a warning.
 23. A mounted application's Quit quits that application, never the shell.
+24. Whatever the user puts in front takes the input focus, by the rules of traditional window
+    managers; an application's own request takes it only as they allow, and otherwise asks for
+    attention (Joe, 2026-12-25; spec §6.1; 4.6 *The focus*).
 
 **Still open:**
 
