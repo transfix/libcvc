@@ -585,7 +585,8 @@ struct Headless {
     const auto from = std::chrono::steady_clock::now();
     how = run_headless(doc->art, options);
     seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
-    edge.reset(); // it never closes what it was given
+    doc->art.clear_stdio(); // the edge goes before the document does
+    edge.reset();           // it never closes what it was given
     out.close_w();
     err.close_w();
     join();
