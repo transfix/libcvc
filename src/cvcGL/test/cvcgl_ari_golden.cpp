@@ -295,6 +295,11 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   cvc::app app;
   cvc::gl::ImGuiOverlay::setUiFontPath(app, font.string()); // before the overlay is constructed
+  // Code runs and `font: mono` in a pinned monospace font too, not the machine's: cvcGL's bundled
+  // DejaVu Sans Mono, or the UI font where the source tree's fonts are not beside the goldens.
+  const fs::path mono =
+      (goldenDir / ".." / ".." / "fonts" / "DejaVuSansMono.ttf").lexically_normal();
+  cvc::gl::ImGuiOverlay::setMonoFontPath(app, fs::exists(mono) ? mono.string() : font.string());
   // stb_truetype and the pinned font alone, as the goldens were drawn: FreeType hints and
   // antialiases differently, and the fallback fonts would add glyphs a machine has or lacks.
   cvc::gl::ImGuiOverlay::setUiFontFallbacks(app, false);

@@ -1,0 +1,74 @@
+# appearance_controls.ari — the controls window of the appearance gallery goldens
+# (appearance_gallery_<theme>_<variant>.ari, docs/roadmap/ARIADNE_THEMES.md 5.2, TH3). The gallery's
+# own controls lie below a 960 x 720 frame, so this window puts ImGui's fills beside it: a tab bar,
+# a button, a checked box, a slider, a disabled one, a field, a choice, options, progress, a graph
+# (the chart's first slot) and a table with a selected row (the selection role); then the fonts
+# (ARIADNE_SPEC.md 10.2): a rich text's code run in the monospace font, and `font:` naming it and
+# a size (the harness pins both fonts). The golden seeds gc.field, gc.series and gc.row in its
+# init:. Behind the windows is the host's own backdrop: the main window drawn in the theme's is
+# TH8's (show: theme, 3.7).
+
+meta:
+  name: appearance gallery goldens' controls
+  min_libcvc: 4.0.22
+
+units:
+  appearance_controls:
+    window: Controls
+    id: appearance_controls
+    pos: [380, 32]
+    size: [560, 676]
+    children:
+      - tabs: Pages
+        bind: gc.tab
+        options: [Look, Roles, Contrast]
+        def: Look
+      - button: A button
+        on: '(state-set "gc.pressed" "1")'
+      - checkbox: A checkbox (on)
+        bind: gc.check
+        def: true
+      - checkbox: A checkbox (off)
+        bind: gc.off
+      - slider_float: A slider
+        bind: gc.slider
+        lo: 0.0
+        hi: 1.0
+        def: 0.4
+      - slider_int: Disabled
+        bind: gc.locked
+        lo: 0
+        hi: 10
+        def: 5
+        disabled_when: (= 1 1)
+      - input_text: A field
+        bind: gc.field
+      - combo: A choice
+        bind: gc.choice
+        options: [One, Two, Three]
+        def: Two
+      - radio: Options
+        bind: gc.radio
+        options: [one, two, three]
+        def: two
+      - progress: Progress
+        bind: gc.slider
+      - plot: A graph
+        bind: gc.series
+        lo: 0
+        hi: 1
+      - separator
+      - table: Rows
+        columns: [Row, Value]
+        rows: 4
+        cells:
+          - text: "row {i}"
+          - text: "value {i}"
+        selection: gc.row
+      - separator
+      - type: text
+        runs: ["Text with ", {text: "code", style: code}, " in the monospace font"]
+      - text: "font: mono"
+        font: mono
+      - text: "A line at 22 px"
+        font: { size: 22 }

@@ -6111,6 +6111,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   };
   if (dis)
     b.begin_disabled();
+  if (w.font.any()) // ARIADNE_SPEC.md 10.2 its font, over its subtree; closed in emit_node_tail
+    b.begin_font(w.font);
   const char *label = w.label.c_str();
   bool inner_click = false; // a group: something inside it took this walk's click
   switch (w.kind) {
@@ -7184,6 +7186,8 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
     if (!tip.empty())
       b.set_tooltip(tip.c_str());
   }
+  if (w.font.any())
+    b.end_font();
   if (dis)
     b.end_disabled();
 }
@@ -14269,6 +14273,7 @@ void Runtime::Impl::update_appearance() {
                       : theme.first_variant() == UiVariant::dark ? UiMode::dark
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame
