@@ -877,7 +877,8 @@ struct stdio_loop {
 } // namespace
 
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
-                             stdio_run_stats *stats) {
+                             stdio_run_stats *stats, const std::function<bool()> &may_end) {
+  (void)may_end;
   constexpr std::uint64_t kSliceSteps = 20000;
   constexpr double kIdleWait = 0.05;
   // The edge's threads wake this loop by posting a query that ends the run it is in (or the next

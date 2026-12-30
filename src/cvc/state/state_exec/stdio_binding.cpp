@@ -92,6 +92,8 @@ bool stdio_pump::stdin_used() const {
   return st.declared || st.receivers > 0;
 }
 
+bool stdio_pump::waits_on_edge(const process_info &) const { return false; }
+
 std::size_t stdio_pump::feed(std::deque<value_t> &held) {
   if (held.empty())
     return 0;
