@@ -1117,7 +1117,8 @@ private:
   // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
   // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
   // share it, so the two refuse alike.
-  std::string channel_wait_refusal(const process &p) const;
+  // `host_stdio`: family_options'.
+  std::string channel_wait_refusal(const process &p, bool host_stdio = false) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
   // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).

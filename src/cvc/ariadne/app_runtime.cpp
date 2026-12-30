@@ -41,6 +41,7 @@
 #include <cvc/state/state_exec/exceptions.h>      // dsl_error ((quit code) checks its code)
 #include <cvc/state/state_exec/exec_group.h>      // an isolated document's group (idle, wait_idle)
 #include <cvc/state/state_exec/intrinsics.h>      // intrinsics_context, resolve_channel_key
+#include <cvc/state/state_exec/stdio_pump.h>      // stdio_payload (a print listener's)
 #include <cvc/state/state_exec/types.h>           // value_t
 #include <deque>
 #include <filesystem>
@@ -263,6 +264,15 @@ bool AppRuntime::idle() const {
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
+}
+
+bool AppRuntime::live() const {
+  if (rt_.programs_live() || !idle() || running_world() || frameWork_)
+    return true;
+  for (const EngineUse &e : engines_)
+    if (e.lane->runs_each_frame())
+      return true;
+  return false;
 }
 
 void AppRuntime::settle(const std::function<void()> &step, double max_seconds) {
@@ -675,11 +685,11 @@ void AppRuntime::add_load_hook(LoadHook hook) {
     loadHooks_.push_back(std::move(hook));
 }
 
-bool AppRuntime::live() const { return true; }
-
-void AppRuntime::add_frame_hook(std::function<void()> hook, bool) {
-  if (hook)
-    frameHooks_.push_back(std::move(hook));
+void AppRuntime::add_frame_hook(std::function<void()> hook, bool keeps_running) {
+  if (!hook)
+    return;
+  frameHooks_.push_back(std::move(hook));
+  frameWork_ = frameWork_ || keeps_running;
 }
 
 void AppRuntime::add_mount_hook(MountHook hook) {
@@ -766,7 +776,11 @@ void AppRuntime::register_quit() {
   on("quit", [this] { request_close(0); });
   {
     std::lock_guard<std::mutex> lock(verbs_->mutex);
-    verbs_->quit = [this](int code) { request_close(code); };
+    // An on_tick: that quits is not run again, though a tick waits: `head -1` prints one line.
+    verbs_->quit = [this](int code) {
+      request_close(code);
+      rt_.stop_ticks();
+    };
   }
   ensure_intrinsics();
   rt_.refresh_program_names();
@@ -1906,9 +1920,11 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   const std::string init = lr.init_script.empty() || !lr.root.functions
                                ? lr.init_script
                                : lr.root.functions->prelude + lr.init_script;
+  const std::optional<cvc::state_exec::stdio_sink> initOut = rt_.stdio_sink_for(prefix_); // IO-3
   initFailed_ = !run_init(
       app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has_in_init(n); },
-      rt_.program_intrinsics(), 0, lr.init_script); // counted by its own text (ACV-2)
+      rt_.program_intrinsics(), 0, lr.init_script, // counted by its own text (ACV-2)
+      initOut ? &*initOut : nullptr);
   for (std::string &e : initErrors) // a failed init: is not fatal, but it must not be silent
     lr.warnings.push_back(std::move(e));
   rt_.set_tick_program(lr.on_tick_script);          // empty = no resident (safe)
@@ -2212,7 +2228,6 @@ void AppRuntime::drain_end() {
   }
   drive_mount_worlds();
   collect_warnings();
-  collect_prints();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
     e.lane->frame();
   for (std::size_t i = 0; i < frameHooks_.size(); ++i) {
@@ -2865,25 +2880,22 @@ void AppRuntime::set_warning_listener(std::function<void(const std::string &)> l
 
 void AppRuntime::set_print_listener(std::function<void(const std::string &)> listener) {
   if (!listener) {
-    rt_.set_print_capture(false);
-    collect_prints(); // what is still queued goes to the listener it was printed for
-  }
-  printListener_ = std::move(listener);
-  if (printListener_)
-    rt_.set_print_capture(true);
-}
-
-void AppRuntime::collect_prints() {
-  if (!printListener_)
+    rt_.clear_stdio(); // what is still queued goes to the listener it was printed for
     return;
-  std::size_t dropped = 0;
-  std::vector<std::string> lines = rt_.take_print_lines(&dropped);
-  if (dropped) // the oldest went: said before the lines that came after them
-    add_warning("ari: print: " + std::to_string(dropped) +
-                " print lines dropped: a program printed more than " +
-                std::to_string(Runtime::kPrintLines) + " between two frames");
-  for (const std::string &line : lines)
-    printListener_(line);
+  }
+  DocumentStdio io;
+  auto hear = std::make_shared<const std::function<void(const std::string &)>>(std::move(listener));
+  io.sink = [hear](const std::string &, const std::string &) {
+    cvc::state_exec::stdio_sink sink;
+    sink.write = [hear](cvc::state_exec::stdio_name, const cvc::state_exec::value_t &msg) {
+      std::string text = cvc::state_exec::stdio_payload(msg);
+      if (!text.empty() && text.back() == '\n')
+        text.pop_back();
+      (*hear)(text);
+    };
+    return sink;
+  };
+  rt_.set_stdio(std::move(io));
 }
 
 // §5.24 a warning of the AppRuntime's own (the Runtime posts its own) to the app's feed.

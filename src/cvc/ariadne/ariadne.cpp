@@ -84,10 +84,13 @@
 #include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
+#include <cvc/state/state_exec/stdio_edge.h>          // IO-3: each scope's stdin, stdout, stderr
+#include <cvc/state/state_exec/stdio_pump.h>
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <locale> // §11.4 geometry (de)serialize: pin std::locale::classic() so digit grouping
                   // in a global locale can't corrupt the comma-joined "x,y,w,h" round-trip
 #include <map>
@@ -841,7 +844,8 @@ std::string program_tag(const std::string &script) {
 std::string run_scoped_program(cvc::app &app, const std::string &prefix, const std::string &script,
                                uint64_t max_steps, double max_seconds, uint64_t max_bytes,
                                const std::function<bool(const std::string &)> &has = {},
-                               const ActionIntrinsicProvider &own = {}) {
+                               const ActionIntrinsicProvider &own = {},
+                               const cvc::state_exec::stdio_sink *out = nullptr) {
   namespace se = cvc::state_exec;
   try {
     // All of these must outlive execute()+run(): the intrinsics capture &ictx by pointer. A
@@ -911,8 +915,22 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
     opts.max_steps = max_steps;
     opts.max_time = max_seconds;
     opts.max_memory = max_bytes;
+    // IO-3: its stdout and stderr go to the host's sink between slices, from its first line, so
+    // it can print any amount; its stdin is at its end (nothing here could wait for a line).
+    std::optional<se::stdio_pump> stdio;
+    if (out) {
+      stdio.emplace(sched,
+                    se::stdio_pump::keys_t{std::string(), se::resolve_channel_key(prefix, "stdout"),
+                                           se::resolve_channel_key(prefix, "stderr")});
+      opts.stdio = stdio->binding();
+    }
     const int pid = sched.execute(script, opts); // throws se::parse_error on a syntax error
-    sched.run(max_steps, max_seconds);           // bounded run to completion
+    if (stdio) {
+      se::stdio_driver io(sched, *stdio, *out);
+      se::run_bounded_with_stdio(sched, io, max_steps, max_seconds);
+    } else {
+      sched.run(max_steps, max_seconds); // bounded run to completion
+    }
     if (auto info = sched.get_process_info(pid)) {
       // Success is ONLY a normal finish. Any other terminal/non-terminal state — killed
       // (runtime error / resource limit) or still ready/running/waiting after the cap
@@ -946,7 +964,7 @@ CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
               const ActionIntrinsicProvider &own, std::uint64_t max_bytes,
-              const std::string &cov_text, const cvc::state_exec::stdio_sink *) {
+              const std::string &cov_text, const cvc::state_exec::stdio_sink *out) {
   const auto err = [&](const std::string &m) {
     if (errors)
       errors->push_back(m);
@@ -956,8 +974,8 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   // A load-time seed/compute is generous — well above the per-tick action budget (§7.4).
   static constexpr uint64_t kInitMaxSteps = 10'000'000;
   static constexpr double kInitMaxSeconds = 5.0;
-  const std::string e =
-      run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, max_bytes, has, own);
+  const std::string e = run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds,
+                                           max_bytes, has, own, out);
   if (coverage_tables *cov = exec_coverage(app)) [[unlikely]]
     cov_init_ended(cov->doc, cov_text.empty() ? script : cov_text, e);
   if (!e.empty()) {
@@ -1786,6 +1804,8 @@ std::shared_ptr<exec_pump_clock> pump_clock_of(cvc::app &app) {
 
 // One pump of a document's scheduler a frame (drain_end, exec_pump_frame): a quick action
 // completes within it, and the step and time backstops bound it.
+// What a mounted module's init: may print into an output that is full already.
+constexpr std::size_t kMountInitBytes = std::size_t{1} << 20;
 constexpr uint64_t kPumpMaxSteps = 200000;
 constexpr double kPumpMaxSeconds = 0.1;
 
@@ -2492,16 +2512,38 @@ struct Runtime::Impl {
     ComposedFilePicker composed;
   };
   std::shared_ptr<FilePickHub> file_pick = std::make_shared<FilePickHub>();
-  // A program's print lines while the host captures them (set_print_capture; the ariadne-stdio
-  // design, IO-Q10): the newest kPrintLines, and how many the bound dropped. Shared with the print
-  // each program env binds (install_host_verbs), as a program may outlive this Runtime.
-  struct PrintQueue {
-    std::atomic<bool> on{false};
-    std::mutex m;
-    std::deque<std::string> lines;
-    std::size_t dropped = 0;
+  // ---- stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3) ----
+  // The host's ends (Runtime::set_stdio), and one pump and driver for each scope whose programs
+  // have run: the document's and each mounted module's, over the channels of that scope at the
+  // document's home, current_sched(), where every group's sends on them arrive. Made as a scope's
+  // first process starts, and again after a load or a move (reset_stdio). Host thread.
+  struct ScopeStdio {
+    std::unique_ptr<cvc::state_exec::stdio_pump> pump;
+    std::unique_ptr<cvc::state_exec::stdio_driver> driver;
+    cvc::state_exec::stdio_sink sink; // the driver's, asked for `gone`
+    // How many messages of stdout and stderr must have been dropped before the next warning.
+    std::uint64_t warn_at[2] = {1, 1};
   };
-  std::shared_ptr<PrintQueue> print_queue = std::make_shared<PrintQueue>();
+  DocumentStdio stdio_host_;
+  cvc::state_exec::stdio_sink own_sink_; // the document's own, asked whether stdout's reader left
+  bool stdio_on_ = false;                // off after clear_stdio(): no new process is bound
+  std::map<std::string, ScopeStdio> stdio_;           // by scope
+  std::deque<cvc::state_exec::value_t> stdin_unread_; // for the document's next driver
+  // Runtime::wake(), from any thread, and the scheduler wait_for_work() is waiting in now.
+  std::mutex wake_m_;
+  bool woken_ = false;
+  cvc::state_exec::async_scheduler *waiting_in_ = nullptr;
+  // The binding a process at `scope` starts with; null with no stdio.
+  cvc::state_exec::stdio_ptr stdio_for(const std::string &scope);
+  // `scope` under the document's prefix ("" for the document's own).
+  std::string mount_of(const std::string &scope) const;
+  bool pump_stdio();
+  // Write what a scope's channels hold, whatever room its sink says it has.
+  void write_out(ScopeStdio &s);
+  // Write what every scope's channels hold, whatever room its sink says it has, and let the pumps
+  // go, keeping the stdin that no program has read: before the channels are released (a load, an
+  // unload) or their home changes (a move).
+  void reset_stdio();
   // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
   // file_dialog: widgets. A stack drawn after the document (emit_dialogs), the top one taking the
   // input and every other window drawn disabled. Only the host thread opens, draws and answers
@@ -3030,7 +3072,8 @@ struct Runtime::Impl {
   // document's prefix as its owner's root: `(ps)` names whose it is from the two ("" for the
   // document's own, "includes.<as>" for a mount's; docs/roadmap/ARIADNE_SHELL.md 4.10), and its
   // async calls post their progress under its chroot (docs/STATE_EXEC_EXCEPTIONS.md 3.10).
-  void own_scope(cvc::state_exec::execute_options &opts, const ActionContext &ac) const {
+  void own_scope(cvc::state_exec::execute_options &opts, const ActionContext &ac) {
+    opts.stdio = stdio_for(ac.ictx.root_path);
     opts.root_path = ac.ictx.root_path;
     opts.owner_root = prefix;
     opts.account = ac.account; // a mount's budget (ARIADNE_SHELL.md 4.11), its children keep it
@@ -3251,7 +3294,10 @@ struct Runtime::Impl {
   std::uint64_t pumped_at_ = 0; // the clock's frame count at this Runtime's last pump
   // drain_end's pump, when no exec_pump_frame() ran since drain_begin: group 0 a bounded slice (as
   // scheduler_to_pump says), and the document's group through the app's pool.
-  void pump_frame();
+  // `frame` false: a pump between two frames, which wakes no program waiting for the next one.
+  void pump_frame(bool frame = true);
+  // Whether a process of the document's scheduler could run now.
+  bool has_runnable();
   // Sweep finished actions out of live_actions_ (reporting a killed one; a still-parked one
   // persists to a later frame), and the residents and children.
   void sweep_actions(cvc::state_exec::async_scheduler &sched);
@@ -3323,6 +3369,7 @@ struct Runtime::Impl {
                        const std::string &chroot, const std::string &functions);
   void ensure_tick_resident();   // submit the tick resident (woken by the coalesced post_tick)
   void post_tick();              // wake the tick resident once this drain
+  bool ticks_stopped_ = false;   // stop_ticks()
   // ARIADNE_CANVAS.md 13.6 a game's clock and keys: before each drain's ticks, the frame's index,
   // the seconds since the document's first tick and since the last one, at ariadne.frame.* (the
   // document's and each mount's with an on_tick:), and the keys held now at ariadne.input.keys.
@@ -4029,6 +4076,7 @@ struct Runtime::Impl {
     // sent: what each member parked on a channel waited for at the snapshot. A frozen receiver
     // still takes a delivery, which its copy there never sees: one taken voids the try.
     std::map<int, std::string> parked;
+    std::vector<std::string> stdio; // the scopes whose stdio was let go for the snapshot (IO-3)
     std::vector<QueuedAction> held;
   };
   struct MountSlot {
@@ -4177,6 +4225,7 @@ struct Runtime::Impl {
   void finish_move(const std::string &sub, MountSlot &slot);
   // `why` by value: it may be the move's own (MoveOut::why), which they destroy.
   void roll_back_move(const std::string &sub, MountSlot &slot, std::string why);
+  void take_back_stdio(MoveOut &m);
   void restart_move(const std::string &sub, MountSlot &slot, std::string why);
   bool move_holds(const std::string &scope) const;
   bool hold_for_move(const QueuedAction &action);
@@ -5669,6 +5718,25 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
     }
     return;
   }
+  // IO-3: labelled as its programs' are. A frame is being drawn, so this never waits for a full
+  // output: past kMountInitBytes beyond it the rest is dropped, and the drop said.
+  std::optional<cvc::state_exec::stdio_sink> init_sink;
+  std::size_t past = 0, dropped = 0;
+  if (stdio_on_) {
+    init_sink = stdio_host_.sink(sub_prefix, mount_of(sub_prefix));
+    init_sink->write = [&past, &dropped, room = std::exchange(init_sink->room, nullptr),
+                        write = std::move(init_sink->write)](cvc::state_exec::stdio_name n,
+                                                             const cvc::state_exec::value_t &msg) {
+      if (room && room(n) == 0) {
+        past += cvc::state_exec::stdio_payload(msg).size();
+        if (past > kMountInitBytes) {
+          ++dropped;
+          return;
+        }
+      }
+      write(n, msg);
+    };
+  }
   run_init(
       app, sub_prefix, script, &errs,
       [this, held, who](const std::string &n) {
@@ -5690,7 +5758,10 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (policy)
           keep->push_back(std::move(policy));
       },
-      max_bytes, own_script);
+      max_bytes, own_script, init_sink ? &*init_sink : nullptr);
+  if (dropped)
+    errs.push_back("init: " + std::to_string(dropped) +
+                   " messages it printed were dropped: the output was full");
   for (const std::string &e : errs)
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
 }
@@ -9935,6 +10006,17 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     } catch (const std::exception &) {
     }
   }
+  // IO-3 what they printed is written, and their stdout and stderr forgotten: open again for the
+  // application's next start.
+  for (auto it = stdio_.begin(); it != stdio_.end();) {
+    if (it->first != prefix && path_under(it->first, scope)) {
+      write_out(it->second);
+      it->second.pump->release();
+      it = stdio_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   // ARIADNE_SHELL_SH17.md SH17d-7c the streams its programs opened, or took, go with them: their
   // producers (a camera, a microphone) stop, and the players draining them. In process and out
   // alike: an application in its own process opens its streams here, at its calls.
@@ -12002,6 +12084,7 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
   // Frozen at this step boundary, all of them, and thawed again on any refusal below.
   std::vector<int> frozen;
   const auto thaw = [&] {
+    take_back_stdio(m);
     for (const int pid : frozen)
       sched->thaw(pid);
     frozen.clear();
@@ -12040,7 +12123,19 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
       root.removeChild("__ari_move");
     } catch (const std::exception &) {
     }
+    // What they printed is written here first (IO-3). Their stdout and stderr are this host's and
+    // stay: in the new process print goes to that one's own.
+    for (auto it = stdio_.begin(); it != stdio_.end();)
+      if (path_under(it->first, sub)) {
+        write_out(it->second);
+        it->second.pump->release();
+        m.stdio.push_back(it->first);
+        it = stdio_.erase(it);
+      } else {
+        ++it;
+      }
     se::family_options opts;
+    opts.host_stdio = true;
     opts.key_roots = keys;
     try {
       check = sched->snapshot_family(pids, root(at), opts);
@@ -12215,10 +12310,18 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
     submit_action(a);
 }
 
+// A move that didn't happen: its programs' stdout and stderr are written here again (IO-3).
+void Runtime::Impl::take_back_stdio(MoveOut &m) {
+  for (const std::string &scope : m.stdio)
+    stdio_for(scope);
+  m.stdio.clear();
+}
+
 // The move ends without moving it: its family runs on here as it was, and whatever waited for the
 // move is started here.
 void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot, std::string why) {
   MoveOut &m = *slot.move;
+  take_back_stdio(m);
   if (m.phase == MoveOut::Phase::sent && (group_ || used_scheduler_)) {
     cvc::state_exec::async_scheduler &sched = current_sched();
     for (const int pid : m.pids)
@@ -12251,6 +12354,7 @@ void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, std::s
     roll_back_move(sub, slot, std::move(why));
     return;
   }
+  take_back_stdio(m);
   for (const int pid : m.pids)
     current_sched().thaw(pid);
   m.process->kill("closed: its move is tried again");
@@ -17061,6 +17165,11 @@ Runtime::Impl::~Impl() {
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
     kill_and_reap(ag->group->sched(), "tearing down");
+  try { // what its programs wrote last (IO-3)
+    reset_stdio();
+  } catch (const std::exception &e) {
+    teardown_note("tearing down", "writing its programs' last output", e.what());
+  }
   // IO-1: its channels' policies, ends and counts go with it. Its group's go with the group; group
   // 0's would outlive it, for every other document's sends there to look up.
   if (!group_)
@@ -17299,6 +17408,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       refuse_if_held(app, sg->group, "moving the document at '" + prefix + "'");
     // What an earlier document runs, killed and reaped where it runs.
     std::vector<std::shared_ptr<ActionContext>> taken = move_out();
+    reset_stdio(); // what it wrote goes out from its old home (IO-3)
     std::unique_ptr<se::exec_group> old_group = std::move(group_);
     std::vector<std::unique_ptr<ActionGroup>> old_actions = std::move(action_groups_);
     action_groups_.clear();
@@ -17843,33 +17953,8 @@ void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &e
                                        const std::string &scope,
                                        cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
-  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
-  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
-  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
-  // names, so a sandboxed program keeps them.
-  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
-    return [q, otherwise = std::move(otherwise)](std::string line) {
-      if (!q->on.load(std::memory_order_relaxed)) {
-        otherwise(std::move(line));
-        return;
-      }
-      const std::lock_guard<std::mutex> lock(q->m);
-      q->lines.push_back(std::move(line));
-      if (q->lines.size() > Runtime::kPrintLines) {
-        q->lines.pop_front();
-        ++q->dropped;
-      }
-    };
-  };
-  se::builtins::register_fn(
-      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
-        se::print_to_stdout(std::move(line));
-      })));
-  se::builtins::register_fn(
-      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
-        se::print_to_stderr(std::move(line));
-      })));
+  // print, eprint and read-line stay register_intrinsics': they read the process's binding, which
+  // own_scope gives it (IO-3).
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -19124,7 +19209,7 @@ bool Runtime::Impl::starts_frame() {
   return next;
 }
 
-void Runtime::Impl::pump_frame() {
+void Runtime::Impl::pump_frame(bool frame) {
   namespace se = cvc::state_exec;
   se::async_scheduler *sched = scheduler_to_pump();
   // Group 0's token while it is pumped here, as exec_pump_frame takes it (S1-Q4). Another thread
@@ -19145,8 +19230,8 @@ void Runtime::Impl::pump_frame() {
     sched->drain_ingress();
     // Frame boundary: re-ready any process parked by (await …) in a PRIOR frame. Called here, once
     // per app frame however many Runtimes pump (starts_frame), NOT inside step()/sync_run, so an
-    // await crosses exactly one frame.
-    if (starts_frame())
+    // await crosses exactly one frame. Not by a pump between two frames.
+    if (frame && starts_frame())
       sched->wake_awaiting();
     // Pump a bounded slice: a quick (non-suspending) action completes within THIS drain (so a
     // fire-then-check interaction still sees its effect immediately), while an action that parks
@@ -19167,7 +19252,7 @@ void Runtime::Impl::pump_frame() {
       groups.push_back(ag->group.get());
     for (const auto &sg : spawn_groups_)
       groups.push_back(sg->group);
-    app.exec_pool().pump_all(groups, se::pump_budget{kPumpMaxSteps, kPumpMaxSeconds},
+    app.exec_pool().pump_all(groups, se::pump_budget{kPumpMaxSteps, kPumpMaxSeconds, frame},
                              std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
   }
 }
@@ -19471,8 +19556,8 @@ void Runtime::Impl::write_frame_clock() {
 }
 
 void Runtime::Impl::post_tick() {
-  if (tick_resident_.pid < 0 && mount_ticks_.empty())
-    return; // no tick resident registered
+  if (ticks_stopped_ || (tick_resident_.pid < 0 && mount_ticks_.empty()))
+    return; // the document quit, or no tick resident is registered
   // Wake each tick resident for one activation this frame. Post only when nothing is queued on its
   // channel, so a resident that can't keep up doesn't accrue a backlog of ticks (coalesce). To the
   // document's scheduler, where the residents run, between pumps.
@@ -19955,7 +20040,9 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   // A load: the document's own channels start again, open and undeclared (a reload takes its new
   // policies; a close does not outlive its document), as its unload (~Impl) leaves them. What is
   // queued stays. A global's state is the app's, and stays; a document at the app's root has no
-  // prefix, and every key is its own.
+  // prefix, and every key is its own. Its stdout and stderr are written first, and the stdin none
+  // of its programs has read is kept for the next (IO-3).
+  m_->reset_stdio();
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
   std::vector<std::string> warnings;
@@ -20380,6 +20467,14 @@ void Runtime::pump() {
   // where its processes run. Host thread, outside a pump, which this would re-enter.
   assert_outside_pump(m_->app, m_->group_.get());
   m_->pump_frame();
+  m_->pump_stdio();
+  m_->sweep_document();
+}
+
+void Runtime::pump_between_frames() {
+  assert_outside_pump(m_->app, m_->group_.get());
+  m_->pump_frame(/*frame=*/false);
+  m_->pump_stdio();
   m_->sweep_document();
 }
 
@@ -20487,8 +20582,16 @@ void Runtime::drain_end() {
   // it, and otherwise whenever any process is live on it: other components run processes there
   // too (a scene's transfer-function overlay tasks, cvc/tf/overlay_tasks.h), and only a pump
   // advances them, whatever host this is. An app nothing has used is not pumped (nor built).
-  if (m.app.exec_pump_generation() == m.begin_generation_)
+  const bool pumps = m.app.exec_pump_generation() == m.begin_generation_;
+  const auto pumped_from = std::chrono::steady_clock::now();
+  if (pumps)
     m.pump_frame();
+  // What its programs wrote goes to the host's ends now, whichever pump ran them (IO-3). A printer
+  // that parked on a full stdout goes on in what is left of the frame's slice.
+  while (m.pump_stdio() && pumps && m.has_runnable() &&
+         std::chrono::steady_clock::now() - pumped_from <
+             std::chrono::duration<double>(kPumpMaxSeconds))
+    m.pump_frame(/*frame=*/false);
   // Then sweep the finished ones, where the document's processes run.
   m.sweep_document();
   // ARIADNE_SHELL_SH17.md 4.5 (SH17b) what this frame wrote under each out-of-process mount, to
@@ -20572,34 +20675,253 @@ std::vector<std::string> Runtime::take_reactive_warnings() {
 }
 
 // ---- stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3) ----
-void Runtime::set_stdio(DocumentStdio) {}
-void Runtime::clear_stdio() {}
-std::optional<cvc::state_exec::stdio_sink> Runtime::stdio_sink_for(const std::string &) const {
-  return std::nullopt;
-}
-bool Runtime::pump_stdio() { return false; }
-bool Runtime::stdio_waits() const { return false; }
-bool Runtime::stdout_gone() const { return false; }
-bool Runtime::finish_stdio(double) { return true; }
-bool Runtime::programs_live() const { return true; }
-void Runtime::pump_between_frames() {}
-bool Runtime::wait_for_work(std::chrono::steady_clock::time_point) { return true; }
-void Runtime::wake() {}
 
-void Runtime::set_print_capture(bool on) {
-  m_->print_queue->on.store(on, std::memory_order_relaxed);
+std::string Runtime::Impl::mount_of(const std::string &scope) const {
+  if (scope == prefix)
+    return {};
+  if (prefix.empty())
+    return scope;
+  return path_under(scope, prefix) ? scope.substr(prefix.size() + 1) : scope;
 }
 
-std::vector<std::string> Runtime::take_print_lines(std::size_t *dropped) {
-  Impl::PrintQueue &q = *m_->print_queue;
-  const std::lock_guard<std::mutex> lock(q.m);
-  std::vector<std::string> out(std::make_move_iterator(q.lines.begin()),
-                               std::make_move_iterator(q.lines.end()));
-  q.lines.clear();
-  if (dropped)
-    *dropped = q.dropped;
-  q.dropped = 0;
-  return out;
+cvc::state_exec::stdio_ptr Runtime::Impl::stdio_for(const std::string &scope) {
+  namespace se = cvc::state_exec;
+  if (!stdio_on_)
+    return nullptr;
+  ScopeStdio &s = stdio_[scope];
+  if (!s.pump) {
+    const bool own = scope == prefix;
+    // Only the document reads stdin, and only where the host gives it one.
+    const bool reads = own && stdio_host_.in != nullptr;
+    se::async_scheduler &home = current_sched();
+    s.pump = std::make_unique<se::stdio_pump>(
+        home,
+        se::stdio_pump::keys_t{reads ? se::resolve_channel_key(scope, "stdin") : std::string(),
+                               se::resolve_channel_key(scope, "stdout"),
+                               se::resolve_channel_key(scope, "stderr")});
+    s.sink = stdio_host_.sink(scope, mount_of(scope));
+    s.driver =
+        std::make_unique<se::stdio_driver>(home, *s.pump, s.sink, reads ? stdio_host_.in : nullptr);
+    // Declared now, at the keys' home: a program in another group of the document (an action
+    // group's, a spawn group's) uses the names before any declares them here.
+    home.declare_channel(s.pump->key(se::stdio_name::out),
+                         se::default_stdio_policy(se::stdio_name::out));
+    home.declare_channel(s.pump->key(se::stdio_name::err),
+                         se::default_stdio_policy(se::stdio_name::err));
+    if (reads)
+      s.driver->put_unread(std::move(stdin_unread_));
+    stdin_unread_.clear();
+  }
+  return s.pump->binding();
+}
+
+bool Runtime::Impl::has_runnable() {
+  return (group_ || used_scheduler_) && current_sched().has_runnable();
+}
+
+bool Runtime::Impl::pump_stdio() {
+  if (stdio_.empty())
+    return false;
+  // The keys' home is the document's scheduler: its token, as a pump of it takes. Another thread
+  // may hold group 0's a moment (pump_frame); the next drain moves what waits then.
+  std::optional<cvc::state_exec::async_scheduler::pump_owner_scope> token;
+  try {
+    token.emplace(current_sched());
+  } catch (const std::runtime_error &) {
+    return false;
+  }
+  bool moved = false;
+  for (auto &[scope, s] : stdio_) {
+    moved = s.driver->pass() || moved;
+    // A program in another group (an action under run_in:, spawn-isolated) can't be parked by a
+    // full output here: what it sends then is dropped, and the user told, at the first and at
+    // each ten times as many.
+    for (const cvc::state_exec::stdio_name n :
+         {cvc::state_exec::stdio_name::out, cvc::state_exec::stdio_name::err}) {
+      std::uint64_t &at = s.warn_at[n == cvc::state_exec::stdio_name::err];
+      if (s.sink.gone && s.sink.gone(n))
+        continue; // its reader left: what comes now is lost on purpose
+      const std::uint64_t lost = current_sched().get_channel_stats(s.pump->key(n)).dropped;
+      if (lost < at)
+        continue;
+      at = lost * 10;
+      const std::string mount = mount_of(scope);
+      warn_once("ari: " + std::to_string(lost) + (lost == 1 ? " message" : " messages") + " to " +
+                cvc::state_exec::to_string(n) +
+                (mount.empty() ? std::string() : " from '" + mount + "'") +
+                " dropped: it was full, and a program that runs in another group can't wait for "
+                "room");
+    }
+  }
+  return moved;
+}
+
+void Runtime::Impl::write_out(ScopeStdio &s) {
+  namespace se = cvc::state_exec;
+  for (const se::stdio_name n : {se::stdio_name::out, se::stdio_name::err})
+    if (!(s.sink.gone && s.sink.gone(n)))
+      for (const se::value_t &m : s.pump->drain(n, std::numeric_limits<std::size_t>::max()))
+        s.sink.write(n, m);
+}
+
+void Runtime::Impl::reset_stdio() {
+  for (auto &[scope, s] : stdio_) {
+    write_out(s);
+    if (scope == prefix)
+      stdin_unread_ = s.driver->take_unread();
+  }
+  stdio_.clear();
+}
+
+void Runtime::set_stdio(DocumentStdio io) {
+  if (!io) {
+    clear_stdio();
+    return;
+  }
+  assert_outside_pump(m_->app, m_->group_.get());
+  Impl &m = *m_;
+  std::vector<std::string> scopes; // whose programs may be running, bound already
+  for (const auto &[scope, s] : m.stdio_)
+    scopes.push_back(scope);
+  m.reset_stdio();
+  m.stdio_on_ = true;
+  m.stdio_host_ = std::move(io);
+  m.own_sink_ = m.stdio_host_.sink(m.prefix, std::string());
+  for (const std::string &scope : scopes)
+    m.stdio_for(scope);
+}
+
+void Runtime::clear_stdio() {
+  assert_outside_pump(m_->app, m_->group_.get());
+  Impl &m = *m_;
+  if (!m.stdio_on_)
+    return;
+  std::vector<std::string> scopes;
+  for (const auto &[scope, s] : m.stdio_)
+    scopes.push_back(scope);
+  m.reset_stdio();
+  m.stdin_unread_.clear();
+  // A process bound to the keys keeps them: they are emptied into the process's own stdout and
+  // stderr from here on, as print writes with none bound.
+  m.stdio_host_ = console_stdio();
+  m.own_sink_ = {};
+  for (const std::string &scope : scopes)
+    m.stdio_for(scope);
+  m.stdio_on_ = false;
+}
+
+std::optional<cvc::state_exec::stdio_sink> Runtime::stdio_sink_for(const std::string &scope) const {
+  if (!m_->stdio_on_)
+    return std::nullopt;
+  return m_->stdio_host_.sink(scope, m_->mount_of(scope));
+}
+
+void Runtime::stop_ticks() {
+  Impl &m = *m_;
+  m.ticks_stopped_ = true;
+  if (m.tick_resident_.pid < 0 && m.mount_ticks_.empty())
+    return;
+  auto &sched = m.current_sched();
+  while (sched.pop_pending_message(m.tick_channel())) {
+  }
+  for (const auto &[sub_prefix, t] : m.mount_ticks_)
+    while (sched.pop_pending_message(t.channel)) {
+    }
+}
+
+bool Runtime::pump_stdio() {
+  assert_outside_pump(m_->app, m_->group_.get());
+  return m_->pump_stdio();
+}
+
+bool Runtime::stdio_waits() const {
+  for (const auto &[scope, s] : m_->stdio_)
+    if (s.driver->output_waits())
+      return true;
+  return false;
+}
+
+bool Runtime::stdout_gone() const {
+  return m_->own_sink_.gone && m_->own_sink_.gone(cvc::state_exec::stdio_name::out);
+}
+
+bool Runtime::finish_stdio(double seconds) {
+  assert_outside_pump(m_->app, m_->group_.get());
+  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  for (;;) {
+    const bool moved = m_->pump_stdio();
+    if (!stdio_waits())
+      return true;
+    if (std::chrono::steady_clock::now() >= until)
+      return false;
+    if (!moved)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+bool Runtime::programs_live() const {
+  const Impl &m = *m_;
+  if (!m.queued_events.empty() || !m.live_actions_.empty() || !m.spawned_children_.empty())
+    return true;
+  for (const auto &ag : m.action_groups_)
+    if (!ag->children.empty())
+      return true;
+  for (const auto &sg : m.spawn_groups_)
+    if (!sg->children.empty())
+      return true;
+  if (!m.tick_script_.empty() && !m.tick_resident_.given_up)
+    return true;
+  for (const auto &[sub_prefix, t] : m.mount_ticks_)
+    if (!t.resident.given_up)
+      return true;
+  for (const auto &[sub, slot] : m.mount_slots_) // a sandboxed application's own process
+    if (slot.process)
+      return true;
+  // An input or signal resident is live while it handles an event: not parked at its own receive,
+  // or with one waiting there.
+  const auto busy = [&](const Impl::Resident &r, const std::string &channel) {
+    if (r.pid < 0)
+      return false;
+    cvc::state_exec::async_scheduler &sched = m_->current_sched();
+    if (sched.pending_message_count(channel) > 0 || sched.has_pending_ingress())
+      return true;
+    const auto info = sched.get_process_info(r.pid);
+    return info && !cvc::state_exec::is_finished(info->status) &&
+           info->waiting_on != std::optional<std::string>("msg " + channel);
+  };
+  return busy(m.key_resident_, m.key_channel()) || busy(m.pointer_resident_, m.pointer_channel()) ||
+         busy(m.signal_resident_, m.signal_channel());
+}
+
+bool Runtime::wait_for_work(std::chrono::steady_clock::time_point until) {
+  assert_outside_pump(m_->app, m_->group_.get());
+  Impl &m = *m_;
+  cvc::state_exec::async_scheduler &sched = m.current_sched();
+  {
+    std::lock_guard<std::mutex> lock(m.wake_m_);
+    if (std::exchange(m.woken_, false))
+      return true;
+    m.waiting_in_ = &sched;
+  }
+  bool work = true;
+  if (sched.has_wake_notifier()) // a pool's: it is told of a post, and this wait would not be
+    std::this_thread::sleep_until(
+        std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+  else
+    work = sched.wait_for_work(until);
+  std::lock_guard<std::mutex> lock(m.wake_m_);
+  m.waiting_in_ = nullptr;
+  return std::exchange(m.woken_, false) || work;
+}
+
+void Runtime::wake() {
+  std::lock_guard<std::mutex> lock(m_->wake_m_);
+  if (std::exchange(m_->woken_, true) || !m_->waiting_in_)
+    return;
+  cvc::state_exec::control_cmd nothing; // a post any thread may make, to end the wait
+  nothing.what = cvc::state_exec::control_cmd::kind::query;
+  nothing.query = [](cvc::state_exec::scheduler_base &) {};
+  m_->waiting_in_->post_control(0, std::move(nothing));
 }
 
 // The same per-document scope submit_action/ensure_resident install on each lane as

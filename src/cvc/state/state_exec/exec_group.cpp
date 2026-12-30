@@ -399,7 +399,8 @@ pump_result exec_group::pump(const pump_budget &budget) {
       m.opts.pump_hook_for_test(*this);
     async_scheduler &s = *m.sched;
     s.drain_ingress();
-    r.woken = s.wake_awaiting();
+    if (budget.frame)
+      r.woken = s.wake_awaiting();
     const std::optional<double> seconds = std::isfinite(budget.seconds)
                                               ? std::optional<double>(std::max(0.0, budget.seconds))
                                               : std::nullopt;

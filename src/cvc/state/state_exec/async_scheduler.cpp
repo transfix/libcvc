@@ -3319,9 +3319,9 @@ bool async_scheduler::snapshot(int pid, cvc::state &node) const {
   return true;
 }
 
-std::string async_scheduler::channel_wait_refusal(const process &p) const {
+std::string async_scheduler::channel_wait_refusal(const process &p, bool host_stdio) const {
   // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
-  if (p.stdio && p.stdio->any_bound())
+  if (p.stdio && p.stdio->any_bound() && !(host_stdio && p.stdio->host_edge()))
     return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry it "
            "yet)";
   if (channels_.empty())
@@ -3410,7 +3410,7 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
     // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
     // process can be written.
-    if (std::string why = channel_wait_refusal(*p); !why.empty())
+    if (std::string why = channel_wait_refusal(*p, opts.host_stdio); !why.empty())
       return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }

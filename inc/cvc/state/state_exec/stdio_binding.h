@@ -96,6 +96,14 @@ struct stdio_binding {
   }
   /// Whether any slot is bound (a channel or null).
   bool any_bound() const noexcept { return in.bound() || out.bound() || err.bound(); }
+  /// Whether every bound slot is the host's own: a key it made for its edge, or a stdin at its end
+  /// (null). Not one a program gave (spawn-opts), nor an output it threw away.
+  bool host_edge() const noexcept {
+    const auto hosts = [](const stdio_slot &s) {
+      return !s.bound() || (s.k == stdio_slot::kind::channel && s.host_owned);
+    };
+    return (in.k == stdio_slot::kind::null || hosts(in)) && hosts(out) && hosts(err);
+  }
 
   /// Whether `n`'s slot has been used since this binding was made (a host-owned slot's policy
   /// declared). Any thread may read it: an edge asks it to start its stdin reader lazily.

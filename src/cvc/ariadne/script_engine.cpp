@@ -1362,7 +1362,11 @@ void ScriptLane::fire(const std::string &event) {
       deliver(*h, se::make_dict({{"event", se::value_t(event)}}));
 }
 
-bool ScriptLane::runs_each_frame() const { return false; }
+bool ScriptLane::runs_each_frame() const {
+  return std::any_of(hooks_.begin(), hooks_.end(), [](const std::shared_ptr<Hook> &h) {
+    return !h->queue && h->kind == Hook::Kind::frame;
+  });
+}
 
 void ScriptLane::frame() {
   ++frames_;

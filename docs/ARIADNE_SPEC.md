@@ -5067,6 +5067,9 @@ The built-in classes:
   (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
 - While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
   instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
+- Under `ari run --headless` a mounted module's line is escaped and labelled with its mount, to a
+  pipe or a file too, and `--stdio-raw` lets the outermost document's control characters reach a
+  terminal, never a module's.
 - `(eprint x…)` is `print` to standard error: the same line, escaped when standard error is a
   terminal, and to the host's log under a full-screen UI.
 - A process whose `stdout` (or `stderr`, for `eprint`) is bound (§11.6, "stdin, stdout and
@@ -5430,8 +5433,19 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
 
 `stdin`, `stdout` and `stderr` are reserved channel names: a `channels:` policy and its lint take
 them undeclared ([ARIADNE.md](ARIADNE.md) §8.5). A process may carry a **binding** that points
-each at a channel, or at `null`. A process without one keeps today's path for all three, and the
-document's own processes have none yet.
+each at a channel, or at `null`. A process without one keeps today's path for all three. A host that
+takes a document's stdin, stdout and stderr binds every process the document starts, each scope's to
+its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](ARIADNE.md) §9.9):
+
+- `ari run --headless`: the outermost document's are the host process's own. Its `stdout` and
+  `stderr` go out byte for byte, escaped toward a terminal unless `--stdio-raw`; its `stdin` gives a
+  line a message, newline kept, or chunks with `--stdin-bytes`, and is at its end when the input is.
+- With a full-screen UI, `stdout` and `stderr` go to the host's log, and `stdin` is at its end.
+- A mounted module's `stdin` is at its end, and its output is always escaped and labelled with the
+  mount, a line at a time.
+- `init:`'s `stdin` is at its end. What it writes goes out as it runs, in order with what follows.
+- When `stdout`'s reader leaves, the channel closes with the code `gone`, and a headless run ends
+  with status 141, unless an `on_signal:` program takes the `SIGPIPE` that says so.
 
 | Call | Result |
 |---|---|
@@ -5460,7 +5474,10 @@ document's own processes have none yet.
   `PermissionError`. A `null` name takes a send and drops it (`{status "delivered"}`), gives nil
   to a receive and 0 to `msg-pending`; `msg-close` of it gives `#f`, and `msg-stats` gives
   `null #t`.
-- A process with a binding can't be moved to another process yet. A sandboxed program's
+- A process with a binding can't be moved to another process yet, except that a sandboxed
+  application moves without the one its host gave it. A program of another group than its `stdout`'s
+  can't wait for room there: what it sends to a full one is dropped, and a warning says so. A
+  sandboxed program's
   `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts` is a
   `PermissionError`.
 

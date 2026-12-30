@@ -1260,13 +1260,17 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
 // is drawn or posted, IS-4). With a spawn set for the caller's owner the set places it in one of
 // its groups; without one it runs here. The pid comes back at once, or when the copy ends.
 // spawn-isolated's child once its options are made: placed by its owner's spawn set, else here,
-// with `child_args` copied first (when given). A child bound to a channel (IO-2) runs here too:
-// its keys are this group's, and a set would place it in another.
+// with `child_args` copied first (when given). A child bound to a program's channel (IO-2) runs
+// here too: its keys are this group's, and a set would place it in another. The host's own keys
+// don't hold it back (IO-3): its messages on them go to their home, where a full one drops and
+// counts them, as any send from another group.
 value_t spawn_isolated_with(intrinsics_context *ctx, exec_context *cx, const std::string &script,
                             execute_options opts, bool clamped, const value_t *child_args) {
-  const bool bound = opts.stdio && (opts.stdio->in.k == stdio_slot::kind::channel ||
-                                    opts.stdio->out.k == stdio_slot::kind::channel ||
-                                    opts.stdio->err.k == stdio_slot::kind::channel);
+  const auto programs = [](const stdio_slot &s) {
+    return s.k == stdio_slot::kind::channel && !s.host_owned;
+  };
+  const bool bound = opts.stdio && (programs(opts.stdio->in) || programs(opts.stdio->out) ||
+                                    programs(opts.stdio->err));
   auto place = [ctx, script = script, opts = std::move(opts), clamped,
                 bound](std::optional<value_t> copied) mutable -> value_t {
     if (clamped)

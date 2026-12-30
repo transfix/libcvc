@@ -503,18 +503,6 @@ public:
   // degraded fail-safe. Not part of render()'s hot path beyond a moved-out vector.
   std::vector<std::string> take_reactive_warnings();
 
-  // ---- a program's print (the ariadne-stdio design, IO-Q10) ----
-  // Where a program's print goes. Off, the default: to stdout, as the builtin writes it (escaped
-  // on a terminal, cvc::state_exec::print_to_stdout). On: to this Runtime's print queue, which
-  // keeps the newest kPrintLines lines and counts those it drops, for take_print_lines(). Every
-  // program's env binds its `print` to it, and that reads the switch at each call, so a resident
-  // already running follows a change. Any thread, as print is.
-  static constexpr std::size_t kPrintLines = 1000;
-  void set_print_capture(bool on);
-  // The lines queued since the last call, oldest first, and in `dropped` (when given) how many
-  // the bound pushed out since then. Any thread.
-  std::vector<std::string> take_print_lines(std::size_t *dropped = nullptr);
-
   // ---- a program's stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3) ----
   // Give the document's programs stdio (document_stdio.h). From now on each process it starts, in
   // its own scope or a mounted module's, and each init: it runs has the three names bound to
@@ -545,7 +533,7 @@ public:
   // only its host's input wakes it. What a headless host ends its run on. Host thread.
   bool programs_live() const;
   // pump() between two frames: what is runnable goes on and what stdio holds moves, but no frame
-  // starts, so a program waiting in (await) for the next one keeps waiting. For a host whose
+  // starts, so a program waiting in (await nil) for the next one keeps waiting. For a host whose
   // programs work faster than its frames (ari run --headless).
   void pump_between_frames();
   // Wait, at most until `until`, for work that pump_between_frames() would do: a post, a reply, a
@@ -554,6 +542,10 @@ public:
   bool wait_for_work(std::chrono::steady_clock::time_point until);
   // End a wait_for_work(), or the next one at once. Any thread.
   void wake();
+  // The document asked to quit: no on_tick: of it runs again, not the tick that waits already
+  // either (one posted while the program was still in the last). The programs that run go on.
+  // Host thread, inside a pump or not.
+  void stop_ticks();
 
   // ---- what this host provides (requires:, has?; cvc/ariadne/requires.h) ----
   // Whether a program could call `name` here: it resolves in the env this Runtime's programs run

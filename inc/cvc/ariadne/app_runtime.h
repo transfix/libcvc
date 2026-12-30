@@ -374,18 +374,17 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
-  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
-  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
-  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
-  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
-  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
-  void set_print_listener(std::function<void(const std::string &)> listener);
   // The document's stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3;
   // Runtime::set_stdio, document_stdio.h): set before load(), so that its init:'s output takes
   // the same path as the rest from its first line. A host that sets none leaves print writing to
   // stdout, and gives its programs no stdin.
   void set_stdio(DocumentStdio io) { rt_.set_stdio(std::move(io)); }
   void clear_stdio() { rt_.clear_stdio(); }
+  // Hear each message a program writes to stdout or stderr as it was sent, its last newline aside
+  // (a print's is one line): set_stdio with a sink that calls `listener`, on the drain's thread.
+  // Null: clear_stdio(). A host that shows or logs what it hears escapes and splits it itself;
+  // line_stdio does it for one that sets stdio.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // Whether anything of the document could still run (Runtime::programs_live), or is on its way
   // (idle()), or runs with each frame: a world, a scripting block's on_frame hook, a host
   // extension's. When not, only its host's input could change it (run_headless ends then).
@@ -636,8 +635,6 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
-  std::function<void(const std::string &)> printListener_; // set_print_listener
-  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.

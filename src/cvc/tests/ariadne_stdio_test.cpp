@@ -250,6 +250,25 @@ TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
 }
 
 // A mount reads no stdin: it is the document's, and a mount's is at its end.
+// A host with several documents pumps the app once a frame for them all (Runtime::drain_begin and
+// drain_end): each still hears its own programs, past what a channel holds.
+TEST(DocumentStdio, AHostThatPumpsTheAppItselfHearsEveryLine) {
+  REQUIRE_HOST();
+  Doc d("one_pump");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.load(once("(begin " + print_rows(0, 2000) + " (state-set \"done\" 1))") + kRoot);
+  ASSERT_TRUE(eventually([&] {
+    d.art.drain_begin();
+    d.app.exec_pump_frame();
+    d.art.drain_end();
+    return d.val("done") == "1";
+  })) << ears.text().size()
+      << " bytes; " << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), rows(0, 2000));
+}
+
 TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
   REQUIRE_HOST();
   os_pipe in, out, err;
@@ -317,7 +336,7 @@ TEST(DocumentStdio, AReloadKeepsTheEnds) {
 }
 
 // A pump between two frames runs what can run and moves what was printed, and starts no frame: a
-// program in (await) waits for the next one.
+// program in (await nil) waits for the next one.
 TEST(DocumentStdio, APumpBetweenFramesStartsNone) {
   REQUIRE_HOST();
   Doc d("between");
@@ -325,12 +344,12 @@ TEST(DocumentStdio, APumpBetweenFramesStartsNone) {
   d.art.set_stdio(ears.stdio());
   d.load("on_tick: (state-set \"ticks\" (+ 1 (int (state-get \"ticks\"))))\nstate: {ticks: 0}\n" +
          std::string(kRoot));
-  d.art.run_program("(begin (print 1) (await) (print 2))");
+  d.art.run_program("(begin (print 1) (await nil) (print 2))");
   ASSERT_TRUE(d.until([&] { return ears.text() == "1\n"; })) << d.warnings();
   const std::string ticks = d.val("ticks");
   for (int i = 0; i < 5; ++i)
     d.art.runtime().pump_between_frames();
-  EXPECT_EQ(ears.text(), "1\n") << "(await) crossed no frame";
+  EXPECT_EQ(ears.text(), "1\n") << "(await nil) crossed no frame";
   EXPECT_EQ(d.val("ticks"), ticks);
   EXPECT_TRUE(d.until([&] { return ears.text() == "1\n2\n"; })) << ears.text();
 }
@@ -348,11 +367,11 @@ TEST(DocumentStdio, NoTextStartsALineWithoutItsHostsLabel) {
         lines.push_back("[" + mount + "] " + se::to_string(n) + ": " + std::string(line));
       }));
   d.write("kid.ari",
-          "init: (msg-send \"stdout\" \"i1\\n[] stdout: i2\\n\")\n" +
+          "init: |\n  (msg-send \"stdout\" \"i1\\n[] stdout: i2\\n\")\n" +
               once("(begin (msg-send \"stderr\" \"\\x1b]2;t\\x07\") (msg-send \"stdout\" \"cut\")"
                    " (state-set \"done\" 1))") +
               kRoot);
-  d.load("init: (msg-send \"stdout\" \"a\\n[includes.kid] stdout: b\\rc\")\nroot:\n  - load: "
+  d.load("init: |\n  (msg-send \"stdout\" \"a\\n[includes.kid] stdout: b\\rc\")\nroot:\n  - load: "
          "kid.ari\n    as: "
          "kid\n");
   ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; })) << d.warnings();
@@ -742,6 +761,22 @@ TEST(Headless, TheExitGivesUpOnAReaderThatStopped) {
 }
 
 // on_tick: is paced by the frame rate, whatever else goes on.
+// (quit) in an on_tick: that waited for its line, while a tick for the next frame waits already: it
+// takes one line, as head -1 does, and no more.
+TEST(Headless, AnOnTickThatQuitIsNotRunAgain) {
+  REQUIRE_HOST();
+  Headless h("head");
+  h.doc->load("on_tick: (begin (msg-send \"stdout\" (read-line)) (quit))\n" + std::string(kRoot));
+  std::thread late([&] {
+    std::this_thread::sleep_for(300ms);
+    put(h.in.w, "a\nb\nc\n");
+  });
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  late.join();
+  EXPECT_EQ(h.got, "a\n");
+}
+
 TEST(Headless, OnTickRunsAtTheFrameRate) {
   REQUIRE_HOST();
   Headless h("rate");

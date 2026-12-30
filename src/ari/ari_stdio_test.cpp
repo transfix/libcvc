@@ -167,8 +167,8 @@ TEST(AriHeadless, AMountsOutputIsLabelledAndNoneOfItIsLost) {
                 "  (if (not (state-exists \"once\"))\n"
                 "    (begin (state-set \"once\" 1) (set i 0)\n"
                 "      (while (< i 3000) (begin\n"
-                "        (msg-send \"stdout\" (str i \"-0123456789012345678901234567890123456789"
-                "0123456789\\n\"))\n"
+                "        (msg-send \"stdout\" (str-concat i \"-01234567890123456789012345678901234"
+                "567890123456789\\n\"))\n"
                 "        (set i (+ i 1))))\n"
                 "      (msg-send \"stderr\" \"done\") (state-set \"done\" 1)))\n"));
   const auto r = run(headless(
@@ -224,10 +224,10 @@ TEST(AriHeadless, ItsFlagsAreRefusedElsewhere) {
     EXPECT_NE(r.err.find(why), std::string::npos) << r.err;
     EXPECT_EQ(r.out, "");
   };
-  refused({"snapshot", "--headless"}, "ari: --headless is for ari run\n");
-  refused({"check", "--stdio-raw"}, "ari: --stdio-raw is for ari run --headless\n");
-  refused({"run", "--stdio-raw"}, "ari: --stdio-raw is for ari run --headless\n");
-  refused({"run", "--stdin-bytes"}, "ari: --stdin-bytes is for ari run --headless\n");
+  refused({"snapshot", "--headless"}, "ari: --headless is for ari run");
+  refused({"check", "--stdio-raw"}, "ari: --stdio-raw is for ari run --headless");
+  refused({"run", "--stdio-raw"}, "ari: --stdio-raw is for ari run --headless");
+  refused({"run", "--stdin-bytes"}, "ari: --stdin-bytes is for ari run --headless");
 }
 
 // ── signals: a run started here, spoken to while it runs ────────────────────────────────────────
