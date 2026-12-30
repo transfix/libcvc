@@ -18,18 +18,22 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/headless.h>
 #include <cvc/ariadne/host_warnings.h>
+#include <cvc/ariadne/script_engine.h>
 #include <cvc/core/app.h>
 #include <cvc/core/async_task.h>
 #include <cvc/core/exec_pool.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/exec_router.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/stdio_edge.h>
 #include <cvc/state/state_exec/stdio_pump.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -815,6 +819,42 @@ TEST(Headless, AProgramSomethingWillWakeHoldsTheRun) {
         << h.got.size() << " bytes, " << h.seconds << " s\n"
         << h.doc->warnings() << h.said;
   }
+}
+
+// An engine whose block starts a thread that sends to a program of the document, as a python:
+// block's may.
+class LateSender : public ScriptEngine {
+public:
+  ~LateSender() override { join(); }
+  std::string language() const override { return "latesender"; }
+  void load_block(const ScriptBlock &, ScriptLane &lane, std::vector<std::string> &) override {
+    late_ = std::thread([&app = lane.app()] {
+      std::this_thread::sleep_for(1500ms);
+      app.exec_router().post_message(se::resolve_channel_key("ui.docs.io", "go"),
+                                     se::value_t(std::string("sent")));
+    });
+  }
+  void unload(ScriptLane &) override { join(); }
+
+private:
+  void join() {
+    if (late_.joinable())
+      late_.join();
+  }
+  std::thread late_;
+};
+
+// No program will send, but the document's own block may, whenever it likes.
+TEST(Headless, AProgramABlocksThreadMayWakeHoldsTheRun) {
+  REQUIRE_HOST();
+  Headless h("woken_by_a_block");
+  h.doc->art.use_script_engine(std::make_shared<LateSender>());
+  h.doc->load("latesender: {source: hi}\n" + std::string(kRoot));
+  h.doc->art.run_program("(print (msg-recv \"go\"))");
+  h.read_all();
+  end_after(h, 20);
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_EQ(h.got, "\"sent\"\n") << h.doc->warnings();
 }
 
 // S9: the reader of stdout leaves. The printer doesn't fill a queue no one reads: the run ends
