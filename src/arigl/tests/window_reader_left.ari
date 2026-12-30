@@ -1,0 +1,10 @@
+# arigl run, its stdout in a pipe whose reader has left (ctest arigl_run_stdio_pipe): the window and
+# its document go on, and what it writes from then on is dropped. A headless run would end with 141.
+meta: { name: arigl window reader left, min_libcvc: "4.0.24" }
+on_tick: |
+  (begin
+    (state-set "n" (if (is-null (state-get "n")) 1 (+ 1 (int (state-get "n")))))
+    (msg-send "stdout" "a line\n")
+    (if (>= (int (state-get "n")) 90) (quit 4) nil))
+root:
+  - text: reader left

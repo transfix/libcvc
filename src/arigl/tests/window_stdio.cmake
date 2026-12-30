@@ -28,3 +28,11 @@ if(at EQUAL -1)
   message(FATAL_ERROR "stderr has no \"an error\" in\n${err}")
 endif()
 message(STATUS "arigl's window passes its document's bytes through")
+
+# A reader that leaves closes the document's stdout, not its window: the document ends by itself.
+execute_process(COMMAND "${ARIGL}" run --width 320 --height 240 "${DOCS}/window_reader_left.ari"
+                COMMAND "${CMAKE_COMMAND}" -E true
+                RESULTS_VARIABLE statuses OUTPUT_QUIET ERROR_VARIABLE err TIMEOUT 90)
+if(NOT statuses STREQUAL "4;0")
+  message(FATAL_ERROR "with its reader gone, arigl and the reader ended with ${statuses}\n${err}")
+endif()
