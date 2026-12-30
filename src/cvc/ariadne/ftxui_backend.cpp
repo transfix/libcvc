@@ -2268,9 +2268,9 @@ struct FtxuiBackend::Impl {
   // the box's px: a piece's column from its left edge, each line on the row its middle falls in
   // (the next free one, where two lines would share a row). A cell the picture drew in takes its
   // colour there as background; a text in the default colour (text_rgb) takes the terminal's own,
-  // or black or white over the picture.
+  // or black or white over the picture. One of text_style::own takes its cells from the picture.
   void canvas_text_cells(CanvasDraw &d, const CanvasSpec &spec, const CanvasAffine &to_box,
-                         float row_px, const std::vector<unsigned char> &drawn,
+                         float row_px, std::vector<unsigned char> &drawn,
                          const std::vector<float> &sum, const std::vector<float> &wsum) const {
     d.text_at.assign(static_cast<std::size_t>(d.cols) * d.rows, -1);
     if (!spec.prims)
@@ -2299,6 +2299,7 @@ struct FtxuiBackend::Impl {
           continue;
         const bool fallback = (k.rgba & 0xFFFFFFu) == kCanvasDefaultText;
         const bool code = (k.style & text_style::code) != 0;
+        const bool own = (k.style & text_style::own) != 0;
         int col = static_cast<int>(std::lround((left + k.x) / cpw));
         const int col0 = col; // the piece's first cell: a cell's hit is its share of the piece
         std::size_t prev = SIZE_MAX; // the text cell the last cluster went in
@@ -2324,6 +2325,16 @@ struct FtxuiBackend::Impl {
           }
           const std::vector<std::string> cells = ftxui_cells(g, gw);
           for (int c = 0; c < gw; ++c) {
+            if (own) {
+              const std::size_t i0 = static_cast<std::size_t>(row) * d.cols + col + c;
+              if (d.text_at[i0] >= 0) // under the texts there
+                continue;
+              drawn[i0] = 0;
+              if (d.clear.empty())
+                d.half[i0].glyph = nullptr;
+              else
+                d.clear[i0] = 1;
+            }
             CanvasDraw::Text cell;
             cell.col = col + c;
             cell.row = row;
@@ -2349,7 +2360,7 @@ struct FtxuiBackend::Impl {
             else if (cell.has_bg)
               cell.fg =
                   (bg[0] * 3 + bg[1] * 6 + bg[2]) / 10 > 140 ? fx::Color::Black : fx::Color::White;
-            cell.own_fg = !fallback || code || cell.has_bg;
+            cell.own_fg = !own && (!fallback || code || cell.has_bg);
             if (c == 0)
               prev = d.texts.size();
             d.text_at[at] = static_cast<int>(d.texts.size());

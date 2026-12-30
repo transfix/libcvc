@@ -29,6 +29,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -5091,6 +5092,57 @@ std::filesystem::path conformance_dir() {
 }
 
 } // namespace
+
+// A chart's cursor and markers on a terminal of ASCII (ariadne_canvas_test has the others'): '|'
+// the cursor's and the best marker's, 'v' the cursor's handle, ':' an elbow's, '.' a plateau's.
+TEST(AriadneTvision, AChartsRulesInAscii) {
+  REQUIRE_FTXUI();
+  const ScopedTerm term("dumb");
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  cvc::app app;
+  TvisionBackend be(o);
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  cvc::state &s = cvc::state::instance(app);
+  s("learn.s.0.label").value("train");
+  s("learn.s.0.x").value("0,1000,2000,3000,4000");
+  s("learn.s.0.y").value("2,0.5,0.2,0.1,0.08");
+  const char *const kind[] = {"best", "elbow", "plateau"}, *const x[] = {"3000", "800", "3500"};
+  for (int i = 0; i < 3; ++i) {
+    s("learn.m." + std::to_string(i) + ".x").value(x[i]);
+    s("learn.m." + std::to_string(i) + ".kind").value(kind[i]);
+  }
+  s("play").value("2500");
+  Widget c = chart("Loss", "learn");
+  c.cursor = "play";
+  rt.set_root(group({window("W", {c})}));
+  be.render_to_string(rt, 80, 20);
+  be.render_window("W", 72, 16);
+  be.render_to_string(rt, 80, 20);
+  const TermRows rows = be.render_window("W", 72, 16);
+  // Each glyph's cells in the terminal's own colours, and the column its last one is in.
+  std::map<std::string, int> cells;
+  std::map<std::string, std::size_t> column;
+  std::string screen;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    screen += row_text(rows, y) + "\n";
+    for (std::size_t k = 0; k < rows[y].size(); ++k)
+      if ((rows[y][k].fg + rows[y][k].bg).empty()) {
+        ++cells[rows[y][k].ch];
+        column[rows[y][k].ch] = k;
+      }
+  }
+  EXPECT_EQ(cells["v"], 1) << screen;
+  EXPECT_GE(cells["|"], 12) << screen;
+  EXPECT_GE(cells[":"], 6) << screen;
+  EXPECT_GE(cells["."], 6) << screen;
+  EXPECT_LT(column[":"], column["v"]) << screen;
+  EXPECT_LT(column["v"], column["|"]) << screen;
+  EXPECT_LT(column["|"], column["."]) << screen;
+  for (const char *uni : {"\xE2\x94\x82", "\xE2\x95\x8E", "\xE2\x94\x8A", "\xE2\x96\xBC"})
+    EXPECT_EQ(cells[uni], 0) << screen;
+}
 
 // CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): the rich text conformance document on the tvision
 // desktop. Its window's body is the cells tvision's window draws (render_window, which its
