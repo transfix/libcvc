@@ -18,6 +18,8 @@
 
 #include <atomic>
 #include <boost/signals2/connection.hpp>
+#include <boost/smart_ptr/shared_ptr.hpp>
+#include <boost/smart_ptr/weak_ptr.hpp>
 #include <chrono>
 #include <cvc/core/namespace.h>
 #include <cvc/state/state_change_journal.h>
@@ -33,6 +35,7 @@
 namespace cvc {
 
 class app;
+class pin_vector;
 class state;
 class state_data_hydrator;
 class hybrid_clock;
@@ -54,13 +57,15 @@ class hybrid_clock;
 //   Signal callbacks from boost::signals2 are dispatched on the
 //   mutating thread; journal/router operations are guarded by an
 //   internal mutex distinct from those owned by the journal/router.
-//   The slots are not safe for writers on other threads, though
-//   (STATE_EXEC_THREADED.md 4.8): they re-walk the tree from the root
-//   with raw, creating lookups, and read `_attached` unlocked. In
-//   threaded Stage 1 only host-thread writers reach the subtree it
-//   observes (`conf.*`: host_proxied natives and host code). Pinned
-//   walks and an atomic `_attached` are the follow-up before a
-//   worker-pumped group may write there.
+//   A native transport applies its peer's mutations on its
+//   connection's reader thread (state_transport_grpc's client_reader,
+//   state_transport_ws's on_inbound_mutation), while the host's own
+//   thread writes; only in a browser do both run on the page's
+//   thread. So every walk here is pinned, and none but apply_remote's
+//   of a write makes a node (STATE_EXEC_THREADED.md 4.8). A local
+//   write that meets a remote delete must hold its node and the
+//   ancestors it signals (state::sharedChild with a pin_vector): see
+//   Deletes for what becomes of it.
 //
 // Scope:
 //   This unit deliberately knows nothing about the wire protocol or
@@ -80,6 +85,11 @@ class hybrid_clock;
 //   before it saw the delete, and it must not bring the subtree back
 //   (state_cluster_shard::ingest_remote drops it). A write made after its writer saw the delete is
 //   later on any clock that merged the delete's time, so it makes the node again, as meant.
+//
+//   A local write on another thread as a remote delete is applied falls on one side of it. One that
+//   had found its node goes with the node: nothing is journaled, and nothing makes the node again.
+//   One that looks the node up after it was unlinked makes a new node, which is observed and
+//   journaled as any fresh one.
 //
 class state_sync_adapter {
 public:
@@ -201,6 +211,7 @@ public:
 
 private:
   struct connection_set {
+    boost::weak_ptr<state> node; // the node the slots are on
     boost::signals2::connection value_changed;
     boost::signals2::connection child_changed;
     boost::signals2::connection data_changed;
@@ -218,15 +229,23 @@ private:
       read_only_changed.disconnect();
       property_changed.disconnect();
     }
+    // Whether the slots are on `n`, not on an earlier node at its path.
+    bool on(const boost::shared_ptr<state> &n) const;
   };
 
-  // Attach observers to `s` whose full path is `full_path`.
-  void attach_node(state &s, const std::string &full_path);
-  // Disconnect and forget the observers at and below `full_path` (a removed subtree). With _mutex.
-  // Returns whether there were any: only the first of the removal's childChanged slots (it fires
-  // on every observed ancestor) finds them. A node made on the way to a deeper write has no slot
-  // of its own, but the deeper node does.
-  bool drop_subtree(const std::string &full_path);
+  // Attach observers to `s`, whose full path is `full_path`, unless it has them; ones left on an
+  // earlier node there go. With _mutex.
+  void observe(const boost::shared_ptr<state> &s, const std::string &full_path);
+  // observe() `s` and every node below it. The caller holds `s` and its ancestors. With _mutex, so
+  // the nodes it held go to `holds`, for the caller to let go after it.
+  void attach_node(const boost::shared_ptr<state> &s, const std::string &full_path,
+                   pin_vector &holds);
+  // Disconnect and forget the observers at and below `full_path` whose node the tree no longer has:
+  // all of them when it is `gone`, else (it was made again meanwhile) those not on the node now at
+  // their path. With _mutex; `holds` as attach_node's. Returns whether there were any: only the
+  // first of the removal's childChanged slots (it fires on every observed ancestor) finds them. A
+  // node made on the way to a deeper write has no slot of its own, but the deeper node does.
+  bool drop_subtree(const std::string &full_path, bool gone, pin_vector &holds);
 
   // Journal + dispatch the local removal of the node at `path`, and leave its tombstone.
   void journal_delete(const std::string &path);
@@ -238,7 +257,7 @@ private:
   // _connections; the caller emplaces the result. Each slot re-resolves the node by path (never
   // captures `node`), early-returns while applying a remote mutation, and journals + dispatches the
   // corresponding mutation.
-  connection_set connect_node(state &node, const std::string &full_path);
+  connection_set connect_node(const boost::shared_ptr<state> &node, const std::string &full_path);
 
   // Journal + dispatch a local change to the node at `path`: its value, or its data() payload
   // (skipped without a codec registry or a codec for its type).
@@ -259,6 +278,7 @@ private:
   // their depths: the app's own (app::slot), shared by every adapter on the app.
   struct suppression;
   struct suppression_guard;
+  struct removal_guard;
 
   app &_ctx;
   suppression &_suppression;
@@ -279,9 +299,8 @@ private:
   std::unique_ptr<tombstone_table> _tombstones;
 
   mutable std::mutex _mutex;
-  // Written under _mutex, but the slots read it unlocked on the writing thread: a race once a
-  // writer is not the host thread (STATE_EXEC_THREADED.md 4.8's follow-up makes it atomic).
-  bool _attached;
+  // Written under _mutex; the slots read it first without, on the writing thread.
+  std::atomic<bool> _attached;
   std::unordered_map<std::string, connection_set> _connections;
 
   on_local_mutation_func _on_local;

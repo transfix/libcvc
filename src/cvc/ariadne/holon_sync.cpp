@@ -81,10 +81,14 @@ std::string leaf(const std::string &room, const std::string &pid,
 // distributed-state adapter's attach race (the room tree's set_replicated idiom). Every call
 // re-sends the leaf, changed or not, which is what an intent wants: proposing it again reaches a
 // relay whose copy has diverged. Poses use set_pose_leaf instead.
+//
+// Pinned with its ancestors, which the write signals: a client writes its intent each frame while
+// its connection's thread may be applying the relay's delete of the participant.
 void set_replicated(cvc::app &app, const std::string &path, const std::string &val) {
-  cvc::state &n = app.root()(path);
-  n.touch();
-  n.value(val);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().sharedChild(path, &chain);
+  n->touch();
+  n->value(val);
 }
 
 // The reads pin the node they read: a connection's thread applies its peer's deletes to the tree

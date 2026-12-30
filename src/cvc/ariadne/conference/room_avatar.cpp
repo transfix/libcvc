@@ -58,17 +58,23 @@ std::string fmt(float f) {
 }
 
 // touch-before-value, so a just-created node's first write is not lost to the distributed-state
-// adapter's attach race (the room tree's set_replicated idiom).
+// adapter's attach race (the room tree's set_replicated idiom). Pinned with its ancestors, which
+// the write signals: a client writes its choice while its connection's thread may be applying the
+// relay's deletes.
 void set_replicated(cvc::app &app, const std::string &path, const std::string &val) {
-  cvc::state &n = app.root()(path);
-  n.touch();
-  n.value(val);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().sharedChild(path, &chain);
+  n->touch();
+  n->value(val);
 }
 // Changed-only, ONE journaled mutation per change, for a leaf rewritten often: touch() fires
 // valueChanged before value() fires it again, so only a new or still empty leaf (the attach race)
-// is touched first; a valued one is already observed and takes its new value alone.
+// is touched first; a valued one is already observed and takes its new value alone. Pinned too: the
+// relay writes a participant's `motion`, which the write gate lets the client delete.
 void set_changed(cvc::app &app, const std::string &path, const std::string &val) {
-  if (cvc::state *n = app.root().findDescendant(path); n && !n->value().empty()) {
+  cvc::pin_vector chain;
+  if (const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
+      n && !n->value().empty()) {
     if (n->value() != val)
       n->value(val);
     return;

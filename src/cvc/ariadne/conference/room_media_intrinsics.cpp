@@ -54,11 +54,13 @@ std::string field(const std::string &base, const char *leaf) {
   return base + cvc::state::SEPARATOR + leaf;
 }
 
-// touch-before-write replicated set (the stream.cpp idiom; see room_intrinsics.cpp).
+// touch-before-write replicated set (the stream.cpp idiom; see room_intrinsics.cpp), pinned as that
+// is.
 void set_replicated(cvc::app &app, const std::string &path, const std::string &val) {
-  cvc::state &n = app.root()(path);
-  n.touch();
-  n.value(val);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().sharedChild(path, &chain);
+  n->touch();
+  n->value(val);
 }
 // Pinned: a connection's thread may be applying a peer's deletes.
 std::string read_str(cvc::app &app, const std::string &path) {

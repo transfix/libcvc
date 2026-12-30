@@ -13,12 +13,14 @@
   Lesser General Public License for more details.
 */
 
+#include <algorithm>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_data_hydrator.h>
 #include <cvc/state/state_distributed_admin.h>
 #include <cvc/state/state_hybrid_time.h>
 #include <cvc/state/state_sync_adapter.h>
+#include <iterator>
 #include <map>
 #include <set>
 #include <thread>
@@ -42,6 +44,12 @@ struct tomb_age {
     return hlc != o.hlc ? hlc < o.hlc : path < o.path;
   }
 };
+
+// Whether PATH is TOP or below it (both canonical).
+bool at_or_below(const std::string &path, const std::string &top) {
+  return path.compare(0, top.size(), top) == 0 &&
+         (path.size() == top.size() || path[top.size()] == state::SEPARATOR[0]);
+}
 
 } // namespace
 
@@ -117,6 +125,9 @@ struct state_sync_adapter::suppression {
   std::atomic<int> any{0}; // the depths' sum: 0 means no thread is suppressed (no lookup)
   std::mutex m;
   std::unordered_map<std::thread::id, int> depth;
+  // The remote deletes being applied, each with its thread: from before its node is unlinked until
+  // the last childChanged slot has heard of it (removal_guard).
+  std::vector<std::pair<std::thread::id, std::string>> removals;
 
   void enter() {
     std::lock_guard<std::mutex> lk(m);
@@ -139,6 +150,20 @@ struct state_sync_adapter::suppression {
     std::lock_guard<std::mutex> lk(m);
     return depth.count(std::this_thread::get_id()) != 0;
   }
+  // Whether this thread is applying the remote delete of PATH itself. It is suppressed then.
+  bool removing_here(const std::string &path) {
+    if (any.load(std::memory_order_relaxed) == 0)
+      return false;
+    std::lock_guard<std::mutex> lk(m);
+    const auto here = std::make_pair(std::this_thread::get_id(), path);
+    return std::find(removals.begin(), removals.end(), here) != removals.end();
+  }
+  // Whether any thread is applying a remote delete at or above PATH.
+  bool removing(const std::string &path) {
+    std::lock_guard<std::mutex> lk(m);
+    return std::any_of(removals.begin(), removals.end(),
+                       [&](const auto &r) { return at_or_below(path, r.second); });
+  }
 };
 
 struct state_sync_adapter::suppression_guard {
@@ -146,6 +171,24 @@ struct state_sync_adapter::suppression_guard {
   ~suppression_guard() { s.leave(); }
   suppression_guard(const suppression_guard &) = delete;
   suppression_guard &operator=(const suppression_guard &) = delete;
+  suppression &s;
+};
+
+// Names the remote delete this thread applies, while it does.
+struct state_sync_adapter::removal_guard {
+  removal_guard(suppression &sup, const std::string &path) : s(sup) {
+    std::lock_guard<std::mutex> lk(s.m);
+    s.removals.emplace_back(std::this_thread::get_id(), path);
+  }
+  ~removal_guard() {
+    std::lock_guard<std::mutex> lk(s.m);
+    const auto it = std::find_if(s.removals.rbegin(), s.removals.rend(), [](const auto &r) {
+      return r.first == std::this_thread::get_id();
+    });
+    s.removals.erase(std::next(it).base()); // the last this thread named: they nest
+  }
+  removal_guard(const removal_guard &) = delete;
+  removal_guard &operator=(const removal_guard &) = delete;
   suppression &s;
 };
 
@@ -286,12 +329,13 @@ std::string state_sync_adapter::join_path(const std::string &parent, const std::
 }
 
 void state_sync_adapter::attach() {
+  pin_vector chain; // let go after the lock (see connect_node)
   std::lock_guard<std::mutex> lk(_mutex);
   if (_attached)
     return;
   _attached = true;
 
-  state &root = (_root_path.empty()) ? state::instance(_ctx) : state::instance(_ctx)(_root_path);
+  const state::state_ptr root = state::instance(_ctx).sharedChild(_root_path, &chain);
   // attach_node will recurse over existing children; new children
   // are caught lazily via the childChanged hook installed on each
   // observed node.
@@ -300,7 +344,7 @@ void state_sync_adapter::attach() {
   // walk may take state's internal locks. Release briefly.
   // For simplicity, do the walk under the lock - boost::signals2
   // connection registration is reentrant-safe enough for our use.
-  attach_node(root, _root_path);
+  attach_node(root, _root_path, chain);
 }
 
 void state_sync_adapter::detach() {
@@ -316,32 +360,48 @@ void state_sync_adapter::detach() {
     kv.second.disconnect_all();
 }
 
-void state_sync_adapter::attach_node(state &s, const std::string &full_path) {
-  // Skip if we've already attached to this path.
-  if (_connections.find(full_path) != _connections.end())
-    return;
+// By owner, not by address: the memory of a node that went may be the new one's.
+bool state_sync_adapter::connection_set::on(const boost::shared_ptr<state> &n) const {
+  return !node.owner_before(n) && !n.owner_before(node);
+}
 
-  _connections.emplace(full_path, connect_node(s, full_path));
+void state_sync_adapter::observe(const boost::shared_ptr<state> &s, const std::string &full_path) {
+  const auto at = _connections.find(full_path);
+  if (at == _connections.end()) {
+    _connections.emplace(full_path, connect_node(s, full_path));
+  } else if (!at->second.on(s)) { // the slots of a node that went, and was made again here
+    at->second.disconnect_all();
+    at->second = connect_node(s, full_path);
+  }
+}
+
+void state_sync_adapter::attach_node(const boost::shared_ptr<state> &s,
+                                     const std::string &full_path, pin_vector &holds) {
+  observe(s, full_path);
 
   // state::children() returns full dotted paths for ALL descendants
   // recursively. Attach to each once; the recursion-via-attach_node
   // path is reserved for newly created descendants observed lazily
   // through childChanged.
-  std::vector<std::string> kids = s.children();
-  for (const std::string &child_full : kids) {
-    if (_connections.find(child_full) != _connections.end())
-      continue;
-    state &child = state::instance(_ctx)(child_full);
-    _connections.emplace(child_full, connect_node(child, child_full));
+  for (const std::string &child_full : s->children()) {
+    // Looked up, never made: another thread may have deleted it since it was listed.
+    if (const state::state_ptr child =
+            state::instance(_ctx).findDescendantShared(child_full, &holds))
+      observe(child, child_full);
   }
 }
 
-bool state_sync_adapter::drop_subtree(const std::string &full_path) {
+bool state_sync_adapter::drop_subtree(const std::string &full_path, bool gone, pin_vector &holds) {
   bool observed = false;
   for (auto it = _connections.begin(); it != _connections.end();) {
-    const std::string &p = it->first;
-    if (p.compare(0, full_path.size(), full_path) == 0 &&
-        (p.size() == full_path.size() || p[full_path.size()] == state::SEPARATOR[0])) {
+    if (at_or_below(it->first, full_path)) {
+      if (!gone) {
+        const state::state_ptr now = state::instance(_ctx).findDescendantShared(it->first, &holds);
+        if (now && it->second.on(now)) {
+          ++it;
+          continue;
+        }
+      }
       it->second.disconnect_all();
       it = _connections.erase(it);
       observed = true;
@@ -352,17 +412,27 @@ bool state_sync_adapter::drop_subtree(const std::string &full_path) {
   return observed;
 }
 
-// The slots run on the writing thread and re-walk from the root by path with raw, creating lookups
-// (state::operator()), here, in attach_node, journal_value/journal_data and apply_remote; the
-// childChanged slot's removal check is a findDescendant, which makes nothing but holds nothing
-// either. A walk holds nothing, so another thread's unlink can free a node under it, and a
-// creating lookup can re-create a node that was just deleted. Safe while every writer of the
-// observed subtree is the host thread, as in threaded Stage 1 (`conf.*` is written only by
-// host_proxied natives and host code). The follow-up (STATE_EXEC_THREADED.md 4.8) is the pinned
-// walks (findDescendantShared / sharedChild).
-state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
-                                                                    const std::string &full_path) {
+// The slots run on the writing thread, and another may be deleting what it writes: on a native
+// transport a connection's reader thread applies its peer's mutations itself (apply_remote), while
+// the host's frame, or a relay's loop, writes. So a slot finds its node by path with a pinned walk
+// that makes nothing (findDescendantShared). It journals what the tree holds there now: nothing
+// when a delete took the node after the write reached it, as the delete came last. (A creating
+// lookup made the node again, empty, and sent that to the peers.)
+//
+// A lookup made by a writer after the delete does make the node again: its write is later than the
+// delete, and replicates. The new node may be there before the delete's own childChanged has run,
+// so each connection_set knows which node its slots are on: one on a node that went is replaced
+// when the new node is first seen, and by the writer's signal, not by the delete's, whose thread
+// would attach it unjournaled.
+//
+// A slot lets its pins go outside _mutex: the last one on a node runs its destroyed() slots, which
+// may write. So a walk under it hands every hop to a pin_vector that outlives the lock.
+state_sync_adapter::connection_set
+state_sync_adapter::connect_node(const boost::shared_ptr<state> &observed,
+                                 const std::string &full_path) {
+  state &node = *observed;
   connection_set cs;
+  cs.node = observed;
   std::string path_copy = full_path;
 
   cs.value_changed = node.valueChanged.connect([this, path_copy]() {
@@ -387,11 +457,13 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
   cs.comment_changed = node.commentChanged.connect([this, path_copy]() {
     if (!_attached || current_thread_suppressed())
       return;
-    state &n = (path_copy.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path_copy);
+    const state::state_ptr n = state::instance(_ctx).findDescendantShared(path_copy);
+    if (!n)
+      return; // deleted since
     state_mutation m;
     m.path = path_copy;
     m.op = state_mutation_op::set_comment;
-    m.string_value = n.comment();
+    m.string_value = n->comment();
     state_mutation appended = _journal.append(m);
     _local_count.fetch_add(1, std::memory_order_relaxed);
     dispatch_local(appended);
@@ -400,11 +472,13 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
   cs.hidden_changed = node.hiddenChanged.connect([this, path_copy]() {
     if (!_attached || current_thread_suppressed())
       return;
-    state &n = (path_copy.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path_copy);
+    const state::state_ptr n = state::instance(_ctx).findDescendantShared(path_copy);
+    if (!n)
+      return; // deleted since
     state_mutation m;
     m.path = path_copy;
     m.op = state_mutation_op::set_hidden;
-    m.string_value = n.hidden() ? "1" : "0";
+    m.string_value = n->hidden() ? "1" : "0";
     state_mutation appended = _journal.append(m);
     _local_count.fetch_add(1, std::memory_order_relaxed);
     dispatch_local(appended);
@@ -413,11 +487,13 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
   cs.read_only_changed = node.readOnlyChanged.connect([this, path_copy]() {
     if (!_attached || current_thread_suppressed())
       return;
-    state &n = (path_copy.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path_copy);
+    const state::state_ptr n = state::instance(_ctx).findDescendantShared(path_copy);
+    if (!n)
+      return; // deleted since
     state_mutation m;
     m.path = path_copy;
     m.op = state_mutation_op::set_read_only;
-    m.string_value = n.readOnly() ? "1" : "0";
+    m.string_value = n->readOnly() ? "1" : "0";
     state_mutation appended = _journal.append(m);
     _local_count.fetch_add(1, std::memory_order_relaxed);
     dispatch_local(appended);
@@ -428,12 +504,14 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
   cs.property_changed = node.propertyChanged.connect([this, path_copy](const std::string &key) {
     if (!_attached || current_thread_suppressed())
       return;
-    state &n = (path_copy.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path_copy);
+    const state::state_ptr n = state::instance(_ctx).findDescendantShared(path_copy);
+    if (!n)
+      return; // deleted since
     state_mutation m;
     m.path = path_copy;
     m.op = state_mutation_op::set_property;
     m.type_name = key;
-    m.string_value = n.property(key);
+    m.string_value = n->property(key);
     state_mutation appended = _journal.append(m);
     _local_count.fetch_add(1, std::memory_order_relaxed);
     dispatch_local(appended);
@@ -453,25 +531,40 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
   // retraction or a remote delete): a child that is gone is never made again, and the slots on
   // its subtree go with it, so a node made at that path later is attached afresh. A local removal
   // is journaled as one delete_subtree (see Deletes in the header): the removal's childChanged
-  // fires on every observed ancestor, and only the first finds the subtree's observers.
+  // fires on every observed ancestor, and only the first finds the subtree's observers. A peer's
+  // delete is journaled by no thread: not by the one that applies it (suppressed), and not by one
+  // whose write to the node it took signals meanwhile, which leaves the observers to the first.
   cs.child_changed = node.childChanged.connect([this, path_copy](const std::string &child_name) {
     if (!_attached)
       return;
-    std::string child_full = join_path(path_copy, child_name);
+    const std::string child_full = join_path(path_copy, child_name);
+    // Nearly always the node the slots are on. The pins here are let go after the lock.
+    const state::state_ptr seen = state::instance(_ctx).findDescendantShared(child_full);
+    pin_vector holds;
+    state::state_ptr child;
     bool removed = false;
     {
       std::lock_guard<std::mutex> lk(_mutex);
       if (!_attached)
         return;
-      state *child = state::instance(_ctx).findDescendant(child_full);
-      if (child == nullptr) {
-        removed = drop_subtree(child_full);
+      const auto at = _connections.find(child_full);
+      if (seen && at != _connections.end() && at->second.on(seen))
+        return;
+      // Again, now that no other slot attaches or drops; with the ancestors, as children() names
+      // each node from the root down.
+      child = state::instance(_ctx).findDescendantShared(child_full, &holds);
+      if (_suppression.removing_here(child_full)) {
+        drop_subtree(child_full, /*gone=*/!child, holds);
+        return;
+      }
+      if (child) {
+        attach_node(child, child_full, holds);
+      } else {
+        if (_suppression.removing(child_full))
+          return;
+        removed = drop_subtree(child_full, /*gone=*/true, holds);
         if (!removed)
           return;
-      } else {
-        if (_connections.find(child_full) != _connections.end())
-          return;
-        attach_node(*child, child_full);
       }
     }
     if (current_thread_suppressed())
@@ -480,10 +573,9 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
       journal_delete(child_full);
       return;
     }
-    state &child = state::instance(_ctx)(child_full);
-    if (!child.value().empty())
+    if (!child->value().empty())
       journal_value(child_full);
-    if (!child.dataTypeName().empty())
+    if (!child->dataTypeName().empty())
       journal_data(child_full);
   });
 
@@ -491,12 +583,14 @@ state_sync_adapter::connection_set state_sync_adapter::connect_node(state &node,
 }
 
 void state_sync_adapter::journal_value(const std::string &path) {
-  state &n = (path.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path);
+  const state::state_ptr n = state::instance(_ctx).findDescendantShared(path);
+  if (!n)
+    return; // deleted since the write
   state_mutation m;
   m.path = path;
   m.op = state_mutation_op::set_value;
-  m.string_value = n.value();
-  m.type_name = n.valueTypeName();
+  m.string_value = n->value();
+  m.type_name = n->valueTypeName();
   state_mutation appended = _journal.append(m);
   _local_count.fetch_add(1, std::memory_order_relaxed);
   dispatch_local(appended);
@@ -517,8 +611,10 @@ void state_sync_adapter::journal_delete(const std::string &path) {
 void state_sync_adapter::journal_data(const std::string &path) {
   if (!_codecs)
     return;
-  state &n = (path.empty()) ? state::instance(_ctx) : state::instance(_ctx)(path);
-  const std::string tn = n.dataTypeName();
+  const state::state_ptr n = state::instance(_ctx).findDescendantShared(path);
+  if (!n)
+    return; // deleted since the write
+  const std::string tn = n->dataTypeName();
   if (tn.empty())
     return;
   state_mutation m;
@@ -526,7 +622,7 @@ void state_sync_adapter::journal_data(const std::string &path) {
   m.op = state_mutation_op::set_data;
   m.type_name = tn;
   try {
-    m.payload = state_payload::inline_data(_codecs->encode(tn, n.data()));
+    m.payload = state_payload::inline_data(_codecs->encode(tn, n->data()));
   } catch (const std::exception &) {
     return; // no codec registered for this data() type, or encode failed -> not replicated
   }
@@ -556,6 +652,9 @@ bool state_sync_adapter::apply_remote(const state_mutation &m) {
   // Mark this thread as applying remote to this app, so the resulting state
   // signal does not feed back into the journal.
   suppression_guard guard(_suppression);
+  // The node written (or the one a child is taken from) and its ancestors, which the change
+  // signals: held, as another thread may delete any of them meanwhile.
+  pin_vector chain;
 
   // A delete takes the subtree out of this tree: a peer's removal (journal_delete), a relay's
   // repeat of one this peer missed, or its retraction of what a read scope no longer lets this
@@ -566,9 +665,11 @@ bool state_sync_adapter::apply_remote(const state_mutation &m) {
     if (!key.empty()) {
       const std::size_t dot = key.rfind(state::SEPARATOR[0]);
       state &root = state::instance(_ctx);
+      removal_guard removing(_suppression, key);
       if (dot == std::string::npos)
         root.removeChild(key);
-      else if (state *parent = root.findDescendant(key.substr(0, dot)))
+      else if (const state::state_ptr parent =
+                   root.findDescendantShared(key.substr(0, dot), &chain))
         parent->removeChild(key.substr(dot + 1));
     }
     bury(m);
@@ -583,9 +684,11 @@ bool state_sync_adapter::apply_remote(const state_mutation &m) {
     return true;
   }
 
-  // A raw, creating lookup that holds nothing (see connect_node). Hosts apply remote mutations on
-  // the host thread: arigl from its frame's transport pump.
-  state &node = (m.path.empty()) ? state::instance(_ctx) : state::instance(_ctx)(m.path);
+  // Made when missing. A native transport applies this on its connection's reader thread; in a
+  // browser it comes on the page's own. A local delete meanwhile takes the write with the node, and
+  // is journaled after it (its time is later than m's, which this shard's clock has merged).
+  const state::state_ptr held = state::instance(_ctx).sharedChild(m.path, &chain);
+  state &node = *held;
   switch (m.op) {
   case state_mutation_op::set_value:
     // Preserve the source value's declared type: value(const std::string&) stamps "std::string",

@@ -254,10 +254,25 @@ is out of date, and Stage 0 moved most of it, with the "defensive" one, to done:
   by the thread it runs on.
 - **A room's tree** (`conf.rooms.<room>`): a connection's reader thread applies its peer's deletes
   to it, so the conference natives, `section.cpp` and `holon_sync.cpp` pin what they read there
-  (`StateLifetime.ConcurrentRoomReadsVsRemoval`). Two kinds of walk stay bare: those of the one
-  thread that deletes the node (the relay's loop, for what the relay writes), and the writes that
-  create a missing leaf (`root()(path)`, their `set_replicated`), which wait for
-  `state_sync_adapter`'s own bare walks.
+  (`StateLifetime.ConcurrentRoomReadsVsRemoval`), and so do the writes such a delete can reach,
+  which make a missing leaf: they hold the chain `sharedChild` made, as a write signals each
+  ancestor. The walks of the one thread that deletes the node stay bare (the relay's loop, for what
+  the relay writes and its write gate keeps for it).
+- **`state_sync_adapter`**: its slots find the changed node again by its path, on the writing thread,
+  and `apply_remote` runs on the reader's. Both walk pinned, and only `apply_remote`'s walk for a
+  write makes a node. Where a local write and a peer's delete of the node meet
+  (`StateLifetime.ConcurrentAdapterWritesVsRemoteRemoval`):
+  - a write that had found its node goes with it. The slots find nothing at the path and journal
+    nothing, neither an empty value nor the peer's delete as a local one; a creating lookup there
+    made the node again, empty, and sent that to the peers;
+  - a write that looks the node up after it was unlinked makes a new one, and replicates as any
+    first write does, since it is later than the delete. The delete's `childChanged` may run after
+    that, so each set of slots holds a weak pointer to its node: a set on a node that went is
+    replaced when the new one is first seen. Before, the adapter took the old set for the new
+    node's, and later writes there reached no peer.
+- **Still raw beside them**: `state_cluster_shard::snapshot`, which walks its tree with creating
+  lookups on whichever thread bootstraps a peer, and the target a `state_data_hydrator` keeps for a
+  payload whose chunks it still waits for.
 
 ### 3.5 What Phase 1 explicitly does NOT do
 
