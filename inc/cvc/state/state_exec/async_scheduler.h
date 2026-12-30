@@ -162,6 +162,10 @@ struct family_options {
   /// (stdio_binding::host_edge), without them: where it is restored, that host's take their place.
   /// False: any binding refuses, as the snapshot carries none.
   bool host_stdio = false;
+  /// The snapshot verb's, whose restore gives the process its restorer's binding: a member bound
+  /// to its host's own edge keys alone may be written (snapshot(pid, node, by_verb) too). A host's
+  /// own snapshot leaves it false: nothing would give the process its binding back.
+  bool by_verb = false;
 };
 
 /// Whether a family can be snapshotted (async_scheduler::can_snapshot). A refusal names the
@@ -734,8 +738,9 @@ public:
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
   /// a sender parked on a full channel or a receiver waiting on a key with a policy or an end,
-  /// which the codec can't carry yet: can_snapshot names why.
-  bool snapshot(int pid, cvc::state &node) const;
+  /// which the codec can't carry yet: can_snapshot names why. `by_verb` as
+  /// family_options::by_verb: only the snapshot verb passes it.
+  bool snapshot(int pid, cvc::state &node, bool by_verb = false) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
   /// the process ran with (execute_options::env) or null for none. Returns the new pid.
@@ -1116,9 +1121,10 @@ private:
   bool parked_sender(const process &p, const std::string &key) const;
   // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
   // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
-  // share it, so the two refuse alike.
-  // `host_stdio`: family_options'.
-  std::string channel_wait_refusal(const process &p, bool host_stdio = false) const;
+  // share it, so the two refuse alike. `by_verb` (family_options::by_verb): a binding to the
+  // host's own edge keys alone is none. `host_stdio`: family_options'.
+  std::string channel_wait_refusal(const process &p, bool by_verb = false,
+                                   bool host_stdio = false) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
   // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).

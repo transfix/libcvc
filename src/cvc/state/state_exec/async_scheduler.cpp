@@ -3309,21 +3309,56 @@ int async_scheduler::kill_owner(const std::string &owner) {
   return killed;
 }
 
-bool async_scheduler::snapshot(int pid, cvc::state &node) const {
+namespace {
+// The snapshot verb's rule for a stdio binding (IO-2d): every slot a channel key its host made
+// for its own edge (stdio_pump::binding). A snapshot carries no binding, and the verb's restore
+// gives the process its restorer's, so a process bound to its host's edge alone loses nothing; a
+// slot rebound to another channel, or to null, would be lost, and so would one left on today's
+// path. Hosts' own snapshots and the coordinator's migrate have no restorer to give one, and
+// keep refusing any binding.
+bool only_host_edge(const stdio_binding &b) {
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if (b[n].k != stdio_slot::kind::channel || !b[n].host_owned)
+      return false;
+  return true;
+}
+
+// Whether `key` is one of the edge keys `b` binds (its host's own).
+bool host_edge_key(const stdio_binding *b, const std::string &key) {
+  if (!b)
+    return false;
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if ((*b)[n].k == stdio_slot::kind::channel && (*b)[n].host_owned && (*b)[n].key == key)
+      return true;
+  return false;
+}
+} // namespace
+
+bool async_scheduler::snapshot(int pid, cvc::state &node, bool by_verb) const {
   const auto it = procs_.all().find(pid);
   if (it == procs_.all().end())
     return false;
-  if (!channel_wait_refusal(*it->second).empty())
+  if (!channel_wait_refusal(*it->second, by_verb).empty())
     return false; // IO-1 and IO-2: the codec carries no channel flow or stdio binding yet
   encode_process(node, *it->second);
   return true;
 }
 
-std::string async_scheduler::channel_wait_refusal(const process &p, bool host_stdio) const {
-  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
-  if (p.stdio && p.stdio->any_bound() && !(host_stdio && p.stdio->host_edge()))
-    return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry it "
-           "yet)";
+std::string async_scheduler::channel_wait_refusal(const process &p, bool by_verb,
+                                                 bool host_stdio) const {
+  // IO-2's own Q6 (b): a binding names keys of this host's edge, which a snapshot can't carry.
+  // The verb takes one that names nothing else (only_host_edge), since its restore gives the
+  // process a binding again, but not a read of the edge's stdin under way: that key may have no
+  // state yet, and a snapshot can't carry the wait.
+  if (p.stdio && p.stdio->any_bound() && !(host_stdio && p.stdio->host_edge())) {
+    if (!by_verb || !only_host_edge(*p.stdio))
+      return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry "
+             "it yet)";
+    if (p.status == process_status::waiting && p.recv_path &&
+        host_edge_key(p.stdio.get(), *p.recv_path))
+      return "waits on its host's " + *p.recv_path +
+             " (a snapshot can't carry a wait on the edge yet)";
+  }
   if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(p.pid); on && parked_sender(p, *on))
@@ -3410,7 +3445,7 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
     // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
     // process can be written.
-    if (std::string why = channel_wait_refusal(*p, opts.host_stdio); !why.empty())
+    if (std::string why = channel_wait_refusal(*p, opts.by_verb, opts.host_stdio); !why.empty())
       return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }
