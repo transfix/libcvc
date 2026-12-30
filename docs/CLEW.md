@@ -280,6 +280,10 @@ if @app.count > 10
   `@t.{@cur.key}.v`. What is inside reads as a clew line does, so `@t.row.{+ i 1}` adds.
 - A path that isn't one token is a string, `@"a b"`, and a computed one is a list, `@(f x)`.
 - `@` must touch what follows it: `@ x` is an error.
+- Where a built-in takes a state path, `@x` is the path and nothing is read:
+  `state-get @cfg` is `state-get "cfg"`, and `msg-send @jobs.inbox x` sends to `jobs.inbox`.
+  Inside another expression it reads the node, so `state-get (or @cfg "ui.default")` reads
+  `cfg` first. The grammar lists those arguments.
 - In an `.ari` field, YAML refuses a plain value that starts with `@`. Quote it, as in
   `visible_when: '@ui.flag'`. A value that starts with `(` needs nothing.
 
@@ -346,6 +350,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 (<- (at row (+ i 1)) (- (at row i) 1))
 (<- ok (&& (< 0 i) (<= i n)))
 (* (+ a b) c)
+(<- title (.. name " (" kind ")"))
 ```
 
 ```clew printed
@@ -357,6 +362,7 @@ print {a + 1} {b + 1}
 row[i + 1] <- row[i] - 1
 ok <- 0 < i && i <= n
 {a + b} * c
+title <- name .. " (" .. kind .. ")"
 ```
 
 | Operators, tightest first | |
@@ -368,12 +374,18 @@ ok <- 0 < i && i <= n
 | `&` | bit-and |
 | `^` | bit-xor |
 | `\|` | bit-or |
+| `..` | join strings, lists or byte strings; merge dicts |
 | `<` `<=` `>` `>=` `==` `!=` | compare; they don't chain |
 | `&&` | `and`, stopping early |
 | `\|\|` | `or`, stopping early |
 
 - Each binary operator is left-associative: `a - b - c` is `(a - b) - c`. `&`, `^` and `|` bind
   tighter than the comparisons, as in Rust and Python, so `n & 1 == 1` tests the low bit.
+- **`..` joins** two or more strings, lists or byte strings of one kind, and converts nothing
+  (Joe, 2026-12-25): `"n=" .. 5` is a TypeError. Make text of a value with `str` or `str-fmt`:
+  `"n=" .. (str n)`, `str-fmt "n=%0" n`. On dicts it merges: `defaults .. options` is a new dict
+  with both dicts' keys, a later dict's value winning, each key where it first appeared. A chain is one call, `a .. b .. c` is `(.. a b c)`, and
+  `x + 1 .. s` joins `x + 1`, since every number operator binds tighter.
 - **Where.** A line whose second item is an operator is one expression, and so is the value
   after `<-`. An operator further on makes the rest of the line the head's only argument:
   `print x + 1`, `if n & 1 == 1`, `return x * 2`. The same goes for each part of `[ ]` and the
