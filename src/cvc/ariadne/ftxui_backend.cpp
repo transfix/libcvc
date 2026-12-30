@@ -1098,7 +1098,8 @@ public:
       cell.bold = (t.style & text_style::bold) != 0;
       cell.italic = (t.style & text_style::italic) != 0;
       cell.underlined = t.link || (t.style & text_style::underline) != 0;
-      cell.inverted = false;
+      cell.dim = (t.style & text_style::dim) != 0;
+      cell.inverted = (t.style & text_style::inverse) != 0;
       if (t.style & text_style::code)
         cell.background_color = fx::Color::Palette256::Grey23;
     }
@@ -1627,6 +1628,9 @@ struct FtxuiBackend::Impl {
     double map[6] = {0, 0, 0, 0, 0, 0};     // canvas units to the raster's px
     int rw = 0, rh = 0, cols = 0, rows = 0; // the raster, the cells
     ImageMode mode = ImageMode::Auto;
+    // FTXUI's palette: a colour is its nearest there from when it is made, so cells made for one
+    // palette are not another's (a plain draw, then a full-colour one).
+    fx::Terminal::Color palette = fx::Terminal::Color::TrueColor;
     float row_px = 0.0f;                                // a row's px (texts' rows)
     std::vector<std::pair<std::string, long>> pictures; // each picture's name and gen (-1 none)
     bool has_bg = false, bg_fill = false;
@@ -2097,6 +2101,7 @@ struct FtxuiBackend::Impl {
     sig.cols = cols;
     sig.rows = rows;
     sig.mode = md;
+    sig.palette = fx::Terminal::ColorSupport();
     sig.row_px = canvas_row_px();
     for (const auto &[src, name] : spec.pictures) {
       const auto it = name.empty() ? images.end() : images.find(name);
@@ -4172,7 +4177,10 @@ void FtxuiBackend::pick_context_entry(Runtime &rt, const std::string &id) {
   } else {
     m.close_context();
   }
-  rt.render();
+  {
+    const Impl::Feeding feeding(m);
+    rt.render();
+  }
   m.end_event();
 }
 

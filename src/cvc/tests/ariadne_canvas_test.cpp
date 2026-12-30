@@ -1311,6 +1311,59 @@ TEST(AriadneCanvasTerminal, ACanvasTakingAnothersPlaceDrawsItsOwn) {
   EXPECT_NE(ansi.find("38;2;0;0;255"), std::string::npos);
 }
 
+// A colour is its palette's nearest from when it is made: a picture kept from a plain draw on a
+// terminal of 16 colours is made again for a full-colour one, its text's colour with it, and then
+// kept while the palette stays.
+TEST(AriadneCanvasTerminal, ItIsMadeAgainForAnotherPalette) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options opts;
+  opts.image_color = FtxuiBackend::Options::ImageColor::Kitty;
+  opts.palette = FtxuiBackend::Options::Palette::Colors16;
+  Tty t(board(80, 64), opts);
+  shape(t.app, "plan", "t",
+        {{"kind", "text"}, {"x", "0"}, {"y", "0"}, {"text", "hi"}, {"fill", "#ff8040"}});
+  t.draw();
+  t.draw();
+  EXPECT_EQ(t.be.canvas_rasters(), 1u);
+  const std::string ansi = t.draw(/*ansi=*/true);
+  EXPECT_NE(ansi.find("38;2;255;128;64"), std::string::npos) << ansi;
+  t.draw(true);
+  EXPECT_EQ(t.be.canvas_rasters(), 2u);
+}
+
+// The host's popup hands back an entry in a walk of its own, which draws nothing: the picture stays
+// the one drawn, whatever the palette of the process is beside the one it was drawn in.
+TEST(AriadneCanvasTerminal, AHostedMenusEntryLeavesThePicture) {
+  REQUIRE_FTXUI();
+  using Palette = FtxuiBackend::Options::Palette;
+  for (const Palette palette : {Palette::Colors16, Palette::Colors256, Palette::Rgb24}) {
+    SCOPED_TRACE(static_cast<int>(palette));
+    FtxuiBackend::Options o = colour();
+    o.palette = palette;
+    o.hosted = true;
+    o.host_draws_context_menu = true;
+    Widget card = group({checkbox("Pinned", "pinned"), board(80, 32)});
+    card.id = "card";
+    card = with_context_menu(card, {menu_action("Mark", R"((state-set "c" "1"))")});
+    Widget w = window("W", {card});
+    w.id = "w";
+    Tty t(std::move(w), o);
+    box(t.app, "plan", "a", 0, 0, 80, 32, "#ff8040");
+    t.draw();
+    ASSERT_TRUE(t.be.feed_window(t.rt, "w", TermEvent::key_event("Tab")));
+    ASSERT_TRUE(t.be.feed_window(t.rt, "w", TermEvent::key_event("F10", true)));
+    t.draw();
+    const FtxuiBackend::HostedContextMenu m = t.be.hosted_context_menu();
+    ASSERT_TRUE(m.open);
+    ASSERT_FALSE(m.items.empty());
+    EXPECT_EQ(t.be.canvas_rasters(), 1u);
+    t.be.pick_context_entry(t.rt, m.items.back().id);
+    EXPECT_EQ(t.be.canvas_rasters(), 1u) << "its walk";
+    t.draw();
+    EXPECT_EQ(t.be.canvas_rasters(), 1u) << "the frame after it";
+  }
+}
+
 // In a tvision window: its cells, and a press there picks the shape.
 TEST(AriadneCanvasTerminal, ATvisionWindowDrawsItAndItsPress) {
   REQUIRE_FTXUI();

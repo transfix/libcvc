@@ -634,6 +634,10 @@ constexpr unsigned bold = 1u;
 constexpr unsigned italic = 2u;
 constexpr unsigned code = 4u;
 constexpr unsigned underline = 8u; // a canvas's text (a heatmap's picked cell); no document syntax
+// A terminal canvas's text only: the terminal's own colours dimmed, or swapped (a heatmap's cell
+// with no value, and the keyboard's cell there). No document syntax.
+constexpr unsigned dim = 16u;
+constexpr unsigned inverse = 32u;
 } // namespace text_style
 
 // One piece of a line of text with pictures in it (a `text:` with `emoji:`, §5.11), handed to
