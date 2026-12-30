@@ -1131,6 +1131,14 @@ add_test(NAME cvcgl_ariadne_realize COMMAND cvcgl_ariadne_realize)
 # Its own budget, as cvcgl_ewave's and cvcgl_volren_node's, so only a real hang fails.
 set_tests_properties(cvcgl_ariadne_realize PROPERTIES TIMEOUT 1200)
 
+# The water and the cloud_sky in a frame and units not theirs (ariadne/node_frame.h): a node's
+# transform, metres_per_unit and anchor (camera, tangent), checked by the numbers and by pictures
+# that must match their untransformed twins, under both poly-data mappers.
+add_executable(cvcgl_ariadne_node_frame test/cvcgl_ariadne_node_frame.cpp)
+target_link_libraries(cvcgl_ariadne_node_frame PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_node_frame COMMAND cvcgl_ariadne_node_frame)
+set_tests_properties(cvcgl_ariadne_node_frame PROPERTIES TIMEOUT 900)
+
 # Ariadne §5.4 repeat: on a scene node: copies made and taken as the count (a number, a key, a
 # read-lane expression) changes, with RealizedScene's lists kept in step. Part 2 runs a document in
 # AriRuntime and skips without an ImGui overlay unless CVC_REQUIRE_RENDER=1.
@@ -1283,6 +1291,12 @@ add_test(NAME cvcgl_imgui_fullscreen COMMAND cvcgl_imgui_fullscreen)
 add_executable(cvcgl_imgui_maximize test/cvcgl_imgui_maximize.cpp)
 target_link_libraries(cvcgl_imgui_maximize PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_maximize COMMAND cvcgl_imgui_maximize)
+# Tooltips (§10.2): a long one wraps to fit the viewport and stays inside it, by each corner and
+# edge of the screen and when it is taller than the screen; a short one is as it was. No window,
+# no GL.
+add_executable(cvcgl_imgui_tooltip test/cvcgl_imgui_tooltip.cpp)
+target_link_libraries(cvcgl_imgui_tooltip PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
 # A picture's badge: (§5.11): the picture dimmed and the text centred on it, on the window's draw
 # list, so a tap on the label is the picture's click. No window, no GL.
 add_executable(cvcgl_imgui_badge test/cvcgl_imgui_badge.cpp)
@@ -1314,6 +1328,14 @@ add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
+# ImGuiBackend's canvas, by its pixels (its draw data rasterized in the test, pictures sampled as
+# the renderer's sampler callbacks say): each kind of shape, a gradient's ends, a hairline at two
+# scales, a turned text, sampling per picture, a click naming a shape, the draw calls a run of one
+# picture and a sprite batch take, and a canvas past 65,535 vertices drawn whole by a renderer with
+# no base vertex once ImGuiVtxSplit has split it (a bare ImGui context, no GL).
+add_executable(cvcgl_imgui_canvas test/cvcgl_imgui_canvas.cpp)
+target_link_libraries(cvcgl_imgui_canvas PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_canvas COMMAND cvcgl_imgui_canvas)
 # ImGuiBackend's settings editor: a slider dragged writes its key, a reset puts its default back,
 # and a text field applies on Enter only (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_settings test/cvcgl_imgui_settings.cpp)

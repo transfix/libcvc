@@ -1,0 +1,49 @@
+# canvas_sprites.ari — 2000 sprites moving on a canvas: a frame of a 2D game (docs/roadmap/
+# ARIADNE_CANVAS.md 13.4, CV4). One `sprites` batch of 2000 instances from a sheet of four cells
+# (canvas_sheet.png beside this document), sampled nearest. Each tick writes the batch's `at`
+# once, from 30 frames of positions init: made, so a frame costs the write, the read, the build
+# and the draw, not the program's arithmetic. cvcgl_ari_frame_bench times a frame natively and
+# arigl_web_canvas.mjs in the browser; both numbers are in CV4's As built note.
+
+meta:
+  name: canvas sprites
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+init: |
+  (begin
+    (for f (range 30)
+      (begin
+        (set xs (list))
+        (for i (range 2000)
+          (begin
+            (set a (+ (* i 0.37) (* f 0.2094)))
+            (set r (+ 40 (* (% i 50) 5)))
+            (append xs (str (math.floor (+ 400 (* r (math.cos a))))))
+            (append xs (str (math.floor (+ 300 (* 0.8 r (math.sin a))))))))
+        (state-set (str-concat "swarm.frames." f) (string.join xs ","))))
+    (set fs (list))
+    (for i (range 2000) (append fs (str (% i 4))))
+    (state-set "swarm.shapes.bugs.frames" (string.join fs ","))
+    (state-set "swarm.shapes.bugs.at" (state-get "swarm.frames.0")))
+on_tick: |
+  (state-set "swarm.shapes.bugs.at"
+    (state-get (str-concat "swarm.frames." (% (int (state-get "ariadne.frame.index")) 30))))
+
+state:
+  swarm:
+    shapes:
+      bugs: { kind: sprites, src: "file://canvas_sheet.png", sheet: "4,1", w: 16, h: 16,
+              sampling: nearest }
+
+windows:
+  - window: Sprites
+    pos: [20, 20]
+    size: [840, 660]
+    children:
+      - canvas: Swarm
+        bind: swarm
+        size: [800, 600]
+        background: { color: "#11151c" }

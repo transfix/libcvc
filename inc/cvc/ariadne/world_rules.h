@@ -120,8 +120,9 @@ struct avatar_controller {
   // max_speed caps both. walker@2's swimming knobs
   // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
   // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
-  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
-  // walk_speed a client's walk keys ask for (within max_vx).
+  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw,
+  // walk_policy (0, 1 or 2), get_up (0 to 600 s), and the walk_speed a client's walk keys ask for
+  // (within max_vx).
   std::map<std::string, double> params{
       {"walk_speed", 2.0}, {"run_speed", 4.0},    {"wade_depth", 0.3},  {"swim_depth", 1.2},
       {"wade_slow", 0.6},  {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0},

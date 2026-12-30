@@ -40,6 +40,7 @@
 #include <cstring>
 #include <cvc/ariadne/doc_coverage.h> // cvc coverage report (ACV-3)
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -2201,8 +2202,9 @@ static int cmd_mol_dock_results(cvc::app &app, int argc, char **argv) {
       "top", po::value<int>()->default_value(10), "how many poses to print (0: none, -1: all)")(
       "csv", "print the poses as CSV, one row a pose")("ligand", po::value<std::string>(),
                                                        "a ligand molecule to put under a pose")(
-      "rank", po::value<int>()->default_value(1), "which pose --ligand is put under (1 the best)")(
-      "output,o", po::value<std::string>(), "where the posed ligand is written")(
+      "rank", po::value<int>()->default_value(1),
+      "which pose --ligand is put under: the one whose F2Dock rank this is (not GB-Rerank's "
+      "new_rank)")("output,o", po::value<std::string>(), "where the posed ligand is written")(
       "reference", po::value<std::string>(),
       "a molecule the posed ligand's RMSD is measured against");
   cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
@@ -3338,7 +3340,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -f script.clew                (a *.clew file is read as clew, docs/CLEW.md)\n"
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
-      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n");
+      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3356,17 +3359,32 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "its comments where they were")(
       "width", po::value<std::size_t>()->default_value(96),
       "with --print: the columns a line may take before a list breaks");
+  // ARIADNE_STDIO.md 5.10 the programs the script may run with (proc-run), as Ariadne's hosts take
+  // them (proc_host.h): none without one of these.
+  po::options_description proc("Programs (proc-run)");
+  for (const char *f : cvc::ariadne::kProcValueFlags)
+    proc.add_options()(f + 2, po::value<std::vector<std::string>>()->composing());
+  proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
+  desc.add(proc);
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
   if (vm.count("help")) {
-    std::cout << desc << "\n";
+    std::cout << desc << "\n" << cvc::ariadne::proc_flags_help();
     return 0;
   }
   po::notify(vm);
 
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
+
+  cvc::ariadne::ProcHostConfig proc_config;
+  proc_config.allow_any = vm[cvc::ariadne::kProcAllowAnyFlag + 2].as<bool>();
+  for (const char *f : cvc::ariadne::kProcValueFlags)
+    if (vm.count(f + 2))
+      for (const std::string &v : vm[f + 2].as<std::vector<std::string>>())
+        if (std::string why = cvc::ariadne::apply_proc_flag(proc_config, f, v); !why.empty())
+          throw std::runtime_error(why);
 
   // DSL coverage (ACV-3): --coverage DIR, else CVC_ARI_COVERAGE. Off, nothing below is made.
   std::string coverage_dir = vm.count("coverage") ? vm["coverage"].as<std::string>() : "";
@@ -3433,6 +3451,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // A placeholder: the intrinsics reach the running process through sched.current_process().
   ictx.proc = cvc::state_exec::make_process();
   ictx.proc->status = cvc::state_exec::process_status::ready;
+  // A spawned child gets the intrinsics too, over a frozen base of builtins (make_spawn_context's
+  // default), as a host's children do: it can send messages, and siblings share no scope, so a
+  // program can snapshot and restore one (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9).
+  ictx.spawn_context = cvc::state_exec::make_spawn_context();
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();
@@ -3447,6 +3469,25 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.env = cvc::state_exec::builtins::make_default_environment();
   cvc::state_exec::register_intrinsics(opts.env, &ictx);
 
+  // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
+  // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
+  // script until the program ends). The warnings for --proc-allow-any and `*` lines, now and at
+  // the end.
+  cvc::state_exec::async_host proc_async(&sched);
+  const std::string proc_document =
+      vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
+  std::vector<std::string> proc_warned;
+  if (proc_config.enabled()) {
+    if (std::string why = cvc::ariadne::enable_proc(app, proc_config); !why.empty())
+      throw std::runtime_error(why);
+    proc_warned =
+        cvc::ariadne::proc_warnings(cvc::ariadne::proc_host_status(app), "cvc exec", proc_document);
+    for (const std::string &w : proc_warned)
+      std::cerr << w << "\n";
+    opts.env = cvc::state_exec::environment::extend(opts.env);
+    cvc::ariadne::bind_proc_verbs(app, opts.env, proc_async, opts.name);
+  }
+
   int pid = sched.execute(script, opts);
 
   // Run the scheduler to completion
@@ -3459,6 +3500,12 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   }
 
   auto info = sched.get_process_info(pid);
+  if (proc_config.enabled()) { // the exit summary: the warnings again, and the starts counted
+    for (const std::string &w : proc_warned)
+      std::cerr << w << "\n";
+    std::cerr << "cvc exec: " << proc_document << ": "
+              << cvc::ariadne::proc_starts_line(cvc::ariadne::proc_host_status(app)) << "\n";
+  }
   if (coverage) {
     sched.merge_coverage();
     cvc::state_exec::coverage_file shard = cvc::state_exec::dsl_shard(*coverage, "cvc");

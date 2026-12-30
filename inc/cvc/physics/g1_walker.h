@@ -32,9 +32,11 @@
 
 #include <array>
 #include <cstdint>
+#include <cvc/physics/getup_policy.h>
 #include <cvc/physics/mujoco_robot.h>
 #include <cvc/physics/walk_policy.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,6 +66,12 @@ struct g1_power_model {
 //   at the battery of a G1 standing under Unitree's locomotion controller.
 g1_power_model g1_power_unitree();
 
+// The G1's battery, which the Menagerie's model leaves out: its bodies weigh 33.341142 kg, and
+// Unitree gives the G1 as 35 kg with its battery. So the 1.658858 kg between them rides in the
+// torso (torso_link), where the battery slots in at the back: a 6 x 16 x 12 cm pack in the back
+// half of the torso's shell, at about its centre of mass's height.
+mujoco_payload g1_battery();
+
 // A walker's energy books since it was built (or last reset): J drawn, by line, and the seconds of
 // MuJoCo steps they cover.
 struct g1_energy {
@@ -90,6 +98,19 @@ struct g1_walker_options {
   bool energy = false;
   walk_limits limits;
   walk_correction correction;
+  // Its walking network's weights (g1_network): unitree_rl_gym's by default; g1_network_rough() for
+  // rough and sloped ground. Null is the default. Held by pointer: it must outlive the walker (the
+  // compiled-in networks last as long as the program).
+  const g1_network *network = nullptr;
+  // Getting up after a fall (g1_getup_policy): the network it gets up with (g1_network_getup()),
+  // or null (the default) for none: a fallen robot then lies until reset() stands it again. With
+  // one, a robot that has fallen (fallen()) runs it from the next control period, every joint on
+  // the walking policy's servos, until it has stood for getup_settle seconds (the pelvis 0.70 m
+  // over the ground under it, the torso within 26 degrees of upright, the pelvis under 0.3 m/s);
+  // then the walking controller takes it again, standing (as after its reset), with the command
+  // it was given.
+  const g1_network *getup = nullptr;
+  double getup_settle = 0.5;
   // The stand mode (walk_stand): on by default, so a zero command stands still rather than
   // marching in place. A foot is down when its ankle-roll link is within 8 mm of the height over
   // the ground it had standing at the start (the joint angles' forward kinematics, g1_body_poses,
@@ -97,6 +118,9 @@ struct g1_walker_options {
   walk_stand stand;
   // What its motors draw (g1_energy, energy()): the G1's by default.
   g1_power_model power = g1_power_unitree();
+  // Its battery (g1_battery() by default, so it weighs what a G1 weighs): a mass the model leaves
+  // out (mujoco_payload). A mass of 0 leaves the model as the Menagerie has it.
+  mujoco_payload battery = g1_battery();
 };
 
 class g1_walker {
@@ -138,6 +162,11 @@ public:
   vec3 velocity() const;
   // The pelvis below 0.5 m over the ground under it, or the torso tilted past 60 degrees.
   bool fallen() const;
+  // Getting up (g1_walker_options::getup): whether it can, whether it is now, and for how long it
+  // has been (s, from the control period it started in; 0 when it is not).
+  bool can_get_up() const { return _getup.has_value(); }
+  bool getting_up() const { return _rising; }
+  double getting_up_for() const { return _rise_time; }
   // The ground's height under (x, y): the terrain's (NaN off it), else the floor's.
   double ground_at(double x, double y) const;
   // The 29 joint angles (rad, g1 order), and the pelvis's pose: what a client needs to draw it.
@@ -164,12 +193,16 @@ public:
     std::int64_t steps = 0;
     g1_energy energy;
     double power = 0.0;
+    std::optional<g1_getup_policy> getup;
+    bool rising = false;
+    double rise_time = 0.0, risen = 0.0;
   };
   snapshot save() const;
   void restore(const snapshot &s);
   // A 64-bit digest of that state: MuJoCo's integration state (time, qpos, qvel, controls, applied
-  // forces, the solver's warm start), the servos' modes and gains, and the controller's; not the
-  // energy books, which tally the past (as mujoco_robot's are not in it). Equal states give equal
+  // forces, the solver's warm start), the servos' modes and gains, and the controller's, and with
+  // a get-up network its state; not the energy books, which tally the past (as mujoco_robot's are
+  // not in it). Equal states give equal
   // digests; a world's snapshot can hash a walker through it.
   std::uint64_t digest() const;
 
@@ -187,7 +220,16 @@ private:
   g1_power_model _power_model;
   g1_energy _energy;
   double _power = 0.0;
+  // Getting up: the policy (with a network), whether it is getting up, for how long, and for how
+  // long it has stood since.
+  std::optional<g1_getup_policy> _getup;
+  double _getup_settle = 0.5;
+  bool _rising = false;
+  double _rise_time = 0.0, _risen = 0.0;
   void stand_gains(); // the legs' gains for the stand mode's blend now
+  // This control period's targets while getting up; it ends getting up when the robot has stood
+  // long enough, and returns the walking controller's then.
+  g1_joints rise();
   // The MuJoCo step just taken, from the speeds V0 at its start, into the energy books; V0 becomes
   // the speeds at its end.
   void book_step(std::vector<double> &v0);

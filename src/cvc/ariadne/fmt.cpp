@@ -275,7 +275,8 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
   }
   const bool doc_clew = how == "clew";
 
-  // The texts: each program block's (the loader's read_clew_fields), then each tagged !clew.
+  // The texts: each program block's and each handler's (the loader's read_clew_fields), then each
+  // tagged !clew.
   std::vector<field> fields;
   std::set<std::size_t> seen;
   const auto add = [&](const YAML::Node &t, bool program) {
@@ -315,6 +316,9 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
         add(c, true);
     }
   }
+  // Each widget's, menu's, key's and scene node's handlers and predicates, as the loader reads
+  // them.
+  for_each_clew_handler(root, [&](const YAML::Node &t) { add(t, true); });
   {
     std::set<std::size_t> walked;
     std::vector<YAML::Node> todo{root};
@@ -711,11 +715,13 @@ int fmt_command(const std::vector<std::string> &args, const std::string &program
         "usage: %s fmt [--to sexp|clew] [--check] [--stdout] [--width N] FILE...\n"
         "\n"
         "Writes the programs of each .ari document again, in place: the program blocks\n"
-        "(functions, init, on_tick, on_key, on_pointer, on_signal, each test of tests:) and\n"
-        "each text tagged !clew. Their ; comments are kept, and nothing else in the file\n"
-        "changes. Without --to each is written in the dialect it is in.\n"
+        "(functions, init, on_tick, on_key, on_pointer, on_signal, each test of tests:),\n"
+        "the handlers and predicates of its widgets, menus, keys and scene nodes (on,\n"
+        "on_click, visible_when, ...), and each text tagged !clew. Their ; comments are\n"
+        "kept, and nothing else in the file changes. Without --to each is written in the\n"
+        "dialect it is in.\n"
         "\n"
-        "  --to clew   write the program blocks in clew, and add dsl: clew\n"
+        "  --to clew   write the programs in clew, and add dsl: clew\n"
         "  --to sexp   write every program in s-expressions: dsl: clew and !clew tags go\n"
         "  --check     write nothing; name each file that would change (exits 1 if any)\n"
         "  --stdout    write the one file's result to standard output\n"
