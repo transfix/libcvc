@@ -57,9 +57,9 @@ catalog:
     file: exec_console.ari
     unit: exec_console
     nodes: []
-    binds: "<prefix>.{id}.* (log, draft, n, runs.<n>.*, pending, proc) and processes.ari's rows at <prefix>.{id}.procs.* (their sort at <prefix>.{id}.procs.sort, the table's bind)"
+    binds: "<prefix>.{id}.* (log, draft, n, started, runs.<n>.*, pending, proc) and processes.ari's rows at <prefix>.{id}.procs.* (their sort at <prefix>.{id}.procs.sort, the table's bind)"
     for: "a DSL console whose every entry runs as a process of its own (\"console N\"), its value or exception in the scrollback, over the document's process table, sorted by a header's click and with each process's cpu, with Pause, Resume and Kill (volrover3's Exec Console)"
     args: { id: exec_console, title: Exec }   # defaults
     verbs: [parse, eval, spawn, inspect, ps, pause, resume, kill]
-    note: "imports processes.ari; call (exec-console-step ID) from on_tick; an entry runs in the document's scope without its functions:"
+    note: "imports processes.ari; call (exec-console-step ID) from on_tick, which starts each entry, so it has on_tick's bounds and not an action's; an entry runs in the document's scope without its functions:"
     demos: [dev_tools.ari]

@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+struct ImDrawList;
 struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
 struct ImFont;
 
@@ -58,6 +59,10 @@ public:
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
   void raise_next_window() override; // the same, without the focus (behind a sheet, 4.12)
+  // ARIADNE_SHELL_SH20.md 5.4: no window keeps the focus from the next frame; the next window
+  // opens without it.
+  void focus_main_view() override;
+  void next_window_unfocused() override;
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
   // begin_window) and the text field just drawn (post input_text / message_input).
   bool reports_focus() const override { return true; }
@@ -330,6 +335,11 @@ public:
   // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
   // its colour over the whole display, then its picture's quads, or the gradient's bands.
   void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_CANVAS.md 5.1 the display in the document's px, and the pointer's units a px.
+  std::array<float, 4> main_window_area() const override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, on the background draw list too: at the top
+  // right below the main menu bar, in the monospace font (ImGuiOverlay::monoFont).
+  void draw_frame_rate(const std::string &text) override;
   // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
   bool begin_section(const char *title, const char *id) override;
   void end_section() override {}
@@ -522,6 +532,8 @@ private:
   bool m_dragAnywhere = false; // §5.9 the next window's `drag_anywhere:`
   bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
   bool m_lift = false;     // the next window to the front, not focused (raise_next_window)
+  bool m_focusMain = false; // SH20 focus_main_view: FocusWindow(nullptr) at the next begin_frame
+  bool m_unfocused = false; // SH20 next_window_unfocused: the next Begin, NoFocusOnAppearing
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;
@@ -691,6 +703,12 @@ private:
   std::unordered_map<std::string, double> m_settingNumbers;
   // What drawing the last canvas put on the draw list (canvas_imgui.cpp): last_canvas_draw.
   CanvasDrawStats m_canvasDraw;
+  // A canvas's background and primitives on `dl`, in the box (x0, y0)-(x1, y1) of screen px at `s`
+  // screen px a document px: what canvas() draws in its window, and draw_main_window across the
+  // main window (draw_main_canvas, on the background draw list). m_canvasDraw says what it cost.
+  void draw_canvas_on(ImDrawList *dl, const cvc::ariadne::CanvasSpec &spec, float x0, float y0,
+                      float x1, float y1, float s);
+  void draw_main_canvas(const cvc::ariadne::CanvasSpec &spec);
 
   // Per-key in-progress InputText / InputInt text. Follows the value in state while no field is
   // active and holds the edit while one is — the string counterpart of cache_int/cache_float.

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cvc/state/state_exec/channel_flow.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/value_cbor.h>
 
 namespace cvc::state_exec {
 
@@ -107,7 +108,13 @@ std::size_t payload_length(const value_t &v) noexcept {
     return s->size();
   if (const auto *b = std::get_if<bytes_value>(&v.v))
     return b->data.size();
-  return 0;
+  // Any other value is as long as its CBOR, which is what msg-send puts on the state bus for it
+  // (symbols as themselves). One with none (a closure, a host object) counts 0.
+  try {
+    return encode_cbor(v, cbor_options{/*handles=*/nullptr, /*symbols=*/true}).size();
+  } catch (...) {
+    return 0;
+  }
 }
 } // namespace
 

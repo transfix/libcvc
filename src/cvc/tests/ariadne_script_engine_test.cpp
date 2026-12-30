@@ -667,6 +667,48 @@ TEST_F(ScriptEngineTest, MayCallNarrowsWhatACallReaches) {
   EXPECT_EQ(val(app, "ui.se.z"), "zed");
 }
 
+// ARIADNE_STDIO.md 5.10: an activation (a WASM guest's above all) never reaches a proc-* verb,
+// whatever its may_call allows, though the document's own programs have it.
+TEST_F(ScriptEngineTest, AnActivationNeverRunsPrograms) {
+  for (const bool narrowed : {false, true}) {
+    cvc::app app;
+    AppRuntime art(app, "ui.se");
+    ScriptLane &lane = art.use_script_engine(engine);
+    int ran = 0;
+    for (const char *verb : {"proc-run", "proc-run-async"})
+      art.register_function(verb, [&ran](std::span<const se::value_t>) -> se::value_t {
+        ++ran;
+        return se::value_t(std::string("ran"));
+      });
+    std::vector<std::string> got;
+    auto a = std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
+      if (n > 0)
+        got.push_back(s.failed() ? s.error() : text_of(s.reply()));
+      if (n == 0) {
+        EXPECT_FALSE(s.call_now("proc-run", {})) << "call_now neither";
+        s.call("proc-run", {se::value_t(std::string("git"))});
+      } else if (n == 1) {
+        s.call("proc-run-async", {se::value_t(std::string("git"))});
+      } else {
+        s.finish();
+      }
+    });
+    ActivationOptions opt;
+    if (narrowed)
+      opt.may_call = [](const std::string &) { return true; }; // imports: that allow every call
+    bool ended = false;
+    opt.on_done = [&](const ActivationOutcome &) { ended = true; };
+    lane.start(a, std::move(opt));
+    drain_until(art, [&] { return ended; });
+    ASSERT_EQ(got.size(), 2u);
+    for (const std::string &g : got) {
+      EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
+      EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;
+    }
+    EXPECT_EQ(ran, 0);
+  }
+}
+
 // await() parks the process until its future settles, costing nothing meanwhile; the next slice
 // gets the value.
 TEST_F(ScriptEngineTest, AnAwaitParksUntilItsFutureSettles) {
@@ -928,6 +970,65 @@ TEST_F(ScriptEngineTest, ASlicedCallsCallsAndAwaitsAreTheProgramsOwn) {
   EXPECT_NE(got[2].find("PermissionError"), std::string::npos) << got[2];
   EXPECT_EQ(got[3], "hello");
   EXPECT_EQ(val(app, "ui.se.q"), "") << "refused";
+}
+
+// ARIADNE_STDIO.md 5.10: a sliced call's calls run in the calling program's own process, so there a
+// guest may not spawn (the child would get that process's verbs), nor fork (the child would be a
+// copy of that process, going on with the program's code), nor run a program.
+TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
+  cvc::app app;
+  AppRuntime art(app, "ui.se");
+  ScriptLane &lane = art.use_script_engine(engine);
+  int after = 0; // how many times the program's code after the call ran
+  art.register_function("after", [&after](std::span<const se::value_t>) -> se::value_t {
+    ++after;
+    return se::value_t();
+  });
+  std::vector<std::string> got;
+  lane.export_activation("stub-spawns", [&](std::span<const se::value_t>) {
+    return std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
+      if (n > 0)
+        got.push_back(s.failed() ? s.error() : text_of(s.reply()));
+      const se::value_t child(std::string("(state-set \"c\" \"ran\")"));
+      switch (n) {
+      case 0:
+        s.call("spawn", {child});
+        break;
+      case 1:
+        s.call("spawn-isolated", {child});
+        break;
+      case 2:
+        s.call("proc-run", {se::value_t(std::string("git"))});
+        break;
+      case 3:
+        // call_now runs fork inside the call's data work, where the scheduler would fork the
+        // program's process; a call() of it would find that work in flight.
+        EXPECT_FALSE(s.call_now("fork", {})) << "call_now neither";
+        s.call("fork", {});
+        break;
+      default:
+        s.finish(se::value_t(std::string("done")));
+      }
+    });
+  });
+  bool ended = false;
+  std::string how = "unset";
+  art.run_program("(begin (state-set \"r\" (stub-spawns)) (after))", [&](const std::string &h) {
+    ended = true;
+    how = h;
+  });
+  drain_until(art, [&] { return ended; });
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(val(app, "ui.se.r"), "done");
+  EXPECT_EQ(after, 1) << "no fork child went on with the program";
+  ASSERT_EQ(got.size(), 4u);
+  for (const std::string &g : got) {
+    EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
+    EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;
+  }
+  EXPECT_EQ(val(app, "ui.se.c"), "") << "no child ran";
 }
 
 // An activation's lock (ActivationOptions::lock) is a with-lock key under the document's prefix.
