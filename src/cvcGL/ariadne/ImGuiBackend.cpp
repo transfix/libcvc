@@ -1733,6 +1733,12 @@ void ImGuiBackend::focus_next_window() {
 // the active field) stays with the window that had it.
 void ImGuiBackend::raise_next_window() { m_lift = true; }
 
+// ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: ImGui's focused window is cleared at the
+// next begin_frame, inside ImGui's frame and before any Begin, so no Ariadne window reports it
+// until a click (or focus_next_window) gives it to one.
+void ImGuiBackend::focus_main_view() { m_focusMain = true; }
+void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
+
 void ImGuiBackend::next_window_behind(const std::vector<std::string> &ids) { m_behind = ids; }
 
 #ifdef CVC_ENABLE_IMGUI
@@ -1764,6 +1770,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_modal = false;
   const bool lift = m_lift; // raise_next_window
   m_lift = false;
+  const bool unfocused = m_unfocused; // SH20 next_window_unfocused
+  m_unfocused = false;
   const std::vector<std::string> behind = std::move(m_behind); // next_window_behind
   m_behind.clear();
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
@@ -2107,8 +2115,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // maximized state (above, and after Begin).
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
-                                 (behind.empty() ? 0 : ImGuiWindowFlags_NoFocusOnAppearing) |
-                                 (resizable ? 0 : ImGuiWindowFlags_NoResize);
+                                 (resizable ? 0 : ImGuiWindowFlags_NoResize) |
+                                 (unfocused ? ImGuiWindowFlags_NoFocusOnAppearing : 0);
   // §5.8 a drag of a fitting window's edge or corner (fit_grips), going on: the size the pointer
   // gives it. Begun on a frame the window still fitted, it is the user's size from the next.
   if (m_fitDrag.grip != 0 && m_fitDrag.window == id) {
@@ -3798,20 +3806,31 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
 #endif
 }
 
-// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column; and
+// (ARIADNE_SHELL_SH20.md F2) the attention mark, a dot after its label, outside the label.
 bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+  const bool drawn = (tex != 0 && W > 0 && H > 0) || !look.letter.empty();
+  if (!drawn && !look.attention)
     return begin_menu(label);
   // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
   // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImDrawList *dl = ImGui::GetWindowDrawList();
-  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  const bool in_bar = ImGui::GetCurrentWindow()->DC.LayoutType == ImGuiLayoutType_Horizontal;
+  const bool open = ImGui::BeginMenuEx(label, drawn ? menu_icon_room().c_str() : nullptr);
   probe_menu_item(label);
-  draw_menu_look(dl, at, tex, W, H, look.letter);
+  const ImRect row(GImGui->LastItemData.Rect);
+  if (drawn)
+    draw_menu_look(dl, at, tex, W, H, look.letter);
+  if (look.attention) { // in the bar, in the gap after its title; in a menu, before its arrow
+    const float r = std::max(2.0f, ImGui::GetFontSize() * 0.17f);
+    const float x = in_bar ? row.Max.x + r + 1.0f : row.Max.x - ImGui::GetFontSize() * 1.25f - r;
+    dl->AddCircleFilled(ImVec2(x, row.Min.y + r + 2.0f), r,
+                        ImGui::GetColorU32(ImGuiCol_PlotHistogram));
+  }
   return open;
 #else
   (void)look;
@@ -4963,6 +4982,13 @@ bool ImGuiBackend::ask_save_path(const cvc::ariadne::SavePathRequest &req,
 void ImGuiBackend::begin_frame() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().begin_frame(); // §5.28 a long press
+  if (m_focusMain) { // SH20 focus_main_view, unless a modal prompt's shade holds the focus
+    m_focusMain = false;
+    const ImGuiWindow *shade =
+        ImGui::GetCurrentContext() ? ImGui::FindWindowByName(kModalShade) : nullptr;
+    if (ImGui::GetCurrentContext() != nullptr && !(shade && shade->WasActive))
+      ImGui::FocusWindow(nullptr);
+  }
 #endif
   m_fontScopes.clear(); // ARIADNE_SPEC.md 10.2 the walk balances them; a frame starts with none
   if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
@@ -5256,8 +5282,14 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
     }
     return;
   }
-  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads;
+  // under a canvas (ARIADNE_CANVAS.md 5.1), drawn over all of it.
   dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Canvas) {
+    if (mw.canvas)
+      draw_main_canvas(*mw.canvas);
+    return;
+  }
   if (look.show == ari::MainWindowShow::Color || mw.image.empty())
     return;
   int W = 0, H = 0;
@@ -5278,6 +5310,53 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
                  ImVec2(q.u1, q.v1));
 #else
   (void)mw;
+#endif
+}
+
+// ARIADNE_SHELL.md 4.14 the main view's frame rate. On the background draw list, so under every
+// window and the menu bar, and in no window, so it takes no input (a click there reaches the main
+// view). At the top right of the work area (below the main menu bar), on a plate of the window
+// colour so it reads over any scene, in the monospace font's regular face (ImGuiOverlay::monoFont)
+// at the UI's size; where the context has none (a host's own context that loadUiFonts did not
+// fill), in the current font, each character centred in a cell as wide as its widest digit, so the
+// digits stay put there too.
+void ImGuiBackend::draw_frame_rate(const std::string &text) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  if (text.empty() || io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
+    return;
+  ImFont *mono = ImGuiOverlay::monoFont(io, 0);
+  ImFont *font = mono ? mono : ImGui::GetFont();
+  const float size = ImGui::GetFontSize();
+  const auto advance = [&](char c) {
+    const char one[2] = {c, '\0'};
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, one).x;
+  };
+  float cell = 0.0f;
+  for (char c = '0'; c <= '9'; ++c)
+    cell = std::max(cell, advance(c));
+  const ImGuiStyle &style = ImGui::GetStyle();
+  const ImGuiViewport *vp = ImGui::GetMainViewport();
+  const ImVec2 pad = style.FramePadding;
+  const float margin = std::floor(style.ItemSpacing.x);
+  const float right = std::floor(vp->WorkPos.x + vp->WorkSize.x - margin);
+  const float top = std::floor(vp->WorkPos.y + margin);
+  const ImVec2 p0(std::floor(right - cell * static_cast<float>(text.size()) - 2.0f * pad.x), top);
+  const ImVec2 p1(right, std::floor(top + size + 2.0f * pad.y));
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  dl->AddRectFilled(p0, p1, ImGui::GetColorU32(ImGuiCol_WindowBg, 0.7f), style.FrameRounding);
+  const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+  float x = p0.x + pad.x;
+  for (char c : text) {
+    if (c != ' ') {
+      const char one[2] = {c, '\0'};
+      dl->AddText(font, size, ImVec2(std::floor(x + 0.5f * (cell - advance(c))), p0.y + pad.y), ink,
+                  one);
+    }
+    x += cell;
+  }
+#else
+  (void)text;
 #endif
 }
 
