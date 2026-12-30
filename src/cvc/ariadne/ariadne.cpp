@@ -1948,8 +1948,9 @@ struct MainViewGate {
   // program's start.
   std::map<std::string, bool> holds;
   // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
-  // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
-  // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
+  // applications whose scene this host draws or that have a main canvas (ARIADNE_CANVAS.md 5.2;
+  // id -> sub-prefix), and why each other one it knows of cannot be shown there (id -> why).
+  // Without gl.scene, only a canvas can (`scene_capable`).
   bool scene_capable = true;
   std::map<std::string, std::string> showable;
   std::map<std::string, std::string> unshowable;
@@ -1980,10 +1981,10 @@ struct MainViewGate {
 // SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
 // or when the frame does not know it yet (an entry opened this frame), which the frame settles.
 std::string why_not_shown(const MainViewGate &g, const std::string &id) {
+  if (g.showable.count(id)) // a scene this host draws, or a main canvas (ARIADNE_CANVAS.md 5.2)
+    return std::string();
   if (!g.scene_capable)
     return "the main view needs gl.scene, which this host does not provide";
-  if (g.showable.count(id))
-    return std::string();
   const auto it = g.unshowable.find(id);
   return it == g.unshowable.end() ? std::string() : it->second;
 }
@@ -4313,6 +4314,8 @@ struct Runtime::Impl {
     // A load: under repeat:: its instances, counted each frame in parent_scope, are each a mount
     // of their own at their instance's scope (scope is ""). Not an application the main view shows.
     const Widget *repeat = nullptr;
+    // Its functions (§6.6), for its main canvas's handlers (ARIADNE_CANVAS.md 5.2).
+    const FunctionScope *functions = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
   // The mounts of this tree whose datasets are bound: a load:'s as emit_container first draws
@@ -4533,9 +4536,16 @@ struct Runtime::Impl {
   // host draws it there (front_scene: its <sub>.ariadne.scene is "main").
   std::string front_scope() const;
   std::string front_scene() const;
-  // ARIADNE_SHELL_SH20.md 5.2 what the main view shows of an application: its scene (CV6 adds its
-  // main canvas). The one seam where the focus rules ask it.
-  std::string front_shown() const { return front_scene(); }
+  // ARIADNE_CANVAS.md 5.2 the front application while it has a main canvas, which the main view
+  // shows in place of its scene ("" for none), and its plan entry (null for none); front_shown is
+  // what the main view shows of an application: that one, else front_scene's (ARIADNE_SHELL_SH20.md
+  // 5.2: the one seam where the focus rules ask it).
+  std::string front_canvas() const;
+  const ScenePlan *main_canvas_plan(const std::string &sub) const;
+  std::string front_shown() const {
+    const std::string c = front_canvas();
+    return c.empty() ? front_scene() : c;
+  }
   // Each frame, with the gate's mutex held: which applications the main view can show (the
   // gate's showable and unshowable), a front: that names one it cannot sent back, said why, and
   // the view: main of what opened since put in front.
@@ -4578,7 +4588,9 @@ struct Runtime::Impl {
   const Widget *main_canvas_from_ = nullptr;
   MainWindow main_canvas_look_;
   CanvasEmitted main_canvas_got_;
-  void emit_main_canvas(MainWindowDraw &d);
+  // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
+  // run in its scope with its functions.
+  void emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan = nullptr);
   // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
   // took the focus, when its scene is drawn, or the main view's (the front application's, ""
   // the document's) when the main view was last clicked. Opening a menu moves neither.
@@ -9028,7 +9040,7 @@ void Runtime::Impl::plan_windows_menu() {
         if (w.mount_scene && !slot_wrappers.count(&w)) // a load:'s (4.3)
           scene_plan.push_back(
               {inner, !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1),
-               scope, w.mount_scene, std::string(), nullptr});
+               scope, w.mount_scene, std::string(), nullptr, nullptr, w.functions.get()});
       }
       const Widget *const mount = v.mount;
       const std::string &mount_scope = v.mount_scope;
@@ -9117,7 +9129,8 @@ void Runtime::Impl::plan_windows_menu() {
           if (const Widget *wr = e->second.wrapper.get(); wr->mount_scene) {
             slot_wrappers.insert(wr);
             scene_plan.push_back({e->first, e->second.name, scope, wr->mount_scene,
-                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts});
+                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts, nullptr,
+                                  wr->functions.get()});
           }
         break;
       }
@@ -9924,8 +9937,8 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   // SH6 the main view or its window, the user's choice (whatever the document's override says):
   // offered while the document has a front: key and the application's scene is drawn here.
   if (!front_path().empty() && outer_app_scope(prefix, a.scope) == a.scope &&
-      mount_scene_drawn(a.scope)) {
-    const bool in_front = front_scene() == a.scope;
+      (mount_scene_drawn(a.scope) || main_canvas_plan(a.scope))) {
+    const bool in_front = front_shown() == a.scope;
     if (b.menu_item_action(in_front ? "Show in a window" : "Show in the main view"))
       queued_events.push_back(
           {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
@@ -15802,6 +15815,26 @@ void Runtime::Impl::emit_main_window() {
       drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
     }
   };
+  // ARIADNE_CANVAS.md 5.2 an application in front with a main canvas: the main view shows its
+  // canvas, over its colour, its handlers in its scope.
+  if (const std::string sub = front_canvas(); !sub.empty()) {
+    const ScenePlan *plan = main_canvas_plan(sub);
+    const MainWindowSpec &own = *plan->scene->main_window;
+    std::vector<std::string> own_warns;
+    MainWindowDraw fd;
+    fd.look = read_main_window(app, own.bind.empty() ? std::string() : resolve_bind(sub, own.bind),
+                               own.defaults, &own_warns);
+    for (const std::string &w : own_warns)
+      warn_once(w);
+    fd.look.show = MainWindowShow::Canvas;
+    shown("front");
+    if (fd.look.canvas_bind.empty()) { // nothing to show: its colour
+      fd.look.show = MainWindowShow::Color;
+      main_canvas_got_ = CanvasEmitted();
+      return backend->draw_main_window(fd);
+    }
+    return emit_main_canvas(fd, plan);
+  }
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
   if (!front_scene().empty())
@@ -15843,8 +15876,8 @@ void Runtime::Impl::emit_main_window() {
 // ARIADNE_CANVAS.md 5.1 the main window's canvas: the block's canvas: widget with the look's leaves
 // put in, emitted as a canvas: widget is, drawn by draw_main_window across the main window, its
 // pointer what post_input saw over no window. Its handlers run in this document's scope.
-void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
-  const MainWindowSpec *spec = root.main_window.get();
+void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
+  const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
   const Widget *own = spec ? spec->canvas.get() : nullptr;
   const MainWindow &look = d.look;
   if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
@@ -15885,7 +15918,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
       [this](const std::string &msg) { warn_once(msg); },
       canvas_caches,
       chart_frame};
-  ctx.instance = "main_window";
+  ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
@@ -15903,6 +15936,20 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
     e.warning = std::move(warning);
     return e;
   };
+  if (plan) { // 5.2 its list, its handlers and its pick: are the application's
+    const ScopedTo in(*this, plan->scope, plan->functions);
+    main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    // Its pictures' load state is its own: its main_window.status, not the document's (in the
+    // shell's tree, so a sandboxed one's reaches its process as the shell's write).
+    const auto mirror = [&](const char *leaf, const std::string &v) {
+      const std::string at = resolve_bind(plan->scope, leaf);
+      if (read_or<std::string>(app, at, std::string()) != v)
+        write<std::string>(app, at, v);
+    };
+    mirror("ariadne.main_window.status", main_canvas_got_.status);
+    mirror("ariadne.main_window.error", main_canvas_got_.error);
+    return;
+  }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
@@ -16465,6 +16512,18 @@ std::string Runtime::Impl::front_scene() const {
              : std::string();
 }
 
+std::string Runtime::Impl::front_canvas() const {
+  const std::string sub = front_scope();
+  return !sub.empty() && main_canvas_plan(sub) ? sub : std::string();
+}
+
+const Runtime::Impl::ScenePlan *Runtime::Impl::main_canvas_plan(const std::string &sub) const {
+  for (const ScenePlan &p : scene_plan_)
+    if (p.scope == sub && !p.repeat && p.scene && p.scene->main_window)
+      return &p;
+  return nullptr;
+}
+
 bool Runtime::Impl::mount_scene_drawn(const std::string &sub) const {
   const std::string v = read_string(app, resolve_bind(sub, "ariadne.scene"));
   return v == "1" || v == "main";
@@ -16481,8 +16540,20 @@ void Runtime::Impl::settle_front(ViewGate &g) {
   const auto top = [this](const std::string &scope) {
     return outer_app_scope(prefix, scope) == scope;
   };
+  const bool colour = backend && backend->capabilities().color;
   for (const ScenePlan &p : scene_plan_) {
-    if (p.repeat || !p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+    if (p.repeat || !p.scene || !top(p.scope) || !app_running(p.scope))
+      continue;
+    // ARIADNE_CANVAS.md 5.2 a main canvas: every host with colour draws one, so it can be in front
+    // without gl.scene, in place of its scene where it has one too.
+    if (p.scene->main_window) {
+      if (colour)
+        g.showable[app_id_of(p.scope)] = p.scope;
+      else
+        g.unshowable[app_id_of(p.scope)] = "this host has no colour to draw its canvas in";
+      continue;
+    }
+    if (!p.scene->has_scene())
       continue;
     if (scene_capable && mount_scenes)
       g.showable[app_id_of(p.scope)] = p.scope;
@@ -20937,8 +21008,8 @@ void Runtime::set_scene_capable(bool on) { m_->scene_capable = m_->mount_scenes 
 void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
 bool Runtime::mount_scenes() const { return m_->mount_scenes; }
 bool Runtime::main_window_shows_scene() {
-  if (!m_->front_scene().empty())
-    return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
+  if (!m_->front_shown().empty())
+    return false; // ARIADNE_SHELL.md 4.4 an application's scene (or canvas) is in front
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
 void Runtime::set_system_appearance(const std::string &mode) {

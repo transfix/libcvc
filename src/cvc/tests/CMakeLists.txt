@@ -1534,6 +1534,8 @@ if(TARGET ariadne_sandbox_process_test)
   endif()
   target_compile_features(ariadne_sandbox_confine_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_confine_test ari-sandbox-test)
+  # SH17g: the nicotina golden's applications run in processes of their own, ari-sandbox-test's.
+  add_dependencies(shell_remote_golden ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET ariadne_ari_move_test)
