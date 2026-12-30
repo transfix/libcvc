@@ -6352,11 +6352,11 @@ HeatmapEvent FtxuiBackend::heatmap(const char *label, const HeatmapSpec &spec) {
       if (cell.has_value)
         body = body | fx::color(text_on(cell.rgb));
       else
-        body = body | m.tl().dim();
+        body = body | fx::dim;
       if (r == spec.sel_row && c == spec.sel_col)
         body = body | fx::bold | fx::underlined;
       if (focused && r == cur.first && c == cur.second)
-        body = body | m.tl().focused();
+        body = body | fx::inverted;
       fx::Elements in{body};
       if (cell.mark)
         in.push_back(fx::text(uni ? "\xE2\x97\xA5" : "*") | fx::color(rgb_color(spec.mark_rgb)));
