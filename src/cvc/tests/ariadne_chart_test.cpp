@@ -953,7 +953,7 @@ struct PictureBackend : ChartBackend {
   struct Drawn {
     std::string label, id;
     float w = 0, h = 0;
-    bool line_width = false, label_beside = false, has_text_form = false;
+    bool line_width = false, label_beside = false, has_text_form = false, takes_wheel = false;
     std::vector<CanvasPrim> prims;
     std::uint64_t revision = 0;
   };
@@ -987,6 +987,7 @@ struct PictureBackend : ChartBackend {
     d.line_width = spec.line_width;
     d.label_beside = spec.label_beside;
     d.has_text_form = static_cast<bool>(spec.text_form);
+    d.takes_wheel = spec.takes_wheel;
     if (spec.prims_for)
       if (const std::vector<CanvasPrim> *p = spec.prims_for(ev, d.revision))
         d.prims = *p;
@@ -1484,6 +1485,189 @@ TEST(AriadneChart, AWindowedLineReachesTheEdgeAndPicksASample) {
   d.be.pointer.y = 60.0f;
   d.frame();
   EXPECT_EQ(get(d.app, "doc.seek"), "70") << "the first sample, not the edge's 65";
+}
+
+// ---- x_zoom: the wheel zooms the window, a drag pans it, a double-click follows -------------
+
+namespace {
+
+// A PicDoc of a chart over the ramp (x 0..100), with x_zoom and its view at doc.view.
+struct ZoomDoc : PicDoc {
+  float plot_x0 = 0.0f, plot_x1 = 0.0f; // the plot's left and right edges, px
+  explicit ZoomDoc(const std::string &span, bool view = true)
+      : PicDoc([&] {
+          Widget w = chart("C", "p");
+          w.x_span = span;
+          if (view)
+            w.x_view = "view";
+          w.x_zoom = true;
+          return w;
+        }()) {
+    seed_ramp(app);
+    frame();
+    plot_x0 = 1e9f;
+    for (const CanvasPrim &p : be.canvases.at(0).prims)
+      if (const auto *s = std::get_if<CanvasStroke>(&p.what); s && s->width_px == 1.0f)
+        for (std::size_t k = 0; k + 1 < s->xy.size(); k += 2) {
+          plot_x0 = std::min(plot_x0, s->xy[k]);
+          plot_x1 = std::max(plot_x1, s->xy[k]);
+        }
+  }
+  float mid() const { return 0.5f * (plot_x0 + plot_x1); }
+  // One frame with this pointer event over the chart, then none.
+  void with(const CanvasEvent &e) {
+    be.pointer_on = 0;
+    be.pointer = e;
+    be.pointer.hovered = true;
+    if (be.pointer.y == 0.0f)
+      be.pointer.y = 60.0f;
+    frame();
+    be.pointer_on = -1;
+    frame(); // the view applies from the next frame
+  }
+  CanvasEvent wheel(float notches, float x) const {
+    CanvasEvent e;
+    e.wheel = notches;
+    e.x = x;
+    return e;
+  }
+  const ChartSpec &spec() const { return be.charts.back().second; }
+};
+
+} // namespace
+
+// The wheel over the plot zooms the window by 1.25 a notch. While it follows, its right edge stays
+// on the newest x; the span is written to the x_view and its hi left empty. Out, it stops at the
+// data's extent; in, at a thousandth of it.
+TEST(AriadneChart, TheWheelZoomsAFollowingWindow) {
+  ZoomDoc d("40");
+  EXPECT_TRUE(d.be.canvases[0].takes_wheel) << "x_zoom: the chart's canvas takes the wheel";
+  d.with(d.wheel(1.0f, d.mid()));
+  EXPECT_EQ(get(d.app, "doc.view.span"), "32");
+  EXPECT_EQ(get(d.app, "doc.view.hi"), "");
+  EXPECT_EQ(d.spec().x_lo, 68.0);
+  EXPECT_EQ(d.spec().x_hi, 100.0);
+  for (int k = 0; k < 20; ++k)
+    d.with(d.wheel(-1.0f, d.mid()));
+  EXPECT_EQ(get(d.app, "doc.view.span"), "100") << "out to the data's extent, no further";
+  for (int k = 0; k < 60; ++k)
+    d.with(d.wheel(1.0f, d.mid()));
+  EXPECT_EQ(get(d.app, "doc.view.span"), "0.1") << "in to a thousandth of it";
+}
+
+// Held still (a view's hi), the wheel zooms about the x under the pointer: that x stays where it
+// is on the plot.
+TEST(AriadneChart, TheWheelZoomsAHeldWindowAboutThePointer) {
+  ZoomDoc d("40");
+  put(d.app, "doc.view.hi", "60");
+  d.frame();
+  ASSERT_EQ(d.spec().x_lo, 20.0);
+  const float px = d.plot_x0 + 0.25f * (d.plot_x1 - d.plot_x0);
+  const double at = 20.0 + 0.25 * 40.0; // the x under it
+  d.with(d.wheel(1.0f, px));
+  EXPECT_EQ(get(d.app, "doc.view.span"), "32");
+  const double hi = std::stod(get(d.app, "doc.view.hi"));
+  EXPECT_NEAR(hi, at + (60.0 - at) * 0.8, 0.5);
+  EXPECT_NEAR((at - d.spec().x_lo) / 32.0, 0.25, 0.02) << "the x under the pointer stays put";
+}
+
+// A drag pans the window and holds it: dragged right, it shows older x, its hi written; dragged
+// back to the newest x, it follows again (hi empty). A double-click follows again too, at its span.
+TEST(AriadneChart, ADragPansAndADoubleClickFollows) {
+  ZoomDoc d("40");
+  const float w = d.plot_x1 - d.plot_x0;
+  CanvasEvent e;
+  e.x = d.mid();
+  e.drag_started = true;
+  d.be.pointer_on = 0;
+  d.be.pointer = e;
+  d.be.pointer.hovered = true;
+  d.be.pointer.y = 60.0f;
+  d.frame();
+  e = CanvasEvent{};
+  e.x = d.mid() + 0.25f * w;
+  e.dx = 0.25f * w; // a quarter of the plot: 10 of x
+  e.dragging = true;
+  d.be.pointer = e;
+  d.be.pointer.hovered = true;
+  d.be.pointer.y = 60.0f;
+  d.frame();
+  EXPECT_NEAR(std::stod(get(d.app, "doc.view.hi")), 90.0, 0.01);
+  EXPECT_EQ(get(d.app, "doc.view.span"), "40");
+  e.dx = -0.5f * w; // past the newest x
+  e.drag_ended = true;
+  e.dragging = false;
+  d.be.pointer = e;
+  d.be.pointer.hovered = true;
+  d.frame();
+  EXPECT_EQ(get(d.app, "doc.view.hi"), "") << "back at the newest x: it follows";
+  d.be.pointer_on = -1;
+
+  put(d.app, "doc.view.hi", "50");
+  d.frame();
+  CanvasEvent dbl;
+  dbl.x = d.mid();
+  dbl.double_clicked = true;
+  d.with(dbl);
+  EXPECT_EQ(get(d.app, "doc.view.hi"), "");
+  EXPECT_EQ(d.spec().x_hi, 100.0);
+}
+
+// Without an x_view the Runtime keeps the chart's view itself: the window zooms, and nothing is
+// written to state. Without x_zoom the chart's canvas does not take the wheel, and a wheel
+// changes nothing.
+TEST(AriadneChart, AViewKeptWithoutAnXViewAndNoZoomWithoutXZoom) {
+  ZoomDoc d("40", /*view=*/false);
+  d.with(d.wheel(1.0f, d.mid()));
+  EXPECT_EQ(d.spec().x_lo, 68.0) << "zoomed";
+  EXPECT_EQ(get(d.app, "doc.view.span"), "");
+
+  Widget w = chart("C", "p");
+  w.x_span = "40";
+  w.x_view = "view";
+  PicDoc n(std::move(w));
+  seed_ramp(n.app);
+  n.frame();
+  EXPECT_FALSE(n.be.canvases[0].takes_wheel);
+  n.be.pointer_on = 0;
+  n.be.pointer.hovered = true;
+  n.be.pointer.wheel = 1.0f;
+  n.be.pointer.x = 200.0f;
+  n.be.pointer.y = 60.0f;
+  n.frame();
+  n.frame();
+  EXPECT_EQ(get(n.app, "doc.view.span"), "");
+  EXPECT_EQ(n.be.charts.back().second.x_lo, 60.0);
+}
+
+// From a document: x_zoom: true is the spec's x_zoom, off without it.
+TEST(AriadneChart, XZoomFromADocument) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  LoadResult r = load_string(app, R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - chart: A
+        bind: a
+        x_span: 10
+        x_zoom: true
+      - chart: B
+        bind: b
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ChartBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_root(r.root);
+  put(app, "doc.a.s.0.y", "1,2");
+  put(app, "doc.b.s.0.y", "1,2");
+  rt.render();
+  ASSERT_EQ(be.charts.size(), 2u);
+  EXPECT_TRUE(be.charts[0].second.x_zoom);
+  EXPECT_FALSE(be.charts[1].second.x_zoom);
 }
 
 // The axis' ticks: nice steps; on a log axis whole decades (plain near 1, else 1e<e>), with the

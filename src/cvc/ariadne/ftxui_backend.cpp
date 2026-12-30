@@ -6334,6 +6334,14 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
       cv.gesture = in_cells;
       ev.clicked = cv.gesture;
       ev.drag_started = cv.gesture;
+      ev.double_clicked = cv.gesture && m.double_press(id);
+    }
+    // The wheel turned over a box that takes it: its own, and its window does not scroll.
+    if (spec.takes_wheel && m.wheel_id == id && in_cells) {
+      ev.wheel = static_cast<float>(-m.wheel_dir);
+      ev.hovered = true; // the pointer is where the wheel turned, whatever the last move lit
+      m.wheel_id.clear();
+      m.wheel_taken = true;
     }
     if ((m.active == id || m.press_id == id || m.release_id == id) && cv.gesture) {
       ev.button = 1;

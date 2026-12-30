@@ -742,6 +742,49 @@ std::string box_key(float w, float h) {
   return buf;
 }
 
+// x_zoom on the plot (ChartSpec::x_zoom): the window `out` asks for. The wheel zooms its span by
+// 1.25 a notch, about the pointer, or keeping its right edge on the newest x while it follows;
+// within the data's extent and a thousandth of it. A drag pans it, which holds it still, until its
+// right edge comes back to the newest x. A double-click follows the newest x again.
+void zoom_and_pan(const ChartSpec &spec, const ChartLayout &L, const CanvasEvent &e, ChartDraw &d,
+                  ChartEvent &out) {
+  const double first = spec.x_first, last = spec.x_last, extent = last - first;
+  const double lo = L.xlo, hi = L.xhi, span = hi - lo;
+  const bool follows = !spec.has_x_window || spec.x_follow;
+  const auto ask = [&](double new_span, double new_hi) {
+    out.view = true;
+    out.span = new_span;
+    out.follow = !(new_hi < last);
+    out.hi = out.follow ? last : new_hi;
+  };
+  const bool over = e.hovered && L.inside(e.x, e.y);
+  if (e.drag_started && over && span > 0.0) { // a pan's start: where it began, px to x
+    d.pan = true;
+    d.pan_hi = hi;
+    d.pan_x_per_px = span / std::max(L.x1 - L.x0, 1.0f);
+  }
+  if (d.pan && (e.dragging || e.drag_ended)) {
+    if (e.dx != 0.0f)
+      ask(span,
+          std::clamp(d.pan_hi - e.dx * d.pan_x_per_px, std::min(first + 0.1 * span, last), last));
+    if (e.drag_ended)
+      d.pan = false;
+    return;
+  }
+  if (e.double_clicked && over) {
+    ask(span, last);
+  } else if (e.wheel != 0.0f && over && extent > 0.0 && span > 0.0) {
+    const double next =
+        std::clamp(span * std::pow(1.25, -static_cast<double>(e.wheel)), 1e-3 * extent, extent);
+    if (follows) {
+      ask(next, last);
+    } else { // about the x under the pointer
+      const double at = L.x_at(e.x);
+      ask(next, std::min(at + (hi - at) * (next / span), last));
+    }
+  }
+}
+
 // ---- plot -----------------------------------------------------------------------------------
 
 // A plot in a box of bw x bh px: its frame, its curve and its overlay; under the pointer the value
@@ -1030,6 +1073,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
     cs.h = std::max(cs.h, static_cast<float>(n) * (lk.lh + kRowSpace));
   cs.line_width = true;
   cs.id = canvas_id;
+  cs.takes_wheel = spec.x_zoom; // x_zoom: the wheel zooms the window, not the page
   std::string tip; // the readout, where the chart has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     return kept_prims(
@@ -1076,6 +1120,8 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
       out.x = x;
     }
   }
+  if (spec.x_zoom && L.ok)
+    zoom_and_pan(spec, L, e, d, out);
   return out;
 }
 

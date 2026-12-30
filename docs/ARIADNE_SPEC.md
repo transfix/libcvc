@@ -3605,6 +3605,13 @@ and a play-head.
   above 0 shows everything.
 - **`x_view:`** is a key holding the window's view: `<x_view>.span`, a number above 0, wins over
   `x_span:`; `<x_view>.hi`, a number, is the window's right edge in place of the newest x.
+- **`x_zoom:`** (a flag, default false): the wheel over the plot zooms the window's span by 1.25 a
+  notch, about the pointer's x (keeping the right edge on the newest x while the window follows
+  it), between a thousandth of the data's x extent and all of it; a drag pans it, holding it still
+  until its right edge reaches the newest x; a double-click follows the newest x again. The view
+  is written to `<x_view>.span` and `<x_view>.hi` (empty while following), or kept by the runtime
+  for the chart without `x_view:`. The wheel over a chart with `x_zoom` does not scroll its
+  window.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.

@@ -644,6 +644,10 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   ev.dx = drag.x / s;
   ev.dy = drag.y / s;
   ev.button = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ev.clicked || ev.drag_ended ? 1 : 0;
+  ev.double_clicked = ev.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+  // The wheel over a box that takes it is its own: its window does not scroll with it.
+  if (spec.takes_wheel && ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY))
+    ev.wheel = io.MouseWheel;
   if (spec.interactive)
     keepTouchDrag();
 

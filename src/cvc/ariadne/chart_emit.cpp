@@ -273,10 +273,14 @@ ChartTime chart_x_time(ChartContext &ctx, const Widget &w) {
 // The x window this frame (x_span:, x_view:): <x_view>.span wide, else x_span's (a number, or a
 // state path / computed expression), ending at <x_view>.hi where that is a number (held still),
 // else at the newest x (following the data). None without a span > 0, or with no x to end at.
-ChartXWindow chart_x_window(ChartContext &ctx, const Widget &w, const ChartCache &cache) {
+// A chart with x_zoom and no x_view keeps its view in `kept` (ChartContext::views).
+ChartXWindow chart_x_window(ChartContext &ctx, const Widget &w, const ChartCache &cache,
+                            const ChartView *kept) {
   ChartXWindow win;
   const std::string view = w.x_view.empty() ? std::string() : ctx.resolve(w.x_view);
   double span = view.empty() ? kNaN : parse_number(read_text(ctx.app, view + ".span"));
+  if (kept && kept->span > 0.0)
+    span = kept->span;
   if (!(span > 0.0 && std::isfinite(span)) && !w.x_span.empty()) {
     span = parse_number(w.x_span);
     if (!std::isfinite(span))
@@ -286,6 +290,8 @@ ChartXWindow chart_x_window(ChartContext &ctx, const Widget &w, const ChartCache
   if (!(span > 0.0 && std::isfinite(span)))
     return win;
   double hi = view.empty() ? kNaN : parse_number(read_text(ctx.app, view + ".hi"));
+  if (kept && !kept->follow)
+    hi = kept->hi;
   if (!std::isfinite(hi)) {
     if (!cache.has_newest)
       return win;
@@ -294,6 +300,7 @@ ChartXWindow chart_x_window(ChartContext &ctx, const Widget &w, const ChartCache
   win.on = true;
   win.lo = hi - span;
   win.hi = hi;
+  win.follow = !(hi < cache.newest_x) || !cache.has_newest;
   return win;
 }
 
@@ -609,19 +616,25 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
       changed = true;
     }
   }
-  if (changed) { // the newest x, where a following x window ends
+  if (changed) { // the x extent: a following x window ends at the newest
     cache.has_newest = false;
     for (const ChartCache::Source &src : cache.sources) {
       const ChartSeries &s = src.series;
-      for (std::size_t k = 0; k < s.x.size() && k < s.y.size(); ++k)
-        if (std::isfinite(s.x[k]) && (!cache.has_newest || s.x[k] > cache.newest_x)) {
-          cache.newest_x = s.x[k];
-          cache.has_newest = true;
-        }
+      for (std::size_t k = 0; k < s.x.size() && k < s.y.size(); ++k) {
+        if (!std::isfinite(s.x[k]))
+          continue;
+        if (!cache.has_newest)
+          cache.newest_x = cache.oldest_x = s.x[k];
+        cache.newest_x = std::max(cache.newest_x, s.x[k]);
+        cache.oldest_x = std::min(cache.oldest_x, s.x[k]);
+        cache.has_newest = true;
+      }
     }
   }
   const bool log_y = chart_log_y(ctx, w);
-  const ChartXWindow win = chart_x_window(ctx, w, cache);
+  const auto kept_view = w.x_zoom && w.x_view.empty() ? ctx.views.find(key) : ctx.views.end();
+  const ChartXWindow win =
+      chart_x_window(ctx, w, cache, kept_view != ctx.views.end() ? &kept_view->second : nullptr);
   if (changed || log_y != cache.log_y || win != cache.window) {
     cache.spec.series.clear();
     for (const ChartCache::Source &src : cache.sources) {
@@ -653,6 +666,10 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
   spec.legend = w.legend;
   spec.x_label = w.x_label;
   spec.x_time = chart_x_time(ctx, w);
+  spec.x_zoom = w.x_zoom;
+  spec.x_follow = win.on && win.follow;
+  spec.x_first = cache.has_newest ? cache.oldest_x : 0.0;
+  spec.x_last = cache.has_newest ? cache.newest_x : 0.0;
   spec.height = static_cast<float>(w.plot_height);
   spec.pick = !w.pick.empty();
   spec.has_cursor = false;
@@ -671,6 +688,17 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
     write<std::string>(ctx.app, ctx.resolve(w.pick), format_number(e.x));
     if (!w.on.empty()) // after the write, so its handler reads the picked x
       ctx.enqueue(w.on);
+  }
+  // x_zoom: the window the user asked for, its view from the next frame on: in the x_view, where
+  // other charts and the document read it, else kept for this chart.
+  if (e.view && w.x_zoom && e.span > 0.0 && std::isfinite(e.span)) {
+    if (!w.x_view.empty()) {
+      const std::string view = ctx.resolve(w.x_view);
+      write<std::string>(ctx.app, view + ".span", format_number(e.span));
+      write<std::string>(ctx.app, view + ".hi", e.follow ? std::string() : format_number(e.hi));
+    } else {
+      ctx.views[key] = ChartView{e.span, e.follow, e.hi};
+    }
   }
 }
 

@@ -5039,6 +5039,76 @@ TEST(AriadneTvision, ChartWithAnXWindowPrintsItsRange) {
   EXPECT_EQ(body, kWindowChartBody);
 }
 
+// x_zoom in a terminal with colour: the wheel over the chart's picture zooms its window, and the
+// window it is in does not scroll (TOP stays in view); without x_zoom the same wheel scrolls the
+// window. A drag pans the window (its view's hi set); a double-click follows again (hi empty).
+namespace {
+Widget zoom_window(bool zoom) {
+  Widget c = chart("C", "p");
+  c.x_span = "40";
+  c.x_view = "view";
+  c.x_zoom = zoom;
+  c.plot_height = 96.0; // 6 rows
+  std::vector<Widget> rows{text("TOP"), c};
+  for (int i = 0; i < 10; ++i)
+    rows.push_back(text("r" + std::to_string(i)));
+  Widget w = window("Feed", rows);
+  w.size.w = Extent{Unit::Px, 480}; // 60 columns
+  w.size.h = Extent{Unit::Px, 192}; // 12 rows: 10 of content
+  return w;
+}
+FtxuiBackend::Options picture_charts() {
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
+  return o;
+}
+void seed_zoom(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  s("p.s.0.x").value("0,10,20,30,40,50,60,70,80,90,100");
+  s("p.s.0.y").value("0,1,2,3,4,5,6,7,8,9,10");
+}
+} // namespace
+
+TEST(AriadneFtxui, TheWheelZoomsAnXZoomChartNotItsWindow) {
+  REQUIRE_FTXUI();
+  Term t(group({zoom_window(true)}), picture_charts());
+  seed_zoom(t.app);
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "TOP", x, y)) << t.screen;
+  const int px = x + 30, py = y + 4; // within the plot
+  t.mouse(TermEvent::Mouse::WheelUp, px, py);
+  t.draw();
+  EXPECT_EQ(cvc::state::instance(t.app)("view.span").value(), "32") << t.screen;
+  EXPECT_TRUE(t.shows("TOP")) << "the window did not scroll\n" << t.screen;
+
+  // A drag to the right: older x, held.
+  t.mouse(TermEvent::Mouse::Press, px, py);
+  t.mouse(TermEvent::Mouse::Move, px + 8, py);
+  t.mouse(TermEvent::Mouse::Release, px + 8, py);
+  t.draw();
+  const std::string hi = cvc::state::instance(t.app)("view.hi").value();
+  ASSERT_FALSE(hi.empty()) << t.screen;
+  EXPECT_LT(std::stod(hi), 100.0);
+  // A double-click: following again.
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, px, py);
+    t.mouse(TermEvent::Mouse::Release, px, py);
+  }
+  t.draw();
+  EXPECT_EQ(cvc::state::instance(t.app)("view.hi").value(), "") << t.screen;
+
+  Term n(group({zoom_window(false)}), picture_charts());
+  seed_zoom(n.app);
+  n.draw();
+  ASSERT_TRUE(find_cell(n.screen, "TOP", x, y)) << n.screen;
+  n.mouse(TermEvent::Mouse::WheelDown, x + 30, y + 4);
+  n.draw();
+  EXPECT_EQ(cvc::state::instance(n.app)("view.span").value(), "");
+  EXPECT_FALSE(n.shows("TOP")) << "without x_zoom the wheel scrolls the window\n" << n.screen;
+}
+
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
 // group a "[title]" line (a "reset all" while a key under it can be reset), each key its editor
 // labelled with its path under the root, a reset beside a changed one. The golden is the

@@ -2086,6 +2086,7 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
     ctx.warn("ari: chart '" + label + "' x_span: must be a number or a key — ignored");
   }
   w.x_view = str(n, "x_view");
+  w.x_zoom = flag(n, "x_zoom", false); // the wheel zooms the window, a drag pans it
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
   const double height = num(n, "height", 160.0);
