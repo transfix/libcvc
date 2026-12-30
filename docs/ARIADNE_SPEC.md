@@ -1343,13 +1343,13 @@ change what the window shows (§11.7, *Applications*, `app-set-main-window`). Th
 (`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
 right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
 capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
-of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
-`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
-`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
-main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
-(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
-counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
-**Guide:** §5.31.
+of it, and neither does a terminal that draws without colour (`--graphics mono`, or `NO_COLOR` with
+graphics on auto), though it holds `ui.color`. What its capabilities allow is mirrored to
+`ariadne.main_window.shows` (`scene`, `image`, `video`, `color`, `gradient`, `canvas` or `none`;
+`front` while an application is in the main view; empty without the block), and how its picture
+loads to `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty with no picture) and
+`.error`. Only the outermost document's counts: a fragment's warns and is ignored, but for a mounted
+application's `show: canvas` (below). **Guide:** §5.31.
 
 `show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
 `bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps
