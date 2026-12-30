@@ -1,0 +1,99 @@
+# canvas_desktop.ari — a desktop of application icons behind every window: the main window shows
+# a canvas (docs/ARIADNE.md §5.31, docs/roadmap/ARIADNE_CANVAS.md 5.1). Each icon is a group of a
+# tile, a picture and its name, hit as a whole, with a leaf of the document's own, uri, that the
+# canvas ignores; a click on one opens its document beside the others, through the mounts: slot
+# below. The pointer over an icon lights its tile. A press on a window is the window's: only the
+# desktop between them reaches the icons.
+#
+#   arigl run examples/ariadne/documents/canvas_desktop.ari
+#   ari run examples/ariadne/documents/canvas_desktop.ari
+
+meta:
+  name: canvas desktop
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+main_window:
+  show: canvas
+  color: "#0b0f18"
+  canvas:
+    bind: desk.icons
+    view: [0, 0, 960, 600]
+    pointer: desk.hover
+    tooltip: "{tip}"
+    on_click: |-
+      (if (!= (get-attr event "shape") "")
+        (app-open (state-get (str-concat "desk.icons.shapes." (get-attr event "shape") ".uri"))))
+
+state:
+  desk:
+    hover: ""
+    lit: ""
+    icons:
+      shapes:
+        sky:
+          kind: rect
+          w: 960
+          h: 600
+          fill: "linear-gradient(180deg, #2b3a55, #0b0f18)"
+          hit: none
+          z: -1
+        counter: {kind: group, translate: "40, 40", hit: whole, tip: "Open Counter", uri: apps/counter.ari}
+        counter_tile: {kind: rect, parent: counter, w: 96, h: 96, r: 12, fill: "#ffffff14"}
+        counter_icon:
+          kind: image
+          parent: counter
+          src: file://icons/counter-64.png
+          x: 16
+          y: 8
+          w: 64
+          h: 64
+        counter_name:
+          kind: text
+          parent: counter
+          x: 48
+          y: 78
+          text: Counter
+          size: 13
+          anchor: middle
+          fill: "#e8e8e8"
+        feed: {kind: group, translate: "40, 160", hit: whole, tip: "Open JSON feed", uri: json_feed.ari}
+        feed_tile: {kind: rect, parent: feed, w: 96, h: 96, r: 12, fill: "#ffffff14"}
+        feed_icon:
+          kind: image
+          parent: feed
+          src: file://icons/json_feed-64.png
+          x: 16
+          y: 8
+          w: 64
+          h: 64
+        feed_name:
+          kind: text
+          parent: feed
+          x: 48
+          y: 78
+          text: JSON feed
+          size: 13
+          anchor: middle
+          fill: "#e8e8e8"
+
+# The tile under the pointer is lit, the last one put back.
+on_tick: |-
+  (let ((now (state-get "desk.hover")) (was (state-get "desk.lit")))
+    (if (!= now was)
+      (begin
+        (if (!= was "")
+          (state-set (str-concat "desk.icons.shapes." was "_tile.fill") "#ffffff14"))
+        (if (!= now "")
+          (state-set (str-concat "desk.icons.shapes." now "_tile.fill") "#ffffff40"))
+        (state-set "desk.lit" now))))
+
+root:
+  - mounts: desk.apps
+  - window: Desktop
+    pos: [700, 40]
+    size: [240, 120]
+    children:
+      - text: Click an icon behind this window to open it.
