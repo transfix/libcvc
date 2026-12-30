@@ -638,6 +638,9 @@ constexpr unsigned underline = 8u; // a canvas's text (a heatmap's picked cell);
 // with no value, and the keyboard's cell there). No document syntax.
 constexpr unsigned dim = 16u;
 constexpr unsigned inverse = 32u;
+// A terminal canvas's too: in the terminal's own colours whatever the picture drew in its cells,
+// which it takes for itself, but under the texts already there (a chart's cursor and markers).
+constexpr unsigned own = 64u;
 } // namespace text_style
 
 // One piece of a line of text with pictures in it (a `text:` with `emoji:`, §5.11), handed to

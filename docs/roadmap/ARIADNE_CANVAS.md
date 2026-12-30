@@ -1406,6 +1406,16 @@ there). The golden `heatmap.ari` shows it before and after. In a terminal a cell
 in the terminal's own colours, dimmed, and inverted for the keyboard's cell (`text_style::dim` and
 `inverse`), so both show on a light terminal and on one of 16 colours.
 
+CV8b also corrects CV8a in a terminal: the cursor, the markers and the pointer's crosshair of a
+`chart:`, and a `plot:`'s crosshair, were a fixed white, which a light terminal does not show. They
+are texts in the terminal's own colour now, as the text chart's lines are: a column of `│` (`╎` an
+elbow's, `┊` a plateau's or a note's; `|`, `:` and `.` in ASCII), the cursor's with `▼` (`v`) on the
+first row no marker's label takes, all but the cursor and the best marker dimmed (tvision has no
+dim). `text_style::own` gives such a text its cells, whatever the picture drew there and whatever
+the terminal's graphics, so a curve has a gap a cell wide where a rule crosses it; the points the
+pointer marks and its readout show through. In one column the cursor goes before the best marker,
+that before the others, and the crosshair last. ImGui and the browser draw what they did.
+
 *As built, CV8c (2026-12-26).* `tf_editor_draw.cpp` holds `Backend::tf_editor`. It draws the editor
 on three canvases: the zoom strip with the label above it, the editor's canvas (`height:`, 160 px by
 default) inside the right-click menu's area, and an axis line under it. The spectrum's legend, the
