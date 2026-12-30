@@ -36,7 +36,17 @@ public:
 
   /// Register a single built-in function by name.
   static void register_fn(environment_ptr env, const std::string &name, native_fn fn);
+
+  /// Mark the native `env` binds to `name` as taking state paths at `paths` (path_native: bit i
+  /// for argument i, kLastPathArg for the last), binding the marked one in `env`. Nothing when
+  /// `name` isn't bound to a native, or `paths` is 0.
+  static void mark_path_args(environment_ptr env, const std::string &name, std::uint32_t paths);
 };
+
+/// The path `arg` names as written, for a static check of a program (a lint): a string as it is,
+/// and `@a.b` or `(ref seg ...)` whose segments are all strings or integers, joined. Otherwise
+/// (a variable, a call, a computed segment) nothing.
+std::optional<std::string> literal_state_path(const value_t &arg);
 
 /// `app`'s frozen default environment: built at the first call for the app, then frozen, so the
 /// app's groups on any thread share it (docs/STATE_EXEC_THREADED.md 4.2). A group's global env is
