@@ -14713,9 +14713,16 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     e.warning = std::move(warning);
     return e;
   };
+  // §8.4 its on_hover_end:, as a widget's: kept while the pointer is over it, run once it is not.
+  const auto note_hover = [&] {
+    if (main_canvas_got_.over && !main_canvas_w_.on_hover_end.empty())
+      hovered_now[ctx.instance] =
+          HoverEnd{main_canvas_w_.on_hover_end, current_prefix(), current_functions()};
+  };
   if (plan) { // 5.2 its list, its handlers and its pick: are the application's
     const ScopedTo in(*this, plan->scope, plan->functions);
     main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    note_hover();
     // Its pictures' load state is its own: its main_window.status, not the document's (in the
     // shell's tree, so a sandboxed one's reaches its process as the shell's write).
     const auto mirror = [&](const char *leaf, const std::string &v) {
@@ -14728,6 +14735,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     return;
   }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  note_hover();
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
 

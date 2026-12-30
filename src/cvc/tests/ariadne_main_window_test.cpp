@@ -853,6 +853,41 @@ TEST(MainWindowCanvas, ATerminalGetsItAndAMonoTerminalShowsNone) {
   fs::remove_all(dir);
 }
 
+// §8.4 its on_hover_end: runs once the pointer leaves it, onto a window, as a widget's: not while
+// the pointer is over it, and once.
+TEST(MainWindowCanvas, ItsHoverEndRunsWhenThePointerLeaves) {
+  std::string text = kCanvasDoc;
+  const std::string at = "    pick: desk.picked\n";
+  ASSERT_NE(text.find(at), std::string::npos);
+  text.insert(text.find(at), "    on_hover_end: |\n"
+                             "      (state-set \"desk.left\" (str-concat (if (is-null (state-get "
+                             "\"desk.left\")) \"\" (state-get \"desk.left\")) \"x\"))\n");
+  const TempPath dir("ariadne_main_window_canvas_hover_end");
+  const fs::path doc = write_doc(dir, "desk.ari", text);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, false)); // home
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "") << "the pointer is still over it";
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, true)); // onto a window
+  EXPECT_TRUE(pump_until(rt, [&] { return peek(app, "ui.desk.desk.left") == "x"; }))
+      << "its on_hover_end: ran: " << peek(app, "ui.desk.desk.left");
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "x") << "once";
+  fs::remove_all(dir);
+}
+
 // A picture by URI loads through the picture cache and is handed over once it is in.
 TEST(MainWindowRuntime, APictureByUriIsHandedOverOnceLoaded) {
   const TempPath dir("ariadne_main_window_picture");
