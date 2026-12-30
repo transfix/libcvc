@@ -410,7 +410,9 @@ drain, oldest first. Between two drains the runtime keeps the newest 1000 lines;
 prints more loses the oldest, and the drain says how many in a warning. `ari run` and
 `arigl run --terminal` hand each line
 to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
-terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3), labels each line of it, so a newline in what a
+program prints can't start a line that looks like the host's, and sends it where a warning goes: to
+the log
 as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
 the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
 `init:` program's lines go out before the screen starts, to stdout, escaped when that is a
@@ -1248,7 +1250,10 @@ the loader only *captures*. The host wires them:
   Ctrl-Cs within two seconds, so a handler that never quits cannot trap the user. Signals
   sent to the process reach it too (`source: "os"`) when the host collects them —
   `FtxuiBackend::RunOptions` has the hooks, and `ari` wires SIGTERM, SIGHUP, SIGINT,
-  SIGQUIT and SIGUSR1/2 to them.
+  SIGQUIT and SIGUSR1/2 to them. On Windows a console's events are the signals: Ctrl-C and
+  Ctrl-Break are `SIGINT`; closing the console, logging off and shutting down are `SIGTERM`, which
+  leaves the process about 5 s to end. One that comes before the host has taken the last of its
+  kind ends the process, so a hung host can still be stopped.
 
   ```yaml
   on_signal: |

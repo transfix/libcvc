@@ -5358,6 +5358,8 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `2`), a symbol a symbol. A list or dict is a copy: the sender and the receiver do not share it.
   The content type defaults to `text/plain` for a string, `application/octet-stream` for bytes and
   `application/cbor` for any other value, which is how it crosses the state tree's message bus.
+- A message on a channel with a policy also carries `scope`: the scope its sender ran in, which the
+  runtime adds and no program can set. A channel with none keeps the four fields.
 - A content type given for a value that is neither a string nor bytes MUST be `application/cbor`
   or end in `+cbor`; any other is a `ValueError`, and nothing is sent.
 - A closure, a native function, a generator or a host object, at the top or nested in a list or

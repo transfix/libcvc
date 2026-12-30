@@ -6,7 +6,8 @@
 #include <ctime>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/web_document.h>
-#include <cvc/state/state_exec/builtins.h> // escape_controls
+#include <cvc/state/state_exec/stdio_edge.h> // each_stdio_line
+#include <string_view>
 #include <utility>
 
 #ifdef _WIN32
@@ -78,17 +79,21 @@ void LiveWarnings::operator()(const std::string &warning) {
 }
 
 void LiveWarnings::print(const std::string &line) {
-  ++prints_;
-  const std::string shown = cvc::state_exec::escape_controls(line);
-  write_log("print", shown);
-  if (toStderr_) {
-    std::fprintf(stderr, "%s: print: %s\n", runtime_.c_str(), shown.c_str());
-    std::fflush(stderr);
-    return;
-  }
-  heldPrints_.push_back(shown);
-  if (heldPrints_.size() > kHeldPrints)
-    heldPrints_.pop_front();
+  // A label on every line of it, so a newline in a document's text can't start a line that looks
+  // like the host's own (S10).
+  cvc::state_exec::each_stdio_line(line + "\n", [this](std::string_view each) {
+    ++prints_;
+    const std::string shown(each); // escaped: no NUL for %s to stop at
+    write_log("print", shown);
+    if (toStderr_) {
+      std::fprintf(stderr, "%s: print: %s\n", runtime_.c_str(), shown.c_str());
+      std::fflush(stderr);
+      return;
+    }
+    heldPrints_.push_back(shown);
+    if (heldPrints_.size() > kHeldPrints)
+      heldPrints_.pop_front();
+  });
 }
 
 std::string LiveWarnings::notice(double seconds) const {

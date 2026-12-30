@@ -216,6 +216,11 @@ public:
   struct shared;
 
 private:
+  bool queue(stdio_name n, std::string_view bytes, bool escape);
+  bool end(std::optional<std::chrono::milliseconds> limit);
+  void give_up();
+  bool writer_ends(std::chrono::steady_clock::time_point until);
+
   std::shared_ptr<shared> s_;
 };
 
