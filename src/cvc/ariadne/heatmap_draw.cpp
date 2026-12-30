@@ -452,14 +452,14 @@ std::vector<CanvasPrim> terminal_prims(const Backend &b, const Look &lk, const H
     close();
   }
 
-  // The keyboard's cell, inverted: its body (all but a mark) in its text's colour.
+  // The keyboard's cell, inverted: its body (all but a mark) in its text's colour. One with no
+  // value has no colour of its own: its text swaps the terminal's (text_style::inverse, below).
   const bool cursor = cur_r >= 0 && cur_r < L.rows && cur_c >= 0 && cur_c < L.cols;
-  if (cursor) {
+  if (cursor && spec.cells[static_cast<std::size_t>(cur_r) * L.cols + cur_c].has_value) {
     const HeatmapCell &cell = spec.cells[static_cast<std::size_t>(cur_r) * L.cols + cur_c];
     const float x = L.grid_x + static_cast<float>(cur_c) * L.pitch_x, y = L.grid_y + cur_r * row;
     const int body = cell.mark ? cw - 1 : cw;
-    over.rect(x, y, x + static_cast<float>(body) * col, y + row,
-              cell.has_value ? text_on(cell.rgb) : lk.text);
+    over.rect(x, y, x + static_cast<float>(body) * col, y + row, text_on(cell.rgb));
     over.into(out);
   }
 
@@ -482,7 +482,8 @@ std::vector<CanvasPrim> terminal_prims(const Backend &b, const Look &lk, const H
   }
 
   // The cells' texts: a cell's own, or a dot for no value and no text, centred in its body; a mark
-  // after it. The picked cell's body bold and underlined, spaces and all.
+  // after it. The picked cell's body bold and underlined, spaces and all. With no value the text is
+  // in the terminal's own colour, dimmed: a grey of ours may be its ground's nearest at 16 colours.
   const CanvasColor mark = rgb_of(spec.mark_rgb);
   for (int r = 0; r < L.rows; ++r)
     for (int c = 0; c < L.cols; ++c) {
@@ -493,17 +494,19 @@ std::vector<CanvasPrim> terminal_prims(const Backend &b, const Look &lk, const H
       const bool cur = cursor && r == cur_r && c == cur_c;
       const std::string t =
           cell.text.empty() && !cell.has_value ? (lk.unicode ? "\xC2\xB7" : ".") : cell.text;
-      CanvasColor tc = cell.has_value ? text_on(cell.rgb) : lk.muted;
-      if (cur)
-        tc = cell.has_value ? rgb_of(cell.rgb) : CanvasColor{0.0f, 0.0f, 0.0f, 1.0f};
+      CanvasColor tc = cell.has_value ? text_on(cell.rgb) : lk.text;
+      if (cur && cell.has_value)
+        tc = rgb_of(cell.rgb);
+      unsigned style = picked ? text_style::bold | text_style::underline : 0u;
+      if (!cell.has_value)
+        style |= text_style::dim | (cur ? text_style::inverse : 0u);
       const std::string fitted = fit_cells(b, lk, t, body);
-      if (picked) {
-        out.push_back(cell_text(lk, x, y, fitted, tc, text_style::bold | text_style::underline,
-                                static_cast<float>(body) * col));
+      if (picked || (style & text_style::inverse)) {
+        out.push_back(cell_text(lk, x, y, fitted, tc, style, static_cast<float>(body) * col));
       } else if (const std::size_t lead = fitted.find_first_not_of(' ');
                  lead != std::string::npos) {
         const std::string s = fitted.substr(lead, fitted.find_last_not_of(' ') + 1 - lead);
-        out.push_back(cell_text(lk, x + lead * col, y, s, tc, 0u, cells_of(b, lk, s) * col));
+        out.push_back(cell_text(lk, x + lead * col, y, s, tc, style, cells_of(b, lk, s) * col));
       }
       if (cell.mark)
         out.push_back(cell_text(lk, x + static_cast<float>(cw - 1) * col, y,

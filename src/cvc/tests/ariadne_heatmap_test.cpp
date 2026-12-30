@@ -976,6 +976,54 @@ TEST(AriadneHeatmap, FtxuiASmallerPaletteTakesItsNearestColours) {
   }
 }
 
+// A cell with no value has no colour of its own: its text is the terminal's, dimmed, and the
+// keyboard's cell swaps the two across its body, so both show on a light terminal and on a ground
+// that a grey would round to at 16 colours.
+TEST(AriadneHeatmap, FtxuiACellWithNoValueIsInTheTerminalsColours) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  using Palette = FtxuiBackend::Options::Palette;
+  for (const Palette palette : {Palette::Rgb24, Palette::Colors16}) {
+    SCOPED_TRACE(palette == Palette::Colors16 ? "16 colours" : "full colour");
+    FtxuiBackend::Options opts;
+    opts.image_color = FtxuiBackend::Options::ImageColor::Color;
+    opts.palette = palette;
+    opts.hosted = true;
+    Widget h = heatmap("Links", "m", traffic());
+    h.pick = "sel";
+    Widget w = window("W", {h});
+    w.id = "w";
+    Term t(std::move(w), opts);
+    fill_term(t.app);
+    int x = -1, y = -1;
+    const auto dot = [&] { // the last cell's, the only one with no value
+      t.draw();
+      const TermRows rows = t.be.render_window("w", 40, 10);
+      for (std::size_t r = 0; r < rows.size(); ++r)
+        for (std::size_t c = 1; c < rows[r].size(); ++c)
+          if (rows[r][c].ch == "\xC2\xB7") {
+            x = static_cast<int>(c);
+            y = static_cast<int>(r);
+            return std::array<TermCell, 2>{rows[r][c - 1], rows[r][c]};
+          }
+      return std::array<TermCell, 2>{};
+    };
+    std::array<TermCell, 2> at = dot();
+    ASSERT_GE(x, 0);
+    EXPECT_EQ(at[1].fg + "|" + at[1].bg, "|") << "no colour of ours";
+    EXPECT_TRUE(at[1].dim);
+    EXPECT_FALSE(at[1].inverted);
+    t.be.feed_window(t.rt, "w", TermEvent::mouse_event(TermEvent::Mouse::Press, x, y));
+    t.be.feed_window(t.rt, "w", TermEvent::mouse_event(TermEvent::Mouse::Release, x, y));
+    at = dot();
+    EXPECT_EQ(get(t.app, "sel"), "1,1");
+    for (const TermCell &c : at) { // the space before the dot is its body too
+      EXPECT_EQ(c.fg + "|" + c.bg, "|");
+      EXPECT_TRUE(c.inverted);
+    }
+  }
+}
+
 // The picked cell's text is bold and underlined across its body, spaces and all; a cell of one
 // colour is a space on it, not a half-block.
 TEST(AriadneHeatmap, FtxuiThePickedCellIsUnderlined) {

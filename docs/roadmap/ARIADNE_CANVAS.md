@@ -1401,9 +1401,10 @@ is a document px wide, so it grows with the UI scale, where ImGui drew it a scre
 differences from before: ImGui's disabled fade is not applied to the picture; a column label longer
 than its cell is cut at a whole character, where ImGui clipped it mid-glyph; a text sits within a px
 of where ImGui put it, some a px higher (the canvas's baseline is 0.8 em down, the font's ascent a
-little more); the picked outline's outer corners are a shade brighter (its sides overlap there); and
-a terminal's (FTXUI's and tvision's) dim `·` is the muted grey. The golden `heatmap.ari` shows it
-before and after.
+little more); and the picked outline's outer corners are a shade brighter (its sides overlap
+there). The golden `heatmap.ari` shows it before and after. In a terminal a cell with no value is
+in the terminal's own colours, dimmed, and inverted for the keyboard's cell (`text_style::dim` and
+`inverse`), so both show on a light terminal and on one of 16 colours.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
 

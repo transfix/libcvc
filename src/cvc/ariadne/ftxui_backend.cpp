@@ -1098,7 +1098,8 @@ public:
       cell.bold = (t.style & text_style::bold) != 0;
       cell.italic = (t.style & text_style::italic) != 0;
       cell.underlined = t.link || (t.style & text_style::underline) != 0;
-      cell.inverted = false;
+      cell.dim = (t.style & text_style::dim) != 0;
+      cell.inverted = (t.style & text_style::inverse) != 0;
       if (t.style & text_style::code)
         cell.background_color = fx::Color::Palette256::Grey23;
     }
