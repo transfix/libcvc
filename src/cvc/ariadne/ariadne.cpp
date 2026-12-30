@@ -10567,6 +10567,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   slot.source = r.source;
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
   for (const std::string &warning : r.warnings) { // its own parse's, named as the mount's
+    // §5.7 an optional requires: entry this host lacks is no fault: the document said it copes,
+    // and (has? NAME) tells it. Such a note stays in mounts() (ari test --mounted reports it) and
+    // `ari check` names it, but the bell does not get it: a document that lists many (nicotina's
+    // e2ee-* verbs, on a browser page that keeps no keys) would fill it each time it opens.
+    if (is_optional_requirement_warning(warning))
+      continue;
     cvc::notification n;
     n.text = warning;
     n.level = 1;

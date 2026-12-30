@@ -704,6 +704,9 @@ public:
     std::vector<std::string> net_origins;
     std::vector<TestSpec> tests;
     std::map<std::string, InputScript> test_inputs; // its tests: written as input steps (§13)
+    // What its load warned, each also posted to the feed (§5.24), but for the notes that an
+    // optional requires: entry is not on this host (is_optional_requirement_warning): those only
+    // here.
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;
