@@ -269,6 +269,10 @@ private:
   value_t do_assign(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_assign_outer(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_ref(const std::vector<value_t> &args, const environment_ptr &env);
+  // An argument a native takes as a state path (path_native): `@a.b` or `(ref seg ...)` is the
+  // path it names, its segments evaluated and joined and its node not read; anything else is
+  // its value.
+  value_t path_argument(const value_t &arg, const environment_ptr &env);
   // A form that stands for a call: `callee` as `env` binds it, applied to `operands` and then
   // `last` (if given), evaluated in order; the first `segments` values, a state path's, are
   // joined into one path argument. `form` names the form in errors.

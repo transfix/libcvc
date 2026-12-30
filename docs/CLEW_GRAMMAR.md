@@ -377,6 +377,10 @@ nothing inside parentheses changes. Each part of `[ ]` and `{ }` is read the sam
   line, so it doesn't help.
 - **No chains of comparisons.** `a < b < c` is an error, not `(< (< a b) c)`. Write
   `a < b && b < c`, or the variadic call `(< a b c)`.
+- **A chain of `..` is one call.** `a .. b .. c` is `(.. a b c)`, not `(.. (.. a b) c)`: joining
+  is associative, and one call joins once. A group or a parenthesized call stays a call of its
+  own, so `{a .. b} .. c` is `(.. (.. a b) c)`, and the printer groups a `..` operand of `..` on
+  either side.
 - **`=` is not an operator.** `x = 1` is an error, since it would otherwise be the call
   `(x = 1)`. `<-` assigns and `==` compares; `= a b` is still the prefix call.
 - **Blocks.** An infix line has no block, and neither has a `<-` line whose value is one. A block

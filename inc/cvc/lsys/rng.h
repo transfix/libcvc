@@ -76,6 +76,7 @@ enum class stream : std::uint32_t {
   road, // street-network generation (cvc::world::roads) — appended so existing salts never shift
   weather, // the weather model's storm schedule (cvc::world::weather), appended likewise
   theme,   // a world theme's archetype draws (cvc::world::world_theme), appended likewise
+  bricks,  // the arena's level generator (cvc::ariadne::arena, bricks_levels@1), likewise
   _count
 };
 

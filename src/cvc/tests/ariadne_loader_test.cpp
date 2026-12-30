@@ -8388,6 +8388,14 @@ TEST(AriadneChannelLint, InitScriptLinted) {
   EXPECT_NE(r.error.find("'b'"), std::string::npos);
 }
 
+// A channel written @b is the channel b (a path argument, path_native), so the lint reads it.
+TEST(AriadneChannelLint, AnAtPathChannelIsLinted) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("channels:\n  - a\ninit: '(msg-send @b \"x\")'\nwindows: []\n");
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("'b'"), std::string::npos) << r.error;
+}
+
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
 // (string.split (state-get "cam.devices") "\n")). The Layer-2 schema accepts both.
 TEST(AriadneLoader, ComboOptionsMayBeAReactiveExpression) {

@@ -9390,6 +9390,40 @@ TEST(AriadneRuntime, QuitStopsTheChildrenItsProgramsSpawned) {
   EXPECT_TRUE(pump_until(rt, [&] { return live() == 0; })) << "Quit stopped the spawned child";
 }
 
+// A child an action spawns has the action's caps (developer guide §7, "A child's caps"): a loop
+// that never ends, counting in the tree, stops at its own 5000th step, as the action would. It
+// once ran on uncapped, so a document's program left an action's bounds by spawning.
+TEST(AriadneRuntime, AnActionsChildHasTheActionsCaps) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({text("caps")}));
+  rt.render();
+  rt.drain();
+  std::string how = "not run";
+  rt.run_program("(state-set \"kid\" (str (spawn \"(begin (set i 0) (while t (begin (set i (+ i "
+                 "1)) (state-set \\\"i\\\" i))))\" \"kid\")))",
+                 [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return how != "not run"; }));
+  ASSERT_EQ(how, "");
+  const int kid = std::stoi(sval(app, "ui.doc.kid"));
+  se::async_scheduler &sched = app.exec_scheduler();
+  std::string ended_by;
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(kid);
+    if (i && i->exit_error)
+      ended_by = *i->exit_error;
+    return !i || se::is_finished(i->status); // reaped once it ends
+  })) << "the child ran on: it had no caps";
+  if (!ended_by.empty()) // the step cap, or on a slow machine the 0.1 s one
+    EXPECT_TRUE(ended_by == "max_steps_exceeded" || ended_by == "time_limit_exceeded") << ended_by;
+  const std::string counted = sval(app, "ui.doc.i");
+  ASSERT_FALSE(counted.empty());
+  EXPECT_LT(std::stoi(counted), 5000) << "each round takes several steps";
+}
+
 // §5.25 Quit in an isolated document (S1b): the application's actions run in the document's
 // group, so Quit kills them there (quit_app, on current_sched()), not on group 0, and the sweep
 // reaps them.
@@ -15544,10 +15578,11 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
 }
 
 // The exec console (components/dev/exec_console.ari; §7.3, SDK-9): each entry runs as a process
-// named "console N" and comes back as its value, its exception or a parse error; a long one is in
-// the process table (with the document's own on_tick, named since SDK-9), where it has a share of
-// the scheduler's time (its cpu), a click on the cpu header twice puts it first, and Kill ends it
-// and the console says so. Pause and resume act on the selected row.
+// named "console N", which on_tick starts (so it has on_tick's bounds, not the Run action's), and
+// comes back as its value, its exception or a parse error; a long one runs past an action's 5000
+// steps and is in the process table (with the document's own on_tick, named since SDK-9), where
+// it has a share of the scheduler's time (its cpu), a click on the cpu header twice puts it first,
+// and Kill ends it and the console says so. Pause and resume act on the selected row.
 TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   namespace se = cvc::state_exec;
   namespace fs = std::filesystem;
@@ -15595,8 +15630,10 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   const auto logged = [&](const std::string &text) {
     return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
   };
-  // A value, printed.
-  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  // A value, printed. The run gives the entry's number; on_tick starts it.
+  ASSERT_EQ(run_to_end(rt, "(state-set \"first\" (str (exec-console-run \"con\" \"(+ 1 2)\")))"),
+            "");
+  EXPECT_EQ(sval(app, "ui.doc.first"), "1");
   EXPECT_TRUE(logged("[1] = 3")) << log();
   EXPECT_NE(log().find("[1] > (+ 1 2)"), std::string::npos) << log();
   // A string comes back printed, a comment at the end of an entry ends there, and the entry runs
@@ -15656,6 +15693,13 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   // Pause and resume the selected row; then Kill it.
   cvc::state::instance(app)("ui.doc.con.proc").value(pid);
   se::async_scheduler &sched = app.exec_scheduler();
+  // on_tick spawned it, so it has on_tick's bounds, with no total: it runs on past the 5000 steps
+  // an action's child would be killed at (a spawned child has its parent's caps).
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
+    return i && i->step_count > 20000;
+  }));
+  EXPECT_FALSE(se::is_finished(sched.get_process_info(std::stoi(pid))->status));
   ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
   EXPECT_TRUE(pump_until(rt, [&] {
     const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
@@ -20989,7 +21033,10 @@ TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
   EXPECT_FALSE(art.idle()) << "idle() missed the child's message in the document group's ingress";
   EXPECT_TRUE(frames_until([&] { s3d_frame(app, art); },
                            [&] { return found_value(app, "docs.sa8.got") == "x"; }));
-  // A child that never ends on its own: between frames it is runnable in its spawn group.
+  // A child that never ends on its own: between frames it is runnable in its spawn group. It has
+  // its action's caps (STATE_EXEC_DEVELOPER_GUIDE.md section 7), so the actions here have none.
+  cvc::state::instance(app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string("0"));
   art.run_program("(spawn-isolated \"(begin (set i 0) (while t (set i (+ i 1))))\")",
                   [](const std::string &) {});
   for (int f = 0; f < 2; ++f)

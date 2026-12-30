@@ -36,6 +36,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/builtins.h>     // literal_state_path: a channel written @chan
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
@@ -7761,6 +7762,23 @@ std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                      " — it cannot be granted (write https://host[:port])");
         }
       }
+      // ARIADNE_STDIO.md 5.10 {name: proc.run, programs: [...]}: the programs, or the host's lines
+      // as written, it asks to run.
+      if (const YAML::Node pg = e["programs"]) {
+        if (req.name != "proc.run")
+          ctx.warn("ari: " + where + "requires: '" + req.name +
+                   "' takes no programs: (only proc.run does) — they are ignored");
+        else if (pg.IsScalar())
+          req.programs.push_back(pg.Scalar());
+        else if (pg.IsSequence())
+          for (const YAML::Node &x : pg)
+            if (x.IsScalar())
+              req.programs.push_back(x.Scalar());
+        for (const std::string &x : req.programs)
+          if (proc_entry(x).empty())
+            ctx.warn("ari: " + where +
+                     "requires: proc.run: an empty program — it cannot be granted");
+      }
     }
     if (req.name.empty()) {
       ctx.warn("ari: " + where + "requires: entry with no name — ignored");
@@ -7831,8 +7849,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
         if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
              head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
-          if (const auto *s = std::get_if<std::string>(&lst[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
+            out.push_back(std::move(*s)); // "chan" or @chan
       }
     }
     stack.push_back({&lst, 0});
