@@ -1861,6 +1861,115 @@ TEST(AriadneFtxui, LongTooltipWrapsToTheTerminal) {
         << t.screen;
   }
 }
+// §10.2 a tooltip with options, in a terminal: its size in cells (8 x 16 px a cell), its colours
+// in place of the inverse video, a frame in its border colour, padding in whole cells; and with no
+// options, as before (inverse, a cell of margin).
+namespace {
+std::string row_text(const TermRows &rows, std::size_t y); // below
+} // namespace
+
+TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
+  REQUIRE_FTXUI();
+  std::string tip = "Starts here.";
+  for (int i = 0; i < 2; ++i) // about 8 rows at 18 columns: within half the screen's 24
+    tip += " The quick brown fox jumps over the lazy dog.";
+  tip += " Finished.";
+  Widget c = checkbox("Long", "long");
+  c.tooltip = tip;
+  TooltipOptions &o = c.tooltip_spec.look;
+  o.max_width.value = 24.0f * 8.0f; // 24 cells
+  // Yellow on blue, in a red frame.
+  o.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+  o.color = ItemColor{true, {1.0f, 1.0f, 0.0f}};
+  o.border = ItemColor{true, {1.0f, 0.0f, 0.0f}};
+  o.pad_x = 16.0f; // 2 cells
+  o.pad_y = 0.0f;
+  FtxuiBackend::Options opts;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  Term t(group({window("Edge", {c})}), opts);
+  t.key("Tab");
+  t.draw();
+  ASSERT_TRUE(t.be.tooltip_styled());
+  EXPECT_TRUE(t.shows("Starts here.")) << t.screen;
+  EXPECT_TRUE(t.shows("Finished.")) << "all of it shows\n" << t.screen;
+  const TermRows rows = t.be.render_tooltip(80, 12);
+  ASSERT_GE(rows.size(), 3u);
+  for (const std::vector<TermCell> &r : rows)
+    EXPECT_EQ(r.size(), rows[0].size());
+  EXPECT_LE(rows[0].size(), 24u) << "max_width: 24 cells";
+  EXPECT_EQ(rows[0][0].ch, "\xe2\x94\x8c") << "a frame: border: is a colour"; // ┌
+  EXPECT_NE(rows[0][0].fg.find("38;2;255;0;0"), std::string::npos) << rows[0][0].fg;
+  // The first row of text: the frame, two cells of padding, then the text.
+  const std::string first = row_text(rows, 1);
+  EXPECT_EQ(rows[1][3].ch, "S") << first;
+  EXPECT_EQ(rows[1][2].ch, " ") << first;
+  EXPECT_FALSE(rows[1][3].inverted) << "its colours, not the inverse";
+  EXPECT_NE(rows[1][3].fg.find("38;2;255;255;0"), std::string::npos) << rows[1][3].fg;
+  EXPECT_NE(rows[1][3].bg.find("48;2;0;0;255"), std::string::npos) << rows[1][3].bg;
+  bool ends = false;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    ends = ends || row_text(rows, y).find("Finished.") != std::string::npos;
+  EXPECT_TRUE(ends) << "wrapped inside the frame";
+
+  // No options: as before.
+  Widget plain = checkbox("Plain", "plain");
+  plain.tooltip = "short words";
+  Term p(group({window("Edge", {plain})}), opts);
+  p.key("Tab");
+  p.draw();
+  EXPECT_FALSE(p.be.tooltip_styled());
+  const TermRows one = p.be.render_tooltip(80, 12);
+  ASSERT_EQ(one.size(), 1u);
+  EXPECT_EQ(row_text(one, 0), " short words ");
+  EXPECT_TRUE(one[0][1].inverted);
+}
+
+// §10.2 a tooltip's picture, in a terminal: half blocks above the text, no larger than its own
+// pixels (8 x 16 px a cell), on at most half the tooltip's rows; with no text, the picture alone.
+TEST(AriadneFtxui, AStyledTooltipsPictureIsHalfBlocksAboveTheText) {
+  REQUIRE_FTXUI();
+  // 32 x 32 px, red over blue: 4 cells wide at most, 2 rows at the 8 x 16 cell.
+  std::vector<unsigned char> px(32 * 32 * 3, 0);
+  for (int y = 0; y < 32; ++y)
+    for (int x = 0; x < 32; ++x)
+      px[static_cast<std::size_t>((y * 32 + x) * 3 + (y < 16 ? 0 : 2))] = 255;
+  cvc::image img(32, 32, cvc::image::pixel_format::RGB, cvc::image::data_type::u8, px.data());
+  FtxuiBackend::Options opts;
+  opts.image_color = FtxuiBackend::Options::ImageColor::Color;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  Widget c = checkbox("Pic", "pic");
+  c.tooltip = "A caption.";
+  c.tooltip_spec.image_src = "photo";
+  Term t(group({window("Edge", {c})}), opts);
+  t.be.set_image("photo", img);
+  t.key("Tab");
+  t.draw();
+  ASSERT_TRUE(t.be.tooltip_styled());
+  const TermRows rows = t.be.render_tooltip(80, 12);
+  ASSERT_GE(rows.size(), 2u);
+  const std::string top = row_text(rows, 0);
+  EXPECT_NE(top.find("\xe2\x96\x80"), std::string::npos) << "half blocks first: " << top; // ▀
+  EXPECT_EQ(row_text(rows, rows.size() - 1).find("A caption."), 1u)
+      << "the text below it, a cell of padding";
+  int blocks = 0;
+  for (const TermCell &cell : rows[0])
+    blocks += cell.ch == "\xe2\x96\x80" ? 1 : 0;
+  EXPECT_LE(blocks, 4) << "never larger than its own pixels";
+  EXPECT_GE(blocks, 1);
+  EXPECT_LE(static_cast<int>(rows.size()), 3) << "two rows of picture at most, then the text";
+
+  // With no text: the picture alone.
+  Widget bare = checkbox("Bare", "bare");
+  bare.tooltip_spec.image_src = "photo";
+  Term b(group({window("Edge", {bare})}), opts);
+  b.be.set_image("photo", img);
+  b.key("Tab");
+  b.draw();
+  ASSERT_TRUE(b.be.tooltip_styled());
+  const TermRows alone = b.be.render_tooltip(80, 12);
+  ASSERT_FALSE(alone.empty());
+  EXPECT_NE(row_text(alone, 0).find("\xe2\x96\x80"), std::string::npos) << row_text(alone, 0);
+}
 
 // §5.19 a group with on_click is one item: a click on its text is the group's, a click on its
 // button the button's; Tab reaches the group before its button, Enter fires it, and focus marks it
@@ -5172,6 +5281,61 @@ TEST(AriadneTvision, RichTextConformance) {
   EXPECT_EQ(take(1), "/user/ada");
   EXPECT_EQ(take(1), "/tag/mill");
   EXPECT_EQ(take(1), "retry");
+}
+
+// docs/roadmap/ARIADNE_THEMES.md 5.4: a tooltip under `terminal: theme` is `text` on `raised`, and
+// one whose options (§10.2) set one colour keeps the theme's other, so its text is never on a
+// background the terminal picks. Under `own` it is as before: inverse, or its colours alone.
+TEST(AriadneFtxui, ATooltipTakesTheThemesColours) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options opts;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  UiLook look = resolve_ui_look(default_ui_theme(), UiMode::dark, {}, {});
+  const auto rgb = [&](UiRole r) {
+    const UiColor c = look.role(r);
+    return "2;" + std::to_string(c.r) + ";" + std::to_string(c.g) + ";" + std::to_string(c.b);
+  };
+  // The cell of the tooltip's first letter: a cell of padding before it.
+  const auto letter = [&](bool theme, const TooltipOptions *o) {
+    Widget c = checkbox("Tip", "tip");
+    c.tooltip = "Words";
+    if (o)
+      c.tooltip_spec.look = *o;
+    Term t(group({window("Edge", {c})}), opts);
+    look.terminal_theme = theme;
+    t.be.apply_ui_look(look);
+    t.key("Tab");
+    t.draw();
+    const TermRows rows = t.be.render_tooltip(80, 12);
+    if (rows.empty() || rows[0].size() < 2)
+      return TermCell{};
+    return rows[0][1];
+  };
+  TooltipOptions yellow, blue;
+  yellow.color = ItemColor{true, {1.0f, 1.0f, 0.0f}};
+  blue.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+
+  TermCell c = letter(true, nullptr);
+  EXPECT_EQ(c.ch, "W");
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;" + rgb(UiRole::text)), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;" + rgb(UiRole::raised)), std::string::npos) << c.bg;
+  c = letter(true, &yellow);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;2;255;255;0"), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;" + rgb(UiRole::raised)), std::string::npos) << c.bg;
+  c = letter(true, &blue);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;" + rgb(UiRole::text)), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;2;0;0;255"), std::string::npos) << c.bg;
+
+  c = letter(false, nullptr);
+  EXPECT_EQ(c.ch, "W");
+  EXPECT_TRUE(c.inverted);
+  c = letter(false, &yellow);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;2;255;255;0"), std::string::npos) << c.fg;
+  EXPECT_EQ(c.bg.find("48;2;"), std::string::npos) << "the terminal's own: " << c.bg;
 }
 
 // docs/roadmap/ARIADNE_THEMES.md TH4 (5.4): the appearance gallery as a terminal draws it, colours
