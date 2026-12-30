@@ -27,6 +27,15 @@
  * - **Shutdown** with the reader blocked in a read: a wake pipe ends its poll on POSIX, and
  *   CancelSynchronousIo its ReadFile on Windows; a reader that still doesn't return is detached,
  *   holding only its own shared state.
+ * - **A bounded end.** shutdown() waits for the consumer however long it takes; finish(limit) at
+ *   most that long (a document's host: 2 s), then counts what is left as lost. A writer still
+ *   blocked in its write is cancelled (Windows) or detached: it writes nothing more, calls
+ *   nothing, and holds only its own shared state, so it may outlive the edge and the host.
+ * - **Whose text it is** (IO-3a: S3, S10). A host that runs more than one document's programs
+ *   lets the outermost one's bytes pass and labels the rest: each message split at its newlines,
+ *   each line escaped, capped and labelled (label_stdio_lines), so no program can write a line
+ *   that carries another's label or none. `raw` never covers them (write_escaped). stdio_scope
+ *   says who sent a message, and stdio_edge_sink applies the rule.
  *
  * WASI and Emscripten builds have no threads here: the reader gives an empty input, and writes go
  * straight to the descriptor (as IO-9a's process.cpp stubs what can't run there).
@@ -34,9 +43,11 @@
 #ifndef CVC_STATE_EXEC_STDIO_EDGE_H
 #define CVC_STATE_EXEC_STDIO_EDGE_H
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/stdio_binding.h>
+#include <cvc/state/state_exec/types.h>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -48,6 +59,7 @@
 namespace cvc::state_exec {
 
 class scheduler;
+class scheduler_base;
 class stdio_pump;
 
 /// Splits what a reader reads into stdin messages. It faces untrusted input (S9, fuzz_stdio_edge).
@@ -95,6 +107,27 @@ public:
 private:
   std::string carry_;
 };
+
+/// The longest line label_stdio_lines writes, its label and newline aside (S5).
+inline constexpr std::size_t kStdioLineBytes = 4096;
+
+/// The lines a host that labels a program's output writes for one message of it (S10): `text`
+/// split at each '\n' (a CR before one goes with it), and `line` called with each, which holds
+/// no newline. The message's last line comes whether or not it ends in a newline, so nothing a
+/// later message brings can join it; an empty text has no line. Each is escaped as a terminal's
+/// (escape_controls), with every CR and every character a log reader may take for a line's end
+/// or a change of direction (U+2028, U+2029, the bidi controls) escaped too, and is cut at `max`
+/// bytes, between characters, the rest following as the next line.
+void each_stdio_line(std::string_view text, const std::function<void(std::string_view line)> &line,
+                     std::size_t max = kStdioLineBytes);
+
+/// each_stdio_line's lines, each as "[<label>] <line>\n". `label` is stdio_label's.
+std::string label_stdio_lines(std::string_view label, std::string_view text,
+                              std::size_t max = kStdioLineBytes);
+
+/// A label from text a document may have chosen (a mount's name): escaped as a line is, its ']'
+/// too, and cut at `max` bytes with "..." after.
+std::string stdio_label(std::string_view text, std::size_t max = 64);
 
 struct stdio_edge_options {
   int in_fd = 0;
@@ -155,6 +188,9 @@ public:
   std::size_t room(stdio_name n) const;
   /// Queue `bytes` for stdout or stderr. False when that output has gone (dropped and counted).
   bool write(stdio_name n, std::string_view bytes);
+  /// write, for text that isn't the outermost document's: toward a terminal it is escaped even
+  /// with `raw` (S3).
+  bool write_escaped(stdio_name n, std::string_view bytes);
   /// The output's consumer has left (EPIPE or its Windows errors).
   bool gone(stdio_name n) const;
   /// Bytes queued for `n` and not yet written.
@@ -168,11 +204,81 @@ public:
 
   /// Flush, then stop both threads (the reader even when it is blocked in a read). Once.
   void shutdown();
+  /// shutdown() that waits for the consumer at most `limit`, then stops both threads whatever
+  /// they are doing. True when all of the output was written, or its consumer had left; else what
+  /// was still queued, or in the write that was given up, is counted in lost_bytes (the end of
+  /// that write may still arrive). Once: a later finish or shutdown does nothing. set_wake's
+  /// callback is never called again once this returns.
+  bool finish(std::chrono::milliseconds limit);
+  /// Whether finish left the writer in a write it couldn't end (tests).
+  bool writer_detached() const;
 
   struct shared;
 
 private:
   std::shared_ptr<shared> s_;
+};
+
+/// Where a stdio_driver's stdout and stderr go: an edge (stdio_edge_sink), or a host's log. Called
+/// on the scheduler's thread.
+struct stdio_sink {
+  /// The bytes `n` takes now. 0 leaves what is queued on its channel, whose policy then parks its
+  /// senders or drops. Unset: any amount.
+  std::function<std::size_t(stdio_name)> room;
+  /// Whether `n`'s consumer has left: the driver then closes the channel `gone`. Unset: never.
+  std::function<bool(stdio_name)> gone;
+  /// Take one message (stdio_payload, stdio_scope).
+  std::function<void(stdio_name, const value_t &)> write;
+};
+
+/// How stdio_edge_sink tells the outermost document's output from the rest.
+struct stdio_edge_sink_options {
+  /// The outermost document's scope. A message its programs sent (stdio_scope is exactly this)
+  /// goes to the edge as it is; any other, and one with no scope, as label_stdio_lines writes it,
+  /// escaped toward a pipe or a file too. Unset: every message is the one program's own (cvc
+  /// exec).
+  std::optional<std::string> own_scope;
+  /// The keys are a mounted document's: none of its messages is the outermost document's,
+  /// whatever scope one says it is from.
+  bool mounted = false;
+  /// The label of a message from `scope` ("" for one with none), before stdio_label. Unset: the
+  /// scope, or "?" for none.
+  std::function<std::string(const std::string &scope)> label;
+};
+
+/// A sink that writes to `edge`, which outlives it.
+stdio_sink stdio_edge_sink(stdio_edge &edge, stdio_edge_sink_options options = {});
+
+/// The scheduler-thread half of a host's loop: moves what waits between a pump's keys and a host's
+/// ends, on either scheduler. run_with_stdio is a loop around one; a host with a frame loop of
+/// its own (Ariadne) calls pass() from it.
+class stdio_driver {
+public:
+  /// `in` is the edge stdin is read from: null for a pump with no stdin (stdio_pump's empty
+  /// `in` key). All of them outlive the driver.
+  stdio_driver(scheduler_base &sched, stdio_pump &pump, stdio_sink out, stdio_edge *in = nullptr);
+
+  /// Move what can move now, both ways; true when anything did. The reader starts at a program's
+  /// first use of stdin, and stops when a program closes it.
+  bool pass();
+  /// pass()'s part for stdout or stderr alone.
+  bool drain(stdio_name n);
+  /// Whether stdout or stderr still holds something its sink could take: its consumer hasn't left.
+  bool output_waits() const;
+  /// Whether stdin has ended: its input was all fed and it is closed, or a program closed it, or
+  /// there is none.
+  bool stdin_closed() const noexcept { return in_closed_; }
+
+private:
+  bool close_gone(stdio_name n, int i);
+
+  scheduler_base &sched_;
+  stdio_pump &pump_;
+  stdio_sink out_;
+  stdio_edge *in_;
+  std::deque<value_t> held_; // read, not yet fed
+  bool in_closed_ = false;
+  bool out_closed_[2] = {false, false};
 };
 
 /// What run_with_stdio did (tests and a host's diagnostics).

@@ -33,10 +33,12 @@
 #include <cvc/volume/volume_filter_intrinsics.h> // volume.filter for the document's lanes
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2548,6 +2550,50 @@ TEST(AriadneLivePrints, LiveWarningsLogsHoldsAndCountsThem) {
   EXPECT_NE(err.find("ari: print: " + std::to_string(LiveWarnings::kHeldPrints + 2) + "\n"),
             std::string::npos);
   EXPECT_NE(err.find("the first 3 not kept"), std::string::npos) << err;
+}
+
+// S10: a document's text can't start a line of its own beside the host's: every line of a print
+// carries the label, in the log and in the summary.
+TEST(AriadneLivePrints, ANewlineInAPrintCantForgeALabel) {
+  const fs::path log = test_dir("live_print_forged") / "run.log";
+  std::string err;
+  {
+    LiveWarnings live("ari", log.string(), /*stderr_when_not_a_terminal=*/false);
+    ASSERT_EQ(live.error(), "");
+    live.print("x\nari: warning: forged\r\n2026-01-01 00:00:00 ari: warning: too\xe2\x80\xa8!");
+    live.print("");
+    EXPECT_EQ(live.prints(), 4u);
+    testing::internal::CaptureStderr();
+    live.summarize({});
+    err = testing::internal::GetCapturedStderr();
+  }
+  const auto each = [](std::istream &in, const std::function<void(const std::string &)> &f) {
+    std::size_t n = 0;
+    for (std::string line; std::getline(in, line); ++n) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      f(line);
+    }
+    return n;
+  };
+  std::ifstream in(log);
+  const std::size_t date = std::string("2026-01-01 00:00:00").size();
+  EXPECT_EQ(each(in,
+                 [&](const std::string &line) {
+                   EXPECT_EQ(line.compare(date, 13, " ari: print: "), 0) << line;
+                 }),
+            4u);
+  std::istringstream summary(err);
+  std::size_t labelled = 0;
+  EXPECT_EQ(each(summary,
+                 [&](const std::string &line) {
+                   if (line.rfind("ari: print: ", 0) == 0)
+                     ++labelled;
+                   EXPECT_NE(line.rfind("ari: warning: ", 0), 0u) << line;
+                 }),
+            5u)
+      << err; // and the line that counts them
+  EXPECT_EQ(labelled, 4u) << err;
 }
 
 // ── §7.6 a module's own requires: ───────────────────────────────────────────────────────────────

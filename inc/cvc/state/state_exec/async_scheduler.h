@@ -637,6 +637,7 @@ public:
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   const channel_end *channel_closed(const std::string &key) const override;
+  bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
   /// THREAD-SAFE ingress: post a message from ANY thread (e.g. an app.computePool()

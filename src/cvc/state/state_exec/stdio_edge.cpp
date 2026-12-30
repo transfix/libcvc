@@ -147,6 +147,17 @@ std::string terminal_escaper::finish() {
   return escape_controls(rest);
 }
 
+void each_stdio_line(std::string_view text, const std::function<void(std::string_view line)> &line,
+                     std::size_t) {
+  line(escape_controls(text));
+}
+
+std::string label_stdio_lines(std::string_view label, std::string_view text, std::size_t) {
+  return "[" + std::string(label) + "] " + escape_controls(text);
+}
+
+std::string stdio_label(std::string_view text, std::size_t) { return std::string(text); }
+
 // ---------------------------------------------------------------------------
 // The OS half
 // ---------------------------------------------------------------------------
@@ -656,6 +667,15 @@ bool stdio_edge::write(stdio_name n, std::string_view bytes) {
 #endif
 }
 
+bool stdio_edge::write_escaped(stdio_name n, std::string_view bytes) { return write(n, bytes); }
+
+bool stdio_edge::finish(std::chrono::milliseconds) {
+  shutdown();
+  return true;
+}
+
+bool stdio_edge::writer_detached() const { return false; }
+
 bool stdio_edge::gone(stdio_name n) const {
   if (n == stdio_name::in)
     return false;
@@ -875,6 +895,33 @@ struct stdio_loop {
   }
 };
 } // namespace
+
+stdio_sink stdio_edge_sink(stdio_edge &edge, stdio_edge_sink_options) {
+  return {[&edge](stdio_name n) { return edge.room(n); },
+          [&edge](stdio_name n) { return edge.gone(n); },
+          [&edge](stdio_name n, const value_t &m) { edge.write(n, stdio_payload(m)); }};
+}
+
+stdio_driver::stdio_driver(scheduler_base &sched, stdio_pump &pump, stdio_sink out, stdio_edge *in)
+    : sched_(sched), pump_(pump), out_(std::move(out)), in_(in) {}
+
+bool stdio_driver::pass() {
+  const bool out = drain(stdio_name::out);
+  return drain(stdio_name::err) || out;
+}
+
+bool stdio_driver::drain(stdio_name n) {
+  const std::vector<value_t> msgs = pump_.drain(n, kStdioCapacityBytes);
+  for (const value_t &m : msgs)
+    out_.write(n, m);
+  return !msgs.empty();
+}
+
+bool stdio_driver::output_waits() const {
+  return pump_.pending(stdio_name::out) || pump_.pending(stdio_name::err);
+}
+
+bool stdio_driver::close_gone(stdio_name, int) { return false; }
 
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
                              stdio_run_stats *stats) {

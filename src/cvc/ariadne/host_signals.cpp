@@ -22,6 +22,8 @@ signal_route::~signal_route() = default;
 
 int signal_number(const std::string &) { return 0; }
 
+void ignore_sigpipe() {}
+
 } // namespace ariadne
 } // namespace cvc
 
@@ -180,6 +182,8 @@ int signal_number(const std::string &name) {
 #endif
   return 0;
 }
+
+void ignore_sigpipe() {}
 
 } // namespace ariadne
 } // namespace cvc

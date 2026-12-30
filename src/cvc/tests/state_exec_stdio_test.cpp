@@ -1141,6 +1141,58 @@ TYPED_TEST(StdioPump, ReleaseKeepsAKeyAProcessWaitsOn) {
   EXPECT_TRUE(is_finished(this->status(pid)));
 }
 
+// 5.3 item 4: who sent a message, which the runtime writes and no program can.
+TYPED_TEST(StdioPump, EachMessageCarriesItsSendersScope) {
+  stdio_pump pump(this->sched, {kIn, kOut, kErr});
+  this->start(R"S((begin (print 1) (eprint 2) (msg-send "stdout" "three")
+                         (msg-send "stdout" (dict "scope" "other" "payload" "four"))))S",
+              pump.binding());
+  this->run();
+  std::vector<value_t> out = pump.drain(stdio_name::out, kStdioCapacityBytes);
+  const std::vector<value_t> err = pump.drain(stdio_name::err, kStdioCapacityBytes);
+  ASSERT_EQ(out.size(), 3u);
+  ASSERT_EQ(err.size(), 1u);
+  out.push_back(err[0]);
+  for (const value_t &m : out)
+    EXPECT_EQ(stdio_scope(m), std::optional<std::string>("doc")) << to_string(m);
+  EXPECT_FALSE(stdio_scope(stdin_envelope(kIn, value_t(std::string("x")))));
+  EXPECT_FALSE(stdio_scope(value_t(std::string("x"))));
+}
+
+TYPED_TEST(StdioPump, AParkedPrintCarriesItsScopeToo) {
+  stdio_pump pump(this->sched, {kIn, kOut, kErr});
+  const int pid = this->start("(begin (msg-send \"stdout\" \"" + std::string(65536, 'x') +
+                                  "\") (print 1) (msg-send \"stdout\" \"2\"))",
+                              pump.binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting);
+  std::size_t taken = 0;
+  for (int i = 0; i < 10 && taken < 3; ++i) {
+    for (const value_t &m : pump.drain(stdio_name::out, 1)) {
+      EXPECT_EQ(stdio_scope(m), std::optional<std::string>("doc"));
+      ++taken;
+    }
+    this->run();
+  }
+  EXPECT_EQ(taken, 3u);
+}
+
+TYPED_TEST(StdioPump, AHostWithNoStdinGivesANullOne) {
+  stdio_pump pump(this->sched, {"", kOut, kErr});
+  EXPECT_EQ(pump.binding()->in.k, stdio_slot::kind::null);
+  const int pid = this->start("(list (read-line) (msg-recv \"stdin\"))", pump.binding());
+  this->run();
+  ASSERT_TRUE(is_finished(this->status(pid))) << "read-line waits for a host that gives nothing";
+  const std::optional<value_t> r = this->sched.get_result(pid);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(to_string(*r), "(nil nil)");
+  EXPECT_FALSE(pump.stdin_used());
+  std::deque<value_t> held{value_t(std::string("x"))};
+  EXPECT_EQ(pump.feed(held), 0u);
+  EXPECT_TRUE(held.empty()) << "nobody reads it";
+  EXPECT_FALSE(pump.end_stdin());
+}
+
 TEST(StdioPayload, IsTheEnvelopesPayloadOrTheValuesText) {
   EXPECT_EQ(stdio_payload(value_t(std::string("x\n"))), "x\n");
   EXPECT_EQ(stdio_payload(line_msg("k", "y")), "y");

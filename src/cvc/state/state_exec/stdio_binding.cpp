@@ -59,6 +59,8 @@ std::string stdio_payload(const value_t &msg) {
   return to_string(*v);
 }
 
+std::optional<std::string> stdio_scope(const value_t &) { return std::nullopt; }
+
 value_t stdin_envelope(const std::string &key, value_t payload) {
   const bool binary = std::holds_alternative<bytes_value>(payload.v);
   return make_dict(

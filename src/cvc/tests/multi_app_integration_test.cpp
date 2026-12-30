@@ -960,7 +960,8 @@ TEST(MultiAppIntegration, SignalsGoToTheRoutedAppOnly) {
   EXPECT_EQ(handler_of(SIGUSR1), usr1_before) << "SIGUSR1's handler did not come back";
   EXPECT_EQ(cvc::ariadne::signal_number("SIGTERM"), SIGTERM);
 #else
-  EXPECT_EQ(cvc::ariadne::signal_number("SIGTERM"), 0); // nothing is trapped on Windows
+  EXPECT_EQ(cvc::ariadne::signal_number("SIGTERM"), SIGTERM); // a console's close (IO-3a)
+  EXPECT_EQ(cvc::ariadne::signal_number("SIGUSR1"), 0);
 #endif
 }
 
