@@ -2769,7 +2769,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
           // Behind another window, or on a hidden page, no key's release comes here and no
           // gamepad is the document's: all let go (ARIADNE_SHELL_SH20.md F6).
           window_focused = e.kind == K::FocusGained;
-          if (!window_focused)
+          if (window_focused)
+            rt.app_runtime().runtime().post_focus_gained();
+          else
             rt.app_runtime().runtime().post_focus_lost();
           continue;
         }

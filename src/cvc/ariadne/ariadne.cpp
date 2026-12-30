@@ -3337,6 +3337,7 @@ struct Runtime::Impl {
   using PadTexts = std::array<std::string, Runtime::kPadSlots>;
   PadTexts pads_held_;
   std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
   // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
   void write_pads();
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
@@ -20016,6 +20017,8 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -20072,7 +20075,10 @@ void Runtime::post_focus_lost() {
   // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
   // application's the button went down over. A browser page hears nothing of a button let go over
   // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 

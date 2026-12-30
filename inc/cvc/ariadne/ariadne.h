@@ -312,6 +312,11 @@ public:
   // the gamepads' leaves are (post_pad: until the host posts readings again). Host thread, outside
   // a pump.
   void post_focus_lost();
+  // It has the focus again: a gamepad's button counts as the user's input (post_pad_press). A key
+  // down that is not the UI's says so too, for a host that reports only the loss; a gamepad does
+  // not, whatever window has the focus. A window has it until post_focus_lost(). Host thread,
+  // outside a pump.
+  void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each

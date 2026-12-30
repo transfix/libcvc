@@ -1867,6 +1867,9 @@ hand and recorded. Tests:
 - *An unfocused window reads no gamepad at all:* arigl hands `set_gamepad` none, so the walking
   user's stick stops too. SDL drops a gamepad's new presses in the background but keeps one already
   held as it was, which left a held stick walking behind another window.
+- *A gamepad's button is the user's input to SH20's focus rule* (F2), as a key and a press are, while
+  the host's window has the focus: `Runtime::post_pad_press` counts it, and `post_focus_gained`, new,
+  says the window has the focus again.
 - *Tests beyond the list:* `cvcgl_ariadne_gamepad` (SDL's virtual gamepad through `SdlGamepad` and
   `AriRuntime` to the leaves) and `arigl_web_gamepad.mjs` (test 5's browser half, with the page's
   `navigator.getGamepads` answered by the test).

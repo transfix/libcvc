@@ -324,7 +324,9 @@ int main(int argc, char **argv) {
     for (const cvc::gl::InputEvent &e : sdl.poll()) {
       if (e.kind == cvc::gl::InputEvent::Kind::FocusLost)
         rt.post_focus_lost(); // a key let go in another window sends no release here
-      else if (e.kind != cvc::gl::InputEvent::Kind::FocusGained)
+      else if (e.kind == cvc::gl::InputEvent::Kind::FocusGained)
+        rt.post_focus_gained();
+      else
         rt.post_input(to_ari(e));
     }
     rt.drain(); // run queued Ariadne action events (incl. program on:) on the host thread
