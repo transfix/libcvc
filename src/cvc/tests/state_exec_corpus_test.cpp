@@ -424,6 +424,19 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(+ a -)", "(+ a -)"},
       {"(+ = b)", "(+ = b)"},
       {"(f (+ <- b))", "f (+ <- b)"},
+      // `..` (Joe, 2026-12-25): the reader makes one call of a chain, so a `..` operand on either
+      // side of one is grouped.
+      {"(.. a b)", "a .. b"},
+      {"(.. a b c)", "a .. b .. c"},
+      {"(.. (.. a b) c)", "{a .. b} .. c"},
+      {"(.. a (.. b c))", "a .. {b .. c}"},
+      {"(== (.. a b) c)", "a .. b == c"},
+      {"(.. (+ x 1) s)", "x + 1 .. s"},
+      {"(.. (== a b) c)", "{a == b} .. c"},
+      {"(.. a (| b c))", "a .. b | c"},
+      {"(<- title (.. name \" (\" kind \")\"))", "title <- name .. \" (\" .. kind .. \")\""},
+      {"(print (.. a b))", "print a .. b"},
+      {"(.. a)", ".. a"},
   };
   for (const auto &[src, want] : cases) {
     const se::value_t v = se::parse(src);

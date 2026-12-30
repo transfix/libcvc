@@ -36,6 +36,17 @@
 // The first frame that draws any, it says so once on stderr: "relay: drawing N of the room's
 // entities".
 //
+// A document addresses them as it does its own nodes:
+//   * by name: each entity_<id> node is also "entity:<name>" (room_view::entity_alias, a
+//     SceneGraph alias), so a viewport's `track: "entity:ALPHA 1"` follows that vehicle across the
+//     relay's rebuilds of its world, which give it another id;
+//   * by tag: each entity_<id> node carries the view tags tags() ("entities") and "team<N>", its
+//     team (room_view::set_entity_tags), and is handed to the runtime as a scene extra
+//     (AriRuntime::set_scene_extras), so a viewport's show: / hide: and override: reach them:
+//     `override: { entities: { transform: { scale: 14 } } }` draws them larger on a map. Past 32
+//     entities, all but the nearest few are drawn at scale in one batch (`room_entities`), which
+//     is not tagged: a scale override on it would scale the positions in it too.
+//
 // A host that draws the room itself suspends it (suspend): arigl's world link builds its own
 // room_view in the same SceneGraph, with the same node ids and the one label callback, so this
 // one gives both up while that link is up. A host in conference mode never attaches one (the
@@ -45,6 +56,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace cvc {
 class app;
@@ -83,12 +96,15 @@ public:
   void step();
   // The entities the last step drew (the playout's shown ones); 0 while nothing is drawn.
   std::size_t drawn() const { return _drawn; }
+  // The view tags every entity node it draws carries (beside its "team<N>"): "entities".
+  static std::vector<std::string> tags() { return {"entities"}; }
 
 private:
-  relay_entities_view(cvc::app &app, SceneRenderer &view, ImGuiOverlay &ui,
+  relay_entities_view(AriRuntime &rt, SceneRenderer &view, ImGuiOverlay &ui,
                       std::weak_ptr<cvc::ariadne::conference::relay_session> session);
   void reset(); // the room_view and its nodes go, and the label callback if this one set it
 
+  AriRuntime &_rt; // its viewports reach the entities' tagged nodes (set_scene_extras)
   cvc::app &_app;
   SceneRenderer &_view;
   ImGuiOverlay &_ui;

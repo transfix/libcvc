@@ -232,17 +232,19 @@ TEST_P(MoleculeIntrinsics, MmcifIsThePdbToTheDsl) {
   const std::vector<std::string> fields = {"id",     "title",    "atoms",   "models",
                                            "chains", "residues", "helices", "sheets",
                                            "turns",  "hetero",   "bounds"};
+  // Each field is stored as unparse writes it (a string quoted), so a residue with no insertion
+  // code stores "" and every key below holds text.
   std::string program = "(begin";
   for (const char *which : {"pdb", "cif"}) {
     const std::string w = which;
     program += " (let ((i (mol.info \"doc." + w + "\")) (ts (mol.torsions \"doc." + w + "\")))";
     for (const std::string &f : fields)
-      program += " (state-set \"r." + w + "." + f + "\" (str (get-attr i \"" + f + "\")))";
+      program += " (state-set \"r." + w + "." + f + "\" (unparse (get-attr i \"" + f + "\")))";
     program += " (state-set \"r." + w + ".torsions\" (length ts))";
     for (const std::size_t k : {std::size_t(0), inserted, inserted + 1})
       for (const char *f : {"seq", "insertion", "residue", "phi", "psi"})
         program += " (state-set \"r." + w + "." + std::to_string(k) + "." + f +
-                   "\" (str (get-attr" + " (nth ts " + std::to_string(k) + ") \"" + f + "\")))";
+                   "\" (unparse (get-attr" + " (nth ts " + std::to_string(k) + ") \"" + f + "\")))";
     program += ")";
   }
   program += ")";
