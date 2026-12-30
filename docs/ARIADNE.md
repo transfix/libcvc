@@ -7863,7 +7863,7 @@ main_window:
 
 | Leaf | Values | Default |
 |---|---|---|
-| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `show` | `scene`, `image`, `video`, `color`, `gradient`, `canvas` | `scene` |
 | `image.src` (`image:` alone in the block) | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
 | `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
@@ -7873,7 +7873,11 @@ main_window:
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `canvas.bind` | the state key of a display list (§10.3 `canvas:`), relative to the document's prefix | none: the colour shows |
+| `canvas.view` | the canvas units the main window shows, `x,y,w,h` | the main window's px |
+| `canvas.fit`, `canvas.y_up` | as a `canvas:`'s `fit:` and `y_up:` | `contain`, `0` |
 | `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+| `fps` | `1` / `0`: the main view's frame rate in the main window's top-right corner (below); the user's, never a literal field of the block | `0` |
 
 - **`scene`** leaves the main view to show, as a document without the block has it. A document with
   a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
@@ -7883,7 +7887,8 @@ main_window:
   `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
   (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
   host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
-  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  (`scene`, `image`, `video`, `color`, `gradient`, `canvas`, `none`, or empty without a block, and
+  `front`
   while an application's scene is in the main view, below), so a settings page can say when the
   host shows the colour in place of what was chosen.
 - **A source is read as a user pastes it** (`main_window_source`): the spaces and line breaks
@@ -7918,6 +7923,33 @@ main_window:
   picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
 - **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
   newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **A canvas** draws the display list at `canvas.bind` (§10.3 `canvas:`) over the colour, across
+  the whole main window, its units mapped as a `canvas:` maps them into its box. The block's
+  literal `canvas:` takes the leaves (`bind`, `view` as `[x, y, w, h]`, `fit`, `y_up`) and, being
+  the document's own programs and never the user's settings, a `canvas:`'s `pick:`, `pointer:`,
+  `on:`, `tooltip:` and pointer handlers, and a `view:` that is a key or an expression (a
+  `canvas.view` leaf wins over it). They run in the document's scope with a canvas's `event`, for
+  the pointer over no window: a press a window takes never reaches them, and the document's
+  `on_pointer:` still gets what they get. The main view's right-click menu's `event` (§5.30, `on:
+  main`) has the canvas's `shape`, `cx` and `cy` where it opened. Every host draws a canvas (a
+  terminal as a picture, its texts as cells), so it falls back to the colour only without
+  `canvas.bind`, and on a mono terminal, where the colour draws nothing either. Its pictures' load
+  state is mirrored to `ariadne.main_window.status` as a picture's is. The list is the document's
+  own state, never a setting: only `canvas.bind` is a leaf.
+
+  ```yaml
+  main_window:
+    bind: desktop.settings.main_window
+    show: canvas
+    canvas:
+      bind: desktop.icons             # desktop.icons.shapes.<id>: an icon and its name
+      view: [0, 0, 1920, 1080]
+      fit: cover
+      on_click: |
+        (if (!= (get-attr event "shape") "")
+          (app-open (state-get (str-concat "desktop.icons.shapes." (get-attr event "shape")
+                                           ".uri"))))
+  ```
 - **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
   backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
   [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
@@ -7930,6 +7962,15 @@ main_window:
   FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
   are ignored with a warning: it changes what the main window shows only by taking it over.
+- **The frame rate.** While `fps` is on, the backend draws the main view's frame rate
+  (` 60.0 fps`) at the main window's top right, below the menu bar, in a monospace face: over the
+  main window and the main view, under every window and menu, taking no input
+  (`Backend::draw_frame_rate`). It is measured on the host's frame clock (`Runtime::frame_clock`,
+  one tick a drawn frame, or the time the host pinned), counted over a quarter of a second and
+  smoothed (`FrameRateMeter`, [`frame_rate.h`](../inc/cvc/ariadne/frame_rate.h)), never on a
+  document's ticks. A terminal's frame is a repaint. `ariadne.main_window.fps` holds the number
+  (one decimal, as text) while it is shown, and is empty otherwise; it is read-only: the Runtime
+  puts back any other write at the next frame. A LOOK (`app-set-main-window`) cannot name `fps`.
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
@@ -7970,7 +8011,9 @@ token gives nothing of the other.
   `PermissionError`: those write the leaves themselves.
 - **Refused, with nothing posted** and the reason warned once in the application's scope: it does
   not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
-  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  it; LOOK names `override`, `show: canvas` or a `canvas.*` leaf (a canvas's list is the
+  application's state, which a look outlives: it shows one by taking the main view over), a key
+  that is not a leaf, or a value that does not parse; a source is
   one the application could not read itself (a `file:` URI outside a sandboxed document's
   directory, an origin its principal may not reach, a link with the network off), or a published
   image's name or a `state://` URI, which go with the application while the change outlives it. A
@@ -8547,7 +8590,8 @@ shares:
   stay out of reach.
 - A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
   an expression). An entry at or above the key `main_window:` reads `override` from is refused:
-  whether applications may take over the main window is the user's answer.
+  whether applications may take over the main window is the user's answer. So is one at or above
+  its `canvas.bind`, which decides what the document's own canvas handlers act on.
 - A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
 
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
@@ -9095,11 +9139,21 @@ value split at spaces (and, for
     `delegate.keys` (its `on_key:`, and its `keys:` bindings at its own `keys.<id>`; the release
     goes where the press went). None goes to an application while a text field outside it has the
     keyboard (`Backend::item_has_keyboard`), nor while the Keys window waits for a key;
-  - the focus is the application whose window has it (`Backend::window_focused`: in ImGui the
-    focused window; in FTXUI the window holding the focused widget, else the one last clicked or
-    raised; in tvision the desktop's current window): it moves off every application when the
-    focus goes to the document's own window or to none. A program of the document's sets it with `(app-focus AS)`, until the focused window
-    changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
+  - the focus moves as in a click-to-focus window manager (spec §6.1, ARIADNE_SHELL.md 4.6 *The
+    focus*): (1) what the user puts in front takes the focus on the main view, and what the user
+    raises (*Bring to front*, the Windows menu, *Show in a window*, `(app-view AS ...)`,
+    `(app-focus AS)`) takes it in its windows; (2) an application's own request, raise or new
+    window takes it only right after its own input or when the user has done nothing since it
+    opened, and otherwise asks for attention (`ariadne.apps.<key>.attention`, its menu marked);
+    (3) a click focuses the window it lands on (`Backend::window_focused`: in ImGui the focused
+    window; in FTXUI the window holding the focused widget, else the one last clicked or raised;
+    in tvision the desktop's current window), a press on the main view over no window focuses the
+    main view, and a press the host's UI took (a menu, a notice) moves nothing; (4) what goes, a
+    window closed or an application quit, passes the focus to what had it before; (5) a modal
+    prompt holds the focus and gives it back as it closes; (6) the host's window losing the
+    system's focus lets every key go. The document reads it at `ariadne.focus` (`includes.<id>`,
+    "" for the document), `ariadne.focus_on` (`main`, `window` or `none`), and each document at
+    its own `ariadne.focused` (`1` while it is the focused application);
   - the pointer over an application's window (`Backend::window_hovered`) goes to its
     `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
     down. Over the main view it goes to the front application's (*The main view*, below), and a
@@ -9112,7 +9166,8 @@ value split at spaces (and, for
 
   A host whose UI takes an event (arigl, where ImGui wants it; `ari`, where FTXUI or tvision
   used it) posts it with `InputEvent::ui`: never the document's own, it can still reach the
-  application that has the focus or the window.
+  application that has the focus or the window. A key the host's UI took reaches an application
+  only while one of that application's windows has the focus.
   A static `load:` granted the tokens takes input the same way, focused by `(app-focus <its as>)`.
 
 **The verbs.** A document's own programs open and close entries in its first `mounts:` slot:
@@ -9400,11 +9455,12 @@ time; another put there sends the one before back to its window.
   request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
   colour; an application without a scene is refused the same way, naming why. A `front:` written
   to any other is emptied at the next frame, the reason posted.
-- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
-  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
-  Settings: shadows, grid, axes, box): after a press on the main view the front application's
-  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
-  while its scene is drawn. Opening a menu moves neither.
+- **Focus.** The user putting an application in front gives it the keyboard focus, and so does a
+  press on the main view that no window takes; a request granted without the user takes it only as
+  spec §6.1 rule 2 allows, and otherwise asks for attention. `ariadne.scene_focus` names the scene a
+  host's scene settings act on (arigl's Settings: shadows, grid, axes, box): after a press on the
+  main view the front application's (`includes.<id>`; "" the document's own), and an application's
+  whose window takes the focus while its scene is drawn. Opening a menu moves neither.
 
 **Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
 for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
@@ -13300,14 +13356,17 @@ Measured in CI (2026-10-20):
 - canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
   They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
   lines and dashes, and of the turned text. The shapes' insides are within 2.
+- canvas_main_window (CV5, 2026-12-25) had 14, all four macOS jobs the same to the byte: 4 edges,
+  and 10 of a nearest-sampled sprite's texel edges. 8 texels drawn into 20 px put two of them on
+  pixel centres, where the two renderers take a different texel.
 - appearance_gallery (TH3, 2026-12-28) had 32 and 34 pixels beyond 40 in the default theme (dark,
   light) and 88 and 87 in high_contrast, two macOS jobs the same. They are edges: the end of the
   progress bar's fill, the sliders' grabs, the check mark and the windows' corners. Sand (13, the
   most allowed) and slate (10) pass against the llvmpipe goldens.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features`,
-  `canvas` and those four `appearance_gallery` pictures have `<name>.macos.png` goldens, and macOS
-  compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features`, `canvas`,
+  `canvas_main_window` and those four `appearance_gallery` pictures have `<name>.macos.png` goldens,
+  and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
