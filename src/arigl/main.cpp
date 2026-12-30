@@ -1526,6 +1526,18 @@ struct ConferenceSession {
                                 [this](const cvc::clock_driver::clock_frame &f) { step_room(f); });
   }
 
+  // The room's entities tagged as a relay: block's are (relay_entities_view.h), and their own
+  // nodes with those tags (room_view::entity_tagged) for AriRuntime::set_scene_extras; null before
+  // attach_view. Only for a document whose relay: block asked for entities: untagged, they draw in
+  // every view as before, and a conference document's show: lists keep them. They lapse when the
+  // view goes. Their entity:<name> aliases need no asking: an alias hides nothing.
+  std::shared_ptr<const std::vector<gla::SceneTaggedNode>> tag_entities() {
+    if (!room_view_)
+      return nullptr;
+    room_view_->set_entity_tags(gla::relay_entities_view::tags());
+    return room_view_->entity_tagged();
+  }
+
   // Our holon at the room's rate (ARIADNE_WORLDS.md section 18.9). The relay publishes the rate
   // its world runs at (conf.rooms.<room>.clock), and a holon cannot change its quantum in place
   // (every tick would mean another time), so ours is built again at it: when the room's tree
@@ -2045,6 +2057,7 @@ struct ConferenceSession {
   }
   void attach_view(cvc::gl::SceneRenderer &, cvc::gl::CameraController &, cvc::gl::ImGuiOverlay &) {
   }
+  std::shared_ptr<const std::vector<gla::SceneTaggedNode>> tag_entities() { return nullptr; }
   void gamepad(cvc::gl::SdlGamepad *) {}
   void pump() {}
   void finish_view() {}
@@ -2524,6 +2537,11 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                      handover.failed.c_str());
       } else {
         world_conf->attach_view(view, cam, ui);
+        // A document whose relay: block asked for entities keeps its viewports' reach to them:
+        // the link's are tagged in place of that block's (suspended now). They lapse when the
+        // link's view goes, and that block's view sets its own again.
+        if (relay && relay->entities_asked())
+          rt.set_scene_extras(world_conf->tag_entities());
         world_conf->join_world(near_hint);
         handover.asked = near_hint;
         handover.placed = false;
@@ -2717,6 +2735,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         rt.app_runtime().set_warning_listener({});
       }
     } unhook{rt};
+    // ARIADNE_SHELL_SH20.md F7 the main view's camera takes keys only while the main view has the
+    // keyboard focus (for the application it shows, or the document), and no modal prompt shows.
+    ui.setKeyGate([&rt] { return !rt.app_runtime().runtime().main_view_has_keys(); });
+    struct Ungate {
+      cvc::gl::ImGuiOverlay &ui;
+      ~Ungate() { ui.setKeyGate({}); }
+    } ungate{ui};
 
     // Input the VTK interactor does not carry: touch navigation, SDL's keys and pointer (the
     // documents' on_key / on_pointer), and the OS signals trapped below. Fed before the drain, so

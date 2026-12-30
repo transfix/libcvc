@@ -439,6 +439,193 @@ and `robot_mass` is the model's mass, not the rules' body mass.
 
   Its power plot follows the robot, not the box.
 
+### Rough ground: a trained network (`g1_network_rough()`)
+
+unitree_rl_gym's network was trained on flat ground, and on rough ground it trips: of 90 tries
+over eleven courses (below) it crosses 42, and none over 6 cm bumps, a 15 degree hill or 8 cm
+steps. `g1_network_rough()` is that network trained on, on
+this G1, over rough and sloped ground. Same shape, same inputs and outputs, same servos and
+controller, so it is a drop-in: `g1_walker_options::network = &g1_network_rough()`, or
+`walk_policy: 1` on an Ariadne `humanoid@1` controller (`walk_policy: 0`, the default, keeps
+unitree_rl_gym's).
+
+**How it was trained.** cy-pca/mujoco-characters `training/g1train` (cy-pca/mujoco-characters#5):
+recurrent PPO on MuJoCo Warp 4.0.0, 4096 worlds on one 8 GB laptop GPU (RTX 4070 Laptop), 1500
+iterations in 6.0 h (restarted once from its iteration-600 checkpoint, after the machine rebooted).
+The weights here are iteration 1200's (4.7 h in), the best of every 50th iteration from 600 on in a
+90-try evaluation (below). The robot is this one: the Menagerie's G1 with its battery (35 kg), the
+policy's servos, each motor's torque limited to the Menagerie's force range, a 2 ms step, the policy
+at 50 Hz. The actor starts from unitree_rl_gym's weights; the critic sees more (the true velocity,
+the ground's heights around the robot, contact forces, the randomized friction, mass and gains).
+
+- **Ground.** 8 m tiles in ten levels of twelve kinds, as height fields of 0.25 m cells: flat,
+  slopes up and down (to 17 degrees), rough slopes, bumps (to 5 cm), waves (to 12 cm), blocks (to
+  10 cm) and stairs up and down (to 10 cm steps). A world that walks out its 20 s episode
+  tracking within 0.25 m/s goes up a level; one that falls or tracks worse than 0.5 m/s goes down.
+- **Randomized.** The feet's friction (0.3 to 1.25), 1 kg less to 2 kg more on the torso, the
+  servos' kp and kd (±10 %), shoves to 1 m/s every 4 to 8 s, noise on what the actor sees.
+- **Rewarded** as unitree_rl_gym's G1 is (tracking, a level and upright body, a 0.8 s gait with
+  8 cm swings, smooth joints), plus three terms for rough ground and its battery: the motors'
+  squared torque and positive power, and stumbling (a foot's force mostly sideways).
+- **Its weights** are in `src/cvc/physics/g1_rough_weights.cpp`, written by
+  `tools/walk_policies/gen_g1_trained_weights.py` from `g1_rough.npz` (checked by its sha256;
+  the file is in mujoco-characters' `src/mjchar/policies/`). They carry unitree_rl_gym's licence
+  notice, since they were trained on from its weights.
+- **Training curves and settings.** In mujoco-characters `training/runs/rough-v1/`:
+  `config.json` (every setting), `log.csv` (each iteration), `curves.png`, and `picks.csv`
+  (each checkpoint's evaluation).
+
+**Crossing rough ground** (`G1Walker.CrossesRoughGroundWithTheRoughNetwork`). Each course is a
+height field of 0.25 m cells, 8 m wide: 3 m of flat run-up from the start, 10 m of the feature,
+then flat; the robot has crossed once its pelvis is 1 m past the feature. It is told 0.6 m/s
+forward and must cross without falling, within 4 s plus 1.6 times the time it should take. The
+courses are drawn from a seed by the same steps as mujoco-characters' `g1train.evaluate`, so the
+two agree on the ground. Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0, the 35 kg robot:
+
+| Course | `g1-rough` | W | CoT | `g1-rlgym` | W | CoT |
+|---|---|---|---|---|---|---|
+| flat | crossed, 23.7 s | 213 | 1.05 | crossed, 23.3 s | 326 | 1.58 |
+| bumps 4 cm | crossed, 23.6 s | 234 | 1.15 | crossed, 23.9 s | 370 | 1.84 |
+| waves 10 cm | crossed, 23.7 s | 213 | 1.05 | crossed, 22.6 s | 344 | 1.62 |
+| hill 10° | crossed, 23.9 s | 225 | 1.12 | crossed, 26.9 s | 323 | 1.80 |
+| valley 10° | crossed, 23.6 s | 226 | 1.11 | fell at 7.3 m | 407 | |
+| steps 5 cm | crossed, 23.8 s | 218 | 1.08 | fell at 12.6 m | 348 | |
+| blocks 6 cm | crossed, 23.7 s | 220 | 1.08 | fell at 9.6 m | 380 | |
+
+W is the mean draw over the crossing from the walker's books (motors, copper and the 107.2 W
+idle), CoT its cost of transport. The rough-ground network draws about a third less at the same
+speed: its training charged for squared torque and positive power.
+
+The same courses and harder ones in `g1train.evaluate` (CPU MuJoCo 4.0.0, Python), 90 tries
+each: bumps and blocks from 4 seeds, the others from 2 starting offsets, each at 0.6, 0.8 and
+1.0 m/s:
+
+| Course | `g1-rough` crossed | its CoT | `g1-rlgym` crossed | its CoT |
+|---|---|---|---|---|
+| flat | 6 of 6 | 0.88 | 5 of 6 | 1.27 |
+| bumps 2 cm | 12 of 12 | 0.90 | 10 of 12 | 1.31 |
+| bumps 4 cm | 12 of 12 | 0.95 | 1 of 12 | 1.12 |
+| bumps 6 cm | 8 of 12 | 1.14 | 0 of 12 | |
+| waves 10 cm | 6 of 6 | 0.89 | 5 of 6 | 1.29 |
+| hill 10° | 6 of 6 | 0.98 | 4 of 6 | 1.29 |
+| valley 10° | 6 of 6 | 0.96 | 3 of 6 | 1.52 |
+| hill 15° | 6 of 6 | 1.08 | 0 of 6 | |
+| steps 5 cm | 6 of 6 | 0.96 | 4 of 6 | 1.41 |
+| steps 8 cm | 5 of 6 | 1.03 | 0 of 6 | |
+| blocks 6 cm | 12 of 12 | 0.90 | 10 of 12 | 1.25 |
+| all | 85 of 90 | | 42 of 90 | |
+
+CoT is the mean over the crossings, at all three speeds (it falls as the speed rises, the idle
+draw being spread over more metres).
+
+At 0.6 m/s on the libcvc test's courses the two evaluators agree to about 0.01 in cost of
+transport but on the 10 degree hill (1.12 here, 1.22 in Python). They are not bit for bit the same
+(Python's runner is not the walker), so a marginal crossing can go either way between them.
+
+### Getting up after a fall (`g1_getup_policy`)
+
+A walking network cannot get up: on its back or face it flails. `g1_getup_policy`
+(`cvc/physics/getup_policy.h`) is a network trained for that alone, and `g1_walker` hands over to
+it when the robot falls (`g1_walker_options::getup = &g1_network_getup()`):
+
+- **When.** The walker is fallen (`fallen()`: the pelvis under 0.5 m over the ground, or the
+  torso tilted past 60 degrees).
+  It resets the get-up policy from the joints' angles where they lie and drives all 29 joints
+  with the policy's servos (the stand mode's gains are dropped).
+- **What it drives.** 23 joints: the legs, the waist, and each arm's shoulder (pitch, roll, yaw)
+  and elbow. The wrists stay at the stand pose. Its inputs (75): the pelvis's spin, gravity in
+  pelvis axes, those joints' angles less the stand pose, their speeds, and its last action. It
+  has no command and no clock. An LSTM of 128 units, then 64 ELU units; actions x 0.5 plus the
+  stand pose, at 50 Hz.
+- **Back to walking.** Once the pelvis has been over 0.70 m and upright (its z axis's z over
+  0.9), moving under 0.3 m/s, for `getup_settle` seconds (0.5 by default), the walking controller
+  takes the robot back from its start, standing (`g1_walk_controller::reset_standing`): it holds
+  the stance the robot got up into, each foot turned flat, and eases the legs from the get-up
+  policy's targets and gains to the stand mode's, as it does when a walk stops. Not the stand pose:
+  servos snapping the legs to it with the feet planted would push the body over. Then it walks
+  on its command.
+- **As an avatar.** `get_up` on a `humanoid@1` controller (seconds, 0 to 600; 0 by default)
+  gives the robot that long to get up before it is stood up again where it fell, as a fallen
+  robot is at once without it.
+
+**How it was trained** (`g1train`'s `--task getup`, cy-pca/mujoco-characters#5): on a plane, 512
+worlds for the first 250 iterations and 1024 after, each episode starting from a bank of falls made
+in simulation (dropped from 1.1 m in random poses and orientations, or knocked over standing, set
+moving at 1.5 to 3.5 m/s), 10 s per episode, 2000 iterations in 4.3 h. The weights here are
+iteration 1700's (3.8 h in), the best of every 50th from 1700 on (`picks.csv`). The friction of
+every contact with the robot is drawn from 0.1 to 1.25 (ice to rubber). While it learns, a crane
+lifts at the torso: a share of the robot's weight while the pelvis is under 0.45 m, fading to
+nothing at the standing height, the share rising while few of them get up and falling as more do
+(from 50 %, up to its 60 % cap, then down to none from iteration 1300 on). Rewarded for height and
+uprightness; with the torso upright, for the legs nearing their stand pose; standing, for the stand
+pose, standing still and feet down. Charged for each of the pelvis, torso, knees and hips on the
+ground, the pelvis's speed, torque, power, joint speed and acceleration, action changes and joint
+limits. The legs' term, the ground contacts and the pelvis's speed were each added when a run
+settled short of standing: bouncing on the crane, kneeling upright, squatting and shuffling about
+(mujoco-characters `training/runs/getup-v1/changes.jsonl`). Curves and settings: mujoco-characters
+`training/runs/getup-v1/`.
+
+**Getting up** (`G1Walker.GetsUpAfterAFall`): standing, shoved over by 60 N s on the torso from
+each of 8 directions, it is up again (the walking controller back) after all 8, and walks off
+at 0.5 m/s each time. Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0, on the floor:
+
+| Shove from | Up after the fall | Energy getting up | Mean draw |
+|---|---|---|---|
+| 0° | 2.48 s | 4736 J | 1910 W |
+| 45° | 2.66 s | 3718 J | 1398 W |
+| 90° | 3.30 s | 7392 J | 2240 W |
+| 135° | 2.38 s | 3639 J | 1529 W |
+| 180° | 2.64 s | 4252 J | 1611 W |
+| 225° | 2.62 s | 4958 J | 1892 W |
+| 270° | 2.78 s | 3978 J | 1431 W |
+| 315° | 4.20 s | 8308 J | 1978 W |
+
+The energy is the walker's books (motors, copper and idle) from the fall to standing; getting up
+draws six to ten times what walking does.
+
+Over friction (`g1train.getup_eval`, the same shove and the same test of standing, on CPU
+MuJoCo, every robot collision geom's friction set): 24 directions each, up after 24 of 24 at
+friction 1.0 (4.3 s on average), 24 of 24 at 0.6 (3.8 s), 24 of 24 at 0.3 (5.0 s) and 20 of 24 at
+0.1, ice (6.9 s). On ice it takes longer and sometimes does not manage within 15 s.
+
+### Arm swing (`g1_network_arms()`)
+
+unitree_rl_gym's network and the rough-ground one hold the arms still at the stand pose, the
+forearms out in front. `g1_network_arms()` is the rough-ground network trained on to swing them:
+each arm against its own leg, as people walk. Select it with `g1_walker_options::network =
+&g1_network_arms()` or `walk_policy: 2` on a `humanoid@1` controller.
+
+- **What it drives.** The 12 leg joints and 6 arm joints: each arm's shoulder pitch and roll and
+  its elbow (`g1_walk_policy::arm_joints()`). Its inputs are the 47 of the others and 18 more:
+  those arm joints' angles less their walking pose, their speeds and its last action for them.
+  Their walking pose (`arm_pose()`) hangs the arms a little out from the body with the elbows 25
+  degrees from straight. The waist, the shoulders' yaw and the wrists stay at the stand pose.
+- **Standing.** In the stand mode the arms ease over the same 0.3 s from where they swung to
+  their walking pose and are held there.
+- **How it was trained** (`g1train`'s `--arms`, cy-pca/mujoco-characters#5): from the rough-ground
+  network, its new inputs' and outputs' weights starting at zero (so it starts walking as that one
+  does, its arms held), over the same ground, 4096 worlds, 400 iterations in 1.8 h; the weights here
+  are iteration 350's, the best of 300, 350 and 400 in the 90-try evaluation. Two terms are added to
+  the rough-ground rewards: each shoulder's pitch following 0.8 times its own hip's pitch, reversed,
+  about the hip's running mean over 0.8 s (a leg back, its arm forward), and the elbows and
+  shoulders' roll near their walking pose. The motors' torque and power are charged for the arms as
+  for the legs.
+
+**Swinging** (`G1Walker.SwingsItsArmsWithTheArmsNetwork`): walking at 0.8 m/s on the floor, each
+shoulder's pitch swings against its own hip's (correlation below −0.5) by at least 0.05 rad, and
+the walk tracks as the rough-ground network's does. Windows x86_64, MSVC 19.44 Release, MuJoCo
+4.0.0:
+
+| Network | Speed | Draw | CoT | Shoulder swing (left / right) | Against the hip |
+|---|---|---|---|---|---|
+| `g1-arms` | 0.804 m/s | 225.7 W | 0.82 | 0.115 / 0.131 rad | −0.99 / −0.96 |
+| `g1-rough` | 0.806 m/s | 230.0 W | 0.83 | 0.008 / 0.008 rad | +0.61 / +0.28 |
+
+Swinging its arms costs it nothing: it draws a little less than the rough-ground network at the same
+speed, whose arms, held, only shake (0.008 rad). On the 90 tries of the rough-ground table it
+crosses 86 (the rough-ground network 85), its arms swinging 0.125 rad on average, against the hip at
+−0.94.
+
 ## Python (`pycvc.mujoco_robot`)
 
 `bindings/pycvc/pycvc_mujoco.i` puts the robot in every pycvc. Without `CVC_WITH_MUJOCO`,
@@ -509,5 +696,5 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   and tests Linux x86_64; Windows x86_64 has been built and tested locally. wasm waits on a
   `mujoco` bundle whose miniz does not clash with assimp's (In a browser, above); macOS is not
   built yet.
-- **Walking beyond flat ground.** The G1's policy was trained on flat ground and does not get up
-  after a fall; rough terrain, getting up and arms that swing need other policies or training.
+- **A G1 that runs, or walks on ice.** The trained networks (Rough ground, Getting up, Arm swing,
+  above) walk at up to 1 m/s on friction from 0.3; on ice (0.1) they need training of their own.

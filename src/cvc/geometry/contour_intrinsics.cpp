@@ -108,6 +108,7 @@ void register_contour_intrinsics(se::environment_ptr env, se::intrinsics_context
                               expect_args(args, 1, 1, "contours.info", "a stack");
                               return info(*stack_arg(*a, *c, args, 0, "contours.info"));
                             });
+  se::builtins::mark_path_args(env, "contours.info", 1); // a stack's path: @a.b (path_native)
 }
 
 void install_contour_intrinsics(cvc::app &app) {

@@ -110,6 +110,11 @@ struct CanvasContext {
   bool disabled = false; // fires nothing
   bool has_background = false;
   Backdrop background; // spec §10.2's background:, behind the shapes
+  // The main window's canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1): `draw` draws it in place of
+  // Backend::canvas and gives what the pointer did over no window, and the box is the main
+  // window, `box_w` x `box_h` px.
+  std::function<CanvasEvent(const CanvasSpec &)> draw;
+  float box_w = 0.0f, box_h = 0.0f;
 };
 
 // What a frame of a canvas did: whether a click on it was its own (a handler or a pick took it,
@@ -120,6 +125,9 @@ struct CanvasEmitted {
   bool over = false; // the pointer is over the box
   std::string shape; // the shape under it ("" for none)
   double cx = 0.0, cy = 0.0;
+  // Its pictures this frame: ready, loading or failed, and why the first that failed did (what
+  // `status:` is written, and the main window's ariadne.main_window.status).
+  std::string status = "ready", error;
 };
 
 // Emit one Kind::Canvas widget.
