@@ -281,7 +281,9 @@ private:
   std::size_t world_hidden_nodes_ = 0; // world_hidden_nodes()
   bool world_hidden_was_ = false;      // the world was hidden at the last update
   bool world_hidden_flipped_ = false;  // ... and is not now, or the other way: throttled views draw
-  std::vector<void *> main_removed_; // ... taken out for this render, to put back
+  // ... taken out for this render, each with its place in the main renderer's list, to put back
+  // there (main_view_end)
+  std::vector<std::pair<int, void *>> main_removed_;
   unsigned long main_start_tag_ = 0, main_end_tag_ = 0; // the main renderer's observers
   std::vector<std::string> anchors_on_; // the scenes: viewports drawn (a pixel) this frame
   const void *main_framed_ = nullptr;   // the RealizedScene the main camera was framed for

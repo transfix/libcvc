@@ -966,22 +966,42 @@ SceneViews::~SceneViews() {
 
 void SceneViews::main_view_begin() {
   vtkRenderer *r = view_->renderer();
+  if (!r)
+    return;
+  // Each prop with its place in the renderer's list: main_view_end puts it back there, not at the
+  // end. The order the renderer draws in decides how coplanar and translucent props blend, so a
+  // prop moved to the end would change the picture once it is drawn again.
+  vtkPropCollection *props = r->GetViewProps();
   for (void *q : main_hidden_) {
     vtkProp *p = static_cast<vtkProp *>(q);
-    if (r && r->GetViewProps()->IsItemPresent(p)) {
+    if (const int at = props->IndexOfFirstOccurence(p); at >= 0) {
       p->Register(nullptr); // alive until it is back
-      r->RemoveViewProp(p);
-      main_removed_.push_back(p);
+      main_removed_.emplace_back(at, p);
     }
   }
+  // From the last place to the first, so each place still names its prop when it is taken out.
+  std::sort(main_removed_.begin(), main_removed_.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  for (const auto &[at, q] : main_removed_)
+    r->RemoveViewProp(static_cast<vtkProp *>(q));
 }
 
 void SceneViews::main_view_end() {
   vtkRenderer *r = view_->renderer();
-  for (void *q : main_removed_) {
-    vtkProp *p = static_cast<vtkProp *>(q);
-    if (r)
-      r->AddViewProp(p);
+  vtkPropCollection *props = r ? r->GetViewProps() : nullptr;
+  // From the first place to the last: each goes back where it was, the ones before it being back.
+  for (auto it = main_removed_.rbegin(); it != main_removed_.rend(); ++it) {
+    vtkProp *p = static_cast<vtkProp *>(it->second);
+    if (props && !props->IsItemPresent(p)) {
+      // After the item before its place (-1: first). InsertItem does nothing on an empty list or
+      // past the end, so those append.
+      const int n = props->GetNumberOfItems();
+      if (n > 0 && it->first <= n)
+        props->InsertItem(it->first - 1, p);
+      else
+        props->AddItem(p);
+      p->AddConsumer(r); // as vtkViewport::AddViewProp does
+    }
     p->UnRegister(nullptr);
   }
   main_removed_.clear();

@@ -1154,6 +1154,17 @@ int main() {
       };
       const std::vector<double> drawn_poses = poses();
       const std::uint64_t drawn_tick = app.world_clock().tick();
+      // The main renderer's props in the order it draws them: hiding the world and drawing it
+      // again must leave them in it (the order decides how coplanar and translucent props blend).
+      const auto prop_order = [&] {
+        std::vector<vtkProp *> out;
+        vtkPropCollection *pc = main->GetViewProps();
+        pc->InitTraversal();
+        while (vtkProp *q = pc->GetNextProp())
+          out.push_back(q);
+        return out;
+      };
+      const std::vector<vtkProp *> drawn_order = prop_order();
       // Inside the main renderer's own draw: an observer after the main view's (lower priority)
       // counts the vehicles' props the draw holds.
       struct peek_t {
@@ -1220,6 +1231,16 @@ int main() {
       check(!rt.world_hidden() && rt.views().world_hidden_nodes() == 0 &&
                 in(map.renderer()) == in_map && !has_prop(nostatic.renderer(), ground),
             "hidden world: drawn again, the map draws its vehicles and hide: still holds");
+      {
+        const std::vector<vtkProp *> order = prop_order();
+        std::size_t moved_props = 0;
+        for (std::size_t i = 0; i < order.size() && i < drawn_order.size(); ++i)
+          moved_props += order[i] != drawn_order[i] ? 1 : 0;
+        check(order.size() == drawn_order.size() && moved_props == 0,
+              "hidden world: drawn again, the main renderer draws its props in the order it did",
+              std::to_string(moved_props) + " of " + std::to_string(order.size()) +
+                  " props in another place");
+      }
       const long back = differ(drawn, view.frameRGB());
       double moved = 0.0;
       if (const std::vector<double> now = poses(); now.size() == drawn_poses.size())
