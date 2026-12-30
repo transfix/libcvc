@@ -1436,7 +1436,9 @@ before anything is fetched. A theme that is refused reads as `default`.
   what the theme changes over it. Only a built-in theme may say `native: true`; any other's warns
   and is ignored. A theme built on a native theme is native.
 - **`imgui:`** has one key, `colors:`: a map from an `ImGuiCol_` name, without its prefix, to a
-  colour, which wins over the roles' mapping. The names are not checked.
+  colour, which wins over the roles' mapping. The names are not checked. `PlotLines` and
+  `PlotLinesHovered` are a `plot:`'s line and its point under the pointer; a `chart:`'s series are
+  `c0` to `c7` whatever they say.
 - **Warnings and errors.** A theme is also refused when it does not parse as YAML, is not a map,
   has a top-level key besides `meta:`, `theme:`, `dsl:` and `x-` keys, has a `dsl:` other than
   `sexp` or `clew`, lacks `theme:`, has a `theme:` or `variants:` that is not a map, or has a
@@ -3561,8 +3563,9 @@ first. An item that is not a finite number is skipped.
 - `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
   in px, 60 by default; one not above 0 warns and is 60.
 - A missing `bind:` warns.
-- Without a graph of its own, the backend shows a text sparkline of the last 32 numbers, the newest
-  and the range.
+- The core draws it on the canvas's primitives (Backend::canvas), the line's width less its label;
+  the value nearest the pointer is read out. A backend that draws no picture shows a text
+  sparkline of the last 32 numbers, the newest and the range.
 
 **Guide:** §4.
 
@@ -3596,9 +3599,11 @@ and a play-head.
 - A chart with neither `bind:` nor `series:` warns, and draws nothing. A `series:` entry with no
   bind warns and is skipped. A series whose x and y, or whose band, differ in length, a style
   word not known, and a marker kind not known each warn once.
-- Without a chart of its own, the backend shows a heading with the x range (the time range, with
-  `x_time:`), a 32-column sparkline per series on the shared axes with its newest value and range,
-  then a line per marker and for the cursor.
+- The core lays the chart out and draws it on the canvas's primitives (Backend::canvas): the
+  legend on top a canvas of its own above the chart's, the line's width. A backend that draws no
+  picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
+  per series on the shared axes with its newest value and range, then a line per marker and for
+  the cursor.
 
 **Guide:** §4.
 
