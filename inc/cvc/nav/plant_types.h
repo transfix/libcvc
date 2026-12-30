@@ -27,6 +27,7 @@ enum class plant_kind : std::uint8_t {
   kinematic, // the fused bicycle (no plant set): byte-identical to before the seam
   jolt,      // a cvc::physics world's vehicles
   dynamic,   // cvc::physics's dynamic plants: dyn_bike_plant, dyn_4w_plant and dyn_boat_plant
+  legged,    // cvc::physics::legged_plant: legged robots in MuJoCo (the Go2)
 };
 
 // What a plant's vehicles move on (vehicle_plant::medium): the ground, or water. A spawner puts
