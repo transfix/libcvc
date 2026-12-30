@@ -359,6 +359,10 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/cvc/physics inc/cvc/physics \
                    src/cvc/tests/physics_replay.cpp src/cvc/tests/data/physics_replay_trace.json \
                    src/cvc/tests/plant_gate.cpp src/cvc/tests/data/plant_gate_trace.json \
+                   inc/cvc/ariadne/arena.h src/cvc/ariadne/arena_internal.h \
+                   src/cvc/ariadne/arena_step.cpp src/cvc/ariadne/arena_levels.cpp \
+                   src/cvc/ariadne/arena_codec.cpp inc/cvc/lsys/rng.h \
+                   src/cvc/tests/arena_gate_test.cpp src/cvc/tests/data/arena_gate_trace.json \
                    src/cvc/ariadne/vehicle_kinematics.cpp src/cvc/ariadne/vehicle_dynamics.cpp \
                    inc/cvc/ariadne/vehicle_kinematics.h inc/cvc/ariadne/vehicle_dynamics.h \
                    inc/cvc/ariadne/vehicle_drive.h inc/cvc/nav/detail src/cvc/algo inc/cvc/algo \
@@ -417,7 +421,8 @@ jobs:
             | tee configure.log
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the $FLAVOR configure did not find Jolt"; exit 1; }
-          cmake --build build-wasm --target physics_replay_test plant_gate_test -j"$(nproc)"
+          cmake --build build-wasm --target physics_replay_test plant_gate_test arena_gate_test \
+            -j"$(nproc)"
 
       - name: Replay the native trace under node
         if: steps.paths.outputs.run == 'true'
@@ -438,6 +443,16 @@ jobs:
         run: |
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" build-wasm/bin/plant_gate_test.js src/cvc/tests/data/plant_gate_trace.json
+
+      - name: The Tierwall arena kernel against its gate under node
+        if: steps.paths.outputs.run == 'true'
+        # ARIADNE_CANVAS_CV10.md 7.8 (BK1): every step's hash at 60, 120 and 240 Hz against the
+        # native trace (its chain every 120 ticks), and copies decoded mid-run; the [arena-gate]
+        # lines say what ran, and the first window that differs lists its step hashes.
+        timeout-minutes: 10
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" build-wasm/bin/arena_gate_test.js src/cvc/tests/data/arena_gate_trace.json
 
   # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
   #

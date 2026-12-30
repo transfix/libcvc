@@ -582,6 +582,31 @@ TEST_P(LocksSmoke, OptionErrorsAndCovered) {
             R"({"key": ("a" "b"), "mode": "exclusive", "generation": 2, "abandoned": #f})");
 }
 
+// A KEY written as a state path names that path and doesn't read the node (Joe, 2026-12-27): @a.b,
+// (ref seg ...) with its segments evaluated, and such an element of a (list ...) KEY. An @path
+// anywhere else, a segment, :timeout or an argument of another call, reads its node as before.
+TEST_P(LocksSmoke, AStatePathKeyNamesItsPath) {
+  w.run(R"((begin (<- @a.b "elsewhere") (<- @n 3) (<- @t.3 "x")))");
+  const auto key = [&](const std::string &form) {
+    return to_string(w.run("(with-lock " + form + " :as g (get-attr g \"key\"))"));
+  };
+  EXPECT_EQ(key("@a.b"), R"("a.b")") << "the path, not the node's value";
+  EXPECT_EQ(key("@no.such.node"), R"("no.such.node")") << "no node needed";
+  EXPECT_EQ(key(R"((ref "t" (+ 1 2)))"), R"("t.3")") << "segments are evaluated";
+  EXPECT_EQ(key(R"((ref "t" @n))"), R"("t.3")") << "a segment's @n is a read";
+  EXPECT_EQ(key(R"((list @b (ref "a" "x") "c"))"), R"(("a.x" "b" "c"))");
+  EXPECT_EQ(key("(car (list @a.b))"), R"("elsewhere")") << "another call's argument is a read";
+  EXPECT_EQ(as_str(w.run(R"((with-lock "k" :timeout @n :as g (get-attr g "key")))")), "k")
+      << ":timeout @n reads n";
+  EXPECT_EQ(as_str(w.run(R"((with-lock @a.b (state-get "a.b")))")), "elsewhere")
+      << "the node is left as it was";
+  // lock-query's prefix is a path argument (path_native): @q is "q", not the node's value.
+  w.run(R"((<- @q "elsewhere"))");
+  EXPECT_EQ(to_string(w.run(R"((with-lock "q.k" (length (get-attr (lock-query @q) "held"))))")),
+            "1")
+      << "the lock under q, not under elsewhere";
+}
+
 // ===========================================================================
 // ===========================================================================
 // What the L1 reviews found (R1a, R1b, R1d): restored lock frames, a restored wait under the

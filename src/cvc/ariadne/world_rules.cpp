@@ -1436,6 +1436,11 @@ std::string check_world_rules(const world_rules &r) {
         return at + ": humanoid@1's max_wz must be from 0 to 1 rad/s";
       if (!(h.k_yaw > 0.0))
         return at + ": humanoid@1's k_yaw must be above 0";
+      if (h.walk_policy < 0)
+        return at + ": humanoid@1's walk_policy must be 0 (unitree_rl_gym's), 1 (rough ground) "
+                    "or 2 (rough ground, swinging its arms)";
+      if (!(h.get_up >= 0.0 && h.get_up <= 600.0))
+        return at + ": humanoid@1's get_up must be from 0 to 600 s";
     }
   }
 

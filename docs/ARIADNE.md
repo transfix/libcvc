@@ -161,7 +161,10 @@ parent's lock default, so an action's child gives up after `ariadne.exec.lock_ti
 context is made from its parent's (`Runtime::Impl::spawn_child`), not looked up again by path: it
 runs on its parent's scheduler (an isolated document's group, §2.5), and a child of a chroot that
 was deleted meanwhile writes into the detached node its parent still holds, never a new node at the
-old path. It keeps the document's owner, so it is reaped with the document. A
+old path. It keeps the document's owner, so it is reaped with the document. It keeps its parent's
+caps too, each as its own (developer guide §7, "A child's caps"): an action's child has 5000 steps,
+0.1 s and 4 MiB of its own (§2.2), a resident's has no total budget and the resident's step time
+cap (§2.3), and so a program can't leave its bounds by spawning. A
 `(spawn-isolated ...)` child is made the same way, with its own copy of its arguments and no value
 of its parent's, and for a spawn group when the document has them (§2.5, "Spawn groups"), where
 it has no document resources (no streams). A child an `init:` script spawns runs under the
@@ -4775,6 +4778,7 @@ entry's warning already says so. An entry is one of:
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
+  | `proc.run` | runs the programs it names, `{name: proc.run, programs: [git, "convert {path} -resize {int}x{int} {path}"]}`, of the host's `--proc-*` lines (§10.11); an entry is a program (every line the host has for it) or one line as the host writes it; `{proc.run: [git]}` in `grants:` limits which |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
   on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
@@ -4782,8 +4786,9 @@ entry's warning already says so. An entry is one of:
   `mounts:` entry, naming it ("it requires what it is not granted: delegate.keys"); an optional
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
-  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token,
+  `net.origin` (the launcher's allowlist decides) and `proc.run` (the host's `--proc-*` lines
+  decide), and no `access.*` or `request.*` token. It
   still grants those to its own mounts: it is the document that answers them (its main view, what
   it opens, the settings it shares). Below it, a mount grants only what it holds.
 
@@ -6178,7 +6183,7 @@ windows:
 | `show` | Tags, as a list or one string (`show: "sim debug"`). The view draws the untagged nodes and the nodes that carry one of these tags. When unset, it draws every tag. |
 | `hide` | Tags the view leaves out, whatever `show` says. |
 | `bind` | A state key whose value is the tag list to show (space- or comma-separated), read every frame. Use it for a layers menu: a widget writes the key, and the view follows. |
-| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) |
+| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) `track:` also takes `entity:<name>`, a vehicle a `relay:` block's `entities: true` draws, by its name (§9.8.3): it follows that vehicle whatever id the relay gives it. |
 | `axis` | With `mode: slice`, the axis it looks down: `x`, `y` or `z`, or a view's name, `xy` (z), `xz` (y) or `zy` (x). `axis: { bind: <key> }` reads it from a state key every frame, so one view follows a switch. Defaults to `z`. |
 | `camera` | Draw from a named camera instead of its own: one the scene declares (`scene: cameras:`, below), or `main`, the main view's. |
 | `scene` | The scene it shows: a `scenes:` entry's name (below). Unset (or `""`): the document's `scene:`. |
@@ -6304,10 +6309,14 @@ untagged mesh_lab's skeleton without its surface, and `hide: [surface]` drops ev
 surface and keeps its skeleton. A view with a `show:` list that names neither leaves a mesh_lab
 out, as it would any tagged node. A view that names tags to show is framed on the nodes it lets
 in, so it waits until one of them has bounds: `show: [skeleton]` is framed on the skeleton once
-the run has made one, not on what else the view held before.
+the run has made one, not on what else the view held before. Nodes the host draws into the scene
+itself carry tags too, and the views treat them as the scene's own: the vehicles a `relay:`
+block's `entities: true` draws are tagged `entities` and `team<N>` (§9.8.3).
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
-`"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
+`"*"` (everything); a relay's vehicles (§9.8.3) by their node ids (`entity_<id>`) or tags
+(`entities`, `team<N>`), not by `entity:<name>`, which only a camera's `track:` takes. It sets
+any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
 `color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
 on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
@@ -6326,6 +6335,11 @@ to the ones before it field by field:
 
 An entry with `mode: replace` starts over from the node's own look: the entries before it no longer
 apply to the nodes it covers (`"*"`'s included), and the ones after it add to it as usual.
+
+Each frame the view counts the nodes its entries reach, one for each entry and node it names
+(`"*"` is not counted), and writes the count to `viewers.<view>.override_nodes`, beside its
+camera, when it changes: a document or a test sees an entry reach nodes that arrive later, such
+as a relay's vehicles.
 
 An entry's `transform: { position, rotation, scale }` moves, turns and scales what it covers in
 that view, spelled and composed as a node's `transform:` is (§5.4, Transforms: rotation in
@@ -8429,8 +8443,8 @@ root:
     argv: [--preset, bone]                                           # its command line (§5.6)
 ```
 
-- `grants:` lists tokens, or `{delegate.signals: [...]}` and `{net.origin: [...]}` to grant only
-  those signals or origins. With none, the module is granted `extend.tray` and `extend.settings`,
+- `grants:` lists tokens, or `{delegate.signals: [...]}`, `{net.origin: [...]}` and
+  `{proc.run: [...]}` to grant only those signals, origins or programs. With none, the module is granted `extend.tray` and `extend.settings`,
   as every loaded application has had; `grants: []` gives nothing; `deny:` takes tokens away.
   A module grants its own loads only what it holds, so a grant never widens down the tree. An
   unknown token warns.
@@ -8688,7 +8702,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`: it starts each entry, which so has `on_tick`'s bounds and not the Run action's (§2.3), and `(exec-console-run ID SOURCE)` returns the entry's number. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -9676,8 +9690,9 @@ messages and drops a message past that, as it always has, and keeps no other sta
 `channels:` entry with `capacity:` or `full:` gives it a policy
 ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
 
-- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
-  one message, so a large one still passes, alone.
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`): a string's or bytes'
+  length, any other value's CBOR length. An empty channel takes any one message, so a large one
+  still passes, alone.
 - `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
   `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
   until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
@@ -11205,6 +11220,10 @@ relay:
     `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
     `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
     main view only.
+  - Their names, teams and looks are tree state, the room's `conf.rooms.<room>.entities`
+    section; their poses are not. A server program with a read scope (`host.read_scope`, §9.8.5)
+    must let its watchers read that section, or they draw the vehicles unnamed (`~e<id>`), as
+    `team0`, in one colour, and `track: "entity:<name>"` finds none.
   - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
     the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
     not). There is no area of interest for a watcher yet.
@@ -11220,9 +11239,35 @@ relay:
     `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
     `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
   - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
-  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
-    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
-    cannot single them out.
+  - A document addresses them as it does its own nodes:
+    - **By name.** Each vehicle's `entity_<id>` node is also `entity:<name>` (its callsign, as the
+      relay's world names it: `ALPHA 1`), so a viewport follows one with
+      `track: "entity:ALPHA 1"` (or the main camera, `viewers.main.camera.track.target`). The
+      name holds across the relay's rebuilds of its world, which give the vehicle another id.
+      It is an alias of the node, not a node: it finds nothing while that vehicle is not drawn
+      as a node of its own (it has left, or is one of the batch past 32), and the camera waits
+      there until it is. Of two vehicles with one name the lower id has it. Past 32, the one the
+      main camera follows by name is drawn as a node of its own, as `entity_<id>` would be.
+    - **By tag.** Each vehicle's node carries the view tags `entities` and `team<N>`, its team
+      (`team0` when its world sets none), so a viewport's `show:` and `hide:`, its `override:`,
+      and the scene's `main_view:` reach them as they do tagged nodes of the document's scene
+      (§5.18). A map draws them larger with
+      `override: { entities: { transform: { scale: 14 } } }`, and `hide: [team2]` leaves one
+      side out. As for any tagged node, a viewport that names tags to `show:` draws the vehicles
+      only when it names `entities` (or their team) among them. The batch drawn at scale past 32
+      vehicles (`room_entities`) is not tagged: a `transform:` override on it would scale the
+      whole batch, the positions in it too. So past 32, tags reach only the vehicles drawn as
+      nodes of their own (the nearest few, and one a camera follows); every view draws the batch,
+      whatever its `show:` and `hide:`, and no `override:` but `"*"` restyles it (a `"*"`
+      `transform:` scales the positions in it too).
+    - A viewport whose `show:` names only the vehicles' tags is framed once, as any view is: if
+      it is framed before the first vehicle arrives, it is framed on the rest of what it shows.
+      Give a map its framing (`range:`, or a `track:`) when the vehicles may come late.
+    - Their callsigns float over them in the main view, whatever its `main_view:` hides.
+    - `arigl`'s conference mode gives the vehicles it draws their `entity:<name>` names but no
+      tags, so a conference document's `show:` lists draw them as before. A world link (§9.8.10)
+      tags the vehicles it draws only for a document whose `relay:` block asked for
+      `entities: true`.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -11348,9 +11393,12 @@ def scope(principal):                 # sync and quick
   - a delete of each subtree it could read and no longer can (a node above a path it can still
     read stays);
   - then one snapshot of what it can newly read.
-- **Not scoped.** Conference media and avatar poses are link-level, not tree state, so they are not
-  scoped. A blob a client fetches by its digest is not checked either; a client learns a digest
-  only from an entry it may read.
+- **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
+  they are not scoped. The room's entities' names, teams and looks are tree state
+  (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  client fetches by its digest is not checked either; a client learns a digest only from an entry
+  it may read.
 - **Rules.**
   - It needs `host.authenticate`. Without it, a program fails to start, and `arisrvx check` reports
     it.
@@ -12853,8 +12901,6 @@ last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs 
 the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
----
-
 ### 10.10 TCP and TLS sockets: the `net-*` verbs
 
 The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
@@ -12914,6 +12960,159 @@ own, so a program only queues and takes. Native hosts have them; a browser has n
   socket with `address_refused`, and its message names the line that would allow it.
 - Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
   `verbs:`), and its principal's network allowing the origin.
+
+### 10.11 Running programs: `proc-run`
+
+A document runs an OS program only when its host says which, the way it reaches the network only
+where its host says (§10.3). The design is
+[ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.10; the code is
+[`proc_host.h`](../inc/cvc/ariadne/proc_host.h) and, below it,
+[`cvc/core/proc_policy.h`](../inc/cvc/core/proc_policy.h) and
+[`cvc/core/process.h`](../inc/cvc/core/process.h).
+
+**The host's lines.** `ari`, `arigl`, `cvc exec` and `arisrv --doc` take the flags. Each `--proc-allow` line is a
+program and the arguments it may take:
+
+```sh
+ari run --proc-allow 'git status --short' --proc-allow 'git log --oneline -n {int}' doc.ari
+ari run --proc-policy tools.policy doc.ari
+```
+
+```
+# tools.policy
+allow git status --short
+allow git log --oneline -n {int}
+allow convert {path} -resize {int}x{int} {path}
+env LANG
+max-live 4
+```
+
+- The program is found on `PATH` when the host starts, or is an absolute path, and is fixed to
+  its absolute path then. A document names it as the line writes it.
+- Each later word is a literal, or holds placeholders:
+  - `{int}`: 1-18 digits, with a `-` only after a literal (`--level={int}`);
+  - `{word}`: letters, digits, `.`, `_` and `-`;
+  - `{path}`: a relative path under the working folder, with no `..`; checked again once
+    resolved;
+  - `{text}`: any text without control characters;
+  - `{text}...` as the last word takes any number of further arguments.
+- No word that starts with a placeholder takes an argument starting with `-`, so a document
+  can't slip in an option the line didn't write.
+- `PROGRAM *` takes any arguments, and a bare name takes none.
+- A call is allowed when one line matches it, word for word. The matcher walks each argument
+  once, in linear time, and is fuzzed (`fuzz_proc_pattern`).
+
+| Flag | Policy line | Default | What it does |
+|---|---|---|---|
+| `--proc-allow LINE` | `allow LINE` | none | a program and its arguments (repeatable) |
+| `--proc-policy FILE` | | none | FILE's lines (repeatable) |
+| `--proc-env NAME[=VALUE]` | `env NAME[=VALUE]` | none | programs also get NAME, from the host's environment or set to VALUE |
+| `--proc-allow-any` | (never a line) | off | the outermost document may run any program, with any arguments |
+| `--proc-max-live N` | `max-live N` | 8 | its programs at once |
+| `--proc-timeout S` | `timeout S` | 30 | a run's longest; a call may ask for less |
+| `--proc-max-output B` | `max-output B` | 1MiB | each captured stream; `truncated` says when one was cut |
+| `--proc-channel-capacity B` | `channel-capacity B` | 64KiB | each streaming channel (IO-9b) |
+| `--proc-kill-grace S` | `kill-grace S` | 2 | from SIGTERM to SIGKILL on POSIX |
+| `--proc-rate N` | `rate N` | 60 | starts a minute |
+
+A flag overrides a policy line. Without `--proc-allow`, `--proc-policy` or `--proc-allow-any`,
+there is no `proc-run` and `(has? "proc-run")` is false.
+
+**The verb.** The outermost local document's programs get it, with every line the host allows.
+A document it loads gets it only by asking and being granted:
+
+```yaml
+# tool.ari, the mounted document
+requires:
+  - {name: proc.run, programs: ["git status --short", convert]}
+# the document that loads it
+root:
+  - load: tool.ari
+    grants: [{proc.run: [git, "convert {path} -resize {int}x{int} {path}"]}]
+```
+
+- The mount runs only the host's lines that both its ask and its grant cover. An entry is a
+  program, which covers every line the host has for it, or one line as the host writes it.
+  Here it runs `git status --short` and the `convert` line, and nothing else.
+- A grant never widens down the tree: a mount passes on only the lines it may run itself.
+- `--proc-allow-any` stays the outermost document's: a mount never runs a program no line
+  allows, and its `(has? "proc.any")` is false.
+- A required `proc.run` that is not granted refuses the mount, naming the entries
+  (`proc.run git status --short`).
+- A sandboxed document never gets the verb (IO-9c), and neither do a relay's client programs.
+
+```lisp
+(proc-run "git" (list "log" "--oneline" "-n" "5") (dict "timeout" 10))
+;; => {code 0 stdout "..." stderr "" truncated #f signal nil timed_out #f ms 41}
+```
+
+- It is async: the program parks until the run ends, and the loop goes on meanwhile. It runs
+  in actions, not in `init:`.
+- OPTS:
+  - `stdin`: a string or bytes, written and then closed;
+  - `timeout`: seconds, at most the host's;
+  - `env`: a list of the host's names, which the program gets alone;
+  - `cwd`: a relative folder under the host's working folder;
+  - `binary`: `#t` for bytes; otherwise strings, with what is not UTF-8 replaced.
+- `code` is nil when a signal ended it, and `signal` names it. On Windows a program the host
+  stopped reads `SIGKILL`.
+- Refusals are exceptions the document can catch:
+  - a bad call (`TypeError`, `ValueError`): ARGS not a list of strings, more than 256 arguments
+    or 32 KiB, a NUL, an unknown option;
+  - a call no line allows, a `cwd` or `{path}` outside the working folder (`PermissionError`);
+  - past `--proc-max-live` or `--proc-rate` (`RuntimeError`).
+- What a program gets:
+  - no shell, and on Windows no batch file;
+  - its stdin, stdout and stderr, and no other descriptor;
+  - a process group (a job on Windows) that is stopped with it, when the run ends, the timeout
+    passes or its caller is killed;
+  - a clean environment: `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ` on POSIX (`PATH`,
+    `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `TEMP`, `TMP`, `USERPROFILE` and `LANG`
+    on Windows), where the host has them, and the `--proc-env` names. A document never sets a
+    value.
+
+**What the host says.** `--proc-allow-any` and each `*` line are warnings at start, before any
+screen opens. At exit the host repeats them and says how many programs ran (not for `check`):
+
+```
+ari: --proc-allow-any: doc.ari may run any program on this computer, with any arguments
+ari: --proc-allow 'tool *': doc.ari may run tool with any arguments
+ari: doc.ari: 3 programs run, 1 through unbounded lines
+```
+
+- While the document runs, `ari`'s notice line and arigl's window title end with
+  `(runs any program)`, and `(has? "proc.any")` is true.
+- `--log FILE` gets one line for each start and each exit: the program's path, the line it
+  matched and its argument count, never the arguments themselves.
+- A test stubs the verb with `cvc://testing/stubs.ari` (§13):
+  `(defun proc-run (&rest a) (stub-call "proc-run" a))`.
+
+**On a relay.** `arisrv --doc` takes the same flags, for its server document alone. Anything
+that document holds may have come from a client, so:
+
+- A client's own program (`client_programs:`, `client_guests:`) never has `proc-*`: its
+  environment's builder drops them, by name, through `apply` or as a string.
+- Every argument is checked against the operator's lines at the call, so a client's text
+  reaches a program only through a placeholder the operator wrote.
+- `--proc-allow-any` and each `*` line let it through unchecked, so arisrv says so on stderr
+  before its `relay up` line, and again at shutdown:
+
+  ```
+  [arisrv] WARNING: --proc-allow-any: the server document doc.ari may run any program on this host, with any arguments; text that clients send can reach them unchecked
+  ```
+
+- The `relay up` line ends `programs=off`, `programs=<N> lines`, `programs=<N> lines, <M>
+  unbounded` or `programs=any`.
+- The shutdown line adds `<K> programs run, <U> through unbounded lines`.
+- Each start, exit and refusal is a `[arisrv] proc:...` line on stderr. An unbounded start's
+  line carries its arguments, escaped and cut, as the only record of unchecked text that reached
+  a program. At most 10 refusal lines a second are written; the rest are counted.
+
+`ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
+`ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
+document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
+
+---
 
 ## 11. Caveats — what is not yet wired
 

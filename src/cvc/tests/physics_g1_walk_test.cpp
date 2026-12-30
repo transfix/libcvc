@@ -25,16 +25,19 @@
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cvc/core/exception.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/physics/g1_walker.h>
+#include <cvc/physics/getup_policy.h>
 #include <cvc/physics/mujoco_robot.h>
 #include <cvc/physics/walk_policy.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -199,6 +202,120 @@ std::string pushes(g1_walker &g1, double vx, int settle) {
   return marks;
 }
 
+// --- rough ground ------------------------------------------------------------------------------
+
+// Draw k of stream `seed`, uniform in [0, 1): SplitMix64, as mujoco-characters'
+// training/g1train/evaluate.py draws its courses (splitmix), so these courses are its.
+double splitmix(std::uint64_t seed, std::uint64_t k) {
+  std::uint64_t z =
+      seed * 0x9E3779B97F4A7C15ull + k * 0xBF58476D1CE4E5B9ull + 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  z ^= z >> 31;
+  return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// evaluate.py's course: a strip along +x, 8 m wide, of `res` m cells: flat from x = -2 to 3, the
+// feature for 10 m, then flat to 17; it is crossed at x = 14. The features: "bumps" (each sample
+// +-size m), "waves" (crossed sines of amplitude size m), "hill" and "valley" (size degrees up or
+// down for a third of it, level, back for a third), "steps" (size m every 0.5 m, up for half of it
+// and down again), "blocks" (30 slabs, 0.3 to 1 m on a side, each raised or sunk up to size m).
+struct course {
+  std::string name;
+  std::shared_ptr<cvc::height_field> field;
+  double x_end = 14.0;
+  std::vector<double> heights; // row-major, rows along y, as the field holds them
+  int rows = 0, cols = 0;
+};
+course rough_course(const std::string &feature, double size, double res, std::uint64_t seed = 0) {
+  const double length = 10.0, x0 = -2.0, y0 = -4.0;
+  const int nx = static_cast<int>(std::lround((length + 9.0) / res)) + 1;
+  const int ny = static_cast<int>(std::lround(8.0 / res)) + 1;
+  std::vector<double> z(static_cast<std::size_t>(nx) * ny, 0.0);
+  const double third = length / 3.0, t = std::tan(size * kPi / 180.0);
+  const int half = static_cast<int>(length / 0.5 / 2);
+  for (int r = 0; r < ny; ++r)
+    for (int c = 0; c < nx; ++c) {
+      const double X = x0 + c * res, Y = y0 + r * res;
+      const double s = std::clamp(X - 3.0, 0.0, length);
+      const bool inside = X > 3.0 && X < 3.0 + length;
+      const std::size_t i = static_cast<std::size_t>(r) * nx + c;
+      double &h = z[i];
+      if (feature == "bumps")
+        h = inside ? -size + 2.0 * size * splitmix(seed, i) : 0.0;
+      else if (feature == "waves")
+        h = inside ? 0.5 * size * (std::sin(1.3 * X) + std::sin(0.9 * Y + 1.0)) : 0.0;
+      else if (feature == "hill" || feature == "valley")
+        h = (feature == "hill" ? 1.0 : -1.0) *
+            (t * std::min(s, third) - t * std::clamp(s - 2.0 * third, 0.0, third));
+      else if (feature == "steps") {
+        const double k = std::floor(s / 0.5);
+        h = X < 3.0
+                ? 0.0
+                : size * std::min(k, double(half)) - size * std::clamp(k - half, 0.0, double(half));
+      }
+    }
+  if (feature == "blocks") {
+    std::uint64_t k = 0;
+    const auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * splitmix(seed, k++); };
+    for (int b = 0; b < static_cast<int>(length * 3); ++b) {
+      const double w = uniform(0.3, 1.0), l = uniform(0.3, 1.0);
+      const double cx = uniform(3.0, 3.0 + length), cy = uniform(-3.0, 3.0);
+      const double h = uniform(-size, size);
+      for (int r = 0; r < ny; ++r)
+        for (int c = 0; c < nx; ++c)
+          if (std::abs(x0 + c * res - cx) < w / 2 && std::abs(y0 + r * res - cy) < l / 2)
+            z[static_cast<std::size_t>(r) * nx + c] = h;
+    }
+  }
+  std::vector<float> f(z.size());
+  std::transform(z.begin(), z.end(), f.begin(), [](double v) { return static_cast<float>(v); });
+  char name[64];
+  std::snprintf(name, sizeof name, "%s(%g)", feature.c_str(), size);
+  course out;
+  out.name = name;
+  out.field = std::make_shared<cvc::height_field>(ny, nx, x0, y0, res, res, std::move(f));
+  out.heights = std::move(z);
+  out.rows = ny;
+  out.cols = nx;
+  return out;
+}
+
+// One crossing: from standing at the origin, told to walk forward at vx (and to hold its heading
+// not at all, as evaluate.py does not), until the pelvis passes the far side, it falls, or the time
+// evaluate.py allows (4 s + 1.6 times the walk at vx) runs out. Its books are its own (energy()).
+struct crossing {
+  bool crossed = false, fell = false;
+  double time = 0.0, distance = 0.0, joules = 0.0, watts = 0.0, cot = 0.0;
+};
+crossing cross(const course &c, const g1_network &net, double vx) {
+  g1_walker_options o = g1_on(c.field);
+  o.network = &net;
+  g1_walker g1(o);
+  g1.set_command(vx, 0.0, 0.0);
+  const double x0 = g1.pelvis_position().x;
+  const int periods = static_cast<int>((4.0 + c.x_end / vx * 1.6) / g1_walk_policy::control_period);
+  crossing r;
+  for (int k = 0; k < periods; ++k) {
+    g1.step();
+    if (g1.fallen()) {
+      r.fell = true;
+      break;
+    }
+    if (g1.pelvis_position().x >= c.x_end) {
+      r.crossed = true;
+      break;
+    }
+  }
+  const g1_energy e = g1.energy();
+  r.time = e.time;
+  r.distance = g1.pelvis_position().x - x0;
+  r.joules = e.total();
+  r.watts = e.time > 0.0 ? e.total() / e.time : 0.0;
+  r.cot = r.distance > 0.1 ? e.total() / (g1.robot().mass() * 9.81 * r.distance) : 0.0;
+  return r;
+}
+
 } // namespace
 
 // --- the policy ---------------------------------------------------------------------------------
@@ -213,6 +330,79 @@ TEST(G1WalkPolicy, AvailabilityMatchesTheBuild) {
     EXPECT_THROW(g1_walk_controller(), cvc::unsupported_exception);
     EXPECT_THROW(g1_walker(g1_on(nullptr)), cvc::unsupported_exception);
   }
+}
+
+// The walking networks (g1_network): unitree_rl_gym's, the default, and the rough-ground one
+// trained on from it, by name; a policy takes only a network of their shape, and its digest names
+// a network other than the default.
+// The courses are evaluate.py's, to the numbers mujoco-characters' tests/test_training.py checks.
+TEST(G1Walker, RoughCoursesAreEvaluatePys) {
+  EXPECT_NEAR(splitmix(0, 0), 0.88331081, 1e-8);
+  EXPECT_NEAR(splitmix(0, 1), 0.89347545, 1e-8);
+  EXPECT_NEAR(splitmix(0, 2), 0.02127944, 1e-8);
+  EXPECT_NEAR(splitmix(7, 5), 0.59312396, 1e-8);
+  const auto sum = [](const course &c) {
+    double t = 0.0;
+    for (const double h : c.heights)
+      t += h;
+    return t;
+  };
+  const course b = rough_course("blocks", 0.06, 0.25);
+  EXPECT_EQ(b.rows, 33);
+  EXPECT_EQ(b.cols, 77);
+  EXPECT_NEAR(*std::max_element(b.heights.begin(), b.heights.end()), 0.0580004, 1e-6);
+  EXPECT_NEAR(sum(b), 0.51582, 1e-4);
+  const course u = rough_course("bumps", 0.04, 0.25);
+  EXPECT_NEAR(sum(u), 1.42049, 1e-4);
+  EXPECT_NEAR(u.heights[16 * 77 + 30], -0.0276097, 1e-6);
+}
+
+TEST(G1WalkPolicy, NetworksByName) {
+  EXPECT_STREQ(g1_network_rlgym().name, "g1-rlgym");
+  EXPECT_STREQ(g1_network_rough().name, "g1-rough");
+  EXPECT_EQ(g1_network_named("g1-rlgym"), &g1_network_rlgym());
+  EXPECT_EQ(g1_network_named("g1-rough"), &g1_network_rough());
+  EXPECT_EQ(g1_network_named("g1-arms"), &g1_network_arms());
+  EXPECT_STREQ(g1_network_getup().name, "g1-getup");
+  EXPECT_EQ(g1_network_named("g1-run"), nullptr);
+  EXPECT_EQ(g1_network_named(nullptr), nullptr);
+  EXPECT_NE(std::string(g1_network_rough().source).find("mujoco-characters"), std::string::npos);
+  if (!g1_walk_policy::available()) {
+    EXPECT_EQ(g1_network_rough().lstm_wi, nullptr);
+    EXPECT_THROW(g1_walk_policy{g1_network_rough()}, cvc::unsupported_exception);
+    return;
+  }
+  for (const g1_network *n : {&g1_network_rlgym(), &g1_network_rough()}) {
+    EXPECT_EQ(n->inputs, 47);
+    EXPECT_EQ(n->units, 64);
+    EXPECT_EQ(n->hidden, 32);
+    EXPECT_EQ(n->outputs, 12);
+  }
+  EXPECT_EQ(g1_network_arms().inputs, 65);
+  EXPECT_EQ(g1_network_arms().outputs, 18);
+  EXPECT_EQ(g1_network_getup().inputs, g1_getup_policy::inputs);
+  EXPECT_EQ(g1_network_getup().outputs, g1_getup_policy::outputs);
+  EXPECT_FALSE(g1_walk_policy().swings_arms());
+  EXPECT_TRUE(g1_walk_policy(g1_network_arms()).swings_arms());
+  EXPECT_THROW(g1_walk_policy{g1_network_getup()}, cvc::physics_error);
+  EXPECT_THROW(g1_getup_policy{g1_network_rough()}, cvc::physics_error);
+  EXPECT_NE(g1_network_rough().mlp1_b, g1_network_rlgym().mlp1_b);
+  g1_network odd = g1_network_rough();
+  odd.hidden = 48;
+  EXPECT_THROW(g1_walk_policy{odd}, cvc::physics_error);
+  odd = g1_network_rough();
+  odd.lstm_wh = nullptr;
+  EXPECT_THROW(g1_walk_controller({}, {}, {}, odd), cvc::physics_error);
+  // The same observation, two networks: the same at reset, different once they act.
+  g1_walk_policy a, b{g1_network_rough()};
+  EXPECT_EQ(&a.network(), &g1_network_rlgym());
+  EXPECT_EQ(&b.network(), &g1_network_rough());
+  EXPECT_NE(a.digest(), b.digest()) << "the digest names the network";
+  walk_observation o;
+  o.pelvis_rotation = walk_rotation(quat{});
+  o.q = g1_walk_policy::servo().pose;
+  const g1_legs la = a.act(o, {0.5, 0.0, 0.0}, 0.02), lb = b.act(o, {0.5, 0.0, 0.0}, 0.02);
+  EXPECT_NE(la, lb);
 }
 
 TEST(G1WalkPolicy, JointsServosAndObservationHelpers) {
@@ -885,6 +1075,223 @@ TEST(G1Walker, WalksOnAHeightField) {
   const std::string marks = pushes(g1, 0.0, 150);
   std::printf("g1 push field 10 N s on the torso standing, 8 directions: %s\n", marks.c_str());
   EXPECT_EQ(marks, "oooooooo");
+}
+
+// Rough ground (docs/MUJOCO.md, "Rough ground"): the rough-ground network (g1_network_rough())
+// against unitree_rl_gym's on evaluate.py's courses, of 0.25 m cells (as it was trained on), at
+// 0.6 m/s. The rough-ground one must cross each without a fall; unitree_rl_gym's, trained on flat
+// ground, is shown beside it. Each crossing's energy comes from the walker's books
+// (g1_power_unitree: motors, copper and idle) from the start to the far side, and its cost of
+// transport is that over m g d.
+TEST(G1Walker, CrossesRoughGroundWithTheRoughNetwork) {
+  NEED_WALKER();
+  struct item {
+    const char *feature;
+    double size;
+  };
+  const item items[] = {{"flat", 0.0},    {"bumps", 0.04}, {"waves", 0.1},  {"hill", 10.0},
+                        {"valley", 10.0}, {"steps", 0.05}, {"blocks", 0.06}};
+  const double vx = 0.6;
+  int crossed[2] = {0, 0};
+  for (const item &it : items) {
+    const course c = rough_course(it.feature, it.size, 0.25);
+    const g1_network *nets[2] = {&g1_network_rough(), &g1_network_rlgym()};
+    crossing r[2];
+    for (int n = 0; n < 2; ++n) {
+      r[n] = cross(c, *nets[n], vx);
+      crossed[n] += r[n].crossed;
+      std::printf("g1 rough %-12s %-8s %s in %5.1f s, %5.2f m, %6.0f J, %5.1f W, cost of "
+                  "transport %.2f\n",
+                  c.name.c_str(), nets[n]->name,
+                  r[n].crossed ? "crossed"
+                  : r[n].fell  ? "FELL   "
+                               : "stuck  ",
+                  r[n].time, r[n].distance, r[n].joules, r[n].watts, r[n].cot);
+    }
+    EXPECT_TRUE(r[0].crossed) << "g1-rough on " << c.name;
+    if (r[0].crossed)
+      EXPECT_LT(r[0].cot, 2.0) << "g1-rough on " << c.name;
+  }
+  std::printf("g1 rough: g1-rough crossed %d of %zu courses, g1-rlgym %d\n", crossed[0],
+              std::size(items), crossed[1]);
+}
+
+// Arm swing (g1_network_arms(); docs/MUJOCO.md, "Arm swing"): walking at 0.8 m/s on the floor,
+// each arm swings against its own leg (the shoulder's pitch against the hip's, both about their
+// means over 5 s, correlate below -0.5) by at least 0.05 rad (standard deviation), and the walk
+// tracks as well as the rough-ground network's. What each draws and its cost of transport are
+// printed. Stopped, it stands with its arms at their walking pose.
+TEST(G1Walker, SwingsItsArmsWithTheArmsNetwork) {
+  NEED_WALKER();
+  struct run {
+    const g1_network *net;
+    double speed = 0.0, watts = 0.0, cot = 0.0, corr[2] = {0.0, 0.0}, swing[2] = {0.0, 0.0};
+  };
+  run runs[] = {{&g1_network_arms()}, {&g1_network_rough()}};
+  const auto &arm = g1_walk_policy::arm_joints();
+  for (run &r : runs) {
+    g1_walker_options o = g1_on(nullptr);
+    o.network = r.net;
+    g1_walker g1(o);
+    g1.set_command(0.8, 0.0, 0.0);
+    g1.step(150);
+    ASSERT_FALSE(g1.fallen()) << r.net->name;
+    const g1_energy e0 = g1.energy();
+    const vec3 p0 = g1.pelvis_position();
+    std::vector<double> sp[2], hp[2];
+    for (int k = 0; k < 250; ++k) {
+      g1.step();
+      ASSERT_FALSE(g1.fallen()) << r.net->name;
+      const g1_joints q = g1.joint_angles();
+      for (int f = 0; f < 2; ++f) {
+        sp[f].push_back(q[arm[static_cast<std::size_t>(3 * f)]]);
+        hp[f].push_back(q[6 * f]);
+      }
+    }
+    const g1_energy e1 = g1.energy();
+    const vec3 p1 = g1.pelvis_position();
+    const double d = std::hypot(p1.x - p0.x, p1.y - p0.y), t = e1.time - e0.time;
+    r.speed = d / t;
+    r.watts = (e1.total() - e0.total()) / t;
+    r.cot = (e1.total() - e0.total()) / (g1.robot().mass() * 9.81 * d);
+    for (int f = 0; f < 2; ++f) {
+      const std::size_t n = sp[f].size();
+      double ms = 0.0, mh = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        ms += sp[f][i] / n;
+        mh += hp[f][i] / n;
+      }
+      double ss = 0.0, hh = 0.0, sh = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        ss += (sp[f][i] - ms) * (sp[f][i] - ms);
+        hh += (hp[f][i] - mh) * (hp[f][i] - mh);
+        sh += (sp[f][i] - ms) * (hp[f][i] - mh);
+      }
+      r.swing[f] = std::sqrt(ss / n);
+      r.corr[f] = ss > 0.0 && hh > 0.0 ? sh / std::sqrt(ss * hh) : 0.0;
+    }
+    std::printf("g1 arms %-8s 0.8 m/s: %.3f m/s, %5.1f W, cost of transport %.2f; shoulder pitch "
+                "swing %.3f / %.3f rad, against the hip %+.2f / %+.2f\n",
+                r.net->name, r.speed, r.watts, r.cot, r.swing[0], r.swing[1], r.corr[0], r.corr[1]);
+    if (r.net == &g1_network_arms()) {
+      // Stopped, it stands, its arms easing to their walking pose.
+      g1.set_command(0.0, 0.0, 0.0);
+      for (int k = 0; k < 400 && !(g1.standing() && g1.controller().stand_blend() >= 1.0); ++k)
+        g1.step();
+      EXPECT_TRUE(g1.standing());
+      g1.step(50);
+      const g1_joints q = g1.joint_angles();
+      for (int k = 0; k < g1_walk_policy::arm_count; ++k)
+        EXPECT_NEAR(q[arm[static_cast<std::size_t>(k)]],
+                    g1_walk_policy::arm_pose()[static_cast<std::size_t>(k)], 0.1)
+            << "arm joint " << k;
+    }
+  }
+  for (int f = 0; f < 2; ++f) {
+    EXPECT_LT(runs[0].corr[f], -0.5) << (f ? "right" : "left") << " arm against its leg";
+    EXPECT_GT(runs[0].swing[f], 0.05) << (f ? "right" : "left") << " arm's swing";
+  }
+  EXPECT_NEAR(runs[0].speed, 0.8, 0.1);
+  EXPECT_NEAR(runs[0].speed, runs[1].speed, 0.1);
+}
+
+// Getting up (getup_policy.h, g1_walker_options::getup; docs/MUJOCO.md, "Getting up"): a G1
+// standing on the floor is knocked over by a 60 N s shove on the torso (0.1 s) from each of 8
+// directions; with the get-up network it must be standing again (the walking controller back, in
+// its stand mode) within 15 s of the shove, and then walk off at 0.5 m/s. The time from the fall to
+// standing and what it drew getting up are printed. A snapshot taken while it gets up replays to
+// the same bits, and a walker without the network lies where it fell.
+TEST(G1Walker, GetsUpAfterAFall) {
+  NEED_WALKER();
+  g1_walker_options o = g1_on(nullptr);
+  o.getup = &g1_network_getup();
+  g1_walker g1(o);
+  EXPECT_TRUE(g1.can_get_up());
+  const int torso = g1.robot().body("torso_link");
+  const double impulse = 60.0, duration = 0.1, f = impulse / duration;
+  int up = 0;
+  for (int i = 0; i < 8; ++i) {
+    g1.reset(0.0, 0.0, 0.0);
+    g1.step(100);
+    ASSERT_TRUE(g1.standing());
+    const double a = 2.0 * kPi * i / 8;
+    g1.robot().apply_wrench(torso, {f * std::cos(a), f * std::sin(a), 0.0});
+    g1.step(static_cast<int>(std::lround(duration / g1_walk_policy::control_period)));
+    g1.robot().clear_wrenches();
+    double fell_at = -1.0, stood_at = -1.0;
+    g1_energy at_fall;
+    for (int k = 0; k < 750 && stood_at < 0.0; ++k) {
+      g1.step();
+      if (fell_at < 0.0 && g1.getting_up()) {
+        fell_at = g1.time();
+        at_fall = g1.energy();
+      }
+      if (fell_at >= 0.0 && !g1.getting_up() && !g1.fallen())
+        stood_at = g1.time();
+    }
+    const g1_energy e = g1.energy();
+    const double t = stood_at - fell_at;
+    std::printf("g1 getup shove %d (%3.0f deg): %s", i, 45.0 * i,
+                fell_at < 0.0 ? "did not fall\n" : "");
+    if (fell_at >= 0.0) {
+      if (stood_at >= 0.0)
+        std::printf("up %.2f s after the fall, %.0f J (%.0f W)\n", t, e.total() - at_fall.total(),
+                    (e.total() - at_fall.total()) / t);
+      else
+        std::printf("still down after 15 s\n");
+    }
+    EXPECT_GE(fell_at, 0.0) << "a 60 N s shove knocks it over (" << i << ")";
+    if (stood_at < 0.0)
+      continue;
+    ++up;
+    // Standing again: the walking controller has it, and it walks off.
+    g1.set_command(0.5, 0.0, 0.0);
+    const vec3 p0 = g1.pelvis_position();
+    bool fell = false;
+    for (int k = 0; k < 150 && !fell; ++k) {
+      g1.step();
+      fell = g1.fallen();
+    }
+    const vec3 p1 = g1.pelvis_position();
+    EXPECT_FALSE(fell) << "walking off after getting up (" << i << ")";
+    EXPECT_GT(std::hypot(p1.x - p0.x, p1.y - p0.y), 0.8) << i;
+  }
+  std::printf("g1 getup: up again after %d of 8 shoves\n", up);
+  EXPECT_EQ(up, 8);
+
+  // A snapshot while it gets up replays to the bit.
+  g1.reset(0.0, 0.0, 0.0);
+  g1.step(100);
+  g1.robot().apply_wrench(torso, {f, 0.0, 0.0});
+  g1.step(5);
+  g1.robot().clear_wrenches();
+  for (int k = 0; k < 200 && !g1.getting_up(); ++k)
+    g1.step();
+  ASSERT_TRUE(g1.getting_up());
+  g1.step(20);
+  const g1_walker::snapshot mid = g1.save();
+  const std::uint64_t d0 = g1.digest();
+  g1.step(60);
+  const std::uint64_t d1 = g1.digest();
+  g1.restore(mid);
+  EXPECT_EQ(g1.digest(), d0);
+  g1.step(60);
+  EXPECT_EQ(g1.digest(), d1);
+
+  // Without the network it lies where it fell.
+  g1_walker plain(g1_on(nullptr));
+  EXPECT_FALSE(plain.can_get_up());
+  plain.step(100);
+  plain.robot().apply_wrench(plain.robot().body("torso_link"), {f, 0.0, 0.0});
+  plain.step(5);
+  plain.robot().clear_wrenches();
+  plain.step(500);
+  EXPECT_TRUE(plain.fallen());
+  EXPECT_FALSE(plain.getting_up());
+  // A bad settle time is refused.
+  g1_walker_options bad = o;
+  bad.getup_settle = -1.0;
+  EXPECT_THROW(g1_walker{bad}, cvc::physics_error);
 }
 
 TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
