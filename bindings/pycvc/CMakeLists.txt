@@ -355,6 +355,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_image:test_pycvc_image.py
              pycvc_model:test_pycvc_model.py
              pycvc_state:test_pycvc_state.py
+             pycvc_distributed_state:test_pycvc_distributed_state.py
              pycvc_async:test_pycvc_async.py
              pycvc_exec:test_pycvc_exec.py
              pycvc_exec_async:test_pycvc_exec_async.py
