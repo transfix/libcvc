@@ -946,7 +946,7 @@ CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
               const ActionIntrinsicProvider &own, std::uint64_t max_bytes,
-              const std::string &cov_text) {
+              const std::string &cov_text, const cvc::state_exec::stdio_sink *) {
   const auto err = [&](const std::string &m) {
     if (errors)
       errors->push_back(m);
@@ -20570,6 +20570,21 @@ std::vector<std::string> Runtime::take_reactive_warnings() {
   out.swap(m_->reactive_warnings); // reactive_warned stays -> still deduped across drains
   return out;
 }
+
+// ---- stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3) ----
+void Runtime::set_stdio(DocumentStdio) {}
+void Runtime::clear_stdio() {}
+std::optional<cvc::state_exec::stdio_sink> Runtime::stdio_sink_for(const std::string &) const {
+  return std::nullopt;
+}
+bool Runtime::pump_stdio() { return false; }
+bool Runtime::stdio_waits() const { return false; }
+bool Runtime::stdout_gone() const { return false; }
+bool Runtime::finish_stdio(double) { return true; }
+bool Runtime::programs_live() const { return true; }
+void Runtime::pump_between_frames() {}
+bool Runtime::wait_for_work(std::chrono::steady_clock::time_point) { return true; }
+void Runtime::wake() {}
 
 void Runtime::set_print_capture(bool on) {
   m_->print_queue->on.store(on, std::memory_order_relaxed);

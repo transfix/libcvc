@@ -450,6 +450,20 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   add_dependencies(ari_test_command_test ari)
   gtest_discover_tests(ari_test_command_test
                        PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # ari run --headless end to end (ari_stdio_test.cpp, ARIADNE_STDIO.md IO-3), and its pipelines,
+  # which CMake runs so that they need no shell.
+  add_executable(ari_stdio_test ari_stdio_test.cpp)
+  target_link_libraries(ari_stdio_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_definitions(ari_stdio_test PRIVATE
+                             ARI_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  add_dependencies(ari_stdio_test ari)
+  gtest_discover_tests(ari_stdio_test PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  add_test(NAME ari_stdio_pipeline
+           COMMAND ${CMAKE_COMMAND} -DARI=$<TARGET_FILE:ari>
+                   -DDOCS=${CMAKE_CURRENT_SOURCE_DIR}/tests
+                   -DWORK=${CMAKE_CURRENT_BINARY_DIR}/stdio_pipeline
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio_pipeline.cmake)
+  set_tests_properties(ari_stdio_pipeline PROPERTIES SKIP_REGULAR_EXPRESSION "skipped: ari was built")
   # Document coverage end to end (ari_coverage_test.cpp, ACV-5): ari test --coverage, the variable,
   # --mounted, shards adding up, and ari coverage report against its golden.
   add_executable(ari_coverage_test ari_coverage_test.cpp)

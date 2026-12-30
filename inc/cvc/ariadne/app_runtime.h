@@ -206,8 +206,9 @@ public:
   // Work a host extension does every frame: `hook` runs at the end of every drain(), on its
   // thread, after the document's programs and the scene service. A scripting host runs a Python
   // program's per-frame work here (pycvc.ari.Host's events, on_frame hooks and watches), so
-  // it runs whichever loop drives the frames. Hooks run in the order added.
-  void add_frame_hook(std::function<void()> hook);
+  // it runs whichever loop drives the frames. Hooks run in the order added. `keeps_running`: the
+  // hook is work of the document's own, so a headless run goes on while there is one (live()).
+  void add_frame_hook(std::function<void()> hook, bool keeps_running = false);
   // A host extension's part in each mounts: entry's life (Runtime::MountEvent): `hook` runs as an
   // application opens, before its state: and init:, and as it closes, on the host thread. The
   // relay's (relay_session.h) joins a mounted application's relay: block. Throw from an open to
@@ -379,6 +380,16 @@ public:
   // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
   // Null: print writes to stdout again, once the lines still queued have gone to the old one.
   void set_print_listener(std::function<void(const std::string &)> listener);
+  // The document's stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3;
+  // Runtime::set_stdio, document_stdio.h): set before load(), so that its init:'s output takes
+  // the same path as the rest from its first line. A host that sets none leaves print writing to
+  // stdout, and gives its programs no stdin.
+  void set_stdio(DocumentStdio io) { rt_.set_stdio(std::move(io)); }
+  void clear_stdio() { rt_.clear_stdio(); }
+  // Whether anything of the document could still run (Runtime::programs_live), or is on its way
+  // (idle()), or runs with each frame: a world, a scripting block's on_frame hook, a host
+  // extension's. When not, only its host's input could change it (run_headless ends then).
+  bool live() const;
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -652,6 +663,7 @@ private:
   std::map<std::string, InputScript> test_inputs_; // ... its scripted cases (§13)
   std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
+  bool frameWork_ = false;                         // one of them keeps the run going (live)
   std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);

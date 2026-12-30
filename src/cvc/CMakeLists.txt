@@ -1989,6 +1989,8 @@ list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp 
 list(APPEND SOURCE_FILES ariadne/camera_rig.cpp ariadne/scene_mirror.cpp ariadne/mirror_scene_adapter.cpp ariadne/mirror_nodes.cpp)
 # §13 scripted input for a document test and a snapshot: its steps and the player (input_script.h).
 list(APPEND SOURCE_FILES ariadne/input_script.cpp)
+# A document's stdin, stdout and stderr, and `ari run --headless`'s loop (ariadne-stdio, IO-3).
+list(APPEND SOURCE_FILES ariadne/document_stdio.cpp ariadne/headless.cpp)
 # SH17d-6b procedural nodes' parameter caps for an application in a process of its own
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
@@ -2127,6 +2129,8 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
+  ../../inc/cvc/ariadne/document_stdio.h
+  ../../inc/cvc/ariadne/headless.h
   ../../inc/cvc/ariadne/host_test.h
   ../../inc/cvc/ariadne/input_script.h
   ../../inc/cvc/ariadne/term_event.h

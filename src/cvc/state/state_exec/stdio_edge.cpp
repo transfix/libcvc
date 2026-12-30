@@ -1177,6 +1177,16 @@ bool stdio_driver::pass() {
   return moved;
 }
 
+std::deque<value_t> stdio_driver::take_unread() { return {}; }
+
+void stdio_driver::put_unread(std::deque<value_t>) {}
+
+std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &, std::uint64_t max_steps,
+                                     double max_seconds) {
+  sched.run(max_steps, max_seconds);
+  return 0;
+}
+
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
                              stdio_run_stats *stats) {
   constexpr std::uint64_t kSliceSteps = 20000;

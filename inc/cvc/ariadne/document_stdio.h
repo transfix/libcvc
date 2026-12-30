@@ -1,0 +1,65 @@
+/**
+ * @file document_stdio.h
+ * @brief A document's stdin, stdout and stderr, as its host gives them (IO-3,
+ *        docs/roadmap/ARIADNE_STDIO.md 5.4; docs/ARIADNE.md 9.9).
+ *
+ * A host that gives its document stdio makes a DocumentStdio before the load and hands it to
+ * AppRuntime::set_stdio (or Runtime::set_stdio). Every program of the document, its init: and its
+ * mounted modules' then has its three names bound to channels of its own scope
+ * (`<scope>.channels.stdout`), which the Runtime empties into the host's sink at each drain. A
+ * host that gives none keeps today's path: print writes to stdout.
+ *
+ * Three kinds of host:
+ *
+ * - **edge_stdio**: the OS's descriptors (`ari run --headless`, arigl's window). The outermost
+ *   document's own bytes go out unchanged; a mounted module's go labelled and escaped.
+ * - **line_stdio**: lines, for a host whose output isn't the document's: a full-screen UI's log,
+ *   a relay's. Each line is split off, escaped and capped before the host sees it, so no text can
+ *   write a line without the host's label (S10).
+ * - **console_stdio**: as print writes with no stdio at all.
+ */
+#ifndef CVC_ARIADNE_DOCUMENT_STDIO_H
+#define CVC_ARIADNE_DOCUMENT_STDIO_H
+
+#include <cvc/state/state_exec/stdio_edge.h>
+#include <functional>
+#include <string>
+#include <string_view>
+
+namespace cvc {
+namespace ariadne {
+
+/// What a host does with a document's stdin, stdout and stderr.
+struct DocumentStdio {
+  /// Where one scope's stdout and stderr go. `mount` is `scope` under the document's prefix
+  /// ("apps.notes") for a mounted module, "" for the document itself. Called on the host thread as
+  /// the scope's init: runs, and as the first of its programs starts.
+  std::function<cvc::state_exec::stdio_sink(const std::string &scope, const std::string &mount)>
+      sink;
+  /// The edge the outermost document's stdin is read from, which outlives the Runtime's use of
+  /// it (Runtime::clear_stdio). Null: stdin is at its end, so read-line gives nil at once. A
+  /// mounted module's always is.
+  cvc::state_exec::stdio_edge *in = nullptr;
+
+  explicit operator bool() const noexcept { return static_cast<bool>(sink); }
+};
+
+/// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone.
+DocumentStdio edge_stdio(cvc::state_exec::stdio_edge &edge, bool read_stdin = true);
+
+/// Each line a program writes: `mount` as DocumentStdio::sink's (already fit for a label), `line`
+/// as each_stdio_line gives it: no newline, escaped, at most kStdioLineBytes long.
+using StdioLineFn = std::function<void(cvc::state_exec::stdio_name name, const std::string &mount,
+                                       std::string_view line)>;
+/// Lines to `line`, on the host thread. A message is at least one line of its own unless it is
+/// empty, whatever it ends in.
+DocumentStdio line_stdio(StdioLineFn line);
+
+/// The host process's own stdout and stderr, as print and eprint write there with no stdio bound:
+/// escaped on a terminal, through the C++ streams.
+DocumentStdio console_stdio();
+
+} // namespace ariadne
+} // namespace cvc
+
+#endif // CVC_ARIADNE_DOCUMENT_STDIO_H

@@ -675,7 +675,9 @@ void AppRuntime::add_load_hook(LoadHook hook) {
     loadHooks_.push_back(std::move(hook));
 }
 
-void AppRuntime::add_frame_hook(std::function<void()> hook) {
+bool AppRuntime::live() const { return true; }
+
+void AppRuntime::add_frame_hook(std::function<void()> hook, bool) {
   if (hook)
     frameHooks_.push_back(std::move(hook));
 }

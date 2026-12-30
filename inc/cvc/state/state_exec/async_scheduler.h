@@ -158,6 +158,10 @@ struct family_options {
   std::vector<std::string> key_roots;
   /// The isolation walk's cap (isolation_options::max_nodes).
   std::size_t max_nodes = std::size_t{1} << 20;
+  /// Take a member whose stdin, stdout and stderr are its host's own edge's
+  /// (stdio_binding::host_edge), without them: where it is restored, that host's take their place.
+  /// False: any binding refuses, as the snapshot carries none.
+  bool host_stdio = false;
 };
 
 /// Whether a family can be snapshotted (async_scheduler::can_snapshot). A refusal names the

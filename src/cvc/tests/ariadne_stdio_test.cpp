@@ -1,0 +1,849 @@
+// IO-3b (docs/roadmap/ARIADNE_STDIO.md 5.4; document_stdio.h, headless.h): a document's stdin,
+// stdout and stderr. What a host's ends hear from init: on, from the document and its mounted
+// modules, in each group a document's programs run in; whose bytes reach stdout as they are and
+// whose are labelled; and `ari run --headless`'s loop over real pipes: every byte, a reader that
+// left, signals, the exit rules, the frame rate, and an idle document's CPU. The ari binary's own
+// tests are src/ari/ari_stdio_test.cpp.
+
+#include "os_pipe.h"
+#include "temp_path.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/document_stdio.h>
+#include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/headless.h>
+#include <cvc/ariadne/host_warnings.h>
+#include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/stdio_edge.h>
+#include <cvc/state/state_exec/stdio_pump.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <limits>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#endif
+
+using namespace cvc::ariadne;
+using namespace cvc_test; // os_pipe.h
+namespace fs = std::filesystem;
+namespace se = cvc::state_exec;
+using namespace std::chrono_literals;
+
+namespace {
+
+// Every document here is a YAML file, and a module opens as a frame is laid out.
+#define REQUIRE_HOST()                                                                             \
+  do {                                                                                             \
+    if (!AppRuntime::have_yaml() || !FtxuiBackend::available())                                    \
+      GTEST_SKIP() << "libcvc built without yaml-cpp or FTXUI";                                    \
+  } while (0)
+
+bool under_sanitizer() { // the sanitizer jobs set it; their builds run several times slower
+  const char *v = std::getenv("CVC_LOCKS_SANITIZER");
+  return v && *v && std::string(v) != "0";
+}
+
+// One message a host's end was given.
+struct Said {
+  std::string mount; // "" for the document's own
+  se::stdio_name name;
+  std::string text;
+};
+
+// A host's ends that keep what they are given, with `room` for each write and a consumer that may
+// have left.
+struct Ears {
+  std::vector<Said> said;
+  std::size_t room = std::numeric_limits<std::size_t>::max();
+  DocumentStdio stdio() {
+    DocumentStdio io;
+    io.sink = [this](const std::string &, const std::string &mount) {
+      se::stdio_sink s;
+      s.room = [this](se::stdio_name) { return room; };
+      s.write = [this, mount](se::stdio_name n, const se::value_t &m) {
+        said.push_back({mount, n, se::stdio_payload(m)});
+      };
+      return s;
+    };
+    return io;
+  }
+  std::string text(se::stdio_name n = se::stdio_name::out, const std::string &mount = {}) const {
+    std::string all;
+    for (const Said &s : said)
+      if (s.name == n && s.mount == mount)
+        all += s.text;
+    return all;
+  }
+};
+
+// A document in a folder of its own, laid out by a real backend as `ari run --headless` does.
+struct Doc {
+  fs::path dir;
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art;
+  std::vector<std::string> warned;
+  explicit Doc(const std::string &name)
+      : dir(process_temp_path("ariadne_stdio_test_" + name)), art(app, "ui.docs.io") {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    art.set_backend(be);
+    art.register_quit();
+    art.set_warning_listener([this](const std::string &w) { warned.push_back(w); });
+  }
+  ~Doc() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  void write(const std::string &file, const std::string &text) const {
+    std::ofstream(dir / file, std::ios::binary) << "meta: {min_libcvc: 3.4.0}\n" << text;
+  }
+  void load(const std::string &text) {
+    write("doc.ari", text);
+    for (const std::string &w : art.load((dir / "doc.ari").string()))
+      warned.push_back(w);
+  }
+  void lay_out() { be.render_to_string(art.runtime(), 80, 24, false); }
+  void frame() {
+    art.drain();
+    lay_out();
+  }
+  template <class Pred> bool until(Pred pred) {
+    return eventually([&] {
+      frame();
+      return pred();
+    });
+  }
+  std::string val(const std::string &key) {
+    cvc::state *n = cvc::state::instance(app).findDescendant("ui.docs.io." + key);
+    return n ? n->value() : std::string();
+  }
+  std::string warnings() const {
+    std::string all;
+    for (const std::string &w : warned)
+      all += w + "\n";
+    return all;
+  }
+};
+
+const char *const kRoot = "root:\n  - text: x\n";
+
+// An on_tick: that runs `body` once, at the first frame.
+std::string once(const std::string &body) {
+  return "on_tick: |\n  (if (not (state-exists \"once\"))\n    (begin (state-set \"once\" 1)\n    "
+         " " +
+         body + "))\n";
+}
+
+const char *const kRow100 = "0123456789012345678901234567890123456789012345678901234567890123456789"
+                            "0123456789012345678901";
+
+// What print_rows' program prints: a number and a string, which print quotes.
+std::string rows(int from, int n) {
+  std::string all;
+  for (int i = from; i < from + n; ++i)
+    all += std::to_string(100000 + i) + " \"" + kRow100 + "\"\n";
+  return all;
+}
+std::string print_rows(int from, int n) {
+  return "(begin (set i " + std::to_string(100000 + from) + ") (while (< i " +
+         std::to_string(100000 + from + n) + ") (begin (print i \"" + kRow100 +
+         "\") (set i (+ i 1)))))";
+}
+
+} // namespace
+
+// ── a host's ends (Runtime::set_stdio) ──────────────────────────────────────────────────────────
+
+// init:'s lines and a later program's take one path from the first, so a document never writes in
+// two encodings; nothing of either reaches the process's own stdout or stderr.
+TEST(DocumentStdio, InitAndLaterLinesTakeOnePath) {
+  REQUIRE_HOST();
+  Doc d("one_path");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  d.load(
+      "init: |\n  (begin (print \"one\") (eprint \"two\") (msg-send \"stdout\" \"three\\n\"))\n" +
+      once("(begin (print \"four\") (state-set \"done\" 1))") + kRoot);
+  EXPECT_EQ(ears.text(), "\"one\"\nthree\n") << "init:'s came with the load";
+  const bool done = d.until([&] { return d.val("done") == "1"; });
+  const std::string err = testing::internal::GetCapturedStderr();
+  const std::string out = testing::internal::GetCapturedStdout();
+  ASSERT_TRUE(done) << d.warnings();
+  EXPECT_EQ(ears.text(), "\"one\"\nthree\n\"four\"\n");
+  EXPECT_EQ(ears.text(se::stdio_name::err), "\"two\"\n");
+  EXPECT_EQ(out, "");
+  EXPECT_EQ(err, "");
+}
+
+// init: runs to its end before the document does, so its stdin is at its end: a read-line there
+// gives nil at once and leaves the input to the document's programs.
+TEST(DocumentStdio, InitsReadLineIsAtItsEnd) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  put(in.w, "first\n");
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("init_read");
+  d.art.set_stdio(edge_stdio(edge));
+  const auto from = std::chrono::steady_clock::now();
+  d.load("init: (state-set \"init\" (if (is-null (read-line)) \"nil\" \"a line\"))\n" +
+         once("(state-set \"got\" (read-line))") + kRoot);
+  EXPECT_LT(std::chrono::steady_clock::now() - from, 4s) << "init: waited for a line";
+  EXPECT_EQ(d.val("init"), "nil") << d.warnings();
+  EXPECT_FALSE(d.art.init_failed()) << d.warnings();
+  EXPECT_TRUE(d.until([&] { return d.val("got") == "first\n"; })) << d.val("got") << d.warnings();
+  in.close_w();
+  d.art.clear_stdio();
+}
+
+// An init: may print more than its channel holds: its host takes it as it runs.
+TEST(DocumentStdio, AnInitThatPrintsMoreThanItsChannelHoldsLosesNothing) {
+  REQUIRE_HOST();
+  Doc d("init_flood");
+  Ears ears;
+  ears.room = 10000; // a pass at a time
+  d.art.set_stdio(ears.stdio());
+  d.load("init: |\n  " + print_rows(0, 2000) + "\n" + kRoot);
+  EXPECT_FALSE(d.art.init_failed()) << d.warnings();
+  EXPECT_EQ(ears.text(), rows(0, 2000));
+}
+
+// The critic's first blocking issue: a mounted module that prints more than the 64 KiB its
+// stdout holds. Its scope is emptied as the document's is, so it goes on; its init:'s output too.
+TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
+  REQUIRE_HOST();
+  Doc d("mount");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari", "init: |\n  " + print_rows(0, 1000) + "\n" +
+                         once("(begin " + print_rows(1000, 2000) + " (state-set \"done\" 1))") +
+                         kRoot);
+  d.load("root:\n  - load: kid.ari\n    as: kid\n");
+  ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; }))
+      << ears.text(se::stdio_name::out, "includes.kid").size() << " bytes; " << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), rows(0, 3000));
+  EXPECT_EQ(ears.text(), "") << "a mount's output came as the document's own";
+}
+
+// A mount reads no stdin: it is the document's, and a mount's is at its end.
+TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  put(in.w, "for the document\n");
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("stdin");
+  d.art.set_stdio(edge_stdio(edge));
+  d.write("kid.ari",
+          once("(state-set \"got\" (if (is-null (read-line)) \"nil\" \"a line\"))") + kRoot);
+  d.load("root:\n  - load: kid.ari\n    as: kid\n");
+  ASSERT_TRUE(d.until([&] { return !d.val("includes.kid.got").empty(); })) << d.warnings();
+  EXPECT_EQ(d.val("includes.kid.got"), "nil");
+  d.art.run_program("(state-set \"got\" (read-line))");
+  EXPECT_TRUE(d.until([&] { return d.val("got") == "for the document\n"; })) << d.warnings();
+  in.close_w();
+  d.art.clear_stdio();
+}
+
+// The host's ends change under a running program: what it wrote before goes to the old ones, what
+// it writes next to the new, and with none it prints to stdout again.
+TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {
+  REQUIRE_HOST();
+  Doc d("change");
+  Ears first, second;
+  d.art.set_stdio(first.stdio());
+  d.load("on_tick: (begin (print (state-get \"say\")) (state-set \"n\" (+ 1 (int (state-get "
+         "\"n\")))))\nstate: {n: 0, say: a}\n" +
+         std::string(kRoot));
+  const auto ticks = [&](int more) {
+    const int upto = std::atoi(d.val("n").c_str()) + more;
+    return d.until([&] { return std::atoi(d.val("n").c_str()) >= upto; });
+  };
+  ASSERT_TRUE(ticks(2)) << d.warnings();
+  d.art.set_stdio(second.stdio());
+  cvc::state::instance(d.app)("ui.docs.io.say").value("b");
+  ASSERT_TRUE(ticks(3)) << d.warnings();
+  EXPECT_NE(first.text().find("\"a\"\n"), std::string::npos) << first.text();
+  EXPECT_EQ(first.text().find("\"b\"\n"), std::string::npos) << first.text();
+  EXPECT_NE(second.text().find("\"b\"\n"), std::string::npos) << second.text();
+  const std::size_t heard = second.said.size();
+  testing::internal::CaptureStdout();
+  d.art.clear_stdio();
+  cvc::state::instance(d.app)("ui.docs.io.say").value("c");
+  const bool on = ticks(3);
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_TRUE(on) << d.warnings();
+  EXPECT_NE(out.find("\"c\"\n"), std::string::npos) << out;
+  EXPECT_EQ(second.said.size(), heard);
+}
+
+// A reload keeps the ends: what the old document wrote is written, and the new one's follows.
+TEST(DocumentStdio, AReloadKeepsTheEnds) {
+  REQUIRE_HOST();
+  Doc d("reload");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.load(once("(begin (print \"old\") (state-set \"done\" 1))") + kRoot);
+  ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+  d.load("init: (print \"new init\")\non_tick: |\n  (if (not (state-exists \"again\"))\n"
+         "    (begin (state-set \"again\" 1) (print \"new\") (state-set \"redone\" 1)))\n" +
+         std::string(kRoot));
+  ASSERT_TRUE(d.until([&] { return d.val("redone") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), "\"old\"\n\"new init\"\n\"new\"\n");
+}
+
+// A pump between two frames runs what can run and moves what was printed, and starts no frame: a
+// program in (await) waits for the next one.
+TEST(DocumentStdio, APumpBetweenFramesStartsNone) {
+  REQUIRE_HOST();
+  Doc d("between");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.load("on_tick: (state-set \"ticks\" (+ 1 (int (state-get \"ticks\"))))\nstate: {ticks: 0}\n" +
+         std::string(kRoot));
+  d.art.run_program("(begin (print 1) (await) (print 2))");
+  ASSERT_TRUE(d.until([&] { return ears.text() == "1\n"; })) << d.warnings();
+  const std::string ticks = d.val("ticks");
+  for (int i = 0; i < 5; ++i)
+    d.art.runtime().pump_between_frames();
+  EXPECT_EQ(ears.text(), "1\n") << "(await) crossed no frame";
+  EXPECT_EQ(d.val("ticks"), ticks);
+  EXPECT_TRUE(d.until([&] { return ears.text() == "1\n2\n"; })) << ears.text();
+}
+
+// ── lines, for a host that labels them (line_stdio) ─────────────────────────────────────────────
+
+// The critic's second blocking issue, for every host that logs lines: a program's text can end
+// neither the line it is on nor the label before it.
+TEST(DocumentStdio, NoTextStartsALineWithoutItsHostsLabel) {
+  REQUIRE_HOST();
+  Doc d("lines");
+  std::vector<std::string> lines;
+  d.art.set_stdio(
+      line_stdio([&](se::stdio_name n, const std::string &mount, std::string_view line) {
+        lines.push_back("[" + mount + "] " + se::to_string(n) + ": " + std::string(line));
+      }));
+  d.write("kid.ari",
+          "init: (msg-send \"stdout\" \"i1\\n[] stdout: i2\\n\")\n" +
+              once("(begin (msg-send \"stderr\" \"\\x1b]2;t\\x07\") (msg-send \"stdout\" \"cut\")"
+                   " (state-set \"done\" 1))") +
+              kRoot);
+  d.load("init: (msg-send \"stdout\" \"a\\n[includes.kid] stdout: b\\rc\")\nroot:\n  - load: "
+         "kid.ari\n    as: "
+         "kid\n");
+  ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_EQ(lines, (std::vector<std::string>{
+                       "[] stdout: a", "[] stdout: [includes.kid] stdout: b\\x0dc",
+                       "[includes.kid] stdout: i1", "[includes.kid] stdout: [] stdout: i2",
+                       "[includes.kid] stdout: cut", "[includes.kid] stderr: \\x1b]2;t\\x07"}));
+  lines.clear();
+  d.art.run_program("(print \"" + std::string(10000, 'y') + "\")");
+  ASSERT_TRUE(d.until([&] { return lines.size() >= 3; })) << d.warnings();
+  for (const std::string &l : lines)
+    EXPECT_LE(l.size(), se::kStdioLineBytes + 16) << "S5: each line is capped";
+}
+
+// ── the document's groups ───────────────────────────────────────────────────────────────────────
+
+// An action in a group of its own can't be parked by a full stdout in the document's: what it
+// sends then is dropped, never kept without a bound, and the user is told how many.
+TEST(DocumentStdio, AnActionGroupsPrintToAFullStdoutIsDroppedAndSaid) {
+  REQUIRE_HOST();
+  Doc d("action_group");
+  cvc::state &root = cvc::state::instance(d.app);
+  root("state_exec.locks.threading").value(std::string("shared"));
+  cvc::pool_options o;
+  o.threads = 2;
+  d.app.exec_pool(o);
+  root("ariadne.exec.isolate_documents").value(std::string("true"));
+  root("ariadne.exec.parallel_actions").value(std::string("2"));
+  root("ariadne.limits.action_max_time").value(std::string("30"));
+  Ears ears;
+  ears.room = 0;
+  d.art.set_stdio(ears.stdio());
+  d.load(kRoot);
+  d.frame();
+  ASSERT_EQ(d.art.runtime().action_groups().size(), 2u);
+  bool ended = false;
+  std::string how;
+  const std::string y = " \"" + std::string(40000, 'y') + "\")";
+  d.art.runtime().run_program("(begin (print 1" + y + " (print 2" + y + " (print 3" + y + ")",
+                              [&](const std::string &e) {
+                                ended = true;
+                                how = e;
+                              });
+  ASSERT_TRUE(d.until([&] { return ended; })) << "a print waited in another group";
+  EXPECT_EQ(how, "");
+  EXPECT_TRUE(d.until([&] { return d.warnings().find("to stdout dropped") != std::string::npos; }))
+      << d.warnings();
+  EXPECT_TRUE(d.art.runtime().stdio_waits());
+  ears.room = std::numeric_limits<std::size_t>::max();
+  ASSERT_TRUE(d.until([&] { return !d.art.runtime().stdio_waits(); }));
+  EXPECT_EQ(ears.text().substr(0, 2), "1 ");
+  EXPECT_LT(ears.text().size(), 120000u) << "all of it was kept, past the bound";
+}
+
+// A host that binds every program doesn't take spawn-isolated's groups away: the child runs in
+// one of the document's spawn groups, as with no stdio, and prints through the same ends.
+TEST(DocumentStdio, ASpawnIsolatedChildKeepsItsGroupAndPrintsHere) {
+  REQUIRE_HOST();
+  Doc d("spawn_group");
+  cvc::state &root = cvc::state::instance(d.app);
+  root("state_exec.locks.threading").value(std::string("shared"));
+  cvc::pool_options o;
+  o.threads = 2;
+  d.app.exec_pool(o);
+  root("ariadne.exec.isolate_documents").value(std::string("true"));
+  root("ariadne.exec.spawn_groups").value(std::string("2"));
+  root("ariadne.limits.action_max_time").value(std::string("30"));
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.load(kRoot);
+  d.frame();
+  ASSERT_EQ(d.art.runtime().spawn_groups().size(), 2u);
+  d.art.run_program("(state-set \"pid\" (spawn-isolated \"(begin (print \\\"from the child\\\")"
+                    " (msg-recv \\\"never\\\"))\"))");
+  ASSERT_TRUE(d.until([&] { return ears.text() == "\"from the child\"\n"; }))
+      << ears.text() << d.warnings();
+  const int pid = std::atoi(d.val("pid").c_str());
+  bool in_a_spawn_group = false;
+  for (se::exec_group *g : d.art.runtime().spawn_groups())
+    in_a_spawn_group = in_a_spawn_group || g->sched().get_process_info(pid).has_value();
+  EXPECT_TRUE(in_a_spawn_group) << "pid " << pid << " ran in its caller's group";
+}
+
+// ── what a host's warnings say of a program's output ────────────────────────────────────────────
+
+TEST(LiveWarningsStdio, AMountsLineNamesItBeforeTheColon) {
+  LiveWarnings live("ari", "", LiveWarnings::Live::log_only);
+  live.print("mine");
+  live.print("theirs", "includes.kid");
+  live.eprint("wrong\nari: print: forged", "includes.kid");
+  EXPECT_EQ(live.prints(), 2u);
+  EXPECT_EQ(live.eprints(), 2u);
+  testing::internal::CaptureStderr();
+  live.summarize({"ari: one\n\x1b[2Jtwo"});
+  std::string err = testing::internal::GetCapturedStderr();
+  err.erase(std::remove(err.begin(), err.end(), '\r'), err.end());
+  EXPECT_EQ(err, "ari: print: mine\n"
+                 "ari: print [includes.kid]: theirs\n"
+                 "ari: stderr [includes.kid]: wrong\n"
+                 "ari: stderr [includes.kid]: ari: print: forged\n"
+                 "ari: 2 lines printed while the document ran (above)\n"
+                 "ari: 2 lines written to stderr while the document ran (above)\n"
+                 "ari: warning: one\n"
+                 "ari: warning: \\x1b[2Jtwo\n");
+}
+
+TEST(LiveWarningsStdio, AWarningsLinesAreEachLabelledAndEscaped) {
+  EXPECT_EQ(labelled_lines("ari: warning", "a\n[x] b\x1b[0m\r"),
+            "ari: warning: a\nari: warning: [x] b\\x1b[0m\\x0d\n");
+}
+
+// R4's rule for the host's own lines: a reader of stderr that stopped reading holds nothing up.
+// The lines past the queue are dropped and counted; the frame never waits.
+TEST(LiveWarningsStdio, AStderrFloodToAFullPipeNeverStallsTheFrame) {
+  os_pipe in, out, err;
+  in.close_w();
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  LiveWarnings live("ari", "", LiveWarnings::Live::always);
+  live.use_edge(&edge);
+  const std::string line(1000, 'z');
+  const auto from = std::chrono::steady_clock::now();
+  for (int i = 0; i < 2000; ++i) // 2 MB into a pipe and a queue that hold far less
+    live(line);
+  EXPECT_LT(std::chrono::steady_clock::now() - from, 20s);
+  EXPECT_FALSE(live.flush(0.05)) << "the pipe took 2 MB";
+  live.use_edge(nullptr);
+  EXPECT_FALSE(edge.finish(100ms));
+}
+
+// ── `ari run --headless` (run_headless) ─────────────────────────────────────────────────────────
+
+namespace {
+
+// A headless host over three pipes: the document's input fed from a thread, its two outputs read
+// on two others.
+struct Headless {
+  os_pipe in, out, err;
+  std::optional<se::stdio_edge> edge;
+  std::optional<Doc> doc;
+  std::optional<pipe_feeder> feeder;
+  std::string got, said; // stdout, stderr
+  std::thread reads, hears;
+  HeadlessOptions options;
+  HeadlessExit how;
+  int frames = 0;
+  double seconds = 0;
+
+  explicit Headless(const std::string &name, bool raw = false, bool bytes = false) {
+    se::stdio_edge_options o = pipes(in.r, out.w, err.w);
+    o.raw = raw;
+    o.stdin_bytes = bytes;
+    edge.emplace(o);
+    doc.emplace(name);
+    doc->art.set_stdio(edge_stdio(*edge));
+    options.edge = &*edge;
+    options.frame = [this] {
+      ++frames;
+      doc->lay_out();
+    };
+  }
+  ~Headless() {
+    doc.reset();
+    edge.reset();
+    feeder.reset();
+    out.close_w();
+    err.close_w();
+    join();
+  }
+  void feed(std::string bytes) { feeder.emplace(in, std::move(bytes)); }
+  void read_all() {
+    reads = std::thread([this] { got = slurp(out.r); });
+    hears = std::thread([this] { said = slurp(err.r); });
+  }
+  void join() {
+    if (reads.joinable())
+      reads.join();
+    if (hears.joinable())
+      hears.join();
+  }
+  const HeadlessExit &run() {
+    const auto from = std::chrono::steady_clock::now();
+    how = run_headless(doc->art, options);
+    seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    edge.reset(); // it never closes what it was given
+    out.close_w();
+    err.close_w();
+    join();
+    return how;
+  }
+};
+
+// cat: each stdin message back out, until the input ends.
+const std::string kCat = "on_tick: |\n"
+                         "  (begin\n"
+                         "    (set m (read-line))\n"
+                         "    (while (not (is-null m))\n"
+                         "      (begin (msg-send \"stdout\" m) (set m (read-line))))\n"
+                         "    (quit))\n" +
+                         std::string(kRoot);
+
+// This process's CPU time so far, in seconds.
+double cpu_seconds() {
+#if defined(_WIN32)
+  FILETIME made, ended, kernel, user;
+  GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user);
+  const auto s = [](const FILETIME &t) {
+    return ((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7;
+  };
+  return s(kernel) + s(user);
+#else
+  rusage u{};
+  getrusage(RUSAGE_SELF, &u);
+  const auto s = [](const timeval &t) { return t.tv_sec + t.tv_usec / 1e6; };
+  return s(u.ru_utime) + s(u.ru_stime);
+#endif
+}
+
+} // namespace
+
+// R1: every byte there is, in chunks (--stdin-bytes), through a document and out unchanged.
+TEST(Headless, CatPassesEveryByteUnchanged) {
+  REQUIRE_HOST();
+  Headless h("cat_bytes", /*raw=*/false, /*bytes=*/true);
+  std::string all;
+  std::uint32_t x = 1;
+  for (int i = 0; i < 300000; ++i) {
+    x = x * 1664525u + 1013904223u;
+    all += static_cast<char>(i < 256 ? i : (x >> 24));
+  }
+  h.doc->load(kCat);
+  h.feed(all);
+  h.read_all();
+  const HeadlessExit &how = h.run();
+  EXPECT_EQ(how.status, 0) << h.said << h.doc->warnings();
+  EXPECT_TRUE(how.written);
+  EXPECT_EQ(h.got.size(), all.size());
+  EXPECT_TRUE(h.got == all) << "the bytes changed";
+  EXPECT_EQ(h.said, "");
+}
+
+// Line mode passes text: UTF-8, a CRLF, an escape sequence and a last line without its newline.
+TEST(Headless, LinesPassUnchanged) {
+  REQUIRE_HOST();
+  Headless h("cat_lines");
+  const std::string text = "caf\xc3\xa9 \xe6\x97\xa5\n\r\ntwo\r\n\x1b[31mred\x1b[0m\n\nlast";
+  h.doc->load(kCat);
+  h.feed(text);
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.said << h.doc->warnings();
+  EXPECT_EQ(h.got, text);
+}
+
+TEST(Headless, AnEmptyStdinEndsTheDocument) {
+  REQUIRE_HOST();
+  Headless h("empty");
+  h.doc->load(kCat);
+  h.feed("");
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.said << h.doc->warnings();
+  EXPECT_EQ(h.got, "");
+  EXPECT_LT(h.seconds, 20);
+}
+
+// The status is (quit code)'s, else 0, and 1 when init: failed; the output before it is written.
+TEST(Headless, TheQuitCodeIsTheExitStatus) {
+  REQUIRE_HOST();
+  {
+    Headless h("quit7");
+    h.doc->load(once("(begin (print \"last words\") (quit 7))") + kRoot);
+    h.read_all();
+    EXPECT_EQ(h.run().status, 7) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"last words\"\n");
+  }
+  {
+    Headless h("init_failed");
+    h.doc->load("init: (no-such-verb)\n" + std::string(kRoot));
+    h.read_all();
+    EXPECT_EQ(h.run().status, 1);
+  }
+  {
+    Headless h("init_quit");
+    h.doc->load("init: (begin (print \"only init\") (quit 4))\n" + std::string(kRoot));
+    h.read_all();
+    EXPECT_EQ(h.run().status, 4) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"only init\"\n");
+  }
+}
+
+// Nothing left that can run: a document whose programs have ended, whatever its stdin would
+// bring, and one that only waits for keys no terminal will send.
+TEST(Headless, EndsWhenNothingIsLeftToRun) {
+  REQUIRE_HOST();
+  {
+    Headless h("no_programs");
+    h.doc->load("init: (print \"hello\")\non_key: (print \"key\")\n" + std::string(kRoot));
+    h.read_all(); // stdin stays open
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"hello\"\n");
+    EXPECT_LT(h.seconds, 20);
+  }
+  {
+    // A child an init: can't leave behind, an action does: the run goes on until it ends.
+    Headless h("child");
+    h.doc->load(kRoot);
+    h.doc->art.run_program("(spawn \"(begin (sleep 0.3) (print \\\"late\\\"))\")");
+    h.read_all();
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    EXPECT_EQ(h.got, "\"late\"\n");
+  }
+}
+
+// S9: the reader of stdout leaves. The printer doesn't fill a queue no one reads: the run ends
+// with SIGPIPE's status, on every system.
+TEST(Headless, AReaderThatLeftEndsTheRun) {
+  REQUIRE_HOST();
+  Headless h("reader_left");
+  h.doc->load("on_tick: (while t (print 1))\n" + std::string(kRoot));
+  h.hears = std::thread([&h] { h.said = slurp(h.err.r); });
+  h.reads = std::thread([&h] {
+    h.got = read_some(h.out.r, 2);
+    h.out.close_r();
+  });
+  const HeadlessExit &how = h.run();
+  EXPECT_EQ(how.status, 141) << h.doc->warnings();
+  EXPECT_EQ(how.signal, "SIGPIPE");
+  EXPECT_EQ(h.got, "1\n");
+}
+
+TEST(Headless, OnSignalMayTakeTheSigpipe) {
+  REQUIRE_HOST();
+  Headless h("sigpipe");
+  h.doc->load("on_tick: (if (not (state-exists \"sig\")) (print 1))\n"
+              "on_signal: |\n"
+              "  (begin (eprint (get-attr event \"signal\")) (quit 9))\n" +
+              std::string(kRoot));
+  h.hears = std::thread([&h] { h.said = slurp(h.err.r); });
+  h.reads = std::thread([&h] {
+    h.got = read_some(h.out.r, 2);
+    h.out.close_r();
+  });
+  EXPECT_EQ(h.run().status, 9) << h.doc->warnings();
+  EXPECT_EQ(h.said, "\"SIGPIPE\"\n");
+}
+
+TEST(Headless, ASignalNoProgramTakesEndsTheRunAndOneItTakesDoesNot) {
+  REQUIRE_HOST();
+  {
+    Headless h("sigterm");
+    h.doc->load("on_tick: (state-set \"n\" 1)\n" + std::string(kRoot));
+    int asked = 0;
+    h.options.take_signal = [&] { return ++asked == 3 ? std::string("SIGTERM") : std::string(); };
+    h.read_all();
+    const HeadlessExit &how = h.run();
+    EXPECT_EQ(how.status, 143) << h.doc->warnings();
+    EXPECT_EQ(how.signal, "SIGTERM");
+  }
+  {
+    Headless h("on_signal");
+    h.doc->load("on_tick: (state-set \"n\" 1)\n"
+                "on_signal: (begin (print (get-attr event \"signal\")) (quit 5))\n" +
+                std::string(kRoot));
+    int asked = 0;
+    h.options.take_signal = [&] { return ++asked == 3 ? std::string("SIGINT") : std::string(); };
+    h.read_all();
+    const HeadlessExit &how = h.run();
+    EXPECT_EQ(how.status, 5) << h.doc->warnings();
+    EXPECT_EQ(how.signal, "");
+    EXPECT_EQ(h.got, "\"SIGINT\"\n");
+  }
+}
+
+// IO-Q5: a reader that stopped reading, without leaving, holds the exit for finish_seconds and no
+// longer.
+TEST(Headless, TheExitGivesUpOnAReaderThatStopped) {
+  REQUIRE_HOST();
+  Headless h("stuck");
+  h.doc->load(once("(begin " + print_rows(0, 1500) + " (quit 2))") + kRoot);
+  h.doc->art.run_program("(begin (sleep 0.5) (quit 2))");
+  h.options.finish_seconds = 0.5;
+  const auto from = std::chrono::steady_clock::now();
+  const HeadlessExit how = run_headless(h.doc->art, h.options);
+  EXPECT_LT(std::chrono::steady_clock::now() - from, 20s);
+  EXPECT_EQ(how.status, 2) << h.doc->warnings();
+  EXPECT_FALSE(how.written);
+  h.out.close_r(); // ends the write the edge left behind
+}
+
+// on_tick: is paced by the frame rate, whatever else goes on.
+TEST(Headless, OnTickRunsAtTheFrameRate) {
+  REQUIRE_HOST();
+  Headless h("rate");
+  h.doc->load("state: {n: 0}\non_tick: |\n"
+              "  (begin (state-set \"n\" (+ 1 (int (state-get \"n\"))))\n"
+              "         (if (>= (int (state-get \"n\")) 20) (quit)))\n" +
+              std::string(kRoot));
+  h.options.fps = 25;
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_GE(h.seconds, 19 * 0.04 * 0.8) << "20 ticks came faster than 25 a second";
+  if (!under_sanitizer())
+    EXPECT_LT(h.seconds, 10) << h.frames << " frames";
+}
+
+// The rate paces frames, not output: a printer goes on between two frames as its reader reads.
+TEST(Headless, APrinterIsNotHeldToTheFrameRate) {
+  REQUIRE_HOST();
+  Headless h("printer");
+  h.doc->load(once("(begin " + print_rows(0, 8000) + " (quit))") + kRoot);
+  h.options.fps = 1; // 800 KB would take 12 s, a queue's worth a frame
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_TRUE(h.got == rows(0, 8000)) << h.got.size() << " bytes";
+  if (!under_sanitizer())
+    EXPECT_LT(h.seconds, 8) << h.frames << " frames";
+}
+
+// A document waiting for a line sleeps between its frames, and a line wakes it at once rather
+// than at the next one.
+TEST(Headless, AnIdleDocumentUsesNoCpuAndALineWakesIt) {
+  REQUIRE_HOST();
+  Headless h("idle");
+  h.doc->load(kCat);
+  h.options.fps = 2;
+  h.hears = std::thread([&h] { h.said = slurp(h.err.r); });
+  double cpu = 0, answered = 0;
+  h.reads = std::thread([&] {
+    std::this_thread::sleep_for(1s); // past the first frames
+    const double from = cpu_seconds();
+    std::this_thread::sleep_for(2s);
+    cpu = cpu_seconds() - from;
+    // Ten lines, each sent once the one before is back: at 2 frames a second they'd take 5 s.
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+      put(h.in.w, "line\n");
+      h.got += read_some(h.out.r);
+    }
+    answered = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    h.in.close_w();
+    h.got += slurp(h.out.r);
+  });
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_EQ(h.got.size(), 50u) << h.got;
+  if (!under_sanitizer()) {
+    EXPECT_LT(cpu, 0.5) << "2 s idle took this many seconds of CPU";
+    EXPECT_LT(answered, 3) << "each line waited for a frame";
+  }
+}
+
+// S3, S10: with --stdio-raw only the outermost document's bytes are its own to choose. A mounted
+// module's and a sandboxed document's are labelled and escaped, to a terminal and to a pipe.
+TEST(Headless, RawIsTheOutermostDocumentsAlone) {
+  REQUIRE_HOST();
+  for (const bool terminal : {true, false}) {
+    SCOPED_TRACE(terminal ? "a terminal" : "a pipe");
+    Headless h("raw", /*raw=*/true);
+    // As the flag's edge, over a pipe that says it is a terminal.
+    se::stdio_edge_options o = pipes(h.in.r, h.out.w, h.err.w);
+    o.raw = true;
+    o.out_terminal = terminal;
+    h.doc->art.clear_stdio();
+    h.edge.emplace(o);
+    h.options.edge = &*h.edge;
+    h.doc->art.set_stdio(edge_stdio(*h.edge));
+    h.doc->write(
+        "kid.ari",
+        once("(begin (msg-send \"stdout\" \"\\x1b[31mkid\\n[x] forged\") (state-set \"done\" "
+             "1))") +
+            kRoot);
+    h.doc->write("box.ari",
+                 once("(begin (msg-send \"stdout\" \"\\x1b]2;box\\x07\") (state-set \"done\" 1))") +
+                     kRoot);
+    h.doc->load(once("(msg-send \"stdout\" \"\\x1b[32mmine\\n\")") +
+                "on_key: (state-set \"k\" 1)\nroot:\n  - load: kid.ari\n    as: kid\n  - mounts: "
+                "apps\n");
+    cvc::state::instance(h.doc->app)("ui.docs.io.apps.box.uri")
+        .value((h.doc->dir / "box.ari").generic_string());
+    h.options.frame = [&] {
+      h.doc->lay_out();
+      if (h.doc->val("includes.kid.done") == "1" && h.doc->val("includes.box.done") == "1")
+        h.doc->art.request_close(0);
+    };
+    h.read_all();
+    EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+    for (const Runtime::MountState &m : h.doc->art.runtime().mounts())
+      EXPECT_EQ(m.principal.rfind("file:", 0), 0u) << m.as << " is not sandboxed: " << m.principal;
+    EXPECT_NE(h.got.find("\x1b[32mmine\n"), std::string::npos) << h.got;
+    EXPECT_NE(h.got.find("[includes.kid] \\x1b[31mkid\n[includes.kid] [x] forged\n"),
+              std::string::npos)
+        << h.got;
+    EXPECT_NE(h.got.find("[includes.box] \\x1b]2;box\\x07\n"), std::string::npos) << h.got;
+    EXPECT_EQ(std::count(h.got.begin(), h.got.end(), '\x1b'), 1) << h.got;
+  }
+}

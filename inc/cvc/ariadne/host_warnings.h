@@ -26,10 +26,30 @@
 #include <vector>
 
 namespace cvc {
+namespace state_exec {
+class stdio_edge;
+} // namespace state_exec
+
 namespace ariadne {
+
+// `text`, which a document or a program may have worded, as the lines a host prints for it:
+// "<label>: <line>\n" for each of its lines, escaped (each_stdio_line), so it can write no line
+// without the label and nothing a terminal obeys.
+std::string labelled_lines(const std::string &label, const std::string &text);
 
 class LiveWarnings {
 public:
+  // Where a line goes as it comes, beside the log file.
+  enum class Live {
+    log_only,       // nowhere: summarize() prints it
+    not_a_terminal, // stderr, when stderr is not a terminal (a full-screen UI's host)
+    always          // stderr, terminal or not (a host with no UI)
+  };
+  LiveWarnings(std::string runtime, std::string log_path, Live live);
+  void use_edge(cvc::state_exec::stdio_edge *edge);
+  bool flush(double seconds = 2.0);
+  void eprint(const std::string &text, const std::string &mount = std::string());
+  std::size_t eprints() const { return 0; }
   // `runtime` prefixes each line ("ari"). `log_path` is --log's value; empty takes $ARIADNE_LOG,
   // and neither means no log file. `stderr_when_not_a_terminal`: also write each one to stderr
   // when stderr is not a terminal.
@@ -61,7 +81,7 @@ public:
   // Escaped everywhere (cvc::state_exec::each_stdio_line): the log is read on a terminal too.
   // A newline in it starts another labelled line, so it can't write a line without the label.
   static constexpr std::size_t kHeldPrints = 200;
-  void print(const std::string &line);
+  void print(const std::string &line, const std::string &mount = std::string());
   // How many lines print() has written (one for each newline in what it was given).
   std::size_t prints() const { return prints_; }
 

@@ -1362,6 +1362,8 @@ void ScriptLane::fire(const std::string &event) {
       deliver(*h, se::make_dict({{"event", se::value_t(event)}}));
 }
 
+bool ScriptLane::runs_each_frame() const { return false; }
+
 void ScriptLane::frame() {
   ++frames_;
   if (hooks_.empty())

@@ -32,6 +32,19 @@ std::string trimmed(const std::string &runtime, const std::string &w) {
 }
 } // namespace
 
+std::string labelled_lines(const std::string &label, const std::string &text) {
+  return label + ": " + text + "\n";
+}
+
+LiveWarnings::LiveWarnings(std::string runtime, std::string log_path, Live live)
+    : LiveWarnings(std::move(runtime), std::move(log_path), live != Live::log_only) {}
+
+void LiveWarnings::use_edge(cvc::state_exec::stdio_edge *) {}
+
+bool LiveWarnings::flush(double) { return true; }
+
+void LiveWarnings::eprint(const std::string &text, const std::string &) { print(text); }
+
 LiveWarnings::LiveWarnings(std::string runtime, std::string log_path,
                            bool stderr_when_not_a_terminal)
     : runtime_(std::move(runtime)), logPath_(std::move(log_path)) {
@@ -78,7 +91,7 @@ void LiveWarnings::operator()(const std::string &warning) {
   report_warning(warning);
 }
 
-void LiveWarnings::print(const std::string &line) {
+void LiveWarnings::print(const std::string &line, const std::string &) {
   // A label on every line of it, so a newline in a document's text can't start a line that looks
   // like the host's own (S10).
   cvc::state_exec::each_stdio_line(line + "\n", [this](std::string_view each) {

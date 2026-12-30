@@ -17,6 +17,7 @@
 #include <deque>
 #include <gtest/gtest.h>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1007,6 +1008,42 @@ TYPED_TEST(StdioBinding, AMoveRefusesABoundProcess) {
   EXPECT_TRUE(this->sched.snapshot(unbound, this->tree("snap.unbound")));
   this->sched.kill(bound);
   this->sched.kill(unbound);
+}
+
+// IO-3: a host that moves a family to another host of its kind asks for host_stdio: a member bound
+// to the host's own keys is taken without them, as that host has its own. A binding a program
+// chose still refuses: dropping it would send the program's output elsewhere.
+TEST(StdioFamily, AHostsOwnBindingIsLeftBehindWhenItAsks) {
+  async_scheduler sched;
+  const auto start = [&](stdio_ptr b) {
+    execute_options opts;
+    opts.stdio = std::move(b);
+    const int pid = sched.execute(std::string("(while #t 1)"), opts);
+    sched.sync_run(20, 1.0);
+    return pid;
+  };
+  using slot = stdio_slot;
+  const int hosts = start(edge_binding());
+  const int no_input = start(std::make_shared<stdio_binding>(
+      slot::null(), slot::channel(kOut, true), slot::channel(kErr, true)));
+  const int programs = start(std::make_shared<stdio_binding>(
+      slot::channel(kIn, true), slot::channel("mine"), slot::channel(kErr, true)));
+  const int thrown_away =
+      start(std::make_shared<stdio_binding>(slot::channel(kIn, true), slot::null(), slot::host()));
+  family_options asks;
+  asks.host_stdio = true;
+  const auto why = [&](int pid, const family_options &fo) {
+    const family_check c = sched.can_snapshot(std::span<const int>(&pid, 1), fo);
+    return c.what == move_refusal::channel_flow ? c.message : std::string();
+  };
+  EXPECT_EQ(why(hosts, asks), "");
+  EXPECT_EQ(why(no_input, asks), "");
+  EXPECT_NE(why(programs, asks).find("stdio"), std::string::npos);
+  EXPECT_NE(why(thrown_away, asks).find("stdio"), std::string::npos);
+  for (const int pid : {hosts, no_input, programs, thrown_away}) {
+    EXPECT_NE(why(pid, {}).find("stdio"), std::string::npos) << "a snapshot that didn't ask";
+    sched.kill(pid);
+  }
 }
 
 // --- the scheduler-thread core an edge drives (stdio_pump) ---
