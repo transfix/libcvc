@@ -11,7 +11,7 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.23.** Part 1 covers the document as a whole: its text (§2), its
+**Status: describes libcvc 4.0.24.** Part 1 covers the document as a whole: its text (§2), its
 version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
 every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
 and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
@@ -32,7 +32,7 @@ for, and §10 one for each widget type it has an entry for, and none for any oth
 9. [The scene](#9-the-scene)
 10. [Widgets](#10-widgets)
 11. [Built-ins](#11-built-ins)
-12. [Where libcvc 4.0.23 differs](#12-where-libcvc-4023-differs)
+12. [Where libcvc 4.0.24 differs](#12-where-libcvc-4024-differs)
 13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
@@ -124,12 +124,13 @@ The same file shape serves three uses, and each reads a different part of it.
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
-  `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
-  joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
-  are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
-  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
-  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
-  `python:` refuses the mount (§8.6). Its other blocks are ignored.
+  `main_window:` (but for one that says `show: canvas`, read as what the main view shows while its
+  application is in front, §8.4 `main_window:`), `front:` and `context_menu:` and ignores them. A
+  `mounts:` entry's `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a
+  `mounts:` entry's `saved:` keys are kept in its application's record and a `load:` fragment's
+  `saved:` warns and is ignored (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for
+  `ari test --mounted` (§8.3); and a host that reads `world:` reads a fragment's for its scene
+  (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -297,9 +298,10 @@ entries may get (below).
 
 - Without `grants:`, the defaults are granted: `extend.tray` and `extend.settings`. `grants: []`,
   or `grants:` with no value, grants nothing. Otherwise `grants:` is a list of grant tokens. An
-  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{access.settings: [...]}` or
-  `{access.settings.read: [...]}` grants that token for only the signals, origins or shared
-  settings it lists, unless the list also holds the token bare.
+  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{proc.run: [...]}`,
+  `{access.settings: [...]}` or `{access.settings.read: [...]}` grants that token for only the
+  signals, origins, programs or shared settings it lists, unless the list also holds the token
+  bare.
 - `deny:`, a token or a list of them, takes those tokens away from what `grants:` grants, or from
   the defaults.
 - An item that is not a grant token, a list on any other token, an origin that cannot be read, or
@@ -307,12 +309,16 @@ entries may get (below).
   list nor a map warns, and the defaults are granted.
 - What a document grants is bounded by what it holds itself: a module grants its own mounts only
   the tokens it holds, only the signals it takes and only the origins it holds by `net.origin`, so
-  a grant never widens down the tree. The outermost document is not bounded. It grants `access.*`
+  a grant never widens down the tree; `proc.run` passes on only the host's lines it may run,
+  a program narrowed to those lines of it. The outermost document is not bounded. It grants `access.*`
   and `request.*` tokens though it holds none of them itself, since it is the one that answers
   them.
 - A mount holds a granted token only when its `requires:` asks for it, except the defaults, which
   it holds whenever they are granted. `access.settings` grants `access.settings.read` too. A
-  `net.origin` entry that lists origins holds those of them that the grant covers.
+  `net.origin` entry that lists origins holds those of them that the grant covers. A `proc.run`
+  entry that lists `programs:` holds those the grant covers: the same line, or one line of a
+  program the grant names bare; a program it names bare, against a grant that lists only some
+  of that program's lines, holds those lines. A bare `proc.run` ask holds what the grant covers.
 - A required grant token, or a required origin, that is not granted refuses as a missing required
   entry does (§5.1): a `load:` module's refuses the document, and a `mounts:` entry's refuses that
   entry. An optional one warns.
@@ -830,6 +836,7 @@ Programs run in one of two lanes.
   document's scope, which a sandboxed document cannot write (§4.4). Whatever they say, no cap is
   more than the outer document's, so no document gives a mount of its own more than it has.
 - A `load:` fragment's actions run under its document's budget.
+- A process an action starts has the action's budget as its own (§11.6, *Processes*).
 - An action MAY wait (on a message, a timer, a network reply); it then resumes in a later drain.
 - An action that is a bare name, not a program, is handed to the host's handler of that name. A
   name the host does not handle does nothing.
@@ -948,15 +955,17 @@ capacity, full}`.
   channels a mount grants are always allowed.
 - `capacity:` is how much the channel holds: a whole number of messages (`256`, at most
   1,048,576), or of payload bytes with a unit, `B`, `KiB`, `MiB` or `GiB` (`64KiB`, at most
-  1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
-  dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
-  (the sender waits for room). Either one gives the channel a policy, whose other half is the
+  1 GiB). A string or bytes payload counts its length; any other value its CBOR's, which is what
+  `msg-send` puts on the state bus for it. `full:` is what a program's send finds when the channel
+  is full: `drop` (the message is dropped and counted), `refuse` (the send gives
+  `{status "error" path reason "full"}`) or `wait` (the sender waits for room). Either one gives
+  the channel a policy, whose other half is the
   undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
   policy is left out, the good half too: the channel is declared with none. A `global:` entry's
   policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
-  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
-  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
-  do with a policy.
+  `meta.min_libcvc` to 4.0.24, the first release that has them, or later: an older reader
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive
+  and a close do with a policy.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -1325,14 +1334,46 @@ Whether the tray shows the bell for the host's notification feed: `true`, `false
 bar.
 
 What the main window shows behind every window: `show:` is `scene` (the default), `image`, `video`,
-`color` or `gradient`. Images and videos take a `fit:` (`cover`, `contain`, `fill`, `tile`,
-`center`); a gradient takes `colors:` and an `angle:`. With `bind:`, each field is a leaf of that
-state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
-answers an application's request to take the main window over. The bound leaf `fps` (`1`/`0`,
-the user's; no literal field) shows the main view's frame rate at the main window's top right, and
-`ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its capabilities
-allow and shows the colour in place of the rest. Only the outermost document's counts: a
-fragment's warns and is ignored. **Guide:** §5.31.
+`color`, `gradient` or `canvas`. Images and videos take a `fit:` (`cover`, `contain`, `fill`,
+`tile`, `center`); a gradient takes `colors:` and an `angle:`; a canvas takes `canvas:` (below).
+With `bind:`, each field is a leaf of that state subtree and the literal fields are its defaults;
+`override:` (`never`, `ask`, `always`) answers an application's request to take the main window
+over. The subtree's leaf `change`, with the same values (`ask` when unset), answers its request to
+change what the window shows (§11.7, *Applications*, `app-set-main-window`). The bound leaf `fps`
+(`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
+right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
+capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
+of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
+`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
+`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
+main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
+(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
+counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
+**Guide:** §5.31.
+
+`show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
+`bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps
+them into its box by the leaves `canvas.view` (`x,y,w,h`, the canvas units the main window shows,
+`w` and `h` above 0; the main window's px by default), `canvas.fit` (`contain`, the default, `cover`
+or `fill`) and `canvas.y_up` (`1`/`0`, default `0`). Without `canvas.bind`, or on a host without
+`ui.color`, the colour shows; every other host draws it, a terminal as a picture with its texts as
+cells, but for one that draws without colour (above), where it draws nothing and a press reaches
+none of its handlers. The block's literal `canvas:` gives the leaves' defaults (`bind`, `fit`,
+`y_up`, and `view` as `[x, y, w, h]` or as a key or an expression read each frame, which a
+`canvas.view` leaf overrides) and, as the document's own program and never a setting, a `canvas:`'s
+`pick:`, `pointer:`, `on:`, `tooltip:` and pointer handlers (`on_click:`, `on_hover:`,
+`on_hover_end:`, `on_drag_start:`, `on_drag:`, `on_drag_end:`). They run in the document's scope
+with a canvas's `event`, for the pointer over no window: a press a window takes never reaches them,
+and the document's `on_pointer:` still gets what they get. The main view's context menu, opened over
+the canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`.
+Its pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
+
+A mounted application's own `main_window:` is read when it says `show: canvas`: it is what the main
+view shows while that application is in front (`front:`), in place of its scene where it has one.
+Its `bind:` and its canvas's keys are in its scope, and its handlers run there, with no
+`delegate.pointer` needed (its `on_pointer:` still needs the token). While it is in front, its
+pictures' load state goes to its own `ariadne.main_window.status` and `.error`, never to the
+document's.
 
 #### `appearance:`
 
@@ -1417,11 +1458,13 @@ The state key that names the application in the main view (its mount id), empty 
 written by a granted `(app-request-view "main")`, by `(app-view ...)`, by the application menu's
 *Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:`
 entry's `view`, and emptied by Escape held for a second. It names only an open application whose
-scene the host draws: any other is emptied at the next frame, the reason posted. That application,
-the *front application*, has its scene drawn in the main view, in place of the document's and of
-the main window. It takes the focus on the main view when the user put it there, and when its own
-request did, only as §6.1 rule 2 allows. When it leaves with the focus on the main view, its
-windows take it (§6.1, rule 4). Only the outermost document's counts. **Guide:** §5.31, §6.8.
+scene the host draws, or one whose `main_window:` shows a canvas (§8.4 `main_window:`) on a host
+with `ui.color`, `gl.scene` or not: any other is emptied at the next frame, the reason posted. That
+application, the *front application*, has its scene drawn in the main view (its canvas, where it has
+one), in place of the document's and of the main window. It takes the focus on the main view when
+the user put it there, and when its own request did, only as §6.1 rule 2 allows. When it leaves with
+the focus on the main view, its windows take it (§6.1, rule 4). Only the outermost document's
+counts. **Guide:** §5.31, §6.8.
 
 #### `contributes:`
 
@@ -1448,7 +1491,7 @@ as written (ARIADNE_SHELL.md 4.7).
 The settings the documents it loads may reach, `settings: { name: key }`: a mount holding
 `access.settings` finds each at `host.settings.<name>`, read-only with `access.settings.read`. A
 reader MUST refuse a key that is empty, app-root-absolute or an expression, and one at or above
-the key `main_window:` reads `override` from. **Guide:** §6.3.
+a key `main_window:` reads `override`, `change` or `canvas.bind` from. **Guide:** §6.3.
 
 ### 8.5 The scene
 
@@ -1593,11 +1636,12 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
-and `optional`. Any other key but an extension key (§2.4), or both `token` and `password`, is an
-error. A reader that does not join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
-it opens, before its `init:`, through a connection its principal may share, and left as it
-closes; a `load:` module's is not joined, and the reader warns.
+The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`,
+`optional` and `entities`. Any other key but an extension key (§2.4), or both `token` and
+`password`, is an error. A reader that does not join relays warns. A document mounted as an
+application (a `mounts:` entry) has its own joined as it opens, before its `init:`, through a
+connection its principal may share, and left as it closes; a `load:` module's is not joined, and the
+reader warns.
 
 - **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
   none and leave it to the host.
@@ -1615,6 +1659,24 @@ closes; a `load:` module's is not joined, and the reader warns.
     again from the frames, after 1 s and then twice as long each time up to 30 s, until it joins.
   - A malformed block (an unknown key, a URL of no scheme the host dials, a token it cannot read)
     is an error either way.
+- **`entities`** is a flag (§2.2), false when left out. True, a host that draws a 3D view (`arigl`
+  and `ariglx` in a window, in the browser, or drawing offscreen) draws the vehicles that the
+  relay's own document runs (`arisrv --doc` with a `world:`), as the relay moves them, without
+  joining the room: the host has no avatar there and is in no roster.
+  - A vehicle is the node `entity_<id>` in the main scene. Past 32 of them, 8 keep a node of their
+    own (the one the main camera follows, then the nearest), and the rest are drawn together under
+    `room_entities`. A vehicle's own node carries the view tags `entities` and `team<N>` (`team0`
+    when its world sets no team), which `show:`, `hide:`, `override:` and `main_view:` take (§9.1,
+    §9.7, §10.4). Those drawn together carry none, so every view draws them.
+  - `entity:<name>` names the vehicle's node by its name, whatever id the relay gives it, as the
+    node a camera's `track:` follows. Of two with one name, the lower id has it. It finds nothing
+    while the vehicle has no node of its own.
+  - Names, teams and looks are read from the room's `conf.rooms.<room>.entities`. A relay program's
+    read scope that leaves that out leaves them unnamed, in `team0` and in one colour.
+  - None is drawn while the relay is not joined, while a world link (§11.7, *Relay links*) is open,
+    or in `arigl`'s conference mode, which does not join the block's relay.
+  - A host that draws no 3D view joins, and says once that it draws none. A mounted application's
+    block joins, and a note says that `entities:` is for the document's own.
 - **While no relay is joined**, the room verbs raise as they do once a joined relay is lost:
   `room-call` and `room-run` (§11.7, *Relay calls*) and the stream verbs with `unavailable`.
 - **`relay.status`**, under the document's root (`<scope>.relay.status` for a mounted
@@ -1717,8 +1779,12 @@ counter-clockwise.
     (0.8 m/s), `climb_height` (0.6 m) and `swim_cost` (0.8), each 0 or more.
   - `humanoid@1` walks a robot: `max_vx` (1 m/s, above 0 and at most 1), `max_vy` (0.5 m/s, from
     0 to 0.5), `max_wz` (1 rad/s, from 0 to 1), `k_yaw` (2, above 0), `walk_speed` (within
-    `max_vx`), `run_speed` (its `max_vx`) and `charge` (its battery pays its motors' draw
-    unless 0).
+    `max_vx`), `run_speed` (its `max_vx`), `charge` (its battery pays its motors' draw
+    unless 0), `walk_policy` (0, unitree_rl_gym's walking network, for flat ground; 1, the one
+    trained over rough and sloped ground; 2, that one swinging its arms as it walks:
+    docs/MUJOCO.md) and `get_up` (0 s, from 0 to 600: how
+    long a fallen robot tries to get up with the get-up network before it stands again where it
+    fell; 0 stands it again at once).
   - `policy:` is the controller's own, over `avatars: policy:`: any of that map's keys, and any
     of `energy:`'s with `power_rest`. A key it leaves out, or gives as `~`, is the room's;
     `policy: ~` and `energy: ~` give back all of theirs. Its avatars move and spend under it, and
@@ -2435,7 +2501,10 @@ keys' colours, standing at the node's position and turning `spin` degrees a seco
 Three axis-aligned planes of a volume the app holds (`source: {data}`, `{state}` or
 `{node, key}`; it reads no file), with point classes, contours and a segmentation drawn on them.
 Each prop seeds a `<node>.grid.*` key while that key is empty. It publishes the volume it shows at
-`<node>.grid.volume`. **Guide:** §5.4, §5.17.
+`<node>.grid.volume`. `<node>.grid.request` takes one command, and empties when it runs. It waits
+first for the volume and then, unless it is `stop`, for the points and the session the node names:
+until data come in at their keys, or the dataset they come from is done loading without them.
+`<node>.grid.status` says what it waits for. **Guide:** §5.4, §5.17.
 
 #### `type: volume_render`
 
@@ -2518,8 +2587,8 @@ Named cameras that viewports draw from with `camera: <id>`. Each is at
 `<scope>.viewers.<id>.camera`, so every view on it moves when any of them does. An entry with no
 id is skipped. A named camera is framed on the whole scene the first time a view shows it.
 
-- `mode` is `orbit` (the default), `fly`, `track` (following the node `track:` names), `map` (top
-  down) or `slice` (down one axis).
+- `mode` is `orbit` (the default), `fly`, `track` (following the node `track:` names, or the
+  vehicle `entity:<name>` names, §8.6 `relay:`), `map` (top down) or `slice` (down one axis).
 - `azimuth` and `elevation` (degrees) are where an orbit starts, and `zoom` a factor on the framed
   distance (2 is twice as close).
 - **Authored viewpoints.** `position` and `target` (world coordinates) are the eye and what it
@@ -4300,7 +4369,9 @@ or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
   `camera:` naming one of the scene's cameras, or `main`, draws from that camera instead.
 - It draws the untagged nodes and those with a tag in `show:` (every tag when unset), less those
   with a tag in `hide:`. `bind:` names a key whose value is the tags to show, read each frame, in
-  place of `show:`. `override:` restyles nodes in this view only, in order.
+  place of `show:`. `override:` restyles nodes in this view only, in order. How many nodes its
+  entries reach, one for each entry and node it names (`"*"` not counted), is at
+  `<prefix>.viewers.<view>.override_nodes`, written when it changes.
 - `input:` true (the default) lets a drag turn the camera; `false` ignores the pointer; `pick`
   makes the left button pick. A pick writes its fields under `pick:` (default
   `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
@@ -4492,8 +4563,8 @@ column.
   `del-attr` change it in place, and every holder sees the change. Every other built-in leaves
   its arguments as they were.
 
-**The printed form** of a value is what `print` and `str` write, and what `state-set` stores for
-a list or a dict.
+**The printed form** of a value is what `print` writes, what `str` gives for anything but a string
+(which is itself), and what `state-set` stores for a list or a dict.
 
 - nil is `nil`, the booleans `#t` and `#f`, an int its digits.
 - A float is the shortest text that reads back as the same double: `0.1`, `1e+21`, `inf`, `nan`.
@@ -4620,7 +4691,18 @@ is a binding the state verbs add, and a program may rebind it.
   and gives the value. When none does, it is a `NameError`. A name bound in a read-only scope (the
   stdlib's) is a `RuntimeError`. The read lane does not have `<<-`.
 - `(ref seg…)`: `(state-ref path)`, where `path` is the segments joined with `.`. A segment is a
-  string or an integer; anything else is a `TypeError`.
+  string or an integer; anything else is a `TypeError`. Written directly where a form or a verb
+  takes a state path, `@a.b`, `@a.{i}` or `(ref seg…)` is that path instead: its segments are
+  evaluated and joined, and no node is read, so the node need not exist. So `(state-get @cfg)` is
+  `(state-get "cfg")`. The places are:
+  - the place of `<-` (above);
+  - `with-lock`'s `key`, or an element of a `(list …)` there, and `lock-query`'s prefix (§11.6);
+  - the first argument of every `state-*` and `msg-*` verb that takes a path;
+  - `data-save`'s path, the inputs of a job's verb and the target of its `-start` form, and the
+    data arguments of the `mol.*` and `grid-contours.*` verbs that take a path (§11.7).
+
+  Anywhere else it reads the node: inside another expression (`(state-get (or @cfg "ui"))` gets the
+  node that `cfg` names), in a segment, or as an argument of a function of the program's own.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
   binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
   `TypeError`.
@@ -4740,11 +4822,17 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(str x)` | the printed form of `x` (§11.1). A string comes back quoted: `(str "a")` is `"\"a\""` |
-| `(str-concat x…)` | the arguments joined: a string as it is, anything else in its printed form |
+| `(str x)` | `x` as text: a string as it is, anything else in its printed form (§11.1) |
+| `(str-concat x…)` | the arguments joined, each as `str` gives it |
+| `(str-fmt format x…)` | the string `format` with each `%N` replaced by argument `N`, counted from 0, as `str` gives it: `(str-fmt "%0 of %1" 3 4)` is `"3 of 4"` |
 | `(url-encode x)` | `x` percent-encoded: `A-Z a-z 0-9 - _ . ~` kept, every other byte `%XX` in capitals |
 | `(url-decode x)` | each `%XX` decoded and each `+` a space; a `%` not followed by two hex digits stays |
 
+- `(unparse s)` gives a string `s` quoted (*Code*, below). A list's strings are quoted in its
+  printed form: `(str (list "a"))` is `"(\"a\")"`.
+- In `str-fmt`'s `format`, `%%` is a `%`, and a `%` with no digit after it stays as written. A
+  marker may repeat, and an argument no marker names is left out. A marker past the last argument
+  is a `ValueError`; a `format` that is not a string is a `TypeError`.
 - `url-encode` and `url-decode` take a string; another value is used in its printed form.
 - `length` (*Lists*) counts a string's code points. The `string.*` functions (§11.4) do the rest.
 
@@ -4834,13 +4922,17 @@ keep the built-in.
 | `(type-of x)` | the type's name (§11.1) |
 | `(is-null x)` | whether `x` is nil |
 | `(is-int x)`, `(is-float x)`, `(is-string x)`, `(is-bytes x)`, `(is-list x)` | whether `x` has that type |
-| `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the decimal integer it starts with |
-| `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it starts with |
-| `(bool x)` | a bool, as C converts a value: false for nil, `#f`, 0, 0.0, `""`, `b""`, an empty list and an empty dict; true for anything else |
+| `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the number it holds, truncated as a float is |
+| `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it holds |
+| `(bool x)` | a bool, as C converts a value: false for nil, `#f`, 0, 0.0, `""`, `b""`, an empty list and an empty dict, and for the strings `"#f"` and `"false"`; true for anything else |
 
-- A string is read after any leading spaces, and text after the number is ignored: `(int "12px")`
-  is 12. A string that does not start with a number is a `ValueError`. Any other type is a
-  `TypeError`.
+- `int` and `float` read the whole string, less the spaces, tabs and line breaks around it, as a
+  program's number is read (`0x`, `0o` and `0b`, exponents, `inf` and `nan`), except that leading
+  zeros are decimal: `(int "0xFF")` is 255, `(int "08")` 8 and `(int "2.5")` 2. Any other string,
+  `"12px"` or `""` say, is a `ValueError`. Any type the table does not name is a `TypeError`.
+- `int` of `nan`, an infinity or a float outside the int range is a `ValueError`.
+- So a value's text reads back as the value: `(int (str n))` is the int `n`, `(float (str x))` the
+  float `x`, and `(bool (str b))` the bool `b`.
 - `isinstance`: *Objects*.
 
 #### Generators
@@ -5083,11 +5175,11 @@ Indices and lengths count code points.
 **Registered:** `register_intrinsics` (`intrinsics.cpp`), in every program of every host.
 **Lanes:** the action lane has all of them; the read lane has the readers §11.1 lists.
 
-**Paths.** Every path a state verb takes is relative to the program's scope (§7.2, §7.3). A path
-is split on `.`; each segment is trimmed and empty ones are dropped. The empty path names the
-scope's own node. A read sees through a hole (§7.3) to its target, and a write through a
-read-write hole writes the target. Each node holds text; a node that was never written is
-absent.
+**Paths.** Every path a state verb takes is relative to the program's scope (§7.2, §7.3). It is a
+string, or `@a.b` written in its place, which is the path and not the node's value (§11.2, `(ref
+seg…)`). A path is split on `.`; each segment is trimmed and empty ones are dropped. The empty path
+names the scope's own node. A read sees through a hole (§7.3) to its target, and a write through a
+read-write hole writes the target. Each node holds text; a node that was never written is absent.
 
 #### Reading
 
@@ -5189,8 +5281,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(state-cas p expected new)` | when the node's text equals `expected`, writes `new` and gives true; else false |
 | `(state-swap p new)` | writes `new` and gives the text it replaced, nil for absent or `""` |
 
-- Scalars compare and store as `state-set` writes them. Nil as `expected` matches an absent or
-  empty node, and nil as `new` stores `""`. A list or dict is a `TypeError`.
+- Scalars compare and store as `state-set` writes them, but for a bool (below). Nil as `expected`
+  matches an absent or empty node, and nil as `new` stores `""`. A list or dict is a `TypeError`.
 - `state-incr` reads the node as a number literal; an absent or empty node is 0, and other text is
   a `ValueError` that leaves the node. An int plus an int stays an int, and an overflow is an
   `ArithmeticError`; otherwise the sum is a float. A delta that is not a number is a
@@ -5203,8 +5295,9 @@ Each reads and writes one node with no other write between: not another program,
   `state-set-typed` would store it: an `int` counter stays an `int` after `state-incr`, and a
   `bool` stays a `bool` after `(state-swap p "0")`. Otherwise the node becomes text
   (`"std::string"`), as `state-set` makes it: an `int` bumped by 0.5, or past the type's range.
-  `#t` and `#f` store as `true` and `false`, not a `bool`'s `1` and `0`, so they make a `bool`
-  node text.
+- `state-cas` and `state-swap` compare and store a bool in the form the node's type keeps: `1` or
+  `0` on a `bool` node, which stays a `bool`, and `true` or `false`, as `state-set` stores them, on
+  any other. So `(state-cas p #f #t)` matches a `bool` node's `0`.
 
 #### Watches
 
@@ -5243,7 +5336,7 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
 
 | Call | Result |
 |---|---|
-| `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
+| `(msg-send ch payload [content-type])` | sends `payload` (any data: nil, a bool, an int, a float, a string, bytes, a symbol, or a list or dict of them) on channel `ch`; gives `{status path}` |
 | `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
 | `(msg-pending ch)` | how many messages wait on `ch`, an int |
 | `(msg-close ch [code [reason]])` | ends `ch`; `#t` when it was open, `#f` when it was closed already |
@@ -5254,9 +5347,16 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
   fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
   `PermissionError`, and nothing is sent (§7.3).
-- A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
-  stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
-  `application/octet-stream` for bytes.
+- A receiver gets `{status path content_type payload}`. The payload is the value sent, with its
+  type: a string stays a string, bytes stay bytes, an int an int, a float a float (`2.0` is not
+  `2`), a symbol a symbol. A list or dict is a copy: the sender and the receiver do not share it.
+  The content type defaults to `text/plain` for a string, `application/octet-stream` for bytes and
+  `application/cbor` for any other value, which is how it crosses the state tree's message bus.
+- A content type given for a value that is neither a string nor bytes MUST be `application/cbor`
+  or end in `+cbor`; any other is a `ValueError`, and nothing is sent.
+- A closure, a native function, a generator or a host object, at the top or nested in a list or
+  dict, is a `TypeError` that names it, and nothing is sent. A list or dict nested deeper than 64
+  levels, or one that holds itself, is a `ValueError`, and nothing is sent.
 - `status` is `"delivered"`, or `"error"`; a channel whose home refused the message adds
   `reason`.
 - `msg-recv` of a future waits for it, as `await` does.
@@ -5339,6 +5439,9 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
   `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
   keeps.
+- A child of `spawn`, `spawn-isolated` or `fork` has each of its parent's caps as its own, counted
+  from nothing: steps, time, step time, memory, messages and message bytes. So a program does not
+  leave its caps (§7.5) by starting another. Neither `spawn` takes a cap.
 - `spawn-isolated`'s `args` is copied as `state-data-set` copies a value, except that an
   instance of a class is refused: a closure, a native function, a generator, a future, a lock
   form or an instance of a class (other than a built-in exception class), at any depth, is a
@@ -5423,7 +5526,8 @@ A limit of 0 means none.
 
 - `(with-lock key option… body…)`: runs the body while it holds a lock on `key`, and gives the
   body's value. It releases the lock however the body is left.
-  - `key` is evaluated: a string, or a list of strings for several keys taken together. It is
+  - `key` is evaluated: a string, or a list of strings for several keys taken together. `@a.b`
+    there, or in a `(list …)` there, is the path it names (§11.2, `(ref seg…)`). It is
     relative to the program's scope; a leading `/` makes it the application's, allowed where a
     `/` channel is. A key need not name a node.
   - The options, not evaluated: `:exclusive` (the default) or `:shared`; `:timeout seconds`;
@@ -5447,7 +5551,7 @@ These are the verbs libcvc's hosts register for documents' programs. They are ac
 |---|---|
 | **every runtime** | every Ariadne runtime: `cvc::ariadne::Runtime` binds it in each action program |
 | **AppRuntime** | `ari`, `arix`, `arigl`, `ariglx` (a window, the browser build, `--terminal`), `arisrv --doc`, the cvcGL `AriRuntime`, pycvc's `ari.Host` |
-| **network** | a host that turned the network on: `ari`, `arix`, `arigl`, `ariglx` given `--net`, `--net-allow`, `--net-policy`, `--credential-store`, `--credential-env`, `--e2ee-store`, `--oidc-issuer` or `--oidc-client`; `AriRuntime::enable_net`; pycvc's `enable_net_allow`. Never `arisrv --doc` |
+| **network** | a host that turned the network on: `ari`, `arix`, `arigl`, `ariglx` given `--net`, `--net-allow`, `--net-policy`, `--credential-store`, `--credential-env`, `--e2ee-store`, `--oidc-issuer` or `--oidc-client`; `AriRuntime::enable_net`; pycvc's `enable_net_allow`; `arisrv --doc` and `arisrvx --doc` given `--net-allow` or `--net-policy`, for the server document's programs alone, never a client's |
 | **streaming** | `arigl`, `ariglx` (a window, the browser build, `--terminal`), the `AriRuntime` hosts, `arisrv --doc` |
 | **GL** | `arigl`, `ariglx` (a window, the browser build, `--terminal`), the `AriRuntime` hosts |
 | **relay** | `ari` and `arix` running, snapshotting or testing; `arigl` and `ariglx` outside a conference, except `check` and `info` |
@@ -5472,9 +5576,11 @@ Anything else is a `TypeError`. Sandbox-safe. **Guide:** §5.7.
 `init:`.
 
 These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). The document's own
-programs have each verb as the first table says. A mounted document's programs have
-`app-request-view` as that table says, and `app-open` and `app-info` as the second table says;
-from them `app-close`, `app-view`, `app-focus` and `app-signal` are a `PermissionError`.
+programs have each verb as the first table says, but `app-set-main-window`, which is a
+`PermissionError` from them: they write the leaves themselves. A mounted document's programs have
+`app-request-view` and `app-set-main-window` as that table says, and `app-open` and `app-info` as
+the second table says; from them `app-close`, `app-view`, `app-put-back-main-window`, `app-focus`
+and `app-signal` are a `PermissionError`.
 
 | Verb | Arguments | Result | Errors | Needs |
 |---|---|---|---|---|
@@ -5482,12 +5588,31 @@ from them `app-close`, `app-view`, `app-focus` and `app-signal` are a `Permissio
 | `app-close` | as | true when the entry existed | no slot | sandbox-safe |
 | `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | sandbox-safe |
 | `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"`; a grant puts it in front, with the focus only as §6.1 rule 2 allows | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
-| `app-view` | as, `"main"` or `"window"` | true; at the next drain the application takes the focus, on the main view for `"main"` and in its windows for `"window"` (§6.1, rules 1 and 4) | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
+| `app-view` | as, `"main"` or `"window"` | true; at the next drain the application takes the focus, on the main view for `"main"` and in its windows for `"window"` (§6.1, rules 1 and 4) | no `front:` key; `"main"` for an application with neither a scene nor a main canvas, for one with no main canvas on a host without `gl.scene`, and for one with a main canvas on a host without `ui.color` (`RuntimeError`) | sandbox-safe |
+| `app-set-main-window` | [look] | `"granted"`, `"asked"` or `"refused"` | `look` not a dict (`TypeError`) | `request.main_window`, from a mount; sandbox-safe |
+| `app-put-back-main-window` | none | true when an application's change was put back | | sandbox-safe |
 | `app-focus` | as, `""` for none | true; at the next drain the application takes the focus and its open windows come forward (§6.1, rule 1); `""` gives the main view the focus with no application. While a modal prompt shows, the windows come forward behind it and the focus moves when it closes, unless the application owns the top modal window, which then takes the focus (§6.1, rule 5) | `as` not an id | |
 | `app-signal` | as name | true | empty `name`; `as` not an id | the target's `delegate.signals`; without it the signal is dropped |
 
 - `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`
   is always `"granted"`.
+- `app-set-main-window` asks to change what the outermost document's `main_window:` (§8.4) shows.
+  `look` is a dict of that block's leaves, by their dotted names (`show`, `image.src`, `color`); a
+  leaf it leaves out keeps the user's value. Without `look`, or with an empty one, it asks for
+  nothing and gives what a request would get now.
+  - It is `"refused"`, with nothing shown and the reason warned once in the application's scope,
+    when the application does not hold the token; when `main_window:` has no `bind:`; when the leaf
+    `change` is `never`, or the user has said no; when `look` names `override`, a canvas (`show` as
+    `canvas`, or a `canvas.*` leaf: a canvas's list is the application's state, which a look
+    outlives, and an application shows its canvas by being in front), a key that is no leaf or a
+    value that does not parse; and when it names a source the application could not read itself, or
+    a credential its principal does not hold for that source.
+  - It is `"granted"` when `change` is `always` or the user has said yes, and is written at a later
+    frame, at most one change a second for an application, the latest.
+  - Otherwise it is `"asked"`: in a dialog at once when the application had input within the last
+    second, else in a notice whose click opens it. A later request replaces the one waiting.
+  - The change is written under the `bind:` key, with the application's name in `set_by` and what
+    was there in `previous.*`, which `app-put-back-main-window` writes back.
 - `app-info` of an `http(s)` URI gives `ok: false`.
 
 From a mounted document's program, `app-open` and `app-info` ask the shell: the nearest document
@@ -5588,6 +5713,23 @@ action, not `init:`.
   reported in the result, not raised.
 
 **Guide:** §10.8, §5.29, §5.32.
+
+#### Programs
+
+**Registered:** `bind_proc_verbs` (`proc_host.cpp`), where the host's `--proc-*` flags allow a
+program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document, with every
+line; a local mount that holds `proc.run`, with the lines its grant covers (§4.4, *Grants*).
+**Lanes:** action, not `init:`.
+
+| Verb | Arguments | Result | Errors |
+|---|---|---|---|
+| `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it (in a mount, none its grant covers), a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
+
+- `(has? "proc-run")` is whether the host allows programs, and in a mount whether it holds
+  `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
+- `code` is nil when a signal ended the program; `signal` names it.
+
+**Guide:** §10.11.
 
 #### Data
 
@@ -5880,6 +6022,10 @@ handle (*Relay links*). The room's state is under `conf.rooms.<room>`. Failures 
   `talking` is `"1"` while its own client says it talks (the room's
   `participants.<pid>.voice.talking`, which a document cannot read itself), else `"0"`.
 - `chat-post`'s text is UTF-8 and at most 2000 bytes; without a relay it fails.
+
+libcvc also has two verbs that no shipped host registers, `room-publish` and `room-subscribe`
+(`register_room_media_intrinsics`, `conference/room_media_intrinsics.cpp`). A host MAY register
+them.
 
 **Guide:** §5.16.
 
@@ -6488,10 +6634,12 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 - **A grant token**, what a mounted document asks of the document that loads it: `delegate.keys`,
   `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
   `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
-  `request.main_view`, `request.open`, `net.origin`. A mount holds a token when it asked for it
-  and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
+  `request.main_view`, `request.main_window`, `request.open`, `net.origin`, `proc.run`. A mount
+  holds a token when it
+  asked for it and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
   mount has a `mounts:` slot to open a document in. The outermost document holds every
-  `delegate.*` and `extend.*` token and `net.origin`, and no `access.*` or `request.*` token.
+  `delegate.*` and `extend.*` token, `net.origin` and `proc.run`, and no `access.*` or
+  `request.*` token.
 - **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
   `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
   `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,
@@ -6519,7 +6667,7 @@ or passed to `apply`, so it only warns; `requires:` is the authoritative list. A
 
 **Guide:** §5.7.
 
-## 12. Where libcvc 4.0.23 differs
+## 12. Where libcvc 4.0.24 differs
 
 None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
 libcvc to be fixed in the code, until it is fixed.

@@ -40,6 +40,7 @@
 #include <cstring>
 #include <cvc/ariadne/doc_coverage.h> // cvc coverage report (ACV-3)
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -98,6 +99,7 @@
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // cvc exec --print
+#include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
@@ -3339,7 +3341,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -f script.clew                (a *.clew file is read as clew, docs/CLEW.md)\n"
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
-      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n");
+      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3357,17 +3360,32 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "its comments where they were")(
       "width", po::value<std::size_t>()->default_value(96),
       "with --print: the columns a line may take before a list breaks");
+  // ARIADNE_STDIO.md 5.10 the programs the script may run with (proc-run), as Ariadne's hosts take
+  // them (proc_host.h): none without one of these.
+  po::options_description proc("Programs (proc-run)");
+  for (const char *f : cvc::ariadne::kProcValueFlags)
+    proc.add_options()(f + 2, po::value<std::vector<std::string>>()->composing());
+  proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
+  desc.add(proc);
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
   if (vm.count("help")) {
-    std::cout << desc << "\n";
+    std::cout << desc << "\n" << cvc::ariadne::proc_flags_help();
     return 0;
   }
   po::notify(vm);
 
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
+
+  cvc::ariadne::ProcHostConfig proc_config;
+  proc_config.allow_any = vm[cvc::ariadne::kProcAllowAnyFlag + 2].as<bool>();
+  for (const char *f : cvc::ariadne::kProcValueFlags)
+    if (vm.count(f + 2))
+      for (const std::string &v : vm[f + 2].as<std::vector<std::string>>())
+        if (std::string why = cvc::ariadne::apply_proc_flag(proc_config, f, v); !why.empty())
+          throw std::runtime_error(why);
 
   // DSL coverage (ACV-3): --coverage DIR, else CVC_ARI_COVERAGE. Off, nothing below is made.
   std::string coverage_dir = vm.count("coverage") ? vm["coverage"].as<std::string>() : "";
@@ -3452,10 +3470,32 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.env = cvc::state_exec::builtins::make_default_environment();
   cvc::state_exec::register_intrinsics(opts.env, &ictx);
 
+  // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
+  // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
+  // script until the program ends). The warnings for --proc-allow-any and `*` lines, now and at
+  // the end.
+  cvc::state_exec::async_host proc_async(&sched);
+  const std::string proc_document =
+      vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
+  std::vector<std::string> proc_warned;
+  if (proc_config.enabled()) {
+    if (std::string why = cvc::ariadne::enable_proc(app, proc_config); !why.empty())
+      throw std::runtime_error(why);
+    proc_warned =
+        cvc::ariadne::proc_warnings(cvc::ariadne::proc_host_status(app), "cvc exec", proc_document);
+    for (const std::string &w : proc_warned)
+      std::cerr << w << "\n";
+    opts.env = cvc::state_exec::environment::extend(opts.env);
+    cvc::ariadne::bind_proc_verbs(app, opts.env, proc_async, opts.name);
+  }
+
   int pid = sched.execute(script, opts);
 
-  // Run the scheduler to completion
-  auto results = sched.run();
+  // Run the scheduler until no process can go on. The step bound is never reached: it is there
+  // because a bounded run() returns as soon as only processes waiting with no time limit are left
+  // (scheduler.h). An unbounded one would wait for a post or a stop() from another thread, which
+  // this command never makes, so a msg-recv that nothing sends to would wait forever.
+  sched.run_steps(std::numeric_limits<uint64_t>::max());
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);
@@ -3464,12 +3504,42 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   }
 
   auto info = sched.get_process_info(pid);
+  if (proc_config.enabled()) { // the exit summary: the warnings again, and the starts counted
+    for (const std::string &w : proc_warned)
+      std::cerr << w << "\n";
+    std::cerr << "cvc exec: " << proc_document << ": "
+              << cvc::ariadne::proc_starts_line(cvc::ariadne::proc_host_status(app)) << "\n";
+  }
   if (coverage) {
     sched.merge_coverage();
     cvc::state_exec::coverage_file shard = cvc::state_exec::dsl_shard(*coverage, "cvc");
     std::string error;
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
       std::cerr << "cvc exec: coverage: " << error << "\n";
+  }
+  // The script's other processes (its forks): an error one didn't catch, or a limit that killed
+  // it, is said on stderr as the script's own is, but leaves the exit status alone. A kill that a
+  // program asked for ((kill pid)) is not reported, nor the end of a process snapshot moved.
+  const std::vector<cvc::state_exec::process_info> procs = sched.list_processes();
+  for (const cvc::state_exec::process_info &p : procs) {
+    if (p.pid == pid || !p.exit_error)
+      continue;
+    if (p.status == cvc::state_exec::process_status::failed)
+      std::cerr << "cvc exec: process " << p.pid << " failed: " << *p.exit_error << "\n";
+    else if (p.status == cvc::state_exec::process_status::killed &&
+             *p.exit_error != "killed_by_user" && *p.exit_error != "SIGKILL" &&
+             *p.exit_error != cvc::state_exec::kMovedExitError)
+      std::cerr << "cvc exec: process " << p.pid << " was killed: " << *p.exit_error << "\n";
+  }
+  // Then each process the run left waiting (for a message or a lock, with no time limit), which
+  // nothing could wake: the script's own one means it never finished, and the exit status is 1.
+  bool script_waits = false;
+  for (const cvc::state_exec::process_info &p : procs) {
+    if (p.status != cvc::state_exec::process_status::waiting)
+      continue;
+    std::cerr << "cvc exec: process " << p.pid << " waits for "
+              << p.waiting_on.value_or(std::string("something")) << ", and nothing can wake it\n";
+    script_waits = script_waits || p.pid == pid;
   }
   // An error the script didn't catch, or a limit that killed it: said on stderr, and the exit
   // status is 1.
@@ -3483,7 +3553,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
               << "\n";
     return 1;
   }
-  return 0;
+  return script_waits ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------

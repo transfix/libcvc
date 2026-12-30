@@ -142,8 +142,9 @@ struct channel_stats {
 
 namespace detail {
 
-/// A message's payload bytes, which a byte capacity counts: a string's or bytes' length; a
-/// msg-send envelope's (a dict with a string or bytes `payload`) its payload's; anything else 0.
+/// A message's payload bytes, which a byte capacity counts: a string's or bytes' length, any other
+/// data value's CBOR length (what msg-send puts on the state bus for it); a msg-send envelope's (a
+/// dict with a `payload`) its payload's. A dict with no `payload`, and a value with no CBOR, 0.
 std::size_t message_bytes(const value_t &msg) noexcept;
 
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".

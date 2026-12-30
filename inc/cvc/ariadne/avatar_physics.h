@@ -312,6 +312,15 @@ struct avatar_humanoid {
   // range (vx -0.8 to 1, vy +-0.5, wz +-1): a move faster than these is cut to them.
   double max_vx = 1.0, max_vy = 0.5, max_wz = 1.0;
   double k_yaw = 2.0; // the turn toward the intent's facing: rad/s per rad of error
+  // Its walking network (the controller's `walk_policy` param): 0, unitree_rl_gym's (flat ground,
+  // the default); 1, the one trained over rough and sloped ground (cvc::physics::
+  // g1_network_rough); 2, that one trained on to swing its arms (g1_network_arms). Any other value
+  // is -1, which check_world_rules refuses (and a robot so made walks on the default).
+  int walk_policy = 0;
+  // A fallen robot (the controller's `get_up` param): the seconds it tries to get up, with the
+  // get-up network (cvc::physics::g1_network_getup), before it stands again where it fell; 0 (the
+  // default) stands it again at once, as before there was a get-up network.
+  double get_up = 0.0;
   // The battery pays its motors' draw (the controller's `charge` param, on unless 0); else the
   // draw is only shown.
   bool charge = true;
@@ -321,8 +330,8 @@ struct avatar_humanoid {
   std::shared_ptr<const cvc::height_field> terrain;
   bool operator==(const avatar_humanoid &) const = default;
 };
-// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw, charge: each one left out
-// keeps its default), on; the model is the host's to set.
+// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw, charge, walk_policy, get_up:
+// each one left out keeps its default), on; the model is the host's to set.
 avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params);
 // mjchar's from_intent: a One World intent (a move in the world's frame, m/s, and an absolute
 // facing) as the walker's command (forward, left, yaw rate) for a robot heading `heading`: the
@@ -710,7 +719,7 @@ private:
   std::map<std::uint64_t, obstacle> _obstacles;
   std::uint32_t create_obstacle(const cvc::physics::vec3 &half_extents,
                                 const cvc::physics::body_state &centre);
-  std::uint32_t _wind_field = 0xffffffffu; // the wind's flow field (none)
+  std::uint32_t _wind_field = 0xffffffffu;           // the wind's flow field (none)
   std::vector<cvc::physics::field_id> _water_fields; // set_water's fluid fields
 };
 
