@@ -591,6 +591,10 @@ The backend keeps a `TermLook`, the roles as `fx::Color` at the terminal's depth
   terminal's own colours and inverse for that pair. A pair with one side the terminal's own and the
   other set (a dark variant's `bright_white` text over a `default` surface) draws the own side as
   its nearest at the depth, so it reads on a terminal whose own colours are not the variant's.
+- **Charts and canvases** (`chart:`, `plot:`, `canvas:`) ask the backend for their colours
+  (`Backend::ui_rgba`, `text_rgb`). Under `terminal: theme` it answers with the look's roles at the
+  depth, so a chart's labels are `muted` and a shape with no colour of its own `text`; under `own`,
+  the terminal's own text and fixed greys. A canvas is drawn again when the look changes.
 - **Mono** keeps today's attributes; nothing is coloured.
 - **Frames** take `frame` and `frame_focused` (3.8) in place of the fixed `ROUNDED` and `HEAVY`.
 

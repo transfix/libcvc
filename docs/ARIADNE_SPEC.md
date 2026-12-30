@@ -3612,6 +3612,10 @@ and a play-head.
   picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
   per series on the shared axes with its newest value and range, then a line per marker and for
   the cursor.
+- Its colours are the theme's: the names and the cursor `text`, the tick and axis labels `muted`,
+  the frame and grid `border`, the slots `c0` to `c7`. On a terminal that holds under
+  `terminal: theme` (§8.4, `appearance:`); under `own` the names are the terminal's own colour, the
+  labels and the grid greys, and the slots the dark ones.
 
 **Guide:** §4.
 
@@ -4194,7 +4198,9 @@ in the drawing's own units and the shape under it.
 - `terminal:` is `picture` (the default) or `text`. The terminal backends draw `picture` as
   the core's raster of it: half-blocks, or the terminal's pixels (kitty, Sixel, iTerm), its
   texts as cells, a column 8 px and a row as many px as keep a px square; a cell nothing was
-  drawn in shows what is under the canvas, and a press is hit at its cell's middle. With `text`,
+  drawn in shows what is under the canvas, and a press is hit at its cell's middle. The text
+  colour is the terminal's own, or the theme's `text` under `terminal: theme` (§8.4,
+  `appearance:`). With `text`,
   on a terminal without colour, or on a backend without a canvas of its own, the backend draws
   the text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
   `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
