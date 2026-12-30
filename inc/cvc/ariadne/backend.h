@@ -438,13 +438,20 @@ struct WindowGeom {
   bool authored = false;
 };
 
+struct CanvasSpec; // below
+
 // The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
 // draw_main_window: what the document's main_window: shows this frame, and its picture as a
 // published image (the picture, or the video's newest frame), "" while it loads, when it failed,
-// and for the kinds without one.
+// and for the kinds without one. For show: canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1), `canvas`
+// is its display list as a canvas: widget's (Backend::canvas), drawn over the colour across
+// main_window_area(); null for the other kinds.
 struct MainWindowDraw {
   MainWindow look;
   std::string image;
+  const CanvasSpec *canvas = nullptr;
+  // Where a backend that rasterizes the canvas puts its rasterizer's warning (CanvasEvent's).
+  std::string *canvas_warning = nullptr;
 };
 
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
@@ -694,6 +701,11 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // The area draw_main_window covers, in the document's px, and how many of the pointer's units
+  // (post_input's InputEvent x, y) make one of them across and down: what a main window canvas
+  // maps its view into and the pointer from (docs/roadmap/ARIADNE_CANVAS.md 5.1). {w, h, sx, sy};
+  // {0, 0, 1, 1} where there is none.
+  virtual std::array<float, 4> main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
   // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
   // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
   // corner, below the menu bar, in a monospace font, over the main window and under every window
