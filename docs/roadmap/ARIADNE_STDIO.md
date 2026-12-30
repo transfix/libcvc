@@ -16,7 +16,14 @@ after MC.9-MC.11. The scheduler part (`msg-close`, `capacity:` and `full:`, the 
 [`channel_flow.h`](../../inc/cvc/state/state_exec/channel_flow.h)); until the codec part, a move
 refuses a process or family with channel state. IO-1b's first part, `tee:` on `channels:`, is
 built too ([ARIADNE.md](../ARIADNE.md) §8.4, 5.5.1's last item); its second, copies on link holes,
-waits for Joe. The prior-art survey is
+waits for Joe. IO-2's core is built too: the binding
+([`stdio_binding.h`](../../inc/cvc/state/state_exec/stdio_binding.h)), `spawn-opts` and
+`spawn-isolated-opts` (IO-Q1 (a)), `(stdio)`, `print` and `eprint` through it, `read-line`, and the
+scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exec/stdio_pump.h);
+[ARIADNE.md](../ARIADNE.md) §8.5). Its open questions took the recommended defaults
+(`stdio-defaults-2026-12-25`), which Joe may still change. The `cvc exec` and pycvc edges are
+IO-2b and IO-2c; until IO-3, a document's own processes have no binding, so 5.1's first bullet
+waits for it. The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 

@@ -5130,6 +5130,10 @@ The built-in classes:
   (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
 - While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
   instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
+- `(eprint x…)` is `print` to standard error: the same line, escaped when standard error is a
+  terminal, and to the host's log under a full-screen UI.
+- A process whose `stdout` (or `stderr`, for `eprint`) is bound (§11.6, "stdin, stdout and
+  stderr") sends the line there instead, newline included, as one `text/plain` message.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -5483,6 +5487,44 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   moved to another process yet ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) SH17's move): the
   move is refused, naming the channel.
 
+#### stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names: a `channels:` policy and its lint take
+them undeclared ([ARIADNE.md](ARIADNE.md) §8.5). A process may carry a **binding** that points
+each at a channel, or at `null`. A process without one keeps today's path for all three, and the
+document's own processes have none yet.
+
+| Call | Result |
+|---|---|
+| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
+| `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
+| `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
+
+- `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `opts`' `stdio` is a
+  dict that maps a name to `"inherit"` (the default; nil too), `"null"`, the caller's own `stdin`,
+  `stdout` or `stderr` of the same direction, a key `(stdio)` gave, or a channel name. A channel
+  name is checked as `msg-send` (for `stdout` and `stderr`) or `msg-recv` (for `stdin`) checks
+  it: an undeclared channel under a policy is a `RuntimeError`, a `/` channel in a sandbox and a
+  read-only grant as `stdout` or `stderr` are a `PermissionError`, and a `#` channel is a
+  `ValueError`. A name that is not one of the three, an option that is not listed, or a slot of
+  the other direction raises too. A child of `spawn-isolated-opts` bound to a channel runs beside
+  its parent, never in a spawn group.
+- Through a bound name, `print` and `eprint` send one `text/plain` message a line. On a full
+  `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
+  line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
+  `code` and `reason`, a program already waiting there included.
+- `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
+  and where a program cannot wait with nothing queued (a generator's body).
+- Through a bound name `msg-send` on `stdout` or `stderr` takes the data it takes on a channel,
+  and sends it on the channel alone, with no state node; `msg-recv` and `msg-pending` on them, and `msg-send` on `stdin`, are a
+  `PermissionError`. A `null` name takes a send and drops it (`{status "delivered"}`), gives nil
+  to a receive and 0 to `msg-pending`; `msg-close` of it gives `#f`, and `msg-stats` gives
+  `null #t`.
+- A process with a binding can't be moved to another process yet. A sandboxed program's
+  `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts` is a
+  `PermissionError`.
+
 #### Waiting
 
 | Call | Result |
@@ -5550,9 +5592,10 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `"current"`), has an async call in flight (`"async call"`), holds a lock (`"holder"`) or waits
   for one (`"lock wait"`), has deep-data work in flight (`"data work"`), holds a value another
   process can reach, as a fork's child shares its parent's (`"shared"`), holds a generator other
-  than a range or a host object (`"unwritable"`), waits on a channel with a capacity, a full
-  policy or an end, or to send on a full one (`"channel flow"`), or when its snapshot is bigger
-  than the program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
+  than a range or a host object (`"unwritable"`), has its stdin, stdout or stderr bound, waits on a
+  channel with a capacity, a full policy, a `tee:` or an end, on one another channel's `tee:`
+  copies to, or to send on a full one (`"channel flow"`), or when its snapshot is bigger than the
+  program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
   `pid`. A process of another user, or one outside the program's chroot, is a `PermissionError`
   (`reason` `"uid"`, `"scope"`), since its snapshot holds its values; a pid of another owner or
   execution group is nil.
@@ -5570,8 +5613,8 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   must keep its process when the restore is refused pauses it, takes the snapshot without `end`,
   restores, and then kills the source, or resumes it if the restore was refused.
 - A restored process takes nothing from its snapshot that its restorer lacks. It is the
-  restorer's child, with the restorer's user id and owner; it has the verbs a `spawn`ed child of
-  the restorer has, so a function its snapshot's process had and those children lack is unbound;
+  restorer's child, with the restorer's user id, owner, stdin, stdout and stderr; it has the verbs
+  a `spawn`ed child of the restorer has, so a function its snapshot's process had and those children lack is unbound;
   each of its budgets (`max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages`,
   `max_message_bytes`, `max_alloc_bytes`) is the lower of the snapshot's and the restorer's; and
   its priority is clamped as a `spawn`ed child's is. It must have run at the restorer's chroot,
@@ -5583,7 +5626,8 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `get-priority` and `snapshot` of another's process are a `PermissionError`, and of a pid its
   group does not have give false (nil for `get-priority` and `snapshot`), or a `PermissionError`
   where the host knows the pid is another's. It may `snapshot` and `restore`, and `has?` says so.
-  Its `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
+  Its `spawn-isolated` and `spawn-isolated-opts` are a `PermissionError`, and
+  `(has? "spawn-isolated")` and `(has? "spawn-isolated-opts")` are false.
 
 #### Time and budgets
 

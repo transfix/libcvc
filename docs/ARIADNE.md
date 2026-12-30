@@ -9832,6 +9832,55 @@ Each copy is a send of its own, and costs one ([ARIADNE_STDIO.md](roadmap/ARIADN
 unread, as its `capacity:` and `full:` are, so its `tee:` does nothing yet; and a channel a mount
 grants (§7.3) is not a target yet.
 
+### 8.5 stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.1, 5.2;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). A strict channel policy and the
+load-time lint take them without a `channels:` entry.
+
+Each process may carry a **binding** for the three names. A process with none keeps today's path:
+`print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
+stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
+root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
+program binds a child with **`(spawn-opts opts script)`** or
+**`(spawn-isolated-opts opts script)`**, `opts` a dict:
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out") "name" "worker") "(print 42)")
+(get-attr (msg-recv "out") "payload")   ; "42\n"
+```
+
+- `"stdio"` maps each name to `"inherit"` (the default, also nil), `"null"`, a stdio name of the
+  caller's of the same direction (`"stderr" "stdout"`), a key `(stdio)` gave, or a channel the
+  caller could use that way, checked as `msg-send` (for `stdout`, `stderr`) or `msg-recv` (for
+  `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
+  read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
+  the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
+  does, and so does a grandchild's that takes it on as its `stdin`.
+- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
+  option raises `ValueError`.
+- `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `(stdio)` gives it as
+  a dict: each name's key, `"null"`, or nil for a name that keeps today's path.
+
+Through a bound name:
+
+- `print` sends its line, with its newline, as one `text/plain` message; `eprint` to `stderr`.
+  On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
+  generator's body) the line goes past the capacity. On a closed channel `print` raises
+  `RuntimeError` with the close's code and reason.
+- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
+  close and raises after any other.
+- `msg-send` on `stdout` sends what it sends on a channel, any data, on the scheduler only (no
+  state node); a string goes as it is, without the quotes and newline `print` adds. `stdout` and
+  `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
+  `msg-close` and `msg-stats` take all three.
+- A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
+
+A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
+refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet:
+`snapshot` of one is a `RuntimeError` (`reason` `"channel flow"`).
+
 ---
 
 ## 9. Running a document
@@ -12230,7 +12279,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
   be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
   in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
-  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false. So are
+  `(spawn-isolated-opts)` and its `has?`.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`

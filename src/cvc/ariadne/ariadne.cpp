@@ -2480,10 +2480,13 @@ struct Runtime::Impl {
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
   // (file-pick) parks it on.
-  // `scope` is the program's (its root_path): what it saves is fetched as its principal.
+  // `scope` is the program's (its root_path): what it saves is fetched as its principal. `ictx` is
+  // the program's context, which print and eprint ask for the running process's stdio binding
+  // (IO-2): it outlives the env's natives.
   void install_host_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                           cvc::state_exec::exec_group *group, cvc::state_exec::async_host &host,
-                          const NotifyScope &notify, const std::string &scope) const;
+                          const NotifyScope &notify, const std::string &scope,
+                          cvc::state_exec::intrinsics_context &ictx) const;
   // §10.8 (file-pick): whether a picker is open (one at a time), and the Runtime's own "Open
   // file" window, drawn by render() where the host has no picker. Shared with the verb, as a
   // program may outlive this Runtime. Drawn and opened on the drawing thread; `cancel` is set by a
@@ -5685,7 +5688,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -11432,8 +11436,8 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
     const bool denied =
-        (sandboxed &&
-         ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) || n == "spawn-isolated")) ||
+        (sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
+                       cvc::state_exec::is_isolated_spawn_verb(n))) ||
         // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
         (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
@@ -11444,7 +11448,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);
@@ -17821,7 +17825,7 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
   hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
-    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path, ac.ictx);
     // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
     // document's own programs (`held` is null for them: no mount's) with every line the host
     // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
@@ -17904,23 +17908,36 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
                                        cvc::state_exec::exec_group *group,
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
-                                       const std::string &scope) const {
+                                       const std::string &scope,
+                                       cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
-  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
-  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
-  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
-                              if (!q->on.load(std::memory_order_relaxed)) {
-                                se::print_to_stdout(std::move(line));
-                                return;
-                              }
-                              const std::lock_guard<std::mutex> lock(q->m);
-                              q->lines.push_back(std::move(line));
-                              if (q->lines.size() > Runtime::kPrintLines) {
-                                q->lines.pop_front();
-                                ++q->dropped;
-                              }
-                            }));
+  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
+  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
+  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
+  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
+  // names, so a sandboxed program keeps them.
+  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
+    return [q, otherwise = std::move(otherwise)](std::string line) {
+      if (!q->on.load(std::memory_order_relaxed)) {
+        otherwise(std::move(line));
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(q->m);
+      q->lines.push_back(std::move(line));
+      if (q->lines.size() > Runtime::kPrintLines) {
+        q->lines.pop_front();
+        ++q->dropped;
+      }
+    };
+  };
+  se::builtins::register_fn(
+      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
+        se::print_to_stdout(std::move(line));
+      })));
+  se::builtins::register_fn(
+      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
+        se::print_to_stderr(std::move(line));
+      })));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -19690,7 +19707,7 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
       bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);

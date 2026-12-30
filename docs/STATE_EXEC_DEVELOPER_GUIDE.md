@@ -2134,6 +2134,9 @@ a document's processes with `kill_owner` reaps its children too, and its parent'
 
 - With no spawn context, the child gets the bare builtins: no intrinsics, so `(state-get ...)`
   in the child is a `NameError`. This is what a context built by hand gets unless it sets one.
+  A child whose stdio is bound (IO-2: a parent's binding, or `spawn-opts`' `"stdio"`) gets
+  `make_spawn_context()`'s instead, as `spawn-isolated`'s does, since the bare builtins' `print`
+  never reads a binding.
 - With a spawn context (`intrinsics_context::spawn_context`), the callback gives the child its
   environment and a context of its own. The child's process keeps that context alive until the
   process is reaped. Ariadne's actions, residents and init scripts, pycvc's `Exec` and
@@ -2875,6 +2878,39 @@ as a routed send (`route_entry::copy`) and never paces while it is homed there. 
 copy to the channel itself or a `#` key (`detail::copies_refusal`); a host checks a target against
 its own rules first, once, in the declaring scope (`copy_target_refusal`), and the scheduler never
 checks a copy against the sender's.
+
+### stdin, stdout and stderr (a Process's Binding)
+
+A process may carry a **stdio binding** (`process::stdio`, `execute_options::stdio`;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). Null, the default, is today's
+path: `print` writes to stdout, `eprint` to stderr, `(read-line)` gives nil, and the names
+`stdin`, `stdout` and `stderr` are ordinary channels. A binding points each name at a scheduler
+key (a channel slot), at `null`, or leaves it on today's path (a host slot). Through a channel
+slot `print` sends its line, newline included, as one `text/plain` envelope; `eprint` to
+`stderr`'s; `read-line` receives on `stdin`'s and gives the payload; and the `msg-*` verbs
+resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
+receive-only through a bound name. `spawn`, `spawn-isolated`, `fork` and `restore` copy the
+caller's binding;
+`(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
+gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out")) "(print 1 2)")
+(get-attr (msg-recv "out") "payload")   ; "1 2\n"
+```
+
+A host gives its programs stdio with a `stdio_pump`
+([`stdio_pump.h`](../inc/cvc/state/state_exec/stdio_pump.h)) over three keys it owns: it sets
+`pump.binding()` on the processes it starts, and between slices, on the scheduler's thread, feeds
+what it has read (`feed`, which never posts into a full stdin, so nothing is dropped), ends
+stdin at its input's end (`end_stdin`), and drains stdout and stderr up to its writer's room
+(`drain`), each pop admitting a parked `print`. The keys get design 6.4's policies at a program's
+first use of each name, not before: stdin and stdout `wait`, stderr `drop`, 64 KiB each. A slow
+consumer leaves stdout full and `print` waits; a consumer that leaves (`close_out(stdout, "gone")`)
+makes the next `print` raise. `stdin_used()` says when a program has asked for input, so an edge
+reads none it wasn't asked for.
+
+A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
 
 ### Sleeping
 
@@ -4010,7 +4046,7 @@ whose `pid` names the process, and the process goes on, `end` or not. The reason
 `"async call"` (one in flight, which can't resume after a restore), `"holder"` and
 `"lock wait"`, `"data work"`, `"shared"` (the isolation walk found a value it holds that another
 process reaches, as a fork's child shares its parent's frames), `"channel flow"` (a channel with
-IO-1 state); then `"unwritable"` (the codec refused a value: a generator other than a range, a
+IO-1 state, a `tee:`'s target included, or a bound stdin, stdout or stderr); then `"unwritable"` (the codec refused a value: a generator other than a range, a
 host object), and `"too big"` (more bytes than the caller may allocate at once,
 `limits.max_alloc_bytes`).
 
@@ -4052,8 +4088,11 @@ gives it the restorer's identity, `restore_env::admit` in `state_value_codec.h`:
 
 - the restorer's uid, owner and owner root, with the restorer as its parent, and a priority and
   floor clamped as a spawned child's are;
-- the restorer's natives, from its spawn context as a spawned child's (the bare builtins without
-  one): a native the snapshot's process had that the restorer's children lack is unbound;
+- the restorer's natives, from its spawn context as a spawned child's (without one the bare
+  builtins, or `make_spawn_context()`'s when the restorer's stdio is bound, as `spawn` gives): a
+  native the snapshot's process had that the restorer's children lack is unbound;
+- the restorer's stdio binding, as `spawn` copies it (a bound process can't be snapshotted, so a
+  snapshot has none);
 - each limit the lower of the snapshot's and the restorer's (`max_steps`, `max_time`,
   `max_step_time`, `max_memory`, `max_messages`, `max_message_bytes`, `max_alloc_bytes`,
   `heap_check_steps`), and an async rate no lower than the restorer's;

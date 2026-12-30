@@ -634,6 +634,8 @@ public:
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
   std::size_t release_channels(const std::string &prefix) override;
+  bool release_channel(const std::string &key) override;
+  int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
@@ -1107,16 +1109,18 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   // Whether `p` waits as the sender parked on `key`.
   bool parked_sender(const process &p, const std::string &key) const;
-  // Why `p`'s channel wait can't be snapshotted (a parked sender, or a receiver waiting on a key
-  // with a policy or an end), or empty: snapshot and can_snapshot share it.
+  // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
+  // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
+  // share it, so the two refuse alike.
   std::string channel_wait_refusal(const process &p) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
   // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).
   void raise_with(process &p, const value_t &error);
-  // Wake the senders parked on `key` with the closed reply; their messages are dropped.
+  // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
+  // (IO-2); their messages are dropped.
   void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                           const std::string &key);
+                           const std::string &key, const channel_end &end);
   // The remote waiters this home recorded on `key`, answered with its end (end_answer).
   void end_remote_waiters(const std::string &key, const value_t &answer);
   // A deliver of `key`'s end to the wait (pid, seq) of group `to`: nil after done, else the
