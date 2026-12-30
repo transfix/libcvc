@@ -142,8 +142,8 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       # Python's print and sys.stderr under --headless: labelled lines among the document's own, so
       # neither cuts the other's bytes in half (tests/python_stdio.cmake says what comes out).
       add_test(NAME arix_python_stdio
-               COMMAND ${CMAKE_COMMAND} "-DARIX:STRING=$<TARGET_FILE:arix>"
-                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:arix>"
+                       "-DRUN:STRING=run;--headless" "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
                        -P "${_pyt}/python_stdio.cmake")
       add_test(NAME arix_python_interpreter
                COMMAND arix python -c "import _arihost; print(_arihost.host(), _arihost.attached())")

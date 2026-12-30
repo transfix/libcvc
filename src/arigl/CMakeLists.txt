@@ -79,10 +79,16 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARIGL_WITH_PYTHON))
                        ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/app.py")
       set_tests_properties(ariglx_python_program PROPERTIES
                            PASS_REGULAR_EXPRESSION "app.py: result 14, frames [1-9]")
-      cvc_ariadne_python_test_properties(ariglx_python_check ariglx_python_program)
-      set_tests_properties(ariglx_python_check ariglx_python_program PROPERTIES
+      # Python's print and sys.stderr while a window has the document's stdio (as arix_python_stdio).
+      add_test(NAME ariglx_python_stdio
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:ariglx>" "-DRUN:STRING=run"
+                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_stdio.cmake")
+      cvc_ariadne_python_test_properties(ariglx_python_check ariglx_python_program
+                                         ariglx_python_stdio)
+      set_tests_properties(ariglx_python_check ariglx_python_program ariglx_python_stdio PROPERTIES
                            RESOURCE_LOCK cvcgl_gl_context
-                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp;SKIP: no DISPLAY")
       # matplotlib (pycvc_gl.ariadne_mpl): the default backend in ariglx, a blocking plt.show()
       # from a program with no document (figures.ari's windows, the host's loop), the same ended by
       # its last window closing (figures.ari closes the host), a python: block's plt.show() during

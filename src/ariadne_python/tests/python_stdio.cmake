@@ -1,9 +1,17 @@
-# What arix run --headless writes for python_stdio.ari (ctest arix_python_stdio), through a pipe:
-#   cmake -DARIX=<arix> -DARGS=<a;b> -DDOCS=<dir> -P python_stdio.cmake
-execute_process(COMMAND "${ARIX}" run --headless ${ARGS} "${DOCS}/python_stdio.ari"
+cmake_minimum_required(VERSION 3.20) # IN_LIST
+# What arix run --headless, or ariglx run in a window, writes for python_stdio.ari through a pipe
+# (ctests arix_python_stdio and ariglx_python_stdio):
+#   cmake -DHOST=<arix or ariglx> -DRUN=<run;--headless> -DARGS=<a;b> -DDOCS=<dir>
+#         -P python_stdio.cmake
+if(NOT "--headless" IN_LIST RUN AND CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE
+   AND "$ENV{DISPLAY}" STREQUAL "")
+  message(STATUS "SKIP: no DISPLAY to open a window on")
+  return()
+endif()
+execute_process(COMMAND "${HOST}" ${RUN} ${ARGS} "${DOCS}/python_stdio.ari"
                 RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
 if(NOT status EQUAL 0)
-  message(FATAL_ERROR "arix ended with ${status}\n${err}")
+  message(FATAL_ERROR "${HOST} ended with ${status}\n${err}")
 endif()
 string(REGEX MATCHALL "\n\\[python\\] x+" long "${out}")
 string(REPLACE "\n[python] " "" long "${long}")
@@ -26,4 +34,4 @@ string(FIND "${err}" "[python] an error\n" at)
 if(at EQUAL -1)
   message(FATAL_ERROR "stderr has no [python] an error in\n${err}")
 endif()
-message(STATUS "arix's Python prints labelled lines")
+message(STATUS "Python prints labelled lines")
