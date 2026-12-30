@@ -4055,8 +4055,26 @@ TEST(ExecPool, PL04_ASleeperIsPumpedAtItsDeadline) {
 // once message i-1 was taken. The light group's wake-to-run latency, counted in heavy pumps begun
 // from the post's return to the receiver taking it, is at most 1 (the heavy pump in progress as the
 // post landed): a woken light group goes before the heavy one (virtual time, the clamp), so the
-// light group is pumped at least once per heavy pump while it has work. Counts from the pump hooks;
-// the pump counts and the latencies are printed.
+// light group is pumped at least once per heavy pump while it has work. Nor does the light group
+// starve the heavy one: the heavy group begins another pump while the exchange goes on. Counts from
+// the pump hooks; the pump counts and the latencies are printed.
+//
+// A heavy pump the light group owes is not latency. Virtual time is wall time, but a pump's budget
+// leaves out most of the time its thread spent descheduled, so on a loaded machine a light pump can
+// be charged for several heavy ones, and the heavy group then gets that time back first. The light
+// group is popped only when its virtual time is not past the heavy group's, so while it waits the
+// heavy group may begin a pump only until its pumps since the light group's last one have been
+// charged more than that one was. The hooks add up what the pool charged (last_pump_seconds) and
+// mark each heavy pump begun within that. The first heavy pump after a post counts either way (it
+// may be the one in progress); a later one counts unless it was owed, so one that fair scheduling
+// does not explain still fails the test, on any machine.
+//
+// The light group starts in credit: its virtual time is behind the heavy group's by the pumps that
+// one had before the first post (two of 20 ms, or longer ones on a loaded machine). Until the light
+// group has used that up, fair scheduling owes the heavy group nothing, and n messages can fit
+// inside it when each post lands before the light group goes idle (seen under tsan: 100 messages in
+// 3 light pumps, no heavy pump). So the exchange goes on past n messages until the heavy group is
+// pumped again, for at most 10 s, far past any credit. The latency sample is the first n messages.
 TEST(ExecPool, PL05_ALightGroupIsNotStarved) {
   cvc::pool_options po;
   po.threads = 1;
@@ -4073,11 +4091,38 @@ TEST(ExecPool, PL05_ALightGroupIsNotStarved) {
   cvc::app app;
   share_locks(app);
   std::atomic<std::uint64_t> heavy_pumps{0}, light_pumps{0};
+  // The one worker's alone until the groups are detached: what the light group's last pump was
+  // charged, the heavy group's pumps since, and whether each heavy pump was owed as it began.
+  double light_charge = 0.0, heavy_since = 0.0, longest_light = 0.0;
+  std::vector<char> owed;
+  exec_group *last = nullptr; // the group pumped last, released before the next pump begins
+  bool last_light = false;
+  const auto settle = [&](exec_group &next, bool is_light) {
+    if (last) {
+      const double charged = last->pool_link().last_pump_seconds;
+      if (last_light) {
+        light_charge = charged;
+        heavy_since = 0.0;
+        longest_light = std::max(longest_light, charged);
+      } else {
+        heavy_since += charged;
+      }
+    }
+    last = &next;
+    last_light = is_light;
+  };
   s2a_world heavy(app, "pl05heavy", [&](exec_group::options &o) {
-    o.pump_hook_for_test = [&](exec_group &) { heavy_pumps.fetch_add(1); };
+    o.pump_hook_for_test = [&](exec_group &g) {
+      settle(g, false);
+      owed.push_back(heavy_since <= light_charge);
+      heavy_pumps.fetch_add(1);
+    };
   });
   s2a_world light(app, "pl05light", [&](exec_group::options &o) {
-    o.pump_hook_for_test = [&](exec_group &) { light_pumps.fetch_add(1); };
+    o.pump_hook_for_test = [&](exec_group &g) {
+      settle(g, true);
+      light_pumps.fetch_add(1);
+    };
   });
   const int n = s2a_under_sanitizer() || kDebugBuild ? 100 : 400;
   std::vector<std::uint64_t> at_post(n, 0), at_take(n, 0);
@@ -4096,13 +4141,21 @@ TEST(ExecPool, PL05_ALightGroupIsNotStarved) {
   att.attach(light.g());
   std::atomic<bool> stop{false}, all_posted{false};
   int lost_at = -1;
+  // Heavy pumps begun before the first post (at least the two waited for), and by the last take.
+  std::uint64_t heavy_before = 2, heavy_by_end = 0;
   std::thread poster([&] {
     const auto t0 = clock_type::now();
     while (heavy_pumps.load() < 2 && !stop.load() && s2a_seconds_since(t0) < 30.0)
       std::this_thread::yield();
-    for (int i = 0; i < n && !stop.load(); ++i) {
+    heavy_before = std::max<std::uint64_t>(heavy_before, heavy_pumps.load());
+    const auto x0 = clock_type::now();
+    const auto heavy_is_due = [&] {
+      return heavy_by_end <= heavy_before && s2a_seconds_since(x0) < 10.0;
+    };
+    for (int i = 0; (i < n || heavy_is_due()) && !stop.load(); ++i) {
       light.g().sched().post_message("pl05", value_t(static_cast<int64_t>(i)));
-      at_post[i] = heavy_pumps.load();
+      if (i < n)
+        at_post[i] = heavy_pumps.load();
       const auto p0 = clock_type::now();
       while (taken.load(std::memory_order_acquire) < i && !stop.load()) {
         if (s2a_seconds_since(p0) > 10.0) {
@@ -4112,6 +4165,7 @@ TEST(ExecPool, PL05_ALightGroupIsNotStarved) {
         }
         std::this_thread::yield();
       }
+      heavy_by_end = heavy_pumps.load();
     }
     all_posted.store(!stop.load());
     stop.store(true);
@@ -4121,24 +4175,28 @@ TEST(ExecPool, PL05_ALightGroupIsNotStarved) {
   poster.join();
   att.detach_all();
   std::int64_t worst = 0;
+  std::int64_t repaid = 0;       // heavy pumps left out of a latency: the light group owed them
   std::vector<int> spread(4, 0); // latencies 0, 1, 2, more
   for (int i = 0; i < n && i <= taken.load(); ++i) {
-    const std::int64_t late =
-        std::max<std::int64_t>(0, static_cast<std::int64_t>(at_take[i] - at_post[i]));
+    std::int64_t late = at_take[i] > at_post[i] ? 1 : 0;
+    for (std::uint64_t k = at_post[i] + 1; k < at_take[i]; ++k) // the second begun, and on
+      ++(owed[k] ? repaid : late);
     worst = std::max(worst, late);
     ++spread[static_cast<std::size_t>(std::min<std::int64_t>(late, 3))];
   }
   std::printf(
-      "PL-5: %d messages; heavy pumps %llu, light pumps %llu; latency in heavy pumps: 0 x%d, "
-      "1 x%d, 2 x%d, more x%d\n",
+      "PL-5: %d messages; heavy pumps %llu (%llu before the first post, %llu by the last take), "
+      "light pumps %llu (the longest %.1f ms); latency in heavy pumps: 0 x%d, 1 x%d, 2 x%d, more "
+      "x%d, less %lld owed\n",
       taken.load() + 1, static_cast<unsigned long long>(heavy_pumps.load()),
-      static_cast<unsigned long long>(light_pumps.load()), spread[0], spread[1], spread[2],
-      spread[3]);
+      static_cast<unsigned long long>(heavy_before), static_cast<unsigned long long>(heavy_by_end),
+      static_cast<unsigned long long>(light_pumps.load()), longest_light * 1e3, spread[0],
+      spread[1], spread[2], spread[3], static_cast<long long>(repaid));
   ASSERT_TRUE(drove);
   EXPECT_EQ(lost_at, -1) << "message " << lost_at << " was never taken";
   EXPECT_TRUE(all_posted.load());
   EXPECT_LE(worst, 1) << "the light group waited out more than the heavy pump in progress";
-  EXPECT_GT(heavy_pumps.load(), 2u) << "the heavy group was not pumped throughout";
+  EXPECT_GT(heavy_by_end, heavy_before) << "the heavy group was not pumped throughout";
 }
 
 // PL-9 (td 8.3, 4.9; S2-Q11): in one group a native blocks its worker 100 ms inline (an async

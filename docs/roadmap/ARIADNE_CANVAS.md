@@ -788,13 +788,14 @@ frame is index 1 with time and dt 0, a document with no tick gets no clock, and 
 subtree was deleted gets nothing (the clock does not make it again).
 `ariadne.input.keys` is a JSON list text (`["Left","Space"]`) a program reads with `json-parse`,
 written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a
-key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go;
-no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals see none), so a
-key released in another window stays held there until it is pressed and released again. Once
-SH20 lands, a mount's list follows the focus: it is written the held keys as its application starts
-to take key-downs (it has the focus and holds `delegate.keys`, no modal prompt but its own shows,
-and no text field outside it has the keyboard), then each change, and `[]` once as that stops
-([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), rule F7).
+key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go,
+posting each one's release to the document's `on_key:` and to the application its press went to
+(SH20, rule F6); no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals
+see none), so a key released in another window stays held there until it is pressed and released
+again. A mount's list follows the focus (SH20): it is written the held keys as its application
+starts to take key-downs (it has the focus and holds `delegate.keys`, no modal prompt but its own
+shows, and no text field outside it has the keyboard), then each change, and `[]` once as that
+stops ([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), rule F7).
 
 Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
 a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
@@ -972,12 +973,104 @@ with nothing posted and nothing written; in `ariadne_contributes_test.cpp`, `sha
 entry naming `canvas.bind` or a key above it. The golden `canvas_main_window.ari` and `.png` (the
 desktop over a gradient).
 
+*As built (CV5, 2026-12-25).* `MainWindowShow::Canvas` and the four leaves (`canvas.bind`,
+`canvas.view` as "x,y,w,h", `canvas.fit`, `canvas.y_up`) live on `MainWindow` with the rest, so they
+round-trip through `main_window_leaves`, take a user's saved look, and are compared with it. A leaf
+that does not parse is kept as the default, with a warning that names what it takes. `canvas.bind`
+refuses an expression: the list is the document's own state, read where it is written. The literal
+`canvas:` map's handlers (`pick:`, `pointer:`, `on:`, `tooltip:` and the six `on_*`) are loaded by
+`parse_widget` as a canvas widget's (`MainWindowSpec::canvas`), so the main window's canvas and a
+window's run one code path: `emit_main_canvas` builds a `CanvasContext` like `Kind::Canvas`'s under
+the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in the
+document's px and how many of the pointer's units make one across and down; ImGui's
+`io.DisplaySize` at the UI's scale) and a `draw` hook (new on `CanvasContext`) that hands the spec
+to `draw_main_window` in `MainWindowDraw::canvas`, the rasterizer's warning coming back through
+`MainWindowDraw::canvas_warning`. ImGui draws it on the background draw list after the colour,
+through the same `draw_canvas_on` as a window's canvas.
+
+Input: `note_main_view_input` (the host thread, before the drain) keeps the pointer's state over no
+window. A left press with `ui` unset starts a gesture, a move past 3 px makes it a drag, and the
+release ends it (a click if it never moved). The next frame's `main_canvas_event` hands those to
+`emit_canvas` as the widget's `CanvasEvent`, in the box's px, so hit testing, `pick:` and the
+handlers are the widget's. A press a window took (`ui` set) starts nothing. The main view's
+right-click menu gets `shape`, `cx` and `cy` while the canvas shows. `shown` mirrors `canvas` (or
+the colour's fallback when the block names no `canvas.bind`), and the canvas's pictures' load state
+goes to `ariadne.main_window.status` from `CanvasEmitted::status` (new) and is not cleared each
+frame.
+
+Refused: SH18b's LOOK refuses `show: canvas` and every `canvas` or `canvas.*` key, nothing posted or
+written (`read_look`); `shares:` refuses an entry at or above `<bind>.canvas.bind`, with the reason
+in its warning (`parse_shares`'s guarded keys, beside `override` and `change`).
+
+Terminals: FTXUI rasterizes the canvas as a window's canvas is (CV3's `make_canvas`), across the
+screen's cells: half-blocks, or Kitty, Sixel and iTerm2 pixels, with its texts as cells over them.
+The main window's colour is a floor under the canvas and under its own background (`CanvasSig`'s
+`has_floor`), so every cell is drawn. The picture is kept under its own key among the canvases and
+is drawn as the backdrop (a `CanvasNode` under everything). It is rasterized again only when what it
+shows changed, never in a walk only an event drives. `canvas_sig`, factored out of
+`FtxuiBackend::canvas`, builds both signatures. The area is the screen in a canvas's px (a column
+`cell_px_w`, a row `canvas_row_px`), and the pointer is `cell_px_w` x `cell_px_h` a cell, hence the
+two scales; a mono terminal has none. A press over no window reaches the document unused, as on
+ImGui: one in a window's body is the window's. tvision's desktop is the hosted backend's background
+body, so it draws the same backdrop. A move over a window is not taken by the UI in a terminal, so
+the canvas sees the pointer hover there; a click there is the window's.
+
+Tests: `ariadne_main_window_test` (the leaves' round trip with `canvas.*`; a leaf that does not
+parse; LOOK's refusals; the recording backend gets the canvas with the box's px, and a press over no
+window runs `on_click:` with the shape and `pick:`'s point while a press a window took does not, a
+leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`; FTXUI drawing
+the canvas behind a window, its colour, shapes and text as cells, a click over no window naming the
+shape at the cell's middle and a click in the window not; tvision's desktop showing it with the
+window apart); `ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it,
+sharing its view); the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind
+a window); `examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the
+runtime's `Impl`, one per runtime, so two apps never share it, and FTXUI keeps its picture on its
+own backend: `MainWindowCanvas.TwoAppsEachClickTheirOwnOnTheirOwnThread` runs two `cvc::app`s on two
+threads, both orders, each clicking its own shapes.
+
 **CV6, an application's canvas in front** (with Q7 (a)). A mounted document's `main_window: show:
 canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in
 `ariadne_main_window_test.cpp`, an application with a main canvas and `request.main_view` goes in
 front on a host without `gl.scene` (FTXUI) and draws there; Escape held puts it back; without the
 token it is refused; in `ariadne_sandbox_canvas_test.cpp`, the same application out of process,
 its canvas drawn from the shell's copy and its click run in the sandbox.
+
+*As built (CV6, 2026-12-25).* The loader reads a mounted document's `main_window:` when it says
+`show: canvas` (`mounted_main_canvas`), with `parse_main_window` in the mount's own context, into
+the new `MountScene::main_window`. A `MountScene` now exists for that alone, and the scene's
+consumers already skip one without a scene. Any other kind still warns that it is ignored, as
+`front:` does. SH6's gate (`settle_front`) adds an open top-level application with a main canvas to
+*showable* on any host with colour, and on a mono terminal says why not. `why_not_shown` asks
+*showable* before `gl.scene`, so on a host without a scene only a canvas application can be in
+front, and the verbs' refusals are unchanged for the rest.
+
+While it is in front (`front_canvas`, its `ScenePlan` entry by `main_canvas_plan`),
+`emit_main_window` reads its look from its own `bind:` under its sub-prefix and its block's
+defaults, mirrors `shows` as `front`, and hands it to `emit_main_canvas` with its plan. The canvas
+is built from its block's widget, emitted under `ScopedTo` its scope and functions
+(`ScenePlan::functions`, new), so its list, its `pick:` and its handlers are its own, and its
+`on_click:` runs in its scope (in its process when it has one, as a window's canvas does). Its
+pictures' load state goes to its own `ariadne.main_window.status` and `.error`, never to the
+document's: the shell writes them under its scope, so a sandboxed one's reach its process as the
+shell's writes do. The right-click menu's `shape` fields stay the document's own canvas's.
+`front_shown` (its canvas, else `front_scene`) replaces `front_scene` where the runtime asks what
+the main view shows of an application: Escape held, the Windows menu's *Show in a window*, the
+press that gives the front application the focus, the pointer routed to it, SH18b's in-front check
+and `main_window_shows_scene`. The public `Runtime::front_scene` stays the scene's, for the host's
+`sync_front`. An application with a scene and a main canvas has its scene realized in the main view
+under the canvas, which covers it.
+
+Tests: in `ariadne_main_window_test`, `MainWindowFrontCanvas`: an application with a main canvas and
+`request.main_view` is granted on FTXUI, draws its colour and its square there, and a click over no
+window runs its `on_click:` in its scope with its `pick:`; Escape held a second puts it back in its
+window and the shell's colour returns. Without the token it is refused. A picture that fails reads
+`failed` in its own `ariadne.main_window.status`, with why, and not in the shell's. Two shells on
+two threads, both orders, each put their own desk in front and click its own square. In
+`ariadne_sandbox_canvas_test`, `ItsMainCanvasInFrontIsDrawnHereAndItsClickRunsThere`: the desk in a
+process of its own goes in front by the shell's `front:`, its canvas is drawn from the shell's copy
+of its list, and a click is hit tested here and runs there, `pick:` the shell's write.
+`ItsMainCanvasPicturesLoadStateReachesItsProcess`: its failed picture's state is written in its
+scope and read by a program in its process.
 
 **CV7 and later, each when asked for.** `chart:`'s terminal picture through the canvas (Q8);
 `terminal: braille` (Q4 (b)); `drag: move` (Q5 (b)); `pan_zoom:` (Q11 (b)); radial gradients

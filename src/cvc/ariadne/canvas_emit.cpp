@@ -322,6 +322,10 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     vw = c.box_w;
     vh = c.box_h;
   }
+  if (ctx.box_w > 0.0f && ctx.box_h > 0.0f) { // the main window's: the display, every frame
+    bw = vw = ctx.box_w;
+    bh = vh = ctx.box_h;
+  }
   if (!have_view)
     view = CanvasView{0.0, 0.0, vw, vh};
   const bool y_up = o.y_up;
@@ -420,7 +424,7 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       write<std::string>(ctx.app, at + ".error", error);
   }
 
-  const CanvasEvent e = ctx.backend.canvas(w.label.c_str(), spec);
+  const CanvasEvent e = ctx.draw ? ctx.draw(spec) : ctx.backend.canvas(w.label.c_str(), spec);
   if (!e.warning.empty())
     ctx.warn_once("ari: canvas '" + w.label + "': " + e.warning);
   // Hit where the backend drew: the spec's view in the box it laid out (map_for), whether the
@@ -432,6 +436,8 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   if (mw != vw || mh != vh)
     map = spec.map_for(mw, mh);
   CanvasEmitted out;
+  out.status = status;
+  out.error = error;
   if (ctx.disabled) {
     c.pressing = false;
     return out;
@@ -553,7 +559,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       if (is_expr(tip))
         tip = ctx.eval_or_literal(tip);
     }
-    if (!tip.empty())
+    if (!tip.empty() && ctx.show_tooltip)
+      ctx.show_tooltip(tip); // with the widget's options (§10.2)
+    else if (!tip.empty())
       ctx.backend.set_tooltip(tip.c_str());
   }
   out.over = over;

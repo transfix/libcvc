@@ -21,6 +21,17 @@ std::string bundled_ui_font(const char *name);
 // The system's colour emoji font (Segoe UI Emoji, Apple Color Emoji or Noto Color Emoji), or "".
 std::string system_emoji_font();
 
+// The system's monospace font (Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono
+// or Courier New), or "".
+std::string system_mono_font();
+
+// The regular file of an installed family (fonts/README.md): in ui_font_dirs(), the file whose name
+// is the family's with its spaces and hyphens taken out, any case, then -Regular or nothing
+// ("Liberation Sans" is LiberationSans-Regular.ttf, "DejaVu Sans Mono" DejaVuSansMono.ttf); .ttf or
+// .otf. "" when no directory has it. System fonts are not looked up by family (ARIADNE_THEMES.md
+// 3.5).
+std::string family_font(const std::string &family);
+
 } // namespace detail
 } // namespace gl
 } // namespace cvc
