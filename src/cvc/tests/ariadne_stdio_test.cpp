@@ -250,6 +250,34 @@ TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
 }
 
 // A mount reads no stdin: it is the document's, and a mount's is at its end.
+// A program still moves its child with the snapshot verb once a host gave the document stdio: the
+// restored child has its restorer's ends again, and each line comes out once. In a mounted module
+// too, whose stdin its host left at its end.
+TEST(DocumentStdio, AProgramStillMovesItsChildWithTheSnapshotVerb) {
+  REQUIRE_HOST();
+  Doc d("move_child");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  const std::string moves = once(
+      "(begin (print 1)"
+      " (set c (spawn-isolated \"(begin (print 2) (msg-send \\\"ready\\\" 1) (msg-recv \\\"go\\\")"
+      " (print 3) (msg-send \\\"done\\\" 1))\"))"
+      " (msg-recv \"ready\")"
+      " (state-set \"how\" (try (begin (restore (snapshot c #t)) \"moved\")"
+      " (catch (RuntimeError e) (get-attr e \"reason\"))))"
+      " (msg-send \"go\" 1) (msg-recv \"done\") (state-set \"done\" 1))");
+  d.write("kid.ari", moves + kRoot);
+  d.load(moves + "root:\n  - load: kid.ari\n    as: kid\n");
+  const bool all =
+      d.until([&] { return d.val("done") == "1" && d.val("includes.kid.done") == "1"; });
+  EXPECT_EQ(d.val("how"), "moved");
+  EXPECT_EQ(d.val("includes.kid.how"), "moved");
+  ASSERT_TRUE(all) << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), "1\n2\n3\n");
+  EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "1\n2\n3\n");
+}
+
 // A host with several documents pumps the app once a frame for them all (Runtime::drain_begin and
 // drain_end): each still hears its own programs, past what a channel holds.
 TEST(DocumentStdio, AHostThatPumpsTheAppItselfHearsEveryLine) {
