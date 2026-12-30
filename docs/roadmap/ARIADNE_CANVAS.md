@@ -55,7 +55,7 @@ the terminal form of the fixed widgets (section 9).
 `Backend::tf_editor` in [`backend.h`](../../inc/cvc/ariadne/backend.h). The core reads state and
 hands each a parsed spec (`ChartSpec`, `HeatmapSpec`, `TfEditorInput`); the backend draws and
 returns an event. Their ImGui forms draw straight onto ImGui's window draw list:
-[`chart_imgui.cpp`](../../src/cvcGL/ariadne/chart_imgui.cpp) (543 lines),
+`chart_imgui.cpp` (543 lines; retired in CV8a),
 [`heatmap_imgui.cpp`](../../src/cvcGL/ariadne/heatmap_imgui.cpp) (253) and
 [`tf_editor_imgui.cpp`](../../src/cvcGL/ariadne/tf_editor_imgui.cpp) (1282), each inside an
 `ImGui::InvisibleButton` that takes the pointer. Every other backend gets a text form from the base
@@ -911,9 +911,10 @@ nearest sampler through Dear ImGui 1.92.9's standard draw callbacks
 (`ImGuiPlatformIO::DrawCallback_SetSamplerNearest` and `..._SetSamplerLinear`, which
 `imgui_impl_opengl3` answers with sampler objects on GL 3.3 and WebGL2), only when it changes, and
 asks for the linear one again before anything else and at the canvas's end. A text is drawn upright
-from its anchor, piece by piece in its faces (the UI font's own bold and italic where it has them,
-else drawn as `rich_text` draws them: bold twice, italic slanted, code on a tinted box, a link
-underlined), then its vertices are turned about the anchor; ImGui culls glyphs by the draw list's
+from its anchor, piece by piece in the faces `rich_text` draws them in (`text_faces`: the font's own
+bold and italic where it has them, a `font:` family's included, else bold twice and italic slanted;
+code in the monospace font, on a tinted box; a link underlined), then its vertices are turned about
+the anchor; ImGui culls glyphs by the draw list's
 clip rect, so while a turned text is laid out that rect is opened wide (the commands keep the box's
 clip, and a command ImGui starts meanwhile gets it back). A paragraph is laid out with the same
 measure it is drawn with: `Backend::measure_styled_text` (new, by default `measure_text`) is
@@ -1034,6 +1035,43 @@ canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in
 front on a host without `gl.scene` (FTXUI) and draws there; Escape held puts it back; without the
 token it is refused; in `ariadne_sandbox_canvas_test.cpp`, the same application out of process,
 its canvas drawn from the shell's copy and its click run in the sandbox.
+
+*As built (CV6, 2026-12-25).* The loader reads a mounted document's `main_window:` when it says
+`show: canvas` (`mounted_main_canvas`), with `parse_main_window` in the mount's own context, into
+the new `MountScene::main_window`. A `MountScene` now exists for that alone, and the scene's
+consumers already skip one without a scene. Any other kind still warns that it is ignored, as
+`front:` does. SH6's gate (`settle_front`) adds an open top-level application with a main canvas to
+*showable* on any host with colour, and on a mono terminal says why not. `why_not_shown` asks
+*showable* before `gl.scene`, so on a host without a scene only a canvas application can be in
+front, and the verbs' refusals are unchanged for the rest.
+
+While it is in front (`front_canvas`, its `ScenePlan` entry by `main_canvas_plan`),
+`emit_main_window` reads its look from its own `bind:` under its sub-prefix and its block's
+defaults, mirrors `shows` as `front`, and hands it to `emit_main_canvas` with its plan. The canvas
+is built from its block's widget, emitted under `ScopedTo` its scope and functions
+(`ScenePlan::functions`, new), so its list, its `pick:` and its handlers are its own, and its
+`on_click:` runs in its scope (in its process when it has one, as a window's canvas does). Its
+pictures' load state goes to its own `ariadne.main_window.status` and `.error`, never to the
+document's: the shell writes them under its scope, so a sandboxed one's reach its process as the
+shell's writes do. The right-click menu's `shape` fields stay the document's own canvas's.
+`front_shown` (its canvas, else `front_scene`) replaces `front_scene` where the runtime asks what
+the main view shows of an application: Escape held, the Windows menu's *Show in a window*, the
+press that gives the front application the focus, the pointer routed to it, SH18b's in-front check
+and `main_window_shows_scene`. The public `Runtime::front_scene` stays the scene's, for the host's
+`sync_front`. An application with a scene and a main canvas has its scene realized in the main view
+under the canvas, which covers it.
+
+Tests: in `ariadne_main_window_test`, `MainWindowFrontCanvas`: an application with a main canvas and
+`request.main_view` is granted on FTXUI, draws its colour and its square there, and a click over no
+window runs its `on_click:` in its scope with its `pick:`; Escape held a second puts it back in its
+window and the shell's colour returns. Without the token it is refused. A picture that fails reads
+`failed` in its own `ariadne.main_window.status`, with why, and not in the shell's. Two shells on
+two threads, both orders, each put their own desk in front and click its own square. In
+`ariadne_sandbox_canvas_test`, `ItsMainCanvasInFrontIsDrawnHereAndItsClickRunsThere`: the desk in a
+process of its own goes in front by the shell's `front:`, its canvas is drawn from the shell's copy
+of its list, and a click is hit tested here and runs there, `pick:` the shell's write.
+`ItsMainCanvasPicturesLoadStateReachesItsProcess`: its failed picture's state is written in its
+scope and read by a program in its process.
 
 **CV7 and later, each when asked for.** `chart:`'s terminal picture through the canvas (Q8);
 `terminal: braille` (Q4 (b)); `drag: move` (Q5 (b)); `pan_zoom:` (Q11 (b)); radial gradients
@@ -1297,6 +1335,32 @@ the browser.
 its core's primitive builder and retires its ImGui file and backend call. Its present tests pass
 unchanged; its ImGui goldens are regenerated, before and after shown in the PR; its terminal form
 becomes the picture, its text form stays. CV8a supersedes CV7's first item.
+
+*As built, CV8a (2026-12-25).* `chart_draw.cpp` holds `Backend::chart` and `Backend::plot_lines`.
+Each lays its widget out in px for the box the backend gives it and builds it with `build_canvas`,
+then calls `Backend::canvas`. The backend asks for the prims through `CanvasSpec::prims_for` once it
+knows the box and the pointer, so hovering draws in the same frame. Two fields make a fixed widget's
+box: `line_width` (the line's width, as a slider's) and `label_beside` (ImGui puts the label after
+it, as a plot always had it). `text_form` is the widget's text form, which `Backend::canvas`'s
+default prints (a terminal without colour, a backend with no canvas): the text chart and sparkline
+exactly as before. The colours come from `Backend::ui_rgba` (ImGui: its style's, and the look's `c0`
+to `c7` for the series; a terminal: its own text and greys), so a theme colours a chart and a
+series' own colour still wins; a plot's line from `plot_rgba` (ImGui: its style's `PlotLines`, which
+a look sets from `c0` and `default` leaves as it was; a terminal: `c0`); the rounding from
+`control_rounding`. ImGui frames a plot as its other controls (a look's `control_border`) and puts
+its label on their line. A chart's drawing is kept until its data, box, look, font
+(`canvas_text_probe`) or shown series change; the pointer's crosshair and readout are added on top,
+each series in the readout beside its swatch and in the text's colour, since a slot's is chosen for
+a line and reads too faintly as text; a readout the box has no room for is the backend's tooltip
+instead. ImGui's fade of a disabled widget is not applied to these pictures. A top legend is a
+canvas of its own above the chart's, and a click on it hides the series in the same frame.
+`chart_imgui.cpp`, `ImGuiBackend::chart`, `ImGuiBackend::plot_lines` and `m_chartHidden` are gone.
+The two backend calls stay virtual, as seams for tests, and no backend overrides them. The hidden
+series live on the Runtime (never swept, so a closed window's chart keeps them). A curve keeps at
+most four points a px column, a band's edges the same, and a points series the dots that do not
+overlap, so a dense series stays within the builder's caps. A terminal keeps a stroke wider than a
+hairline at its share of the raster. The three FTXUI text-chart tests now ask for Mono; their
+expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
 

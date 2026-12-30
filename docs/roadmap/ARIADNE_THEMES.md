@@ -103,8 +103,10 @@ the ImGui context exists (`ui_font_settings`), at `FontSizeBase` 16. ImGui 1.92'
   colour from ImGui's style (`ImGuiCol_TextLink` for links, 3012), but fixes a few: the tray
   badge's tones (blue, amber and red, `kTone` at 1301) and the dark backdrops behind pictures and
   labels. A layout's `border_color` is pushed over the table's border colours (2278). The chart's
-  slots are a light and a dark set, picked by the luminance of `ImGuiCol_WindowBg`
-  ([`chart_imgui.cpp`](../../src/cvcGL/ariadne/chart_imgui.cpp) 60-82, `kLight` and `kDark`).
+  slots are a light and a dark set (`kUiSlotsLight` and `kUiSlotsDark` in
+  [`ui_theme.h`](../../inc/cvc/ariadne/ui_theme.h)), picked by the luminance of `ImGuiCol_WindowBg`
+  (`ImGuiBackend::ui_rgba`, [`canvas_imgui.cpp`](../../src/cvcGL/ariadne/canvas_imgui.cpp)); since
+  TH3 they are the look's `c0` to `c7`, and the two sets only serve a backend given no look.
 - **FTXUI** ([`ftxui_backend.cpp`](../../src/cvc/ariadne/ftxui_backend.cpp)) draws in the
   terminal's own foreground and background, shows focus and selection `inverted` (26 sites), and
   fixes a few colours: links cyan (424), code runs on the 256-colour greys 23 and 37 (415), the tray
@@ -278,7 +280,9 @@ only the frame's line style (3.8) means anything there.
 | `indent` | 0 to 48 | `IndentSpacing` |
 | `scrollbar` | 6 to 32 | `ScrollbarSize` |
 
-A metric a theme leaves out keeps ImGui's default, which is today's value.
+A metric a theme leaves out keeps ImGui's default, which is today's value. `chart:` and `plot:`,
+drawn as canvases (ARIADNE_CANVAS.md, CV8a), take `control_rounding`, and a `plot:` also
+`control_border`; their insides keep fixed spacing and padding.
 
 ### 3.5 Fonts
 
@@ -1247,4 +1251,4 @@ rows are coloured, from `ansi`. tvision's column names groups of its application
 | `info`, `success`, `warning`, `error` | the tray badge's tones, status dots | the tray's tones, the failure notice | the tray badge | `--bad` from `error` |
 | `code` | code runs' background | code runs (greys 23 and 37 today) | code runs | |
 | `scrim` | `ModalWindowDimBg`, `NavWindowingDimBg`, the backdrops behind pictures | | | |
-| `c0` to `c7` | the chart's slots, `PlotLines*` from `c0` | the chart's text form | | |
+| `c0` to `c7` | the chart's slots, `PlotLines*` (a plot's line) from `c0` | the chart's text form | | |

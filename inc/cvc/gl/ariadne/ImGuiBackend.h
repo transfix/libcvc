@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/tooltip_options.h>
 #include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
@@ -89,6 +90,8 @@ public:
   void begin_font(const cvc::ariadne::WidgetFont &f) override;
   void end_font() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
+  // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
+  void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -108,11 +111,8 @@ public:
                                         const cvc::ariadne::RichTextOptions &opts) override;
   void separator() override;
   void progress_bar(const char *label, float fraction, const std::string &overlay) override;
-  void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                  const std::string &overlay, double height) override;
-  // Kind::Chart (chart_imgui.cpp): axes with log decades, a legend that hides and shows series,
-  // a hover readout, bands, gaps, markers, the cursor and the pick, on the draw list.
-  cvc::ariadne::ChartEvent chart(const char *label, const cvc::ariadne::ChartSpec &spec) override;
+  // plot: and chart: are the core's (CV8a, chart_draw.cpp): canvases it lays out and this backend
+  // draws as it draws a canvas (canvas_imgui.cpp).
   // Kind::Heatmap (heatmap_imgui.cpp): the cells, their text, marks and labels, the picked and the
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
@@ -129,6 +129,9 @@ public:
                                            unsigned style) const override;
   float canvas_text_size() const override;
   void text_rgb(float rgb[3]) const override;
+  bool ui_rgba(cvc::ariadne::UiRole role, float rgba[4]) const override;
+  bool plot_rgba(bool hovered, float rgba[4]) const override;
+  float control_rounding() const override;
   // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
   // 13.4: work counts are asserted, times only recorded).
   struct CanvasDrawStats {
@@ -177,6 +180,7 @@ public:
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
+  bool item_shows_tooltip() override; // §10.2
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
@@ -632,10 +636,14 @@ private:
     bool pushed = false;
   };
   std::vector<FontScope> m_fontScopes;
-  std::unordered_set<std::string> m_missingFamilies;
+  mutable std::unordered_set<std::string> m_missingFamilies;
   // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
   // its own file for exactly that style, or null where it has none (or no such family is loaded).
-  ImFont *family_face(const std::string &family, unsigned style);
+  ImFont *family_face(const std::string &family, unsigned style) const;
+  // What a rich text's and a canvas's runs draw in, by text_style bits (bold 1, italic 2), null
+  // where a style has no file of its own: `own` the current font and its family's other faces,
+  // `mono` the monospace font's, for code.
+  void text_faces(ImFont *own[4], ImFont *mono[4]) const;
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);
@@ -695,9 +703,6 @@ private:
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open
 
-  // Per-chart legend state (chart_imgui.cpp), keyed by the chart's ImGui ID: the series a click on
-  // their legend entry hid, by label ("#<i>" for one without).
-  std::unordered_map<unsigned int, std::unordered_set<std::string>> m_chartHidden;
   // A settings editor's number while its slider is held (settings_imgui.cpp), by key path: the
   // value the slider shows when `commit: release` keeps it out of state until the release.
   std::unordered_map<std::string, double> m_settingNumbers;

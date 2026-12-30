@@ -667,9 +667,11 @@ A `plot:` widget is read-only too: a line graph of the comma-separated numbers a
 path or a computed expression), oldest first, between `lo` and `hi`. Leave them out (or give
 `lo` >= `hi`) and the range is fitted to the numbers. The text at `overlay` is its caption, and
 `height` its height in pixels (default 60). The host keeps the series (the conference's Avatar
-window plots the history `avatar_panel` publishes). ImGui draws a line plot that reads out the
-value under the mouse; a backend with none gets a text sparkline of the last 32 numbers with the
-newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+window plots the history `avatar_panel` publishes). The core draws it on the canvas's primitives,
+so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
+with its label after it, a terminal with colour a picture under its label. The value nearest the
+pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -728,14 +730,18 @@ cursor: Dec 08 14:45 UTC
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
-- **ImGui** draws the axes and their ticks, the bands under the lines, the markers and the cursor,
-  and a legend for two or more series: clicking an entry hides or shows its series (the backend
-  keeps which, per chart). Hovering shows a crosshair and each shown series at its point nearest
-  the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
-  to it.
-- **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
-  no finite value), its newest value and its range, then a line for each marker and the cursor:
+- **Every backend that draws a canvas** draws the chart the core lays out on the canvas's
+  primitives: the axes and their ticks, the bands under the lines, the markers and the cursor, and
+  a legend for two or more series (on top, a line of its own; `legend: right`, a column beside the
+  plot). Clicking an entry hides or shows its series (the Runtime keeps which, per chart). Hovering
+  shows a crosshair and each shown series at its point nearest the pointer, with its band. ImGui
+  and the browser draw it natively; a terminal with colour (FTXUI, tvision, xterm.js) as a
+  picture with its texts as cells, where a click on a legend name and `pick:` work too. The canvas
+  is the widget's item, so `tooltip:` and `on_click:` attach to it.
+- **A terminal without colour** (and any backend that draws no picture) prints a heading with the
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared
+  axes (a space where a column has no finite value), its newest value and its range, then a line
+  for each marker and the cursor:
 
 ```text
 Loss (log y; step 0..4000)
@@ -7964,7 +7970,12 @@ main_window:
   composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
   FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
-  are ignored with a warning: it changes what the main window shows only by taking it over.
+  are ignored with a warning: it changes what the main window shows only by taking it over. The
+  one exception is a `main_window:` that says `show: canvas`: it is what the main view shows while
+  that application is in front, in place of its scene (its `bind:` and its canvas's keys its own,
+  its handlers run in its scope, with no `delegate.pointer` needed: they are its own canvas's;
+  its `on_pointer:` still needs the token). While it is in front, its pictures' load state goes to
+  its own `ariadne.main_window.status` and `.error`, never to the document's.
 - **The frame rate.** While `fps` is on, the backend draws the main view's frame rate
   (` 60.0 fps`) at the main window's top right, below the menu bar, in a monospace face: over the
   main window and the main view, under every window and menu, taking no input
@@ -7980,7 +7991,8 @@ main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing i
 application takes the main window over: the main view then draws that application's scene, in
 place of the document's and of the default main window (§6.8, *The main view*). Only an open
 application whose scene this host draws can be named: any other `front:` names is emptied at the
-next frame, with the reason posted, and the verbs below refuse it by name.
+next frame, with the reason posted, and the verbs below refuse it by name. An application with a
+main canvas (above) can be named on any host with colour, a terminal too.
 
 - **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
   `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
@@ -9454,11 +9466,13 @@ time; another put there sends the one before back to its window.
   entry's `view` (when written): the user's choices, which the `override` setting never sends
   back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
   sends the front application back to its window, whatever anything binds.
-- **What can be in front.** Only an open application whose scene this host draws: on a host
-  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
-  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
-  colour; an application without a scene is refused the same way, naming why. A `front:` written
-  to any other is emptied at the next frame, the reason posted.
+- **What can be in front.** An open application whose scene this host draws, or one whose
+  `main_window:` shows a canvas (§5.31), which every host with colour draws. On a host without
+  `gl.scene` (`ari` on FTXUI or tvision) only the latter, so for any other `app-view` throws
+  naming `gl.scene`, a request is refused, a `load:`'s `view: main` is warned about, and the main
+  window keeps its colour; an application with neither is refused the same way, naming why. A
+  `front:` written to any other is emptied at the next frame, the reason posted. Escape held,
+  *Show in a window* and the `override` setting work for a canvas as they do for a scene.
 - **Focus.** The user putting an application in front gives it the keyboard focus, and so does a
   press on the main view that no window takes; a request granted without the user takes it only as
   spec §6.1 rule 2 allows, and otherwise asks for attention. `ariadne.scene_focus` names the scene a
