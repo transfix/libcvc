@@ -156,6 +156,20 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
            COMMAND arigl snapshot --frames 2 --png "${CMAKE_CURRENT_BINARY_DIR}/arigl_window.png"
                    "${_arigl_examples}/hello.ari")
   add_test(NAME arigl_check COMMAND arigl check "${_arigl_examples}/hello.ari")
+  # A window's document has arigl's own stdin, stdout and stderr (docs/ARIADNE.md 2.4); check and
+  # snapshot print to stdout as they always have. The first opens a window: CI's Linux has Xvfb.
+  add_test(NAME arigl_run_stdio_pipe
+           COMMAND ${CMAKE_COMMAND} "-DARIGL:STRING=$<TARGET_FILE:arigl>"
+                   "-DDOCS:STRING=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                   "-DWORK:STRING=${CMAKE_CURRENT_BINARY_DIR}/window_stdio"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/window_stdio.cmake")
+  add_test(NAME arigl_check_prints_to_stdout
+           COMMAND arigl check "${CMAKE_CURRENT_SOURCE_DIR}/tests/window_stdio.ari")
+  set_tests_properties(arigl_check_prints_to_stdout PROPERTIES
+                       PASS_REGULAR_EXPRESSION "(^|\n)\"from init\" 1\r?\n")
+  set_tests_properties(arigl_run_stdio_pipe arigl_check_prints_to_stdout PROPERTIES
+                       RESOURCE_LOCK cvcgl_gl_context TIMEOUT 180
+                       SKIP_REGULAR_EXPRESSION "SKIP: no DISPLAY;built without yaml-cpp")
   # snapshot --mp4 records the scene on its clock (record_frames; cvcGL's cvcgl_ari_record checks
   # the video itself); it skips where there is no video encoder. --mp4 without --seconds, or with
   # --terminal, is refused before anything loads.

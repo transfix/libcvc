@@ -20719,6 +20719,12 @@ bool Runtime::Impl::has_runnable() {
   return (group_ || used_scheduler_) && current_sched().has_runnable();
 }
 
+Runtime::StdioWriter Runtime::stdio_writer(const std::string &) {
+  return [](cvc::state_exec::stdio_name, std::string_view) { return false; };
+}
+
+bool Runtime::has_stdio() const { return m_->stdio_on_; }
+
 bool Runtime::Impl::pump_stdio() {
   if (stdio_.empty())
     return false;

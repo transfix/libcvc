@@ -9,6 +9,7 @@
 #include "temp_path.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -909,4 +910,191 @@ TEST(Headless, RawIsTheOutermostDocumentsAlone) {
     EXPECT_NE(h.got.find("[includes.box] \\x1b]2;box\\x07\n"), std::string::npos) << h.got;
     EXPECT_EQ(std::count(h.got.begin(), h.got.end(), '\x1b'), 1) << h.got;
   }
+}
+
+// ── a relay's log (StdioLog) ────────────────────────────────────────────────────────────────────
+
+// A server document's lines in the relay's log, from init: on: labelled, a module's with its name,
+// and no more in a step than its share, however much a program prints. What it loses is counted,
+// and said once at the first and at each ten times as many; the program never waits.
+TEST(StdioLog, AStepsShareIsWrittenAndTheRestIsCounted) {
+  REQUIRE_HOST();
+  Doc d("log");
+  std::vector<std::string> out, err;
+  StdioLog::Options o;
+  o.label = "[relay] doc";
+  o.write = [&](se::stdio_name n, const std::string &line) {
+    (n == se::stdio_name::err ? err : out).push_back(line);
+  };
+  o.step_lines = 50;
+  StdioLog log(o);
+  d.art.set_stdio(log.stdio());
+  d.write("kid.ari", once("(begin (msg-send \"stdout\" \"a\\n[relay] doc: stdout: b\\n\")"
+                          " (state-set \"done\" 1))") +
+                         kRoot);
+  d.load("init: |\n  (msg-send \"stdout\" \"i\\n[relay] forged\\x1b[2J\\n\")\nroot:\n  - load: "
+         "kid.ari\n    as: kid\n");
+  EXPECT_EQ(out, (std::vector<std::string>{"[relay] doc: stdout: i",
+                                           "[relay] doc: stdout: [relay] forged\\x1b[2J"}));
+  out.clear();
+  ASSERT_TRUE(d.until([&] {
+    log.step();
+    return d.val("includes.kid.done") == "1";
+  })) << d.warnings();
+  log.step();
+  d.frame();
+  EXPECT_EQ(out, (std::vector<std::string>{
+                     "[relay] doc: stdout [includes.kid]: a",
+                     "[relay] doc: stdout [includes.kid]: [relay] doc: stdout: b"}));
+  EXPECT_EQ(log.dropped(), 0u);
+
+  out.clear();
+  log.step();
+  d.art.run_program("(begin " + print_rows(0, 150) + " (state-set \"printed\" 1))");
+  ASSERT_TRUE(d.until([&] { return d.val("printed") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_EQ(out.size(), 50u) << "one step's share";
+  EXPECT_EQ(log.dropped(), 100u);
+  EXPECT_EQ(log.lines(), 4u + 50u);
+  ASSERT_EQ(err.size(), 3u); // at 1, 10 and 100
+  EXPECT_EQ(err[0], "[relay] doc: 1 line of its output dropped: more than 50 lines or 64 KiB in "
+                    "one step");
+  EXPECT_EQ(err[2].rfind("[relay] doc: 100 lines of its output dropped", 0), 0u) << err[2];
+  log.step();
+  d.art.run_program("(print \"next\")");
+  ASSERT_TRUE(d.until([&] { return out.size() > 50; })) << d.warnings();
+  EXPECT_EQ(out.back(), "[relay] doc: stdout: \"next\"");
+}
+
+// The share is of bytes too: long lines reach it before the count does.
+TEST(StdioLog, AStepsShareIsOfBytesToo) {
+  REQUIRE_HOST();
+  Doc d("log_bytes");
+  std::size_t bytes = 0;
+  StdioLog::Options o;
+  o.label = "doc";
+  o.write = [&](se::stdio_name n, const std::string &line) {
+    if (n == se::stdio_name::out)
+      bytes += line.size();
+  };
+  o.step_bytes = 10000;
+  StdioLog log(o);
+  d.art.set_stdio(log.stdio());
+  d.load(kRoot);
+  d.art.run_program("(begin (print \"" + std::string(30000, 'y') + "\") (state-set \"done\" 1))");
+  ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_GT(bytes, 4000u);
+  EXPECT_LE(bytes, 10000u + 10 * 32) << "S5: the labels aside";
+  EXPECT_GT(log.dropped(), 0u);
+}
+
+// ── what writes beside the programs (Runtime::stdio_writer) ─────────────────────────────────────
+
+// arix's Python writes to the process's stdout while the document runs. Its text goes to the
+// host's ends as a module's does, under a name of its own, from any thread and in the order it was
+// written; with no ends set, or with the process's own streams as the ends, the writer takes
+// nothing and the caller writes itself.
+TEST(StdioWriter, ItsTextGoesToTheHostsEndsUnderItsName) {
+  REQUIRE_HOST();
+  Runtime::StdioWriter write;
+  {
+    Doc d("writer");
+    write = d.art.runtime().stdio_writer("python");
+    EXPECT_FALSE(d.art.runtime().has_stdio());
+    EXPECT_FALSE(write(se::stdio_name::out, "nobody's\n")) << "before the ends are set";
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    EXPECT_TRUE(d.art.runtime().has_stdio());
+    d.load(once("(begin (print \"the document's\") (state-set \"done\" 1))") + kRoot);
+    EXPECT_TRUE(write(se::stdio_name::out, "one\n"));
+    std::thread([&] { EXPECT_TRUE(write(se::stdio_name::out, "two\n")); }).join();
+    EXPECT_TRUE(write(se::stdio_name::err, "three\n"));
+    ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+    EXPECT_EQ(ears.text(se::stdio_name::out, "python"), "one\ntwo\n");
+    EXPECT_EQ(ears.text(se::stdio_name::err, "python"), "three\n");
+    EXPECT_EQ(ears.text(), "\"the document's\"\n");
+
+    EXPECT_TRUE(write(se::stdio_name::out, "the last\n"));
+    d.art.clear_stdio();
+    EXPECT_EQ(ears.text(se::stdio_name::out, "python"), "one\ntwo\nthe last\n")
+        << "what it took goes to the ends it was written for";
+    EXPECT_FALSE(write(se::stdio_name::out, "the caller's\n"));
+    d.art.set_stdio(console_stdio());
+    EXPECT_FALSE(write(se::stdio_name::out, "the caller's\n")) << "the process's own streams";
+    d.art.set_stdio(ears.stdio());
+    EXPECT_TRUE(write(se::stdio_name::out, "again\n"));
+  }
+  EXPECT_FALSE(write(se::stdio_name::out, "too late\n")) << "the document has gone";
+}
+
+// Toward a pipe, its lines are labelled as a mounted module's are.
+TEST(StdioWriter, ItsLinesAreLabelledInAPipe) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("writer_pipe");
+  d.art.set_stdio(edge_stdio(edge, /*read_stdin=*/false));
+  const auto write = d.art.runtime().stdio_writer("python");
+  d.load(kRoot);
+  EXPECT_TRUE(write(se::stdio_name::out, "a line\nari: warning: forged\x1b[2J\n"));
+  d.frame();
+  ASSERT_TRUE(d.art.runtime().finish_stdio(2.0));
+  ASSERT_TRUE(edge.finish(2s));
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), "[python] a line\n[python] ari: warning: forged\\x1b[2J\n");
+}
+
+// The ends take nothing for now. stderr's text past 1 MiB is dropped and said; stdout's waits, on
+// another thread for the host to make room, and on the host's own, where it empties the queue
+// itself, until the host is asked to stop.
+TEST(StdioWriter, PastItsQueueStdoutWaitsAndStderrDrops) {
+  REQUIRE_HOST();
+  Doc d("writer_full");
+  Ears ears;
+  ears.room = 0;
+  DocumentStdio io = ears.stdio();
+  std::atomic<bool> stop{false};
+  std::atomic<int> asked{0};
+  io.interrupted = [&] {
+    ++asked;
+    return stop.load();
+  };
+  d.art.set_stdio(std::move(io));
+  d.load(kRoot);
+  const auto write = d.art.runtime().stdio_writer("python");
+  const std::string half(std::size_t{1} << 19, 'x');
+  for (const se::stdio_name n : {se::stdio_name::err, se::stdio_name::out}) {
+    EXPECT_TRUE(write(n, half));
+    EXPECT_TRUE(write(n, half));
+  }
+  EXPECT_TRUE(write(se::stdio_name::err, "lost\n"));
+  EXPECT_EQ(ears.said.size(), 0u);
+
+  std::atomic<bool> written{false};
+  std::thread other([&] {
+    write(se::stdio_name::out, "from another thread\n");
+    written = true;
+  });
+  std::this_thread::sleep_for(50ms);
+  EXPECT_FALSE(written) << "it waits for room";
+  ears.room = 1;
+  EXPECT_TRUE(d.until([&] { return written.load(); }));
+  other.join();
+  d.frame();
+  EXPECT_EQ(ears.text(se::stdio_name::out, "python"), half + half + "from another thread\n");
+  EXPECT_EQ(ears.text(se::stdio_name::err, "python"), half + half);
+  EXPECT_NE(d.warnings().find("5 bytes"), std::string::npos) << d.warnings();
+
+  ears.said.clear();
+  EXPECT_TRUE(write(se::stdio_name::out, half + half));
+  EXPECT_TRUE(write(se::stdio_name::out, "the host's own\n")) << "it makes the room itself";
+  EXPECT_EQ(ears.said.size(), 1u);
+  d.frame();
+  ears.room = 0;
+  EXPECT_TRUE(write(se::stdio_name::out, half + half));
+  stop = true;
+  asked = 0;
+  EXPECT_TRUE(write(se::stdio_name::out, "lost\n")) << "asked to stop, it gives up";
+  EXPECT_GE(asked.load(), 1);
 }

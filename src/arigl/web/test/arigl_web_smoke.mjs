@@ -2,7 +2,8 @@
 // its own origin, and refuses one from another origin or one that is not there. When the package
 // has ari's terminal pages (ari.html, ari_tvision.html), the same document set must load there too,
 // its text on the xterm.js screen. A document whose program fails while it runs must reach each
-// page's warning hook (Module.ariadneWarning) and show there. A document that picks a file (the
+// page's warning hook (Module.ariadneWarning) and show there; what one prints on ari's page must
+// reach its stdout hook (Module.ariadneStdout). A document that picks a file (the
 // page's <input type=file>, handed a File by the test) must send it in chunks to the page's origin
 // (/apps/up), every byte once, on both pages (docs/ARIADNE.md §10.8).
 //
@@ -733,6 +734,7 @@ async function settle(page, check, GRACE_MS = 15000) {
         'JSON.stringify(window.ariadneWeb ? {state: ariadneWeb.state, log: ariadneWeb.log,' +
         ' text: ariadneWeb.text ? ariadneWeb.text() : "", csp: window.__csp || [],' +
         ' warnings: ariadneWeb.warnings || [], out: window.__out || [],' +
+        ' stdout: ariadneWeb.stdout || [], stderr: ariadneWeb.stderr || [],' +
         ' needs: ariadneWeb.needs || null,' +
         ' isolated: self.crossOriginIsolated === true, sab: typeof SharedArrayBuffer,' +
         // ari.html with PIXELS injected: how often xterm.js's image layer had the picture
@@ -1272,6 +1274,17 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
                   /^warning: on_tick: resident/.test(v.status) &&
                   v.log.some(l => /^ari: warning: on_tick: resident .* live in the page/.test(l)) &&
                   /ari: warning: on_tick: resident/.test(v.text),
+    },
+    {
+      // docs/ARIADNE.md 2.4: the terminal is the document's screen, so nothing it prints goes there.
+      name: 'ari: what a program prints reaches the page\'s hooks and the log, not the terminal',
+      url: `${ORIGIN}/apps/app/ari.html?src=prints.ari`,
+      check: v => v.state === 'running' && /prints/.test(v.text) &&
+                  v.stdout.join('|') === 'printed in the page|ari: warning: forged\\x1b[2J' &&
+                  v.stderr.join('|') === '"an error in the page"' &&
+                  v.log.includes('ari: print: printed in the page') &&
+                  v.log.includes('ari: print: ari: warning: forged\\x1b[2J') &&
+                  v.warnings.length === 0 && !/printed in the page|forged/.test(v.text),
     },
     {
       name: 'ari: a cross-origin src is refused, and the terminal says why',

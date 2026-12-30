@@ -542,6 +542,18 @@ public:
   bool wait_for_work(std::chrono::steady_clock::time_point until);
   // End a wait_for_work(), or the next one at once. Any thread.
   void wake();
+  // Whether a host's stdio is set (set_stdio, until clear_stdio).
+  bool has_stdio() const;
+  // For what else writes to the host process's stdout and stderr while the document runs (arix's
+  // Python): a function that hands text to the host's sink instead, as a mounted module's is, under
+  // the name `label`. On any thread, any part of a line. False when it took nothing, and the caller
+  // writes to the process's stream itself: no stdio is set, or its sink is those streams
+  // (DocumentStdio::own_streams). It outlives this Runtime, and then takes nothing. Past 1 MiB that
+  // the host has not taken yet, stderr's text is dropped, and stdout's waits: on the thread that
+  // set the stdio until there is room, its reader leaves or DocumentStdio::interrupted; on another
+  // at most 2 s, for the host may be waiting for that thread. A warning says what was dropped.
+  using StdioWriter = std::function<bool(cvc::state_exec::stdio_name, std::string_view)>;
+  StdioWriter stdio_writer(const std::string &label);
   // The document asked to quit: no on_tick: of it runs again, not the tick that waits already
   // either (one posted while the program was still in the last). The programs that run go on.
   // Host thread, inside a pump or not.

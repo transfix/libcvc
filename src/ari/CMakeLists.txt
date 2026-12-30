@@ -139,6 +139,12 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                COMMAND arix check ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_error.ari")
       set_tests_properties(arix_python_error PROPERTIES
                            PASS_REGULAR_EXPRESSION "python_error.ari \\(python: source\\).*ZeroDivisionError")
+      # Python's print and sys.stderr under --headless: labelled lines among the document's own, so
+      # neither cuts the other's bytes in half (tests/python_stdio.cmake says what comes out).
+      add_test(NAME arix_python_stdio
+               COMMAND ${CMAKE_COMMAND} "-DARIX:STRING=$<TARGET_FILE:arix>"
+                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_stdio.cmake")
       add_test(NAME arix_python_interpreter
                COMMAND arix python -c "import _arihost; print(_arihost.host(), _arihost.attached())")
       set_tests_properties(arix_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION "arix False")
@@ -147,7 +153,7 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                            PASS_REGULAR_EXPRESSION "scripting hosts, arix, ariglx or arisrvx")
       cvc_ariadne_python_test_properties(arix_python_block arix_python_two_apps arix_python_program
                                          arix_python_error arix_python_interpreter
-                                         arix_matplotlib_backend)
+                                         arix_matplotlib_backend arix_python_stdio)
       set_property(TEST arix_matplotlib_backend APPEND PROPERTY
                    ENVIRONMENT "MPLCONFIGDIR=${CMAKE_CURRENT_BINARY_DIR}/mplconfig")
       # The py_console component over a document's console: true (arix test), the natives'
@@ -862,8 +868,8 @@ if(EMSCRIPTEN)
     -sEXPORTED_FUNCTIONS=_main,_ftxui_on_resize)
   # CI's network checks (ci.yml, "ari terminal backend (wasm, node)") run tests/net_probe.ari and
   # tests/l4_frames.ari against tests/net_probe_server.py, and tests/l4_ws.ari against
-  # tests/ws_probe_server.py, under node, and its canvas check tests/canvas_terminal.ari: the
-  # documents go into MEMFS at /tests. Off by default, so
+  # tests/ws_probe_server.py, under node, its canvas check tests/canvas_terminal.ari and its stdio
+  # check tests/stdio_print.ari: the documents go into MEMFS at /tests. Off by default, so
   # the published page does not carry them.
   option(CVC_ARI_WASM_TEST_DOCS "Embed src/ari/tests at /tests in the wasm ari (CI)" OFF)
   if(CVC_ARI_WASM_TEST_DOCS)
@@ -873,7 +879,8 @@ if(EMSCRIPTEN)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/oidc_probe.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_frames.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_ws.ari"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari")
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio_print.ari")
   endif()
   # ari_tvision: the same runner and document on the tvision desktop (movable, overlapping
   # windows, a menu bar and a status line), when libcvc has the tvision backend: on wasm that is

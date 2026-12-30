@@ -1711,6 +1711,27 @@ jobs:
             echo "::error::the wasm ari drew the canvas's text form"; exit 1
           fi
 
+      - name: Print from the wasm ari under node
+        # IO-3c (docs/roadmap/ARIADNE_STDIO.md): a browser build has no stdio of its own to give a
+        # document, so what its programs print goes to ari's stdout as it always has, init:'s lines
+        # too, and run --headless is refused (tests/stdio_print.ari).
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          "$node" build-wasm/bin/ari.js snapshot --frames 3 --width 40 --height 4 \
+            /tests/stdio_print.ari | tee print.txt
+          for want in '"from init" 1' '"from a tick"'; do
+            grep -qxF "$want" print.txt \
+              || { echo "::error::the wasm ari's stdout is missing '$want'"; exit 1; }
+          done
+          status=0
+          "$node" build-wasm/bin/ari.js run --headless /tests/stdio_print.ari 2> refused.txt \
+            || status=$?
+          cat refused.txt
+          if [ "$status" -ne 2 ] || ! grep -qF "needs a process of its own" refused.txt; then
+            echo "::error::the wasm ari ran --headless (exit $status)"; exit 1
+          fi
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens

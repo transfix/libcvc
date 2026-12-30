@@ -1,0 +1,16 @@
+# arigl run in a window: the document's stdin, stdout and stderr are arigl's own (docs/ARIADNE.md
+# 2.4). It copies its input and ends with a status of its own; a mounted module's line is labelled.
+# The ctests arigl_run_stdio_pipe and arigl_check_prints_to_stdout read it (window_stdio.cmake).
+meta: { name: window stdio, min_libcvc: "4.0.24" }
+init: (print "from init" 1)
+on_tick: |
+  (if (= (state-get "includes.kid.done") "1")
+      (begin
+        (set m (read-line))
+        (while (not (is-null m)) (begin (msg-send "stdout" m) (set m (read-line))))
+        (eprint "an error")
+        (quit 3))
+      #f)
+root:
+  - load: window_stdio_kid.ari
+    as: kid

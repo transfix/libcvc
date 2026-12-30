@@ -153,6 +153,35 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@--bind-writes@@off@@${_srv_listen}"
                    -DSTATUS=2 "-DEXPECT1=publishes namespaces, which needs bound writes"
                    -P "${_srv_tests}/run_arisrv.cmake")
+  # What a server document writes to stdout and stderr (docs/ARIADNE.md 9.7, IO-3c): from init: on,
+  # each line labelled, escaped and capped in the relay's log. A newline in it can't start a line
+  # that passes for one of the relay's own, such as IO-9a's "[arisrv] proc:" lines. A document that
+  # floods it loses lines, counted at the end, and neither waits nor fills the log.
+  set(_srv_doc "\\[arisrv\\] server document: ")
+  add_test(NAME arisrv_doc_stdout_labelled
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/stdout_server.ari@@${_srv_listen}" -DSTATUS=0
+                   "-DEXPECT1=${_srv_doc}stdout: from init\n"
+                   "-DEXPECT2=${_srv_doc}stderr: \"init's error\"\n"
+                   "-DEXPECT3=${_srv_doc}stdout: tick\\\\x0d\\\\x1b\\[2Jcleared\n"
+                   "-DEXPECT4=${_srv_doc}stdout: \"stdin is at its end\"\n"
+                   "-DEXPECT5=${_srv_doc}stderr: err\n"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_doc_stdout_cannot_forge_a_label
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/stdout_server.ari@@${_srv_listen}" -DSTATUS=0
+                   "-DEXPECT1=${_srv_doc}stdout: \\[arisrv\\] proc:1 start"
+                   "-DEXPECT2=${_srv_doc}stdout: \\[arisrv\\] proc:2 start forged"
+                   "-DEXPECT3=${_srv_doc}stderr: \\[arisrv\\] proc:3 start forged"
+                   "-DREJECT=(^|\n)\\[arisrv\\] proc:" -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_doc_stdout_is_capped
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/stdout_flood_server.ari@@${_srv_listen}" -DSTATUS=0
+                   "-DEXPECT1=${_srv_doc}stdout: \"row 0\"\n"
+                   "-DEXPECT2=${_srv_doc}[0-9]+ lines? of its output dropped: more than 100 lines or 64 KiB in one step"
+                   "-DEXPECT3=${_srv_doc}stdout: \"after the flood\"\n"
+                   "-DEXPECT4=shutting down \\([^\n]*, [0-9]+ of the document's lines dropped\\)"
+                   "-DREJECT=\"row 4999\"" -P "${_srv_tests}/run_arisrv.cmake")
   # The server document's network (--net-allow, --net-policy): off unless given, the allowlist's
   # origins only when given, and an error without a --doc or with an origin that does not parse.
   add_test(NAME arisrv_net_allow_doc
@@ -382,6 +411,13 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DEXPECT1=init: script failed: AssertionError: assertion failed: the seed is missing"
                      "-DEXPECT2=arisrvx check: --doc [^\n]*init_fails_server\\.ari: its init: failed"
                      "-DREJECT=relay up" -P "${_srv_tests}/run_arisrv.cmake")
+    # arisrvx check loads the document too, so its init:'s lines are labelled there as well.
+    add_test(NAME arisrvx_check_doc_stdout
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=check@@--doc@@${_srv_tests}/stdout_server.ari@@${_srv_listen}"
+                     -DSTATUS=0 "-DEXPECT1=arisrvx check: --doc: stdout: from init\n"
+                     "-DEXPECT2=arisrvx check: --doc: stdout: \\[arisrv\\] proc:1 start"
+                     "-DREJECT=(^|\n)\\[arisrv\\] proc:" -P "${_srv_tests}/run_arisrv.cmake")
     add_test(NAME arisrvx_check_program_init_fails
              COMMAND ${CMAKE_COMMAND} ${_x}
                      "-DARGS=check@@${_srv_tests}/program.py@@--doc@@${_srv_tests}/init_fails_server.ari@@${_srv_listen}"

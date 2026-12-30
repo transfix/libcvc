@@ -21,6 +21,8 @@
 #ifndef CVC_ARIADNE_DOCUMENT_STDIO_H
 #define CVC_ARIADNE_DOCUMENT_STDIO_H
 
+#include <cstddef>
+#include <cstdint>
 #include <cvc/state/state_exec/stdio_edge.h>
 #include <functional>
 #include <string>
@@ -40,6 +42,11 @@ struct DocumentStdio {
   /// it (Runtime::clear_stdio). Null: stdin is at its end, so read-line gives nil at once. A
   /// mounted module's always is.
   cvc::state_exec::stdio_edge *in = nullptr;
+  /// The sink is the process's own stdout and stderr (console_stdio): what else writes there
+  /// (Runtime::stdio_writer) keeps doing it itself.
+  bool own_streams = false;
+  /// Whether the host was asked to stop: a stdio_writer that waits for room gives up then.
+  std::function<bool()> interrupted;
 
   explicit operator bool() const noexcept { return static_cast<bool>(sink); }
 };
@@ -58,6 +65,39 @@ DocumentStdio line_stdio(StdioLineFn line);
 /// The host process's own stdout and stderr, as print and eprint write there with no stdio bound:
 /// escaped on a terminal, through the C++ streams.
 DocumentStdio console_stdio();
+
+/// A document's stdout and stderr in a server's log (arisrv --doc), where other lines stand beside
+/// them and what a program prints may be a client's text. Each line comes as
+/// "<label>: stdout: <line>", or "<label>: stdout [<mount>]: <line>", split, escaped and cut as
+/// line_stdio's are, so no text starts a line of its own there. A step takes so many lines and no
+/// more: a program that floods neither fills the disk at the relay's rate nor waits, as a room's
+/// rules may not stall on their own log; the rest are dropped, counted and said.
+class StdioLog {
+public:
+  struct Options {
+    std::string label; ///< "[arisrv] server document"
+    /// The log: `line` has its label and no newline. On the host thread.
+    std::function<void(cvc::state_exec::stdio_name name, const std::string &line)> write;
+    std::size_t step_lines = 100;
+    std::size_t step_bytes = 64 * 1024;
+  };
+  explicit StdioLog(Options options);
+
+  /// For set_stdio, before the load. The log outlives the document's use of it.
+  DocumentStdio stdio();
+  /// The next step begins: it may write as much again.
+  void step() noexcept;
+  /// Lines written, and lines dropped, since the start.
+  std::uint64_t lines() const noexcept { return lines_; }
+  std::uint64_t dropped() const noexcept { return dropped_; }
+
+private:
+  void line(cvc::state_exec::stdio_name name, const std::string &mount, std::string_view text);
+  Options o_;
+  std::size_t step_lines_ = 0, step_bytes_ = 0;
+  std::uint64_t lines_ = 0, dropped_ = 0;
+  std::uint64_t say_at_ = 1; ///< the count of dropped lines that is said next
+};
 
 } // namespace ariadne
 } // namespace cvc

@@ -60,5 +60,11 @@ DocumentStdio console_stdio() {
   return io;
 }
 
+StdioLog::StdioLog(Options options) : o_(std::move(options)) {}
+
+DocumentStdio StdioLog::stdio() { return console_stdio(); }
+
+void StdioLog::step() noexcept {}
+
 } // namespace ariadne
 } // namespace cvc
