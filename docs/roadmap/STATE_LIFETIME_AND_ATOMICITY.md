@@ -249,10 +249,15 @@ is out of date, and Stage 0 moved most of it, with the "defensive" one, to done:
   and the pycvc thread that §1 names is gone.
 - **Still raw** (lines at Stage 0's merge): `state_distributed_admin.cpp`; `ariadne.cpp` (its
   settings reads at 323, 357, 369 and 392, and the hole lookup at 2711); `doc_args.cpp:297`;
-  `app.cpp:1246`; `state_value_codec.cpp` (its snapshot walks at 264, 457, 474 and 479); the
-  conference natives (`room_intrinsics.cpp`, `room_media_intrinsics.cpp`) and the `holon` files;
-  and `oidc_host.cpp`. They are left for threaded execution's Stage 1, which classifies host code
+  `app.cpp:1246`; `state_value_codec.cpp` (its snapshot walks at 264, 457, 474 and 479); and
+  `oidc_host.cpp`. They are left for threaded execution's Stage 1, which classifies host code
   by the thread it runs on.
+- **A room's tree** (`conf.rooms.<room>`): a connection's reader thread applies its peer's deletes
+  to it, so the conference natives, `section.cpp` and `holon_sync.cpp` pin what they read there
+  (`StateLifetime.ConcurrentRoomReadsVsRemoval`). Two kinds of walk stay bare: those of the one
+  thread that deletes the node (the relay's loop, for what the relay writes), and the writes that
+  create a missing leaf (`root()(path)`, their `set_replicated`), which wait for
+  `state_sync_adapter`'s own bare walks.
 
 ### 3.5 What Phase 1 explicitly does NOT do
 
