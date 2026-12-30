@@ -12,9 +12,13 @@
 //     unit the equatorial radius, anchor: tangent), the camera 300 m over the sea.
 // Each pair under both poly-data mappers (VTK's, and the low-memory one WebGL2 uses). Without a
 // renderer that rasterises, the pictures are skipped (and said so) and the rest still runs.
+//
+// On Apple's software renderer (macOS CI) a frame of the sea takes seconds, so the pictures there
+// are fewer (see short_run). CVC_NODE_FRAME_SHORT=1 runs that set anywhere, and 0 the whole one.
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +38,7 @@
 #include <vector>
 #include <vtkCamera.h>
 #include <vtkMatrix4x4.h>
+#include <vtkOpenGLRenderWindow.h>
 #include <vtkProp.h>
 #include <vtkRenderer.h>
 
@@ -54,6 +59,20 @@ void chk(bool ok, const std::string &w) {
   if (!ok)
     ++fails;
 }
+
+// Seconds since the first call (main's first line), printed with each scene drawn: a run that the
+// clock stops then shows what was slow, or where it hung.
+double elapsed() {
+  static const auto start = std::chrono::steady_clock::now();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+// The short set of pictures. The whole set draws the sea for some 180 frames in 32 scenes, and on
+// Apple's software renderer a frame of it takes 1.4-4.5 s (cvcgl_local_user's note in
+// CMakeLists.txt): the test never finished in its 900 s there. The short set is 36 frames in 6
+// scenes: the turned and moved pair under both mappers, and the globe's pair under VTK's. It leaves
+// out the anchor: camera pairs and the small planet. The structure and anchor checks always run.
+bool short_run = false;
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kA = 6378137.0;         // WGS 84's equatorial radius, m
@@ -163,6 +182,7 @@ Shot shoot(cvc::app &app, const std::string &name, const Scene &scene, const Sta
       out.drawn = true;
       break;
     }
+  std::printf("     [%.1f s] %s drawn\n", elapsed(), name.c_str());
   inspect(sg, view);
   return out;
 }
@@ -292,6 +312,19 @@ Scene sea_and_sky(const Frame &f, bool sky = true, double base = 300.0, double t
     scene.nodes.push_back(deck);
   }
   return scene;
+}
+
+// Whether to draw the short set: as CVC_NODE_FRAME_SHORT says, or else on Apple's software
+// renderer.
+bool wants_short_run(cvc::app &app) {
+  SceneGraph sg(app, "nfg");
+  SceneRenderer view(sg, 64, 48, /*offscreen=*/true, "main");
+  view.render(); // the context up, to name its renderer
+  auto *gl = vtkOpenGLRenderWindow::SafeDownCast(view.renderer()->GetRenderWindow());
+  const char *caps = gl ? gl->ReportCapabilities() : nullptr;
+  const bool apple = caps && std::string(caps).find("Apple Software Renderer") != std::string::npos;
+  const char *set = std::getenv("CVC_NODE_FRAME_SHORT");
+  return set && *set ? std::string(set) != "0" : apple;
 }
 
 // Rz(z) Ry(y) Rx(x), degrees: a node's rotation (GraphicsNode::setRotation).
@@ -517,6 +550,10 @@ void anchors(cvc::app &app) {
 // does.
 void planet(cvc::app &app, const char *mapper) {
   std::printf("== a small planet (%s mapper) ==\n", mapper);
+  if (short_run) {
+    std::printf("     (left out of the short set)\n");
+    return;
+  }
   constexpr double R = 20000.0, h = 300.0;
   const V3 up{1.0, 0.0, 0.0}, north{0.0, 0.0, 1.0};
   const V3 eye = mul(up, 1.0 + h / R);
@@ -641,11 +678,19 @@ void pictures(cvc::app &app, const char *mapper) {
             });
   chk(rotationAgrees, "the frame's world matrix is the node's turn and move, a metre 1/1000");
   report("turned, moved and in km against untransformed", sa, sb, 1.0, 0.005);
+  if (short_run && cvc::gl::lowMemoryMapperPolicy(app) == cvc::gl::LowMemoryMapperPolicy::Force) {
+    std::printf("     (the other pairs are left out of the short set)\n");
+    return;
+  }
 
   // 2. The open sea 12 km out, then the deck over its own area: anchor none against anchor
   // camera, from where the anchor is first placed and again after the camera has gone on past
   // anchor_step (one move of the anchor: the waves and the clouds stay the plane's).
+  if (short_run)
+    std::printf("     (the anchor: camera pairs are left out of the short set)\n");
   for (const bool sky : {false, true}) {
+    if (short_run)
+      break;
     const V3 e0 = sky ? V3{300.0, -200.0, 150.0} : V3{12345.6, -7890.1, 60.0};
     const V3 look = sky ? V3{100.0, 1200.0, 120.0} : V3{300.0, 900.0, -60.0};
     auto at = [&](double dx) {
@@ -715,9 +760,13 @@ void pictures(cvc::app &app, const char *mapper) {
 } // namespace
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // each line out before a timeout's kill
+  elapsed();
   cvc::app app;
   app.properties("system.log_verbosity", "0");
   cvc::gl::ariadne::register_cvcgl_extensions(app);
+  short_run = wants_short_run(app);
+  std::printf("the %s set of pictures\n", short_run ? "short" : "whole");
   structure(app);
   anchors(app);
   cvc::gl::setLowMemoryMapperPolicy(app, cvc::gl::LowMemoryMapperPolicy::Off);
