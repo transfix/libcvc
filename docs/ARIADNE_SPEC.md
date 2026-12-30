@@ -5474,12 +5474,14 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
   `PermissionError`. A `null` name takes a send and drops it (`{status "delivered"}`), gives nil
   to a receive and 0 to `msg-pending`; `msg-close` of it gives `#f`, and `msg-stats` gives
   `null #t`.
-- A process with a binding can't be moved to another process yet, except that a sandboxed
-  application moves without the one its host gave it. A program of another group than its `stdout`'s
-  can't wait for room there: what it sends to a full one is dropped, and a warning says so. A
-  sandboxed program's
-  `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts` is a
-  `PermissionError`.
+- A snapshot carries no binding. `(snapshot pid)` takes a process that has only the one its host
+  gave it, and `restore` gives it the restorer's; of one that a program rebound, that waits for
+  `stdin` or that waits for room in a full `stdout` it is a `RuntimeError` with the `reason`
+  `"channel flow"`. A sandboxed application moves without the binding its host gave it.
+- A program of another group than its `stdout`'s can't wait for room there: what it sends to a full
+  one is dropped, and a warning says so.
+- A sandboxed program's `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts`
+  is a `PermissionError`.
 
 #### Waiting
 

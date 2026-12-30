@@ -62,14 +62,15 @@ struct stdio_slot {
   kind k = kind::host;
   /// The scheduler key, for a channel slot.
   std::string key;
-  /// The host made this key for its edge: its first use declares 6.4's default policy.
+  /// The host made this key for its edge: its first use declares 6.4's default policy. On a null
+  /// slot, that its host has no stdin to give.
   bool host_owned = false;
   /// The key came through a read-only grant (mode: ro): it may be received on, never closed,
   /// as the grantee itself may not close it (IO-1). Only a stdin slot can be one.
   bool read_only = false;
 
   static stdio_slot host() { return {}; }
-  static stdio_slot null() { return {kind::null, {}, false, false}; }
+  static stdio_slot null(bool host_owned = false) { return {kind::null, {}, host_owned, false}; }
   static stdio_slot channel(std::string key, bool host_owned = false, bool read_only = false) {
     return {kind::channel, std::move(key), host_owned, read_only};
   }
@@ -97,7 +98,7 @@ struct stdio_binding {
   /// Whether any slot is bound (a channel or null).
   bool any_bound() const noexcept { return in.bound() || out.bound() || err.bound(); }
   /// Whether every bound slot is the host's own: a key it made for its edge, or a stdin at its end
-  /// (null). Not one a program gave (spawn-opts), nor an output it threw away.
+  /// (null), whoever left it so. Not one a program gave (spawn-opts), nor an output it threw away.
   bool host_edge() const noexcept {
     const auto hosts = [](const stdio_slot &s) {
       return !s.bound() || (s.k == stdio_slot::kind::channel && s.host_owned);

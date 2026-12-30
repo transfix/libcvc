@@ -9874,11 +9874,14 @@ Through a bound name:
 - A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
 
 A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
-refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet:
-`snapshot` of one is a `RuntimeError` (`reason` `"channel flow"`). One exception: a sandboxed
-application whose programs have only the binding their host gave them still moves to a process of
-its own (§6.8). The binding stays behind, and what it prints from then on goes to that process's
-log.
+refused, as `spawn-isolated` is. A snapshot carries no binding, so what may move is a process that
+has only the one its host gave it:
+
+- The `snapshot` verb takes one, and `restore` gives the process its restorer's. It refuses a
+  process that a program rebound (`spawn-opts`), one waiting in `(read-line)` and one waiting to
+  print to a full `stdout`: a `RuntimeError` with the `reason` `"channel flow"`.
+- A sandboxed application moves to a process of its own (§6.8). The binding stays behind, and what
+  it prints from then on goes to that process's log.
 
 A program of another group (`parallel_actions`, a `spawn-isolated` child) can't wait for room in a
 channel whose home is elsewhere. What it sends to a full `stdout` is dropped and counted, and the

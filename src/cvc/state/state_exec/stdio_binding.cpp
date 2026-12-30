@@ -89,7 +89,7 @@ value_t as_envelope(const std::string &key, value_t m) {
 stdio_pump::stdio_pump(scheduler_base &sched, keys_t keys)
     : sched_(sched), keys_(std::move(keys)),
       binding_(std::make_shared<const stdio_binding>(
-          keys_.in.empty() ? stdio_slot::null() : stdio_slot::channel(keys_.in, true),
+          keys_.in.empty() ? stdio_slot::null(true) : stdio_slot::channel(keys_.in, true),
           stdio_slot::channel(keys_.out, true), stdio_slot::channel(keys_.err, true))) {}
 
 bool stdio_pump::stdin_used() const {
