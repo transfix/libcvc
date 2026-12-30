@@ -690,6 +690,8 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   legend: top                  # top | right | none
   x_label: step
   x_time: utc                  # optional: x is Unix seconds, shown as times (utc | local)
+  x_span: 1800                 # optional: the last 30 minutes, ending at the newest x
+  x_view: views.loss           # optional: the view in state (span, hi), to share or hold still
   cursor: play.t               # a vertical play-head at this x
   pick: play.seek              # a click writes the nearest x here, then on: runs
   on: seek
@@ -748,6 +750,36 @@ cursor: Dec 08 14:45 UTC
   180 days. The heading leaves `x_label` out (the times name the axis); ImGui still draws it under
   the axis. The local zone is named by its abbreviation (`CST`), or its offset (`UTC+05:30`)
   where the system has none.
+- **`x_span`** is an x window: the axis shows only the last span, ending at the newest x (of any
+  series, shown or hidden), so a live series scrolls in from the right at one scale instead of its
+  whole history being squeezed into the axis. It is a number (seconds on a time axis), or a state
+  path or computed expression read each frame; one not above 0 shows everything, as without it.
+  Until the data fills the window, the curve covers the right part of it. A line that crosses
+  an edge is drawn to that edge, with a point interpolated there that the readout and a pick skip.
+  y fits what shows. Markers and the cursor outside the window are not drawn. The text chart's
+  heading is the window's range (`Requests (14:30..15:00 UTC)`), and its sparklines hold only the
+  samples in the window.
+- **`x_view`** keeps the window's view in state, at a key: `<x_view>.span` is its width (over
+  `x_span`), and `<x_view>.hi`, when it is a number, its right edge, which holds the window still
+  while new samples come in. Clear `hi` and it follows the newest x again. Charts with one
+  `x_view` show one window, and a document's own controls can set it:
+
+  ```yaml
+  - radio_row: Span
+    bind: views.hosts.span
+    options: [1m, 5m, 15m, 30m]
+    values: [60, 300, 900, 1800]
+    def: 300                     # the radio seeds its key with this as it is drawn
+  - button: Live
+    on: (state-set "views.hosts.hi" "")
+  - chart: '(state-get "hosts.{i}.name")'
+    bind: hosts.{i}.rx
+    x_time: utc
+    x_span: 300                  # while views.hosts.span has no span
+    x_view: views.hosts          # one view for every row's chart
+    repeat: (int (state-get "hosts.n"))
+  ```
+
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.

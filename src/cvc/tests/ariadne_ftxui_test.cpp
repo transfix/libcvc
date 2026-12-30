@@ -4967,6 +4967,78 @@ TEST(AriadneTvision, ChartAndPlotTitlesAreComputed) {
   EXPECT_EQ(body, kHostChartsBody);
 }
 
+// chart: with an x window (x_span:) on a terminal without colour: the heading is the window's
+// range, and the sparkline holds only the samples in it, at the window's scale. Samples every 5
+// minutes from 14:00 to 15:00 UTC, the last half hour shown. FTXUI's window body, then tvision's.
+namespace {
+Widget window_chart() {
+  Widget c = chart("Requests", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.x_span = "1800";
+  return c;
+}
+void seed_window_chart(cvc::app &app) {
+  std::string xs, ys;
+  for (int k = 0; k <= 12; ++k) {
+    xs += (k ? "," : "") + std::to_string(1796738400 + 300 * k);
+    ys += (k ? "," : "") + std::to_string(k);
+  }
+  cvc::state &s = cvc::state::instance(app);
+  s("rps.x").value(xs);
+  s("rps.y").value(ys);
+}
+const std::vector<std::string> kWindowChartBody = {
+    "Requests (14:30..15:00 UTC)",
+    "all: [_    .    -     =    +    *    #] 12 (6..12)",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartWithAnXWindowPrintsItsRange) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", {window_chart()})}), text_charts());
+  seed_window_chart(t.app);
+  t.width = 60;
+  t.height = 6;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kWindowChartBody) << t.screen;
+}
+
+TEST(AriadneTvision, ChartWithAnXWindowPrintsItsRange) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_window_chart(app);
+  rt.set_root(group({window("Traffic", {window_chart()})}));
+  be.render_to_string(rt, 60, 8);
+  const TermRows rows = be.render_window("Traffic", 58, 4);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kWindowChartBody);
+}
+
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
 // group a "[title]" line (a "reset all" while a key under it can be reset), each key its editor
 // labelled with its path under the root, a reset beside a changed one. The golden is the

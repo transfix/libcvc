@@ -2074,6 +2074,18 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   } else if (v) {
     ctx.warn("ari: chart '" + label + "' x_time: must be utc, local, a flag or a key — ignored");
   }
+  // x_span: the width of an x window ending at the newest x: a number, or a state path / computed
+  // expression read each frame. x_view: a key holding a view of it (span, hi).
+  if (const YAML::Node v = n["x_span"]; v && v.IsScalar()) {
+    double span = 0.0;
+    if (number_into(v, span) && !(span > 0.0 && std::isfinite(span)))
+      ctx.warn("ari: chart '" + label + "' x_span: must be > 0 — ignored");
+    else
+      w.x_span = v.Scalar();
+  } else if (v) {
+    ctx.warn("ari: chart '" + label + "' x_span: must be a number or a key — ignored");
+  }
+  w.x_view = str(n, "x_view");
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
   const double height = num(n, "height", 160.0);

@@ -275,12 +275,13 @@ bool placed(const ChartSpec &spec, double x, double y) {
   return std::isfinite(x) && std::isfinite(y) && (!spec.log_y || y > 0.0);
 }
 
-// The index of the placed point of `s` nearest `x`, or -1.
+// The index of the placed point of `s` nearest `x`, or -1. A point an x window's edge added is
+// none: it is drawn, but is no sample.
 long nearest(const ChartSpec &spec, const ChartSeries &s, double x) {
   long best = -1;
   double d = std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < s.x.size() && k < s.y.size(); ++k) {
-    if (!placed(spec, s.x[k], s.y[k]))
+    if (!placed(spec, s.x[k], s.y[k]) || (k < s.edge.size() && s.edge[k]))
       continue;
     const double e = std::fabs(s.x[k] - x);
     if (e < d) {

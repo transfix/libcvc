@@ -3598,6 +3598,13 @@ and a play-head.
   expression read each frame whose value is one of those. With it every x is Unix seconds, ticked
   on a time step in that zone and read out as a time; without it x is plain numbers. A value that
   is not a scalar warns and is ignored.
+- **`x_span:`** is an x window: a number above 0 (one that is not warns and is ignored), or a key
+  or an expression read each frame. The x axis then spans exactly the last `x_span` ending at the
+  newest x of any series, whatever the data's extent, and only what lies in it is drawn, read out
+  or picked; y fits it. A line crossing an edge is drawn to the edge. A value that is not a number
+  above 0 shows everything.
+- **`x_view:`** is a key holding the window's view: `<x_view>.span`, a number above 0, wins over
+  `x_span:`; `<x_view>.hi`, a number, is the window's right edge in place of the newest x.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
@@ -3608,9 +3615,9 @@ and a play-head.
   word not known, and a marker kind not known each warn once.
 - The core lays the chart out and draws it on the canvas's primitives (Backend::canvas): the
   legend on top a canvas of its own above the chart's, the line's width. A backend that draws no
-  picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
-  per series on the shared axes with its newest value and range, then a line per marker and for
-  the cursor.
+  picture shows a heading with the x range (the time range, with `x_time:`; the window's, with
+  one), a 32-column sparkline per series on the shared axes with its newest value and range, then
+  a line per marker and for the cursor.
 
 **Guide:** §4.
 

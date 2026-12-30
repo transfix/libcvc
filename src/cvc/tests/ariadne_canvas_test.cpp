@@ -1821,6 +1821,36 @@ TEST(AriadneCanvasTerminal, APlotIsAPicture) {
   EXPECT_NE(m.draw().find("sine [=*=_=*=_] -1 (-1.5..1.5)"), std::string::npos) << m.draw();
 }
 
+// An x window (x_span:) in a terminal with colour: the picture's axis is the window, so its ticks
+// are the last half hour's (14:50 shows; 14:10, before the window, does not), and they move on as
+// a new sample comes in.
+TEST(AriadneCanvasTerminal, AChartsXWindowIsItsAxis) {
+  REQUIRE_FTXUI();
+  Widget c = chart("Requests", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.x_span = "1800";
+  Tty t(std::move(c));
+  t.width = 72;
+  t.height = 14;
+  const auto seed = [&](int last) {
+    std::string xs, ys;
+    for (int k = 0; k <= last; ++k) {
+      xs += (k ? "," : "") + std::to_string(1796738400 + 300 * k); // 14:00, every 5 minutes
+      ys += (k ? "," : "") + std::to_string(k % 4);
+    }
+    put(t.app, "doc.rps.x", xs);
+    put(t.app, "doc.rps.y", ys);
+  };
+  seed(12); // to 15:00
+  std::string s = t.draw();
+  EXPECT_NE(s.find("14:50"), std::string::npos) << s;
+  EXPECT_EQ(s.find("14:10"), std::string::npos) << "before the window: " << s;
+  seed(18); // to 15:30
+  s = t.draw();
+  EXPECT_NE(s.find("15:20"), std::string::npos) << s;
+  EXPECT_EQ(s.find("14:50"), std::string::npos) << "scrolled out: " << s;
+}
+
 // A title that is an expression (docs/ARIADNE.md §4), in a terminal with colour: the picture's
 // label is its text, a chart's and a plot's alike. The canvases keep their ids when it changes
 // (CanvasSpec::id), so a press on the chart just after a new title still picks: the press is hit

@@ -713,6 +713,235 @@ windows:
   EXPECT_EQ(l[5], "web02 tx: [ #] 4 (2..4)");
 }
 
+// ---- an x window (x_span:, x_view:) -----------------------------------------------------------
+
+namespace {
+
+// x 0, 10, ..., 100 with y = x, at doc.p.s.0.
+void seed_ramp(cvc::app &app, int last = 100) {
+  std::string xs, ys;
+  for (int x = 0; x <= last; x += 10) {
+    xs += (xs.empty() ? "" : ",") + std::to_string(x);
+    ys += (ys.empty() ? "" : ",") + std::to_string(x);
+  }
+  put(app, "doc.p.s.0.x", xs);
+  put(app, "doc.p.s.0.y", ys);
+}
+
+std::vector<double> samples(const ChartSeries &s, std::vector<double> ChartSeries::*v) {
+  std::vector<double> out;
+  for (std::size_t k = 0; k < (s.*v).size(); ++k)
+    if (!(k < s.edge.size() && s.edge[k]))
+      out.push_back((s.*v)[k]);
+  return out;
+}
+
+} // namespace
+
+// x_span: shows the last span ending at the newest x, the axis exactly that wide: a new sample
+// scrolls the curve left at one scale rather than compressing the whole history. The line enters
+// at the window's left edge (a point there, flagged edge), and y fits what shows.
+TEST(AriadneChart, AnXSpanShowsTheLastSpanAtOneScale) {
+  Widget w = chart("C", "p");
+  w.x_span = "35";
+  Doc d(std::move(w));
+  seed_ramp(d.app);
+  const ChartSpec &s = d.frame();
+  ASSERT_TRUE(s.has_x_window);
+  EXPECT_EQ(s.x_lo, 65.0);
+  EXPECT_EQ(s.x_hi, 100.0);
+  ASSERT_EQ(s.series.size(), 1u);
+  const ChartSeries &c = s.series[0];
+  ASSERT_EQ(c.x.size(), 5u) << "the edge at 65, then 70..100";
+  EXPECT_EQ(c.x.front(), 65.0);
+  EXPECT_EQ(c.y.front(), 65.0) << "interpolated on the line from (60, 60) to (70, 70)";
+  EXPECT_EQ(c.edge, (std::vector<char>{1, 0, 0, 0, 0}));
+  EXPECT_EQ(samples(c, &ChartSeries::x), (std::vector<double>{70, 80, 90, 100}));
+  ChartBounds b = chart_bounds(s);
+  ASSERT_TRUE(b.ok);
+  EXPECT_EQ(b.x0, 65.0);
+  EXPECT_EQ(b.x1, 100.0);
+  EXPECT_EQ(b.y0, 65.0) << "y fits what shows";
+  EXPECT_EQ(b.y1, 100.0);
+  // A new sample: the window moves with it, as wide as before.
+  seed_ramp(d.app, 110);
+  const ChartSpec &t = d.frame();
+  EXPECT_EQ(t.x_lo, 75.0);
+  EXPECT_EQ(t.x_hi, 110.0);
+  b = chart_bounds(t);
+  EXPECT_EQ(b.x1 - b.x0, 35.0);
+}
+
+// Data that does not fill the window yet keeps the window's scale: the axis is the span wide, the
+// curve at its right. Markers outside it neither show nor widen it.
+TEST(AriadneChart, AWindowTheDataDoesNotFillKeepsItsScale) {
+  Widget w = chart("C", "p");
+  w.x_span = "100";
+  Doc d(std::move(w));
+  seed_ramp(d.app, 20);
+  put(d.app, "doc.p.m.0.x", "-500");
+  const ChartSpec &s = d.frame();
+  const ChartBounds b = chart_bounds(s);
+  ASSERT_TRUE(b.ok);
+  EXPECT_EQ(b.x0, -80.0);
+  EXPECT_EQ(b.x1, 20.0);
+  EXPECT_EQ(samples(s.series[0], &ChartSeries::x), (std::vector<double>{0, 10, 20}));
+}
+
+// x_view: a key holding the view: its span over x_span, and its hi a right edge that holds the
+// window still (a paused chart) until it is cleared. The span can come from a path or an
+// expression too.
+TEST(AriadneChart, AnXViewHoldsTheWindowAndSetsItsSpan) {
+  Widget w = chart("C", "p");
+  w.x_span = "30";
+  w.x_view = "view";
+  Doc d(std::move(w));
+  seed_ramp(d.app);
+  EXPECT_EQ(d.frame().x_lo, 70.0) << "x_span until the view has a span";
+  put(d.app, "doc.view.span", "50");
+  EXPECT_EQ(d.frame().x_lo, 50.0);
+  put(d.app, "doc.view.hi", "60");
+  const ChartSpec &held = d.frame();
+  EXPECT_EQ(held.x_lo, 10.0);
+  EXPECT_EQ(held.x_hi, 60.0);
+  seed_ramp(d.app, 120);
+  EXPECT_EQ(d.frame().x_hi, 60.0) << "held still while new samples come";
+  put(d.app, "doc.view.hi", "");
+  EXPECT_EQ(d.frame().x_hi, 120.0) << "cleared: it follows the newest x again";
+
+  Widget p = chart("C", "p");
+  p.x_span = "span.now";
+  Doc dp(std::move(p));
+  seed_ramp(dp.app);
+  put(dp.app, "doc.span.now", "20");
+  EXPECT_EQ(dp.frame().x_lo, 80.0) << "a state path";
+  Widget e = chart("C", "p");
+  e.x_span = R"((* 2 (int (state-get "span.now"))))";
+  Doc de(std::move(e));
+  seed_ramp(de.app);
+  put(de.app, "doc.span.now", "20");
+  EXPECT_EQ(de.frame().x_lo, 60.0) << "an expression";
+  put(de.app, "doc.span.now", "0");
+  EXPECT_FALSE(de.frame().has_x_window) << "a span not above 0: no window";
+}
+
+// The cut: a band is interpolated with its line; on a log axis on the logs; a line that leaves
+// the window (a held one) ends at its right edge, with a gap after; a points series gets no edge
+// points; a gap inside the window stays a gap.
+TEST(AriadneChart, TheCutInterpolatesBandsLogsAndKeepsGaps) {
+  Widget w = chart("C", "p");
+  w.x_span = "10";
+  w.x_view = "view";
+  w.log_y = "1";
+  Doc d(std::move(w));
+  put(d.app, "doc.p.s.0.x", "0,10,20,30");
+  put(d.app, "doc.p.s.0.y", "1,100,,1000");
+  put(d.app, "doc.p.s.0.lo", "1,10,,100");
+  put(d.app, "doc.p.s.0.hi", "10,1000,,10000");
+  put(d.app, "doc.view.hi", "15");
+  const ChartSpec &s = d.frame();
+  ASSERT_EQ(s.x_lo, 5.0);
+  const ChartSeries &c = s.series[0];
+  ASSERT_GE(c.y.size(), 2u);
+  EXPECT_EQ(c.x[0], 5.0);
+  EXPECT_NEAR(c.y[0], 10.0, 1e-9) << "halfway between 1 and 100 on the logs";
+  EXPECT_NEAR(c.lo[0], std::sqrt(10.0), 1e-9);
+  EXPECT_NEAR(c.hi[0], 100.0, 1e-9);
+  EXPECT_EQ(c.x[1], 10.0);
+  EXPECT_EQ(c.edge[1], 0);
+  EXPECT_EQ(samples(c, &ChartSeries::x), (std::vector<double>{10})) << "20's empty y: no edge";
+
+  put(d.app, "doc.p.s.0.y", "1,2,3,4");
+  put(d.app, "doc.p.s.0.lo", "");
+  put(d.app, "doc.p.s.0.hi", "");
+  put(d.app, "doc.view.hi", "12");
+  const ChartSeries &l = d.frame().series[0];
+  // 2 at x 2 (edge), 10, the right edge at 12, then a gap.
+  ASSERT_EQ(l.x.size(), 4u);
+  EXPECT_EQ(l.x[2], 12.0);
+  EXPECT_EQ(l.edge, (std::vector<char>{1, 0, 1, 1}));
+  EXPECT_TRUE(std::isnan(l.y[3])) << "the line left the window: a gap";
+
+  Widget pw = chart("C", "", {{"q", "q", "points"}});
+  pw.x_span = "15";
+  Doc dp(std::move(pw));
+  put(dp.app, "doc.q.x", "0,10,20");
+  put(dp.app, "doc.q.y", "1,2,3");
+  const ChartSeries &q = dp.frame().series[0];
+  EXPECT_EQ(q.x, (std::vector<double>{10, 20})) << "points: only those in the window";
+}
+
+// A repeated chart's window takes its row's index; the text chart's heading is the window's
+// range, and its sparkline holds only the samples in it.
+TEST(AriadneChart, ARepeatedChartsWindowAndItsTextForm) {
+  Widget w = chart("C{i}", "", {{"rows.{i}.y", "y", ""}});
+  w.x_span = "rows.{i}.span";
+  w.repeat = "2";
+  Doc d(std::move(w));
+  d.be.use_default_chart = true;
+  put(d.app, "doc.rows.0.y", "1,2,3,4,5,6,7,8,9,10");
+  put(d.app, "doc.rows.0.span", "3");
+  put(d.app, "doc.rows.1.y", "5,4,3,2,1");
+  put(d.app, "doc.rows.1.span", "8");
+  d.be.charts.clear();
+  d.rt.render();
+  ASSERT_EQ(d.be.charts.size(), 2u);
+  EXPECT_EQ(d.be.charts[0].second.x_lo, 6.0);
+  EXPECT_EQ(d.be.charts[1].second.x_lo, -4.0);
+  const std::vector<std::string> &l = d.be.lines;
+  ASSERT_EQ(l.size(), 4u);
+  EXPECT_EQ(l[0], "C0 (x 6..9)");
+  EXPECT_EQ(l[1], "y: [_         -          +         #] 10 (7..10)") << "7, 8, 9, 10 only";
+  EXPECT_EQ(l[2], "C1 (x -4..4)");
+}
+
+// From a document: x_span: as a number and as a key, x_view:, and x_span: 0 warns.
+TEST(AriadneChart, AnXWindowFromADocument) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  LoadResult r = load_string(app, R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - chart: A
+        bind: a
+        x_time: utc
+        x_span: 1800
+        x_view: views.a
+      - chart: B
+        bind: b
+        x_span: spans.b
+      - chart: Z
+        bind: z
+        x_span: 0
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  bool warned = false;
+  for (const std::string &m : r.warnings)
+    warned = warned || m.find("chart 'Z' x_span: must be > 0") != std::string::npos;
+  EXPECT_TRUE(warned);
+  ChartBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_root(r.root);
+  put(app, "doc.a.s.0.x", "1796738400,1796740200,1796742000"); // 14:00..15:00 UTC
+  put(app, "doc.a.s.0.y", "1,2,3");
+  put(app, "doc.b.s.0.y", "1,2,3,4");
+  put(app, "doc.spans.b", "2");
+  put(app, "doc.z.s.0.y", "1,2");
+  rt.render();
+  ASSERT_EQ(be.charts.size(), 3u);
+  EXPECT_EQ(be.charts[0].second.x_lo, 1796740200.0) << "the last half hour";
+  EXPECT_EQ(be.charts[1].second.x_lo, 1.0);
+  EXPECT_FALSE(be.charts[2].second.has_x_window);
+  put(app, "doc.views.a.hi", "1796740200");
+  be.charts.clear();
+  rt.render();
+  EXPECT_EQ(be.charts[0].second.x_hi, 1796740200.0) << "held at the view's hi";
+}
+
 // ---- chart: and plot: as canvases (CV8a) -------------------------------------------------------
 
 namespace {
@@ -1224,6 +1453,37 @@ TEST(AriadneChart, AComputedTitleKeepsItsCanvasesIds) {
     EXPECT_EQ(body.id, "canvas");
     EXPECT_EQ(line.id, title);
   }
+}
+
+// Drawn as a picture, a windowed chart's line reaches the plot's left edge (where the frame and
+// grid begin), and a click there picks the first sample in the window, never the point the edge
+// added.
+TEST(AriadneChart, AWindowedLineReachesTheEdgeAndPicksASample) {
+  Widget w = chart("C", "p");
+  w.x_span = "35";
+  w.pick = "seek";
+  PicDoc d(std::move(w));
+  seed_ramp(d.app);
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 1u);
+  const auto min_x = [](const std::vector<CanvasPrim> &prims, float width_px) {
+    float m = 1e9f;
+    for (const CanvasPrim &p : prims)
+      if (const auto *s = std::get_if<CanvasStroke>(&p.what); s && s->width_px == width_px)
+        for (std::size_t k = 0; k + 1 < s->xy.size(); k += 2)
+          m = std::min(m, s->xy[k]);
+    return m;
+  };
+  const float plot_x0 = min_x(d.be.canvases[0].prims, 1.0f);
+  EXPECT_NEAR(min_x(d.be.canvases[0].prims, 2.0f), plot_x0, 0.01f)
+      << "the line begins at the plot's left edge";
+  d.be.pointer_on = 0;
+  d.be.pointer = CanvasEvent{};
+  d.be.pointer.hovered = d.be.pointer.clicked = true;
+  d.be.pointer.x = plot_x0 + 1.0f;
+  d.be.pointer.y = 60.0f;
+  d.frame();
+  EXPECT_EQ(get(d.app, "doc.seek"), "70") << "the first sample, not the edge's 65";
 }
 
 // The axis' ticks: nice steps; on a log axis whole decades (plain near 1, else 1e<e>), with the

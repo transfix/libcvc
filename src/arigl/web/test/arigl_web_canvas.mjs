@@ -24,6 +24,8 @@
 //   4. And app/chart_titles.ari there: a chart and a plot per host under repeat:, each titled with
 //      an expression (docs/ARIADNE.md §4). The terminal must show each host's name as its chart's
 //      title and its name and "tx" as its plot's, and no expression's text.
+//   5. And app/chart_window.ari, the page run with --graphics mono (/mono/, its config's flags): a
+//      chart with an x window (x_span:) is the text chart, and its heading the window's range.
 //
 // --isolated serves the pages cross-origin isolated, for a threaded (wasm-mt) package. Exit status
 // 0 when every step passes.
@@ -54,6 +56,7 @@ const SHAPES = {red: {at: [80, 65], colour: 'red'}, green: {at: [220, 65], colou
                 blue: {at: [340, 90], colour: 'blue'}};
 const EMPTY = [380, 160]; // no shape there: the canvas's background
 const SPRITES_CONFIG = JSON.stringify({src: 'canvas_sprites.ari', preload: ['canvas_sheet.png']});
+const MONO_CONFIG = JSON.stringify({flags: ['--graphics', 'mono']}); // ari's page, step 5
 
 const TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
                '.wasm': 'application/wasm', '.json': 'application/json', '.ari': 'text/plain',
@@ -61,10 +64,10 @@ const TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 const ISOLATION = ISOLATED ? {'Cross-Origin-Opener-Policy': 'same-origin',
                               'Cross-Origin-Embedder-Policy': 'require-corp',
                               'Cross-Origin-Resource-Policy': 'same-origin'} : {};
-// /canvas/<f> and /sprites/<f>: the package's file f, else the document set's app/f.
+// /canvas/<f>, /sprites/<f> and /mono/<f>: the package's file f, else the document set's app/f.
 const server = http.createServer((req, res) => {
   const p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-  const m = /^\/(canvas|sprites)\/(.*)$/.exec(p);
+  const m = /^\/(canvas|sprites|mono)\/(.*)$/.exec(p);
   const headers = {'Cache-Control': 'no-cache', ...ISOLATION};
   const missing = () => {
     res.writeHead(404, {'Content-Type': 'text/plain', ...headers});
@@ -72,9 +75,9 @@ const server = http.createServer((req, res) => {
   };
   if (!m || m[2].includes('..')) return missing();
   const [, site, rest] = m;
-  if (site === 'sprites' && rest === 'ariadne.config.json') {
+  if ((site === 'sprites' || site === 'mono') && rest === 'ariadne.config.json') {
     res.writeHead(200, {'Content-Type': 'application/json', ...headers});
-    return res.end(SPRITES_CONFIG);
+    return res.end(site === 'mono' ? MONO_CONFIG : SPRITES_CONFIG);
   }
   const name = rest === '' ? 'index.html' : rest;
   let f = path.join(WEB, name);
@@ -374,6 +377,14 @@ try {
       titled(await text()), 60000).catch(() => false);
     step(computed, 'ari\'s page titles each host\'s chart and plot with its name, computed' +
                    (computed ? '' : ': ' + JSON.stringify(await text()).slice(0, 600)));
+
+    // 5. chart_window.ari in mono: the text chart's heading is the x window's range.
+    await page.send('Page.navigate', {url: `${ORIGIN}/mono/ari.html?src=chart_window.ari`});
+    const ranged = await until('ari\'s page shows the window\'s range', async () =>
+      (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running' &&
+      (await text()).includes('Requests (14:30..15:00 UTC)'), 60000).catch(() => false);
+    step(ranged, 'ari\'s page heads a windowed chart with the window\'s range' +
+                 (ranged ? '' : ': ' + JSON.stringify(await text()).slice(0, 600)));
   }
 } catch (e) {
   step(false, e.message);

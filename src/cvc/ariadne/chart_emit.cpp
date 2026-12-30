@@ -270,7 +270,93 @@ ChartTime chart_x_time(ChartContext &ctx, const Widget &w) {
   return chart_time_named(is_expr(v) ? ctx.eval_text(v) : read_text(ctx.app, ctx.resolve(v)));
 }
 
+// The x window this frame (x_span:, x_view:): <x_view>.span wide, else x_span's (a number, or a
+// state path / computed expression), ending at <x_view>.hi where that is a number (held still),
+// else at the newest x (following the data). None without a span > 0, or with no x to end at.
+ChartXWindow chart_x_window(ChartContext &ctx, const Widget &w, const ChartCache &cache) {
+  ChartXWindow win;
+  const std::string view = w.x_view.empty() ? std::string() : ctx.resolve(w.x_view);
+  double span = view.empty() ? kNaN : parse_number(read_text(ctx.app, view + ".span"));
+  if (!(span > 0.0 && std::isfinite(span)) && !w.x_span.empty()) {
+    span = parse_number(w.x_span);
+    if (!std::isfinite(span))
+      span = parse_number(is_expr(w.x_span) ? ctx.eval_text(w.x_span)
+                                            : read_text(ctx.app, ctx.resolve(w.x_span)));
+  }
+  if (!(span > 0.0 && std::isfinite(span)))
+    return win;
+  double hi = view.empty() ? kNaN : parse_number(read_text(ctx.app, view + ".hi"));
+  if (!std::isfinite(hi)) {
+    if (!cache.has_newest)
+      return win;
+    hi = cache.newest_x;
+  }
+  win.on = true;
+  win.lo = hi - span;
+  win.hi = hi;
+  return win;
+}
+
 } // namespace
+
+ChartSeries chart_cut_to_window(const ChartSeries &s, double lo, double hi, bool log_y) {
+  ChartSeries out = s;
+  out.x.clear();
+  out.y.clear();
+  out.lo.clear();
+  out.hi.clear();
+  out.edge.clear();
+  const std::size_t n = std::min(s.x.size(), s.y.size());
+  const bool band = s.lo.size() == s.y.size() && s.hi.size() == s.y.size();
+  const bool lines = s.line != ChartLine::Points;
+  const auto push = [&](double x, double y, double l, double h, bool edge) {
+    out.x.push_back(x);
+    out.y.push_back(y);
+    if (band) {
+      out.lo.push_back(l);
+      out.hi.push_back(h);
+    }
+    out.edge.push_back(edge ? 1 : 0);
+  };
+  // A value between a and b, a fraction t of the way, on the axis (their logs on a log axis).
+  const auto mix = [&](double a, double b, double t) {
+    if (!std::isfinite(a) || !std::isfinite(b) || (log_y && !(a > 0.0 && b > 0.0)))
+      return kNaN;
+    return log_y ? std::pow(10.0, std::log10(a) + t * (std::log10(b) - std::log10(a)))
+                 : a + t * (b - a);
+  };
+  // The point at x on the line from point a to point b.
+  const auto at = [&](std::size_t a, std::size_t b, double x) {
+    const double t = (x - s.x[a]) / (s.x[b] - s.x[a]);
+    push(x, mix(s.y[a], s.y[b], t), band ? mix(s.lo[a], s.lo[b], t) : kNaN,
+         band ? mix(s.hi[a], s.hi[b], t) : kNaN, true);
+  };
+  const auto finite = [&](std::size_t k) { return std::isfinite(s.x[k]) && std::isfinite(s.y[k]); };
+  const auto inside = [&](double x) { return x >= lo && x <= hi; };
+  for (std::size_t k = 0; k < n; ++k) {
+    const double x = s.x[k];
+    if (lines && k > 0 && finite(k - 1) && finite(k)) {
+      // Where the line from the last point crosses the edges, in its direction.
+      const double px = s.x[k - 1];
+      const bool across_lo = (px < lo && x > lo) || (px > lo && x < lo);
+      const bool across_hi = (px < hi && x > hi) || (px > hi && x < hi);
+      const double first = px < x ? lo : hi, second = px < x ? hi : lo;
+      bool crossed = false;
+      for (const double e : {first, second})
+        if ((e == lo && across_lo) || (e == hi && across_hi)) {
+          at(k - 1, k, e);
+          crossed = true;
+        }
+      if (crossed && !inside(x)) // it leaves the window: a gap, should it come back
+        push(x > hi ? hi : lo, kNaN, kNaN, kNaN, true);
+    }
+    if (!std::isfinite(x)) // no place, but its gap kept
+      push(kNaN, kNaN, kNaN, kNaN, false);
+    else if (inside(x))
+      push(x, s.y[k], band ? s.lo[k] : kNaN, band ? s.hi[k] : kNaN, false);
+  }
+  return out;
+}
 
 std::vector<double> parse_chart_numbers(const std::string &text) {
   std::vector<double> out;
@@ -359,12 +445,15 @@ ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown) 
     y0 = std::min(y0, v);
     y1 = std::max(y1, v);
   };
+  const bool win = spec.has_x_window;
   for (std::size_t i = 0; i < spec.series.size(); ++i) {
     if (i < shown.size() && !shown[i])
       continue;
     const ChartSeries &s = spec.series[i];
     for (std::size_t k = 0; k < s.y.size() && k < s.x.size(); ++k) {
       if (!std::isfinite(s.x[k]) || !std::isfinite(s.y[k]))
+        continue;
+      if (win && (s.x[k] < spec.x_lo || s.x[k] > spec.x_hi))
         continue;
       x0 = std::min(x0, s.x[k]);
       x1 = std::max(x1, s.x[k]);
@@ -377,9 +466,14 @@ ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown) 
   }
   if (!(y0 <= y1))
     return b; // no finite y: nothing to show (the markers alone place no curve)
-  for (const ChartMarker &m : spec.markers) {
-    x0 = std::min(x0, m.x);
-    x1 = std::max(x1, m.x);
+  if (win) {  // the window, whatever part of it the data fills: one scale as it scrolls
+    x0 = spec.x_lo;
+    x1 = spec.x_hi;
+  } else {
+    for (const ChartMarker &m : spec.markers) {
+      x0 = std::min(x0, m.x);
+      x1 = std::max(x1, m.x);
+    }
   }
   b.ok = true;
   b.x0 = x0;
@@ -433,6 +527,8 @@ void chart_text_form(Backend &bk, const char *label, const ChartSpec &spec) {
     for (std::size_t k = 0; k < s.y.size() && k < s.x.size(); ++k) {
       const double x = s.x[k], y = s.y[k];
       if (!std::isfinite(x) || !std::isfinite(y) || !b.ok)
+        continue;
+      if ((k < s.edge.size() && s.edge[k]) || x < b.x0 || x > b.x1) // a sample in the window
         continue;
       last = y;
       lo = std::isnan(lo) ? y : std::min(lo, y);
@@ -513,13 +609,32 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
       changed = true;
     }
   }
+  if (changed) { // the newest x, where a following x window ends
+    cache.has_newest = false;
+    for (const ChartCache::Source &src : cache.sources) {
+      const ChartSeries &s = src.series;
+      for (std::size_t k = 0; k < s.x.size() && k < s.y.size(); ++k)
+        if (std::isfinite(s.x[k]) && (!cache.has_newest || s.x[k] > cache.newest_x)) {
+          cache.newest_x = s.x[k];
+          cache.has_newest = true;
+        }
+    }
+  }
   const bool log_y = chart_log_y(ctx, w);
-  if (changed || log_y != cache.log_y) {
+  const ChartXWindow win = chart_x_window(ctx, w, cache);
+  if (changed || log_y != cache.log_y || win != cache.window) {
     cache.spec.series.clear();
-    for (const ChartCache::Source &src : cache.sources)
-      cache.spec.series.push_back(for_axis(src.series, log_y));
+    for (const ChartCache::Source &src : cache.sources) {
+      ChartSeries s = for_axis(src.series, log_y);
+      cache.spec.series.push_back(win.on ? chart_cut_to_window(s, win.lo, win.hi, log_y)
+                                         : std::move(s));
+    }
     cache.spec.markers = cache.markers;
     cache.log_y = cache.spec.log_y = log_y;
+    cache.window = win;
+    cache.spec.has_x_window = win.on;
+    cache.spec.x_lo = win.lo;
+    cache.spec.x_hi = win.hi;
     cache.built = true;
     ++cache.draw.data;
   }

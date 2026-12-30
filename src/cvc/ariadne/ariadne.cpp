@@ -322,7 +322,7 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.canvas.pointer); // a canvas's pointer:, status: and view: (a row's own camera)
   sub(out.canvas.status);
   sub(out.canvas.view_src);
-  // A chart's series, cursor, log axis and time axis: a row's own curves
+  // A chart's series, cursor, log axis, time axis and x window: a row's own curves
   // (series: [{bind: runs.{i}.y}]).
   for (ChartSeriesBind &s : out.chart_series) {
     sub(s.bind);
@@ -331,6 +331,8 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.cursor);
   sub(out.log_y);
   sub(out.x_time);
+  sub(out.x_span);
+  sub(out.x_view);
   // §4.6 the pointer handlers, a text_view's on_top, and a message_input's hint and send label: a
   // row's handler acts on that row (on_click: (state-set "tree.cam_{i}.open" "1")).
   sub(out.on_click);

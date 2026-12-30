@@ -211,6 +211,9 @@ struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
   std::vector<double> lo, hi; // a band about the line: empty, or one each for each y
+  // Points the core added where the line crosses an x window's edge (ChartSpec::has_x_window):
+  // empty, or one flag for each y. Drawn, never read out or picked.
+  std::vector<char> edge;
   ChartLine line = ChartLine::Solid;
   int color = -1;       // a palette slot (`cN`); -1: the series' place in the list
   bool has_rgb = false; // `#rrggbb`: this colour rather than a slot's
@@ -234,6 +237,11 @@ struct ChartSpec {
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
   float height = 160.0f; // px, where the backend has pixels
+  // An x window (x_span:, x_view:): the x axis spans [x_lo, x_hi] whatever the data's extent, so
+  // a live series scrolls in from the right at one scale. The core has already cut each series to
+  // it, with a point at each edge a line crosses (ChartSeries::edge); y fits what shows.
+  bool has_x_window = false;
+  double x_lo = 0.0, x_hi = 0.0;
   // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
   // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
   ChartDraw *draw = nullptr;
@@ -245,10 +253,10 @@ struct ChartEvent {
   double x = 0.0;
 };
 
-// The box a chart's data fills: x over the finite points of the series and the markers' x, y over
-// the finite values and bands (only those > 0 on a log axis, as their logs when `log`). `shown`
-// (one flag for each series; empty: all of them) leaves the hidden ones out. `ok` false: nothing
-// to show.
+// The box a chart's data fills: x over the finite points of the series and the markers' x (the
+// x window, where the spec has one), y over the finite values and bands (only those > 0 on a log
+// axis, as their logs when `log`). `shown` (one flag for each series; empty: all of them) leaves
+// the hidden ones out. `ok` false: nothing to show.
 struct ChartBounds {
   bool ok = false;
   double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;

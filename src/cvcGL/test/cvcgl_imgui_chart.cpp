@@ -258,6 +258,34 @@ int main() {
     chk(hst("ui.hosts.1.seek").value() == "2",
         "a press keeps its chart while its title changes (" + hst("ui.hosts.1.seek").value() + ")");
   }
+  // An x window (x_span:): the plot spans the last 40 of x 0..100, so a click in its middle picks a
+  // sample near 80, not 50; held at a view's hi of 50, near 30.
+  {
+    ari::Widget wc = ari::chart("Window", "", {{"ramp", "ramp", ""}});
+    wc.x_span = "40";
+    wc.x_view = "view";
+    wc.pick = "seek";
+    ari::Widget ww = ari::window("Windowed", {wc});
+    ww.has_pos = true;
+    ww.size.w = {ari::Unit::Px, 600.0f};
+    ww.size.h = {ari::Unit::Px, 400.0f};
+    Session ws(ww);
+    cvc::state &wst = cvc::state::instance(ws.app);
+    wst("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    wst("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      ws.frame();
+    const ImVec2 wmid(0.5f * (ws.be.canvas_min.x + ws.be.canvas_max.x),
+                      0.5f * (ws.be.canvas_min.y + ws.be.canvas_max.y));
+    ws.click(wmid);
+    chk(wst("ui.seek").value() == "80",
+        "a click mid-window picks the window's middle sample (" + wst("ui.seek").value() + ")");
+    wst("ui.view.hi").value("50");
+    ws.frame();
+    ws.click(wmid);
+    chk(wst("ui.seek").value() == "30",
+        "held at the view's hi, the window's middle is 30 (" + wst("ui.seek").value() + ")");
+  }
   // A theme's look (docs/roadmap/ARIADNE_THEMES.md 5.2): its slots are the series' and a plot's.
   {
     ari::Widget lc = ari::chart("Rates", "", {{"a", "A", "#ff8000"}, {"b", "B", ""}});
