@@ -124,12 +124,13 @@ The same file shape serves three uses, and each reads a different part of it.
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
-  `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
-  joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
-  are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
-  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
-  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
-  `python:` refuses the mount (§8.6). Its other blocks are ignored.
+  `main_window:` (but for one that says `show: canvas`, read as what the main view shows while its
+  application is in front, §8.4 `main_window:`), `front:` and `context_menu:` and ignores them. A
+  `mounts:` entry's `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a
+  `mounts:` entry's `saved:` keys are kept in its application's record and a `load:` fragment's
+  `saved:` warns and is ignored (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for
+  `ari test --mounted` (§8.3); and a host that reads `world:` reads a fragment's for its scene
+  (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -1336,16 +1337,46 @@ Whether the tray shows the bell for the host's notification feed: `true`, `false
 bar.
 
 What the main window shows behind every window: `show:` is `scene` (the default), `image`, `video`,
-`color` or `gradient`. Images and videos take a `fit:` (`cover`, `contain`, `fill`, `tile`,
-`center`); a gradient takes `colors:` and an `angle:`. With `bind:`, each field is a leaf of that
-state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
-answers an application's request to take the main window over. The subtree's leaf `change`, with the
-same values (`ask` when unset), answers its request to change what the window shows (§11.7,
-*Applications*, `app-set-main-window`). The bound leaf `fps` (`1`/`0`, the user's; no literal field)
-shows the main view's frame rate at the main window's top right, and `ariadne.main_window.fps` holds
-it, read-only, while it shows. A host draws what its capabilities allow and shows the colour in place
-of the rest. Only the outermost document's counts: a fragment's warns and is ignored. **Guide:**
-§5.31.
+`color`, `gradient` or `canvas`. Images and videos take a `fit:` (`cover`, `contain`, `fill`,
+`tile`, `center`); a gradient takes `colors:` and an `angle:`; a canvas takes `canvas:` (below).
+With `bind:`, each field is a leaf of that state subtree and the literal fields are its defaults;
+`override:` (`never`, `ask`, `always`) answers an application's request to take the main window
+over. The subtree's leaf `change`, with the same values (`ask` when unset), answers its request to
+change what the window shows (§11.7, *Applications*, `app-set-main-window`). The bound leaf `fps`
+(`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
+right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
+capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
+of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
+`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
+`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
+main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
+(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
+counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
+**Guide:** §5.31.
+
+`show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
+`bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps
+them into its box by the leaves `canvas.view` (`x,y,w,h`, the canvas units the main window shows,
+`w` and `h` above 0; the main window's px by default), `canvas.fit` (`contain`, the default, `cover`
+or `fill`) and `canvas.y_up` (`1`/`0`, default `0`). Without `canvas.bind`, or on a host without
+`ui.color`, the colour shows; every other host draws it, a terminal as a picture with its texts as
+cells, but for one that draws without colour (above), where it draws nothing and a press reaches
+none of its handlers. The block's literal `canvas:` gives the leaves' defaults (`bind`, `fit`,
+`y_up`, and `view` as `[x, y, w, h]` or as a key or an expression read each frame, which a
+`canvas.view` leaf overrides) and, as the document's own program and never a setting, a `canvas:`'s
+`pick:`, `pointer:`, `on:`, `tooltip:` and pointer handlers (`on_click:`, `on_hover:`,
+`on_hover_end:`, `on_drag_start:`, `on_drag:`, `on_drag_end:`). They run in the document's scope
+with a canvas's `event`, for the pointer over no window: a press a window takes never reaches them,
+and the document's `on_pointer:` still gets what they get. The main view's context menu, opened over
+the canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`.
+Its pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
+
+A mounted application's own `main_window:` is read when it says `show: canvas`: it is what the main
+view shows while that application is in front (`front:`), in place of its scene where it has one.
+Its `bind:` and its canvas's keys are in its scope, and its handlers run there, with no
+`delegate.pointer` needed (its `on_pointer:` still needs the token). While it is in front, its
+pictures' load state goes to its own `ariadne.main_window.status` and `.error`, never to the
+document's.
 
 #### `appearance:`
 
@@ -1428,11 +1459,13 @@ The state key that names the application in the main view (its mount id), empty 
 written by a granted `(app-request-view "main")`, by `(app-view ...)`, by the application menu's
 *Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:`
 entry's `view`, and emptied by Escape held for a second. It names only an open application whose
-scene the host draws: any other is emptied at the next frame, the reason posted. That application,
-the *front application*, has its scene drawn in the main view, in place of the document's and of
-the main window. It takes the focus on the main view when the user put it there, and when its own
-request did, only as §6.1 rule 2 allows. When it leaves with the focus on the main view, its
-windows take it (§6.1, rule 4). Only the outermost document's counts. **Guide:** §5.31, §6.8.
+scene the host draws, or one whose `main_window:` shows a canvas (§8.4 `main_window:`) on a host
+with `ui.color`, `gl.scene` or not: any other is emptied at the next frame, the reason posted. That
+application, the *front application*, has its scene drawn in the main view (its canvas, where it has
+one), in place of the document's and of the main window. It takes the focus on the main view when
+the user put it there, and when its own request did, only as §6.1 rule 2 allows. When it leaves with
+the focus on the main view, its windows take it (§6.1, rule 4). Only the outermost document's
+counts. **Guide:** §5.31, §6.8.
 
 #### `contributes:`
 
@@ -1459,7 +1492,7 @@ as written (ARIADNE_SHELL.md 4.7).
 The settings the documents it loads may reach, `settings: { name: key }`: a mount holding
 `access.settings` finds each at `host.settings.<name>`, read-only with `access.settings.read`. A
 reader MUST refuse a key that is empty, app-root-absolute or an expression, and one at or above
-the key `main_window:` reads `override` from. **Guide:** §6.3.
+a key `main_window:` reads `override`, `change` or `canvas.bind` from. **Guide:** §6.3.
 
 ### 8.5 The scene
 
@@ -5549,7 +5582,7 @@ and `app-signal` are a `PermissionError`.
 | `app-close` | as | true when the entry existed | no slot | sandbox-safe |
 | `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | sandbox-safe |
 | `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"`; a grant puts it in front, with the focus only as §6.1 rule 2 allows | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
-| `app-view` | as, `"main"` or `"window"` | true; at the next drain the application takes the focus, on the main view for `"main"` and in its windows for `"window"` (§6.1, rules 1 and 4) | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
+| `app-view` | as, `"main"` or `"window"` | true; at the next drain the application takes the focus, on the main view for `"main"` and in its windows for `"window"` (§6.1, rules 1 and 4) | no `front:` key; `"main"` for an application with neither a scene nor a main canvas, for one with no main canvas on a host without `gl.scene`, and for one with a main canvas on a host without `ui.color` (`RuntimeError`) | sandbox-safe |
 | `app-set-main-window` | [look] | `"granted"`, `"asked"` or `"refused"` | `look` not a dict (`TypeError`) | `request.main_window`, from a mount; sandbox-safe |
 | `app-put-back-main-window` | none | true when an application's change was put back | | sandbox-safe |
 | `app-focus` | as, `""` for none | true; at the next drain the application takes the focus and its open windows come forward (§6.1, rule 1); `""` gives the main view the focus with no application. While a modal prompt shows, the windows come forward behind it and the focus moves when it closes, unless the application owns the top modal window, which then takes the focus (§6.1, rule 5) | `as` not an id | |
@@ -5562,10 +5595,12 @@ and `app-signal` are a `PermissionError`.
   leaf it leaves out keeps the user's value. Without `look`, or with an empty one, it asks for
   nothing and gives what a request would get now.
   - It is `"refused"`, with nothing shown and the reason warned once in the application's scope,
-    when the application does not hold the token; when `main_window:` has no `bind:`; when the
-    leaf `change` is `never`, or the user has said no; when `look` names `override`, a key that is
-    no leaf or a value that does not parse; and when it names a source the application could not
-    read itself, or a credential its principal does not hold for that source.
+    when the application does not hold the token; when `main_window:` has no `bind:`; when the leaf
+    `change` is `never`, or the user has said no; when `look` names `override`, a canvas (`show` as
+    `canvas`, or a `canvas.*` leaf: a canvas's list is the application's state, which a look
+    outlives, and an application shows its canvas by being in front), a key that is no leaf or a
+    value that does not parse; and when it names a source the application could not read itself, or
+    a credential its principal does not hold for that source.
   - It is `"granted"` when `change` is `always` or the user has said yes, and is written at a later
     frame, at most one change a second for an application, the latest.
   - Otherwise it is `"asked"`: in a dialog at once when the application had input within the last
