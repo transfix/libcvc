@@ -44,9 +44,11 @@
 // height field; it must be in metres), else the flat ground_z. With Jolt it is in the world as
 // below (borrowed or the host's own) through its contact slots: it meets the world's moving
 // bodies both ways, its buildings and the other robots, each world step (the world steps nav's
-// tick a whole number of times). The model is options::legged.robot.model, else
-// unitree_go2/scene.xml under CVC_MUJOCO_MENAGERIE. Without MuJoCo in the build "legged" falls
-// back to the kinematic bicycle; without Jolt the robots meet each other and their ground only.
+// tick a whole number of times). The terrain's cells take their surfaces' materials' friction in
+// the world (options::legged.ground_friction, if given, instead). The model is
+// options::legged.robot.model, else unitree_go2/scene.xml under CVC_MUJOCO_MENAGERIE. Without
+// MuJoCo in the build "legged" falls back to the kinematic bicycle; without Jolt the robots meet
+// each other and their ground only.
 //
 // The world is rebuilt on every switch. It holds a flat ground at options::ground_z, or, after
 // set_geometry, a cvc::world's static collide items (add_world_geometry). The navigator's

@@ -24,7 +24,10 @@
 // (options.physics), that world's moving bodies both ways and its static ones (the scene's
 // buildings) as walls (mujoco_world_contact, docs/MUJOCO.md "Contact with the world"), every
 // world step. The robots are not bodies of the world: its bodies meet them through their slots.
-// A robot that has lain fallen for right_after seconds is stood up again where it is.
+// A robot set into something (a new one, or one stood up again) meets it only once it is out of
+// it. The ground's friction is the terrain cell's (options.ground_friction, or the world's
+// materials named for the terrain's surfaces). A robot that has lain fallen for right_after
+// seconds is stood up again where it is.
 //
 // Energy: energy_step() is what the robot drew from its battery over the tick (legged_power_model),
 // and sample() its attitude, its four feet as wheels (down: in contact), and its feet's lateral
@@ -87,15 +90,24 @@ struct legged_plant_options {
   // ends the tick they ran (its books) and begins the next under the new command.
   bool step_world = true;
   // Each robot's contact slots (robot.contact_slots is set to this): the bodies it can meet at
-  // once, the world's and the other robots' links, the nearest first. 0: the robots meet only
-  // their ground. Up to 64.
-  int contact_slots = 8;
+  // once, the world's and the other robots' links, the nearest first (a Go2 met by all its links
+  // takes 13; a static body's faces pack four to a slot). 0: the robots meet only their ground.
+  // Up to 64.
+  int contact_slots = 16;
   // Whether the robots meet each other: the links of the robots near one in its slots, the pair
   // met by whichever steps first (the robots step in agent order), its push on the other's links
   // given to that robot as it steps.
   bool robots_meet = true;
   // How the world's bodies and surfaces are taken into the slots (mujoco_world_contact's).
   mujoco_contact_options contact;
+  // The ground's sliding friction by the terrain's surface id (mujoco_robot::set_ground_friction:
+  // each of a robot's geoms takes that of the cell under it; NaN keeps the model's). Empty: with a
+  // world, each surface named in terrain_surfaces (by id, as add_world_geometry names the world's
+  // materials for the geometry's surfaces) takes that material's friction in the world, read each
+  // tick (the default material, or a name the world lacks, keeps the model's); else the model's
+  // everywhere. A robot without a terrain reads surface 0.
+  std::vector<double> ground_friction;
+  std::vector<std::string> terrain_surfaces;
 };
 
 class legged_plant final : public cvc::nav::vehicle_plant {
@@ -121,8 +133,8 @@ public:
   void remove_vehicle(int i) override;
   // With a world: the world steps in nav's tick (1 without one).
   int reference_substeps() const override { return _nsub; }
-  // The static surfaces agent i's robot came to touch over the last tick: the world steps on
-  // which it touched one after a step on which it touched none.
+  // The static bodies (a building, a wall) agent i's robot began touching over the last tick: on
+  // each world step, those it touched that it did not touch on the step before.
   int static_contacts_step(int i) const override;
 
   // With options.step_world off: the robots' steps over one of the host's world steps, each
@@ -169,9 +181,17 @@ private:
     int body = -1;
   };
   std::vector<link_use> _links; // the links seated in the stepping robot's slots, by tag
+  // The world's materials by name (ground friction), as of material_count() == _material_count.
+  std::map<std::string, material_id> _material_names;
+  std::size_t _material_count = 0;
   agent &at(int i);
   const agent &at(int i) const;
   bool slotted() const; // whether the robots have contact slots
+  void ground_friction(agent &a);
+  // What agent a is set into now (made, or stood up again): the world's moving bodies and the
+  // other robots in its bounds, and with STATICS the static surfaces there (a failed step's), met
+  // once it is out of them.
+  void ghost_overlaps(agent &a, bool statics);
   std::unique_ptr<agent> make(const cvc::nav::plant_state &start) const;
   void set_steps(double h); // _steps, _nsub and _per for robots of MuJoCo step h
   void begin_tick();

@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cvc/core/exception.h>
 #include <cvc/physics/legged_plant.h>
+#include <limits>
+#include <set>
 #include <string>
 
 namespace cvc {
@@ -38,6 +40,37 @@ double clamp(double v, double lo, double hi) { return std::min(std::max(v, lo), 
 
 double dot3(const vec3 &a, const vec3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
+bool boxes_meet(const vec3 &alo, const vec3 &ahi, const vec3 &blo, const vec3 &bhi) {
+  return !(ahi.x < blo.x || ahi.y < blo.y || ahi.z < blo.z || alo.x > bhi.x || alo.y > bhi.y ||
+           alo.z > bhi.z);
+}
+
+// Two friction tables alike, NaN (the model's own) matching NaN.
+bool same_table(const std::vector<double> &a, const std::vector<double> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (!(a[i] == b[i] || (std::isnan(a[i]) && std::isnan(b[i]))))
+      return false;
+  return true;
+}
+
+// A static surface's bounding box.
+void face_bounds(const static_face &f, vec3 &lo, vec3 &hi) {
+  if (f.type == static_face::kind::triangle) {
+    lo = {std::min({f.a.x, f.b.x, f.c.x}), std::min({f.a.y, f.b.y, f.c.y}),
+          std::min({f.a.z, f.b.z, f.c.z})};
+    hi = {std::max({f.a.x, f.b.x, f.c.x}), std::max({f.a.y, f.b.y, f.c.y}),
+          std::max({f.a.z, f.b.z, f.c.z})};
+    return;
+  }
+  const double e = f.type == static_face::kind::sphere
+                       ? f.radius
+                       : std::sqrt(dot3(f.half_extents, f.half_extents));
+  lo = f.centre - vec3{e, e, e};
+  hi = f.centre + vec3{e, e, e};
+}
+
 } // namespace
 
 struct legged_plant::agent {
@@ -58,8 +91,13 @@ struct legged_plant::agent {
   // the world's origin), to push them with as it steps; its touches this tick and last.
   std::map<int, std::pair<vec3, vec3>> queued;
   std::vector<mujoco_world_touch> touches, last_touches;
-  bool on_static = false; // touched a static surface on the last world step
+  std::set<std::uint32_t> on_statics; // the static bodies it touched on the last world step
   int statics = 0, last_statics = 0;
+  // What it was set into (made, or stood up again), met again once it is out of it: the world's
+  // bodies, the boxes it stood in among the statics, the other robots.
+  std::set<std::uint32_t> ghosts;
+  std::vector<std::pair<vec3, vec3>> ghost_boxes;
+  std::set<const agent *> ghost_robots;
 };
 
 legged_plant::legged_plant(legged_plant_options options)
@@ -79,6 +117,9 @@ legged_plant::legged_plant(legged_plant_options options)
     throw cvc::physics_error("legged_plant: contact_slots must be 0 to 64");
   if (_o.physics && !(_o.physics->config().fixed_dt > 0.0))
     throw cvc::physics_error("legged_plant: the world's fixed_dt must be > 0");
+  for (double mu : _o.ground_friction)
+    if (!(std::isnan(mu) || (mu >= 0.0 && std::isfinite(mu))))
+      throw cvc::physics_error("legged_plant: a ground friction must be >= 0 and finite, or NaN");
 }
 
 legged_plant::~legged_plant() = default;
@@ -176,6 +217,8 @@ void legged_plant::attach(int n, const cvc::nav::plant_state *start,
     _agents.push_back(make(start[i]));
   if (n > 0)
     set_steps(_agents.front()->robot->robot().timestep());
+  for (const std::unique_ptr<agent> &a : _agents)
+    ghost_overlaps(*a, false);
 }
 
 int legged_plant::add_vehicle(const cvc::nav::plant_state &start, int vehicle) {
@@ -184,11 +227,14 @@ int legged_plant::add_vehicle(const cvc::nav::plant_state &start, int vehicle) {
     throw cvc::physics_error("legged_plant::add_vehicle: attach first");
   _agents.push_back(make(start));
   set_steps(_agents.back()->robot->robot().timestep());
+  ghost_overlaps(*_agents.back(), false);
   return size() - 1;
 }
 
 void legged_plant::remove_vehicle(int i) {
-  at(i);
+  const agent *gone = &at(i);
+  for (const std::unique_ptr<agent> &a : _agents)
+    a->ghost_robots.erase(gone);
   _agents.erase(_agents.begin() + i);
 }
 
@@ -280,8 +326,11 @@ void legged_plant::after_world_step() {
 void legged_plant::world_gone() { _o.physics = nullptr; }
 
 void legged_plant::begin_tick() {
+  const bool friction = !_o.ground_friction.empty() || (_o.physics && !_o.terrain_surfaces.empty());
   for (const std::unique_ptr<agent> &ap : _agents) {
     agent &a = *ap;
+    if (friction)
+      ground_friction(a);
     legged_robot &r = *a.robot;
     const legged_controller &c = r.controller();
     const vec3 lo = c.command_min(), hi = c.command_max();
@@ -313,19 +362,49 @@ void legged_plant::step_robots() {
       c = _o.physics ? std::make_unique<mujoco_world_contact>(*_o.physics, r, _o.contact)
                      : std::make_unique<mujoco_world_contact>(r, _o.contact);
       world *w = _o.physics;
-      c->keep_body = [w](const outside_body &o, mujoco_slot_candidate &) {
-        return w->meets_moving(o.id); // a ghost (a proxy that meets nothing) is not met
+      vec3 lo, hi;
+      r.bounds(lo, hi);
+      if (w && !a.ghosts.empty()) { // a body it was set into is met again once it is out of it
+        std::set<std::uint32_t> still;
+        for (const outside_body &o : w->bodies_in(lo, hi))
+          if (a.ghosts.count(o.id.value))
+            still.insert(o.id.value);
+        a.ghosts = std::move(still);
+      }
+      a.ghost_boxes.erase(std::remove_if(a.ghost_boxes.begin(), a.ghost_boxes.end(),
+                                         [&](const std::pair<vec3, vec3> &g) {
+                                           return !boxes_meet(lo, hi, g.first, g.second);
+                                         }),
+                          a.ghost_boxes.end());
+      // A body that meets no moving bodies (a proxy) is not met, nor one it was set into.
+      c->keep_body = [w, &a](const outside_body &o, mujoco_slot_candidate &) {
+        return !a.ghosts.count(o.id.value) && w->meets_moving(o.id);
+      };
+      c->keep_static = [&a](const static_face &f) {
+        if (a.ghost_boxes.empty())
+          return true;
+        vec3 flo, fhi;
+        face_bounds(f, flo, fhi);
+        for (const auto &g : a.ghost_boxes)
+          if (boxes_meet(flo, fhi, g.first, g.second))
+            return false;
+        return true;
       };
       std::vector<mujoco_slot_candidate> found;
       c->gather(_per, found);
       if (_o.robots_meet && i + 1 < _agents.size()) {
-        vec3 lo, hi;
-        r.bounds(lo, hi);
         const vec3 v = r.base_velocity();
         for (std::size_t j = i + 1; j < _agents.size(); ++j) {
-          const mujoco_robot &rb = _agents[j]->robot->robot();
+          agent &b = *_agents[j];
+          const mujoco_robot &rb = b.robot->robot();
           vec3 blo, bhi;
           rb.bounds(blo, bhi);
+          if (a.ghost_robots.count(&b) || b.ghost_robots.count(&a)) {
+            if (boxes_meet(lo, hi, blo, bhi))
+              continue; // set into each other: apart first
+            a.ghost_robots.erase(&b);
+            b.ghost_robots.erase(&a);
+          }
           const vec3 d = rb.base_velocity() - v;
           const double sweep = std::sqrt(dot3(d, d)) * T + _o.contact.skin;
           if (hi.x + sweep < blo.x || hi.y + sweep < blo.y || hi.z + sweep < blo.z ||
@@ -354,16 +433,17 @@ void legged_plant::step_robots() {
       lr.advance(_per);
     } catch (const cvc::physics_error &) {
       // MuJoCo found the state unusable (a body set deep into it): it stands again where the step
-      // began, and the step's touches are given nothing.
+      // began, the step's touches given nothing, and meets what it is set into once out of it.
       r.clear_slots();
       lr.reset(from.x, from.y, heading);
       a.broke = true;
-      a.on_static = false;
+      a.on_statics.clear();
+      ghost_overlaps(a, true);
       continue;
     }
     if (!c)
       continue;
-    bool on_static = false;
+    std::set<std::uint32_t> on_statics;
     for (mujoco_world_touch t : c->give_back()) {
       if (t.tag >= 0 && t.tag < static_cast<int>(_links.size())) { // another robot's link
         const link_use &u = _links[static_cast<std::size_t>(t.tag)];
@@ -378,14 +458,69 @@ void legged_plant::step_robots() {
         b.touches.push_back(back);
         t.tag = u.agent;
       }
-      on_static = on_static || t.face;
+      if (t.face && t.body.valid()) {
+        on_statics.insert(t.body.value);
+        if (!a.on_statics.count(t.body.value))
+          ++a.statics;
+      }
       a.touches.push_back(t);
     }
-    if (on_static && !a.on_static)
-      ++a.statics;
-    a.on_static = on_static;
+    a.on_statics = std::move(on_statics);
   }
   _links.clear();
+}
+
+void legged_plant::ground_friction(agent &a) {
+  mujoco_robot &m = a.robot->robot();
+  std::vector<double> mu = _o.ground_friction;
+  if (mu.empty() && _o.physics && !_o.terrain_surfaces.empty()) {
+    const world &w = *_o.physics;
+    const std::size_t count = w.material_count();
+    if (count != _material_count) {
+      _material_names.clear();
+      for (std::size_t k = 0; k < count; ++k)
+        _material_names.emplace(w.get_material(static_cast<material_id>(k)).name,
+                                static_cast<material_id>(k));
+      _material_count = count;
+    }
+    mu.assign(_o.terrain_surfaces.size(), std::numeric_limits<double>::quiet_NaN());
+    for (std::size_t s = 0; s < _o.terrain_surfaces.size(); ++s) {
+      if (_o.terrain_surfaces[s].empty())
+        continue;
+      const auto it = _material_names.find(_o.terrain_surfaces[s]);
+      if (it != _material_names.end() && it->second != 0) // the default material: the model's
+        mu[s] = w.get_material(it->second).friction;
+    }
+  }
+  if (!same_table(mu, m.ground_friction()))
+    m.set_ground_friction(mu);
+}
+
+void legged_plant::ghost_overlaps(agent &a, bool statics) {
+  a.ghosts.clear();
+  a.ghost_boxes.clear();
+  a.ghost_robots.clear();
+  for (const std::unique_ptr<agent> &b : _agents)
+    b->ghost_robots.erase(&a);
+  const mujoco_robot &m = a.robot->robot();
+  if (m.contact_slots() <= 0)
+    return;
+  vec3 lo, hi;
+  m.bounds(lo, hi);
+  if (_o.physics) {
+    if (statics) // the walls where it stands (a failed step's), until it is out of them
+      a.ghost_boxes.emplace_back(lo, hi);
+    for (const outside_body &o : _o.physics->bodies_in(lo, hi))
+      a.ghosts.insert(o.id.value);
+  }
+  for (const std::unique_ptr<agent> &b : _agents) {
+    if (b.get() == &a)
+      continue;
+    vec3 blo, bhi;
+    b->robot->robot().bounds(blo, bhi);
+    if (boxes_meet(lo, hi, blo, bhi))
+      a.ghost_robots.insert(b.get());
+  }
 }
 
 void legged_plant::end_tick() {
@@ -406,6 +541,8 @@ void legged_plant::end_tick() {
       if (!a.broke) {
         const vec3 p = r.base_position();
         r.reset(p.x, p.y, h);
+        a.on_statics.clear();
+        ghost_overlaps(a, false);
       }
       a.cmd = {};
       a.fallen_for = 0.0;

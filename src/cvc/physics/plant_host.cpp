@@ -395,6 +395,14 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
     }
     o.physics = _borrowed ? _borrowed : w.get();
     o.step_world = !_borrowed;
+    // The terrain's cells take the friction of their surfaces' materials in the world
+    // (add_world_geometry names a material for each surface it uses).
+    if (o.physics && o.ground_friction.empty() && o.terrain_surfaces.empty() && _geometry &&
+        _geometry->terrain() && o.robot.terrain == _geometry->terrain()) {
+      const cvc::world::surface_registry &s = _geometry->surfaces();
+      for (std::size_t k = 0; k < s.size(); ++k)
+        o.terrain_surfaces.push_back(s[static_cast<std::uint16_t>(k)].name);
+    }
     auto l = std::make_unique<legged_plant>(std::move(o)); // its robots are built at attach
     drop(sim);
     _world = std::move(w);

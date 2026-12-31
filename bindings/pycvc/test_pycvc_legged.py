@@ -183,7 +183,7 @@ if "jolt" in pycvc.physics_backends() and pycvc.physics_backend_info("jolt")["av
         np.ones((1, 3), np.float32), 81, 81, -40.0, -40.0, 40.0, 40.0, 0.0, 0.0, S,
         60.0, 240, 6.283185307179586, 0.15, 0.35, 0.06, 0.4, 0.165, 0.6, 0.12, 0.12, 0.8, 6, 1,
         0.2, 4, 1, 2.2, -1.4, 8.0, 1, 0.5, 0.15, 4.0)
-    walled = pycvc.legged_plant(model, world=w)
+    walled = pycvc.legged_plant(model, world=w, ground_friction=[0.9])
     pycvc.nav_sim_world_set_plant(sim, walled)
     began = 0
     for _ in range(100):
@@ -193,6 +193,8 @@ if "jolt" in pycvc.physics_backends() and pycvc.physics_backend_info("jolt")["av
     check(began > 0 and x < -1.6, f"the wall stops the Go2 ({x:.2f} m, {began} touches begun)")
     touched = walled.touches(0)
     check(all(t["static"] and t["robot"] is None for t in touched), "touches name the wall")
+    check(walled.ground_friction(0) == [0.9], "the ground's friction, as given")
+    expect_raises(lambda: pycvc.legged_plant(model, terrain_surfaces="ice"), "a string for names")
     print(f"  a Go2 at a wall: its base at x {x:.2f}, the face at -1.50")
     pycvc.nav_sim_world_set_plant(sim, None)
 
