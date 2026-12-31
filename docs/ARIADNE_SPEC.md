@@ -375,6 +375,9 @@ field names with `bind:` is resolved in the slot's scope.
   - With `own` on, such an entry is held, its `status` `starting`, until its process has started
     and answered. Nothing of its document runs before then, its `init:` included. Past `max`, the
     entry is refused, naming the limit.
+  - An entry that opens after one asked for later opens its windows behind that one's, without
+    the focus, so the order they stack in does not depend on which process answered first. A
+    modal window, and one raised by `tree.<id>.raise`, still comes to the front.
   - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
@@ -384,11 +387,12 @@ field names with `bind:` is resolved in the slot's scope.
     which the reader runs for them, checked against the entry's sandbox and its grants as they
     are at the call. Its writes reach the reader's state only under the entry's own subtree, never
     a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
-    keys), and only within its memory cap. Two kinds of those keys take a value from it, as they
+    keys), and only within its memory cap. Three kinds of those keys take a value from it, as they
     take one from a document in the reader's process: the `open` of one of its document's own
-    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`), and,
-    while its world runs, the world's inputs, the keys the world reads and does not write (a
-    vehicle's spawn request, say).
+    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`); the
+    budget it asks for its own actions (`ariadne.limits.<cap>`, §7.5, which its outer document
+    holds to a most); and, while its world runs, the world's inputs, the keys the world reads and
+    does not write (a vehicle's spawn request, say).
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
@@ -666,7 +670,8 @@ The focus moves as in a click-to-focus window manager:
    granted without the user (the `override` is `always`, or the user allowed an earlier request in
    the run) puts the application in front. It takes the focus as well only if it has the focus
    already, the user's own input to it came within the last second, the user has given no input
-   to anything since it opened, or the main view had the focus with nothing in front. Otherwise
+   (a key, a press or a gamepad's button) to anything since it opened, or the main view had the
+   focus with nothing in front. Otherwise
    the focus stays where it was, and the application asks for attention: the reader writes
    `ariadne.apps.<key>.attention` as `1` (`<key>` is the application's key in the reader's
    application mirror, guide §5.25) and marks its menu, until it gets the focus, leaves the front
@@ -1143,6 +1148,18 @@ the token it warns and is ignored.
   (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
   `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
   When the host says its window lost the focus, every key is let go (§6.1, rule 6).
+- `ariadne.input.pads.<slot>` holds what the gamepad the host has in that slot (0 to 3) reads now:
+  a JSON object of its inputs that are not zero, to a thousandth (`{"A":1,"LeftX":-0.5}`, `{}` for
+  none). A button is 1: `A`, `B`, `X` and `Y` (by position, as an Xbox controller has them), `LB`,
+  `RB`, `Back`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`, `DPadDown`, `DPadLeft`,
+  `DPadRight`. A trigger is 0 to 1: `LT`, `RT`. A stick's axis is -1 to 1, left and up below zero:
+  `LeftX`, `LeftY`, `RightX`, `RightY`. They are as the gamepad reports them: no dead zone is
+  applied, so a stick at rest may read a few hundredths. `ariadne.input.pad` is slot 0's. Each is
+  written when it changes, whether or not there is an `on_key:`, only in the one scope that has the
+  focus (§6.1): the document's while no application has it and no application's modal prompt shows,
+  or a ticking mount's while it gets `ariadne.input.keys`. It is written `{}` once as that stops,
+  as it is when the host says its window lost the focus. A scope no gamepad was held in has
+  neither leaf. arigl reads the first gamepad plugged in, as slot 0; a terminal has none.
 
 **Guide:** §2.3, §6.3.
 
@@ -1354,13 +1371,13 @@ change what the window shows (§11.7, *Applications*, `app-set-main-window`). Th
 (`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
 right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
 capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
-of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
-`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
-`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
-main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
-(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
-counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
-**Guide:** §5.31.
+of it, and neither does a terminal that draws without colour (`--graphics mono`, or `NO_COLOR` with
+graphics on auto), though it holds `ui.color`. What its capabilities allow is mirrored to
+`ariadne.main_window.shows` (`scene`, `image`, `video`, `color`, `gradient`, `canvas` or `none`;
+`front` while an application is in the main view; empty without the block), and how its picture
+loads to `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty with no picture) and
+`.error`. Only the outermost document's counts: a fragment's warns and is ignored, but for a mounted
+application's `show: canvas` (below). **Guide:** §5.31.
 
 `show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
 `bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps
@@ -1375,9 +1392,10 @@ none of its handlers. The block's literal `canvas:` gives the leaves' defaults (
 `pick:`, `pointer:`, `on:`, `tooltip:` and pointer handlers (`on_click:`, `on_hover:`,
 `on_hover_end:`, `on_drag_start:`, `on_drag:`, `on_drag_end:`). They run in the document's scope
 with a canvas's `event`, for the pointer over no window: a press a window takes never reaches them,
-and the document's `on_pointer:` still gets what they get. The main view's context menu, opened over
-the canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`.
-Its pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
+and the document's `on_pointer:` still gets what they get. Its `tooltip:`, which may be a map
+(§10.2), shows at the pointer while it rests there. The main view's context menu, opened over the
+canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`. Its
+pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
 
 A mounted application's own `main_window:` is read when it says `show: canvas`: it is what the main
 view shows while that application is in front (`front:`), in place of its scene where it has one.
@@ -1447,7 +1465,9 @@ before anything is fetched. A theme that is refused reads as `default`.
   what the theme changes over it. Only a built-in theme may say `native: true`; any other's warns
   and is ignored. A theme built on a native theme is native.
 - **`imgui:`** has one key, `colors:`: a map from an `ImGuiCol_` name, without its prefix, to a
-  colour, which wins over the roles' mapping. The names are not checked.
+  colour, which wins over the roles' mapping. The names are not checked. `PlotLines` and
+  `PlotLinesHovered` are a `plot:`'s line and its point under the pointer; a `chart:`'s series are
+  `c0` to `c7` whatever they say.
 - **Warnings and errors.** A theme is also refused when it does not parse as YAML, is not a map,
   has a top-level key besides `meta:`, `theme:`, `dsl:` and `x-` keys, has a `dsl:` other than
   `sexp` or `clew`, lacks `theme:`, has a `theme:` or `variants:` that is not a map, or has a
@@ -1653,7 +1673,18 @@ connection its principal may share, and left as it closes; a `load:` module's is
 reader warns.
 
 - **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
-  none and leave it to the host.
+  none and leave it to the host. It is `grpc://host:port`, `grpcs://host:port`,
+  `ws://host[:port][/path]` or `wss://host[:port][/path]`; a browser page dials only the last two.
+- **TLS.** For `grpcs://` and `wss://` the relay's certificate must chain to `ca`'s certificates
+  when the block or the host (`--relay-ca FILE`) gives them, and to default roots when neither
+  does: gRPC's for `grpcs://`, and for `wss://` the system's, which the host's `https://` requests
+  use (a browser page's own). It must name the URL's host or address. A certificate that does not
+  is a relay that could not be reached, with the reason after the URL, as in `could not reach
+  wss://relay.example/relay-ws: the relay's certificate failed verification: ...`. A `ca` (or
+  `--relay-ca`) that can't be read or is empty is an error. A host that cannot verify against
+  the given CA alone fails the dial the same way, and never verifies against default roots in
+  its place. A host that cannot dial `wss://` at all refuses such a URL as malformed, and its
+  capability `relay.wss` (§11.9) does not hold.
 - **The join** is made at the load, before `init:` runs, except when it waits for a credential's
   token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
   are begun at the load and made from the frames.
@@ -3135,6 +3166,63 @@ cuts a word too long for a line. A tooltip that already fits is drawn as it alwa
   keeps a tooltip that fits its status line there, and puts a longer one on the rows just above
   the line.
 
+`tooltip:` may also be a map. Its `text:` is what the scalar is: text, or an expression. Its other
+keys set how the tooltip looks:
+
+```yaml
+tooltip:
+  text: Drag to move the slice
+  max_width: 360          # px, or "N%" of the screen: the text wraps no wider
+  font: {size: 15}
+  color: "#e0e0e0"
+  background: "#202428"
+  padding: [10, 6]
+  image: slice_preview    # a published image, or a URI
+```
+
+- **Size.** `width:` and `height:` make the tooltip that wide or that tall. `max_width:` and
+  `max_height:` keep it no wider or taller. Each is px at UI size 100%, or `"N%"` of the screen's
+  width or height. A tooltip is never larger than the screen, as above: a size past the screen is
+  the screen's. With both `width:` and `max_width:`, the smaller wins, and the same for the
+  heights. Content taller than the tooltip is cut at its foot.
+- **Font.** `font:` is a map of `family:`, `size:` (px, 6 to 96) and `weight:` (100 to 900).
+  ImGui draws `size:` now. `family:` and `weight:` draw once the backends load fonts at run time
+  (themes, TH7); until then they draw in the UI's font, without a warning. A terminal draws in its
+  own font.
+- **Colours.** `color:` is the text's colour, `background:` the fill, and `border:` the border's
+  colour, or `none` for no border. Each takes the forms of §10.2 `color:`, including a key's or an
+  expression's value, read each frame.
+- **Padding.** `padding:` is the px between the border and the content: one number, or `[x, y]`,
+  each 0 to 64.
+- **Picture.** `image:` is a picture drawn above the text. It is a URI, loaded as an `image:`'s
+  is, or the name of a published image. As a map it takes `src:`, `bind:` (a key or an expression
+  naming one), `auth:` and `status:`, as `background:` does. The picture is scaled down to fit the
+  tooltip's width and the height the text leaves, keeps its shape, and is never enlarged. A picture
+  by URI loads only while its tooltip shows. It is fetched for a box as wide as the tooltip's
+  `width:` or `max_width:` in px, or 512 px with neither. Until it has loaded, and when it failed,
+  the tooltip has no picture.
+- **Defaults.** A key left out takes the theme's look. The fill is the `raised` role, the text
+  `text`, the border `border`, the padding the `window_padding` metric, and the font `ui`
+  (docs/roadmap/ARIADNE_THEMES.md). So a theme styles every tooltip, and a document's map
+  overrides one.
+- **On a terminal**, a size is cells at the nominal 8 by 16 px a cell (§10.5), and padding is
+  whole cells, rounded. `color:` and `background:` replace the inverse video; with neither, the
+  tooltip stays inverse. A `border:` that is a colour draws a frame. The picture is drawn in half
+  blocks above the text, on at most half the tooltip's rows, or all of them with no text. tvision
+  draws a tooltip with options on the rows above its status line, never in the line.
+- A key the reader does not know warns. A size, colour, font or padding it cannot read warns, and
+  that key is left out. A map with neither `text:` nor `image:` is no tooltip.
+- A heatmap's and a canvas's tooltip take the map too, and their tokens fill its `text:`.
+
+Joe settled the options' design on 2026-12-26 ("Take all recommended"):
+- the map form of `tooltip:`;
+- styling through a theme's existing roles, metrics and fonts;
+- no default width narrower than the screen;
+- `font:` accepted whole now;
+- a picture that is never enlarged;
+- half blocks on a terminal;
+- colours in `color:`'s forms, with role names coming for every colour at once (TH6).
+
 #### `autofocus:`
 
 A flag. The widget, or the first widget inside it that can take keyboard focus, takes it when it
@@ -3515,8 +3603,9 @@ first. An item that is not a finite number is skipped.
 - `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
   in px, 60 by default; one not above 0 warns and is 60.
 - A missing `bind:` warns.
-- Without a graph of its own, the backend shows a text sparkline of the last 32 numbers, the newest
-  and the range.
+- The core draws it on the canvas's primitives (Backend::canvas), the line's width less its label;
+  the value nearest the pointer is read out. A backend that draws no picture shows a text
+  sparkline of the last 32 numbers, the newest and the range.
 
 **Guide:** §4.
 
@@ -3550,9 +3639,11 @@ and a play-head.
 - A chart with neither `bind:` nor `series:` warns, and draws nothing. A `series:` entry with no
   bind warns and is skipped. A series whose x and y, or whose band, differ in length, a style
   word not known, and a marker kind not known each warn once.
-- Without a chart of its own, the backend shows a heading with the x range (the time range, with
-  `x_time:`), a 32-column sparkline per series on the shared axes with its newest value and range,
-  then a line per marker and for the cursor.
+- The core lays the chart out and draws it on the canvas's primitives (Backend::canvas): the
+  legend on top a canvas of its own above the chart's, the line's width. A backend that draws no
+  picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
+  per series on the shared axes with its newest value and range, then a line per marker and for
+  the cursor.
 
 **Guide:** §4.
 
@@ -3778,8 +3869,10 @@ A transfer-function editor bound to a key holding a `cvc::tf::model` as text
   `show_color:`, `show_opacity:`, `show_isocontours:`, `log_histogram:` and `info:` set the first
   view. `height:` is its height in px.
 - No `bind:` warns, and the widget draws a text saying so. A layer or a preset not known warns.
-- Without an editor of its own, the backend gets one composed of sliders, colour pickers and
-  buttons.
+- The core draws it on canvas primitives (a zoom strip, the canvas, an axis), with its right-click
+  menu, popups and tooltips through the backend's calls; a terminal adds rows of sliders, colour
+  pickers and buttons under its picture. A backend that draws no canvas, or a terminal without
+  colour, gets the whole editor composed of those rows.
 
 **Guide:** §5.4.
 
@@ -4054,8 +4147,12 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 - No `bind:` warns. `on:` without `pick:` warns: it never runs. A ramp stop that is not
   `[value, colour]`, a `cell_size:` not above 0, a `gap:` below 0, a `legend:` not known and a bad
   `mark_color:` each warn, and the default applies.
-- Without a heatmap of its own, the backend shows the label, a line of column labels, then a line
-  per row with each cell's text (else its value), `*` after a marked cell and `.` for no value.
+- The core lays the heatmap out and draws it on the canvas's primitives (Backend::canvas): in px
+  where the backend has pixels, on whole cells in a terminal, where the canvas takes the
+  keyboard's focus with a `pick:` or an `on_click:` (the arrows move a cell, Enter or Space clicks
+  it). A backend that draws no picture shows the label, a line of column labels, then a line per
+  row with each cell's text (else its value), `*` after a marked cell and `.` for no value, then
+  the legend's stops.
 
 **Guide:** §4.
 
@@ -4556,7 +4653,9 @@ column.
 | `"closure"` | a function made by `lambda`, `defun` or `defclass` |
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
-| `"data_object"` | a value a host made: a volume, a mesh, a stream |
+| `"volume"` | a volume a host made or loaded: a `data:` block's, `state-data-get`'s |
+| `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
+| `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
 - Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included. Nil is not
   false: `(= #f nil)` and `(is-null #f)` are false.
@@ -4573,8 +4672,11 @@ column.
 - A string is its text between double quotes, with nothing escaped.
 - Bytes are `b"…"`: printable ASCII as it is, `"` and `\` escaped, every other octet `\xNN`.
 - A symbol is its name. A list is `(a b c)`, a dict `{"k": v, "k2": w}`.
-- A function is `<closure>` or `<native_fn>`, a generator `<generator>`, a host value
-  `<data_object:TYPE>`.
+- A function is `<closure>` or `<native_fn>`, a generator `<generator>`.
+- A volume is `#<volume 64x64x64 float>`: its dimensions and its voxel type. A mesh is
+  `#<mesh 8 points 12 tris>`: its points and each kind of element it has (`lines`, `tris`,
+  `quads`, `tets`, `hexes`). Any other host value is `<data_object:TYPE>`. None of these reads
+  back as the value.
 - Past 64 KiB the text stops, and ends with `…` (U+2026).
 
 **Errors.** A built-in that fails raises an exception (§11.3, *Errors and exceptions*), which a
@@ -6208,9 +6310,11 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
 
-- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots) or
-  `ws://host:port[/path]`; in the browser build, `ws://` or `wss://`. An empty `url`, another
-  scheme, a gRPC URL with a path, or a transport the build lacks is a `ValueError`.
+- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots),
+  `ws://host:port[/path]` or `wss://host[:port][/path]` (TLS, under the system's roots, §8.6
+  `relay:`); in the browser build, `ws://` or `wss://`. An empty `url`, another scheme, a gRPC URL
+  with a path, or a transport the build lacks (`wss://` where `relay.wss` does not hold) is a
+  `ValueError`.
 - The options: `call`, a call token; or `token`, a room token, with `room`, its room (`standup`);
   and `name`, the start of the participant id (`call` on a call's link, else `link`). The
   participant id is `name` with each byte that is not an ASCII letter or digit made `_`, with `n_`
@@ -6638,9 +6742,10 @@ is replaced. `mol.dock-input` sets no preset.
   `TypeError`.
 - `mol.pose-rmsd` of two molecules with different atom counts is a `ValueError`; of two with no
   atoms, 0.
-- The data objects these verbs make print (§11.1) as `<data_object:cvc::volume>` (volumes),
-  `cvc::geometry` (meshes), `cvc::mol::f2d_points`, `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`),
-  `cvc::mol::molecule`, `cvc::mol::dock_input` and `cvc::mol::dock_results`.
+- The volumes and meshes these verbs make print (§11.1) as `#<volume ...>` and `#<mesh ...>`,
+  and their other data objects as `<data_object:TYPE>`: `cvc::mol::f2d_points`,
+  `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`), `cvc::mol::molecule`, `cvc::mol::dock_input` and
+  `cvc::mol::dock_results`.
 
 **Guide:** §5.4, §5.17.
 
@@ -6707,8 +6812,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
-  guide's §5.7 says when each holds.
+  `browser`, `relay`, `relay.wss`, `saved.mounted`, `python`, `python.<module>`, `wasm`,
+  `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

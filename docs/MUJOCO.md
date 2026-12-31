@@ -626,6 +626,191 @@ speed, whose arms, held, only shake (0.008 rad). On the 90 tries of the rough-gr
 crosses 86 (the rough-ground network 85), its arms swinging 0.125 rad on average, against the hip at
 −0.94.
 
+## The Go2 lab (`cvc::physics::legged_robot`, `legged_plant`)
+
+The C-PHAST lab's plant (Phase 6 of `docs/roadmap/PH-COMPOSE-ROADMAP.md`): the Unitree Go2 from
+the Menagerie under a locomotion controller, with velocity commands, direct joint commands,
+pushes, and state, contact and energy readouts. The controller is a stand-in until trained Go2
+checkpoints come; a converted checkpoint replaces it without other changes (docs/LEGGED_POLICY.md).
+
+Headers: `cvc/physics/legged_robot.h` (the robot), `cvc/physics/go2_gait.h` (the stand-in),
+`cvc/physics/legged_policy.h` (checkpoints), `cvc/physics/legged_plant.h` (nav). Test:
+`physics_legged_test`. Python: `pycvc.legged_robot`, `pycvc.legged_plant`
+(`test_pycvc_legged.py`). Example: `examples/legged/go2_lab.py`.
+
+```cpp
+cvc::physics::legged_robot_options o;
+o.model = menagerie + "/unitree_go2/scene.xml";
+o.terrain = field;                          // or the model's floor
+cvc::physics::legged_robot go2(o);          // the stand-in, standing
+go2.set_command(0.4, 0.0, 0.3);             // forward m/s, left m/s, yaw rate rad/s
+go2.step(50);                               // 50 control periods of 20 ms
+go2.push(go2.base(), {0, 150, 0}, {}, 0.1); // 150 N on the base for 100 ms
+go2.feet();                                 // each foot: down, the ground's force on it
+go2.energy().total();                       // J drawn from the battery
+```
+
+**Inputs.**
+
+- `set_command(vx, vy, wz)`: the controller's velocity command in the heading frame, clipped to
+  its range.
+- `set_joint_targets(q)` / `set_joint_torques(tau)`: the joints directly, in the controller's
+  joint order, past the controller until `use_controller()`. Targets go to MuJoCo's position
+  servos with the controller's gains (or `set_joint_gains`'); torques go to the motors, clamped
+  to their ranges.
+- `push(body, force, torque, duration)` and `push_at(body, force, point, duration)`: external
+  wrenches on any body, for whole MuJoCo steps (at least one), or held until `clear_pushes()`.
+  `push_at`'s point is fixed in the body, and its moment is taken about the body's centre of mass
+  at every step.
+
+**Outputs.** The base: pose, velocities (world and heading frame), height over the ground under
+it, `up_z`. The joints: angles, speeds, the torques the last step applied, the last commands. The
+feet: down, the ground's force on each (summed over its contacts with the ground), its centre.
+`body_contacts()`: the ground touching anything but a foot. `trunk_contacts()`: those on the trunk,
+the base or a body hung from it directly (the Go2's hips). `fallen()`: the base under 0.12 m,
+tilted past 60°, or the trunk on the ground. A thigh or shin brushing the ground while the Go2
+catches itself is a stumble, not a fall. Energy (below). `save()` / `restore()` / `digest()` replay
+a run to the bit, pushes and controller included (`Go2Lab.SnapshotsReplay`).
+
+### The stand-in controller (`go2_gait_controller`)
+
+A hand-written trot, not a trained policy. It runs at 50 Hz, like the policies it stands in for,
+over 10 MuJoCo steps of 2 ms, and its servos hold kp 100, kd 3 (N m/rad, N m s/rad).
+
+- **Stand.** The feet under the hips at 0.27 m (the base settles at 0.259 m), placed with
+  the leg's inverse kinematics (`go2_leg_ik`, which matches MuJoCo's model to 1e-16 m), plus
+  gravity feed-forward: each stance foot's share of m g through the leg's Jacobian, as a target
+  offset of J^T f / kp.
+- **Trot.** Diagonal pairs (FL with RR, FR with RL), 0.36 s period, 7 cm swing height. A landing
+  point from Raibert's rule (half the stance's travel at the measured velocity, plus 0.17 s times
+  the velocity error), held within 15 cm of the stand place. Stance feet sweep back at the
+  commanded velocity. An integral term on the low-passed velocity error corrects the speed, and
+  the command ramps at 1 m/s² (2 rad/s² in yaw).
+- **When to step.** It stands still at a zero command. It starts trotting when commanded, or when
+  a push moves the base faster than 0.4 m/s (or turns it faster than 1 rad/s), so it catches
+  itself by stepping. It goes back to standing once it has been calm (within 0.15 m/s and
+  0.3 rad/s of the command) for 0.3 s, with every foot within 4 cm of its stand place.
+- **Range.** vx −0.4 to 0.5 m/s, vy ±0.3 m/s, yaw rate ±1.2 rad/s.
+- **The joints.** The Menagerie gives every Go2 joint 2 N m s/rad of viscous damping. Unitree's
+  URDF gives none, and it lists the hips and thighs at up to 30.1 rad/s (the knees 15.7), where
+  2 N m s/rad would hold a hip near 12 rad/s at full torque. legged_gym and IsaacLab train their
+  Go2s with none. So the stand-in sets it to 0 (`go2_gait_options::joint_damping`; NaN keeps the
+  model's) and keeps the Menagerie's armature (0.01 kg m²) and dry friction (0.2 N m). With the
+  Menagerie's damping, the trot asked for 0.5 m/s made 0.34 m/s, and its motors drew 324 W
+  (in the Python prototype, 190 W of the joints' 225 W went into the damping).
+
+It was tuned in a Python prototype on the same MuJoCo and model, and ported line for line. Tracking
+(`Go2Lab.TracksVelocity`, the mean over 2 s after 3.5 s of ramp and settling):
+
+| Command (forward m/s, left m/s, yaw rad/s) | Mean (forward, left, yaw) | Lowest up_z |
+|---|---|---|
+| (0.4, 0, 0) | (0.399, 0.005, −0.001) | 1.000 |
+| (−0.3, 0, 0) | (−0.299, 0.004, −0.004) | 1.000 |
+| (0, 0, 1.0) | (−0.000, 0.004, 0.997) | 1.000 |
+| (0.3, 0, 0.5) | (0.299, 0.005, 0.497) | 1.000 |
+| (0, 0.2, 0) | (−0.000, 0.204, −0.003) | 1.000 |
+
+### Push recovery
+
+`Go2Lab.RecoversFromPushes`: the Go2 stands 1 s and is pushed on its base for T ms. It has
+recovered when, after 3 s, it has not fallen and stands upright (up_z > 0.9) at its height
+(base > 0.2 m). It steps to catch itself. A thigh or shin touching down on the way is a stumble,
+not a fall (`fallen()` counts only the trunk).
+
+| Push on the base | Recovered | Lowest up_z | Drift |
+|---|---|---|---|
+| 150 N left, 100 ms | yes | 0.951 | 0.08 m |
+| 150 N right, 100 ms | yes | 0.926 | 0.05 m |
+| 175 N forward, 100 ms | yes | 0.962 | 0.05 m |
+| 250 N backward, 100 ms | yes, stumbling: a thigh or shin touched down | 0.887 | 0.09 m |
+| 60 N left, 500 ms | yes | 0.888 | 0.09 m |
+| 600 N left, 100 ms | no: it falls | | |
+
+The largest push it recovers from (`CVC_LEGGED_MEASURE=1 physics_legged_test
+--gtest_filter=Go2Lab.MeasurePushLimits`, or `examples/legged/go2_lab.py table`; 25 N steps):
+
+Stepping (the stand-in as it is), newtons:
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 450 | 225 | 125 | 75 |
+| Forward | 750 | 200 | 100 | 75 |
+| Backward | 750 | 400 | 200 | 100 |
+
+Standing only (`go2_gait_options::stepping = false`):
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 300 | 150 | 75 | 50 |
+| Forward | 425 | 225 | 125 | 75 |
+| Backward | ≥ 800 | 475 | 250 | 125 |
+
+Each cell is the last push before the first one that fails, counting up from 25 N in 25 N steps
+(to 800 N). Past it a push is not sure to fell the robot: forward for 100 ms, 225 and 275 N fell
+it while 250 N and 300–400 N did not, because whether the catch step lands depends on where the
+feet are in the trot when the push wakes it. Stepping widens the margins sideways (225 N against
+150 N for 100 ms) and for short shoves. Backward, and forward for 100 ms or longer, standing
+braced does as well or better: the stand-in's catch step is a crude one, and a trained policy
+should beat both rows.
+
+### Energy: what the Go2 draws (`legged_power_model`)
+
+Booked each MuJoCo step as the G1's are (above): the joints' positive mechanical power (no
+regeneration), the windings' copper loss b τ², and an idle draw. `energy()` holds the books since
+the start (or the last `reset`), `power()` the last step's draw, `distance()` the base's horizontal
+path, and `cost_of_transport()` the energy over m g distance.
+
+`go2_power_model()`:
+
+| Part | Value | Where from |
+|---|---|---|
+| Copper, hips and thighs | 0.117 W/(N m)² | The Go2's joint motor as torn down and measured by Simplexity (phase resistance 0.44 Ω line to line, delta, so 0.22 Ω per star phase; back-EMF 0.22 V s/rad line to line, taken as RMS, so Kt = 1.5 × 0.22 × √(2/3) = 0.269 N m/A at the rotor), behind its 6.22:1 planetary gear (1 + 47/9): b = (3/2) R / Kt² / G² at the joint |
+| Copper, knees | 0.032 W/(N m)² | The same motor behind the knee's further 1.92:1 linkage (the Menagerie's knee range, 45.43 N m against 23.7) |
+| Idle | 122 W | Fitted, not measured: Unitree gives "about 1-2 h" on the Go2's standard battery (8000 mAh at 29.6 V, 236.8 Wh). The idle is what makes an hour split between standing and trotting at 0.5 m/s under the stand-in last 1.5 h. A real Go2's motors may draw more under its own controller, which would leave less for the idle |
+
+What it draws (`Go2Lab.Energy`; the model's mass is 15.2 kg):
+
+| | Draw | Motors (mechanical + copper) | Idle | Cost of transport |
+|---|---|---|---|---|
+| Standing | 129.2 W | 7.2 W, holding its weight | 122 W | |
+| Trotting at 0.5 m/s (2.55 m in 5 s) | 185.8 W | 63.8 W (41.9 + 21.9) | 122 W | 2.44 (0.84 for the motors alone) |
+
+An hour half standing, half trotting draws 157.5 Wh: the 236.8 Wh battery lasts 1.50 h
+(`Go2Lab.Energy` holds the fit to 1.5 ± 0.1 h).
+
+### Nav on Go2s (`legged_plant`, `plant_host` "legged:go2")
+
+`plant_host::use(sim, "legged:go2")` (or "legged", or the state tree's `nav_plant.vehicle`) puts a
+`sim_world`'s agents on Go2s: `plant_kind::legged`, "legged" in the binding's `plant` and
+`nav_sim_world_plant_kind`. nav's bicycle command becomes the controller's: the speed is the last
+command plus accel × dt, clamped to the controller's range, and the yaw rate is that speed times
+tan(steer) over a 0.387 m wheelbase (the hips, front to rear). The drive plans with the robot's
+envelope: 1 m/s² either way, its top speed, 0.5 m/s² sideways, a 0.6 rad lock, and its outline
+(0.31 m wide, 0.35 m ahead and behind). nav reads the base's centre back.
+
+- **Each robot is its own MuJoCo model.** It stands on the geometry's first height field (which
+  must be in metres) or a flat ground at `ground_z`, and touches nothing else: not the buildings,
+  not the other robots.
+- **A fallen robot gets up.** After `right_after` seconds fallen (2 s), it is stood up where it
+  lies, its heading kept (`righted(i)` counts these).
+- **What it reports.** `energy_step(i)` is what the robot drew over the tick. `sample(i)` gives its
+  attitude, roll rate, its four feet as wheels (down: in contact), and the feet's lateral load
+  transfer.
+- **The model.** `plant_host_options::legged.robot.model`, else `unitree_go2/scene.xml` under
+  `CVC_MUJOCO_MENAGERIE`. Without MuJoCo in the build, "legged" falls back to the bicycle.
+
+`LeggedPlant.DrivesNavAgents`: an agent sent from 3 m west of the centre to 6 m east walks
+2.73 m east in 6 s (100 nav ticks of 60 ms, 30 MuJoCo steps each), drawing 1106 J, and nav's
+snapshot puts it where the robot's base is.
+
+### Timing
+
+On one core of an Intel Core Ultra 9 185H (MSVC 19.44, Release), trotting at 0.5 m/s: 788 µs a
+control period (10 MuJoCo steps of 2 ms, the stand-in, the energy books), 25× real time
+(`CVC_LEGGED_MEASURE=1`, `Go2Lab.MeasurePushLimits`). The push table above took 55 s.
+`examples/legged/go2_lab.py walk` runs at 30× real time from Python; under a converted
+five-layer MLP policy, 22×.
+
 ## Python (`pycvc.mujoco_robot`)
 
 `bindings/pycvc/pycvc_mujoco.i` puts the robot in every pycvc. Without `CVC_WITH_MUJOCO`,
@@ -677,16 +862,58 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   The result has the settled and final height, tilt and speed, the worst tilt and the largest
   displacement, fell or recovered, and the energy books.
 
+
+### `cvc mujoco walk`: the G1's pose stream, for another engine
+
+```bash
+# serve it, as a relay would, to a viewer whose Hello is "unreal" (Ctrl-C ends it)
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --listen 127.0.0.1:7465 --loop
+# or record it, with MuJoCo's own pose of every body to check a reader against
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --record g1_tour.cvcpose \
+    --bodies g1_tour_bodies.csv --bodies-every 4
+```
+
+`walk` runs `g1_walker` on a script of velocity commands. It drives the walker as a room drives a
+humanoid@1 avatar (`avatar_world::drive_humanoid`): each holon tick advances MuJoCo by the steps
+that tick reaches, and a fall stands the G1 up again where it fell. Its pose goes out as a relay
+sends a viewer's. The stream is a `pose_stream_encoder`'s snapshots every `--send-every` ticks
+(default 2, so 60 a second at the default `--rate` of 120). Each snapshot carries the avatar's
+feet (`walker_feet`) as its pose and the humanoid@1 joint block about 30 times a second. A
+keyframe comes every 2 s, and the stream restarts whenever a viewer connects or leaves.
+
+- `--script` takes either `tour`, the built-in 28 s script, or a file of lines `t vx vy wz`. Each
+  line's command holds until the next line's time, and the last line's `t` ends the script. The
+  tour stands, walks at 0.5 m/s, walks while turning, runs at 1 m/s, turns the other way, steps
+  aside, then stops. `--seconds` cuts the run short, and `--loop` repeats the script.
+- `--listen HOST:PORT` serves the stream on a WebSocket (`state_transport_ws`, so it needs
+  `CVC_ENABLE_WS`), paced to the wall clock. It writes only to connections whose Hello carries
+  the node id `--viewer` (default `unreal`). Each binary message is one transport `Frame`
+  (`proto/state_transport.proto`) with its `pose_snapshot` set, exactly as a relay's WebSocket
+  sends it.
+- `--record FILE` writes a `.cvcpose` recording. Its layout:
+  1. `CVCPOSE1`;
+  2. a little-endian uint32 giving the length of a JSON header, then the header itself, e.g.
+     `{"format":"cvcpose","version":1,"tick_hz":120,"pid":"g1","skeleton":"g1",...}`;
+  3. the frames, each a little-endian uint32 length followed by one `Frame` holding a pose
+     snapshot (`encode_pose_snapshot_frame`, `pose_snapshot.h`), in the order sent.
+
+  Read it with `pose_stream_decoder`, after `decode_pose_snapshot_frame` on each frame.
+- `--bodies FILE` writes a CSV with columns `tick,body,x,y,z,qw,qx,qy,qz`. Each row is MuJoCo's
+  world pose of one of the G1's 30 bodies (`g1_body_name`), taken at a tick whose snapshot
+  carries a joint block (or at every Nth such tick, with `--bodies-every N`). The block's
+  kinematics (`g1_body_poses`), run on the stream's feet plus the block's pelvis, give the same
+  poses to within the stream's quantization: 1 mm, 1/32767, and 2^-16 of each joint's range. A
+  reader in another engine checks its decoder and skeleton against these rows.
+
+The command prints `{"ticks", "tick_hz", "snapshots", "joint_blocks", "falls", "walked_m"}`.
+CVC-DBG/unreal_simulator's `CvcPose` module reads this stream: live, from `--listen`, or from a
+recording. Its G1 pawn poses the Menagerie's meshes from it.
+
 ## Not here yet
 
-- **A `legged` plant kind (`legged:go2` in `plant_host`).** Left for later. A `nav` plant takes
-  `command(steer, accel)` for a bicycle, and turning that into leg motion needs a locomotion
-  policy, which libcvc does not have yet. Without one, a `legged:go2` agent would stand still
-  while nav plans as if it were driving, and the drift that `sim_world` measures would be all
-  error. It fits once there is a policy that maps (vx, yaw rate) to joint targets: trained Go2
-  checkpoints from the C-PHAST authors, or one trained on MuJoCo. Then `plant_kind::legged`
-  follows the dynamic plants' pattern. The G1 has such a policy now (Walking, above); the Go2
-  does not.
+- **Trained Go2 policies.** The Go2 lab runs a hand-written stand-in (The Go2 lab, above). A trained
+  checkpoint drops in through docs/LEGGED_POLICY.md's format. None has been run yet: the fixtures
+  that test the converter are random networks.
 - **Coupling to the Jolt world, for the Go2.** The G1 avatar is coupled both ways through its
   proxy (Walking, above: "As an avatar"). The Go2 is not coupled to a Jolt world yet.
 - **The gym itself.** The binding gives a gym's `reset` / `step` and readouts. A scenario

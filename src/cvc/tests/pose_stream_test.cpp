@@ -13,6 +13,7 @@
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/core/app.h>
 #include <cvc/physics/g1_walker.h>
+#include <cvc/state/pose_snapshot.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_transport.h>
 #include <gtest/gtest.h>
@@ -1159,4 +1160,47 @@ TEST(PoseStream, TheRelaySendsAG1sJointsToItsViewers) {
   EXPECT_GE(blocks, 2 * 58);
   EXPECT_LE(blocks, 2 * 62);
   EXPECT_GT(with_n, 0);
+}
+
+// A snapshot as one transport Frame's bytes (pose_snapshot.h encode_pose_snapshot_frame): what a
+// relay's WebSocket message carries and `cvc mujoco walk --record` writes, for readers that are
+// not libcvc transports (CVC-DBG/unreal_simulator's CvcPose decodes these bytes itself).
+TEST(PoseStream, ASnapshotIsOneTransportFrame) {
+  pose_stream_encoder enc;
+  enc.set_joints_interval(4);
+  cvc::pose_snapshot s = enc.encode(10,
+                                    {g1_subject(walking(1.25, -0.5, 0.3, -0.1, 0.7), 0.3),
+                                     subject("b", walking(-2000.0, 3.0, 0.0, 0.0, -2.0))},
+                                    120);
+  s.gone = {7, 300, 70000};
+  const std::string bytes = cvc::encode_pose_snapshot_frame(s);
+  if (bytes.empty())
+    GTEST_SKIP() << "a build without the transports' protobuf";
+  cvc::pose_snapshot back;
+  ASSERT_TRUE(cvc::decode_pose_snapshot_frame(bytes.data(), bytes.size(), back));
+  EXPECT_EQ(back.server_tick, s.server_tick);
+  EXPECT_EQ(back.seq, s.seq);
+  EXPECT_EQ(back.base_seq, s.base_seq);
+  EXPECT_EQ(back.carries, s.carries);
+  EXPECT_EQ(back.gone, s.gone);
+  ASSERT_EQ(back.entries.size(), s.entries.size());
+  for (std::size_t i = 0; i < s.entries.size(); ++i) {
+    const cvc::pose_entry &a = s.entries[i], &b = back.entries[i];
+    EXPECT_EQ(b.slot, a.slot);
+    EXPECT_EQ(b.pid, a.pid);
+    EXPECT_EQ(std::vector<std::int32_t>({b.x, b.y, b.z, b.vx, b.vy, b.vz, b.qw, b.qx, b.qy, b.qz,
+                                         b.wx, b.wy, b.wz, b.steer}),
+              std::vector<std::int32_t>({a.x, a.y, a.z, a.vx, a.vy, a.vz, a.qw, a.qx, a.qy, a.qz,
+                                         a.wx, a.wy, a.wz, a.steer}));
+    EXPECT_EQ(b.joints, a.joints);
+  }
+  EXPECT_EQ(back.entries[0].joints, g1_block(0.3));
+  EXPECT_EQ(back.entries[1].x, -2000000) << "a negative millimetre count, zigzagged";
+
+  cvc::pose_snapshot untouched;
+  untouched.seq = 99;
+  EXPECT_FALSE(cvc::decode_pose_snapshot_frame(bytes.data(), 3, untouched)) << "cut short";
+  const std::string not_a_frame = "\xff\xff\xff";
+  EXPECT_FALSE(cvc::decode_pose_snapshot_frame(not_a_frame.data(), not_a_frame.size(), untouched));
+  EXPECT_EQ(untouched.seq, 99u);
 }

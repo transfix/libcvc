@@ -348,6 +348,27 @@ on_tick: |
 without an `on_key:` of its own. It is emptied when the host says its window lost the focus, so a
 key let go elsewhere does not stay held.
 
+`ariadne.input.pad` is the same for the gamepad, where the host reads one (arigl): a JSON object
+of what is pushed now, `{"A":1,"LeftX":-0.5}`, a button 1, a trigger 0 to 1 and a stick -1 to 1,
+left and up below zero. An input that reads zero is not in it, where `(get-attr)` raises a
+`KeyError`, and a document no gamepad was read for has no leaf at all: give each a default. The
+sticks are as the gamepad reports them, with no dead zone, and a stick at rest may read a few
+hundredths, so take a small push as none:
+
+```yaml
+on_tick: |
+  (let ((pad (state-get "ariadne.input.pad")))
+    (let ((x (if (is-null pad)
+                 0.0
+                 (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+      (state-set "ship.x" (+ (float (state-get "ship.x"))
+                             (* 120.0 (float (state-get "ariadne.frame.dt"))
+                                (if (< (math.abs x) 0.15) 0.0 x))))))
+```
+
+It goes to the document while no application has the focus, or to the application that has it (when
+it holds `delegate.keys`), so a stick moves one game at a time.
+
 A `load:`ed module's own `on_tick:` is a tick resident too, one per mount (§6.3): chrooted to the
 mount's sub-prefix, with the mount's functions (§6.6), on the channel
 `<owner>#tick@<sub-prefix>`, and woken with the document's each drain. It starts the first frame
@@ -667,9 +688,11 @@ A `plot:` widget is read-only too: a line graph of the comma-separated numbers a
 path or a computed expression), oldest first, between `lo` and `hi`. Leave them out (or give
 `lo` >= `hi`) and the range is fitted to the numbers. The text at `overlay` is its caption, and
 `height` its height in pixels (default 60). The host keeps the series (the conference's Avatar
-window plots the history `avatar_panel` publishes). ImGui draws a line plot that reads out the
-value under the mouse; a backend with none gets a text sparkline of the last 32 numbers with the
-newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+window plots the history `avatar_panel` publishes). The core draws it on the canvas's primitives,
+so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
+with its label after it, a terminal with colour a picture under its label. The value nearest the
+pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -728,14 +751,18 @@ cursor: Dec 08 14:45 UTC
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
-- **ImGui** draws the axes and their ticks, the bands under the lines, the markers and the cursor,
-  and a legend for two or more series: clicking an entry hides or shows its series (the backend
-  keeps which, per chart). Hovering shows a crosshair and each shown series at its point nearest
-  the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
-  to it.
-- **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
-  no finite value), its newest value and its range, then a line for each marker and the cursor:
+- **Every backend that draws a canvas** draws the chart the core lays out on the canvas's
+  primitives: the axes and their ticks, the bands under the lines, the markers and the cursor, and
+  a legend for two or more series (on top, a line of its own; `legend: right`, a column beside the
+  plot). Clicking an entry hides or shows its series (the Runtime keeps which, per chart). Hovering
+  shows a crosshair and each shown series at its point nearest the pointer, with its band. ImGui
+  and the browser draw it natively; a terminal with colour (FTXUI, tvision, xterm.js) as a
+  picture with its texts as cells, where a click on a legend name and `pick:` work too. The canvas
+  is the widget's item, so `tooltip:` and `on_click:` attach to it.
+- **A terminal without colour** (and any backend that draws no picture) prints a heading with the
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared
+  axes (a space where a column has no finite value), its newest value and its range, then a line
+  for each marker and the cursor:
 
 ```text
 Loss (log y; step 0..4000)
@@ -795,24 +822,28 @@ with `(has? "heatmap")`. The cells come from a subtree at `bind`:
   to one of its ancestors' own values, moves the read lane's write generation for it. Until one
   does, a frame reads nothing but the pick's two keys. A subtree reached through a `link:` hole is
   read every frame, because a write to the link's target is signalled under the target's path.
-  `HeatmapSpec::revision` moves with each read, so a backend can keep what it derives from the
-  cells until then.
-- **ImGui** draws the column labels centred above their columns (cut to a cell's width), the row
-  labels right-aligned at the left, the cells and their text (black or white, whichever reads on
-  the cell), the marks, an outline round the picked cell and a fainter one round the hovered cell,
-  and the legend: the ramp as a bar with its stops' values, under the grid (as wide as it, at
-  least 120 px) or at its right (as tall as it, the high values up). The whole widget is one item,
-  so the tooltip attaches to it.
-- **A terminal** (FTXUI, tvision) draws each cell as columns on the ramp's colour, as wide as the
-  widest text (2 to 8), one column apart when `gap` > 0, and one row tall. A mark ends the cell in
-  `◥` (`*` without block glyphs) in the mark's colour, a cell with no value is a dim `·`, and the
-  picked cell's text is bold and underlined. The legend is a bar of colour under the grid with the
-  stops' values below it (a terminal has no room beside it, so `right` draws there too). The
-  pointer's cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an
-  `on_click:`, the heatmap takes focus (Tab, a click). The arrows move a cursor cell, drawn
-  inverted, which is then the hovered one, and Enter or Space clicks it. Without its colours (the
-  cells and the bar are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap
-  with a ramp from 0 to 20, a marked "ok" cell and a cell with no value is:
+  The drawing the core builds from the cells is kept until the next read, or until the heatmap's
+  look, legend, sizes or picked cell change.
+- **Every backend that draws a canvas** draws the heatmap the core lays out on the canvas's
+  primitives. ImGui and the browser draw it natively: the column labels centred above their
+  columns (cut to a cell's width), the row labels right-aligned at the left, the cells and their
+  text (black or white, whichever reads on the cell), the marks, an outline round the picked cell
+  and a fainter one round the hovered cell, and the legend: the ramp as a bar with its stops'
+  values, under the grid (as wide as it, at least 120 px) or at its right (as tall as it, the high
+  values up). A text on a cell smaller than a line is drawn as tall as the cell. The canvas is
+  the widget's one item, so the tooltip attaches to it.
+- **A terminal with colour** (FTXUI, tvision, xterm.js) draws it as a picture laid out on whole
+  cells, as cells whatever its graphics, its texts as cells. Each cell is columns on the ramp's
+  colour, as wide as the widest text (2 to 8), one column apart when `gap` > 0, and one row tall;
+  a row label past 32 columns is cut. A mark ends the cell in `◥` (`*`
+  without block glyphs) in the mark's colour, a cell with no value is a grey `·`, and the picked
+  cell's text is bold and underlined. The legend is a bar of colour under the grid with the stops'
+  values below it (a terminal has no room beside it, so `right` draws there too). The pointer's
+  cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an `on_click:`,
+  the canvas takes focus (Tab, a click). The arrows move a cursor cell, drawn inverted, which is
+  then the hovered one, and Enter or Space clicks it. Without its colours (the cells and the bar
+  are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap with a ramp from 0 to
+  20, a marked "ok" cell and a cell with no value is:
 
 ```text
 Links
@@ -823,9 +854,10 @@ b      ·
   0      10     20
 ```
 
-- **Any other backend** prints the label, a line of column labels, then a line for each row: its
-  label and each cell's text (else its value), `*` after a marked one and `.` for no value. With a
-  legend, a last line lists the stops (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`).
+- **A terminal without colour** (and any backend that draws no picture) prints the label, a line
+  of column labels, then a line for each row: its label and each cell's text (else its value), `*`
+  after a marked one and `.` for no value. With a legend, a last line lists the stops
+  (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`). It takes no pointer or keys.
 
 A `settings:` widget edits every key under a state subtree, so a panel of settings needs no
 widget per key. Each key's editor comes from its metadata: the comment and properties a binding
@@ -4746,6 +4778,7 @@ entry's warning already says so. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `relay.wss` | the host joins a relay at a `wss://` URL (`--relay`, a `relay:` block's `url:`, `relay-open`), its certificate verified as an `https://` request's: a browser page's own WebSocket, or natively libcurl's TLS (§9.8.3). A fact of the build, so a launcher can read it from `ari host-info --json` and pick `wss://` or another URL before it starts the host |
   | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
@@ -9292,7 +9325,10 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
   it answers, stops the entry (`stopped`, its `error` the reason): it is never opened in the
-  shell's process instead.
+  shell's process instead. The applications' windows stack in the order they were asked for,
+  whichever process answers first, as they do in the shell's process: one that answers after an
+  application asked for later opens behind that one's windows, without the keyboard. Entries that
+  are there together count in the slot's order, that of their ids.
 - **Running.** The application runs only while its process does. If the process crashes or exits,
   the application stops as Quit stops it: its programs, windows, menus and tray icons go and its
   state stays. Its entry is `stopped`, with the reason (`it crashed (signal 11, SIGSEGV)`,
@@ -9310,7 +9346,9 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
   `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
-  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`) and, while its world runs, on one of the
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`), on an action cap it asks for itself
+  (`ariadne.limits.action_max_steps`, `action_max_time` and `action_max_memory`, held to what the
+  shell allows it: §2.2) and, while its world runs, on one of the
   world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
   `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
   delegation, a flag or a comment, a value
@@ -11310,10 +11348,11 @@ server's state, its scene included, is then a document and a stock host:
 
 ```yaml
 relay:
-  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), or ws:// (plain)
+  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), ws:// (plain) or wss:// (TLS)
   room: ops                           # the relay's --room (default standup)
   token: env:OPS_ROOM_TOKEN           # env:NAME, file:PATH, or credential:NAME / oidc:NAME
-  ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
+  ca: certs/ops-ca.pem                # grpcs://, wss://: the CA (default: gRPC's roots for
+                                      # grpcs://, the system's for wss://)
   subscribe: [cyprov]                 # the published namespaces to mirror
   optional: true                      # runs without the relay too (default false)
   entities: true                      # draws the room's vehicles (default false)
@@ -11327,8 +11366,8 @@ relay:
   `(oidc-sign-in ...)` keeps, §10.5; `--relay-credential NAME` on the command line), the token is
   read from the host's credential store at every join.
   - The credential must be bound to the relay's origin by a policy line, and that origin allowed:
-    `https://host:port` for `grpcs://`, `http://host:port` for `grpc://` and `ws://`, as in
-    `credential ops-sso https://ops.example.com:7700`.
+    `https://host:port` for `grpcs://` and `wss://`, `http://host:port` for `grpc://` and
+    `ws://`, as in `credential ops-sso https://ops.example.com:7700`.
   - The join waits until the credential holds a token (a sign-in the document starts), and
     happens from the host's frames. Until then `room-call` answers `unavailable`.
 - **Reconnects.** Once joined, a connection the relay closes (a restart, `host.disconnect`, a
@@ -11454,9 +11493,35 @@ relay:
     `conf.rooms.<room>` in the app's tree.
   - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
     relay): the load warns.
-- **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
-  TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
-  TLS for browsers, and the native client has no `wss://` yet.
+- **TLS for native clients.** A native host reaches a relay over TLS two ways, and checks its
+  certificate the same way on both: against `ca:` / `--relay-ca` alone when it is given, else
+  against default roots, and with the URL's host (or address) named by the certificate.
+  - `grpcs://host:port`: `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over TLS.
+    The default roots are gRPC's.
+  - `wss://host[:port]/path` (transfix/libcvc#2093): the WebSocket listener stays plain, and a
+    reverse proxy in front of it ends TLS, as a site publishes a relay beside its web pages on 443
+    (`wss://example.com/relay-ws`). Browsers and native hosts dial the same URL, the path
+    included. Natively, libcurl makes the TLS connection and verifies it as it does for the host's
+    `https://` requests: the default roots are the system's (on Windows its certificate store), a
+    proxy the environment names (`https_proxy`) is tunnelled through, and ALPN offers `http/1.1`
+    alone, so a site that also speaks HTTP/2 takes the upgrade. The same WebSocket then runs over
+    it as over `ws://`.
+  - A certificate that fails says why, where an unreachable relay is said: `relay: could not reach
+    wss://example.com/relay-ws: the relay's certificate failed verification: SSL certificate
+    problem: unable to get local issuer certificate`, or, for a certificate that names another
+    host, `... SSL: no alternative certificate subject name matches target hostname
+    'example.com'` (libcurl's words). A required block fails the load with it; an optional block runs on, its
+    `relay.status` `unreachable: could not reach wss://...: the relay's certificate failed
+    verification: ...`, and is dialed again as any unreachable relay is.
+  - The CA is the CA alone. A `--relay-ca` or `ca:` file that can't be read or is empty is an
+    error (it would mean the default roots). A libcurl whose TLS can't take a CA from memory
+    (GnuTLS, and others, in some builds) fails the dial rather than fall back to the system's
+    roots: `could not reach wss://...: this build's libcurl (GnuTLS/3.8.3) can't verify against a
+    relay's own CA; dial grpcs://`.
+  - A build without libcurl 7.77 or later, or with a libcurl without TLS, refuses `wss://` before
+    it dials: `relay: wss://...: this build has no TLS for a relay's WebSocket (...)`. The
+    capability `relay.wss` (§5.7) says whether a host dials it, so a document can ask
+    `(has? "relay.wss")` and a launcher can read `ari host-info --json` before it picks a URL.
 - **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
   `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
   to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the

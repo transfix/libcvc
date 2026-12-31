@@ -342,6 +342,7 @@ constexpr ClientWriter kClientWriters[] = {{"state-set", cvc::state_mutation_op:
                                            {"state-put", cvc::state_mutation_op::set_value},
                                            {"state-data-set", cvc::state_mutation_op::set_data},
                                            {"state-incr", cvc::state_mutation_op::set_value},
+                                           {"state-fetch-incr", cvc::state_mutation_op::set_value},
                                            {"state-cas", cvc::state_mutation_op::set_value},
                                            {"state-swap", cvc::state_mutation_op::set_value}};
 // The native the program's forms are wrapped in, which keeps the last one's value; and the one a

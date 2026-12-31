@@ -9,6 +9,9 @@
 #      above the status line on tvision, whose keys still show.
 #   2. Tab again: the next checkbox's short tooltip is one row, where a tooltip always was: the
 #      pane's last row on ftxui, the status line on tvision.
+#   3. Tab a third time: a tooltip with options (`tooltip:` as a map) in its frame, no wider than
+#      its max_width: (40 cells), its frame's foot the pane's last row on ftxui, the row above the
+#      status line on tvision.
 # Exits 77 (skipped) without tmux or without the backend in this ari.
 set -euo pipefail
 ari=$1 doc=$2 backend=$3
@@ -77,3 +80,18 @@ wait_for "A short tip" || fail "Tab did not show the short tooltip"
 wait_for ! "Ends here." || fail "the long tooltip stayed"
 row 30 | grep -qF "A short tip" || fail "the short tooltip is not on the last row"
 echo "ari run --backend $backend: the short tooltip is one row on the last"
+
+# 3. Tab a third time: the tooltip with options, framed and kept to 40 cells.
+keys Tab
+wait_for "Framed starts." || fail "Tab did not show the tooltip with options"
+wait_for "Framed ends." || fail "the tooltip with options is not all shown"
+foot=30
+if [ "$backend" = tvision ]; then
+  row 30 | grep -qF "Alt-X" || fail "the status line's keys are gone"
+  foot=29
+fi
+row $foot | grep -q "^└─*┘" || fail "row $foot is not the frame's foot"
+width=$(row $foot | sed 's/^\(└─*┘\).*/\1/' | wc -m)
+[ "$width" -le 41 ] || fail "the frame is wider than max_width: 320 (40 cells): $((width - 1))"
+screen | grep -F "Framed ends." | grep -q "^│  " || fail "the text is not inside the frame's padding"
+echo "ari run --backend $backend: the tooltip with options is framed, 40 cells at most"

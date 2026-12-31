@@ -351,6 +351,8 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
     open_segment<Coverage>();
     return false;
   }
+  if (detail::step_suffix(_input.substr(start, end - start)))
+    end -= 2; // @a.b++: the path is a.b, and the ++ is read after it (x++)
   _col += end - _pos;
   _pos = end;
   datum =
@@ -393,6 +395,8 @@ template <bool Coverage> bool parser::continue_path(value_t &datum) {
     if (another && (end - 1 == start || _input[end - 2] == '.')) // .a..{i}: an empty segment
       throw parse_error("a path goes on after `.` with a name or a {", _line,
                         _col + (end - 1 - _pos));
+    if (!another && detail::step_suffix(_input.substr(start, end - start)))
+      end -= 2; // @t.{i}.n++: the path ends before the ++, which is read after it
     const std::size_t text_end = another ? end - 1 : end;
     _frames.back().elements.push_back(value_t(std::string(_input.substr(start, text_end - start))));
     if constexpr (Coverage)
@@ -405,7 +409,12 @@ template <bool Coverage> bool parser::continue_path(value_t &datum) {
       return false;
     }
   } else if (_pos < _input.size() && is_symbol_char(peek())) {
-    error("after a path's `}` comes a `.` and the next segment, or the path's end");
+    // @t.{i}++ (x++): the path ends, and the ++ or -- is read after it.
+    const std::string_view rest = _input.substr(_pos);
+    const bool step = (rest.starts_with("++") || rest.starts_with("--")) &&
+                      (rest.size() == 2 || !is_symbol_char(rest[2]));
+    if (!step)
+      error("after a path's `}` comes a `.` and the next segment, or the path's end");
   }
   std::vector<value_t> elements;
   elements.reserve(_frames.back().elements.size() + 1);
@@ -506,8 +515,9 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       default:
         break;
       }
-      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's or a
-      // `~`'s frame is never innermost here: each opens only before a datum's first character.
+      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's, a
+      // `~`'s or a ++'s frame is never innermost here: each opens only before a datum's first
+      // character.
       datum = nil_value();
       if constexpr (Coverage)
         if (_opts.literals)
@@ -526,6 +536,13 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       }
       if (c == '\'') { // 'expr -> (quote expr)
         open_frame<Coverage>(frame::quote);
+        advance();
+        continue;
+      }
+      if ((c == '+' || c == '-') && _pos + 2 < _input.size() && _input[_pos + 1] == c &&
+          detail::step_prefix_start(_input[_pos + 2])) { // ++x -> (++ x), --x -> (-- x)
+        open_frame<Coverage>(c == '+' ? frame::incr : frame::decr);
+        advance();
         advance();
         continue;
       }
@@ -641,9 +658,11 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       }
     }
 
-    // A complete datum closes every quote and state reference waiting on it. A `[` right after
-    // it then indexes it; else each `~` waiting on it closes, and the prefixes before that `~`
-    // in turn. So 'x[0] is (at 'x 0), and ~x[0] is (~ (at x 0)), as in C.
+    // A complete datum closes every quote and state reference waiting on it. A ++ or -- right
+    // after it, with no token character after that, makes it (post++ datum) or (post-- datum),
+    // x++; a `[` right after it indexes it; else each `~`, ++ or -- waiting on it closes, and the
+    // prefixes before that in turn. So 'x[0] is (at 'x 0), ~x[0] is (~ (at x 0)), and ++x[0] is
+    // (++ (at x 0)) and -x++ (- (post++ x)), as in C.
     for (;;) {
       while (!_frames.empty() &&
              (_frames.back().kind == frame::quote || _frames.back().kind == frame::ref)) {
@@ -653,12 +672,37 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
         if constexpr (Coverage)
           record_span(datum);
       }
+      if (_pos + 1 < _input.size() && (_input[_pos] == '+' || _input[_pos] == '-') &&
+          _input[_pos + 1] == _input[_pos] &&
+          (_pos + 2 >= _input.size() || !is_symbol_char(_input[_pos + 2]))) {
+        if (_frames.size() >= _opts.max_depth) // (post++ x) is one level, as a quote is
+          error("nesting deeper than " + std::to_string(_opts.max_depth) +
+                " levels (state_exec setting parser.max_depth)");
+        const char *head = _input[_pos] == '+' ? "post++" : "post--";
+        advance();
+        advance();
+        datum = make_list({value_t(symbol{head}), std::move(datum)});
+        if constexpr (Coverage) { // from where the datum starts to the end of the ++
+          list_span span = _datum_at;
+          span.list = std::get<list_ptr>(datum.v).get();
+          span.end = static_cast<std::uint32_t>(_pos);
+          _spans.push_back(span);
+          _datum_at = span;
+        }
+        continue;
+      }
       if (_pos < _input.size() && _input[_pos] == '[')
         break;
-      if (_frames.empty() || _frames.back().kind != frame::tilde)
+      if (_frames.empty())
+        break;
+      const frame::kind_t kind = _frames.back().kind;
+      if (kind != frame::tilde && kind != frame::incr && kind != frame::decr)
         break;
       _frames.pop_back();
-      datum = make_list({value_t(symbol{"~"}), std::move(datum)});
+      datum = make_list({value_t(symbol{kind == frame::tilde  ? "~"
+                                        : kind == frame::incr ? "++"
+                                                              : "--"}),
+                         std::move(datum)});
       if constexpr (Coverage)
         record_span(datum);
     }
@@ -963,6 +1007,28 @@ namespace detail {
 
 bool token_char(char c) { return cvc::state_exec::is_symbol_char(c); }
 
+bool step_prefix_start(char c) {
+  const unsigned char uc = static_cast<unsigned char>(c);
+  return (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || c == '_' || c == '*' ||
+         uc >= 0x80 || c == '@' || c == '(';
+}
+
+bool step_suffix(std::string_view text) {
+  if (text.size() < 3 || !(text.ends_with("++") || text.ends_with("--")))
+    return false;
+  const char before = text[text.size() - 3];
+  return before != '+' && before != '-' && before != '.';
+}
+
+bool step_postfix_name(std::string_view token) {
+  if (!step_suffix(token) || token[0] == '@' || token[0] == '(' || !step_prefix_start(token[0]))
+    return false;
+  const std::string_view name = token.substr(0, token.size() - 2);
+  if (name == "post" || name == "nil" || name == "true" || name == "false")
+    return false;
+  return read_token(name, nullptr, nullptr) == token_reading::symbol;
+}
+
 std::optional<value_t> read_number_text(std::string_view token) {
   if (token.empty())
     return std::nullopt;
@@ -1053,6 +1119,8 @@ value_t parser::parse_number_or_symbol(char first) {
   std::size_t end = _pos;
   while (end < _input.size() && is_symbol_char(_input[end]))
     ++end;
+  if (detail::step_postfix_name(_input.substr(start, end - start)))
+    end -= 2; // x++: the token is x, and the ++ is read after it
   _col += end - _pos;
   _pos = end;
   const std::string_view token = _input.substr(start, end - start);

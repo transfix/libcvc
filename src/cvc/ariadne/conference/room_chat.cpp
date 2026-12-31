@@ -178,8 +178,9 @@ std::uint64_t parse_u64(const std::string &s) {
   return end && *end == '\0' ? static_cast<std::uint64_t>(v) : 0;
 }
 
+// Pinned: a client's connection thread may be applying the relay's deletes.
 std::string leaf(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n ? n->value() : std::string();
 }
 
