@@ -4820,6 +4820,17 @@ is a binding the state verbs add, and a program may rebind it.
   - Any other argument is evaluated as usual. A string is the path, so a variable holding
     `"a.b"`, or a path built with `string.join`, passes as `@a.b` does. Any other value there is
     a `TypeError` that names the parameter: `@in: expected a state path (a string), got int`.
+  - The string must be a well-formed path, one the tree reads as itself. `""` (the scope root)
+    is a `ValueError` naming the parameter, and so is a path with an empty or space-padded
+    segment, which the tree would read as another one: `"a..b"` as `"a.b"`, and `@cache.{k}`
+    with `k` = `""` as all of `cache`. The error gives that reading:
+    `@in: "cache." is not a well-formed state path (an empty or space-padded segment): the tree
+    would read it as "cache"`. A leading `/` (an app-root channel, §12) is part of its segment.
+  - In the body, the parameter is written `in`, its path, or `@{in}`, the node. `@in` there is
+    the node named "in", whatever the caller passed: the loader and `cvc exec` warn about it,
+    naming the function and what to write (`send: @ch in the body is the state node "ch", not
+    the parameter @ch: write ch for its path, or @{ch} for its node`). `@in.x` warns too, and
+    `@{in}.x` is the node under the path.
   - The path is used where the function uses it, in the caller's process, so it is relative to
     the caller's root: under a mount or a chroot `(relay @p.in …)` names the same node as
     `(msg-recv @p.in)` written in the caller.

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/app.h>
+#include <cvc/state/state.h>            // state::normalize_path
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h>
@@ -1608,11 +1609,25 @@ std::uint32_t callee_path_args(const value_t &callee) noexcept {
 void check_path_params(const closure &cls, std::span<const value_t> args) {
   if (cls.path_params == 0)
     return;
-  for (std::size_t i = 0; i < cls.params.size() && i < args.size(); ++i)
-    if (((cls.path_params >> i) & 1u) != 0 && !std::holds_alternative<std::string>(args[i].v))
-      throw dsl_error("TypeError", "@" + cls.params[i].name +
-                                       ": expected a state path (a string), got " +
-                                       args[i].type_name());
+  for (std::size_t i = 0; i < cls.params.size() && i < args.size(); ++i) {
+    if (((cls.path_params >> i) & 1u) == 0)
+      continue;
+    const std::string at = "@" + cls.params[i].name;
+    const auto *path = std::get_if<std::string>(&args[i].v);
+    if (!path)
+      throw dsl_error("TypeError",
+                      at + ": expected a state path (a string), got " + args[i].type_name());
+    // A string the tree would read as another path: "" is the scope root, and the walk drops
+    // empty and space-padded segments, so an empty key widens @cache.{k} to all of cache.
+    if (path->empty())
+      throw dsl_error("ValueError", at + ": \"\" is the scope root, not a node's path");
+    if (const std::string normal = state::normalize_path(*path); normal != *path)
+      throw dsl_error("ValueError",
+                      at + ": \"" + *path +
+                          "\" is not a well-formed state path (an empty or space-padded " +
+                          "segment): the tree would read it as " +
+                          (normal.empty() ? std::string("the scope root") : '"' + normal + '"'));
+  }
 }
 
 namespace {

@@ -525,8 +525,11 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
   path. The reader has no rule of its own for it, so the printer, `ari fmt` and
   `cvc exec --print` write it back as `@name`, in both dialects. `name` must be one token that
   reads as a symbol: `@a.b`, `@42` and `@"a b"` are errors when the form runs. A string argument
-  there is the path, and any other value is a `TypeError` naming the parameter
-  ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) 11.2).
+  there is the path, and any other value is a `TypeError` naming the parameter. The string must
+  be a path the tree reads as itself: `""`, an empty segment (`"a..b"`, `"cache."`) or a
+  space-padded one is a `ValueError` naming the parameter. In the body the path is `name` and
+  its node `@{name}`; `@name` there is the node "name", which the loader and `cvc exec` warn
+  about ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) 11.2).
   A host marks its own natives' path arguments (`builtins::mark_path_args`,
   [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). Until 2026-12-27 a built-in got
   the node's value here too; no script in the repository passed `@x` to one.

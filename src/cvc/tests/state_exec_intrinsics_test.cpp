@@ -3714,6 +3714,22 @@ TEST_P(AssignFormsTest, AnAtParameterTakesAPath) {
                "@ch: expected a state path (a string), got int");
   EXPECT_ERROR("(begin (defun show (@ch) ch) (show nil))", "TypeError",
                "@ch: expected a state path");
+  // A string the tree would read as another path is refused: "" is the scope root, and the walk
+  // drops empty and space-padded segments, so an empty key would widen @cache.{k} to all of cache.
+  EXPECT_ERROR(R"((begin (defun show (@ch) ch) (show "")))", "ValueError",
+               R"(@ch: "" is the scope root, not a node's path)");
+  EXPECT_ERROR(
+      R"((begin (defun show (@ch) ch) (<- k "") (show @cache.{k})))", "ValueError",
+      R"(@ch: "cache." is not a well-formed state path (an empty or space-padded segment): )"
+      R"(the tree would read it as "cache")");
+  EXPECT_ERROR(R"((begin (defun show (@ch) ch) (show "a..b")))", "ValueError",
+               R"(the tree would read it as "a.b")");
+  EXPECT_ERROR(R"((begin (defun show (@ch) ch) (show " q.lines")))", "ValueError",
+               R"(the tree would read it as "q.lines")");
+  EXPECT_ERROR(R"((begin (defun show (@ch) ch) (show ".")))", "ValueError",
+               "the tree would read it as the scope root");
+  EXPECT_EQ(text_of(R"((begin (defun show (@ch) ch) (show "/g")))"), R"("/g")")
+      << "an app-root channel is one segment";
   EXPECT_ERROR("(defun f (@a.b) 1)", "TypeError", "a path parameter is @ and a name");
   EXPECT_ERROR("(defun f (@42) 1)", "TypeError", "a path parameter is @ and a name");
   EXPECT_ERROR("(defun f (&rest @xs) 1)", "TypeError", "&rest and @name parameters don't mix");
