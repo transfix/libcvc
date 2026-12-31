@@ -33,7 +33,8 @@
 //     both, and the last write the shell applies wins. A reset or a delete that would take one of
 //     these with it is refused too. A dataset's status, error, progress and rev (set_datasets,
 //     SH17d-9) and its outputs (set_dataset_outputs, SH17d-10) are the shell's store's: no write
-//     at or below one, and no reset or delete that takes one.
+//     at or below one, and no reset or delete that takes one. Of ariadne.*, a value on one of the
+//     action caps it asks for itself (kOwnActionCaps, SH17d-11) is the document's.
 // On the shell's thread, against its tree, just before the mutation is applied (check_apply):
 //   - links: the path is walked through the tree, and each link node on it is judged by where the
 //     write lands, as in process (state::childThroughLinks, value(v)). Through a writable
@@ -80,6 +81,13 @@ constexpr std::size_t kMountWriteValueMax = std::size_t{1} << 20; // 1 MiB
 // SH17d-10 rev too, which a program polls to see an output change.
 inline constexpr std::array<std::string_view, 4> kDatasetStatusLeaves = {"status", "error",
                                                                          "progress", "rev"};
+
+// SH17d-11 the action caps a mounted document may ask for itself, below its mount at
+// ariadne.limits (ARIADNE_SPEC.md 7.5). A value on one is a request, which the shell reads at each
+// submission and holds to what the entry's limits.own_max.<cap> and its outer document's caps allow
+// (Runtime::Impl::action_caps), so it is taken as in process.
+inline constexpr std::array<std::string_view, 3> kOwnActionCaps = {
+    "action_max_steps", "action_max_time", "action_max_memory"};
 
 class MountWriteGate final : public cvc::state_inbound_gate {
 public:

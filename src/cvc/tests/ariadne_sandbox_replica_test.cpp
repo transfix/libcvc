@@ -1049,6 +1049,45 @@ TEST(MountWriteGateWindows, ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree) 
   EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "taken back with the tree it came from";
 }
 
+// SH17d-11 a value on one of the action caps a document asks for itself is its own, as in process
+// (ARIADNE_SPEC.md 7.5: the shell holds it to what it allows); every other key under ariadne stays
+// the shell's, and so do another mount's caps, the root's and the shell's own leaves for it.
+TEST(MountWriteGateCaps, ItsOwnActionCapsPassAndNothingElseUnderAriadne) {
+  const ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "0";
+    return gate.refusal(m);
+  };
+  const std::string shell = "a key the shell owns (ariadne)", outside = "a write outside its mount";
+  for (const char *cap : {"action_max_steps", "action_max_time", "action_max_memory"}) {
+    const std::string own = std::string("apps.x.ariadne.limits.") + cap;
+    EXPECT_EQ(refusal(own), "") << own;
+    EXPECT_EQ(refusal(own + ".x"), shell) << "nothing below it";
+    for (const auto op :
+         {cvc::state_mutation_op::touch, cvc::state_mutation_op::set_data,
+          cvc::state_mutation_op::reset_node, cvc::state_mutation_op::delete_subtree})
+      EXPECT_NE(refusal(own, op), "") << own << ": a value only";
+    for (const std::string &other :
+         {std::string("apps.y.ariadne.limits."), std::string("apps.xy.ariadne.limits."),
+          std::string("ariadne.limits."), std::string("shell.apps.x.limits."),
+          std::string("shell.apps.x.limits.own_max.")})
+      EXPECT_EQ(refusal(other + cap), outside) << other << cap;
+  }
+  for (const char *other :
+       {"apps.x.ariadne", "apps.x.ariadne.limits", "apps.x.ariadne.action_max_steps",
+        "apps.x.ariadne.limits.own_max.action_max_steps", "apps.x.ariadne.limits.action_max_step",
+        "apps.x.ariadne.limits.resident_max_step_time", "apps.x.ariadne.limits.wasm_max_memory",
+        "apps.x.ariadne.exec.lock_timeout", "apps.x.ariadne.permissions.app",
+        "apps.x.ariadne.focus"})
+    EXPECT_EQ(refusal(other), shell) << other;
+  EXPECT_EQ(refusal("apps.x.ariadne.limits", cvc::state_mutation_op::delete_subtree), shell);
+}
+
 // SH17d-8b (coordinator 2026-12-19, Joe can say no) while its world runs, a value on one of a world
 // subsystem's inputs (world_inputs.h) is the document's, as in process. The subsystem's other keys
 // (its outputs, and keys no reader reads) are its world's, and so is anything but a value.

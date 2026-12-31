@@ -3059,6 +3059,69 @@ TEST(AriadneInput, WidgetOnClickFiresWhenBackendReportsClick) {
   EXPECT_EQ(cvc::state::instance(app)("widget.clicked").value(), "yes");
 }
 
+// §10.2 a tooltip with options reaches the backend through set_tooltip_styled, its colours read
+// from their keys each frame and its picture named from its bind: key, looked up only while the
+// tooltip can show. One with no options is set_tooltip, as before.
+namespace {
+struct StyledTipBackend : MockBackend {
+  std::vector<std::pair<std::string, TooltipOptions>> styled;
+  void set_tooltip_styled(const char *t, const TooltipOptions &o) override {
+    styled.emplace_back(t ? t : "", o);
+  }
+};
+} // namespace
+
+TEST(AriadneRuntime, ATooltipsOptionsAreResolvedEachFrame) {
+  cvc::app app;
+  Runtime rt(app, "");
+  StyledTipBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tip_colour").value("1,0,0");
+  cvc::state::instance(app)("pic_key").value("avatar");
+  Widget styled = text("Styled");
+  styled.tooltip = "hello";
+  styled.tooltip_spec.look.max_width.value = 240.0f;
+  styled.tooltip_spec.look.pad_x = styled.tooltip_spec.look.pad_y = 6.0f;
+  styled.tooltip_spec.color_src = "tip_colour";
+  styled.tooltip_spec.image_src = "fallback";
+  styled.tooltip_spec.image_bind = "pic_key";
+  Widget plain = text("Plain");
+  plain.tooltip = "just words";
+  rt.set_root(group({styled, plain}));
+
+  mb.item_hovered_flag = true;
+  rt.render();
+  EXPECT_TRUE(mb.saw("tooltip:just words")) << "no options: set_tooltip, as before";
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_EQ(mb.styled[0].first, "hello");
+  const TooltipOptions &o = mb.styled[0].second;
+  EXPECT_FLOAT_EQ(o.max_width.value, 240.0f);
+  EXPECT_FLOAT_EQ(o.pad_x, 6.0f);
+  ASSERT_TRUE(o.color.set) << "read from tip_colour";
+  EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
+  EXPECT_FLOAT_EQ(o.color.rgb[1], 0.0f);
+  EXPECT_EQ(o.image, "avatar") << "bind: names the picture, over src:";
+  EXPECT_DOUBLE_EQ(o.image_scale, 1.0) << "a published image's pixels are px";
+
+  // The key changes: the next frame follows it.
+  cvc::state::instance(app)("tip_colour").value("0,0,1");
+  cvc::state::instance(app)("pic_key").value("badge");
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[2], 1.0f);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[0], 0.0f);
+  EXPECT_EQ(mb.styled[0].second.image, "badge");
+
+  // Not hovered: the picture is not looked up (a URI would not be fetched); the text still goes,
+  // for the backend to show or not.
+  mb.item_hovered_flag = false;
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_TRUE(mb.styled[0].second.image.empty());
+}
+
 // §4.6 widget-level on_hover: the CONTINUOUS counterpart of on_click — the walk enqueues on_hover
 // every frame the backend reports the item hovered (Backend::item_hovered -> ImGui::IsItemHovered).
 // Uses the bare-name host-handler seam (no state_exec needed) and counts invocations to prove it
@@ -6092,6 +6155,10 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 50
   return pred();
 }
 
+// The budget of a wait that includes a credential store's save. The save syncs its file, which a
+// busy runner's disk can hold up for many seconds. Only a wait that fails takes this long.
+constexpr int kDiskWriteBudgetMs = 60000;
+
 // Give every program's context `host` as its async host (ictx.host, td 4.9), as an isolated
 // document's context has its group's: a provider registered on `app` ahead of the providers under
 // test, so they see it. A test can then tell the context's host from the app's (S1.9).
@@ -6812,13 +6879,14 @@ LocalHttpServer::Reply txwtf(const LocalHttpServer::Request &req) {
 
 // Click a button that runs `program` and pump until the state node `done` has a value.
 bool run_program(cvc::app &app, Runtime &rt, MockBackend &mb, const std::string &program,
-                 const char *done) {
+                 const char *done, int budget_ms = 5000) {
   rt.set_root(group({button("Go", program)}));
   mb.button_click = true;
   rt.render();
   rt.drain();
   mb.button_click = false;
-  const bool ok = pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); });
+  const bool ok =
+      pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }, budget_ms);
   if (!ok) // why the program stopped (a budget, an error) is in the warnings
     for (const std::string &w : rt.take_reactive_warnings())
       std::fprintf(stderr, "run_program: %s\n", w.c_str());
@@ -7126,7 +7194,7 @@ TEST(AriadneNetHost, APersistedCredentialSurvivesARestart) {
     Runtime rt(app, "");
     MockBackend mb;
     rt.set_backend(&mb);
-    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done"));
+    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done", kDiskWriteBudgetMs));
     ASSERT_EQ(sval(app, "login.captured"), "true");
     EXPECT_EQ(whole_state(app).find(kNetToken), std::string::npos);
   }
@@ -7611,7 +7679,7 @@ TEST(AriadneNetHost, AnEnvironmentTokenNeedsABindingAndIsNeverWritten) {
             reg.url("/v1/auth/device/token") +
             "\" (dict \"capture_auth\" (dict \"name\" \"other\" \"field\" \"refresh_token\")))"
             "  (state-set \"done\" 1))",
-        "done"));
+        "done", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "has"), "true");
     EXPECT_EQ(sval(app, "bearer"), "200");
     EXPECT_EQ(sval(app, "header"), "200") << "a credential as a header value";
@@ -13549,7 +13617,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs));
   }
   {
     // The next run: no browser is opened; the kept session is refreshed and its claims shown.
@@ -13564,7 +13632,8 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in")) << sval(app, "oidc.id.error_description");
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs))
+        << sval(app, "oidc.id.error_description");
     EXPECT_EQ(sval(app, "oidc.id.flow"), "stored");
     EXPECT_EQ(sval(app, "oidc.id.claims.name"), "Ada Lovelace");
     EXPECT_EQ(me_status(app, rt, mb, op, "r.me"), "200");
@@ -13581,7 +13650,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_out"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_out", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "oidc.id.error"), "session_expired");
     run_program(app, rt, mb, "(state-set \"r.has\" (net-auth-has? \"id\"))", "r.has");
     EXPECT_EQ(sval(app, "r.has"), "false");
@@ -19027,8 +19096,10 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   Runtime &rt = shell.rt();
   ASSERT_TRUE(shell.opened());
   std::string sbx = "pending", loc = "pending", doc = "pending";
-  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
-                              "\"no\")) (spawn-isolated \"(+ 1 2)\"))";
+  const std::string program =
+      "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" \"no\"))"
+      " (state-set \"has_opts\" (if (has? \"spawn-isolated-opts\") \"yes\" \"no\"))"
+      " (spawn-isolated \"(+ 1 2)\"))";
   ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
   ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
   rt.run_program(program, [&](const std::string &h) { doc = h; });
@@ -19037,18 +19108,22 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
   EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has_opts"), "no"); // IO-2's spawn-isolated-opts too
+  EXPECT_EQ(peek(app, "docs.pa5.includes.loc.has_opts"), "yes");
   EXPECT_EQ(loc.find("PermissionError"), std::string::npos) << loc;
   EXPECT_EQ(doc.find("PermissionError"), std::string::npos) << doc;
   // A sandboxed entry's init: (the init lane's own has?).
   const fs::path init_doc =
       write_doc(shell.dir, "init.ari", R"(meta: { name: Init, min_libcvc: "0.0.0" }
-init: (state-set "init_has" (if (has? "spawn-isolated") "yes" "no"))
+init: (begin (state-set "init_has_opts" (if (has? "spawn-isolated-opts") "yes" "no"))
+             (state-set "init_has" (if (has? "spawn-isolated") "yes" "no")))
 root:
   - text: init
 )");
   cvc::state::instance(app)("docs.pa5.apps.sbi.uri").value(init_doc.generic_string());
   ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.pa5.includes.sbi.init_has").empty(); }));
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has_opts"), "no");
 }
 
 // PA-6 (S3d.1): a stream an action opened in an action group posts there; when the document turns
@@ -21641,4 +21716,166 @@ TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
   EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
+}
+
+// ===========================================================================
+// IO-1b (docs/roadmap/ARIADNE_STDIO.md 5.5.1): a document's tee: copies what a channel takes into
+// other channels; a `wait` copy paces its sender, and the action lane's cap bounds the wait.
+// ===========================================================================
+
+namespace {
+
+const char *kTeeDoc = "meta: {min_libcvc: 3.4.0}\n"
+                      "channels:\n"
+                      "  - {channel: out, tee: [log, /bus]}\n"
+                      "  - {channel: log, capacity: 8, full: drop}\n"
+                      "  - {channel: bus, global: true}\n"
+                      "  - {channel: paced, tee: [slow]}\n"
+                      "  - {channel: slow, capacity: 1, full: wait}\n"
+                      "root:\n  - text: tee\n";
+
+} // namespace
+
+TEST(AriadneChannelTee, ADocumentsTeeCopiesEachSendOnTheChannel) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.tee");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (state-set "sent" (why (msg-send "out" "hello")))
+    (state-set "counts" (json-encode (list (msg-pending "out") (msg-pending "log")
+                                           (get-attr (msg-stats "out") "copies"))))
+    (state-set "same" (if (= (get-attr (msg-recv "log") "payload")
+                             (get-attr (msg-recv "out") "payload"))
+                          "same" "differs"))
+    (state-set "bus" (get-attr (msg-recv "/bus") "payload"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.sent"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.counts"), "[1,1,2]");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.same"), "same");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.bus"), "hello") << "the global copy";
+}
+
+TEST(AriadneChannelTee, AnActionParkedOnAFullWaitCopyGoesOnOnceTheCopyIsRead) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_wait.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  AppRuntime art(app, "ui.docs.teewait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "paced" "1")
+    (state-set "second" (why (msg-send "paced" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room on its copy: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((state-set "got" (get-attr (msg-recv "slow") "payload")))"), "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!sender_ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.got"), "1");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.second"), "ok");
+}
+
+TEST(AriadneChannelTee, TheActionLanesTimeCapBoundsASenderAWaitCopyHolds) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_cap.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.teecap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  // IO-1's D3: the wait ends the action as its time cap ends one, which a try can't catch.
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "paced" "1")
+    (try (msg-send "paced" "2") (catch (TimeoutError e) "caught"))
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.teecap.after"), "sent");
+}
+
+// A host's post to a teed channel that the document's programs only receive on is copied too: the
+// document's policies, copies included, are declared when it loads (IO-1's declare_flows). A host
+// can't wait, so a full `wait` copy drops its copy and counts it (default 2).
+TEST(AriadneChannelTee, AHostPostToATeedChannelOnlyReceivedOnIsCopied) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_fed.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "channels:\n"
+                        "  - {channel: in, tee: [in_log, in_slow]}\n"
+                        "  - {channel: in_log}\n"
+                        "  - {channel: in_slow, capacity: 1, full: wait}\n"
+                        "root:\n  - text: fed\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teefed");
+  art.load(doc.string());
+  namespace se = cvc::state_exec;
+  for (int i = 1; i <= 3; ++i)
+    app.exec_scheduler().post_message("ui.docs.teefed.channels.in", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((state-set "counts"
+    (json-encode (list (msg-pending "in") (msg-pending "in_log") (msg-pending "in_slow")
+                       (get-attr (msg-stats "in_slow") "dropped")
+                       (msg-recv "in_log")))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teefed.counts"), R"([3,3,1,2,"1"])");
+}
+
+// The runtime checks each copy as a program's send is checked, whatever the lint mode: with
+// lint.channels: off, a copy into a channel the document did not declare, or into a global it did
+// not declare global, is left out with a warning, and the rest of the tee stands.
+TEST(AriadneChannelTee, ACopyTargetTheDocumentDidNotDeclareIsLeftOutWhateverTheLint) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_lint.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "lint: {channels: off}\n"
+                        "channels:\n"
+                        "  - {channel: out, tee: [log, stray, /shell]}\n"
+                        "  - log\n"
+                        "root:\n  - text: tee\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teelint");
+  const std::vector<std::string> warnings = art.load(doc.string());
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string &w) {
+      return w.find(needle) != std::string::npos && w.find("tee") != std::string::npos;
+    });
+  };
+  EXPECT_TRUE(warned("stray")) << "an undeclared copy target was not named";
+  EXPECT_TRUE(warned("/shell")) << "an undeclared global copy target was not named";
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "out" "x")
+    (state-set "counts" (json-encode (list (msg-pending "log") (msg-pending "stray")
+                                           (msg-pending "/shell")
+                                           (get-attr (msg-stats "out") "copies"))))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teelint.counts"), "[1,0,0,1]");
 }

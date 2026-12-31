@@ -546,6 +546,7 @@ int scheduler::execute(const std::string &script, const execute_options &opts) {
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -592,6 +593,7 @@ int scheduler::execute(const value_t &expr, const execute_options &opts) {
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -1459,6 +1461,10 @@ bool scheduler::receive_message_until(int pid, const std::string &path, double s
 
 int scheduler::deliver_to_receivers(const std::string &path, const value_t &msg) {
   check_not_in_kernel("scheduler::deliver_to_receivers");
+  return deliver_local(path, msg, /*tee=*/true);
+}
+
+int scheduler::deliver_local(const std::string &path, const value_t &msg, bool tee) {
   // IO-1: a host's post to a closed channel is dropped (a program's msg-send never gets here).
   if (!channels_.empty())
     if (detail::channel_table::entry *e = channels_.find(path); e && e->closed) {
@@ -1495,16 +1501,24 @@ int scheduler::deliver_to_receivers(const std::string &path, const value_t &msg)
         q.push(msg);
         flow->bytes += bytes;
         ++flow->sent;
+        if (tee && !flow->policy->copies.empty())
+          tee_out(*flow->policy, msg); // IO-1b: what it took, copied
       } else {
         ++flow->dropped;
       }
     } else if (max_pending_messages == 0 || q.size() < max_pending_messages) {
       q.push(msg);
-      if (flow)
+      if (flow) {
         flow->bytes += detail::message_bytes(msg);
+        ++flow->sent; // a key with state and no policy (a copy target) counts as async's does
+      }
+    } else if (flow) {
+      ++flow->dropped;
     }
   } else if (flow) {
     ++flow->sent;
+    if (tee && flow->policy && !flow->policy->copies.empty())
+      tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   }
   return woken;
 }
@@ -1584,6 +1598,11 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
   if (!e)
     return;
   e->bytes = e->bytes > bytes ? e->bytes - bytes : 0;
+  // IO-1b: a key that copies, or that a key copies into, admits by park order across them.
+  if (!e->pacing.empty() || (e->policy && !e->policy->copies.empty())) {
+    admit_tee(key);
+    return;
+  }
   if (e->senders.empty())
     return;
   prune_senders(*e, key);
@@ -1601,20 +1620,26 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
     e->bytes += next.bytes;
     ++e->sent;
     if (process *p = procs_.find(next.pid))
-      wake_with(*p, next.reply);
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
   }
 }
 
 bool scheduler::declare_channel(const std::string &key, const channel_flow_policy &policy) {
-  if (detail::channel_table::entry *e = channels_.find(key)) {
-    if (e->policy)
-      return *e->policy == policy;
-    e->policy = policy; // closed before it was declared
-    return true;
+  if (!policy.copies.empty() && !detail::copies_refusal(key, policy.copies).empty())
+    return false; // IO-1b: more than 8 copies, itself, a '#' key, or one twice
+  detail::channel_table::entry *e = channels_.find(key);
+  if (e && e->policy)
+    return *e->policy == policy;
+  if (!e)
+    e = &flow_entry(key);
+  e->policy = policy; // new, or closed (or copied into) before it was declared
+  // IO-1b: each copy paces this key's senders: a pop or a close there admits them.
+  for (const std::string &c : policy.copies) {
+    channels_.note_copier(c, key);
+    std::vector<std::string> &pacing = flow_entry(c).pacing;
+    if (std::find(pacing.begin(), pacing.end(), key) == pacing.end())
+      pacing.push_back(key);
   }
-  detail::channel_table::entry &e = channels_.get(key);
-  e.policy = policy;
-  e.bytes = queued_bytes(key);
   return true;
 }
 
@@ -1628,6 +1653,8 @@ send_gate scheduler::check_send(const std::string &key, std::size_t bytes) {
     return send_gate::closed;
   if (!e->policy)
     return send_gate::open;
+  if (!e->policy->copies.empty())
+    return check_tee_send(*e, key, bytes); // IO-1b
   if (procs_.receivers_on(key) > 0)
     return send_gate::open; // a receiver takes it
   if (!e->senders.empty())
@@ -1668,11 +1695,8 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   detail::channel_table::entry *found = channels_.find(key);
   if (found && found->closed)
     return 0;
-  if (!found) {
-    const std::size_t bytes = queued_bytes(key);
-    found = &channels_.get(key);
-    found->bytes = bytes;
-  }
+  if (!found)
+    found = &flow_entry(key);
   found->closed = true;
   found->end = {code, reason};
   // Every receiver parked on it: nil after done, else a raise at its receive.
@@ -1683,7 +1707,10 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
-  wake_senders_closed(senders, key);
+  wake_senders_closed(senders, key, found->end);
+  // IO-1b: a closed copy paces no more (a copy into it is dropped), so the senders it held go on.
+  if (!found->pacing.empty())
+    admit_tee(key);
   return 1;
 }
 
@@ -1692,8 +1719,44 @@ std::size_t scheduler::release_channels(const std::string &prefix) {
     return 0;
   auto taken = channels_.take_under(prefix);
   for (auto &[key, e] : taken)
-    wake_senders_closed(e.senders, key);
+    wake_senders_closed(e.senders, key, detail::released_end());
+  if (!taken.empty())
+    admit_all_tees(); // IO-1b: a released copy paces no more
   return taken.size();
+}
+
+bool scheduler::release_channel(const std::string &key) {
+  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process waits on it, to receive or to send
+  bool paced = false;
+  if (!channels_.empty())
+    if (detail::channel_table::entry *e = channels_.find(key)) {
+      prune_senders(*e, key);
+      if (!e->senders.empty())
+        return false;
+      paced = !e->pacing.empty();
+      channels_.erase(key);
+    }
+  pending_messages_.erase(key);
+  if (paced)
+    admit_all_tees(); // IO-1b: a released copy paces no more
+  return true;
+}
+
+int scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
+  check_not_in_kernel("scheduler::deliver_past_capacity");
+  detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(key);
+  if (!flow || !flow->policy || flow->closed || procs_.receivers_on(key) > 0)
+    return deliver_to_receivers(key, msg);
+  // No receiver waits (deliver_to_receivers would queue it, or drop it for want of room): queue
+  // it whatever the room, counted as sent (IO-Q3 (a)).
+  const std::size_t bytes = detail::message_bytes(msg);
+  pending_messages_[key].push(msg);
+  flow->bytes += bytes;
+  ++flow->sent;
+  if (!flow->policy->copies.empty())
+    tee_out(*flow->policy, msg); // IO-1b: what it took, copied
+  return 0;
 }
 
 void scheduler::answer_closed(process &p, const channel_end &end) {
@@ -1708,8 +1771,151 @@ void scheduler::answer_closed(process &p, const channel_end &end) {
   procs_.set_status(p, process_status::ready);
 }
 
+// Tee (IO-1b), as async_scheduler's, with no other groups.
+
+detail::channel_table::entry &scheduler::flow_entry(const std::string &key) {
+  if (detail::channel_table::entry *e = channels_.find(key))
+    return *e;
+  const std::size_t bytes = queued_bytes(key);
+  detail::channel_table::entry &e = channels_.get(key);
+  e.bytes = bytes;
+  // The keys declared to copy into it already (its state was released, and is made again).
+  if (const std::vector<std::string> *by = channels_.copiers_of(key))
+    e.pacing = *by;
+  return e;
+}
+
+bool scheduler::copy_room(const std::string &key, std::size_t bytes) const {
+  const detail::channel_table::entry *e = channels_.find(key);
+  if (!e || e->closed || !e->policy || e->policy->full != channel_full::wait)
+    return true; // undeclared, closed, drop or refuse: a full one drops the copy, and counts it
+  if (procs_.receivers_on(key) > 0)
+    return true;
+  return detail::channel_table::fits(*e, pending_message_count(key), bytes);
+}
+
+void scheduler::tee_out(const channel_flow_policy &policy, const value_t &msg) {
+  // One hop: each copy is delivered without its own target's copies, in an envelope of its own.
+  for (const std::string &c : policy.copies)
+    deliver_local(c, detail::copy_envelope(msg), /*tee=*/false);
+}
+
+send_gate scheduler::check_tee_send(detail::channel_table::entry &e, const std::string &key,
+                                    std::size_t bytes) {
+  if (!e.senders.empty())
+    prune_senders(e, key);
+  if (procs_.receivers_on(key) == 0 &&
+      !detail::channel_table::fits(e, pending_message_count(key), bytes)) {
+    switch (e.policy->full) {
+    case channel_full::drop:
+      return send_gate::open; // deliver_to_receivers drops it, and counts it
+    case channel_full::refuse:
+      ++e.refused;
+      return send_gate::full;
+    case channel_full::wait:
+      return send_gate::park;
+    }
+  }
+  if (!e.senders.empty())
+    return send_gate::park;
+  for (const std::string &c : e.policy->copies)
+    if (!copy_room(c, bytes))
+      return send_gate::park;
+  return send_gate::open;
+}
+
+bool scheduler::admit_head(const std::string &key) {
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e || e->closed)
+    return false;
+  while (!e->senders.empty()) {
+    const int pid = e->senders.front().pid;
+    if (const process *p = procs_.find(pid); p && parked_sender(*p, key))
+      break;
+    if (const std::string *on = channels_.parked_on(pid); on && *on == key)
+      channels_.forget(pid);
+    e->senders.pop_front();
+  }
+  if (e->senders.empty())
+    return false;
+  const std::size_t bytes = e->senders.front().bytes;
+  if (e->policy)
+    for (const std::string &c : e->policy->copies)
+      if (!copy_room(c, bytes))
+        return false;
+  const bool room = procs_.receivers_on(key) > 0 ||
+                    detail::channel_table::fits(*e, pending_message_count(key), bytes);
+  if (!room && (!e->policy || e->policy->full == channel_full::wait))
+    return false;
+  detail::channel_table::parked next = std::move(e->senders.front());
+  e->senders.pop_front();
+  channels_.forget(next.pid);
+  process *const p = procs_.find(next.pid);
+  if (room) {
+    if (next.admit) // its state-bus send, now that it is admitted
+      next.admit(next.msg, next.reply);
+    deliver_local(key, next.msg, /*tee=*/true);
+    if (p) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    return true;
+  }
+  if (e->policy->full == channel_full::drop) {
+    if (next.admit)
+      next.admit(next.msg, next.reply);
+    ++e->dropped;
+    if (p) // a print's line dropped by a full `drop` stdout gives nil, as one made now would
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+  } else {
+    ++e->refused;
+    if (const auto *verb = p ? std::get_if<symbol>(&next.reply.v) : nullptr) {
+      // IO-2: a print refused by a full `refuse` stdout raises, as one made now would.
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, stdio_refused_error(verb->name.c_str(), key));
+      procs_.set_status(*p, process_status::ready);
+    } else if (p)
+      wake_with(*p, make_dict({{"status", value_t(std::string("error"))},
+                               {"path", field(next.reply, "path") ? *field(next.reply, "path")
+                                                                  : value_t(std::string())},
+                               {"reason", value_t(std::string("full"))}}));
+  }
+  return true;
+}
+
+void scheduler::admit_tee(const std::string &key) {
+  const detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return;
+  std::vector<std::string> keys;
+  keys.reserve(1 + e->pacing.size());
+  keys.push_back(key);
+  keys.insert(keys.end(), e->pacing.begin(), e->pacing.end());
+  std::vector<std::pair<std::uint64_t, std::size_t>> heads;
+  for (;;) {
+    heads.clear();
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      if (const detail::channel_table::entry *x = channels_.find(keys[i]); x && !x->senders.empty())
+        heads.emplace_back(x->senders.front().seq, i);
+    std::sort(heads.begin(), heads.end());
+    const auto settled = std::find_if(heads.begin(), heads.end(),
+                                      [&](const auto &h) { return admit_head(keys[h.second]); });
+    if (settled == heads.end())
+      return;
+  }
+}
+
+void scheduler::admit_all_tees() {
+  std::vector<std::string> keys;
+  for (const auto &[k, e] : channels_.all())
+    if (!e.senders.empty() && e.policy && !e.policy->copies.empty())
+      keys.push_back(k);
+  for (const std::string &k : keys)
+    while (admit_head(k)) {
+    }
+}
+
 void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                                    const std::string &key) {
+                                    const std::string &key, const channel_end &end) {
   for (detail::channel_table::parked &s : senders) {
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
@@ -1718,6 +1924,14 @@ void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &s
       continue;
     }
     channels_.forget(s.pid);
+    if (const auto *verb = std::get_if<symbol>(&s.reply.v)) {
+      // IO-2: a parked print raises as a later one would (IO-Q2 (a)).
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, channel_closed_error(verb->name.c_str(), end));
+      procs_.set_status(*p, process_status::ready);
+      continue;
+    }
     value_t closed = make_dict(
         {{"status", value_t(std::string("error"))},
          {"path", field(s.reply, "path") ? *field(s.reply, "path") : value_t(std::string())},
@@ -1738,6 +1952,7 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
   channel_stats s;
   s.policy.capacity = max_pending_messages;
   s.queued = pending_message_count(key);
+  s.receivers = procs_.receivers_on(key);
   const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
   if (!e) {
     s.bytes = queued_bytes(key);
@@ -1761,10 +1976,14 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
 }
 
 std::string scheduler::channel_move_refusal(int pid) const {
-  if (channels_.empty())
-    return {};
   const process *p = procs_.find(pid);
   if (!p)
+    return {};
+  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a move can't carry yet.
+  if (p->stdio && p->stdio->any_bound())
+    return "pid " + std::to_string(pid) +
+           " has a stdio binding (its stdin, stdout or stderr is bound; a move can't carry it yet)";
+  if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(pid); on && parked_sender(*p, *on))
     return "pid " + std::to_string(pid) + " is a sender parked on the full channel " + *on +
@@ -2013,6 +2232,7 @@ int scheduler::fork(int pid) {
   child->root_path = parent.root_path;
   child->owner = parent.owner; // td B28: a host reaps the child with its parent (kill_owner)
   child->owner_root = parent.owner_root;
+  child->stdio = parent.stdio; // IO-2: a fork keeps its parent's stdin, stdout and stderr
   child->priority_floor = parent.priority_floor; // design 7.2: fork copies the floor
   child->priority_floor_explicit = parent.priority_floor_explicit;
   child->max_steps = parent.max_steps;

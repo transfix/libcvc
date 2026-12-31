@@ -119,22 +119,25 @@ void set_replicated(cvc::app &app, const std::string &path, const std::string &v
   leaf.value(val);
 }
 
-cvc::state *find(cvc::app &app, const std::string &path) { return app.root().findDescendant(path); }
+// Pinned: a client reads while its connection's thread may be applying the relay's deletes.
+cvc::state::state_ptr find(cvc::app &app, const std::string &path) {
+  return app.root().findDescendantShared(path);
+}
 std::string get_s(cvc::app &app, const std::string &path, const std::string &def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n ? n->value() : def;
 }
 double get_d(cvc::app &app, const std::string &path, double def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n && !n->value().empty() ? std::strtod(n->value().c_str(), nullptr) : def;
 }
 int get_i(cvc::app &app, const std::string &path, int def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n && !n->value().empty() ? static_cast<int>(std::strtol(n->value().c_str(), nullptr, 10))
                                   : def;
 }
 bool get_b(cvc::app &app, const std::string &path, bool def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n && !n->value().empty() ? n->value() == "1" : def;
 }
 

@@ -1860,6 +1860,115 @@ TEST(AriadneFtxui, LongTooltipWrapsToTheTerminal) {
         << t.screen;
   }
 }
+// §10.2 a tooltip with options, in a terminal: its size in cells (8 x 16 px a cell), its colours
+// in place of the inverse video, a frame in its border colour, padding in whole cells; and with no
+// options, as before (inverse, a cell of margin).
+namespace {
+std::string row_text(const TermRows &rows, std::size_t y); // below
+} // namespace
+
+TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
+  REQUIRE_FTXUI();
+  std::string tip = "Starts here.";
+  for (int i = 0; i < 2; ++i) // about 8 rows at 18 columns: within half the screen's 24
+    tip += " The quick brown fox jumps over the lazy dog.";
+  tip += " Finished.";
+  Widget c = checkbox("Long", "long");
+  c.tooltip = tip;
+  TooltipOptions &o = c.tooltip_spec.look;
+  o.max_width.value = 24.0f * 8.0f; // 24 cells
+  // Yellow on blue, in a red frame.
+  o.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+  o.color = ItemColor{true, {1.0f, 1.0f, 0.0f}};
+  o.border = ItemColor{true, {1.0f, 0.0f, 0.0f}};
+  o.pad_x = 16.0f; // 2 cells
+  o.pad_y = 0.0f;
+  FtxuiBackend::Options opts;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  Term t(group({window("Edge", {c})}), opts);
+  t.key("Tab");
+  t.draw();
+  ASSERT_TRUE(t.be.tooltip_styled());
+  EXPECT_TRUE(t.shows("Starts here.")) << t.screen;
+  EXPECT_TRUE(t.shows("Finished.")) << "all of it shows\n" << t.screen;
+  const TermRows rows = t.be.render_tooltip(80, 12);
+  ASSERT_GE(rows.size(), 3u);
+  for (const std::vector<TermCell> &r : rows)
+    EXPECT_EQ(r.size(), rows[0].size());
+  EXPECT_LE(rows[0].size(), 24u) << "max_width: 24 cells";
+  EXPECT_EQ(rows[0][0].ch, "\xe2\x94\x8c") << "a frame: border: is a colour"; // ┌
+  EXPECT_NE(rows[0][0].fg.find("38;2;255;0;0"), std::string::npos) << rows[0][0].fg;
+  // The first row of text: the frame, two cells of padding, then the text.
+  const std::string first = row_text(rows, 1);
+  EXPECT_EQ(rows[1][3].ch, "S") << first;
+  EXPECT_EQ(rows[1][2].ch, " ") << first;
+  EXPECT_FALSE(rows[1][3].inverted) << "its colours, not the inverse";
+  EXPECT_NE(rows[1][3].fg.find("38;2;255;255;0"), std::string::npos) << rows[1][3].fg;
+  EXPECT_NE(rows[1][3].bg.find("48;2;0;0;255"), std::string::npos) << rows[1][3].bg;
+  bool ends = false;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    ends = ends || row_text(rows, y).find("Finished.") != std::string::npos;
+  EXPECT_TRUE(ends) << "wrapped inside the frame";
+
+  // No options: as before.
+  Widget plain = checkbox("Plain", "plain");
+  plain.tooltip = "short words";
+  Term p(group({window("Edge", {plain})}), opts);
+  p.key("Tab");
+  p.draw();
+  EXPECT_FALSE(p.be.tooltip_styled());
+  const TermRows one = p.be.render_tooltip(80, 12);
+  ASSERT_EQ(one.size(), 1u);
+  EXPECT_EQ(row_text(one, 0), " short words ");
+  EXPECT_TRUE(one[0][1].inverted);
+}
+
+// §10.2 a tooltip's picture, in a terminal: half blocks above the text, no larger than its own
+// pixels (8 x 16 px a cell), on at most half the tooltip's rows; with no text, the picture alone.
+TEST(AriadneFtxui, AStyledTooltipsPictureIsHalfBlocksAboveTheText) {
+  REQUIRE_FTXUI();
+  // 32 x 32 px, red over blue: 4 cells wide at most, 2 rows at the 8 x 16 cell.
+  std::vector<unsigned char> px(32 * 32 * 3, 0);
+  for (int y = 0; y < 32; ++y)
+    for (int x = 0; x < 32; ++x)
+      px[static_cast<std::size_t>((y * 32 + x) * 3 + (y < 16 ? 0 : 2))] = 255;
+  cvc::image img(32, 32, cvc::image::pixel_format::RGB, cvc::image::data_type::u8, px.data());
+  FtxuiBackend::Options opts;
+  opts.image_color = FtxuiBackend::Options::ImageColor::Color;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  Widget c = checkbox("Pic", "pic");
+  c.tooltip = "A caption.";
+  c.tooltip_spec.image_src = "photo";
+  Term t(group({window("Edge", {c})}), opts);
+  t.be.set_image("photo", img);
+  t.key("Tab");
+  t.draw();
+  ASSERT_TRUE(t.be.tooltip_styled());
+  const TermRows rows = t.be.render_tooltip(80, 12);
+  ASSERT_GE(rows.size(), 2u);
+  const std::string top = row_text(rows, 0);
+  EXPECT_NE(top.find("\xe2\x96\x80"), std::string::npos) << "half blocks first: " << top; // ▀
+  EXPECT_EQ(row_text(rows, rows.size() - 1).find("A caption."), 1u)
+      << "the text below it, a cell of padding";
+  int blocks = 0;
+  for (const TermCell &cell : rows[0])
+    blocks += cell.ch == "\xe2\x96\x80" ? 1 : 0;
+  EXPECT_LE(blocks, 4) << "never larger than its own pixels";
+  EXPECT_GE(blocks, 1);
+  EXPECT_LE(static_cast<int>(rows.size()), 3) << "two rows of picture at most, then the text";
+
+  // With no text: the picture alone.
+  Widget bare = checkbox("Bare", "bare");
+  bare.tooltip_spec.image_src = "photo";
+  Term b(group({window("Edge", {bare})}), opts);
+  b.be.set_image("photo", img);
+  b.key("Tab");
+  b.draw();
+  ASSERT_TRUE(b.be.tooltip_styled());
+  const TermRows alone = b.be.render_tooltip(80, 12);
+  ASSERT_FALSE(alone.empty());
+  EXPECT_NE(row_text(alone, 0).find("\xe2\x96\x80"), std::string::npos) << row_text(alone, 0);
+}
 
 // §5.19 a group with on_click is one item: a click on its text is the group's, a click on its
 // button the button's; Tab reaches the group before its button, Enter fires it, and focus marks it
@@ -4644,8 +4753,16 @@ TEST(AriadneFtxui, TfEditorMouseAndKeyEditsCommit) {
   EXPECT_EQ(tf_model(t.app, "tf").isocontours.size(), 2u);
 }
 
-// chart: on a terminal is the default text chart: a heading with the axis, one sparkline per
-// series binned on the shared x (a space where a column has no finite value), the newest value
+// A terminal without colour for pictures: a chart's text form (with colour it is a picture, CV8a;
+// ariadne_canvas_test's AriadneCanvasTerminal cases).
+FtxuiBackend::Options text_charts() {
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Mono;
+  return o;
+}
+
+// chart: on a terminal without colour is the text chart: a heading with the axis, one sparkline
+// per series binned on the shared x (a space where a column has no finite value), the newest value
 // and the range, then the markers and the cursor. The golden is the window's whole body.
 TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   REQUIRE_FTXUI();
@@ -4653,7 +4770,7 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   c.log_y = "1";
   c.x_label = "step";
   c.cursor = "play.t";
-  Term t(group({window("Learning", {c})}));
+  Term t(group({window("Learning", {c})}), text_charts());
   cvc::state &s = cvc::state::instance(t.app);
   s("learn.s.0.label").value("train");
   s("learn.s.0.x").value("0,1000,2000,3000,4000");
@@ -4701,8 +4818,9 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   EXPECT_EQ(body, golden) << t.screen;
 }
 
-// chart: with x_time: on a terminal: the heading is the time range rather than numbers, and the
-// cursor a time. FTXUI's window body, then tvision's (the same text chart, in a hosted window).
+// chart: with x_time: on a terminal without colour: the heading is the time range rather than
+// numbers, and the cursor a time. FTXUI's window body, then tvision's (the same text chart, in a
+// hosted window).
 namespace {
 Widget time_chart() {
   Widget c = chart("Requests a second", "", {{"rps", "all", ""}});
@@ -4726,7 +4844,7 @@ const std::vector<std::string> kTimeChartBody = {
 
 TEST(AriadneFtxui, ChartOnATimeAxisPrintsTimes) {
   REQUIRE_FTXUI();
-  Term t(group({window("Traffic", {time_chart()})}));
+  Term t(group({window("Traffic", {time_chart()})}), text_charts());
   seed_time_chart(t.app);
   t.width = 60;
   t.height = 8;
@@ -4753,7 +4871,7 @@ TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
   if (!FtxuiBackend::available())
     GTEST_SKIP() << "libcvc built without FTXUI";
   cvc::app app;
-  TvisionBackend be;
+  TvisionBackend be(text_charts());
   Runtime rt(app, "");
   rt.set_backend(&be);
   seed_time_chart(app);
