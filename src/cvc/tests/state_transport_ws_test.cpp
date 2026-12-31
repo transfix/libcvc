@@ -3924,6 +3924,40 @@ TEST(StateTransportWsTest, AWssClientThatTrustsTheRelaysCaJoinsAtItsPathAndExcha
   tA.stop();
 }
 
+// A wss:// client's quiet allowance rides its Pings through libcurl's TLS as a ws:// one's does
+// (AClientsQuietAllowanceRidesItsPings): a change goes out at once, and the relay holds it.
+TEST(StateTransportWsTest, AWssClientsQuietAllowanceRidesItsPings) {
+  WSS_OR_SKIP();
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::app aA;
+  cvc::state_transport_ws S, tA;
+  S.set_ping_interval(std::chrono::milliseconds(0));
+  tA.set_ping_interval(std::chrono::seconds(30)); // the first Ping, then only a changed ask
+  S.start("127.0.0.1:0", "S", "C");
+  S.set_relay(true);
+  WssProxy proxy(id, port_of(S.listen_address()), "/relay-ws");
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  sA.attach();
+  tA.register_shard(&sA);
+  tA.set_tls_config({id.ca_pem});
+  ASSERT_TRUE(tA.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)))
+      << tA.dial_error();
+  ASSERT_TRUE(wait_identified(S, 1, std::chrono::milliseconds(3000)));
+  const auto quiet_at_relay = [&] {
+    const auto links = S.link_reports();
+    return links.size() == 1 ? links[0].quiet_s : -1.0;
+  };
+  EXPECT_EQ(quiet_at_relay(), 0.0) << "no ask until one is made";
+  tA.set_quiet_allowance(std::chrono::seconds(7));
+  EXPECT_TRUE(wait_until([&] { return quiet_at_relay() == 7.0; }, std::chrono::milliseconds(3000)))
+      << "a changed ask goes out at once, over wss:// too: " << quiet_at_relay();
+  tA.set_quiet_allowance(std::chrono::milliseconds(0));
+  EXPECT_TRUE(wait_until([&] { return quiet_at_relay() == 0.0; }, std::chrono::milliseconds(3000)))
+      << quiet_at_relay();
+  tA.stop();
+  S.stop();
+}
+
 // The URL's userinfo never reaches the Host header or libcurl's URL; a query is sent, as "/?q" when
 // there is no path; a fragment is not.
 TEST(StateTransportWsTest, AWssUrlsUserinfoQueryAndFragmentAreHandledAsABrowserWould) {
