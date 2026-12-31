@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -95,6 +96,11 @@ struct probe {
   std::atomic<int> ended{0};
   std::atomic<bool> late_finished{false};
   std::atomic<bool> a_done{false};
+  std::atomic<bool> release{false}; // the (held-op x) kernels may end
+  // (fanout n ms): the chunks that ran on pool workers, their CPU time, and the kernel thread's.
+  std::atomic<int> worker_chunks{0};
+  std::atomic<int64_t> worker_cpu_ns{0};
+  std::atomic<int64_t> kernel_cpu_ns{0};
 };
 
 // Sleep `ms` in 1 ms naps, checking cancelled() (and so recording the CPU time) between them.
@@ -108,6 +114,14 @@ void nap(async_call &call, int64_t ms, probe &p) {
     }
     std::this_thread::sleep_for(1ms);
   }
+}
+
+// Sleep until the test sets p.release, checking cancelled(). 130 s at most, which outlasts two 60 s
+// pumps: an engine that runs the kernel on its own thread fails its test instead of hanging it.
+void hold(async_call &call, probe &p) {
+  const auto end = clock_type::now() + 130s;
+  while (!p.release && clock_type::now() < end)
+    nap(call, 1, p);
 }
 
 // Use `ms` of this thread's CPU time, checking cancelled() as it goes when `call` is given.
@@ -135,6 +149,17 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
         return [&p, x, ms](async_call &call) -> value_t {
           nap(call, ms, p);
           ++p.ended;
+          return value_t(x * 2);
+        };
+      },
+      opts);
+  // (held-op x): 2x once the test lets it end (hold).
+  register_async_fn(
+      env, host, "held-op",
+      [&p](std::span<const value_t> a) -> async_kernel {
+        const int64_t x = int_arg(a, 0, 0);
+        return [&p, x](async_call &call) -> value_t {
+          hold(call, p);
           return value_t(x * 2);
         };
       },
@@ -215,14 +240,37 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
         };
       },
       opts);
-  // (fanout n ms): n chunks on app.computePool(), each ms of CPU time.
+  // (fanout n ms): n chunks on app.computePool(), each ms of its thread's CPU time. parallel_for's
+  // caller takes chunks too, all of them if no worker joins in time (a busy machine), so a chunk
+  // on the kernel's thread waits, sleeping, until a worker has taken one (60 s at most: a starved
+  // worker can take seconds to get a core). The probe records the workers' chunks and their CPU
+  // time, and the kernel thread's CPU time over the whole fan-out.
   register_async_fn(
       env, host, "fanout",
       [&app, &p](std::span<const value_t> a) -> async_kernel {
         const int64_t n = int_arg(a, 0, 4), ms = int_arg(a, 1, 100);
         return [&app, &p, n, ms](async_call &) -> value_t {
+          const std::thread::id kernel_thread = std::this_thread::get_id();
+          const double kernel_cpu0 = thread_cpu_seconds();
           app.computePool().parallel_for(
-              static_cast<int>(n), [&](int) { spin(nullptr, ms, p); }, static_cast<int>(n));
+              static_cast<int>(n),
+              [&](int) {
+                if (std::this_thread::get_id() == kernel_thread) {
+                  const auto give_up = clock_type::now() + 60s;
+                  while (p.worker_chunks.load() == 0 && clock_type::now() < give_up)
+                    std::this_thread::sleep_for(1ms);
+                  spin(nullptr, ms, p);
+                  return;
+                }
+                ++p.worker_chunks;
+                const double cpu0 = thread_cpu_seconds();
+                spin(nullptr, ms, p);
+                p.worker_cpu_ns +=
+                    static_cast<int64_t>(std::llround(1e9 * (thread_cpu_seconds() - cpu0)));
+              },
+              static_cast<int>(n));
+          p.kernel_cpu_ns =
+              static_cast<int64_t>(std::llround(1e9 * (thread_cpu_seconds() - kernel_cpu0)));
           return value_t(n);
         };
       },
@@ -436,25 +484,21 @@ template <class Body> void for_engines(unsigned engines, Body body) {
 // ===========================================================================
 
 TEST(AsyncCalls, AS1_OtherProcessesStepWhileOneIsParked) {
+  // The calls end when the test says so, not after 50 ms that a stalled machine sleeps through. c
+  // is submitted once a and b are parked, and runs to its end: all of its steps are taken
+  // meanwhile.
   world w(async_sched);
-  const auto start = clock_type::now();
-  const int a = w.submit("(slow-op 2)");
-  const int b = w.submit("(slow-op 3)");
+  const int a = w.submit("(held-op 2)");
+  const int b = w.submit("(held-op 3)");
+  ASSERT_TRUE(w.pump([&] { return w.waiting(a) && w.waiting(b); }, 60.0));
   const int c = w.submit("(begin (set i 0) (while (< i 2000) (set i (+ i 1))) i)");
-  bool c_ran_while_parked = false;
-  uint64_t c_steps = 0;
-  ASSERT_TRUE(w.pump([&] {
-    const uint64_t steps = w.info(c).step_count;
-    if (w.waiting(a) && w.waiting(b) && steps > c_steps)
-      c_ran_while_parked = true;
-    c_steps = steps;
-    return w.finished(a) && w.finished(b) && w.finished(c);
-  }));
+  EXPECT_TRUE(w.pump([&] { return w.finished(c); }, 60.0));
+  EXPECT_TRUE(w.waiting(a) && w.waiting(b)) << "still parked when c ends";
+  w.p.release = true;
+  ASSERT_TRUE(w.pump([&] { return w.finished(a) && w.finished(b) && w.finished(c); }, 60.0));
   EXPECT_EQ(show(*w.result(a)), "4");
   EXPECT_EQ(show(*w.result(b)), "6");
   EXPECT_EQ(show(*w.result(c)), "2000");
-  EXPECT_TRUE(c_ran_while_parked);
-  EXPECT_LT(seconds_since(start), 5.0);
 }
 
 TEST(AsyncCalls, AS2_TheWholeProgramParks) {
@@ -903,14 +947,23 @@ TEST(AsyncCalls, AnIoCallIsChargedItsOneStep) {
 }
 
 TEST(AsyncCalls, AS22_AFanOutsCpuTimeIsCharged) {
-  if (std::thread::hardware_concurrency() < 4)
-    GTEST_SKIP() << "needs 4 cores";
+  if (std::thread::hardware_concurrency() < 2)
+    GTEST_SKIP() << "needs a compute-pool worker";
   for_engines(kSchedulers, [](unsigned e) {
     world w(e);
-    const int pid = w.run_to_end(w.submit("(fanout 4 100)"));
+    const int pid = w.submit("(fanout 4 100)");
+    // Its 0.4 s of CPU time can take much longer than run_to_end's 15 s on a starved machine.
+    ASSERT_TRUE(w.pump([&] { return w.finished(pid); }, 120.0)) << "the fan-out didn't end";
     const process_info i = w.info(pid);
-    EXPECT_GE(i.async_cpu_time, 0.3);
-    EXPECT_GT(i.async_cpu_time, i.async_time);
+    // Charged on top of the kernel thread's CPU time: the workers' chunks. Not checked against
+    // the run time, which the CPU time passes only if the chunks overlapped; on a busy machine
+    // they may run one after another.
+    ASSERT_GE(w.p.worker_chunks.load(), 1) << "no compute-pool worker took a chunk in 60 s";
+    const double worker_cpu = 1e-9 * double(w.p.worker_cpu_ns.load());
+    const double kernel_cpu = 1e-9 * double(w.p.kernel_cpu_ns.load());
+    EXPECT_GE(worker_cpu, 0.1);
+    EXPECT_GE(i.async_cpu_time, kernel_cpu + worker_cpu - 1e-6);
+    EXPECT_GE(i.async_cpu_time, 0.4 - 1e-6); // all four chunks
   });
 }
 

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cvc/ariadne/bind.h>
 #include <cvc/core/app.h>
@@ -289,6 +290,12 @@ std::array<float, 2> Backend::measure_text(const std::string &text, float size_p
 std::array<float, 2> Backend::measure_styled_text(const std::string &text, float size_px,
                                                   unsigned) const {
   return measure_text(text, size_px);
+}
+
+// CV8c: a backend without a clock of its own (a terminal) times a fixed widget's hover delays on
+// the steady clock.
+double Backend::ui_seconds() const {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {

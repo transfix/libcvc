@@ -24,6 +24,7 @@
 #include <cvc/gl/LodPyramidCache.h>  // a document's lod: true meshes' ladders
 #include <cvc/gl/SceneGraph.h>       // scene().computeGraphicsBounds()/appContext()/prefix
 #include <cvc/gl/SceneRenderer.h>    // view.render()/processUIEvents()/renderer()/windowClosed()
+#include <cvc/gl/SdlGamepad.h>       // set_gamepad: its readings, for the document
 #include <cvc/gl/Viewport.h>         // a scenes: entry's own viewport
 #include <cvc/gl/ViewportManager.h>  // ... added beside the main one
 #include <cvc/gl/ariadne/AriRuntime.h>
@@ -1261,6 +1262,7 @@ const local_user *AriRuntime::local_walker() const {
 
 void AriRuntime::set_gamepad(SdlGamepad *pad) {
   static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(pad);
+  app_rt_.runtime().post_pad(0, pad ? pad->held() : std::map<std::string, double>());
 }
 
 void AriRuntime::render() {

@@ -98,7 +98,8 @@ public:
              const std::string &cluster_id = std::string());
 
   // Connect to a peer's listening UDS. Sends HELLO. Returns true on
-  // success. Spawns a reader thread for the connection.
+  // success. Spawns a reader thread for the connection. False before
+  // start(): a transport takes connections only once it listens.
   bool connect_to_peer(const std::string &path,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
 

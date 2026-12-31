@@ -605,6 +605,16 @@ struct Host {
     dirty = true;
   }
 
+  // Of the windows `ids`, the one furthest back on the desktop: null when none is there.
+  TView *furthest_back(const std::vector<std::string> &ids) {
+    TView *back = nullptr;
+    for (TView *v = TProgram::deskTop->first(); v != nullptr; v = v->nextView()) // front to back
+      for (const std::string &id : ids)
+        if (const auto w = windows.find(id); w != windows.end() && w->second == v)
+          back = v;
+    return back;
+  }
+
   // One walk, then make the desktop match it. `may_popup`: after an event, where a context menu
   // the event opened is shown (show_context); not from the idle tick.
   void sync(bool may_popup = false) {
@@ -635,7 +645,10 @@ struct Host {
         auto *win = new ContentWindow(r, *this, hw.id, hw.title, hw.closable, hw.resizable);
         win->shown_title = hw.title;
         win->user_sized = hw.user_sized; // reopened after the user resized it: still theirs
-        desk->insert(win);
+        if (TView *const over = furthest_back(hw.behind)) // behind it: before the next one down
+          desk->insertBefore(win, over->nextView());
+        else
+          desk->insert(win);
         it = windows.emplace(hw.id, win).first;
       } else if (ContentWindow *win = it->second;
                  !win->user_sized && !(win->state & sfDragging) && want != win->size) {
