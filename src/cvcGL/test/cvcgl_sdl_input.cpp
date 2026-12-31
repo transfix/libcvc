@@ -5,6 +5,8 @@
 
 #include <cstdio>
 #include <cvc/gl/SdlInput.h>
+#include <string>
+#include <vector>
 
 #ifdef CVC_ENABLE_SDL
 #include <SDL3/SDL.h>
@@ -48,11 +50,24 @@ int main() {
   be.button.y = 6.0f;
   SDL_PushEvent(&be);
 
+  // The window's focus: lost to another window, then the browser's page hidden, then gained. A
+  // window shown that has not the keyboard's focus (none is open here) says nothing.
+  for (const Uint32 type : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_HIDDEN,
+                            SDL_EVENT_WINDOW_SHOWN, SDL_EVENT_WINDOW_FOCUS_GAINED}) {
+    SDL_Event we;
+    SDL_zero(we);
+    we.type = type;
+    SDL_PushEvent(&we);
+  }
+
   const std::vector<cvc::gl::InputEvent> evs = in.poll();
 
   using Kind = cvc::gl::InputEvent::Kind;
   bool sawKey = false, sawMove = false, sawButton = false;
+  std::string focus; // the focus events, in order
   for (const auto &e : evs) {
+    if (e.kind == Kind::FocusLost || e.kind == Kind::FocusGained)
+      focus += e.kind == Kind::FocusLost ? "lost " : "gained ";
     if (e.kind == Kind::KeyDown && e.key == "A")
       sawKey = true;
     if (e.kind == Kind::MouseMove && e.x == 12.0f && e.y == 34.0f)
@@ -71,6 +86,10 @@ int main() {
   }
   if (!sawButton) {
     std::printf("FAIL: mouse-button-down (1) not translated\n");
+    rc = 1;
+  }
+  if (focus != "lost lost gained ") {
+    std::printf("FAIL: the window's focus events: %s\n", focus.c_str());
     rc = 1;
   }
   if (rc == 0)

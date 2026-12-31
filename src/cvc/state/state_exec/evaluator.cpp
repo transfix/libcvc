@@ -346,6 +346,14 @@ value_t evaluator::eval_form(const value_t &expr, const environment_ptr &env) {
     return do_assign_outer(args, env);
   case detail::special_form::ref:
     return do_ref(args, env);
+  case detail::special_form::incr:
+    return do_step(args, env, 1, false);
+  case detail::special_form::decr:
+    return do_step(args, env, -1, false);
+  case detail::special_form::post_incr:
+    return do_step(args, env, 1, true);
+  case detail::special_form::post_decr:
+    return do_step(args, env, -1, true);
   case detail::special_form::none:
   case detail::special_form::yield:
   case detail::special_form::break_:
@@ -507,6 +515,22 @@ value_t evaluator::do_assign_outer(const std::vector<value_t> &args, const envir
   auto val = eval_internal(args[1], env);
   detail::assign_outer(*env, name.name, val, nullptr);
   return val;
+}
+
+// ++x, --x, x++ and x--: a name changes where it is bound; a state node is (state-incr PATH
+// delta) or (state-fetch-incr ...), an element (incr-at x i ... delta) or (fetch-incr-at ...), as
+// in the stackless evaluator.
+value_t evaluator::do_step(const std::vector<value_t> &args, const environment_ptr &env,
+                           int64_t delta, bool post) {
+  const char *form = detail::step_form_name(delta, post);
+  const detail::assign_plan plan = detail::plan_step(args, form, post);
+  if (plan.name)
+    return detail::step_name(*env, plan.name->name, delta, post, nullptr, form);
+  const value_t by(delta);
+  const std::string_view callee(plan.callee);
+  const std::size_t segments =
+      callee == detail::kStateIncr || callee == detail::kStateFetchIncr ? plan.operands.size() : 0;
+  return call_form(plan.callee, plan.operands, &by, segments, form, env);
 }
 
 // (ref seg ...): (state-ref PATH).

@@ -1015,6 +1015,26 @@ value_t builtin_set_at(call_args args) {
                                    ": a list takes an int index, a dict a string key");
 }
 
+// (incr-at x i ... delta) and (fetch-incr-at x i ... delta): add `delta` to the number at x[i]...
+// (as at reaches it) and store the sum there, as set-at does; incr-at returns the sum,
+// fetch-incr-at the number that was there. ++x[i] and x[i]++ call them, and so do ++(nth xs i) and
+// the rest. An int plus an int stays an int (an overflow is an ArithmeticError); anything but a
+// number there is a TypeError.
+static value_t add_at(call_args args, const char *who, bool fetch) {
+  const std::span<const value_t> a = args;
+  expect_min(a, 3, who);
+  const value_t old = builtin_at(a.first(a.size() - 1));
+  const value_t sum = detail::add_number(old, a.back(), who);
+  std::vector<value_t> set(a.begin(), a.end() - 1);
+  set.push_back(sum);
+  builtin_set_at(call_args(set, args.context()));
+  return fetch ? old : sum;
+}
+
+value_t builtin_incr_at(call_args args) { return add_at(args, "incr-at", false); }
+
+value_t builtin_fetch_incr_at(call_args args) { return add_at(args, "fetch-incr-at", true); }
+
 value_t builtin_del_attr(std::span<const value_t> args) {
   expect_exact(args, 2, "del-attr");
   auto &d = as_dict_mut(args[0], "del-attr");
@@ -1600,6 +1620,8 @@ environment_ptr builtins::make_default_environment() {
   // Indexing: x[i] is (at x i)
   register_fn(env, "at", builtin_at);
   register_fn(env, "set-at", builtin_set_at);
+  register_fn(env, "incr-at", builtin_incr_at);
+  register_fn(env, "fetch-incr-at", builtin_fetch_incr_at);
   register_fn(env, "del-attr", builtin_del_attr);
 
   // OOP

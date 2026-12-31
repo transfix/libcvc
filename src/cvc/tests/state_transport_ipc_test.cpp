@@ -89,8 +89,25 @@ TEST(StateTransportIpcTest, StartStopBindsAndUnlinks) {
 
 TEST(StateTransportIpcTest, ConnectFailsWhenPeerMissing) {
   cvc::state_transport_ipc t;
+  t.start(make_socket_path("dialer"), "A", "C");
   auto path = make_socket_path("noserver");
   EXPECT_FALSE(t.connect_to_peer(path, std::chrono::milliseconds(50)));
+}
+
+// A transport dials only once it listens, as state_transport_grpc. Before, a connect before
+// start() was taken: its reader thread ended at once (it runs while the transport does), so
+// nothing it was sent arrived, and stop() (a no-op before start) left the thread joinable, so the
+// transport's destruction called std::terminate.
+TEST(StateTransportIpcTest, AConnectBeforeStartIsRefused) {
+  cvc::state_transport_ipc server;
+  auto path = make_socket_path("server");
+  server.start(path, "S", "C");
+  {
+    cvc::state_transport_ipc t;
+    EXPECT_FALSE(t.connect_to_peer(path, std::chrono::milliseconds(200)));
+    EXPECT_EQ(t.connection_count(), 0u);
+  }
+  server.stop();
 }
 
 TEST(StateTransportIpcTest, TwoEndpointConvergence) {

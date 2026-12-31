@@ -233,7 +233,7 @@ imports phast and copies none of it.
   batch has converged, so a block that converged early can take extra iterations there.
   The difference is far below the golden tolerance at the fixtures' step sizes.
 
-## Phase 6: the C-PHAST lab (planned)
+## Phase 6: the C-PHAST lab
 
 Decided by Joe (2026-11-14): after Phase 5, build a demo, gym and lab for C-PHAST, with
 MuJoCo's actuation and physics in the libcvc world. The first robot is the Unitree Go2,
@@ -262,6 +262,25 @@ which lines up with the paper's Go2 push-recovery study.
   recovery first), and C-PHAST as a model-based planning baseline.
 - **Where it runs.** Natively in Ariadne first. The browser later: cvcpkg has mujoco for wasm
   and wasm-mt, and the TPHT site already runs MuJoCo in a page.
+
+**Built so far: the Go2 lab** (`docs/MUJOCO.md`, "The Go2 lab"). MuJoCo's Go2 as a plant
+for the lab, ahead of C-PHAST's half of it:
+
+- `cvc::physics::legged_robot`: velocity commands, direct joint targets or torques, pushes
+  (wrenches on any body), the base, joint and foot state, contacts, energy (motors, copper,
+  idle, cost of transport), and snapshots that replay to the bit.
+- A hand-written trot that stands, walks and steps to catch itself after a push
+  (`go2_gait_controller`), standing in for a trained policy.
+- Trained policies drop in as `"cvc-legged-policy/1"` files (`docs/LEGGED_POLICY.md`):
+  `tools/legged_policies/convert_policy.py` converts rsl_rl's TorchScript, ONNX and training
+  checkpoints, with presets for legged_gym's and IsaacLab's Go2 observations. libcvc gains no
+  runtime dependency.
+- nav agents on Go2s: `plant_kind::legged`, `plant_host` "legged:go2".
+- pycvc `legged_robot` and `legged_plant`, and `examples/legged/go2_lab.py` (walk, push,
+  the push-limit table).
+
+Still to come: the decision points, candidate rollouts and action cards; the composition
+demos; the gym's scenario registry; the Jolt world around the robot.
 
 **What it depends on**
 

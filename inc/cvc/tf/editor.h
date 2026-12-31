@@ -51,10 +51,12 @@ struct handle {
 };
 
 // Screen geometry of one widget instance, in pixels (y grows downward). The strip may have zero
-// height (hidden).
+// height (hidden). `grab_x` / `grab_y`: how much farther than kBarGrab and kHandleHalf a handle is
+// grabbed, across and down (a terminal reports the pointer at a cell's middle: half a cell).
 struct layout {
   float canvas_x = 0.f, canvas_y = 0.f, canvas_w = 0.f, canvas_h = 0.f;
   float strip_x = 0.f, strip_y = 0.f, strip_w = 0.f, strip_h = 0.f;
+  float grab_x = 0.f, grab_y = 0.f;
 };
 
 // Per-instance view state that is NOT part of the model (the core persists it per widget).

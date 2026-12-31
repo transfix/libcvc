@@ -436,6 +436,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# The Go2 lab (legged_policy.h, go2_gait.h, legged_robot.h, legged_plant.h): the checkpoint format
+# against torch (data/legged_policies, tools/legged_policies) in every lane; the Go2 on the
+# Menagerie's model with CVC_WITH_MUJOCO (skipped without). CVC_LEGGED_MEASURE=1 adds the
+# push-recovery table.
+add_executable(physics_legged_test physics_legged_test.cpp)
+target_compile_definitions(physics_legged_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
 target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
@@ -803,6 +809,7 @@ set(TEST_TARGETS
   physics_dyn_boat_plant_test
   physics_mujoco_robot_test
   physics_g1_walk_test
+  physics_legged_test
   geometry_height_field_test
   world_geometry_test
   nav_world_planes_test
@@ -1365,6 +1372,10 @@ target_link_libraries(ariadne_requires_test
     GTest::gtest
     GTest::gtest_main
 )
+# CVC_REQUIRE_WSS: relay.wss must hold, rather than only agree with the transport.
+if(CVC_REQUIRE_WSS AND CVC_ENABLE_WS AND NOT EMSCRIPTEN)
+  target_compile_definitions(ariadne_requires_test PRIVATE CVC_REQUIRE_WSS=1)
+endif()
 
 # Ariadne's registries are each app's own (P0a step 2): two apps, order, apps on threads.
 target_link_libraries(ariadne_registries_test
@@ -1458,6 +1469,13 @@ target_link_libraries(net_http_client_test
     GTest::gtest
     GTest::gtest_main
 )
+# Its own-CA cases serve https with a certificate made as they run (local_https_server.h, OpenSSL);
+# without libssl they are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_http_client_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_http_client_test PRIVATE CVC_HTTP_TEST_TLS=1)
+endif()
 
 target_link_libraries(ariadne_data_test
   PRIVATE
@@ -1519,8 +1537,11 @@ if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
   target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
-  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it. A copy of it
+  # runs from a prefix whose lib/ links libcvc's directory.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_compile_definitions(ariadne_sandbox_process_test PRIVATE
+                             CVC_TEST_LIBCVC_DIR="$<TARGET_FILE_DIR:cvc>")
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
@@ -1552,6 +1573,8 @@ if(TARGET ariadne_sandbox_process_test)
   endif()
   target_compile_features(ariadne_sandbox_confine_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_confine_test ari-sandbox-test)
+  # SH17g: the nicotina golden's applications run in processes of their own, ari-sandbox-test's.
+  add_dependencies(shell_remote_golden ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -3500,6 +3523,12 @@ target_link_libraries(physics_g1_walk_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(physics_legged_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(physics_pose_tracker_test
   PRIVATE
@@ -3619,6 +3648,21 @@ if(TARGET state_transport_ws_test)
       GTest::gtest_main
   )
   target_compile_features(state_transport_ws_test PRIVATE cxx_std_17)
+  # Its wss:// cases end TLS in front of the relay with OpenSSL, under a certificate made as they
+  # run (local_https_server.h). Without libssl they are left out; without libcvc's wss:// (libcurl)
+  # they skip. With CVC_REQUIRE_WSS (CI's lanes) they fail rather than skip, and a configure that
+  # would leave them out stops.
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+    target_link_libraries(state_transport_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_WS_TEST_TLS=1)
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(FATAL_ERROR "CVC_REQUIRE_WSS: state_transport_ws_test's wss:// cases need OpenSSL's "
+                        "libssl, which this configure did not find")
+  endif()
+  if(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_REQUIRE_WSS=1)
+  endif()
   list(APPEND TEST_TARGETS state_transport_ws_test)
 endif()
 
@@ -3921,6 +3965,7 @@ target_compile_features(physics_dyn_4w_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_dyn_boat_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_mujoco_robot_test PRIVATE cxx_std_17)
 target_compile_features(physics_g1_walk_test PRIVATE cxx_std_20)
+target_compile_features(physics_legged_test PRIVATE cxx_std_17)
 target_compile_features(geometry_height_field_test PRIVATE cxx_std_17)
 target_compile_features(world_geometry_test PRIVATE cxx_std_17)
 target_compile_features(nav_world_planes_test PRIVATE cxx_std_17)
@@ -4140,7 +4185,8 @@ cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_canvas_test)
 # The terminals' canvas cases again under NO_COLOR (FTXUI then has no colours, read once): a
-# headless draw sets its palette for its own walk, and a press's walk must build what it drew.
+# headless draw sets its palette for its own walk, and a press's walk must build what it drew. The
+# charts and plots drawn as pictures (CV8a) are among them.
 add_test(NAME ariadne_canvas_test_no_color
          COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
 set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")
@@ -4722,6 +4768,7 @@ cvc_discover_tests(physics_dyn_4w_plant_test)
 cvc_discover_tests(physics_dyn_boat_plant_test)
 cvc_discover_tests(physics_mujoco_robot_test)
 cvc_discover_tests(physics_g1_walk_test)
+cvc_discover_tests(physics_legged_test)
 cvc_discover_tests(geometry_height_field_test)
 cvc_discover_tests(world_geometry_test)
 cvc_discover_tests(nav_world_planes_test)
@@ -4744,6 +4791,34 @@ if(TARGET state_transport_grpc_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+# A libcurl whose TLS can't take a CA from memory (transfix/libcvc#2098): with the system's GnuTLS
+# libcurl in place of the build's (with_gnutls_curl.py; Linux, through LD_LIBRARY_PATH), a wss://
+# dial and an https request with a CA of their own fail, saying why, and never verify against the
+# default roots instead. A machine without that libcurl skips, unless CVC_REQUIRE_WSS (CI's
+# lanes, on Ubuntu, where git's libcurl3t64-gnutls is it).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(Python3_EXECUTABLE)
+    set(_gnutls_tests)
+    set(_with_gnutls "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/with_gnutls_curl.py")
+    if(CVC_REQUIRE_WSS)
+      list(APPEND _with_gnutls --require) # no GnuTLS libcurl fails the run
+    endif()
+    if(TARGET state_transport_ws_test)
+      add_test(NAME state_transport_ws_gnutls_ca
+               COMMAND ${_with_gnutls} $<TARGET_FILE:state_transport_ws_test>
+                       --gtest_filter=*CantTakeIt*)
+      list(APPEND _gnutls_tests state_transport_ws_gnutls_ca)
+    endif()
+    add_test(NAME net_http_client_gnutls_ca
+             COMMAND ${_with_gnutls} $<TARGET_FILE:net_http_client_test> --gtest_filter=*CantTakeIt*)
+    list(APPEND _gnutls_tests net_http_client_gnutls_ca)
+    set_tests_properties(${_gnutls_tests} PROPERTIES TIMEOUT 120
+                         SKIP_REGULAR_EXPRESSION "no GnuTLS libcurl on this machine")
+  endif()
 endif()
 if(TARGET call_rooms_relay_test)
   cvc_discover_tests(call_rooms_relay_test)

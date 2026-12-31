@@ -126,6 +126,8 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | `set` | `(set x 42)` | Bind a variable |
 | `<-` | `(<- place value)` | Assign: a name as `set` does, a state node typed, or a list or dict element. Returns the value; see [Places](#places-----and-ref) |
 | `<<-` | `(<<- name value)` | Assign `name` in the nearest enclosing scope that binds it, not this one |
+| `++`, `--` | `(++ place)`, `++x` | Add or subtract 1 at a place `<-` writes; returns the new value ([Increment and decrement](STATE_EXEC_GRAMMAR.md#increment-and-decrement)) |
+| `post++`, `post--` | `(post++ place)`, `x++` | The same; returns the old value |
 | `ref` | `(ref seg ...)` | The state node at the path its segments join to, read typed: an `int` node is an int. `@path` is `(ref "path")` |
 | `defun` | `(defun name (params...) body...)` | Define a named function |
 | `lambda` | `(lambda (x y) (+ x y))` | Anonymous function |
@@ -269,6 +271,9 @@ converts its arguments
 `list.append` does. A list `x` is one element: `(append (list 1) (list 2 3))` is `(1 (2 3))`.
 To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
+**Steps:** `(incr-at x i ... delta)` adds `delta` to the number at `x[i ...]`, stores the sum
+there as `set-at` does and returns it; `fetch-incr-at` returns the number that was there.
+`++x[i]` and `x[i]++` call them.
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
 **Conversion:** `int` (to integer), `float` (to float), `bool` (to a bool, as C converts)
 **I/O:** `print`
@@ -2545,13 +2550,14 @@ crossed a 1024-node boundary.
 
 #### Atomic single-node updates
 
-Three natives read and write one node in one step, under one hold of the node's mutex. No other
+Four natives read and write one node in one step, under one hold of the node's mutex. No other
 writer can land between the read and the write: not another process, not another thread, not
 the host.
 
 ```lisp
 (state-incr "stats.hits")              ;; => 1, then 2, ...: the new number
 (state-incr "stats.load" 0.5)          ;; a float delta makes a float
+(state-fetch-incr "stats.hits")        ;; => the number before: @stats.hits++ calls it
 (state-cas "jobs.j7.owner" nil "me")   ;; => #t when it was absent or "", and is now "me"
 (state-cas "jobs.j7.owner" "me" nil)   ;; => #t: released, so it can be claimed again
 (state-swap "config.mode" "fast")      ;; => the value it replaced (nil when absent or "")
@@ -2563,8 +2569,8 @@ the host.
   whose `native_type` names `read_only_error`) instead of writing the link node as `state-set`
   would. So a compare and its write always see the same node. A read-only node raises the same
   error.
-- **Absent nodes.** An absent node is made when the native writes: `state-swap` and `state-incr`
-  always, and `state-cas` only when its `expected` is `nil`.
+- **Absent nodes.** An absent node is made when the native writes: `state-swap`, `state-incr` and
+  `state-fetch-incr` always, and `state-cas` only when its `expected` is `nil`.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
@@ -2573,7 +2579,9 @@ the host.
   and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
   node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
   matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
-- **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
+- **`state-incr` and `state-fetch-incr`.** `state-fetch-incr` is `state-incr` returning the number
+  the node held before (0 for an absent or empty node): `@path++` calls it, and `++@path`
+  `state-incr`. Each reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
   overflow is an `ArithmeticError`. Otherwise the sum is a float, stored in its shortest

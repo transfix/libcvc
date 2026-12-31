@@ -355,6 +355,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_image:test_pycvc_image.py
              pycvc_model:test_pycvc_model.py
              pycvc_state:test_pycvc_state.py
+             pycvc_distributed_state:test_pycvc_distributed_state.py
              pycvc_async:test_pycvc_async.py
              pycvc_exec:test_pycvc_exec.py
              pycvc_exec_async:test_pycvc_exec_async.py
@@ -443,6 +444,11 @@ if(CVC_BUILD_PYCVC_CORE)
   add_test(NAME pycvc_mujoco
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_pycvc_mujoco.py)
   set_tests_properties(pycvc_mujoco PROPERTIES ENVIRONMENT "${_pycvc_mujoco_env}")
+  # The Go2 lab (legged_robot, legged_plant, policy files): the policy files in every build, the
+  # robot with CVC_WITH_MUJOCO and the Menagerie.
+  add_test(NAME pycvc_legged
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_pycvc_legged.py)
+  set_tests_properties(pycvc_legged PROPERTIES ENVIRONMENT "${_pycvc_mujoco_env}")
 endif() # CVC_BUILD_PYCVC_CORE
 
 # ── pycvc_gl — direct wrap of the cvcGL scene graph (scriptable; needs VTK) ──
