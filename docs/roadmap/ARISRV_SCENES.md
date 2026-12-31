@@ -5,6 +5,10 @@ revision folds those answers in, along with a review of 3.4 against ARIADNE_SHEL
 working on the shell's mounts and DSL processes. Nothing here is built yet. It follows GB5 part 1
 (transfix/libcvc#1527), where an rcon admin's Regenerate remakes the server's generated world.
 
+[ARISRV_APPS.md](ARISRV_APPS.md) (scope, 2026-12-30) extends SC3, SC5, SC7 and SC8 to many
+rooms per relay, each run by an application an admin pushes or moves in, and to client-side code
+that stock clients get from the relay.
+
 The owner, 2026-11-24: "when we change the terrain, where are the spawn points set for avatars and
 vehicles? do we have a way to set spawn points? Im rethinking how we get the server to change
 scenes, including loading pregenerated data like the austin bundle".

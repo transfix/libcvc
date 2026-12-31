@@ -218,10 +218,12 @@ public:
   int actuator(const std::string &name) const;
   int body(const std::string &name) const;
   int geom(const std::string &name) const;
+  int joint(const std::string &name) const; // MuJoCo's joint id, as actuator_joint() gives it
   std::string actuator_name(int i) const;
   std::string body_name(int b) const;
   std::string geom_name(int g) const;
   int geom_body(int g) const;
+  int body_parent(int b) const; // the world (0) is its own
   // The terrain's geom (-1 when the model's floor was kept).
   int terrain_geom() const;
   // Actuator i's joint (MuJoCo's id) and where its angle is in qpos and its speed in qvel.
@@ -306,6 +308,9 @@ public:
   // Body b's centre (its frame's origin) and rotation now.
   vec3 body_position(int b) const;
   quat body_rotation(int b) const;
+  // Body b's centre of mass and geom g's centre now (world).
+  vec3 body_com(int b) const;
+  vec3 geom_position(int g) const;
 
   // --- the last step -------------------------------------------------------------------------
   // What each actuator applied (N m), and the contacts that acted: empty before the first step
