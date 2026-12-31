@@ -77,7 +77,8 @@ struct distributed_state_config {
 
   transport_kind transport = transport_kind::inproc;
   std::string listen_address;     // for ipc/grpc: socket path or host:port
-  std::vector<std::string> seeds; // peer endpoints to connect to
+  std::vector<std::string> seeds; // peer endpoints to connect to (ipc/grpc: needs listen_address,
+                                  // since a transport dials only once it listens; join throws)
   std::vector<distributed_state_mount> mounts;
 
   bool enforce_authority = false;

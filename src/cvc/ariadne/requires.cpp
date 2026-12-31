@@ -8,6 +8,9 @@
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
+#ifdef CVC_ENABLE_WS
+#include <cvc/state/state_transport_ws.h> // relay.wss: does this build dial wss://
+#endif
 #include <map>
 #include <mutex>
 #include <set>
@@ -163,6 +166,18 @@ std::span<const TokenRule> rules() {
       {{"relay", "the document is a relay's server document (arisrv --doc): server: publish:, "
                  "the room at `room`, the world clock at sim.tick"},
        [](const HostFacts &f) { return f.relay; }},
+      // A fact of the build, the same on every host it makes: a launcher reads it from
+      // `ari host-info --json` to pick a relay URL before it starts a host.
+      {{"relay.wss", "the host joins a relay at a wss:// URL (--relay, a relay: block's url:, "
+                     "relay-open), its certificate verified as https:// verifies one: the "
+                     "page's WebSocket in a browser, libcurl's TLS natively"},
+       [](const HostFacts &) {
+#ifdef CVC_ENABLE_WS
+         return cvc::state_transport_ws::dials_wss();
+#else
+         return false;
+#endif
+       }},
       {{"saved.mounted", "a mounted application's own saved: keys are kept across runs, in its "
                          "record beside its answers (ari run, arigl, a browser page, under an "
                          "outermost document with a saved: block)"},

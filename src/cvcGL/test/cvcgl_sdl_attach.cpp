@@ -194,6 +194,38 @@ int main() {
   cvc::gl::SdlInput in;
   chk(in.attach(win) && in.attached(), "SdlInput takes the window's events");
 
+  // The window's focus events, among its keys and in their order; the window's own (it may gain
+  // or lose the desktop's focus as this runs) may come between.
+  {
+    in.poll();
+    const auto focus = [&](Uint32 type) {
+      SDL_Event e{};
+      e.type = type;
+      e.window.windowID = id;
+      SDL_PushEvent(&e);
+    };
+    key(id, SDLK_F5, true);
+    focus(SDL_EVENT_WINDOW_FOCUS_LOST);
+    key(id, SDLK_F5, false);
+    focus(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    view.processUIEvents();
+    using K = cvc::gl::InputEvent::Kind;
+    std::string got;
+    for (const cvc::gl::InputEvent &e : in.poll()) {
+      if (e.kind == K::KeyDown || e.kind == K::KeyUp)
+        got += (e.kind == K::KeyDown ? "down:" : "up:") + e.key + " ";
+      else if (e.kind == K::FocusLost || e.kind == K::FocusGained)
+        got += e.kind == K::FocusLost ? "lost " : "gained ";
+    }
+    std::size_t at = 0;
+    for (const char *want : {"down:F5", "lost", "up:F5", "gained"}) {
+      at = got.find(want, at);
+      if (at == std::string::npos)
+        break;
+    }
+    chk(at != std::string::npos, "the window's focus lost and gained come with its keys: " + got);
+  }
+
   key(id, SDLK_LEFT, true);
   key(id, SDLK_LEFT, false);
   key(id, SDLK_PAGEUP, true);

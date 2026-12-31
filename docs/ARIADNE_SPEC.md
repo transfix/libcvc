@@ -375,6 +375,9 @@ field names with `bind:` is resolved in the slot's scope.
   - With `own` on, such an entry is held, its `status` `starting`, until its process has started
     and answered. Nothing of its document runs before then, its `init:` included. Past `max`, the
     entry is refused, naming the limit.
+  - An entry that opens after one asked for later opens its windows behind that one's, without
+    the focus, so the order they stack in does not depend on which process answered first. A
+    modal window, and one raised by `tree.<id>.raise`, still comes to the front.
   - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
@@ -667,7 +670,8 @@ The focus moves as in a click-to-focus window manager:
    granted without the user (the `override` is `always`, or the user allowed an earlier request in
    the run) puts the application in front. It takes the focus as well only if it has the focus
    already, the user's own input to it came within the last second, the user has given no input
-   to anything since it opened, or the main view had the focus with nothing in front. Otherwise
+   (a key, a press or a gamepad's button) to anything since it opened, or the main view had the
+   focus with nothing in front. Otherwise
    the focus stays where it was, and the application asks for attention: the reader writes
    `ariadne.apps.<key>.attention` as `1` (`<key>` is the application's key in the reader's
    application mirror, guide §5.25) and marks its menu, until it gets the focus, leaves the front
@@ -1144,6 +1148,18 @@ the token it warns and is ignored.
   (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
   `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
   When the host says its window lost the focus, every key is let go (§6.1, rule 6).
+- `ariadne.input.pads.<slot>` holds what the gamepad the host has in that slot (0 to 3) reads now:
+  a JSON object of its inputs that are not zero, to a thousandth (`{"A":1,"LeftX":-0.5}`, `{}` for
+  none). A button is 1: `A`, `B`, `X` and `Y` (by position, as an Xbox controller has them), `LB`,
+  `RB`, `Back`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`, `DPadDown`, `DPadLeft`,
+  `DPadRight`. A trigger is 0 to 1: `LT`, `RT`. A stick's axis is -1 to 1, left and up below zero:
+  `LeftX`, `LeftY`, `RightX`, `RightY`. They are as the gamepad reports them: no dead zone is
+  applied, so a stick at rest may read a few hundredths. `ariadne.input.pad` is slot 0's. Each is
+  written when it changes, whether or not there is an `on_key:`, only in the one scope that has the
+  focus (§6.1): the document's while no application has it and no application's modal prompt shows,
+  or a ticking mount's while it gets `ariadne.input.keys`. It is written `{}` once as that stops,
+  as it is when the host says its window lost the focus. A scope no gamepad was held in has
+  neither leaf. arigl reads the first gamepad plugged in, as slot 0; a terminal has none.
 
 **Guide:** §2.3, §6.3.
 
@@ -1656,7 +1672,18 @@ connection its principal may share, and left as it closes; a `load:` module's is
 reader warns.
 
 - **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
-  none and leave it to the host.
+  none and leave it to the host. It is `grpc://host:port`, `grpcs://host:port`,
+  `ws://host[:port][/path]` or `wss://host[:port][/path]`; a browser page dials only the last two.
+- **TLS.** For `grpcs://` and `wss://` the relay's certificate must chain to `ca`'s certificates
+  when the block or the host (`--relay-ca FILE`) gives them, and to default roots when neither
+  does: gRPC's for `grpcs://`, and for `wss://` the system's, which the host's `https://` requests
+  use (a browser page's own). It must name the URL's host or address. A certificate that does not
+  is a relay that could not be reached, with the reason after the URL, as in `could not reach
+  wss://relay.example/relay-ws: the relay's certificate failed verification: ...`. A `ca` (or
+  `--relay-ca`) that can't be read or is empty is an error. A host that cannot verify against
+  the given CA alone fails the dial the same way, and never verifies against default roots in
+  its place. A host that cannot dial `wss://` at all refuses such a URL as malformed, and its
+  capability `relay.wss` (§11.9) does not hold.
 - **The join** is made at the load, before `init:` runs, except when it waits for a credential's
   token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
   are begun at the load and made from the frames.
@@ -3841,8 +3868,10 @@ A transfer-function editor bound to a key holding a `cvc::tf::model` as text
   `show_color:`, `show_opacity:`, `show_isocontours:`, `log_histogram:` and `info:` set the first
   view. `height:` is its height in px.
 - No `bind:` warns, and the widget draws a text saying so. A layer or a preset not known warns.
-- Without an editor of its own, the backend gets one composed of sliders, colour pickers and
-  buttons.
+- The core draws it on canvas primitives (a zoom strip, the canvas, an axis), with its right-click
+  menu, popups and tooltips through the backend's calls; a terminal adds rows of sliders, colour
+  pickers and buttons under its picture. A backend that draws no canvas, or a terminal without
+  colour, gets the whole editor composed of those rows.
 
 **Guide:** §5.4.
 
@@ -4117,8 +4146,12 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 - No `bind:` warns. `on:` without `pick:` warns: it never runs. A ramp stop that is not
   `[value, colour]`, a `cell_size:` not above 0, a `gap:` below 0, a `legend:` not known and a bad
   `mark_color:` each warn, and the default applies.
-- Without a heatmap of its own, the backend shows the label, a line of column labels, then a line
-  per row with each cell's text (else its value), `*` after a marked cell and `.` for no value.
+- The core lays the heatmap out and draws it on the canvas's primitives (Backend::canvas): in px
+  where the backend has pixels, on whole cells in a terminal, where the canvas takes the
+  keyboard's focus with a `pick:` or an `on_click:` (the arrows move a cell, Enter or Space clicks
+  it). A backend that draws no picture shows the label, a line of column labels, then a line per
+  row with each cell's text (else its value), `*` after a marked cell and `.` for no value, then
+  the legend's stops.
 
 **Guide:** §4.
 
@@ -4619,7 +4652,9 @@ column.
 | `"closure"` | a function made by `lambda`, `defun` or `defclass` |
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
-| `"data_object"` | a value a host made: a volume, a mesh, a stream |
+| `"volume"` | a volume a host made or loaded: a `data:` block's, `state-data-get`'s |
+| `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
+| `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
 - Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included. Nil is not
   false: `(= #f nil)` and `(is-null #f)` are false.
@@ -4636,8 +4671,11 @@ column.
 - A string is its text between double quotes, with nothing escaped.
 - Bytes are `b"…"`: printable ASCII as it is, `"` and `\` escaped, every other octet `\xNN`.
 - A symbol is its name. A list is `(a b c)`, a dict `{"k": v, "k2": w}`.
-- A function is `<closure>` or `<native_fn>`, a generator `<generator>`, a host value
-  `<data_object:TYPE>`.
+- A function is `<closure>` or `<native_fn>`, a generator `<generator>`.
+- A volume is `#<volume 64x64x64 float>`: its dimensions and its voxel type. A mesh is
+  `#<mesh 8 points 12 tris>`: its points and each kind of element it has (`lines`, `tris`,
+  `quads`, `tets`, `hexes`). Any other host value is `<data_object:TYPE>`. None of these reads
+  back as the value.
 - Past 64 KiB the text stops, and ends with `…` (U+2026).
 
 **Errors.** A built-in that fails raises an exception (§11.3, *Errors and exceptions*), which a
@@ -6271,9 +6309,11 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
 
-- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots) or
-  `ws://host:port[/path]`; in the browser build, `ws://` or `wss://`. An empty `url`, another
-  scheme, a gRPC URL with a path, or a transport the build lacks is a `ValueError`.
+- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots),
+  `ws://host:port[/path]` or `wss://host[:port][/path]` (TLS, under the system's roots, §8.6
+  `relay:`); in the browser build, `ws://` or `wss://`. An empty `url`, another scheme, a gRPC URL
+  with a path, or a transport the build lacks (`wss://` where `relay.wss` does not hold) is a
+  `ValueError`.
 - The options: `call`, a call token; or `token`, a room token, with `room`, its room (`standup`);
   and `name`, the start of the participant id (`call` on a call's link, else `link`). The
   participant id is `name` with each byte that is not an ASCII letter or digit made `_`, with `n_`
@@ -6701,9 +6741,10 @@ is replaced. `mol.dock-input` sets no preset.
   `TypeError`.
 - `mol.pose-rmsd` of two molecules with different atom counts is a `ValueError`; of two with no
   atoms, 0.
-- The data objects these verbs make print (§11.1) as `<data_object:cvc::volume>` (volumes),
-  `cvc::geometry` (meshes), `cvc::mol::f2d_points`, `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`),
-  `cvc::mol::molecule`, `cvc::mol::dock_input` and `cvc::mol::dock_results`.
+- The volumes and meshes these verbs make print (§11.1) as `#<volume ...>` and `#<mesh ...>`,
+  and their other data objects as `<data_object:TYPE>`: `cvc::mol::f2d_points`,
+  `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`), `cvc::mol::molecule`, `cvc::mol::dock_input` and
+  `cvc::mol::dock_results`.
 
 **Guide:** §5.4, §5.17.
 
@@ -6770,8 +6811,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
-  guide's §5.7 says when each holds.
+  `browser`, `relay`, `relay.wss`, `saved.mounted`, `python`, `python.<module>`, `wasm`,
+  `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

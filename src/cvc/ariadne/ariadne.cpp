@@ -17,6 +17,7 @@
 #include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/signals2/connection.hpp> // the read-lane cache's watch on the state tree
 #include <cassert>
@@ -3344,6 +3345,15 @@ struct Runtime::Impl {
   bool keys_held_changed_ = false;
   std::string keys_held_text_ = "[]"; // what ariadne.input.keys last got
   void note_key_held(const InputEvent &ev);
+  // ARIADNE_CANVAS_CV10.md 5.4 each gamepad slot's readings now as JSON ("" for none; post_pad,
+  // under keys_held_mutex_), and what each scope's leaves were last written: a scope with every
+  // slot empty is not in the map, so one that never takes a gamepad is never written.
+  using PadTexts = std::array<std::string, Runtime::kPadSlots>;
+  PadTexts pads_held_;
+  std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
+  // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
+  void write_pads();
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -4067,6 +4077,12 @@ struct Runtime::Impl {
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
     std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL_SH17.md 4.2 its place in the order the entries were asked for (the entry seen,
+    // or its process started again), whenever its process answers; whether the walk has drawn it
+    // since, and the backend ids of its windows that have a place among the others (opens_behind).
+    std::uint64_t asked = 0;
+    bool drawn = false;
+    std::set<std::string> placed;
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -4427,6 +4443,10 @@ struct Runtime::Impl {
   void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::uint64_t mounts_asked_ = 0;  // SH17.md 4.2 ... and in the order they were asked for
+  MountSlot *slot_around(const std::string &scope); // the innermost open mounts: entry, or null
+  std::vector<std::string> opens_behind(const std::string &id, const std::string &backend_id,
+                                        bool keeps_front);
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
   // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
@@ -4628,6 +4648,7 @@ struct Runtime::Impl {
   // mount's sub-prefix), whose scene arigl's Settings follow when the window takes the focus.
   struct FocusWin {
     std::string backend_id, raise_path, app, own;
+    std::uint64_t asked = 0; // its mounts: application's MountSlot::asked, 0 for none
   };
   std::optional<FocusWin> focus_window_; // the window the Runtime treats as focused (Window only)
   // F4 the focus history, most recent first (at most kFocusHistory): windows by their raise key,
@@ -4698,6 +4719,9 @@ struct Runtime::Impl {
   void pass_focus_on(const std::string &gone, bool quit);
   void follow_front();
   bool takes_keys_now(const std::string &sub) const;
+  // CV10 5.4 whether a scope gets the gamepads' readings: a mount as it gets keys (F7); the
+  // document itself, which holds every token, while no application has the focus.
+  bool takes_pads_now(const std::string &scope) const;
   bool app_has_window(const std::string &sub) const;
   bool drawn_last(const std::string &raise_path) const; // the window drew in the last whole frame
   void take_focus_window(const FocusWin &w); // F4 a window of the history (or kept) gets it
@@ -4717,6 +4741,8 @@ struct Runtime::Impl {
   void note_window(Backend &b, const std::string &backend_id, const std::string &raise_path) {
     const std::string scope = current_prefix();
     FocusWin w{backend_id, raise_path, focus_app_of(scope), app_of(scope)};
+    if (const MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(scope))
+      w.asked = slot->asked;
     if (focus_window_ && focus_window_->raise_path == raise_path)
       focus_window_->backend_id = backend_id; // one the Runtime raised before it was drawn
     bool known = false;
@@ -5237,9 +5263,15 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
       emit_path.push_back(k);
       backend->push_id(sub.c_str());
-      push_then([this] { // after the mount
+      push_then([this, sub] { // after the mount
         backend->pop_id();
         emit_path.pop_back();
+        if (const auto s = mount_slots_.find(sub); s != mount_slots_.end() && app_running(sub)) {
+          s->second.drawn = true;
+          // Its scene in the main view: the window it comes back to is in front, as any new one.
+          if (read_string(app, resolve_bind(sub, "ariadne.scene")) == "main")
+            s->second.placed.insert(std::string(kSceneWindowId) + "@" + sub);
+        }
       });
       begin_emit(*wrapper);
     });
@@ -6539,6 +6571,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         raise = false;
       }
     }
+    const bool raised_by_name = raise || lift;
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6615,7 +6648,14 @@ void Runtime::Impl::emit_node(const Widget &w) {
         b.next_window_unfocused();
       }
     }
-    if (raise)
+    // ARIADNE_SHELL_SH17.md 4.2 it opens with an application that others, asked for later, came
+    // before: behind their windows, without the focus, maximized as it starts too.
+    if (const std::vector<std::string> behind =
+            opens_behind(id, backend_id, w.modal || raised_by_name);
+        !behind.empty()) {
+      b.next_window_behind(behind);
+      b.next_window_unfocused();
+    } else if (raise)
       b.focus_next_window();
     else if (lift)
       b.raise_next_window();
@@ -7329,7 +7369,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         [this](const std::string &bind) { return resolve(bind); },
                         [this](const std::string &event) { enqueue(event); },
                         [this](const std::string &msg) { warn_once(msg); },
-                        tf_caches};
+                        tf_caches,
+                        chart_frame};
+    ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
     emit_tf_editor(ctx, w);
     break;
   }
@@ -8880,6 +8922,8 @@ void Runtime::Impl::render() {
       sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
+    if (!tf_caches.empty())
+      sweep_tf_editor_caches(tf_caches, chart_frame);
   }
 }
 
@@ -10328,6 +10372,40 @@ Runtime::Impl::account_for(const std::string &scope) const {
   return account;
 }
 
+Runtime::Impl::MountSlot *Runtime::Impl::slot_around(const std::string &scope) {
+  MountSlot *best = nullptr;
+  std::size_t deepest = 0;
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > deepest && path_under(scope, sub)) {
+      deepest = sub.size();
+      best = &slot;
+    }
+  return best;
+}
+
+// ARIADNE_SHELL_SH17.md 4.2 the windows that window `id` of the scope being walked (`backend_id`)
+// opens behind: those of the applications asked for after its own that are drawn already, because
+// its process was slower to start than theirs. Only as it opens with its application: at the walk
+// that first draws the application, and its scene's window when its scene is first drawn, which is
+// some frames later. A window it opens after that is in front, as any new one is, and so is one
+// that `keeps_front` (a modal one, or one raised by name).
+std::vector<std::string> Runtime::Impl::opens_behind(const std::string &id,
+                                                     const std::string &backend_id,
+                                                     bool keeps_front) {
+  std::vector<std::string> out;
+  MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(current_prefix());
+  if (!slot)
+    return out;
+  const bool opens =
+      slot->placed.insert(backend_id).second && (!slot->drawn || id == kSceneWindowId);
+  if (opens && !keeps_front)
+    for (const auto *windows : {&last_frame_windows_, &frame_windows_})
+      for (const auto &[other, w] : *windows)
+        if (w.asked > slot->asked)
+          out.push_back(other);
+  return out;
+}
+
 // The entry's status for the slot's document to show: <slot_key>.<as>.status (open, refused) and
 // .error (why it was refused), .principal and .name.
 void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
@@ -11113,6 +11191,9 @@ void Runtime::Impl::watch_sandboxes() {
       }
       quit_apps.insert(sub);
       slot.holding = true;
+      slot.asked = ++mounts_asked_; // 4.2 asked for now, after those that are open
+      slot.drawn = false;
+      slot.placed.clear();
       publish_mount_status(slot);
       continue;
     }
@@ -12452,6 +12533,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
+      const MountSlot *const in = slot_around(x.scope);
+      slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;
@@ -14697,6 +14781,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
       canvas_caches,
       chart_frame};
   ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
@@ -16427,6 +16512,14 @@ bool Runtime::Impl::takes_keys_now(const std::string &sub) const {
   return !keyboard_scope_ || path_under(*keyboard_scope_, sub);
 }
 
+bool Runtime::Impl::takes_pads_now(const std::string &scope) const {
+  if (scope != prefix)
+    return takes_keys_now(scope);
+  if (!focused_app_.empty() || (modal_active() && !modal_owner().empty()))
+    return false;
+  return !keyboard_scope_ || focus_app_of(*keyboard_scope_).empty();
+}
+
 void Runtime::Impl::forget_focus_of(const std::string &sub) {
   std::erase_if(attention_, [&](const std::string &a) { return path_under(a, sub); });
   for (std::map<std::string, std::uint64_t>::iterator e = opened_serial_.begin();
@@ -16436,6 +16529,13 @@ void Runtime::Impl::forget_focus_of(const std::string &sub) {
     e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
   for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
     e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
+  // CV10 5.4 a gamepad's leaves stay in its state, which a quit keeps: what it last got no longer
+  // counts, so the next write_pads writes them again, {} while it does not take them.
+  for (auto &[scope, texts] : pads_written_)
+    if (path_under(scope, sub))
+      for (std::string &t : texts)
+        if (!t.empty())
+          t = "?";
   // F8 what its ariadne.focused leaves were last written: a restart drops its subtree, and the walk
   // makes it again, so they are written again.
   for (auto e = focused_written_.begin(); e != focused_written_.end();)
@@ -19448,27 +19548,60 @@ void Runtime::Impl::ensure_tick_resident() {
 
 namespace {
 
+// A name as a JSON string, appended to `out`.
+void append_json_name(std::string &out, const std::string &name) {
+  out += '"';
+  for (const char ch : name) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c < 0x20) {
+      char esc[8];
+      std::snprintf(esc, sizeof esc, "\\u%04x", c);
+      out += esc;
+    } else {
+      out += ch;
+    }
+  }
+  out += '"';
+}
+
 // A list of names as JSON text: ["Left","Space"]. What (json-parse ...) reads back as a list.
 std::string json_names(const std::vector<std::string> &names) {
   std::string out = "[";
   for (std::size_t i = 0; i < names.size(); ++i) {
-    out += i ? ",\"" : "\"";
-    for (const char ch : names[i]) {
-      const auto c = static_cast<unsigned char>(ch);
-      if (c == '"' || c == '\\') {
-        out += '\\';
-        out += ch;
-      } else if (c < 0x20) {
-        char esc[8];
-        std::snprintf(esc, sizeof esc, "\\u%04x", c);
-        out += esc;
-      } else {
-        out += ch;
-      }
-    }
-    out += '"';
+    if (i)
+      out += ',';
+    append_json_name(out, names[i]);
   }
   return out + "]";
+}
+
+// A gamepad's readings that are not zero as JSON text, by name: {"A":1,"LeftX":-0.5}; "" for none.
+// To a thousandth, so a resting stick's noise is not a write a frame; written from integers, so no
+// locale's decimal comma gets in.
+std::string json_readings(const std::map<std::string, double> &inputs) {
+  std::string out;
+  for (const auto &[name, reading] : inputs) {
+    if (name.empty() || !std::isfinite(reading))
+      continue;
+    const long n = std::lround(std::clamp(reading, -1.0, 1.0) * 1000.0);
+    if (n == 0)
+      continue;
+    out += out.empty() ? '{' : ',';
+    append_json_name(out, name);
+    out += n < 0 ? ":-" : ":";
+    const long m = std::labs(n);
+    if (m == 1000) {
+      out += '1';
+      continue;
+    }
+    std::string digits = std::to_string(1000 + m).substr(1); // 3 digits, zero-filled
+    digits.erase(digits.find_last_not_of('0') + 1);
+    out += "0." + digits;
+  }
+  return out.empty() ? out : out + '}';
 }
 
 } // namespace
@@ -19489,7 +19622,58 @@ void Runtime::Impl::note_key_held(const InputEvent &ev) {
   }
 }
 
+void Runtime::Impl::write_pads() {
+  PadTexts held;
+  {
+    std::lock_guard<std::mutex> lock(keys_held_mutex_);
+    held = pads_held_;
+  }
+  const PadTexts none;
+  if (held == none && pads_written_.empty())
+    return;
+  cvc::state &root = cvc::state::instance(app);
+  const auto write_at = [&](const std::string &scope, bool takes) {
+    const PadTexts &want = takes ? held : none;
+    const auto had = pads_written_.find(scope);
+    const PadTexts last = had == pads_written_.end() ? none : had->second;
+    if (want == last)
+      return;
+    if (!scope.empty() && !root.findDescendant(scope)) { // its subtree was deleted: not made again
+      pads_written_.erase(scope);
+      return;
+    }
+    for (std::size_t slot = 0; slot < want.size(); ++slot) {
+      if (want[slot] == last[slot])
+        continue;
+      const std::string text = want[slot].empty() ? "{}" : want[slot];
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.pads." + std::to_string(slot)),
+                         text);
+      if (slot == 0)
+        write<std::string>(app, resolve_bind(scope, "ariadne.input.pad"), text);
+    }
+    if (want == none)
+      pads_written_.erase(scope);
+    else
+      pads_written_[scope] = want;
+  };
+  // The scopes that stop taking them first, so no two hold a reading at once: one no longer
+  // ticking (its on_tick: went) stops too.
+  std::vector<std::string> stopped;
+  for (const auto &[scope, texts] : pads_written_)
+    if (!move_holds(scope) && // SH17f held while frozen for a move, as its keys are
+        ((scope != prefix && mount_ticks_.count(scope) == 0) || !takes_pads_now(scope)))
+      stopped.push_back(scope);
+  for (const std::string &scope : stopped)
+    write_at(scope, false);
+  if (takes_pads_now(prefix))
+    write_at(prefix, true);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (takes_pads_now(sub_prefix) && !move_holds(sub_prefix))
+      write_at(sub_prefix, true);
+}
+
 void Runtime::Impl::write_frame_clock() {
+  write_pads();
   // The keys held, for every document whether it ticks or not: a frame's write when they changed.
   std::string keys;
   {
@@ -20106,6 +20290,8 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -20155,19 +20341,37 @@ void Runtime::post_focus_lost() {
       m_->keys_held_.clear();
       m_->keys_held_changed_ = true;
     }
+    m_->pads_held_ = {}; // CV10 5.4: a gamepad drives nothing behind another window
   }
   m_->escape_down_ = false; // a hold of Escape ends
   m_->escape_since_ = -1.0;
-  m_->pointer_app_.clear();
+  // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
+  // application's the button went down over. A browser page hears nothing of a button let go over
+  // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
 void Runtime::post_pad_press(const std::string &input) {
-  if (input.empty() || !m_->have_key_bindings_.load())
+  if (input.empty())
+    return;
+  if (m_->window_focused_)
+    ++m_->input_serial_; // SH20 F2 (c) the user's input, as a key-down and a press are
+  if (!m_->have_key_bindings_.load())
     return;
   std::lock_guard<std::mutex> lock(m_->pressed_mutex_);
   m_->pressed_pads_.push_back(input);
+}
+
+void Runtime::post_pad(int slot, const std::map<std::string, double> &inputs) {
+  if (slot < 0 || slot >= kPadSlots)
+    return;
+  std::string text = json_readings(inputs);
+  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+  m_->pads_held_[static_cast<std::size_t>(slot)] = std::move(text);
 }
 
 void Runtime::forget_layout() { m_->forget_layout_pending = true; }
