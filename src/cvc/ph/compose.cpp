@@ -1516,15 +1516,61 @@ double number(const pt::ptree &t, const std::string &what) {
   }
 }
 
-// A number, or an array (of arrays) of numbers flattened in row-major order.
-void flatten(const pt::ptree &t, vecd &out, const std::string &what) {
-  if (t.empty()) {
-    if (!t.data().empty()) // an empty array reads as a leaf with no data: no numbers
-      out.push_back(number(t, what));
-    return;
-  }
+// An array's entries; an object where an array belongs is an error.
+const pt::ptree &entries(const pt::ptree &t, const std::string &what) {
   for (const auto &kv : t)
-    flatten(kv.second, out, what);
+    if (!kv.first.empty())
+      file_error(what + " is an object (\"" + kv.first + "\"), not an array");
+  return t;
+}
+
+// A value read as a number or an array (of arrays) of them: each number goes to leaf(value,
+// where) in row-major order, and the shape comes back, {} for a number and {k, ...} for k entries.
+// An array is rectangular: its entries are all numbers or all arrays of one shape, so a ragged
+// row, a number beside a row and an object are errors. The property tree reads [], {} and "" alike
+// (a leaf with no data, which is also how it writes []), so each is an empty array: [] is no
+// numbers and [[], []] two empty rows, while [1, ""] is a number beside a row.
+template <class Leaf>
+std::vector<size_t> shape_of(const pt::ptree &t, const std::string &what, const Leaf &leaf) {
+  if (t.empty()) {
+    if (t.data().empty())
+      return {0};
+    leaf(t, what);
+    return {};
+  }
+  std::vector<size_t> shape;
+  size_t k = 0;
+  for (const auto &kv : entries(t, what)) {
+    const std::string w = what + "[" + std::to_string(k) + "]";
+    std::vector<size_t> s = shape_of(kv.second, w, leaf);
+    if (k > 0 && s != shape)
+      file_error(w + " is not shaped like " + what +
+                 "[0]: an array's entries are all numbers or all arrays of one shape");
+    shape = std::move(s);
+    ++k;
+  }
+  shape.insert(shape.begin(), k);
+  return shape;
+}
+
+// A number, or an array (of arrays) of numbers flattened in row-major order. Returns its shape.
+std::vector<size_t> flatten(const pt::ptree &t, vecd &out, const std::string &what) {
+  return shape_of(t, what,
+                  [&](const pt::ptree &v, const std::string &w) { out.push_back(number(v, w)); });
+}
+
+// An integer from a value's text: an optional sign and digits, nothing after them.
+int integer(const pt::ptree &t, const std::string &what) {
+  const std::string &s = t.data();
+  try {
+    size_t used = 0;
+    const int i = std::stoi(s, &used);
+    if (used != s.size())
+      throw std::invalid_argument(s);
+    return i;
+  } catch (const std::exception &) {
+    file_error(what + ": '" + s + "' is not an integer");
+  }
 }
 
 vecd numbers(const pt::ptree &t, const std::string &key, const std::string &what) {
@@ -1535,18 +1581,10 @@ vecd numbers(const pt::ptree &t, const std::string &key, const std::string &what
 }
 
 int integer(const pt::ptree &t, const std::string &key, int fallback, const std::string &what) {
-  auto v = t.get_optional<std::string>(key);
+  auto v = t.get_child_optional(key);
   if (!v)
     return fallback;
-  try {
-    size_t used = 0;
-    const int i = std::stoi(*v, &used);
-    if (used != v->size())
-      throw std::invalid_argument(*v);
-    return i;
-  } catch (const std::exception &) {
-    file_error(what + "." + key + ": '" + *v + "' is not an integer");
-  }
+  return integer(*v, what + "." + key);
 }
 
 activation activation_of(const std::string &s, const std::string &what) {
@@ -1566,23 +1604,19 @@ activation activation_of(const std::string &s, const std::string &what) {
 mlp read_net(const pt::ptree &t, const std::string &what) {
   mlp net;
   int l = 0;
-  for (const auto &kv : t) {
+  for (const auto &kv : entries(t, what)) {
     const std::string w = what + "[" + std::to_string(l++) + "]";
     const pt::ptree &layer = kv.second;
     dense_layer L;
     auto W = layer.get_child_optional("W");
     if (!W)
       file_error(w + " has no W");
-    L.out = static_cast<int>(W->size());
-    for (const auto &row : *W) {
-      vecd r;
-      flatten(row.second, r, w + ".W");
-      if (L.in == 0)
-        L.in = static_cast<int>(r.size());
-      else if (static_cast<int>(r.size()) != L.in)
-        file_error(w + ".W has rows of different lengths");
-      L.W.insert(L.W.end(), r.begin(), r.end());
-    }
+    // Rows of numbers; a flat W is one number per row.
+    const std::vector<size_t> shape = flatten(*W, L.W, w + ".W");
+    if (shape.empty() || shape.size() > 2)
+      file_error(w + ".W is out x in, a list of rows of numbers");
+    L.out = static_cast<int>(shape[0]);
+    L.in = shape.size() == 2 ? static_cast<int>(shape[1]) : (L.out > 0 ? 1 : 0);
     L.b = numbers(layer, "b", w);
     L.act = activation_of(layer.get<std::string>("act", ""), w);
     net.layers.push_back(std::move(L));
@@ -1600,9 +1634,8 @@ conservative_scheme scheme_of(const std::string &s, const std::string &what) {
 
 std::array<double, 3> triple(const pt::ptree &t, const std::string &what) {
   vecd v;
-  flatten(t, v, what);
-  if (v.size() != 3)
-    file_error(what + " needs 3 numbers");
+  if (flatten(t, v, what) != std::vector<size_t>{3})
+    file_error(what + " needs 3 numbers, [x, y, z]");
   return {v[0], v[1], v[2]};
 }
 
@@ -1615,7 +1648,7 @@ std::vector<serial_chain> read_points(const pt::ptree &t, const std::string &key
   if (!P)
     return out;
   int k = 0;
-  for (const auto &kv : *P) {
+  for (const auto &kv : entries(*P, what + "." + key)) {
     const std::string w = what + "." + key + "[" + std::to_string(k++) + "]";
     const pt::ptree &c = kv.second;
     serial_chain ch;
@@ -1623,15 +1656,19 @@ std::vector<serial_chain> read_points(const pt::ptree &t, const std::string &key
       auto rows = c.get_child_optional(f);
       if (!rows)
         file_error(w + " has no " + f);
-      for (const auto &r : *rows)
+      for (const auto &r : entries(*rows, w + "." + f))
         (std::string(f) == "offset" ? ch.offset : ch.axis).push_back(triple(r.second, w + "." + f));
     }
     if (auto p = c.get_child_optional("point"))
       ch.point = triple(*p, w + ".point");
-    if (c.get_child_optional("components")) {
+    if (auto comps = c.get_child_optional("components")) {
       ch.components.clear();
-      for (double v : numbers(c, "components", w))
-        ch.components.push_back(static_cast<int>(v));
+      const std::vector<size_t> shape =
+          shape_of(*comps, w + ".components", [&](const pt::ptree &v, const std::string &where) {
+            ch.components.push_back(integer(v, where));
+          });
+      if (shape.size() > 1)
+        file_error(w + ".components is a list of integers");
     }
     out.push_back(std::move(ch));
   }
@@ -1736,7 +1773,7 @@ std::vector<int> block_list(const composite &s, const pt::ptree &t, const std::s
   auto c = t.get_child_optional(key);
   if (!c)
     file_error(what + " has no " + key);
-  for (const auto &kv : *c)
+  for (const auto &kv : entries(*c, what + "." + key))
     out.push_back(block_of(s, kv.second.data(), what + "." + key));
   return out;
 }
@@ -1764,7 +1801,7 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
   if (!B)
     file_error(what + " has no blocks");
   try {
-    for (const auto &kv : *B) {
+    for (const auto &kv : entries(*B, what + ".blocks")) {
       const std::string name = kv.second.get<std::string>("name", "");
       const std::string law = kv.second.get<std::string>("law", "");
       auto it = laws.find(law);
@@ -1773,7 +1810,7 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
       s.add_block(it->second, name);
     }
     if (auto C = root.get_child_optional("couplings"))
-      for (const auto &kv : *C) {
+      for (const auto &kv : entries(*C, what + ".couplings")) {
         const pt::ptree &c = kv.second;
         const std::string type = c.get<std::string>("type", "");
         const std::string w = what + ".couplings (" + type + ")";

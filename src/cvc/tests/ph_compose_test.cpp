@@ -601,6 +601,103 @@ TEST(PhCompose, FilesReportWhatIsWrong) {
   EXPECT_DOUBLE_EQ(l->energy(&x), 9.0);
 }
 
+// Each malformed array below used to read as a valid law or system: the "" dropped, an object's
+// values taken in order, ragged rows run together, a component truncated. Now each is an error,
+// and the forms the writers make (law_json, system_json, and Boost's write_json, which writes []
+// as "" and every number as a string) still read.
+TEST(PhCompose, FilesRefuseMalformedArrays) {
+  const auto linear = [](int n, const std::string &rest) {
+    return R"({"format": "cvc-ph-law/1", "kind": "linear", "n": )" + std::to_string(n) + ", " +
+           rest + "}";
+  };
+  for (const char *bad : {R"("Q": [2, ""])", R"("Q": [[2], []])", R"("Q": [[2, ""]])",
+                          R"("Q": {"a": 2})", R"("Q": [{"a": 2}])"})
+    EXPECT_THROW(parse_law(linear(1, bad)), std::runtime_error) << bad;
+  for (const char *bad : {R"("Q": [[1, 0, 0], [1]])", R"("Q": [1, [0, 0], 1])",
+                          R"("Q": [1, 0, 0, 1], "J": [[0, 1], {"x": -1, "y": 0}])"})
+    EXPECT_THROW(parse_law(linear(2, bad)), std::runtime_error) << bad;
+  // A number is a one-entry array, a string may hold one, and n x 0 is flat or rows of nothing.
+  const double x = 3.0;
+  EXPECT_DOUBLE_EQ(parse_law(linear(1, R"("Q": 2)"))->energy(&x), 9.0);
+  EXPECT_DOUBLE_EQ(parse_law(linear(1, R"("Q": [" 2 "])"))->energy(&x), 9.0);
+  for (const char *G : {R"([])", R"("")", R"([[], []])", R"(["", ""])"})
+    EXPECT_EQ(parse_law(linear(2, std::string(R"("Q": [[1, 0], [0, 1]], "inputs": 0, "G": )") + G))
+                  ->state_dim(),
+              2)
+        << G;
+  // The doc's linear law.
+  EXPECT_EQ(parse_law(linear(1, R"("Q": [1.25], "J": [0], "R": [0.3], "ports": 1, "B": [1],
+                                   "inputs": 0, "G": [])"))
+                ->port_dim(),
+            1);
+
+  // A canonical law with a potential net and a port point (components x, y).
+  const std::string point =
+      R"({"offset": [[0, 0, 0]], "axis": [[0, 0, 1]], "point": [1, 0, 0], "components": [0, 1]})";
+  const std::string net = R"([{"W": [[0.5]], "b": [0], "act": "tanh"}])";
+  const auto canonical = [](const std::string &points, const std::string &v_net) {
+    return R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1, "mass": {"diag": [1.5]},
+               "potential": {"K": [[2]], "net": )" +
+           v_net + R"(}, "port_points": )" + points + "}";
+  };
+  const law_ptr ok = parse_law(canonical("[" + point + "]", net));
+  EXPECT_EQ(ok->port_dim(), 2);
+  const auto with = [&](const std::string &from, const std::string &to) {
+    std::string p = point;
+    p.replace(p.find(from), from.size(), to);
+    return "[" + p + "]";
+  };
+  for (const std::string &bad :
+       {with("[0, 1]", "[0.5]"), with("[0, 1]", "[\"1x\"]"), with("[0, 1]", "[1e10]"),
+        with("[0, 1]", "[[0, 1]]"), with("[1, 0, 0]", "[[1, 0, 0]]"),
+        with("[[0, 0, 0]]", R"({"j0": [0, 0, 0]})"), "{\"p\": " + point + "}"})
+    EXPECT_THROW(parse_law(canonical(bad, net)), std::runtime_error) << bad;
+  for (const char *bad :
+       {R"({"l0": {"W": [[0.5]], "b": [0]}})", R"([{"W": {"r0": [0.5]}, "b": [0]}])",
+        R"([{"W": [[0.5, ""]], "b": [0]}])", R"([{"W": [[[0.5]]], "b": [0]}])"})
+    EXPECT_THROW(parse_law(canonical("[" + point + "]", bad)), std::runtime_error) << bad;
+
+  // A system's lists are arrays too.
+  const auto system = [](const std::string &blocks, const std::string &couplings) {
+    return R"({"format": "cvc-ph-system/1", "laws": {"c": {"format": "cvc-ph-law/1",
+               "kind": "linear", "n": 1, "Q": [1], "ports": 1, "B": [1]}}, "blocks": )" +
+           blocks + R"(, "couplings": )" + couplings + "}";
+  };
+  const std::string blocks = R"([{"name": "a", "law": "c"}, {"name": "b", "law": "c"}])";
+  EXPECT_EQ(parse_system(system(blocks, R"([{"type": "pair", "a": "a", "b": "b", "c": 0.5}])"))
+                .pairing()[1],
+            0.5);
+  EXPECT_EQ(parse_system(system(blocks, R"([{"type": "skew", "blocks": ["a", "b"], "port": 0,
+                                             "C": [[0, 1], [-1, 0]]}])"))
+                .pairing()[1],
+            1.0);
+  EXPECT_EQ(parse_system(system(blocks, R"("")")).blocks(), 2);
+  for (const auto &bad : std::vector<std::pair<std::string, std::string>>{
+           {R"({"x": {"name": "a", "law": "c"}, "y": {"name": "b", "law": "c"}})", "[]"},
+           {blocks, R"({"p": {"type": "pair", "a": "a", "b": "b"}})"},
+           {blocks,
+            R"([{"type": "skew", "blocks": {"x": "a", "y": "b"}, "C": [[0, 1], [-1, 0]]}])"},
+           {blocks, R"([{"type": "skew", "blocks": ["a", "b"], "C": [[0, 1], [-1]]}])"}})
+    EXPECT_THROW(parse_system(system(bad.first, bad.second)), std::runtime_error)
+        << bad.first << " " << bad.second;
+
+  // What system_json writes reads back, and so does Boost's rewrite of it (strings for numbers
+  // and components).
+  composite s;
+  s.add_block(ok, "a");
+  s.add_block(ok, "b");
+  s.connect(0, 0, 1, 0, 0.5);
+  s.connect(0, 1, 1, 1, -2.0);
+  const std::string written = system_json(s);
+  EXPECT_EQ(system_json(parse_system(written)), written);
+  pt::ptree tree;
+  std::istringstream in(written);
+  pt::read_json(in, tree);
+  const std::string boosted = to_json(tree);
+  EXPECT_NE(boosted.find(R"("components":["0","1"])"), std::string::npos) << boosted;
+  EXPECT_EQ(system_json(parse_system(boosted)), written);
+}
+
 TEST(PhCompose, ASystemRoundTripsThroughFiles) {
   const cvc_test::TempPath dir("ph_compose_test");
   fs::create_directories(dir);

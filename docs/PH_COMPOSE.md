@@ -356,7 +356,7 @@ A linear law:
 ```
 
 - `Q`, `J` and `R` are `n x n`, `B` is `n x ports` and `G` is `n x inputs`. Each may be flat
-  (row-major) or nested rows.
+  (row-major) or nested rows; nested rows must be rectangular (see below).
 - `J` and `R` default to zero.
 
 A canonical law:
@@ -386,6 +386,7 @@ A canonical law:
   `{"offset": [[x, y, z], ...], "axis": [[x, y, z], ...], "point": [x, y, z],
   "components": [0, 1, 2]}`, with n offsets and n unit axes. Each adds its components' columns
   after `B`'s (`G`'s), so the law's port (input) count is `ports` (`inputs`) plus theirs.
+  `components` are integers: `0.5` is an error, not 0.
 - `scheme` is `implicit_midpoint` (the default) or `leapfrog` (constant mass only).
 
 A contact law: `{"format": "cvc-ph-law/1", "kind": "contact", "stiffness": 20000}`.
@@ -419,6 +420,17 @@ A block never pairs with itself (`C_ii = 0`).
 `law_json(law)` and `system_json(s)` write these formats. Every number is written to 17 digits,
 each shared law once, the pairing as `pair` couplings and the dampers as `damper` couplings, so
 a file read back gives the same composite.
+
+The readers refuse a malformed array rather than read part of it:
+
+- Nested arrays are rectangular: an array's entries are all numbers or all arrays of one shape.
+  A ragged row (`[[1, 0, 0], [1]]`) or a number beside a row (`[1, [0, 0], 1]`) is an error. A
+  net's `W` is a list of rows (a flat `W` is one number per row).
+- An object where an array belongs (`"Q": {"a": 1}`, or `blocks`, `couplings`, `net`, a point
+  list or a block list given as an object) is an error.
+- Boost's property tree reads `[]`, `{}` and `""` alike, and writes `[]` as `""`. So `""` is an
+  empty array: `"G": ""` has no numbers and `[[], []]` (or `["", ""]`) is two empty rows, but
+  `[2, ""]` is a number beside a row.
 
 ## Command line
 
