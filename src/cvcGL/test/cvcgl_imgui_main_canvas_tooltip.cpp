@@ -4,7 +4,8 @@
 // there. Over a shape and no window, the canvas shows its tooltip as a canvas: widget does: the
 // block's tooltip:, its {shape}, {cx}, {cy} and {tip} filled in, else the shape's tip, and a map's
 // options (§10.2) with it. Over a window, it shows none. Checked for the document's own canvas, and
-// for an application's canvas in front of the shell (CV6), whose tip is its own.
+// for an application's canvas in front of the shell (CV6), whose tip is its own. A map's font:
+// (§10.2) draws in its face and at its size, the size scaled once at the UI's size.
 //
 // A tooltip is a window ImGui draws on its own, as wide as its text; the test names the text by
 // that width, which differs for each tooltip it expects.
@@ -14,15 +15,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/core/app.h>
+#include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
+#include <system_error>
 #ifdef CVC_ENABLE_IMGUI
 #include <imgui.h>
 #include <imgui_internal.h> // ImGuiWindow: the tooltip's window and its size
@@ -96,14 +100,26 @@ struct Session {
   cvc::app app;
   ari::AppRuntime art;
   cvc::gl::ImGuiBackend be;
-  Session(const std::string &name, const std::string &scope) : dir(name), art(app, scope) {
+  // With `fonts`, the overlay's fonts as `fonts` sets them on the app (ImGuiOverlay::loadUiFonts),
+  // the atlas growing as glyphs are drawn and the UI font 16 px; else ImGui's own, built once.
+  Session(const std::string &name, const std::string &scope,
+          const std::function<void(cvc::app &)> &fonts = {})
+      : dir(name), art(app, scope) {
+    ImGui::SetCurrentContext(ctx);
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2(1000.0f, 700.0f);
     io.IniFilename = nullptr;
-    unsigned char *px = nullptr;
-    int w = 0, h = 0;
-    io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed
+    if (fonts) {
+      io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no GL: nothing uploads them
+      fonts(app);
+      cvc::gl::ImGuiOverlay::loadUiFonts(app, io);
+      ImGui::GetStyle().FontSizeBase = 16.0f;
+    } else {
+      unsigned char *px = nullptr;
+      int w = 0, h = 0;
+      io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed
+    }
     fs::create_directories(dir);
     art.set_backend(be);
   }
@@ -248,6 +264,79 @@ void options() {
   chk(shows("the home square", 40.0f), "its padding: 40 px a side (" + seen() + ")");
 }
 
+void set_env(const char *name, const std::string &value) {
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
+}
+
+// §10.2 its tooltip:'s font: as a widget's tooltip's (ImGuiBackend::scope_face): the face its
+// family and weight pick, here the monospace font's bold one, and its size, scaled once at the
+// UI's size. The faces are copies of the bundled font under faces' names, told apart by which
+// one drew a glyph only the tooltip has ('q', of "the home square").
+void tooltip_font() {
+  const fs::path src = fs::path(CVC_UI_FONTS_SRC) / "DejaVuSansMono.ttf";
+  const fs::path fdir = fs::temp_directory_path() / "cvcgl_main_canvas_tip_fonts";
+  std::error_code ec;
+  fs::remove_all(fdir, ec);
+  fs::create_directories(fdir);
+  for (const char *name :
+       {"TipUi-Regular.ttf", "TipUi-Bold.ttf", "TipMono-Regular.ttf", "TipMono-Bold.ttf"})
+    fs::copy_file(src, fdir / name);
+  set_env("CVC_UI_FONT_DIR", fdir.string());
+  const auto faces = [&fdir](cvc::app &app) {
+    cvc::gl::ImGuiOverlay::setUiFontPath(app, (fdir / "TipUi-Regular.ttf").string());
+    cvc::gl::ImGuiOverlay::setMonoFontPath(app, (fdir / "TipMono-Regular.ttf").string());
+    cvc::gl::ImGuiOverlay::setUiFontFallbacks(app, false);
+  };
+  // kDesk with its tooltip: replaced by `tip`.
+  const auto desk = [](const std::string &tip) {
+    std::string doc = kDesk;
+    const std::string from = "    tooltip: \"{shape} at {cx},{cy}: {tip}\"\n";
+    const std::size_t at = doc.find(from);
+    if (at != std::string::npos)
+      doc.replace(at, from.size(), "    tooltip: " + tip + "\n");
+    return doc;
+  };
+  {
+    Session s("cvcgl_main_canvas_tip_face", "ui.desk", faces);
+    const std::string doc = desk("{ text: \"{tip}\", font: {family: mono, weight: bold} }");
+    s.art.load(s.write("desk.ari", doc.c_str()).string());
+    s.rest(ImVec2(150.0f, 160.0f)); // home
+    ImGuiIO &io = ImGui::GetIO();
+    ImFont *ui = io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr;
+    ImFont *ui_bold = cvc::gl::ImGuiOverlay::uiFontFace(io, 1);
+    ImFont *mono = cvc::gl::ImGuiOverlay::monoFont(io, 0);
+    ImFont *mono_bold = cvc::gl::ImGuiOverlay::monoFont(io, 1);
+    chk(ui && ui_bold && mono && mono_bold && ui_bold != ui && mono_bold != mono && mono != ui,
+        "the UI font, the monospace font and their bold faces are fonts of their own");
+    // Whether `face` has drawn `c` at 16 px, the UI font's size.
+    const auto drew = [](ImFont *face, char c) {
+      return face && face->GetFontBaked(16.0f)->IsGlyphLoaded(static_cast<ImWchar>(c));
+    };
+    chk(tooltip() && drew(mono_bold, 'q') && !drew(mono, 'q') && !drew(ui, 'q') &&
+            !drew(ui_bold, 'q'),
+        "font: {family: mono, weight: bold} draws it in the monospace font's bold face (" + seen() +
+            ")");
+  }
+  for (const float scale : {1.0f, 1.5f}) {
+    Session s("cvcgl_main_canvas_tip_size", "ui.desk", faces);
+    ImGui::GetStyle().FontScaleMain = scale;
+    const std::string doc = desk("{ text: \"{tip}\", font: {size: 20} }");
+    s.art.load(s.write("desk.ari", doc.c_str()).string());
+    s.rest(ImVec2(150.0f, 160.0f)); // home
+    const ImGuiWindow *t = tooltip();
+    char what[96];
+    std::snprintf(what, sizeof what, "size: 20 at UI size %.0f%% is %.0f px, scaled once (%.1f)",
+                  scale * 100.0f, 20.0f * scale, t ? t->ContentSize.y : -1.0f);
+    chk(t && std::fabs(t->ContentSize.y - 20.0f * scale) < 1.5f, what);
+  }
+  set_env("CVC_UI_FONT_DIR", "");
+  fs::remove_all(fdir, ec);
+}
+
 void front_canvas() {
   Session s("cvcgl_main_canvas_tip_front", "ui.shell");
   const fs::path app = s.write("desk.ari", kDeskApp);
@@ -290,6 +379,7 @@ int main() {
   own_canvas();
   options();
   front_canvas();
+  tooltip_font();
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
 #endif
