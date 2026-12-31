@@ -18379,7 +18379,8 @@ root:
 
 // Run `program` as a program of the mount at `scope` (start_process with its chroot) and pump
 // frames until it ends: "" or why not.
-std::string run_in_mount(Runtime &rt, const std::string &scope, const std::string &program) {
+std::string run_in_mount(Runtime &rt, const std::string &scope, const std::string &program,
+                         int budget_ms = 20000) {
   bool ended = false;
   std::string how = "unset";
   LaneProcess p;
@@ -18391,7 +18392,7 @@ std::string run_in_mount(Runtime &rt, const std::string &scope, const std::strin
     how = h;
   };
   rt.start_process(std::move(p));
-  return pump_until(rt, [&] { return ended; }, 20000) ? how : "timed out";
+  return pump_until(rt, [&] { return ended; }, budget_ms) ? how : "timed out";
 }
 
 } // namespace
@@ -18507,7 +18508,7 @@ TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
   const std::optional<NetAccess> own = cvc::ariadne::net_host_access(app, scope);
   ASSERT_TRUE(own && own->credentials);
   EXPECT_EQ(fs::path(own->credentials->path()), store);
-  ASSERT_EQ(run_in_mount(rt, scope, login_program(api)), "");
+  ASSERT_EQ(run_in_mount(rt, scope, login_program(api), kDiskWriteBudgetMs), "");
   EXPECT_EQ(sval(app, "ui.shell.includes.nicotina.login.captured"), "true");
   std::ostringstream text;
   {
