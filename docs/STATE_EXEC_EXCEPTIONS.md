@@ -966,11 +966,11 @@ them into gtest and pytest cases with these IDs.
 
 | ID | Situation | Result |
 |---|---|---|
-| AS-1 | `(slow-op 2)` registered with a 50 ms kernel, two processes | both finish; the other process steps while one is parked |
+| AS-1 | two processes parked in calls that last until the test ends them, then a third process | the third runs to its end while both are parked; then both finish (from Python: 50 ms calls, and all three finish) |
 | AS-2 | the call as the whole program | parks and returns the value (no top-level restriction) |
 | AS-3 | a kernel throwing `std::invalid_argument`, call inside a `try` | caught as `ValueError`, `origin` `"async"`, `function` set |
 | AS-4 | a Python async function raising | `PythonError`, `python_type` set |
-| AS-5 | `(await (slow-op-async 2))` | the value |
+| AS-5 | `(await (slow-op-async 2))`, `slow-op` a 50 ms kernel | the value |
 | AS-6 | `(await (slow-op-async 2) 0.01)` on a 200 ms kernel | `TimeoutError`; awaiting again later returns the value |
 | AS-7 | `(await-all (list (a-async) (b-async)))`, b failing | raises b's exception after both finish |
 | AS-8 | registration timeout 0.05 s on a 1 s kernel | `TimeoutError` at the call site; the kernel sees `cancelled()` |

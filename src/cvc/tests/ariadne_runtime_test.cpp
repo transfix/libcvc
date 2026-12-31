@@ -15748,16 +15748,27 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
                            return i >= 0 && cpu_of(i) > 1.0;
                          }))
       << "cpu " << cpu_text(row_named("console 5"));
-  // The cpu header clicked twice: by cpu, descending, the busy entry first.
+  // The cpu header clicked twice: by cpu, ascending, then descending. Each poll writes its rows in
+  // that order. Which row is first depends on the machine: on_tick polls at every tick, and where a
+  // poll takes more than half of a frame's pump (a sanitizer build) it is busier than the entry.
+  const auto by_cpu = [&](bool ascending) {
+    const std::string n = sval(app, "ui.doc.con.procs.count");
+    for (int i = 1; i < (n.empty() ? 0 : std::stoi(n)); ++i)
+      if (ascending ? cpu_of(i - 1) > cpu_of(i) : cpu_of(i - 1) < cpu_of(i))
+        return false;
+    const int tick = row_named("on_tick"), entry = row_named("console 5");
+    return tick >= 0 && entry >= 0 && cpu_of(tick) != cpu_of(entry);
+  };
   for (const char *want : {"cpu", "-cpu"}) {
     be.click_header = "cpu";
     rt.render();
     be.click_header.clear();
     EXPECT_EQ(sval(app, "ui.doc.con.procs.sort"), want);
+    EXPECT_TRUE(pump_until(
+        rt, [&] { return by_cpu(*want != '-'); }, 20000))
+        << want << ": first row " << sval(app, "ui.doc.con.procs.0.name") << " at " << cpu_text(0)
+        << ", console 5 at " << cpu_text(row_named("console 5"));
   }
-  EXPECT_TRUE(pump_until(rt, [&] { return row_named("console 5") == 0; }))
-      << "first row " << sval(app, "ui.doc.con.procs.0.name") << " at " << cpu_text(0)
-      << ", console 5 at " << cpu_text(row_named("console 5"));
   cvc::state::instance(app)("ui.doc.con.procs.sort").value("");
   // Pause and resume the selected row; then Kill it.
   cvc::state::instance(app)("ui.doc.con.proc").value(pid);
