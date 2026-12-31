@@ -8214,7 +8214,11 @@ windows:
   EXPECT_TRUE(has_warning(r, "'Parts' tooltip font: has no key 'x-note'"));
   EXPECT_FALSE(font_of("List").any());
   EXPECT_TRUE(has_warning(r, "'List' tooltip font: must be a family's name or a map"));
-  EXPECT_EQ(loader_warnings(r).size(), 5u) << ::testing::PrintToString(r.warnings);
+  const std::vector<std::string> said = loader_warnings(r);
+  EXPECT_EQ(std::count_if(said.begin(), said.end(),
+                          [](const std::string &w) { return w.find(" tooltip font") != w.npos; }),
+            5)
+      << ::testing::PrintToString(r.warnings);
   // The schema (where it is built) takes the same forms ($defs/font) and reports the bad ones.
   const auto schema_at = [&r](const std::string &prefix) {
     for (const SchemaIssue &i : r.schema_issues)

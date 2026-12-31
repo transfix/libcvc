@@ -12,6 +12,9 @@ meta:
   author: cvc
   min_libcvc: 4.0.24
 
+requires:
+  - input.mouse                    # a tooltip shows while the pointer rests on its widget
+
 windows:
   - window: Tooltip fonts
     id: tooltip_fonts
