@@ -15,8 +15,9 @@
 //      again the gamepad's readings come back and the key's do not (it is up until pressed again);
 //   4. behind another tab the page is hidden, and both are emptied there; in front again, the
 //      gamepad's readings come back;
-//   5. a page loaded behind another tab, which never had the focus, reads no gamepad until it is
-//      in front;
+//   5. a page loaded behind another tab, which never had the focus, runs its document (it draws
+//      its first frame, so its loading screen comes down, and then none while hidden) and reads no
+//      gamepad until it is in front;
 //   6. nor does a page in sight that never had the focus, covered and uncovered again, until it has
 //      it.
 //
@@ -135,6 +136,13 @@ await page.send('Page.enable');
 await page.send('Page.bringToFront');
 await page.send('Page.addScriptToEvaluateOnNewDocument', {source: `(() => {
 window.__out = [];
+window.__draws = 0; // the page's WebGL draws and clears
+for (const C of [window.WebGLRenderingContext, window.WebGL2RenderingContext])
+  if (C) for (const m of ['clear', 'drawArrays', 'drawElements', 'drawArraysInstanced',
+                          'drawElementsInstanced', 'drawRangeElements']) {
+    const f = C.prototype[m];
+    if (f) C.prototype[m] = function() { ++window.__draws; return f.apply(this, arguments); };
+  }
 const log = console.log;
 console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(this, a); };
 const pad = {id: 'A pad for a test (STANDARD GAMEPAD)', index: 0, connected: true,
@@ -245,8 +253,13 @@ try {
   await page.send('Page.navigate', {url: `${ORIGIN}/pad/?src=main.ari&again`});
   await until('the page runs its document behind the other tab', async () =>
     (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running');
+  const drawsHidden = Number(await evaluate('window.__draws'));
+  step(drawsHidden > 0, `hidden, it drew its document's first frame: ${drawsHidden} WebGL ` +
+                        'draw(s) and clear(s)');
   await evaluate('__pad([-0.5, 0, 0, 0], [0])');
   await sleep(4000); // a hidden tab's timers come about once a second
+  const drawnSince = Number(await evaluate('window.__draws')) - drawsHidden;
+  step(drawnSince === 0, `and none since, still hidden: ${drawnSince} in 4 s`);
   const unseen = await held();
   step(unseen !== '' && !unseen.includes('LeftX'),
        `a page that never had the focus reads no gamepad: ${unseen}`);

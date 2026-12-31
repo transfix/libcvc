@@ -2845,12 +2845,15 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // frame (arigl_wait_frame): the display paces the loop. FrameYield::App above keeps VTK from
       // yielding twice. A hidden page's frames run its document, its links and its voices, and
       // draw nothing (AriRuntime::set_seen): nobody sees them, and the draw is most of a frame.
-      rt.set_seen(!arigl_page_hidden());
+      // A document's first frame draws all the same: it compiles the scene's shaders, and the
+      // page's loading screen comes down once it is drawn, so a page loaded hidden runs as one
+      // loaded in front and is ready to be seen.
+      rt.set_seen(!drawn || !arigl_page_hidden());
       {
         const cvc::ariadne::conference::media_output::frame_scope frame(page_audio.get());
         rt.step(1.0 / fps);
       }
-      if (rt.seen() && !std::exchange(drawn, true))
+      if (!std::exchange(drawn, true))
         ari::report_running(); // the document's first frame is on the canvas
 #if CVC_ENABLE_WS || CVC_ENABLE_GRPC
       if (!page_audio_clock && page_audio->ticks() > 0)

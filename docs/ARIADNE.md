@@ -11564,11 +11564,12 @@ relay:
     only once a minute. A message on a relay link then wakes the next frame, at most once a
     second, and a relay probes each link every 2 s.
   - **Not its pictures.** The browser shows none of its frames, and the page draws none: a hidden
-    page's frame runs its document, its links and its voices and skips the draw, which is most
-    of a frame's work (`AriRuntime::set_seen`). Shown again, its next frame draws. The adaptive
-    quality loop (`quality.*`) sits out the hidden frames, whose pace is the browser's, so the
-    page comes back at the tier it left. On a link its voices go on and its camera pauses
-    (§9.8.11).
+    page's frame runs its document, its links and its voices and skips the draw, which is most of a
+    frame's work (`AriRuntime::set_seen`). A document's first frame draws all the same, in a page
+    loaded hidden or a document opened there: it compiles the scene's shaders, and the page's
+    loading screen comes down once it is drawn. Shown again, its next frame draws. The adaptive
+    quality loop (`quality.*`) sits out the hidden frames, whose pace is the browser's, so the page
+    comes back at the tier it left. On a link its voices go on and its camera pauses (§9.8.11).
 - **Conference mode first.** In `arigl`, `CVC_ARIADNE_RELAY` (its conference client) holds
   the link to the relay when it is set: a `relay:` block is then read and not joined, and
   `--relay` is ignored, with a note.
