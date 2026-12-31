@@ -162,8 +162,10 @@ public:
   // The hand-over back from another document's room: the next user made stands at one of the
   // document's spawns, not where they left the local holon. Once.
   void set_local_walk_respawn();
-  // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
-  // walking user's too.
+  // The first gamepad plugged in (null: none, the Controls window waits for a button, or the
+  // host's window has not the system's focus): the walking user's, and the document's, at
+  // ariadne.input.pad (Runtime::post_pad's slot 0). Called every frame, before frame()'s drain
+  // (the input pump), after the gamepad's update().
   void set_gamepad(SdlGamepad *pad);
 
   // --- the parts a host composes with ---
@@ -227,6 +229,8 @@ private:
   bool qualityHeld_ = true; // quality.adaptive was 0 (or nothing has run yet)
   cvc::state_key qualityAdaptive_, qualityFps_; // the keys it reads each frame, kept resolved
   void tickQuality(double frame_s);
+  // The system's dark or light, told to the runtime each frame it is known (ARIADNE_THEMES.md 5.2).
+  void pollSystemAppearance();
 };
 
 } // namespace ariadne

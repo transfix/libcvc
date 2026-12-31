@@ -5069,6 +5069,10 @@ del _register_ariadne
 
 PYCVC_DEFAULT_EXCEPTION
 
+// pycvc.distributed_state_session and the shard, write policy and in-process transport under it:
+// the state tree replicated between apps and processes (inproc, ipc, gRPC), from Python.
+%include "pycvc_distributed_state.i"
+
 // Resumable jobs (cvc::result_job<R>, cvc/core/result_job.h), wrapped once by PYCVC_RESULT_JOB:
 // the contour tree and resize jobs (cvc/volume/volume_jobs.h).
 %include "pycvc_jobs.i"

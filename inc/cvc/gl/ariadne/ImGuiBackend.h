@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/tooltip_options.h>
 #include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
@@ -23,7 +24,9 @@
 #include <unordered_set>
 #include <vector>
 
+struct ImDrawList;
 struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
+struct ImFont;
 
 namespace cvc {
 class app;
@@ -57,6 +60,11 @@ public:
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
   void raise_next_window() override; // the same, without the focus (behind a sheet, 4.12)
+  // ARIADNE_SHELL_SH20.md 5.4: no window keeps the focus from the next frame; the next window
+  // opens without it.
+  void focus_main_view() override;
+  void next_window_unfocused() override;
+  void next_window_behind(const std::vector<std::string> &ids) override; // under all of those
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
   // begin_window) and the text field just drawn (post input_text / message_input).
   bool reports_focus() const override { return true; }
@@ -78,7 +86,16 @@ public:
   int grid_fit_rows() const override; // Layout::fill: the rows that fit (post end_grid)
   void begin_disabled() override; // §4: ImGui::BeginDisabled (greyed, non-interactive)
   void end_disabled() override;
+  // ARIADNE_SPEC.md 10.2 `font:`: ImGui::PushFont of the family's face (ImGuiOverlay's UI font,
+  // monospace font or installed family) for its weight and style, at its size.
+  void begin_font(const cvc::ariadne::WidgetFont &f) override;
+  void end_font() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
+  // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
+  void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, at the pointer: the canvas is on the background draw list,
+  // no item, so none has to be hovered.
+  void set_main_window_tooltip(const char *text, const cvc::ariadne::TooltipOptions *o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -98,20 +115,14 @@ public:
                                         const cvc::ariadne::RichTextOptions &opts) override;
   void separator() override;
   void progress_bar(const char *label, float fraction, const std::string &overlay) override;
-  void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                  const std::string &overlay, double height) override;
-  // Kind::Chart (chart_imgui.cpp): axes with log decades, a legend that hides and shows series,
-  // a hover readout, bands, gaps, markers, the cursor and the pick, on the draw list.
-  cvc::ariadne::ChartEvent chart(const char *label, const cvc::ariadne::ChartSpec &spec) override;
-  // Kind::Heatmap (heatmap_imgui.cpp): the cells, their text, marks and labels, the picked and the
-  // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
-  cvc::ariadne::HeatmapEvent heatmap(const char *label,
-                                     const cvc::ariadne::HeatmapSpec &spec) override;
+  // plot:, chart: and heatmap: are the core's (CV8a, chart_draw.cpp; CV8b, heatmap_draw.cpp):
+  // canvases it lays out and this backend draws as it draws a canvas (canvas_imgui.cpp).
   // Kind::Canvas (canvas_imgui.cpp, docs/roadmap/ARIADNE_CANVAS.md section 6): the primitives on
-  // the window's draw list inside one item, the box: fills as triangles with an antialiased edge,
-  // hairlines, texts in their faces (turned where they turn), pictures and sprite batches, each
-  // run of one picture one draw call, sampled as each says. Its texts are measured as it draws
-  // them. The core maps the pointer and hit tests.
+  // the window's draw list inside one item, the box: fills as triangles, their edge as each says
+  // (CanvasEdge: an antialiased line, none, or ImGui's convex fill), hairlines, texts in their
+  // faces (turned where they turn), pictures and sprite batches, each run of one picture one draw
+  // call, sampled as each says. Its texts are measured as it draws them. The core maps the pointer
+  // and hit tests.
   cvc::ariadne::CanvasEvent canvas(const char *label,
                                    const cvc::ariadne::CanvasSpec &spec) override;
   std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
@@ -119,6 +130,9 @@ public:
                                            unsigned style) const override;
   float canvas_text_size() const override;
   void text_rgb(float rgb[3]) const override;
+  bool ui_rgba(cvc::ariadne::UiRole role, float rgba[4]) const override;
+  bool plot_rgba(bool hovered, float rgba[4]) const override;
+  float control_rounding() const override;
   // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
   // 13.4: work counts are asserted, times only recorded).
   struct CanvasDrawStats {
@@ -167,6 +181,7 @@ public:
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
+  bool item_shows_tooltip() override; // §10.2
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
@@ -284,11 +299,23 @@ public:
                                         const cvc::ariadne::TextViewOptions &opts) override;
   cvc::ariadne::ColorEdit color(const char *label, const float rgb[3]) override; // §G7 RGB picker
   cvc::ariadne::ColorEdit color_hex(const char *label, const float rgb[3]) override; // #rrggbb
-  // §10 transfer-function editor: the ColorTable2 port drawn with the ImGui draw list (zoom strip,
-  // colour ramp, opacity curve, isocontour bars, histogram / contour spectrum / contour tree
-  // layers, context menu, colour picker, isocontour info). src/cvcGL/ariadne/tf_editor_imgui.cpp.
-  cvc::ariadne::TfEdit tf_editor(const char *label, const char *key,
-                                 const cvc::ariadne::TfEditorInput &in) override;
+  // CV8c: what the core's own tf_editor (drawn on canvas()) asks of ImGui: a picker in a popup of
+  // its own (ColorPicker4, `ref` beside the colour picked), its file dialog's popup, its tooltips
+  // with a colour swatch, its axis and table drawn after the canvas with the canvas kept the last
+  // item, and ImGui's clock and hover delays.
+  bool begin_popup(const char *id, bool open) override;
+  void end_popup() override;
+  void close_popup() override;
+  void same_line() override;
+  cvc::ariadne::ColorEdit color_picker(const char *label, const float rgb[3],
+                                       const float ref[3]) override;
+  bool begin_tooltip(bool always) override;
+  void end_tooltip() override;
+  void swatch(const float rgb[3]) override;
+  void begin_trailer() override;
+  void end_trailer() override;
+  double ui_seconds() const override;
+  float hover_delay(bool brief) const override;
 
   // Novel-primitive custom widgets (§16.1b): a host registers a raw-ImGui draw fn for
   // a custom_type; custom_widget() dispatches to it. The draw fn gets the bound value
@@ -325,6 +352,11 @@ public:
   // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
   // its colour over the whole display, then its picture's quads, or the gradient's bands.
   void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_CANVAS.md 5.1 the display in the document's px, and the pointer's units a px.
+  std::array<float, 4> main_window_area() const override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, on the background draw list too: at the top
+  // right below the main menu bar, in the monospace font (ImGuiOverlay::monoFont).
+  void draw_frame_rate(const std::string &text) override;
   // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
   bool begin_section(const char *title, const char *id) override;
   void end_section() override {}
@@ -334,6 +366,23 @@ public:
   // VTK drives Runtime::render() once per rendered frame. Call after
   // rt.set_backend(this). `rt` must outlive the overlay's callback.
   void install(cvc::ariadne::Runtime &rt, ImGuiOverlay &overlay);
+
+  // docs/roadmap/ARIADNE_THEMES.md 5.2 the look: its style (ui_theme_imgui.h) handed to the
+  // overlay install() wired (setBaseStyle), or, with none, written into the current context's
+  // style at its scale; the UI's size when a `scale` leaf chose one (the host's own size again
+  // when the leaf goes); and the tray's tones, the backdrops and the chart's slots from its
+  // roles. `default` keeps today's fixed colours for the roles nothing changed.
+  void apply_ui_look(const cvc::ariadne::UiLook &look) override;
+  cvc::ariadne::UiLookSupport ui_look_support() const override;
+  // The host tells the system's dark or light (Runtime::set_system_appearance): SDL3's in a
+  // window, the page's prefers-color-scheme in a browser (AriRuntime). Mirrored as
+  // ariadne.appearance.honours.system_mode.
+  void set_tells_system_mode(bool on) { m_tellsSystemMode = on; }
+  // Called with each look after it is applied: the page's variables in a browser (AriRuntime).
+  using UiLookHandler = std::function<void(const cvc::ariadne::UiLook &)>;
+  void set_ui_look_handler(UiLookHandler handler) { m_lookHandler = std::move(handler); }
+  // The look last applied; nullptr before the first.
+  const cvc::ariadne::UiLook *ui_look() const { return m_look.get(); }
 
   // Make `ctx` the current Dear ImGui context of the module this backend runs in (libcvcGL), for a
   // host that created the context itself rather than through ImGuiOverlay. Where imgui is a static
@@ -388,6 +437,8 @@ protected:
   virtual unsigned int canvas_texture(const char *name, int &W, int &H);
 
 private:
+  // §10.2 a tooltip with its options, shown now (set_tooltip_styled once its item is hovered).
+  void show_styled_tooltip(const char *text, const cvc::ariadne::TooltipOptions &o);
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
   struct FileDialog;
   std::shared_ptr<FileDialog> m_fileDialog;
@@ -395,11 +446,9 @@ private:
   struct SaveDialog;
   std::shared_ptr<SaveDialog> m_saveDialog;
 
-  // Per-instance tf_editor state (the drag gesture, the working model while a delayed-update drag
-  // is in flight, popups), keyed by the editor's `key`. Defined in tf_editor_imgui.cpp; shared_ptr
-  // so this header needs only the declaration.
-  struct TfEditorSession;
-  std::unordered_map<std::string, std::shared_ptr<TfEditorSession>> m_tfSessions;
+  // begin_trailer's: the last item before each open trailer, restored by end_trailer (CV8c).
+  struct Trailers;
+  std::shared_ptr<Trailers> m_trailers;
 
   // ImGui style vars pushed per open window (WindowBorderSize, §3.0.3b), popped
   // in end_window. A stack so window nesting is correct.
@@ -500,6 +549,9 @@ private:
   bool m_dragAnywhere = false; // §5.9 the next window's `drag_anywhere:`
   bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
   bool m_lift = false;     // the next window to the front, not focused (raise_next_window)
+  bool m_focusMain = false; // SH20 focus_main_view: FocusWindow(nullptr) at the next begin_frame
+  bool m_unfocused = false; // SH20 next_window_unfocused: the next Begin, NoFocusOnAppearing
+  std::vector<std::string> m_behind; // the next window opens behind these (next_window_behind)
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;
@@ -589,6 +641,23 @@ private:
   // them, so each paragraph's links have ids of their own frame after frame.
   int m_richFrame = -1;
   std::unordered_map<unsigned int, int> m_richSeen;
+  // ARIADNE_SPEC.md 10.2 the font scopes open in the walk, innermost last: each one's family ("ui",
+  // "mono" or an installed one), its text_style bits (bold, italic), and whether it pushed an ImGui
+  // font. The families no font directory has, warned of once each.
+  struct FontScope {
+    std::string family = "ui";
+    unsigned style = 0;
+    bool pushed = false;
+  };
+  std::vector<FontScope> m_fontScopes;
+  mutable std::unordered_set<std::string> m_missingFamilies;
+  // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
+  // its own file for exactly that style, or null where it has none (or no such family is loaded).
+  ImFont *family_face(const std::string &family, unsigned style) const;
+  // What a rich text's and a canvas's runs draw in, by text_style bits (bold 1, italic 2), null
+  // where a style has no file of its own: `own` the current font and its family's other faces,
+  // `mono` the monospace font's, for code.
+  void text_faces(ImFont *own[4], ImFont *mono[4]) const;
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);
@@ -633,18 +702,32 @@ private:
   std::vector<TableRowFrame> m_tableRows;
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
   MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
+  // The look (apply_ui_look): the overlay install() wired, the look, and the overlay's own UI size
+  // while a `scale` leaf holds it (-1 while none does).
+  ImGuiOverlay *m_overlay = nullptr;
+  std::shared_ptr<const cvc::ariadne::UiLook> m_look;
+  float m_hostUiScale = -1.0f;
+  bool m_tellsSystemMode = false;
+  UiLookHandler m_lookHandler;
+  // The context's own style, for a host with no overlay (setImGuiContext): what a look is built
+  // on. Taken at the first look.
+  struct HostStyle;
+  std::shared_ptr<HostStyle> m_hostStyle;
   void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open
 
-  // Per-chart legend state (chart_imgui.cpp), keyed by the chart's ImGui ID: the series a click on
-  // their legend entry hid, by label ("#<i>" for one without).
-  std::unordered_map<unsigned int, std::unordered_set<std::string>> m_chartHidden;
   // A settings editor's number while its slider is held (settings_imgui.cpp), by key path: the
   // value the slider shows when `commit: release` keeps it out of state until the release.
   std::unordered_map<std::string, double> m_settingNumbers;
   // What drawing the last canvas put on the draw list (canvas_imgui.cpp): last_canvas_draw.
   CanvasDrawStats m_canvasDraw;
+  // A canvas's background and primitives on `dl`, in the box (x0, y0)-(x1, y1) of screen px at `s`
+  // screen px a document px: what canvas() draws in its window, and draw_main_window across the
+  // main window (draw_main_canvas, on the background draw list). m_canvasDraw says what it cost.
+  void draw_canvas_on(ImDrawList *dl, const cvc::ariadne::CanvasSpec &spec, float x0, float y0,
+                      float x1, float y1, float s);
+  void draw_main_canvas(const cvc::ariadne::CanvasSpec &spec);
 
   // Per-key in-progress InputText / InputInt text. Follows the value in state while no field is
   // active and holds the edit while one is — the string counterpart of cache_int/cache_float.

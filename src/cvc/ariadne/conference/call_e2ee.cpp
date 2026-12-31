@@ -65,15 +65,18 @@ std::string unb64(const std::string &text) {
   return gfx::base64_decode(text, out) ? out : std::string();
 }
 
+// Pinned: the link's thread may be applying the relay's or a member's deletes.
 std::string value_at(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n ? n->value() : std::string();
 }
 
 // Changed-only, the first write of a new leaf touched first so the distributed-state adapter
-// replicates it (room_net.cpp's set_changed_once, for this member's own subtree).
+// replicates it (room_net.cpp's set_changed_once, for this member's own subtree, and pinned as it
+// is).
 void set_changed(cvc::app &app, const std::string &path, const std::string &val) {
-  cvc::state *n = app.root().findDescendant(path);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
   const std::string cur = n ? n->value() : std::string();
   if (n && cur == val)
     return;
@@ -81,9 +84,9 @@ void set_changed(cvc::app &app, const std::string &path, const std::string &val)
     n->value(val);
     return;
   }
-  cvc::state &m = app.root()(path);
-  m.touch();
-  m.value(val);
+  const cvc::state::state_ptr m = app.root().sharedChild(path, &chain);
+  m->touch();
+  m->value(val);
 }
 
 #ifdef CVC_HAVE_SODIUM
@@ -435,7 +438,7 @@ void call_e2ee::step(double now_s) {
   std::set<std::string> seen;
   const std::string all = room_participant_path(m.opt.room, m.opt.pid);
   const std::string parent = all.substr(0, all.size() - m.opt.pid.size() - 1);
-  if (cvc::state *ps = app.root().findDescendant(parent))
+  if (const cvc::state::state_ptr ps = app.root().findDescendantShared(parent))
     for (const std::string &pid : ps->childNames()) {
       if (pid == m.opt.pid)
         continue;

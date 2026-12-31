@@ -34,9 +34,10 @@ const detail::key_meta kHostKeys[] = {
      "roboracer), a comma-separated list of presets cycled over the agents, dynamic / "
      "dynamic:<presets> for the presets' dynamic single-track model, dynamic4w / "
      "dynamic4w:<presets> for their four-wheel model with suspension, or dynamicboat / "
-     "dynamicboat:<presets> for boats (launch, jonboat) on the host's water. The dynamic models "
-     "drive the terrain and, with Jolt, collide with the world; boats need Jolt. A change "
-     "rebuilds the plant."},
+     "dynamicboat:<presets> for boats (launch, jonboat) on the host's water, or legged / "
+     "legged:go2 for Unitree Go2s in MuJoCo. The dynamic models drive the terrain and, with "
+     "Jolt, collide with the world; boats need Jolt; the Go2s need MuJoCo. A change rebuilds the "
+     "plant."},
     {"driving", "telemetry", "", kNone, kNone,
      "What the agents drive now: the vehicle asked for, or kinematic for Jolt presets in a build "
      "without Jolt."},
@@ -59,6 +60,17 @@ bool is_kinematic(const std::string &name) {
 constexpr const char *kDynamic = "dynamic";
 constexpr const char *kDynamic4w = "dynamic4w";
 constexpr const char *kDynamicBoat = "dynamicboat";
+constexpr const char *kLegged = "legged";
+
+// The robot after "legged:", or the Go2 alone; throws for any other.
+std::string legged_robot_of(const std::string &name) {
+  const std::string n = trim(name);
+  const std::string::size_type colon = n.find(':');
+  const std::string rest = colon == std::string::npos ? std::string() : trim(n.substr(colon + 1));
+  if (!rest.empty() && rest != "go2")
+    throw cvc::physics_error("plant_host: no legged robot named '" + rest + "' (go2)");
+  return "go2";
+}
 
 // The presets after "dynamic:" or "dynamic4w:", or the Humvee for either alone.
 std::string dynamic_presets(const std::string &name) {
@@ -181,7 +193,14 @@ bool plant_host::is_dynamic_boat(const std::string &vehicle) {
   return n == kDynamicBoat || n.rfind(std::string(kDynamicBoat) + ":", 0) == 0;
 }
 
+bool plant_host::is_legged(const std::string &vehicle) {
+  const std::string n = trim(vehicle);
+  return n == kLegged || n.rfind(std::string(kLegged) + ":", 0) == 0;
+}
+
 cvc::nav::vehicle_plant *plant_host::active() {
+  if (_legged)
+    return _legged.get();
   if (_boat)
     return _boat.get();
   if (_dyn4)
@@ -214,6 +233,7 @@ void plant_host::release(bool worldGone) {
     if (_boat)
       _boat->world_gone();
   }
+  _legged.reset();
   _boat.reset();
   _dyn4.reset();
   _dyn.reset();
@@ -314,12 +334,14 @@ vehicle_desc plant_host::preset(const std::string &name) {
     return vehicle_desc::roboracer();
   throw cvc::physics_error(
       "plant_host: no vehicle preset named '" + name +
-      "' (humvee, roboracer, kinematic, dynamic[:presets], dynamic4w[:presets] or "
-      "dynamicboat[:launch, jonboat])");
+      "' (humvee, roboracer, kinematic, dynamic[:presets], dynamic4w[:presets], "
+      "dynamicboat[:launch, jonboat] or legged[:go2])");
 }
 
 void plant_host::check(const std::string &vehicle) {
-  if (is_dynamic_boat(vehicle))
+  if (is_legged(vehicle))
+    legged_robot_of(vehicle);
+  else if (is_dynamic_boat(vehicle))
     boat_descs_of(boat_presets(vehicle));
   else if (is_dynamic(vehicle) || is_dynamic4w(vehicle))
     descs_of(dynamic_presets(vehicle));
@@ -341,6 +363,32 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
   nav_plant_options po = _o.plant;
   if (!_geometry)
     po.ground_z = _o.ground_z;
+  if (is_legged(vehicle)) {
+    legged_robot_of(vehicle); // throws first
+    if (!legged_robot::available()) {
+      drop(sim);
+      _asked = trim(vehicle);
+      _driving = "kinematic";
+      return _driving;
+    }
+    legged_plant_options o = _o.legged;
+    o.plant = po;
+    if (!o.robot.terrain && _geometry && _geometry->terrain()) {
+      if (po.metres_per_world_unit != 1.0)
+        throw cvc::physics_error("plant_host: the legged robots' terrain must be in metres "
+                                 "(metres_per_world_unit 1)");
+      o.robot.terrain = _geometry->terrain();
+    }
+    auto l = std::make_unique<legged_plant>(std::move(o)); // its robots are built at attach
+    drop(sim);
+    _legged = std::move(l);
+    // The robots are in MuJoCo, not in a physics world. A borrowed world's owner still steps it
+    // each tick (before_world_step and after_world_step do nothing for them).
+    _in = _borrowed;
+    sim.set_plant(attachable());
+    _asked = _driving = trim(vehicle);
+    return _driving;
+  }
   if (is_dynamic_boat(vehicle)) {
     std::vector<dyn_boat_desc> boats = boat_descs_of(boat_presets(vehicle)); // throws first
     if (!available()) {

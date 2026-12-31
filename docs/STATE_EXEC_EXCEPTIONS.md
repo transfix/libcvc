@@ -966,11 +966,11 @@ them into gtest and pytest cases with these IDs.
 
 | ID | Situation | Result |
 |---|---|---|
-| AS-1 | `(slow-op 2)` registered with a 50 ms kernel, two processes | both finish; the other process steps while one is parked |
+| AS-1 | two processes parked in calls that last until the test ends them, then a third process | the third runs to its end while both are parked; then both finish (from Python: 50 ms calls, and all three finish) |
 | AS-2 | the call as the whole program | parks and returns the value (no top-level restriction) |
 | AS-3 | a kernel throwing `std::invalid_argument`, call inside a `try` | caught as `ValueError`, `origin` `"async"`, `function` set |
 | AS-4 | a Python async function raising | `PythonError`, `python_type` set |
-| AS-5 | `(await (slow-op-async 2))` | the value |
+| AS-5 | `(await (slow-op-async 2))`, `slow-op` a 50 ms kernel | the value |
 | AS-6 | `(await (slow-op-async 2) 0.01)` on a 200 ms kernel | `TimeoutError`; awaiting again later returns the value |
 | AS-7 | `(await-all (list (a-async) (b-async)))`, b failing | raises b's exception after both finish |
 | AS-8 | registration timeout 0.05 s on a 1 s kernel | `TimeoutError` at the call site; the kernel sees `cancelled()` |
@@ -987,7 +987,7 @@ them into gtest and pytest cases with these IDs.
 | AS-19 | `max_time` 0.1 s, a 1 s CPU-bound kernel that checks `cancelled()`, the call inside a `try` | `killed`, `time_limit_exceeded`, well before 1 s; the catch didn't run; the kernel sees `cancelled()` |
 | AS-20 | `max_steps` 1000, a 50 ms CPU-bound kernel | `killed`, `max_steps_exceeded`; with `limits.async_steps_per_cpu_ms` 0, it finishes |
 | AS-21 | a kernel that sleeps 200 ms (blocking, almost no CPU) | `async_time` about 0.2 s, charged to `max_time`; `async_cpu_time` near 0; a step or a few |
-| AS-22 | a kernel fanning out over 4 compute workers, about 100 ms each | `async_cpu_time` at least 0.3 s, more than its run time |
+| AS-22 | a kernel fanning out 4 chunks of 100 ms CPU time on the compute pool, at least one on a worker | `async_cpu_time` at least the kernel thread's CPU time plus the workers' chunks' (0.4 s in all), whether or not the chunks overlapped |
 | AS-23 | a background pool of one thread; a call waits 200 ms for it behind another process's call | its process's `async_time` is its own kernel's run time; the wait isn't charged |
 | AS-24 | two futures in flight from one process, 100 ms each | `async_time` about 0.2 s, though about 0.1 s passed |
 | AS-25 | a kernel that never checks `cancelled()`, past `max_time` | the process is killed when its run time reaches the limit; the late result is dropped |

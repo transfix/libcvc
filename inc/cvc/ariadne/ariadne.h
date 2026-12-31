@@ -218,9 +218,23 @@ public:
   // focus keys) hands them to post_input instead.
   bool key_capture_pending() const;
   // A gamepad input newly pressed, by its name (controls.h: "A", "RT", "LeftY-", ...): the new
-  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), and nothing otherwise
-  // (a host reads its gamepad for itself). Taken at the next drain(), as a key is.
+  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), taken at the next
+  // drain(), as a key is. Otherwise only the user's input, as a key-down is, for whether an
+  // application may take the focus (ARIADNE_SPEC.md §6.1); a host reads its gamepad for itself.
   void post_pad_press(const std::string &input);
+  // The gamepad in `slot` (from 0, kPadSlots of them) as it reads now, by its inputs' names
+  // (controls.h): a button 1, a trigger 0 to 1, a stick's axis as a whole ("LeftX") -1 to 1. A
+  // host calls it once a frame, before drain(), with {} for no gamepad, and for one the document
+  // must not see now: its window has not the system's focus, or a gamepad Change waits for a
+  // press. They stand until the next call. The next drain() writes those that are not zero, to a
+  // thousandth, as a JSON object ({"A":1,"LeftX":-0.5}) at ariadne.input.pads.<slot>, and slot
+  // 0's at ariadne.input.pad too, in the one scope that takes them now
+  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): a ticking mount that takes keys now
+  // (ARIADNE_SHELL_SH20.md F7), or the document itself while no application has the focus. Each is
+  // written when it changes, and {} once as its scope stops taking them. A slot out of range is
+  // ignored. Any thread.
+  static constexpr int kPadSlots = 4;
+  void post_pad(int slot, const std::map<std::string, double> &inputs);
 
   // The next tree is a different document (AppRuntime::load): each window's first frame from the
   // next render() on ignores the geometry persisted at tree.<id>.geometry -- the last document's,
@@ -296,9 +310,18 @@ public:
   // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
   // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
-  // The host's window lost the keyboard focus: the keys post_input saw go down and not up are let
-  // go, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6). Host thread.
+  // The host's window lost the keyboard focus (ARIADNE_SHELL_SH20.md F6): no focus moves inside
+  // the document, and every key post_input saw go down and not up is let go: the document's on_key:
+  // and the application its press went to receive its release (as post_input posts it), a hold of
+  // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6), as
+  // the gamepads' leaves are (post_pad: until the host posts readings again). Host thread, outside
+  // a pump.
   void post_focus_lost();
+  // It has the focus again: a gamepad's button counts as the user's input (post_pad_press). A key
+  // down that is not the UI's says so too, for a host that reports only the loss; a gamepad does
+  // not, whatever window has the focus. A window has it until post_focus_lost(). Host thread,
+  // outside a pump.
+  void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each
@@ -557,9 +580,21 @@ public:
   // (SceneAdapter::show_front) and marks it there (<sub>.ariadne.scene is "main").
   std::string front_scope() const;
   // ... while the host draws it in the main view (its <sub>.ariadne.scene is "main"): the main
-  // window then draws nothing (ariadne.main_window.shows is "front"), keys and the pointer over the
-  // main view go to it, and Escape held for a second sends it back to its window.
+  // window then draws nothing (ariadne.main_window.shows is "front"), the pointer over the main
+  // view goes to it, keys too while the main view has the focus for it (ARIADNE_SHELL_SH20.md, spec
+  // §6.1), and Escape held for a second sends it back to its window.
   std::string front_scene() const;
+  // ARIADNE_SHELL_SH20.md, spec §6.1 the keyboard focus: the focused application's sub-prefix (""
+  // for the document: its own windows, the reader's prompts, the main view with nothing in front
+  // or with no application); whether the focus is on the main view; whether `scope` is in the
+  // focused application (for the document: not in any mounted one). Host thread.
+  std::string focus() const;
+  bool focus_on_main() const;
+  bool has_focus(const std::string &scope) const;
+  // F7: whether the main view's camera takes keys now: the main view has the focus, for the
+  // application it shows (or the document, with none), and no modal prompt shows. Computed once a
+  // frame; safe to read from any thread (a VTK observer's).
+  bool main_view_has_keys() const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);

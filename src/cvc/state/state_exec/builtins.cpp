@@ -28,6 +28,8 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #if defined(_WIN32)
 #include <stdlib.h> // rand_s
 #elif defined(__APPLE__)
@@ -861,6 +863,105 @@ value_t builtin_set_attr(call_args args) {
   return args[2];
 }
 
+// (.. a b ...): the strings joined, the lists' elements in one new list, the byte strings joined,
+// or the dicts merged into a new one: a later dict's value wins, and a key keeps the place where it
+// first appeared (Joe, 2026-12-25). Clew writes it `a .. b` (infix, below every number operator and
+// above the comparisons; a chain is one call). Every argument must be of the first one's kind, so
+// (.. "n=" 5) is a TypeError, never "n=5": str-concat and str-fmt are the calls that convert. No
+// argument changes; an element or value that is a list or dict is the same one, not a copy.
+value_t builtin_join(call_args args) {
+  if (args.empty())
+    throw dsl_error("TypeError",
+                    "..: expected a string, list, byte string or dict, and more of that kind");
+  const value_t &first = args[0];
+  const auto check = [&](bool same, const value_t &v) {
+    if (!same)
+      throw dsl_error("TypeError", "..: joins strings, lists, byte strings or dicts of one kind, "
+                                   "not " +
+                                       first.type_name() + " and " + v.type_name() +
+                                       ": write (str x) or str-fmt to make text of a value");
+  };
+  if (std::holds_alternative<std::string>(first.v)) {
+    std::size_t size = 0;
+    for (const value_t &a : args) {
+      const auto *s = std::get_if<std::string>(&a.v);
+      check(s != nullptr, a);
+      size = s->size() > SIZE_MAX - size ? SIZE_MAX : size + s->size();
+    }
+    eval_alloc_check(args.context(), size, "..");
+    std::string out;
+    out.reserve(size);
+    for (const value_t &a : args)
+      out += std::get<std::string>(a.v);
+    return value_t{std::move(out)};
+  }
+  if (std::holds_alternative<list_ptr>(first.v)) {
+    std::size_t count = 0;
+    for (const value_t &a : args) {
+      check(std::holds_alternative<list_ptr>(a.v), a);
+      const std::size_t n = as_list(a, "..").size();
+      count = n > SIZE_MAX - count ? SIZE_MAX : count + n;
+    }
+    eval_alloc_check(args.context(), alloc_bytes(count, sizeof(value_t)), "..");
+    std::vector<value_t> out;
+    out.reserve(count);
+    for (const value_t &a : args) {
+      const auto &l = as_list(a, "..");
+      out.insert(out.end(), l.begin(), l.end());
+    }
+    return make_list(std::move(out));
+  }
+  if (std::holds_alternative<bytes_value>(first.v)) {
+    std::size_t size = 0;
+    for (const value_t &a : args) {
+      const auto *b = std::get_if<bytes_value>(&a.v);
+      check(b != nullptr, a);
+      size = b->data.size() > SIZE_MAX - size ? SIZE_MAX : size + b->data.size();
+    }
+    eval_alloc_check(args.context(), size, "..");
+    bytes_value out;
+    out.data.reserve(size);
+    for (const value_t &a : args) {
+      const auto &d = std::get<bytes_value>(a.v).data;
+      out.data.insert(out.data.end(), d.begin(), d.end());
+    }
+    return value_t{std::move(out)};
+  }
+  if (std::holds_alternative<dict_ptr>(first.v)) {
+    std::size_t count = 0;
+    for (const value_t &a : args) {
+      check(std::holds_alternative<dict_ptr>(a.v), a);
+      const std::size_t n = as_dict(a, "..").size();
+      count = n > SIZE_MAX - count ? SIZE_MAX : count + n;
+    }
+    eval_alloc_check(args.context(), alloc_bytes(count, sizeof(dict_type::value_type)), "..");
+    dict_type out;
+    out.reserve(count);
+    // Each key's entry in `out`, viewed in the argument it came from (they outlive the call), and
+    // the argument that set it: a dict's later duplicate of a key is not what it holds (get-attr
+    // reads the first), so only a later argument replaces a value.
+    std::unordered_map<std::string_view, std::size_t> entry;
+    std::vector<std::size_t> set_by;
+    entry.reserve(count);
+    set_by.reserve(count);
+    for (std::size_t i = 0; i < args.size(); ++i)
+      for (const auto &[k, v] : as_dict(args[i], "..")) {
+        const auto [it, fresh] = entry.try_emplace(std::string_view(k), out.size());
+        if (fresh) {
+          out.emplace_back(k, v);
+          set_by.push_back(i);
+        } else if (set_by[it->second] != i) {
+          out[it->second].second = v;
+          set_by[it->second] = i;
+        }
+      }
+    return make_dict(std::move(out));
+  }
+  throw dsl_error("TypeError", "..: joins strings, lists, byte strings or dicts, not " +
+                                   first.type_name() +
+                                   ": write (str x) or str-fmt to make text of a value");
+}
+
 // ---------------------------------------------------------------------------
 // Indexing: x[i, j] reads as (at x i j) (docs/STATE_EXEC_GRAMMAR.md, "Indexing")
 // ---------------------------------------------------------------------------
@@ -913,6 +1014,26 @@ value_t builtin_set_at(call_args args) {
   throw dsl_error("TypeError", "set-at: can't index " + c->type_name() +
                                    ": a list takes an int index, a dict a string key");
 }
+
+// (incr-at x i ... delta) and (fetch-incr-at x i ... delta): add `delta` to the number at x[i]...
+// (as at reaches it) and store the sum there, as set-at does; incr-at returns the sum,
+// fetch-incr-at the number that was there. ++x[i] and x[i]++ call them, and so do ++(nth xs i) and
+// the rest. An int plus an int stays an int (an overflow is an ArithmeticError); anything but a
+// number there is a TypeError.
+static value_t add_at(call_args args, const char *who, bool fetch) {
+  const std::span<const value_t> a = args;
+  expect_min(a, 3, who);
+  const value_t old = builtin_at(a.first(a.size() - 1));
+  const value_t sum = detail::add_number(old, a.back(), who);
+  std::vector<value_t> set(a.begin(), a.end() - 1);
+  set.push_back(sum);
+  builtin_set_at(call_args(set, args.context()));
+  return fetch ? old : sum;
+}
+
+value_t builtin_incr_at(call_args args) { return add_at(args, "incr-at", false); }
+
+value_t builtin_fetch_incr_at(call_args args) { return add_at(args, "fetch-incr-at", true); }
 
 value_t builtin_del_attr(std::span<const value_t> args) {
   expect_exact(args, 2, "del-attr");
@@ -1486,6 +1607,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "nth", builtin_nth);
   register_fn(env, "set-nth", builtin_set_nth);
   register_fn(env, "length", builtin_length);
+  register_fn(env, "..", builtin_join);
   register_fn(env, "append", builtin_append);
   register_fn(env, "slice", builtin_slice);
   register_fn(env, "del-nth", builtin_del_nth);
@@ -1498,6 +1620,8 @@ environment_ptr builtins::make_default_environment() {
   // Indexing: x[i] is (at x i)
   register_fn(env, "at", builtin_at);
   register_fn(env, "set-at", builtin_set_at);
+  register_fn(env, "incr-at", builtin_incr_at);
+  register_fn(env, "fetch-incr-at", builtin_fetch_incr_at);
   register_fn(env, "del-attr", builtin_del_attr);
 
   // OOP
