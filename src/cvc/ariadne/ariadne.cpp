@@ -17,6 +17,7 @@
 #include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/signals2/connection.hpp> // the read-lane cache's watch on the state tree
 #include <cassert>
@@ -35,6 +36,7 @@
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 the runtime layer of document coverage
 #include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
+#include <cvc/ariadne/frame_rate.h> // ARIADNE_SHELL.md 4.14 the main view's frame rate
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
 #include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
@@ -357,6 +359,12 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.enabled_when);
   sub(out.disabled_when);
   sub(out.tooltip);
+  sub(out.tooltip_spec.color_src); // §10.2 `tooltip:` as a map: a row's colours and picture
+  sub(out.tooltip_spec.background_src);
+  sub(out.tooltip_spec.border_src);
+  sub(out.tooltip_spec.image_src);
+  sub(out.tooltip_spec.image_bind);
+  sub(out.tooltip_spec.image_status);
   sub(out.overlay); // a progress bar's or a plot's caption (overlay: runs.{i}.status)
   sub(out.badge);   // §5.11 a picture's "+3"
   sub(out.options_expr);
@@ -1117,11 +1125,13 @@ public:
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
-    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
-    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
-        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
-        "return", "quote", "yield", "break", "<-", "ref"}));
+    // call the lane's builtins govern (a write finds no state-put here), and so are ++x, --x, x++
+    // and x-- (no state-incr or incr-at here); ref reads through state-ref; `<<-` stays out, since
+    // it writes a scope that encloses the predicate's own.
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
+        std::set<std::string>{"if",  "begin",  "and",   "or",  "&&",     "||",    "let",   "while",
+                              "for", "lambda", "defun", "set", "return", "quote", "yield", "break",
+                              "<-",  "ref",    "++",    "--",  "post++", "post--"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -1564,16 +1574,18 @@ private:
         return;
       }
       se::native_fn inner = *fn;
-      env_->set(name,
-                se::value_t(se::native_fn([this, inner, live](se::call_args args) -> se::value_t {
-                  if (rec_) {
-                    if (live)
-                      rec_->live = true;
-                    else
-                      note_read(args);
-                  }
-                  return inner(args);
-                })));
+      const std::uint32_t paths = se::path_args_of(inner); // @a.b stays a path (path_native)
+      env_->set(name, se::value_t(se::with_path_args(
+                          [this, inner, live](se::call_args args) -> se::value_t {
+                            if (rec_) {
+                              if (live)
+                                rec_->live = true;
+                              else
+                                note_read(args);
+                            }
+                            return inner(args);
+                          },
+                          paths)));
     };
     for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
                              "state-json", "state-child-names", "state-info", "state-ref"})
@@ -1872,9 +1884,9 @@ int spawn_groups_on(cvc::state &root) {
   return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
-// The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
-// channel lint reads them. The walk
+// The channels a program names statically: the first argument of each (msg-send ...),
+// (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...) written as a string or a
+// literal @path (literal_state_path), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1888,8 +1900,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
         if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
             head->name == "msg-close" || head->name == "msg-stats")
-          if (const auto *s = std::get_if<std::string>(&l[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = se::literal_state_path(l[1]))
+            out.push_back(std::move(*s));
     stack.emplace_back(&l, 0);
   };
   enter(v);
@@ -1925,6 +1937,12 @@ struct MainViewGate {
   std::string look_key;                       // its bind:, resolved ("" for none)
   std::string front_key;                      // the document's front:, resolved ("" for none)
   std::string by_request;                     // the application id a request put in front
+  // ARIADNE_SHELL_SH20.md F1, F2 who put the latest application in front: the user (or the
+  // document, the window manager) or the application's own request granted without the user; and a
+  // serial, bumped by each one put in front, which the frame compares to see a new one.
+  enum class FrontBy { User, Request };
+  FrontBy last_by = FrontBy::User;
+  std::uint64_t serial = 0;
   struct Ask {
     bool allowed = false;     // the user allowed it, for the run
     std::uint64_t notice = 0; // the notification asking the user, 0 when none is up
@@ -1936,8 +1954,9 @@ struct MainViewGate {
   // program's start.
   std::map<std::string, bool> holds;
   // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
-  // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
-  // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
+  // applications whose scene this host draws or that have a main canvas (ARIADNE_CANVAS.md 5.2;
+  // id -> sub-prefix), and why each other one it knows of cannot be shown there (id -> why).
+  // Without gl.scene, only a canvas can (`scene_capable`).
   bool scene_capable = true;
   std::map<std::string, std::string> showable;
   std::map<std::string, std::string> unshowable;
@@ -1968,10 +1987,10 @@ struct MainViewGate {
 // SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
 // or when the frame does not know it yet (an entry opened this frame), which the frame settles.
 std::string why_not_shown(const MainViewGate &g, const std::string &id) {
+  if (g.showable.count(id)) // a scene this host draws, or a main canvas (ARIADNE_CANVAS.md 5.2)
+    return std::string();
   if (!g.scene_capable)
     return "the main view needs gl.scene, which this host does not provide";
-  if (g.showable.count(id))
-    return std::string();
   const auto it = g.unshowable.find(id);
   return it == g.unshowable.end() ? std::string() : it->second;
 }
@@ -2051,13 +2070,24 @@ std::string app_id_of(const std::string &app_scope) {
 }
 // 4.14 the one writer of the document's front: key (call with g.m held): application `id` in front,
 // "" for none. `by_request` says an application's request put it there, so an override set to
-// never sends it back; otherwise it is the user's choice, which nothing sends back. Does nothing
-// without a front: key.
-void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+// never sends it back; otherwise it is the user's choice, which nothing sends back. `by`
+// (ARIADNE_SHELL_SH20.md F1, F2) says who put it there, for the focus: the user (Allow included),
+// or its own request granted without the user. Does nothing without a front: key.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request,
+               MainViewGate::FrontBy by) {
   if (g.front_key.empty())
     return;
   write<std::string>(app, g.front_key, id);
   g.by_request = by_request ? id : std::string();
+  if (!id.empty()) {
+    g.last_by = by;
+    ++g.serial;
+  }
+}
+// The same, put there by its own request when `by_request`, else by the user.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+  set_front(g, app, id, by_request,
+            by_request ? MainViewGate::FrontBy::Request : MainViewGate::FrontBy::User);
 }
 // Application `id` out of the main view if it is there, and no longer there by request (call with
 // g.m held).
@@ -2202,6 +2232,20 @@ std::string read_look(cvc::app &app, const std::string &scope, const std::string
   for (const auto &[k, v] : *look) {
     if (k == "override")
       return "LOOK names override, which is the user's answer to applications, never theirs";
+    // docs/roadmap/ARIADNE_CANVAS.md 5.2 a canvas's list is the application's state and goes with
+    // it, and a look outlives the application: as a published image's name is refused, so is a
+    // canvas. An application shows one by taking over the main view.
+    if (k.rfind("canvas.", 0) == 0 || k == "canvas")
+      return "LOOK names " + k +
+             ": a canvas is the application's own state, which a look outlives (an application "
+             "shows its canvas in the main view instead)";
+    if (k == "show") {
+      MainWindowShow s = MainWindowShow::Scene;
+      const std::string *t = std::get_if<std::string>(&v.v);
+      if (t && parse_main_window_show(*t, s) && s == MainWindowShow::Canvas)
+        return "LOOK's show is canvas: a canvas is the application's own state, which a look "
+               "outlives (an application shows its canvas in the main view instead)";
+    }
     if (!look_leaf(k))
       return "LOOK's key '" + k + "' is not a leaf of the main window's look";
     std::string text;
@@ -2354,6 +2398,8 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
     return "a colour";
   case MainWindowShow::Gradient:
     return "a gradient";
+  case MainWindowShow::Canvas: // never asked: read_look refuses it
+    return "a canvas";
   case MainWindowShow::Image:
   case MainWindowShow::Video:
     break;
@@ -2437,10 +2483,13 @@ struct Runtime::Impl {
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
   // (file-pick) parks it on.
-  // `scope` is the program's (its root_path): what it saves is fetched as its principal.
+  // `scope` is the program's (its root_path): what it saves is fetched as its principal. `ictx` is
+  // the program's context, which print and eprint ask for the running process's stdio binding
+  // (IO-2): it outlives the env's natives.
   void install_host_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                           cvc::state_exec::exec_group *group, cvc::state_exec::async_host &host,
-                          const NotifyScope &notify, const std::string &scope) const;
+                          const NotifyScope &notify, const std::string &scope,
+                          cvc::state_exec::intrinsics_context &ictx) const;
   // §10.8 (file-pick): whether a picker is open (one at a time), and the Runtime's own "Open
   // file" window, drawn by render() where the host has no picker. Shared with the verb, as a
   // program may outlive this Runtime. Drawn and opened on the drawing thread; `cancel` is set by a
@@ -2851,6 +2900,8 @@ struct Runtime::Impl {
   // Kind::Chart parse caches, one per chart instance: a series is re-parsed only when its text
   // changes. Swept of the charts no frame drew for a while (`chart_frame` counts render()s).
   std::unordered_map<std::string, ChartCache> chart_caches;
+  // The series each chart's legend hides, by the chart's key (never swept; ChartContext::hidden).
+  std::unordered_map<std::string, std::unordered_set<std::string>> chart_hidden;
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
@@ -3294,6 +3345,15 @@ struct Runtime::Impl {
   bool keys_held_changed_ = false;
   std::string keys_held_text_ = "[]"; // what ariadne.input.keys last got
   void note_key_held(const InputEvent &ev);
+  // ARIADNE_CANVAS_CV10.md 5.4 each gamepad slot's readings now as JSON ("" for none; post_pad,
+  // under keys_held_mutex_), and what each scope's leaves were last written: a scope with every
+  // slot empty is not in the map, so one that never takes a gamepad is never written.
+  using PadTexts = std::array<std::string, Runtime::kPadSlots>;
+  PadTexts pads_held_;
+  std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
+  // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
+  void write_pads();
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -3704,6 +3764,10 @@ struct Runtime::Impl {
   void step_walk();
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
+  // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
+  // resolved for this frame: its colours read, its picture published. None: the text alone. For
+  // the main window's canvas (main_canvas_w_), which has no item, at the pointer (§8.4).
+  void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
   void begin_emit(const Widget &w); // as emit, on the walk running now
@@ -3898,6 +3962,7 @@ struct Runtime::Impl {
     // asked, allowed, or "".
     bool front = false;
     std::string main_view;
+    bool attention = false; // ARIADNE_SHELL_SH20.md F2 it waits for the focus
     // ARIADNE_SHELL_SH18b.md 2 its request to change the main window's look: asked (a question
     // waits), allowed, refused (the user did not allow it), or "".
     std::string main_window;
@@ -4013,6 +4078,12 @@ struct Runtime::Impl {
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
     std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL_SH17.md 4.2 its place in the order the entries were asked for (the entry seen,
+    // or its process started again), whenever its process answers; whether the walk has drawn it
+    // since, and the backend ids of its windows that have a place among the others (opens_behind).
+    std::uint64_t asked = 0;
+    bool drawn = false;
+    std::set<std::string> placed;
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -4187,6 +4258,8 @@ struct Runtime::Impl {
     // A load: under repeat:: its instances, counted each frame in parent_scope, are each a mount
     // of their own at their instance's scope (scope is ""). Not an application the main view shows.
     const Widget *repeat = nullptr;
+    // Its functions (§6.6), for its main canvas's handlers (ARIADNE_CANVAS.md 5.2).
+    const FunctionScope *functions = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
   // The mounts of this tree whose datasets are bound: a load:'s as emit_container first draws
@@ -4339,6 +4412,16 @@ struct Runtime::Impl {
   Widget sheet_window_;
   std::string sheet_shown_; // the sub-prefix the sheet was last drawn for (raised when it changes)
   bool ask_shown_ = false;  // 4.5 an ask (SH9's, or SH18b's look) was drawn last frame
+  // SH20 F0 whom the ask was last raised for ("look:<sub>" for SH18b's): raised, with the focus, as
+  // a new application starts asking, as the sheet is.
+  std::string ask_raised_for_;
+  void raise_ask_for(const std::string &who) {
+    if (ask_raised_for_ == who)
+      return;
+    ask_raised_for_ = who;
+    write<std::string>(app, resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"),
+                       "1");
+  }
   // A sheet or prompt the user is answering: the sheet, an ask, a §5.32 dialog, the file picker or
   // a document's modal window. While one shows, an application a request brings to the front is
   // raised behind it, and the keys stay where they are (transfix/libcvc#2029).
@@ -4361,6 +4444,10 @@ struct Runtime::Impl {
   void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::uint64_t mounts_asked_ = 0;  // SH17.md 4.2 ... and in the order they were asked for
+  MountSlot *slot_around(const std::string &scope); // the innermost open mounts: entry, or null
+  std::vector<std::string> opens_behind(const std::string &id, const std::string &backend_id,
+                                        bool keeps_front);
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
   // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
@@ -4386,12 +4473,27 @@ struct Runtime::Impl {
   UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
   void mirror_appearance(const std::string &leaf, const std::string &text);
   std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
+  // 4.14 the main view's frame rate (the main window's fps leaf): measured on the frame clock
+  // every frame, drawn and mirrored to ariadne.main_window.fps while the leaf is on.
+  FrameRateMeter frame_rate_;
+  std::string frame_rate_written_; // the value last mirrored, "" while off
+  void emit_frame_rate();
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
   // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
   // host draws it there (front_scene: its <sub>.ariadne.scene is "main").
   std::string front_scope() const;
   std::string front_scene() const;
+  // ARIADNE_CANVAS.md 5.2 the front application while it has a main canvas, which the main view
+  // shows in place of its scene ("" for none), and its plan entry (null for none); front_shown is
+  // what the main view shows of an application: that one, else front_scene's (ARIADNE_SHELL_SH20.md
+  // 5.2: the one seam where the focus rules ask it).
+  std::string front_canvas() const;
+  const ScenePlan *main_canvas_plan(const std::string &sub) const;
+  std::string front_shown() const {
+    const std::string c = front_canvas();
+    return c.empty() ? front_scene() : c;
+  }
   // Each frame, with the gate's mutex held: which applications the main view can show (the
   // gate's showable and unshowable), a front: that names one it cannot sent back, said why, and
   // the view: main of what opened since put in front.
@@ -4409,10 +4511,36 @@ struct Runtime::Impl {
   bool escape_fired_ = false;
   static constexpr double kEscapeHold = 1.0;
   void escape_hold(); // render: a hold long enough sends the front application back
-  // A press on the main view (not one the host's UI took) since the last frame: the focus, the
-  // pointer and the Settings' scene go to the front application (or the document's).
-  bool main_click_ = false;
-  void note_main_view_input(const InputEvent &ev);
+  // A press on the main view (not one the host's UI took, over no window) and a press the host's
+  // UI took are recorded by their serials (SH20 F3): the focus, the pointer and the Settings' scene
+  // go to the front application (or the document's) for the first, the later of the two winning.
+  void note_main_view_input(const InputEvent &ev, std::uint64_t serial);
+  // ARIADNE_CANVAS.md 5.1 the pointer over no window, for the main window's canvas, in
+  // post_input's units: where it is and whether it is over no window, the press over no window
+  // held (its button, where it went down, whether it went past a click), and what happened since
+  // the last frame (main_canvas_event takes those).
+  struct MainPointer {
+    bool over = false;
+    float x = 0.0f, y = 0.0f;
+    bool down = false;
+    int button = 0;
+    float x0 = 0.0f, y0 = 0.0f;
+    bool moved = false;
+    bool started = false, ended = false, clicked = false;
+  } main_pointer_;
+  CanvasEvent main_canvas_event(const std::array<float, 4> &area);
+  // The main window's canvas as a canvas: widget: the block's own (its handlers), with the look's
+  // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
+  // over last frame, for the main view's right-click menu.
+  Widget main_canvas_w_;
+  // The block's own it was made from, held: a closed application's widget, freed, could give a
+  // new one its address, and so its tooltip and handlers, were the key a bare pointer.
+  std::shared_ptr<const Widget> main_canvas_from_;
+  MainWindow main_canvas_look_;
+  CanvasEmitted main_canvas_got_;
+  // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
+  // run in its scope with its functions.
+  void emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan = nullptr);
   // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
   // took the focus, when its scene is drawn, or the main view's (the front application's, ""
   // the document's) when the main view was last clicked. Opening a menu moves neither.
@@ -4512,26 +4640,129 @@ struct Runtime::Impl {
   void clear_settings_holes(const std::string &under); // every mount's under `under` ("" all)
   // 4.6 publish a mount's command line at its sub-prefix, before its init: runs.
   void publish_command_line(const std::string &sub, const Widget &wrapper);
-  // The keyboard focus: the application (a mount's sub-prefix, "" none) that keys go to, when it
-  // holds delegate.keys. It moves to the application whose window takes the focus
-  // (Backend::window_focused), off every one when the focus leaves every window (a backend that
-  // reports it), and to the one (app-focus) names.
+  // The keyboard focus (ARIADNE_SHELL_SH20.md, spec §6.1): the focused application (a mount's
+  // sub-prefix, "" the document) that keys go to, when it holds delegate.keys, and where the focus
+  // is: on the main view, on a window, or on no window (F1's application with no window open).
   std::string focused_app_;
-  // ARIADNE_SHELL.md 4.9 (SH19) application `scope` to the front, as its Bring to front does: the
-  // keys go to it (when it takes input), and its open windows are raised. `behind` (4.12): without
-  // the keys, behind the sheet or prompt showing, which the same frame raises again over them (a
-  // backend with Capabilities::raise_behind). How many of its windows it raised.
-  int bring_to_front(const std::string &scope, bool behind);
-  std::optional<std::string> last_focus_window_; // the scope of the window focused last frame
+  enum class FocusOn { Main, Window, None };
+  FocusOn focus_on_ = FocusOn::Main;
+  // A window as the focus rules know it: its backend id (empty until it is drawn), its raise key,
+  // its application (focus_app_of: "" the document's), and its own mount (app_of, its innermost
+  // mount's sub-prefix), whose scene arigl's Settings follow when the window takes the focus.
+  struct FocusWin {
+    std::string backend_id, raise_path, app, own;
+    std::uint64_t asked = 0; // its mounts: application's MountSlot::asked, 0 for none
+  };
+  std::optional<FocusWin> focus_window_; // the window the Runtime treats as focused (Window only)
+  // F4 the focus history, most recent first (at most kFocusHistory): windows by their raise key,
+  // the main view with the application that had the focus there, and an application holding the
+  // focus on no window. A window first drawn enters at the tail.
+  struct FocusEntry {
+    FocusOn on = FocusOn::Main;
+    FocusWin win; // on Window: the window; else win.app is the application
+  };
+  // F4 most recently focused first; it starts with the main view, for no application, which has
+  // the focus at start (a window drawn and never focused comes after it).
+  std::deque<FocusEntry> focus_history_{FocusEntry{}};
+  static constexpr std::size_t kFocusHistory = 32;
+  void push_focus(const FocusEntry &e, bool tail = false);
+  // The windows drawn this frame, and in the last whole frame, by backend id; this frame's focused
+  // window as the backend reported it, and last frame's.
+  std::map<std::string, FocusWin> frame_windows_, last_frame_windows_;
+  std::optional<FocusWin> frame_reported_, last_reported_;
+  bool fullscreen_frame_ = false; // §5.13 this frame's walk was the fullscreen view's
+  int focus_wait_frames_ = 0;     // F4a frames the focused window's raise has waited to be drawn
+  // F5 the user's act kept while a modal prompt shows, applied when the last one closes: the main
+  // view for an application, an application's windows, or a window raised.
+  struct PendingAct {
+    enum class Kind { Nothing, Main, App, Window } kind = Kind::Nothing;
+    std::string what; // the sub-prefix, or the raise key
+  };
+  PendingAct pending_;
+  bool modal_was_ = false; // a modal prompt showed at the last end_frame_focus
+  std::map<std::string, std::string> modal_raise_; // a modal window's modal_top_ id: its raise key
+  // F1, F2 the front as follow_front last saw it, and the gate's serial then.
+  std::string last_front_;
+  std::uint64_t last_front_serial_ = 0;
+  std::set<std::string> attention_; // F2 the applications waiting for the focus
+  // F2 the raise keys the Runtime wrote (exempt), each with the frames it has waited to be drawn.
+  std::map<std::string, int> runtime_raises_;
+  std::vector<std::string> activations_; // F1 an entry's view: window, for end_frame_focus
+  bool main_view_told_ = false;          // this end_frame_focus told the backend: no window
+  // F2, F3 the user's input in the order it was posted: a serial for each key-down and press, the
+  // newest press on the main view (unmarked, over no window), the newest on a window or the host's
+  // UI, the newest press on the main view handled, and the serial the last end_frame_focus saw.
+  std::atomic<std::uint64_t> input_serial_{0};
+  std::uint64_t last_main_press_ = 0, last_ui_press_ = 0, main_press_handled_ = 0;
+  std::uint64_t frame_serial_ = 0;
+  std::map<std::string, std::uint64_t> opened_serial_; // F2 (c) input_serial_ as each opened
+  std::map<std::string, double> input_at_;             // F2 (b) its own input, on the frame clock
+  // F7 the main view's camera takes keys (main_view_has_keys, read from VTK's observer), and the
+  // list each ticking mount was last written (ariadne.input.keys).
+  std::atomic<bool> main_keys_{true};
+  std::map<std::string, std::string> mount_keys_text_;
+  std::map<std::string, std::string> focused_written_; // F8 ariadne.focused, by document scope
+  std::string focus_on_written_;
+  std::string modal_owner() const; // F5 the document of the top modal: window ("" the document's)
+  void activate_main(const std::string &sub);
+  int activate_app(const std::string &sub);
+  bool may_take_focus(const std::string &sub) const;
+  // The application a scope's windows count for as the focus moves: app_of's, but a load: with no
+  // menubar: of its own (§5.25) and no delegate.keys is a module, part of the application (or
+  // document) that loads it. One that holds delegate.keys is its own, so keys go to it while it has
+  // the focus (ARIADNE_SHELL.md 4.6).
+  std::string focus_app_of(const std::string &scope) const;
+  // F2's application for a scope: the nearest that has a menu to mark (a mounts: entry, a load:
+  // with a menubar:, or the document). Its input, whether it may take the focus, and its attention
+  // mark: a load: with no menubar:, keys or not, is part of the application that loads it here.
+  std::string attention_app_of(const std::string &scope) const;
+  std::set<std::string> load_components_; // load:s with no menubar: and no delegate.keys
+  std::set<std::string> load_unlisted_;   // load:s with no menubar:, keys or not
+  bool fullscreen_was_ = false;           // F4 the frame before this one was the fullscreen view's
+  void pass_focus_on(const std::string &gone, bool quit);
+  void follow_front();
+  bool takes_keys_now(const std::string &sub) const;
+  // CV10 5.4 whether a scope gets the gamepads' readings: a mount as it gets keys (F7); the
+  // document itself, which holds every token, while no application has the focus.
+  bool takes_pads_now(const std::string &scope) const;
+  bool app_has_window(const std::string &sub) const;
+  bool drawn_last(const std::string &raise_path) const; // the window drew in the last whole frame
+  void take_focus_window(const FocusWin &w); // F4 a window of the history (or kept) gets it
+  void lift_prompt_over();                   // F0 the sheet or the ask back over the windows
+  bool is_prompt_raise(const std::string &raise_path) const; // the sheet's or the ask's raise key
+  void forget_focus_of(const std::string &sub);
+  void write_focus_leaves();
+  // ARIADNE_SHELL.md 4.9 (SH19) application `scope`'s open windows raised, as its Bring to front
+  // does; the focus is activate_app's. `behind` (4.12): behind the sheet or prompt showing, which
+  // the same frame raises again over them (a backend with Capabilities::raise_behind). How many of
+  // its windows it raised; `last`, the raise key of the last one.
+  int bring_to_front(const std::string &scope, bool behind, std::string *last = nullptr);
   // This frame's, as the walk meets them, and the last whole frame's: the scope of the focused
   // window, of the window the pointer is over, of the text field that holds the keyboard.
   std::optional<std::string> frame_focus_, frame_hover_, frame_keyboard_;
   std::optional<std::string> hover_scope_, keyboard_scope_;
-  void note_window(Backend &b) {
-    if (b.window_focused())
-      frame_focus_ = current_prefix();
+  void note_window(Backend &b, const std::string &backend_id, const std::string &raise_path) {
+    const std::string scope = current_prefix();
+    FocusWin w{backend_id, raise_path, focus_app_of(scope), app_of(scope)};
+    if (const MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(scope))
+      w.asked = slot->asked;
+    if (focus_window_ && focus_window_->raise_path == raise_path)
+      focus_window_->backend_id = backend_id; // one the Runtime raised before it was drawn
+    bool known = false;
+    for (FocusEntry &e : focus_history_)
+      if (e.on == FocusOn::Window && e.win.raise_path == raise_path) {
+        e.win.backend_id = backend_id;
+        known = true;
+      }
+    if (!known)
+      push_focus({FocusOn::Window, w}, /*tail=*/true);
+    if (b.window_focused()) {
+      frame_focus_ = scope;
+      frame_reported_ = w;
+    }
     if (b.window_hovered())
-      frame_hover_ = current_prefix();
+      frame_hover_ = scope;
+    frame_windows_[backend_id] = std::move(w);
   }
   void note_text_field(Backend &b) {
     if (b.item_has_keyboard())
@@ -4542,7 +4773,13 @@ struct Runtime::Impl {
   // routed by the next drain (route_mount_input): a key to the focused application, the pointer to
   // the one whose window it is over.
   std::mutex mount_input_mutex_;
-  std::vector<InputEvent> mount_input_;
+  // Each with its serial (input_serial_ as it was posted; 0 for neither a key-down nor a press:
+  // SH20 F3).
+  struct PostedInput {
+    InputEvent ev;
+    std::uint64_t serial = 0;
+  };
+  std::vector<PostedInput> mount_input_;
   std::atomic<bool> mount_input_wanted_{false};  // a known mount holds delegate.keys or .pointer
   std::map<std::string, std::string> keys_down_; // a key that went down to an application: its up
   std::string pointer_app_; // the application a button went down over: its moves and up go there
@@ -4565,6 +4802,9 @@ struct Runtime::Impl {
     std::vector<std::pair<std::string, std::string>> signals; // as, signal
     // ARIADNE_SHELL.md 4.9 (SH19) (quit) from a program in a mount: the scope it ran in
     std::vector<std::string> quits;
+    // ARIADNE_SHELL_SH20.md F1 (app-view AS "window"): the applications to activate in their
+    // windows, which a program thread cannot do itself
+    std::vector<std::string> windows;
   };
   std::shared_ptr<AppRequests> app_requests_ = std::make_shared<AppRequests>();
   void take_app_requests();
@@ -5026,9 +5266,15 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
       emit_path.push_back(k);
       backend->push_id(sub.c_str());
-      push_then([this] { // after the mount
+      push_then([this, sub] { // after the mount
         backend->pop_id();
         emit_path.pop_back();
+        if (const auto s = mount_slots_.find(sub); s != mount_slots_.end() && app_running(sub)) {
+          s->second.drawn = true;
+          // Its scene in the main view: the window it comes back to is in front, as any new one.
+          if (read_string(app, resolve_bind(sub, "ariadne.scene")) == "main")
+            s->second.placed.insert(std::string(kSceneWindowId) + "@" + sub);
+        }
       });
       begin_emit(*wrapper);
     });
@@ -5479,7 +5725,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -5517,8 +5764,10 @@ void Runtime::Impl::emit_container(const Widget &w) {
     // ARIADNE_SHELL.md 4.6 a load:'s command line and its keys' defaults, once, before its init:
     // (a mounts: entry's are published as it opens, open_mount).
     if ((w.command_line || w.grants) && !is_mounts_app(sub_prefix) &&
-        prepared_mounts_.insert(sub_prefix).second)
+        prepared_mounts_.insert(sub_prefix).second) {
       publish_command_line(sub_prefix, w);
+      opened_serial_[sub_prefix] = input_serial_.load(); // SH20 F2 (c) as it opens
+    }
     note_mount_base(sub_prefix, w.base_dir); // §12 where its programs' relative URIs resolve
     // ARIADNE_SHELL.md 4.3 its datasets at its sub-prefix, before its init: (which may read their
     // status), as a document's are bound before its own.
@@ -6109,6 +6358,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   };
   if (dis)
     b.begin_disabled();
+  if (w.font.any()) // ARIADNE_SPEC.md 10.2 its font, over its subtree; closed in emit_node_tail
+    b.begin_font(w.font);
   const char *label = w.label.c_str();
   bool inner_click = false; // a group: something inside it took this walk's click
   switch (w.kind) {
@@ -6271,6 +6522,18 @@ void Runtime::Impl::emit_node(const Widget &w) {
         (w.closable ? read_bool_or_seed(app, open_path, 1) : read_bool_or(app, open_path, 1)) != 0;
     if (!open)
       break; // closed -> skip the geometry seed + body entirely
+    // ARIADNE_SHELL_SH20.md F2 its application, and whether that one may take the focus now: a
+    // mounted application without the focus, and without the user's recent act, may not (the
+    // document's own windows are the window manager's, always). F2 applies as a window opens: one
+    // drawn in the last whole frame is showing already.
+    const std::string wapp = attention_app_of(current_prefix());
+    const bool held_back = !wapp.empty() && !may_take_focus(wapp);
+    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
+    const bool showing = last_frame_windows_.count(backend_id) != 0;
+    if (w.modal && held_back && !showing) { // F2 its modal window waits for its focus to open
+      attention_.insert(wapp);
+      break;
+    }
     if (cov_) [[unlikely]]
       cov_->realized(w.origin); // ACV-5 a window: realized when open
     // §11.4 two-way geometry edge: seed the window from a persisted tree.<id>.geometry (if any)
@@ -6302,13 +6565,16 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string raise_path = resolve("tree." + id + ".raise");
     bool raise = read_string(app, raise_path) == "1";
     bool lift = false; // ARIADNE_SHELL.md 4.12 raised behind a sheet or prompt: without the focus
+    bool exempt = wapp.empty(); // SH20 F2 a raise the Runtime wrote, or of the document's window
     if (raise) {
       write<std::string>(app, raise_path, ""); // consume the one-shot
+      exempt = runtime_raises_.erase(raise_path) != 0 || exempt;
       if (raise_behind_.erase(raise_path) != 0) {
         lift = true;
         raise = false;
       }
     }
+    const bool raised_by_name = raise || lift;
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6335,8 +6601,10 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const bool was_maximized = maximized;
     // A window that is maximized now and was not drawn maximized last frame (its button, a double
     // click, or a document writing the key) comes to the front, as it covers the others.
-    if (maximized && !maximized_shown.count(max_path))
+    if (maximized && !maximized_shown.count(max_path)) {
+      exempt = exempt && raise; // SH20 F2 a maximize brings it forward as its own raise does
       raise = true;
+    }
     // §5.32 a modal window: the backend's modal chrome (before the raise, which its Begin takes),
     // and to the front the frame it opens.
     if (w.modal) {
@@ -6345,20 +6613,63 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (since == modal_since_.end())
         raise = true;
       modal_now_[mid] = since == modal_since_.end() ? ++modal_seq_ : since->second;
+      modal_raise_[mid] = raise_path; // SH20 F5 activating its owner raises it
       b.next_window_modal();
     }
-    if (raise)
+    // SH20 F2 a raise of a mounted application's window, not the Runtime's, that it may not take
+    // the focus with now comes forward without it, and the application asks for attention.
+    if (raise && !w.modal && !exempt && held_back) {
+      raise = false;
+      lift = true;
+      attention_.insert(wapp);
+    }
+    // F5 while a modal prompt shows, a raise of a window that is none comes forward behind it; the
+    // user's act (or one F2 lets take the focus) is kept for when the last one closes.
+    if (raise && !w.modal && modal_active()) {
+      raise = false;
+      lift = true;
+      pending_ = {PendingAct::Kind::Window, raise_path};
+    }
+    // F2 a window it opens without the focus opens behind, asking for attention. Its scene's window
+    // is the Runtime's (it shows as the application leaves the main view): it asks for nothing.
+    if (!raise && held_back && !showing) {
+      b.next_window_unfocused();
+      if (scope_stack.empty() || id != kSceneWindowId)
+        attention_.insert(wapp);
+    }
+    // F4 the windows coming back after the fullscreen view: the one the Runtime treats as focused
+    // takes the focus again, and the others come back without it (a backend would focus each as it
+    // appears). F0 the sheet and the ask, drawn after the document's windows, are lifted back over
+    // the one that takes it, as when a window takes the focus, and come back without it as well.
+    if (!raise && fullscreen_was_ && showing && !w.modal) {
+      if (!lift && !modal_active() && focus_on_ == FocusOn::Window && focus_window_ &&
+          focus_window_->raise_path == raise_path) {
+        raise = true;
+        if (!is_prompt_raise(raise_path))
+          lift_prompt_over();
+      } else {
+        b.next_window_unfocused();
+      }
+    }
+    // ARIADNE_SHELL_SH17.md 4.2 it opens with an application that others, asked for later, came
+    // before: behind their windows, without the focus, maximized as it starts too.
+    if (const std::vector<std::string> behind =
+            opens_behind(id, backend_id, w.modal || raised_by_name);
+        !behind.empty()) {
+      b.next_window_behind(behind);
+      b.next_window_unfocused();
+    } else if (raise)
       b.focus_next_window();
     else if (lift)
       b.raise_next_window();
     b.next_window_resizable(w.resizable);
     b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
-    // The backend's identity for it: a mounted document's window is its own, apart from the same
-    // id in the document or in another mount of the same document (§5.25: one loaded twice).
-    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
+    // The backend's identity for it (backend_id, above): a mounted document's window is its own,
+    // apart from the same id in the document or in another mount of the same document (§5.25: one
+    // loaded twice).
     const bool visible = b.begin_window(wtitle.c_str(), backend_id.c_str(), w.size, w.frame_border,
                                         w.closable ? &open : nullptr);
-    note_window(b); // ARIADNE_SHELL.md 4.6 whose window has the focus, and the pointer
+    note_window(b, backend_id, raise_path); // ARIADNE_SHELL.md 4.6 the focus and the pointer
     if (can_maximize && maximized != was_maximized)
       write<int>(app, max_path, maximized ? 1 : 0); // its button
     if (maximized)
@@ -6531,6 +6842,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      [this](const std::string &event) { enqueue(event); },
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,
+                     chart_hidden,
                      chart_frame};
     emit_chart(ctx, w);
     break;
@@ -6548,6 +6860,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                        [this](const std::string &msg) { warn_once(msg); },
                        heatmap_caches,
                        chart_frame};
+    ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
     if (emit_heatmap(ctx, w)) // a cell's click is the heatmap's, not a clickable card's around it
       ++clicks_fired;
     break;
@@ -6580,6 +6893,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         chart_frame};
       ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
       ctx.disabled = dis;
+      ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
       ctx.has_background = backdrop_of(w, false, false, ctx.background);
       got = emit_canvas(ctx, w);
       if (got.took) // a click on it is the canvas's, not a clickable card's around it
@@ -7058,7 +7372,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         [this](const std::string &bind) { return resolve(bind); },
                         [this](const std::string &event) { enqueue(event); },
                         [this](const std::string &msg) { warn_once(msg); },
-                        tf_caches};
+                        tf_caches,
+                        chart_frame};
+    ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
     emit_tf_editor(ctx, w);
     break;
   }
@@ -7120,6 +7436,73 @@ void Runtime::Impl::emit_node(const Widget &w) {
   emit_node_tail(w, dis, inner_click);
 }
 
+// §10.2 a tooltip with its options. A colour from a key or an expression is read each frame, as
+// §10.2 `color:`'s. The picture is named as an image:'s is (bind: else src:, each text or an
+// expression), and is looked up only while the tooltip can show, so a picture by URI is fetched
+// when it is wanted, not for every widget that has one. A URI is fitted to a box as wide as the
+// tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
+// loaded, and when it failed, there is no picture.
+void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  // §8.4 the main window's canvas is drawn behind the windows, not as an item: its tooltip goes at
+  // the pointer, which emit_canvas gives one only while main_canvas_event says is over it and over
+  // no window (in the application's scope, for one in front).
+  const bool at_pointer = &w == &main_canvas_w_;
+  const TooltipSpec &sp = w.tooltip_spec;
+  if (!sp.any()) {
+    if (text.empty())
+      return;
+    if (at_pointer)
+      backend->set_main_window_tooltip(text.c_str(), nullptr);
+    else
+      backend->set_tooltip(text.c_str());
+    return;
+  }
+  TooltipOptions o = sp.look;
+  const auto colour = [&](const std::string &src, ItemColor &c) {
+    if (src.empty())
+      return;
+    const std::vector<ItemColor> v = eval_colors(src);
+    c = v.empty() ? ItemColor() : v.front();
+  };
+  colour(sp.color_src, o.color);
+  colour(sp.background_src, o.background);
+  colour(sp.border_src, o.border);
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) &&
+      (at_pointer || backend->item_shows_tooltip())) {
+    const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
+    const std::string name =
+        sp.image_bind.empty()
+            ? src
+            : (is_expr(sp.image_bind) ? eval_text(sp.image_bind)
+                                      : read_or<std::string>(app, resolve(sp.image_bind), src));
+    if (media::is_uri(name)) {
+      media::ImageRequest rq;
+      rq.uri = name;
+      rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+      rq.auth = sp.image_auth;
+      const TooltipExtent &box = sp.look.width.set() ? sp.look.width : sp.look.max_width;
+      rq.w =
+          box.set() && !box.percent ? std::max(1, static_cast<int>(std::lround(box.value))) : 512;
+      rq.scale = media::raster_scale(backend->display_scale());
+      media::ImageView v;
+      const std::string shown = media_picture(rq, v);
+      write_media_status(sp.image_status, v);
+      if (v.status == media::LoadStatus::Ready) {
+        o.image = shown;
+        o.image_scale = rq.scale;
+      }
+    } else {
+      o.image = name; // a published image's name ("" none)
+    }
+  }
+  if (text.empty() && o.image.empty())
+    return;
+  if (at_pointer)
+    backend->set_main_window_tooltip(text.c_str(), &o);
+  else
+    backend->set_tooltip_styled(text.c_str(), o);
+}
+
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
 // drawn, then the disabled scope ends.
 void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) {
@@ -7175,13 +7558,14 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   // mistaken for one. So: try to evaluate an expr-looking tooltip, but if it does NOT evaluate
   // cleanly, fall back to showing it verbatim (no spurious warning). A genuine computed tooltip
   // still works; a literal that happens to start with '(' is shown as-is.
-  if (!own_pointer && !w.tooltip.empty()) {
+  if (!own_pointer && (!w.tooltip.empty() || w.tooltip_spec.any())) {
     std::string tip = w.tooltip;
     if (is_expr(w.tooltip))
       tip = eval_text_or_literal(w.tooltip);
-    if (!tip.empty())
-      b.set_tooltip(tip.c_str());
+    emit_tooltip(w, tip); // §10.2 with its options, when it has any
   }
+  if (w.font.any())
+    b.end_font();
   if (dis)
     b.end_disabled();
 }
@@ -8446,8 +8830,10 @@ void Runtime::Impl::render() {
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
-  // §5.13 the fullscreen view, when one is open, in place of the whole tree.
-  if (!fullscreen.active || !emit_fullscreen()) {
+  // §5.13 the fullscreen view, when one is open, in place of the whole tree (a frame that draws no
+  // window, which moves no focus: SH20 F4).
+  fullscreen_frame_ = fullscreen.active && emit_fullscreen();
+  if (!fullscreen_frame_) {
     const bool blocked = modal_active(); // §5.32 the main view and a bar of the Runtime's own
     if (blocked)
       backend->begin_disabled();
@@ -8479,11 +8865,22 @@ void Runtime::Impl::render() {
     }
     if (blocked)
       backend->end_disabled();
+    emit_frame_rate(); // 4.14 over the main window, under every window and menu
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
-    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main))
-      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick); });
+    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main)) {
+      // ARIADNE_CANVAS.md 5.1 over the main window's canvas, the shape and the point it opened at.
+      EventValues at;
+      if (main_shown_written == "canvas") {
+        namespace se = cvc::state_exec;
+        const CanvasEmitted &got = main_canvas_got_;
+        at.emplace_back("shape", se::value_t(got.over ? got.shape : std::string()));
+        at.emplace_back("cx", se::value_t(got.cx));
+        at.emplace_back("cy", se::value_t(got.cy));
+      }
+      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick, at); });
+    }
     runtime_windows_ = true;   // §5.32 none of these is blocked by a modal window
     emit_notify_window();      // §5.24, while Show all... has it open
     emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
@@ -8540,6 +8937,8 @@ void Runtime::Impl::render() {
       sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
+    if (!tf_caches.empty())
+      sweep_tf_editor_caches(tf_caches, chart_frame);
   }
 }
 
@@ -8682,7 +9081,7 @@ void Runtime::Impl::plan_windows_menu() {
         if (w.mount_scene && !slot_wrappers.count(&w)) // a load:'s (4.3)
           scene_plan.push_back(
               {inner, !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1),
-               scope, w.mount_scene, std::string(), nullptr});
+               scope, w.mount_scene, std::string(), nullptr, nullptr, w.functions.get()});
       }
       const Widget *const mount = v.mount;
       const std::string &mount_scope = v.mount_scope;
@@ -8771,7 +9170,8 @@ void Runtime::Impl::plan_windows_menu() {
           if (const Widget *wr = e->second.wrapper.get(); wr->mount_scene) {
             slot_wrappers.insert(wr);
             scene_plan.push_back({e->first, e->second.name, scope, wr->mount_scene,
-                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts});
+                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts, nullptr,
+                                  wr->functions.get()});
           }
         break;
       }
@@ -8848,6 +9248,21 @@ void Runtime::Impl::plan_windows_menu() {
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
   load_grants_ = std::move(loads);
+  // SH20 a load: with no menubar: of its own (§5.25) is a module of the application or document
+  // that loads it for F2 (load_unlisted_), and for the focus too unless it takes keys of its own
+  // (load_components_; ARIADNE_SHELL.md 4.6: delegate.keys go to the focused application).
+  load_components_.clear();
+  load_unlisted_.clear();
+  for (const auto &[inner, g] : load_grants_) {
+    bool listed = false;
+    for (const WindowsMenuPlan::App &a : windows_menu.apps)
+      listed = listed || a.scope == inner;
+    if (listed)
+      continue;
+    load_unlisted_.insert(inner);
+    if (!(g && g->holds("delegate.keys")))
+      load_components_.insert(inner);
+  }
   shares_of_ = std::move(shares);
   scene_plan_ = std::move(scene_plan);
 }
@@ -8951,14 +9366,36 @@ void Runtime::Impl::emit_windows_menu_items() {
   Backend &b = *backend;
   // As a window manager's Windows menu: picking a window shows it, in front. Its tick says it is
   // open; picking an open one raises it rather than closing it (its X closes it).
+  // SH20 F1 its raise is the Runtime's own, which takes the focus (behind a modal prompt, kept for
+  // when it closes).
   const auto item = [&](const std::string &title, const std::string &open_path,
                         const std::string &raise_path) {
     const bool cur = read_bool_or_seed(app, open_path, 1) != 0;
     if (b.menu_item_toggle(title.c_str(), cur).committed) {
       write<int>(app, open_path, 1);
-      write<std::string>(app, raise_path, "1");
+      if (modal_active()) {
+        write<std::string>(app, raise_path, "1");
+        runtime_raises_[raise_path] = 0;
+        return;
+      }
+      FocusWin w{std::string(), raise_path, std::string()};
+      const std::size_t tree =
+          raise_path.rfind(std::string(cvc::state::SEPARATOR) + "tree" + cvc::state::SEPARATOR);
+      const std::string scope =
+          tree == std::string::npos ? std::string() : raise_path.substr(0, tree);
+      w.app = focus_app_of(scope);
+      w.own = app_of(scope);
+      for (const auto &[id, drawn] : last_frame_windows_)
+        if (drawn.raise_path == raise_path)
+          w = drawn;
+      take_focus_window(w);
     }
   };
+  // SH20 F1 Main view: the main view takes the focus, for the front application (or the
+  // document), from the keyboard as every menu is.
+  if (b.menu_item_action("Main view"))
+    activate_main(front_shown());
+  b.separator();
   // ARIADNE_SHELL.md 4.9 (SH19) the document's own windows, then each application's under its
   // name (dimmed), its nested ones after it.
   struct Entry {
@@ -9299,6 +9736,7 @@ void Runtime::Impl::mirror_apps() {
       m.parent = app_key(cvc::state_exec::process_scope(frame_apps[a.parent].scope, prefix));
     m.running = app_running(a.scope);
     m.front = !front.empty() && app_id_of(a.scope) == front;
+    m.attention = attention_.count(a.scope) != 0;
     if (const auto it = asked.find(a.scope); it != asked.end())
       m.main_view = it->second;
     // A question that waits shows as asked, unless the user has said no since: the frame takes it
@@ -9348,6 +9786,8 @@ void Runtime::Impl::mirror_apps() {
       write<int>(app, at + "front", m.front ? 1 : 0);
     if (was == mirrored_apps.end() || was->second.main_view != m.main_view)
       write<std::string>(app, at + "main_view", m.main_view);
+    if (was == mirrored_apps.end() || was->second.attention != m.attention)
+      write<int>(app, at + "attention", m.attention ? 1 : 0);
     if (was == mirrored_apps.end() || was->second.main_window != m.main_window)
       write<std::string>(app, at + "main_window", m.main_window);
     if (slot != mount_slots_.end() && slot->second.account &&
@@ -9449,10 +9889,17 @@ void Runtime::Impl::app_menu(std::size_t k, const std::string &title, const Widg
     b.push_id(("##app." + a.scope).c_str());
     const std::string shown = title.empty() ? a.name : title;
     bool open = false;
+    const bool attention = attention_.count(a.scope) != 0; // SH20 F2 it waits for the focus
     if (row && (!row->button_icon.empty() || row->menu_icons) && b.capabilities().menu_icon) {
-      const MenuItemLook look = menu_look(*row, shown); // SH19 its row's icon, as SH10 drew it
-      open = !look.icon.empty() || !look.letter.empty() ? b.begin_menu_with(shown.c_str(), look)
-                                                        : b.begin_menu(shown.c_str());
+      MenuItemLook look = menu_look(*row, shown); // SH19 its row's icon, as SH10 drew it
+      look.attention = attention;
+      open = !look.icon.empty() || !look.letter.empty() || attention
+                 ? b.begin_menu_with(shown.c_str(), look)
+                 : b.begin_menu(shown.c_str());
+    } else if (attention) { // its mark beside the label, never in it: the label stays its identity
+      MenuItemLook look;
+      look.attention = true;
+      open = b.begin_menu_with(shown.c_str(), look);
     } else {
       open = b.begin_menu(shown.c_str());
     }
@@ -9524,8 +9971,8 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   // SH6 the main view or its window, the user's choice (whatever the document's override says):
   // offered while the document has a front: key and the application's scene is drawn here.
   if (!front_path().empty() && outer_app_scope(prefix, a.scope) == a.scope &&
-      mount_scene_drawn(a.scope)) {
-    const bool in_front = front_scene() == a.scope;
+      (mount_scene_drawn(a.scope) || main_canvas_plan(a.scope))) {
+    const bool in_front = front_shown() == a.scope;
     if (b.menu_item_action(in_front ? "Show in a window" : "Show in the main view"))
       queued_events.push_back(
           {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
@@ -9626,6 +10073,11 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     warn_once("ari: quitting '" + scope + "': closing its streams: " + e.what());
   }
   quit_apps.insert(scope);
+  // ARIADNE_SHELL_SH20.md F4c the focus passes on, past it and the applications nested in it (a
+  // sandboxed one that stops comes here too); it asks for no attention.
+  forget_focus_of(scope);
+  if (!focused_app_.empty() && path_under(focused_app_, scope))
+    pass_focus_on(scope, true);
 }
 
 // §5.25 Restart: Quit, then a full reset. Its state is dropped, its notifications too, and it
@@ -9651,6 +10103,7 @@ void Runtime::Impl::restart_app(const std::string &scope) {
   // here, before the walk runs its init: again.
   if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && s->second.wrapper)
     publish_command_line(scope, *s->second.wrapper);
+  opened_serial_[scope] = input_serial_.load(); // SH20 F2 (c) as it starts again
   clear_settings_holes(scope); // ARIADNE_SHELL.md 4.8 its subtree went: planted again as it draws
   cvc::notify_clear_under(app, scope);
   quit_apps.erase(scope);
@@ -9932,6 +10385,40 @@ Runtime::Impl::account_for(const std::string &scope) const {
       account = slot.account;
     }
   return account;
+}
+
+Runtime::Impl::MountSlot *Runtime::Impl::slot_around(const std::string &scope) {
+  MountSlot *best = nullptr;
+  std::size_t deepest = 0;
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > deepest && path_under(scope, sub)) {
+      deepest = sub.size();
+      best = &slot;
+    }
+  return best;
+}
+
+// ARIADNE_SHELL_SH17.md 4.2 the windows that window `id` of the scope being walked (`backend_id`)
+// opens behind: those of the applications asked for after its own that are drawn already, because
+// its process was slower to start than theirs. Only as it opens with its application: at the walk
+// that first draws the application, and its scene's window when its scene is first drawn, which is
+// some frames later. A window it opens after that is in front, as any new one is, and so is one
+// that `keeps_front` (a modal one, or one raised by name).
+std::vector<std::string> Runtime::Impl::opens_behind(const std::string &id,
+                                                     const std::string &backend_id,
+                                                     bool keeps_front) {
+  std::vector<std::string> out;
+  MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(current_prefix());
+  if (!slot)
+    return out;
+  const bool opens =
+      slot->placed.insert(backend_id).second && (!slot->drawn || id == kSceneWindowId);
+  if (opens && !keeps_front)
+    for (const auto *windows : {&last_frame_windows_, &frame_windows_})
+      for (const auto &[other, w] : *windows)
+        if (w.asked > slot->asked)
+          out.push_back(other);
+  return out;
 }
 
 // The entry's status for the slot's document to show: <slot_key>.<as>.status (open, refused) and
@@ -10292,6 +10779,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     mount_functions[sub] = fns;
   const Widget &wrapper = *slot.wrapper;
   publish_command_line(sub, wrapper); // 4.6 its argv and args, before its init: reads them
+  opened_serial_[sub] = input_serial_.load();  // SH20 F2 (c) as it opens
   sync_settings_holes(slot.parent_scope, sub); // 4.8 ... and the settings shared with it
   note_mount_base(sub, wrapper.base_dir);      // §12 where its programs' relative URIs resolve
   // 4.3 its datasets before its init:, once: held in data_bound_, so the walk that draws it does
@@ -10358,9 +10846,11 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
     e = path_under(e->first, sub) ? withdrawn_.erase(e) : std::next(e);
   for (auto q = quit_apps.begin(); q != quit_apps.end();)
     q = path_under(*q, sub) ? quit_apps.erase(q) : std::next(q);
-  // 4.6 the keyboard focus, the keys held down and the pointer's button go with it.
+  // 4.6 the keyboard focus passes on (SH20 F4c), and the keys held down and the pointer's button
+  // go with it.
+  forget_focus_of(sub);
   if (!focused_app_.empty() && path_under(focused_app_, sub))
-    focused_app_.clear();
+    pass_focus_on(sub, true);
   if (!pointer_app_.empty() && path_under(pointer_app_, sub))
     pointer_app_.clear();
   std::erase_if(keys_down_, [&](const auto &kv) { return path_under(kv.second, sub); });
@@ -10710,6 +11200,9 @@ void Runtime::Impl::watch_sandboxes() {
       }
       quit_apps.insert(sub);
       slot.holding = true;
+      slot.asked = ++mounts_asked_; // 4.2 asked for now, after those that are open
+      slot.drawn = false;
+      slot.placed.clear();
       publish_mount_status(slot);
       continue;
     }
@@ -11041,8 +11534,8 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
     const bool denied =
-        (sandboxed &&
-         ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) || n == "spawn-isolated")) ||
+        (sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
+                       cvc::state_exec::is_isolated_spawn_verb(n))) ||
         // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
         (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
@@ -11053,7 +11546,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);
@@ -12049,6 +12542,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
+      const MountSlot *const in = slot_around(x.scope);
+      slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;
@@ -12577,6 +13073,7 @@ void Runtime::Impl::emit_ask_window() {
     kids.push_back(std::move(row));
     Widget w = window(slot.name + " asks", std::move(kids));
     w.id = kAskWindowId;
+    raise_ask_for(sub); // SH20 F0 it takes the focus as it opens
     ask_window_ = std::move(w);
     emit(ask_window_);
     ask_shown_ = true;
@@ -12584,6 +13081,8 @@ void Runtime::Impl::emit_ask_window() {
   }
   // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
   ask_shown_ = emit_look_ask();
+  if (!ask_shown_)
+    ask_raised_for_.clear();
 }
 
 // ARIADNE_SHELL_SH18b.md 3 the question, one application at a time: who asks, the look in words
@@ -12609,7 +13108,7 @@ bool Runtime::Impl::emit_look_ask() {
     look = asked_look(g, a);
   }
   // Its scene in the main view hides the main window (front_scene takes the gate's lock).
-  in_front = front_scene() == sub;
+  in_front = front_shown() == sub;
   std::string base;
   if (const auto s = mount_slots_.find(sub);
       s != mount_slots_.end() && s->second.source.url.empty() && !s->second.canonical.empty())
@@ -12652,6 +13151,7 @@ bool Runtime::Impl::emit_look_ask() {
   kids.push_back(std::move(row));
   Widget w = window(a.name + " asks", std::move(kids));
   w.id = kAskWindowId;
+  raise_ask_for("look:" + sub); // SH20 F0 it takes the focus as it opens
   ask_window_ = std::move(w);
   emit(ask_window_);
   return true;
@@ -13173,6 +13673,8 @@ void Runtime::Impl::note_input(const std::string &scope) {
   const std::string a = app_of(scope);
   if (a.empty())
     return;
+  if (const std::string f = attention_app_of(scope); !f.empty())
+    input_at_[f] = frame_t; // SH20 F2 (b), on the frame clock (host thread)
   std::lock_guard<std::mutex> lock(open_gate_->m);
   open_gate_->input[a] = std::chrono::steady_clock::now();
 }
@@ -13290,8 +13792,8 @@ void Runtime::Impl::pump_open_requests() {
                 else if (behind && !caps.raise_behind)
                   error = "not raised: a sheet or prompt is showing, and this host cannot raise a "
                           "window behind one";
-                else if (bring_to_front(sub, behind) > 0)
-                  front = true;
+                else if ((behind ? bring_to_front(sub, true) : activate_app(sub)) > 0)
+                  front = true; // SH20 F2 the requester's request: with the focus, or behind
                 else
                   error = "not raised: none of its windows is open";
                 break;
@@ -13445,31 +13947,154 @@ void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &w
 }
 
 void Runtime::Impl::end_frame_focus() {
+  // ARIADNE_SHELL_SH20.md 5.3, spec §6.1: the focus follows the user's acts and the front, in this
+  // order.
+  // 1. Hover and keyboard. A frame the fullscreen view replaced the walk draws no window: no window
+  // went, and the windows of the last whole frame stand (F4).
   hover_scope_ = std::move(frame_hover_);
   keyboard_scope_ = std::move(frame_keyboard_);
-  // The focus follows the window that has it, when the backend says which: to its application,
-  // or off every application when it went to the document's own window or to none. Between moves
-  // it stays where (app-focus) put it.
-  const bool focus_moved = frame_focus_ != last_focus_window_;
-  if (backend && backend->reports_focus()) {
-    if (focus_moved)
-      focused_app_ = frame_focus_ ? app_of(*frame_focus_) : std::string();
-    last_focus_window_ = frame_focus_;
+  const bool fullscreen = fullscreen_frame_;
+  fullscreen_frame_ = false;
+  const bool came_back = fullscreen_was_ && !fullscreen; // the first whole frame after it
+  fullscreen_was_ = fullscreen;
+  if (!fullscreen) {
+    last_frame_windows_ = std::move(frame_windows_);
+    frame_windows_.clear();
   }
-  // ARIADNE_SHELL.md 4.4 (SH6) a press on the main view, which no window has the focus over, gives
-  // the focus to the application in front (none: the document keeps it). The Settings' scene
-  // follows the main view's then, and a window of an application with a scene drawn when it takes
-  // the focus; opening a menu moves neither.
-  const std::string front = front_scene();
-  if (main_click_ && !frame_focus_) {
-    focused_app_ = front;
-    scene_focus_ = front;
-  } else if (frame_focus_ && focus_moved) {
-    const std::string a = app_of(*frame_focus_);
-    if (!a.empty() && mount_scene_drawn(a))
-      scene_focus_ = a;
+  const std::optional<FocusWin> reported = std::move(frame_reported_);
+  frame_reported_.reset();
+  frame_focus_.reset();
+  frame_hover_.reset();
+  frame_keyboard_.reset();
+  const std::uint64_t serial = input_serial_.load();
+  const bool reports = backend && backend->reports_focus();
+  // main_view_told_: this frame told the backend that no window has the focus (activate_main, in
+  // the drain, the walk or below); reset at the end.
+  const bool host_said_main = backend && backend->main_view_focused(); // read once a frame
+  // 2. A front set since (by the user, the document or a request), and an entry's view: window.
+  follow_front();
+  for (const std::string &sub : std::exchange(activations_, {}))
+    if (app_running(sub) && grants_of(sub))
+      activate_app(sub);
+  const bool modal = modal_active();
+  bool moved_by_press = false;
+  if (modal) {
+    // 3. A modal prompt holds the focus: its owner is the focused application, and presses move
+    // nothing (each user act is kept in pending_).
+    focused_app_ = modal_owner();
+    focus_on_ = FocusOn::Window;
+    main_press_handled_ = std::max(main_press_handled_, last_main_press_);
+  } else {
+    if (modal_was_) { // the last one closed: the act kept, else what had the focus before
+      const PendingAct act = pending_;
+      pending_ = PendingAct();
+      if (act.kind == PendingAct::Kind::Main) {
+        activate_main(act.what);
+      } else if (act.kind == PendingAct::Kind::App) {
+        activate_app(act.what);
+      } else if (act.kind == PendingAct::Kind::Window) {
+        FocusWin w{std::string(), act.what, std::string()};
+        bool found = false;
+        for (const auto &[id, drawn] : last_frame_windows_)
+          if (drawn.raise_path == act.what) {
+            w = drawn;
+            found = true;
+          }
+        if (found)
+          take_focus_window(w);
+        else
+          pass_focus_on(std::string(), false);
+      } else if (!focus_history_.empty() && focus_history_.front().on == FocusOn::Main) {
+        const std::string a = focus_history_.front().win.app;
+        if (a.empty() || a == front_shown())
+          activate_main(a);
+        else if (app_running(a) && grants_of(a) && app_has_window(a))
+          activate_app(a); // F4b it left the front while the prompt showed
+        else
+          pass_focus_on(a, false);
+      } else {
+        pass_focus_on(std::string(), false);
+      }
+    }
+    // F4 the windows came back after the fullscreen view without the focus (the walk); with the
+    // focus on none of them, the backend is told so again, as it may pick one once its fullscreen
+    // window has gone.
+    if (came_back && focus_on_ != FocusOn::Window && backend) {
+      if (focus_on_ == FocusOn::None)
+        backend->focus_no_window();
+      else
+        backend->focus_main_view();
+      main_view_told_ = true;
+    }
+    // 4. A press on the main view not routed yet, with no press the host took after it; or the
+    // host's own report that its focus went to no window.
+    const bool host_main = host_said_main && focus_on_ != FocusOn::Main;
+    if ((last_main_press_ > main_press_handled_ && last_ui_press_ < last_main_press_) ||
+        host_main) {
+      main_press_handled_ = std::max(main_press_handled_, last_main_press_);
+      activate_main(front_shown());
+      moved_by_press = true;
+    }
+    // 5. The window the backend reports: taken when it is not the one the Runtime treats as
+    // focused, and a press the host took came this frame after the last press on the main view, or
+    // the report changed with no later press on the main view. Not while a raise the Runtime wrote
+    // waits to be drawn, nor in a frame that told the backend no window has the focus.
+    bool raise_waits = false;
+    for (auto r = runtime_raises_.begin(); r != runtime_raises_.end();) {
+      // One a window never drew (closed meanwhile) waits three frames at most.
+      const bool waits = read_string(app, r->first) == "1" && r->second++ < 3;
+      raise_waits = raise_waits || waits;
+      r = waits ? std::next(r) : runtime_raises_.erase(r);
+    }
+    bool took = false;
+    if (reports && reported && !main_view_told_ && !raise_waits && !moved_by_press) {
+      const bool same = focus_on_ == FocusOn::Window && focus_window_ &&
+                        focus_window_->backend_id == reported->backend_id;
+      const bool ui_now = last_ui_press_ > frame_serial_ && last_ui_press_ > last_main_press_;
+      const bool main_now = last_main_press_ > frame_serial_ && last_main_press_ > last_ui_press_;
+      const bool changed = !last_reported_ || last_reported_->backend_id != reported->backend_id;
+      if (!same && (ui_now || (changed && !main_now))) {
+        focus_on_ = FocusOn::Window;
+        focus_window_ = *reported;
+        focused_app_ = reported->app;
+        attention_.erase(attention_app_of(reported->app));
+        push_focus({FocusOn::Window, *reported});
+        if (!reported->own.empty() && mount_scene_drawn(reported->own))
+          scene_focus_ = reported->own; // the Settings follow a window whose scene is drawn
+        if (!is_prompt_raise(reported->raise_path))
+          lift_prompt_over(); // F0 the sheet or the ask back over the window that took it
+        took = true;
+      }
+    }
+    if (reports) // a stale report the frame that dropped it is not a change the next frame
+      last_reported_ = reported;
+    // 6. F4a the focused window went: the next in the history (not in a fullscreen frame, and not
+    // while the Runtime's own raise of it waits to be drawn).
+    if (!took && !fullscreen && focus_on_ == FocusOn::Window && focus_window_) {
+      bool drawn = false;
+      for (const auto &[id, w] : last_frame_windows_)
+        drawn = drawn || w.raise_path == focus_window_->raise_path;
+      const bool waits = runtime_raises_.count(focus_window_->raise_path) != 0 &&
+                         read_string(app, focus_window_->raise_path) == "1" &&
+                         ++focus_wait_frames_ < 3;
+      if (drawn || waits) {
+        if (drawn)
+          focus_wait_frames_ = 0;
+      } else {
+        focus_wait_frames_ = 0;
+        pass_focus_on(std::string(), false);
+      }
+    }
   }
-  main_click_ = false;
+  // 7. A focused application not running (a quit keeps its grants) or gone: the focus passes on.
+  if (!focused_app_.empty() && (!grants_of(focused_app_) || !app_running(focused_app_)))
+    pass_focus_on(focused_app_, true);
+  modal_was_ = modal;
+  frame_serial_ = serial;
+  // 8. F7 the main view's camera takes keys while the main view has the focus, for the
+  // application it shows (or the document's), and no modal prompt shows.
+  main_keys_.store(!modal && focus_on_ == FocusOn::Main && focused_app_ == front_shown());
+  // The Settings' scene: the main view's (the front application's) or the focused window's.
   if (!scene_focus_.empty() && !mount_scene_drawn(scene_focus_))
     scene_focus_.clear(); // its scene went (closed, quit, its window's mount parsed again)
   {
@@ -13482,21 +14107,9 @@ void Runtime::Impl::end_frame_focus() {
     if (read_or<std::string>(app, at, std::string(1, '\x01')) != rel)
       write<std::string>(app, at, rel);
   }
-  frame_focus_.reset();
-  frame_hover_.reset();
-  frame_keyboard_.reset();
-  if (!focused_app_.empty() && !grants_of(focused_app_))
-    focused_app_.clear(); // its mount went
-  // The focused application, for the document to show: its scope ("includes.<as>"), as the
-  // ariadne.apps mirror names it.
-  const std::string focus = focused_app_.empty() ? std::string()
-                            : prefix.empty()     ? focused_app_
-                            : path_under(focused_app_, prefix) && focused_app_ != prefix
-                                ? focused_app_.substr(prefix.size() + 1)
-                                : focused_app_;
-  const std::string at = resolve_bind(prefix, "ariadne.focus");
-  if (read_or<std::string>(app, at, std::string(1, '\x01')) != focus)
-    write<std::string>(app, at, focus);
+  // 9. ariadne.focus, ariadne.focus_on, and each document's ariadne.focused (F8).
+  write_focus_leaves();
+  main_view_told_ = false;
   want_mount_input();
 }
 
@@ -13563,7 +14176,7 @@ bool Runtime::Impl::key_bound_above(const std::string &target, const std::string
 }
 
 void Runtime::Impl::route_mount_input() {
-  std::vector<InputEvent> events;
+  std::vector<PostedInput> events;
   {
     std::lock_guard<std::mutex> lock(mount_input_mutex_);
     events.swap(mount_input_);
@@ -13574,7 +14187,16 @@ void Runtime::Impl::route_mount_input() {
     return key_bound_above(target, key);
   };
   const bool capture = key_capture_pending(); // the Keys window waits for a key: it is its
-  for (const InputEvent &ev : events) {
+  for (const PostedInput &posted : events) {
+    const InputEvent &ev = posted.ev;
+    // SH20 F3 a press on the main view gives it the focus at once, so the keys after it in the
+    // batch go to the new focus; while a modal prompt shows it only counts as handled.
+    if (ev.kind == InputEvent::Kind::MouseButtonDown && !ev.ui && !hover_scope_ &&
+        posted.serial > main_press_handled_ && last_ui_press_ < posted.serial) {
+      main_press_handled_ = posted.serial;
+      if (!modal_active())
+        activate_main(front_shown());
+    }
     if (ev.is_keyboard()) {
       if (capture)
         continue;
@@ -13590,14 +14212,18 @@ void Runtime::Impl::route_mount_input() {
           run_in_mount(target, g->on_key, input_fields(ev));
         continue;
       }
-      // A key goes to the focused application, when it holds delegate.keys, no text field outside
-      // it has the keyboard, and no binding above it has the key.
-      const std::string &target = focused_app_;
-      const MountGrants *g = target.empty() ? nullptr : grants_of(target);
-      if (!g || !g->holds("delegate.keys") || !app_running(target))
+      // A key goes to the focused application, when it takes keys now (SH20 F7: it holds
+      // delegate.keys, no modal prompt but its own shows, no text field outside it has the
+      // keyboard), and no binding above it has the key. A key the host's UI took only while one of
+      // its own windows has the backend focus (F3).
+      const std::string target = focused_app_;
+      if (!takes_keys_now(target))
         continue;
-      if (keyboard_scope_ && !path_under(*keyboard_scope_, target))
+      if (ev.ui && !(focus_on_ == FocusOn::Window && focus_window_ && last_reported_ &&
+                     last_reported_->backend_id == focus_window_->backend_id &&
+                     focus_window_->app == target))
         continue;
+      const MountGrants *g = grants_of(target);
       if (bound_above(target, ev.key))
         continue;
       keys_down_[key] = target;
@@ -13613,7 +14239,7 @@ void Runtime::Impl::route_mount_input() {
     // The pointer: to the application whose window it is over, when it holds delegate.pointer, and
     // over the main view (no window) to the application in front (SH6); a button's moves and its
     // release to the one it went down over.
-    std::string target = hover_scope_ ? app_of(*hover_scope_) : front_scene();
+    std::string target = hover_scope_ ? app_of(*hover_scope_) : front_shown();
     if (ev.kind == InputEvent::Kind::MouseButtonDown)
       pointer_app_ = target;
     else if (!pointer_app_.empty() &&
@@ -13644,8 +14270,10 @@ bool Runtime::Impl::signal_mounts(const std::string &signal, const std::string &
   const std::string name = signal_name(signal);
   // An interrupt (Ctrl-C, Ctrl-\) is the focused application's, as a terminal's is its foreground
   // program's: taken, it does not end the shell.
+  // Not while a modal prompt shows that is not its own (SH20 F5).
   if (name == "SIGINT" || name == "SIGQUIT")
-    return !focused_app_.empty() && signal_mount(focused_app_, signal, source);
+    return !focused_app_.empty() && (!modal_active() || modal_owner() == focused_app_) &&
+           signal_mount(focused_app_, signal, source);
   // A request to end goes to every one, so each can save: their handlers run in the next drain,
   // before the host's default ends the shell.
   std::vector<std::string> subs;
@@ -13660,14 +14288,18 @@ bool Runtime::Impl::signal_mounts(const std::string &signal, const std::string &
 }
 
 void Runtime::Impl::take_app_requests() {
+  // ARIADNE_SHELL_SH20.md spec §6.1 Order: a front a verb or a request set since the last frame
+  // takes the focus before this drain routes keys.
+  follow_front();
   std::optional<std::string> focus;
   std::vector<std::pair<std::string, std::string>> signals;
-  std::vector<std::string> quits;
+  std::vector<std::string> quits, windows;
   {
     std::lock_guard<std::mutex> lock(app_requests_->m);
     focus.swap(app_requests_->focus);
     signals.swap(app_requests_->signals);
     quits.swap(app_requests_->quits);
+    windows.swap(app_requests_->windows);
   }
   // ARIADNE_SHELL.md 4.9 (SH19) (quit) in a mounted application quits it, the innermost around
   // the program; in a mount that is no application (a component of the document's) it is the
@@ -13680,7 +14312,7 @@ void Runtime::Impl::take_app_requests() {
       h->second();
     }
   }
-  if (!focus && signals.empty())
+  if (!focus && signals.empty() && windows.empty())
     return;
   // The document's own application named AS: an entry of its first mounts: slot, else its load:
   // of that id.
@@ -13692,15 +14324,20 @@ void Runtime::Impl::take_app_requests() {
     const std::string sub = resolve_bind(prefix, "includes." + as);
     return load_grants_.count(sub) ? sub : std::string();
   };
-  if (focus)
-    focused_app_ = focus->empty() ? std::string() : sub_of(*focus);
-  // ARIADNE_SHELL.md 4.9 and its open windows come to the front, as a window manager's focus
-  // raises (the shell's Apps menu, picking an application that is running).
-  if (focus && !focused_app_.empty())
-    for (const WindowsMenuPlan::Item &it : windows_menu.items)
-      if (path_under(it.open_path, focused_app_) && windows_menu_listed(it) &&
-          read_bool_or(app, it.open_path, 1) != 0)
-        write<std::string>(app, it.raise_path, "1");
+  // SH20 F1 (app-view AS "window"): its windows come forward with the focus.
+  for (const std::string &as : windows)
+    if (const std::string sub = sub_of(as); !sub.empty())
+      activate_app(sub);
+  // ARIADNE_SHELL.md 4.9 (app-focus AS) activates it: its open windows come to the front with the
+  // focus, as a window manager's focus raises (the shell's Apps menu, picking an application that
+  // is running); in front with no window, the main view; (app-focus "") the main view for no
+  // application (SH20 F0, F1).
+  if (focus) {
+    if (focus->empty())
+      activate_main(std::string());
+    else if (const std::string sub = sub_of(*focus); !sub.empty())
+      activate_app(sub);
+  }
   for (const auto &[as, signal] : signals)
     if (const std::string sub = sub_of(as); !sub.empty())
       signal_mount(sub, signal, "app-signal");
@@ -14044,10 +14681,31 @@ void Runtime::Impl::emit_main_window() {
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
     if (what != "image" && what != "video") { // no picture: nothing loading or failed
-      main_window_status(std::string(), std::string());
+      if (what != "canvas")                   // a canvas's pictures say (emit_main_canvas)
+        main_window_status(std::string(), std::string());
       drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
     }
   };
+  // ARIADNE_CANVAS.md 5.2 an application in front with a main canvas: the main view shows its
+  // canvas, over its colour, its handlers in its scope.
+  if (const std::string sub = front_canvas(); !sub.empty()) {
+    const ScenePlan *plan = main_canvas_plan(sub);
+    const MainWindowSpec &own = *plan->scene->main_window;
+    std::vector<std::string> own_warns;
+    MainWindowDraw fd;
+    fd.look = read_main_window(app, own.bind.empty() ? std::string() : resolve_bind(sub, own.bind),
+                               own.defaults, &own_warns);
+    for (const std::string &w : own_warns)
+      warn_once(w);
+    fd.look.show = MainWindowShow::Canvas;
+    shown("front");
+    if (fd.look.canvas_bind.empty()) { // nothing to show: its colour
+      fd.look.show = MainWindowShow::Color;
+      main_canvas_got_ = CanvasEmitted();
+      return backend->draw_main_window(fd);
+    }
+    return emit_main_canvas(fd, plan);
+  }
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
   if (!front_scene().empty())
@@ -14069,12 +14727,133 @@ void Runtime::Impl::emit_main_window() {
   if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
       (s == MainWindowShow::Gradient && !caps.color))
     s = MainWindowShow::Color;
-  if (s == MainWindowShow::Color && !caps.color)
+  // ARIADNE_CANVAS.md 5.1 every host draws a canvas, so only a list to show is needed; on a mono
+  // terminal the colour draws nothing either.
+  if (s == MainWindowShow::Canvas && (d.look.canvas_bind.empty() || !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color) {
+    main_canvas_got_ = CanvasEmitted();
     return shown("none");
+  }
   shown(main_window_show_name(s));
+  if (s == MainWindowShow::Canvas)
+    return emit_main_canvas(d);
+  main_canvas_got_ = CanvasEmitted();
   if (s == MainWindowShow::Image || s == MainWindowShow::Video)
     d.image = main_window_picture(d.look);
   backend->draw_main_window(d);
+}
+
+// ARIADNE_CANVAS.md 5.1 the main window's canvas: the block's canvas: widget with the look's leaves
+// put in, emitted as a canvas: widget is, drawn by draw_main_window across the main window, its
+// pointer what post_input saw over no window. Its handlers run in this document's scope.
+void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
+  const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
+  const Widget *own = spec ? spec->canvas.get() : nullptr;
+  const MainWindow &look = d.look;
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_.get() ||
+      look.canvas_bind != main_canvas_look_.canvas_bind ||
+      look.canvas_has_view != main_canvas_look_.canvas_has_view ||
+      look.canvas_fit != main_canvas_look_.canvas_fit ||
+      look.canvas_y_up != main_canvas_look_.canvas_y_up ||
+      (look.canvas_has_view && (look.canvas_view.x != main_canvas_look_.canvas_view.x ||
+                                look.canvas_view.y != main_canvas_look_.canvas_view.y ||
+                                look.canvas_view.w != main_canvas_look_.canvas_view.w ||
+                                look.canvas_view.h != main_canvas_look_.canvas_view.h))) {
+    main_canvas_w_ = own ? *own : Widget();
+    main_canvas_w_.kind = Kind::Canvas;
+    if (main_canvas_w_.label.empty())
+      main_canvas_w_.label = "main window";
+    main_canvas_w_.bind = look.canvas_bind;
+    CanvasOptions &o = main_canvas_w_.canvas;
+    if (look.canvas_has_view) { // a leaf's view wins over the block's key or expression
+      o.view_given = true;
+      o.view = look.canvas_view;
+      o.view_src.clear();
+    }
+    o.fit = look.canvas_fit;
+    o.y_up = look.canvas_y_up;
+    main_canvas_from_ = spec ? spec->canvas : nullptr;
+    main_canvas_look_ = look;
+  }
+  const std::array<float, 4> area = backend->main_window_area();
+  CanvasContext ctx{
+      app,
+      *backend,
+      [this](const std::string &bind) { return resolve(bind); },
+      [this](const std::string &expr) { return eval_text(expr); },
+      [this](const std::string &expr) { return eval_text_or_literal(expr); },
+      [this](const std::string &path) { return ensure_reactive().written(path); },
+      [this](const std::string &event, const CanvasPointerEvent &p) { enqueue_canvas(event, p); },
+      [this](const std::string &src, const std::string &auth) { return canvas_picture(src, auth); },
+      [this](const std::string &msg) { warn_once(msg); },
+      canvas_caches,
+      chart_frame};
+  ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
+  ctx.box_w = area[0];
+  ctx.box_h = area[1];
+  ctx.draw = [&](const CanvasSpec &cs) {
+    std::string warning;
+    d.canvas = &cs;
+    d.canvas_warning = &warning;
+    backend->draw_main_window(d);
+    d.canvas = nullptr;
+    d.canvas_warning = nullptr;
+    CanvasEvent e = main_canvas_event(area);
+    if (!(area[0] > 0.0f && area[1] > 0.0f)) // no main window here: nothing to point at
+      e = CanvasEvent();
+    e.box_w = cs.w; // the box the core sized
+    e.box_h = cs.h;
+    e.warning = std::move(warning);
+    return e;
+  };
+  // §8.4 its on_hover_end:, as a widget's: kept while the pointer is over it, run once it is not.
+  const auto note_hover = [&] {
+    if (main_canvas_got_.over && !main_canvas_w_.on_hover_end.empty())
+      hovered_now[ctx.instance] =
+          HoverEnd{main_canvas_w_.on_hover_end, current_prefix(), current_functions()};
+  };
+  if (plan) { // 5.2 its list, its handlers and its pick: are the application's
+    const ScopedTo in(*this, plan->scope, plan->functions);
+    main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    note_hover();
+    // Its pictures' load state is its own: its main_window.status, not the document's (in the
+    // shell's tree, so a sandboxed one's reaches its process as the shell's write).
+    const auto mirror = [&](const char *leaf, const std::string &v) {
+      const std::string at = resolve_bind(plan->scope, leaf);
+      if (read_or<std::string>(app, at, std::string()) != v)
+        write<std::string>(app, at, v);
+    };
+    mirror("ariadne.main_window.status", main_canvas_got_.status);
+    mirror("ariadne.main_window.error", main_canvas_got_.error);
+    return;
+  }
+  main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  note_hover();
+  main_window_status(main_canvas_got_.status, main_canvas_got_.error);
+}
+
+// ARIADNE_SHELL.md 4.14 the main view's frame rate: the frame clock read at the top of this
+// render() (frame_t: the host calls render() once for each frame it draws, or pins the time it
+// draws at) is measured every frame, so the number is ready when the user turns it on. While the
+// main window's `fps` leaf is on (the user's, beside override and change; never a LOOK's) the
+// backend draws it in the top-right corner, and it is mirrored to ariadne.main_window.fps, which
+// only the Runtime writes: a value written there by anyone else is put back at the next frame.
+void Runtime::Impl::emit_frame_rate() {
+  frame_rate_.tick(frame_t);
+  if (look_key_.empty() && frame_rate_written_.empty())
+    return; // no main_window: bind:, so no leaf to turn it on, and nothing mirrored
+  const bool on =
+      !look_key_.empty() && read_bool_or(app, look_key_ + cvc::state::SEPARATOR + "fps", 0) != 0;
+  const std::string mirror = resolve_bind(prefix, "ariadne.main_window.fps");
+  const std::string value = on ? frame_rate_value(frame_rate_) : std::string();
+  if (value != frame_rate_written_ || read_string(app, mirror) != value) {
+    frame_rate_written_ = value;
+    write<std::string>(app, mirror, value);
+  }
+  if (on)
+    backend->draw_frame_rate(frame_rate_text(frame_rate_));
 }
 
 // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ---------------------------------------
@@ -14267,6 +15046,7 @@ void Runtime::Impl::update_appearance() {
                       : theme.first_variant() == UiVariant::dark ? UiMode::dark
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame
@@ -14612,6 +15392,18 @@ std::string Runtime::Impl::front_scene() const {
              : std::string();
 }
 
+std::string Runtime::Impl::front_canvas() const {
+  const std::string sub = front_scope();
+  return !sub.empty() && main_canvas_plan(sub) ? sub : std::string();
+}
+
+const Runtime::Impl::ScenePlan *Runtime::Impl::main_canvas_plan(const std::string &sub) const {
+  for (const ScenePlan &p : scene_plan_)
+    if (p.scope == sub && !p.repeat && p.scene && p.scene->main_window)
+      return &p;
+  return nullptr;
+}
+
 bool Runtime::Impl::mount_scene_drawn(const std::string &sub) const {
   const std::string v = read_string(app, resolve_bind(sub, "ariadne.scene"));
   return v == "1" || v == "main";
@@ -14628,8 +15420,20 @@ void Runtime::Impl::settle_front(ViewGate &g) {
   const auto top = [this](const std::string &scope) {
     return outer_app_scope(prefix, scope) == scope;
   };
+  const bool colour = backend && backend->capabilities().color;
   for (const ScenePlan &p : scene_plan_) {
-    if (p.repeat || !p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+    if (p.repeat || !p.scene || !top(p.scope) || !app_running(p.scope))
+      continue;
+    // ARIADNE_CANVAS.md 5.2 a main canvas: every host with colour draws one, so it can be in front
+    // without gl.scene, in place of its scene where it has one too.
+    if (p.scene->main_window) {
+      if (colour)
+        g.showable[app_id_of(p.scope)] = p.scope;
+      else
+        g.unshowable[app_id_of(p.scope)] = "this host has no colour to draw its canvas in";
+      continue;
+    }
+    if (!p.scene->has_scene())
       continue;
     if (scene_capable && mount_scenes)
       g.showable[app_id_of(p.scope)] = p.scope;
@@ -14672,9 +15476,12 @@ void Runtime::Impl::settle_front(ViewGate &g) {
     const std::string v = read_string(app, p.entry + sep + "view");
     std::string &seen = entry_views_[p.scope];
     if (v != seen) {
+      const bool moved = !seen.empty(); // not its first sight, as it opens
       seen = v;
       if (v == "main" || v == "window")
         view_named(app_id_of(p.scope), v);
+      if (v == "window" && moved) // SH20 F1 its windows take the focus (the gate is held here)
+        activations_.push_back(p.scope);
     }
   }
   for (auto it = entry_views_.begin(); it != entry_views_.end();) // closed or quit: forgotten,
@@ -14712,14 +15519,14 @@ void Runtime::Impl::escape_hold() {
   if (escape_fired_ || frame_t - escape_since_ < kEscapeHold)
     return;
   escape_fired_ = true; // one a hold
-  const std::string sub = front_scene();
+  const std::string sub = front_shown();
   if (sub.empty())
     return;
   std::lock_guard<std::mutex> lock(view_gate_->m);
   give_back_front(*view_gate_, app, app_id_of(sub)); // the user's: nothing sends it back
 }
 
-void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
+void Runtime::Impl::note_main_view_input(const InputEvent &ev, std::uint64_t serial) {
   if (ev.is_keyboard() && canonical_key(ev.key) == canonical_key("Escape")) {
     if (ev.kind != InputEvent::Kind::KeyDown) {
       escape_down_ = false;
@@ -14729,8 +15536,70 @@ void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
       escape_fired_ = false;
     }
   }
-  if (ev.kind == InputEvent::Kind::MouseButtonDown && !ev.ui)
-    main_click_ = true;
+  // SH20 F3 a press on the main view (over no window, not the host's UI's), and a press the host's
+  // UI took, by their serials: the later one wins.
+  if (ev.kind == InputEvent::Kind::MouseButtonDown) {
+    if (ev.ui)
+      last_ui_press_ = serial;
+    else if (!hover_scope_)
+      last_main_press_ = serial;
+  }
+  // ARIADNE_CANVAS.md 5.1 the main window's canvas: the pointer over no window, and a gesture that
+  // began there, followed to its end wherever the pointer goes.
+  MainPointer &m = main_pointer_;
+  switch (ev.kind) {
+  case InputEvent::Kind::MouseMove:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (m.down) {
+      const float dx = m.x - m.x0, dy = m.y - m.y0;
+      m.moved = m.moved || dx * dx + dy * dy > 9.0f; // 3 px, ImGui's click distance
+    }
+    break;
+  case InputEvent::Kind::MouseButtonDown:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (!ev.ui && !m.down && ev.button == 1) { // the left button, as a canvas: widget takes
+      m.down = true;
+      m.button = ev.button;
+      m.x0 = ev.x;
+      m.y0 = ev.y;
+      m.moved = false;
+      m.started = true;
+    }
+    break;
+  case InputEvent::Kind::MouseButtonUp:
+    if (m.down && ev.button == m.button) {
+      m.down = false;
+      m.ended = true;
+      m.clicked = m.clicked || !m.moved;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+CanvasEvent Runtime::Impl::main_canvas_event(const std::array<float, 4> &area) {
+  MainPointer &m = main_pointer_;
+  const float sx = area[2] > 0.0f ? area[2] : 1.0f, sy = area[3] > 0.0f ? area[3] : 1.0f;
+  CanvasEvent e;
+  e.box_w = area[0];
+  e.box_h = area[1];
+  e.hovered = m.over;
+  e.x = m.x / sx;
+  e.y = m.y / sy;
+  e.dx = m.down || m.ended ? (m.x - m.x0) / sx : 0.0f;
+  e.dy = m.down || m.ended ? (m.y - m.y0) / sy : 0.0f;
+  e.clicked = m.clicked;
+  e.drag_started = m.started;
+  e.dragging = m.down && m.moved;
+  e.drag_ended = m.ended;
+  e.button = m.down || m.ended || m.clicked ? m.button : 0;
+  m.started = m.ended = m.clicked = false;
+  return e;
 }
 
 // 4.14 app_settings: the pages of its section the running applications add, the document's own
@@ -14976,7 +15845,8 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         });
     se::builtins::register_fn(
         env, "app-view",
-        [on_app, gate, own, where](std::span<const se::value_t> args) -> se::value_t {
+        [on_app, gate, own, where,
+         requests = app_requests_](std::span<const se::value_t> args) -> se::value_t {
           if (!own)
             throw se::dsl_error("PermissionError",
                                 "app-view: a mounted document moves no application; it asks with "
@@ -14996,9 +15866,12 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
             const std::string why = why_not_shown(*gate, *as);
             if (!why.empty())
               throw se::dsl_error("RuntimeError", "app-view: '" + *as + "': " + why);
-            set_front(*gate, *on_app, *as, false);
-          } else
+            set_front(*gate, *on_app, *as, false); // SH20 F1 the user's: it takes the focus
+          } else {
             give_back_front(*gate, *on_app, *as);
+            std::lock_guard<std::mutex> rl(requests->m); // F1 its windows take the focus
+            requests->windows.push_back(*as);
+          }
           gate->by_request.clear(); // the user's choice, which never is sent back
           return se::value_t(true);
         });
@@ -15329,32 +16202,46 @@ bool Runtime::Impl::bare_event_allowed(const QueuedAction &a) {
   return false;
 }
 
-int Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
-  if (!behind && grants_of(scope))
-    focused_app_ = scope;
-  const auto raise = [&](const std::string &at) {
+int Runtime::Impl::bring_to_front(const std::string &scope, bool behind, std::string *last) {
+  // SH20 F2 the Runtime's own raise takes the focus, and *last is the one that will: a window that
+  // drew in the last frame, or the scene's window coming back. One open that does not draw (its
+  // visible_when: false) is raised as before, but takes nothing.
+  const auto raise = [&](const std::string &at, bool coming_back) {
     write<std::string>(app, at, "1");
     if (behind)
       raise_behind_.insert(at);
+    if (!coming_back && !drawn_last(at))
+      return;
+    if (!behind)
+      runtime_raises_[at] = 0;
+    if (last)
+      *last = at;
   };
   int raised = 0;
-  for (const WindowsMenuPlan::Item &it : windows_menu.items)
-    if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
-        read_bool_or(app, it.open_path, 1) != 0) {
-      raise(it.raise_path);
+  // SH20 F4 its scene's window comes back with it when it leaves the main view: listed again once
+  // its scene shows there, so raised now while it still reads main and it is no longer in front.
+  const std::string front = front_scope();
+  for (const WindowsMenuPlan::Item &it : windows_menu.items) {
+    if (!path_under(it.open_path, scope) || read_bool_or(app, it.open_path, 1) == 0)
+      continue;
+    const bool back =
+        !it.when_path.empty() && front != scope && read_string(app, it.when_path) == "main";
+    if (windows_menu_listed(it) || back) {
+      raise(it.raise_path, back);
       ++raised;
     }
+  }
   for (const RepeatedWindow &r : repeated_windows())
     if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
-      raise(r.raise_path);
+      raise(r.raise_path, false);
       ++raised;
     }
   // Then the sheet or the ask showing, which the frame draws after every document's window: over
   // them again. A §5.32 dialog, the file picker and a modal window go over the rest every frame.
   if (behind && raised > 0 && !sheet_shown_.empty())
-    raise(resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"));
+    raise(resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"), true);
   if (behind && raised > 0 && ask_shown_)
-    raise(resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"));
+    raise(resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"), true);
   return raised;
 }
 
@@ -15363,6 +16250,364 @@ bool Runtime::Impl::prompt_showing() const {
                                   [](const DialogHub::Open &o) { return o.dialog->active(); });
   return !sheet_shown_.empty() || ask_shown_ || dialog || file_pick->composed.active() ||
          !modal_top_.empty();
+}
+
+// ---- ARIADNE_SHELL_SH20.md, spec §6.1: the focus follows the front ----
+
+std::string Runtime::Impl::modal_owner() const {
+  if (modal_runtime_ || modal_top_.empty())
+    return std::string(); // a dialog or the file picker is the reader's: the document's
+  const std::size_t at = modal_top_.find('@');
+  return at == std::string::npos ? std::string() : app_of(modal_top_.substr(at + 1));
+}
+
+void Runtime::Impl::push_focus(const FocusEntry &e, bool tail) {
+  std::erase_if(focus_history_, [&](const FocusEntry &x) {
+    if (x.on != e.on)
+      return false;
+    if (e.on == FocusOn::Window)
+      return x.win.raise_path == e.win.raise_path;
+    return e.on == FocusOn::Main || x.win.app == e.win.app; // one main view; None by application
+  });
+  if (tail)
+    focus_history_.push_back(e);
+  else
+    focus_history_.push_front(e);
+  while (focus_history_.size() > kFocusHistory)
+    focus_history_.pop_back();
+}
+
+void Runtime::Impl::lift_prompt_over() {
+  const auto lift = [&](const char *id) {
+    const std::string at = resolve_bind(prefix, std::string("tree.") + id + ".raise");
+    write<std::string>(app, at, "1");
+    raise_behind_.insert(at);
+  };
+  if (!sheet_shown_.empty())
+    lift(kSheetWindowId);
+  if (ask_shown_)
+    lift(kAskWindowId);
+}
+
+void Runtime::Impl::activate_main(const std::string &sub) {
+  if (modal_active()) { // F5 kept for when the last modal prompt closes
+    pending_ = {PendingAct::Kind::Main, sub};
+    return;
+  }
+  focus_on_ = FocusOn::Main;
+  focused_app_ = sub;
+  focus_window_.reset();
+  if (backend)
+    backend->focus_main_view();
+  main_view_told_ = true;
+  attention_.erase(attention_app_of(sub));
+  if (sub.empty() || mount_scene_drawn(sub))
+    scene_focus_ = sub; // arigl's Settings follow the main view's scene
+  push_focus({FocusOn::Main, FocusWin{std::string(), std::string(), sub}});
+}
+
+void Runtime::Impl::take_focus_window(const FocusWin &w) {
+  write<std::string>(app, w.raise_path, "1");
+  runtime_raises_[w.raise_path] = 0;
+  focus_on_ = FocusOn::Window;
+  focus_window_ = w;
+  focused_app_ = w.app;
+  attention_.erase(attention_app_of(w.app));
+  push_focus({FocusOn::Window, w});
+  if (!is_prompt_raise(w.raise_path))
+    lift_prompt_over(); // F0 the sheet or the ask back over it, not over itself
+}
+
+bool Runtime::Impl::is_prompt_raise(const std::string &raise_path) const {
+  return raise_path == resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise") ||
+         raise_path == resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise");
+}
+
+int Runtime::Impl::activate_app(const std::string &sub) {
+  if (sub.empty()) {
+    activate_main(std::string());
+    return 0;
+  }
+  if (modal_active()) {
+    // F5 the owner of the top modal window: that window takes the focus; any other comes forward
+    // behind the prompt, and takes the focus when it closes.
+    if (!modal_runtime_ && modal_owner() == sub) {
+      if (const auto r = modal_raise_.find(modal_top_); r != modal_raise_.end()) {
+        write<std::string>(app, r->second, "1");
+        runtime_raises_[r->second] = 0;
+      }
+      return 1;
+    }
+    const int n = bring_to_front(sub, true);
+    pending_ = {PendingAct::Kind::App, sub};
+    return n;
+  }
+  std::string last;
+  const int raised = bring_to_front(sub, false, &last);
+  attention_.erase(attention_app_of(sub));
+  if (!last.empty()) { // a window of its that draws takes the focus
+    FocusWin w{std::string(), last, sub};
+    for (const auto &[id, drawn] : last_frame_windows_)
+      if (drawn.raise_path == last)
+        w = drawn;
+    focus_on_ = FocusOn::Window;
+    focus_window_ = w;
+    focused_app_ = sub;
+    push_focus({FocusOn::Window, w});
+    lift_prompt_over();
+  } else if (sub == front_shown()) {
+    activate_main(sub);
+  } else { // F1 no window open, not in front: it holds the focus on no window
+    focus_on_ = FocusOn::None;
+    focused_app_ = sub;
+    focus_window_.reset();
+    if (backend)
+      backend->focus_no_window();
+    main_view_told_ = true;
+    push_focus({FocusOn::None, FocusWin{std::string(), std::string(), sub}});
+  }
+  return raised;
+}
+
+bool Runtime::Impl::drawn_last(const std::string &raise_path) const {
+  for (const auto &[id, w] : last_frame_windows_)
+    if (w.raise_path == raise_path)
+      return true;
+  return false;
+}
+
+// SH20 F4 an open window of `sub`'s that draws: one that drew in the last frame, or its scene's
+// window coming back as it leaves the main view.
+bool Runtime::Impl::app_has_window(const std::string &sub) const {
+  const std::string front = front_scope();
+  for (const WindowsMenuPlan::Item &it : windows_menu.items)
+    if (path_under(it.open_path, sub) && read_bool_or(app, it.open_path, 1) != 0 &&
+        (drawn_last(it.raise_path) ||
+         (!it.when_path.empty() && front != sub && read_string(app, it.when_path) == "main")))
+      return true;
+  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows())
+    if (path_under(r.open_path, sub) && read_bool_or(app, r.open_path, 1) != 0 &&
+        drawn_last(r.raise_path))
+      return true;
+  return false;
+}
+
+bool Runtime::Impl::may_take_focus(const std::string &sub) const {
+  if (sub.empty() || (!focused_app_.empty() && path_under(focused_app_, sub)))
+    return true; // (a) it has the focus already
+  if (const auto t = input_at_.find(sub);
+      t != input_at_.end() && frame_t >= t->second && frame_t - t->second <= OpenGate::kInputWindow)
+    return true; // (b) its own input within the second, on the frame clock
+  if (const auto o = opened_serial_.find(sub);
+      o != opened_serial_.end() && o->second == input_serial_.load())
+    return true; // (c) no input to anything since it opened
+  return focus_on_ == FocusOn::Main && focused_app_.empty() && last_front_.empty(); // (d)
+}
+
+namespace {
+// The application around `scope` (app_of), past every load: in `modules` to the one that loads it.
+template <class AppOf>
+std::string app_past(const std::string &scope, const std::set<std::string> &modules,
+                     const AppOf &app_of) {
+  std::string a = app_of(scope);
+  while (!a.empty() && modules.count(a) != 0) {
+    const std::size_t dot = a.rfind('.');
+    a = dot == std::string::npos ? std::string() : app_of(a.substr(0, dot));
+  }
+  return a;
+}
+} // namespace
+
+std::string Runtime::Impl::focus_app_of(const std::string &scope) const {
+  return app_past(scope, load_components_, [this](const std::string &s) { return app_of(s); });
+}
+
+std::string Runtime::Impl::attention_app_of(const std::string &scope) const {
+  return app_past(scope, load_unlisted_, [this](const std::string &s) { return app_of(s); });
+}
+
+void Runtime::Impl::pass_focus_on(const std::string &gone, bool quit) {
+  const auto in_gone = [&](const std::string &a) {
+    return !gone.empty() && !a.empty() && path_under(a, gone);
+  };
+  const auto to_main = [&] {
+    const std::string front = front_shown();
+    activate_main(attention_.count(front) ? std::string() : front);
+  };
+  const std::deque<FocusEntry> order = focus_history_; // taking one reorders the history
+  for (const FocusEntry &e : order) {
+    const std::string &a = e.win.app;
+    if (e.on == FocusOn::Window) {
+      if (in_gone(a) || e.win.backend_id.empty() || !last_frame_windows_.count(e.win.backend_id) ||
+          (!a.empty() && (!grants_of(a) || !app_running(a))))
+        continue;
+      take_focus_window(e.win);
+      return;
+    }
+    if (e.on == FocusOn::None) {
+      if (a.empty() || in_gone(a) || !grants_of(a) || !app_running(a))
+        continue;
+      if (a == front_shown()) {
+        activate_main(a);
+      } else {
+        focus_on_ = FocusOn::None;
+        focused_app_ = a;
+        focus_window_.reset();
+        if (backend)
+          backend->focus_no_window();
+        main_view_told_ = true;
+        attention_.erase(attention_app_of(a));
+        push_focus(e);
+      }
+      return;
+    }
+    if (quit && in_gone(a))
+      continue; // the main view it held goes with it
+    to_main();
+    return;
+  }
+  to_main();
+}
+
+void Runtime::Impl::follow_front() {
+  const std::string now = front_scope();
+  MainViewGate::FrontBy by = MainViewGate::FrontBy::User;
+  std::uint64_t serial = 0;
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    by = view_gate_->last_by;
+    serial = view_gate_->serial;
+  }
+  if (now == last_front_ && serial == last_front_serial_)
+    return;
+  const std::string old = last_front_;
+  const bool fresh = serial != last_front_serial_;
+  bool took = false;
+  if (!now.empty() && (now != old || fresh)) {
+    // F1 the user's (or the document's: a program's write to front: bumps no serial); F2 its own
+    // request takes the focus only as may_take_focus allows, else it asks for attention. Both go
+    // by F2's application (section 9, finding 7): a document's own load: with no menubar: is the
+    // document's, which may always take the focus.
+    const std::string f2 = attention_app_of(now);
+    if (!fresh || by == MainViewGate::FrontBy::User || may_take_focus(f2)) {
+      activate_main(now);
+      took = true;
+    } else {
+      attention_.insert(f2);
+    }
+  }
+  if (!old.empty() && old != now) {
+    attention_.erase(old);
+    // F4b it held the focus on the main view, and nothing took it: its windows take it.
+    const bool held = (focus_on_ == FocusOn::Main && focused_app_ == old) ||
+                      (pending_.kind == PendingAct::Kind::Main && pending_.what == old);
+    if (!took && held) {
+      if (pending_.kind == PendingAct::Kind::Main && pending_.what == old)
+        pending_ = PendingAct();
+      if (app_has_window(old))
+        activate_app(old);
+      else
+        pass_focus_on(old, false);
+    }
+  }
+  last_front_ = now;
+  // A grant for an application the main view cannot show yet (one opened this frame): read with its
+  // cause once it shows.
+  const std::string fk = front_path();
+  if (!(now.empty() && fresh && !fk.empty() && !read_string(app, fk).empty()))
+    last_front_serial_ = serial;
+}
+
+bool Runtime::Impl::takes_keys_now(const std::string &sub) const {
+  if (sub.empty() || focused_app_ != sub)
+    return false;
+  const MountGrants *g = grants_of(sub);
+  if (!g || !g->holds("delegate.keys") || !app_running(sub))
+    return false;
+  if (modal_active() && modal_owner() != sub)
+    return false; // F5 a modal prompt that is not its own
+  return !keyboard_scope_ || path_under(*keyboard_scope_, sub);
+}
+
+bool Runtime::Impl::takes_pads_now(const std::string &scope) const {
+  if (scope != prefix)
+    return takes_keys_now(scope);
+  if (!focused_app_.empty() || (modal_active() && !modal_owner().empty()))
+    return false;
+  return !keyboard_scope_ || focus_app_of(*keyboard_scope_).empty();
+}
+
+void Runtime::Impl::forget_focus_of(const std::string &sub) {
+  std::erase_if(attention_, [&](const std::string &a) { return path_under(a, sub); });
+  for (std::map<std::string, std::uint64_t>::iterator e = opened_serial_.begin();
+       e != opened_serial_.end();)
+    e = path_under(e->first, sub) ? opened_serial_.erase(e) : std::next(e);
+  for (auto e = input_at_.begin(); e != input_at_.end();)
+    e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
+  for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
+    e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
+  // CV10 5.4 a gamepad's leaves stay in its state, which a quit keeps: what it last got no longer
+  // counts, so the next write_pads writes them again, {} while it does not take them.
+  for (auto &[scope, texts] : pads_written_)
+    if (path_under(scope, sub))
+      for (std::string &t : texts)
+        if (!t.empty())
+          t = "?";
+  // F8 what its ariadne.focused leaves were last written: a restart drops its subtree, and the walk
+  // makes it again, so they are written again.
+  for (auto e = focused_written_.begin(); e != focused_written_.end();)
+    e = path_under(e->first, sub) ? focused_written_.erase(e) : std::next(e);
+  if (pending_.kind != PendingAct::Kind::Nothing && pending_.kind != PendingAct::Kind::Window &&
+      !pending_.what.empty() && path_under(pending_.what, sub))
+    pending_ = PendingAct();
+}
+
+void Runtime::Impl::write_focus_leaves() {
+  // ariadne.focus: the focused application's scope ("includes.<as>"), as the ariadne.apps mirror
+  // names it; ariadne.focus_on: where the focus is.
+  const std::string focus = focused_app_.empty() ? std::string()
+                            : prefix.empty()     ? focused_app_
+                            : path_under(focused_app_, prefix) && focused_app_ != prefix
+                                ? focused_app_.substr(prefix.size() + 1)
+                                : focused_app_;
+  const std::string at = resolve_bind(prefix, "ariadne.focus");
+  if (read_or<std::string>(app, at, std::string(1, '\x01')) != focus)
+    write<std::string>(app, at, focus);
+  const char *on = focus_on_ == FocusOn::Main     ? "main"
+                   : focus_on_ == FocusOn::Window ? "window"
+                                                  : "none";
+  if (focus_on_written_ != on) {
+    focus_on_written_ = on;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.focus_on"), on);
+  }
+  // ariadne.focused in each document's own scope: 1 while it is the focused application (the
+  // outermost document's: while no application is).
+  cvc::state &root = cvc::state::instance(app);
+  const auto mark = [&](const std::string &scope, bool on_it) {
+    const std::string v = on_it ? "1" : "0";
+    const auto w = focused_written_.find(scope);
+    if (w != focused_written_.end() && w->second == v)
+      return;
+    if (!scope.empty() && !root.findDescendant(scope))
+      return; // its subtree went: not made again here
+    focused_written_[scope] = v;
+    write<int>(app, resolve_bind(scope, "ariadne.focused"), on_it ? 1 : 0);
+  };
+  mark(prefix, focused_app_.empty());
+  std::set<std::string> docs;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      docs.insert(sub);
+  for (const auto &[sub, g] : load_grants_)
+    docs.insert(sub);
+  for (const std::string &sub : docs)
+    if (app_running(sub))
+      mark(sub, focused_app_ == sub);
+  // One closed or quit is forgotten: written again as it comes back.
+  for (auto e = focused_written_.begin(); e != focused_written_.end();)
+    e = e->first == prefix || (docs.count(e->first) && app_running(e->first))
+            ? std::next(e)
+            : focused_written_.erase(e);
 }
 
 // §5.24 the bell's and the Notifications window's own events.
@@ -15435,19 +16680,24 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         if (it->second.notice != 0)
           cvc::notify_clear(app, it->second.notice);
         it->second.notice = 0;
-        set_front(g, app, app_id_of(scope), true);
+        // SH20 F1 the user's own click, so it takes the focus
+        set_front(g, app, app_id_of(scope), true, MainViewGate::FrontBy::User);
       }
       return true;
     }
     // ARIADNE_SHELL.md 4.4 (SH6) its menu's Show in the main view / Show in a window: the user's.
     if (verb == "view-main" || verb == "view-window") {
-      std::lock_guard<std::mutex> lock(view_gate_->m);
-      ViewGate &g = *view_gate_;
-      const std::string id = app_id_of(scope);
-      if (verb == "view-window")
-        give_back_front(g, app, id);
-      else if (app_running(scope) && why_not_shown(g, id).empty())
-        set_front(g, app, id, false);
+      {
+        std::lock_guard<std::mutex> lock(view_gate_->m);
+        ViewGate &g = *view_gate_;
+        const std::string id = app_id_of(scope);
+        if (verb == "view-window")
+          give_back_front(g, app, id);
+        else if (app_running(scope) && why_not_shown(g, id).empty())
+          set_front(g, app, id, false); // SH20 F1 the user's: follow_front gives it the focus
+      }
+      if (verb == "view-window" && app_running(scope))
+        activate_app(scope); // SH20 F1 its windows come forward with the focus
       return true;
     }
     bool known = false;
@@ -15458,7 +16708,7 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
     if (verb == "quit") {
       quit_app(scope);
     } else if (verb == "front") { // ARIADNE_SHELL.md 4.9 (SH19) Bring to front
-      bring_to_front(scope, false);
+      activate_app(scope);        // SH20 F1 with the focus
     } else if (verb == "restart") {
       restart_app(scope);
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end())
@@ -16700,7 +17950,7 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
   hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
-    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path, ac.ictx);
     // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
     // document's own programs (`held` is null for them: no mount's) with every line the host
     // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
@@ -16783,23 +18033,36 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
                                        cvc::state_exec::exec_group *group,
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
-                                       const std::string &scope) const {
+                                       const std::string &scope,
+                                       cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
-  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
-  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
-  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
-                              if (!q->on.load(std::memory_order_relaxed)) {
-                                se::print_to_stdout(std::move(line));
-                                return;
-                              }
-                              const std::lock_guard<std::mutex> lock(q->m);
-                              q->lines.push_back(std::move(line));
-                              if (q->lines.size() > Runtime::kPrintLines) {
-                                q->lines.pop_front();
-                                ++q->dropped;
-                              }
-                            }));
+  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
+  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
+  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
+  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
+  // names, so a sandboxed program keeps them.
+  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
+    return [q, otherwise = std::move(otherwise)](std::string line) {
+      if (!q->on.load(std::memory_order_relaxed)) {
+        otherwise(std::move(line));
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(q->m);
+      q->lines.push_back(std::move(line));
+      if (q->lines.size() > Runtime::kPrintLines) {
+        q->lines.pop_front();
+        ++q->dropped;
+      }
+    };
+  };
+  se::builtins::register_fn(
+      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
+        se::print_to_stdout(std::move(line));
+      })));
+  se::builtins::register_fn(
+      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
+        se::print_to_stderr(std::move(line));
+      })));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -18302,27 +19565,60 @@ void Runtime::Impl::ensure_tick_resident() {
 
 namespace {
 
+// A name as a JSON string, appended to `out`.
+void append_json_name(std::string &out, const std::string &name) {
+  out += '"';
+  for (const char ch : name) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c < 0x20) {
+      char esc[8];
+      std::snprintf(esc, sizeof esc, "\\u%04x", c);
+      out += esc;
+    } else {
+      out += ch;
+    }
+  }
+  out += '"';
+}
+
 // A list of names as JSON text: ["Left","Space"]. What (json-parse ...) reads back as a list.
 std::string json_names(const std::vector<std::string> &names) {
   std::string out = "[";
   for (std::size_t i = 0; i < names.size(); ++i) {
-    out += i ? ",\"" : "\"";
-    for (const char ch : names[i]) {
-      const auto c = static_cast<unsigned char>(ch);
-      if (c == '"' || c == '\\') {
-        out += '\\';
-        out += ch;
-      } else if (c < 0x20) {
-        char esc[8];
-        std::snprintf(esc, sizeof esc, "\\u%04x", c);
-        out += esc;
-      } else {
-        out += ch;
-      }
-    }
-    out += '"';
+    if (i)
+      out += ',';
+    append_json_name(out, names[i]);
   }
   return out + "]";
+}
+
+// A gamepad's readings that are not zero as JSON text, by name: {"A":1,"LeftX":-0.5}; "" for none.
+// To a thousandth, so a resting stick's noise is not a write a frame; written from integers, so no
+// locale's decimal comma gets in.
+std::string json_readings(const std::map<std::string, double> &inputs) {
+  std::string out;
+  for (const auto &[name, reading] : inputs) {
+    if (name.empty() || !std::isfinite(reading))
+      continue;
+    const long n = std::lround(std::clamp(reading, -1.0, 1.0) * 1000.0);
+    if (n == 0)
+      continue;
+    out += out.empty() ? '{' : ',';
+    append_json_name(out, name);
+    out += n < 0 ? ":-" : ":";
+    const long m = std::labs(n);
+    if (m == 1000) {
+      out += '1';
+      continue;
+    }
+    std::string digits = std::to_string(1000 + m).substr(1); // 3 digits, zero-filled
+    digits.erase(digits.find_last_not_of('0') + 1);
+    out += "0." + digits;
+  }
+  return out.empty() ? out : out + '}';
 }
 
 } // namespace
@@ -18343,7 +19639,58 @@ void Runtime::Impl::note_key_held(const InputEvent &ev) {
   }
 }
 
+void Runtime::Impl::write_pads() {
+  PadTexts held;
+  {
+    std::lock_guard<std::mutex> lock(keys_held_mutex_);
+    held = pads_held_;
+  }
+  const PadTexts none;
+  if (held == none && pads_written_.empty())
+    return;
+  cvc::state &root = cvc::state::instance(app);
+  const auto write_at = [&](const std::string &scope, bool takes) {
+    const PadTexts &want = takes ? held : none;
+    const auto had = pads_written_.find(scope);
+    const PadTexts last = had == pads_written_.end() ? none : had->second;
+    if (want == last)
+      return;
+    if (!scope.empty() && !root.findDescendant(scope)) { // its subtree was deleted: not made again
+      pads_written_.erase(scope);
+      return;
+    }
+    for (std::size_t slot = 0; slot < want.size(); ++slot) {
+      if (want[slot] == last[slot])
+        continue;
+      const std::string text = want[slot].empty() ? "{}" : want[slot];
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.pads." + std::to_string(slot)),
+                         text);
+      if (slot == 0)
+        write<std::string>(app, resolve_bind(scope, "ariadne.input.pad"), text);
+    }
+    if (want == none)
+      pads_written_.erase(scope);
+    else
+      pads_written_[scope] = want;
+  };
+  // The scopes that stop taking them first, so no two hold a reading at once: one no longer
+  // ticking (its on_tick: went) stops too.
+  std::vector<std::string> stopped;
+  for (const auto &[scope, texts] : pads_written_)
+    if (!move_holds(scope) && // SH17f held while frozen for a move, as its keys are
+        ((scope != prefix && mount_ticks_.count(scope) == 0) || !takes_pads_now(scope)))
+      stopped.push_back(scope);
+  for (const std::string &scope : stopped)
+    write_at(scope, false);
+  if (takes_pads_now(prefix))
+    write_at(prefix, true);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (takes_pads_now(sub_prefix) && !move_holds(sub_prefix))
+      write_at(sub_prefix, true);
+}
+
 void Runtime::Impl::write_frame_clock() {
+  write_pads();
   // The keys held, for every document whether it ticks or not: a frame's write when they changed.
   std::string keys;
   {
@@ -18370,7 +19717,8 @@ void Runtime::Impl::write_frame_clock() {
     ++frame_index_;
   }
   cvc::state &root = cvc::state::instance(app);
-  const auto write_at = [&](const std::string &scope, bool clock) {
+  // `keys_text`: the list this scope gets, null for none this frame.
+  const auto write_at = [&](const std::string &scope, bool clock, const std::string *keys_text) {
     if (!scope.empty() && !root.findDescendant(scope))
       return; // its subtree was deleted: the clock does not make it again
     if (clock && ticks) {
@@ -18379,13 +19727,24 @@ void Runtime::Impl::write_frame_clock() {
       write<double>(app, resolve_bind(scope, "ariadne.frame.time"), now - frame_started_);
       write<double>(app, resolve_bind(scope, "ariadne.frame.dt"), dt);
     }
-    if (keys_moved)
-      write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), keys_held_text_);
+    if (keys_text)
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), *keys_text);
   };
-  write_at(prefix, tick_resident_.pid >= 0);
-  for (const auto &[sub_prefix, t] : mount_ticks_)
-    if (!move_holds(sub_prefix)) // SH17f held while frozen for a move
-      write_at(sub_prefix, t.resident.pid >= 0);
+  write_at(prefix, tick_resident_.pid >= 0, keys_moved ? &keys_held_text_ : nullptr);
+  // ARIADNE_SHELL_SH20.md F7 a mount's: the keys held while it takes keys now, else [] (written
+  // once as it stops); each when it differs from what it last got, which starts as [], so a mount
+  // that never takes keys is never written.
+  const std::string none = "[]";
+  for (const auto &[sub_prefix, t] : mount_ticks_) {
+    if (move_holds(sub_prefix)) // SH17f held while frozen for a move
+      continue;
+    const std::string &want = takes_keys_now(sub_prefix) ? keys_held_text_ : none;
+    const auto had = mount_keys_text_.find(sub_prefix);
+    const bool differs = had == mount_keys_text_.end() ? want != none : had->second != want;
+    if (differs)
+      mount_keys_text_[sub_prefix] = want;
+    write_at(sub_prefix, t.resident.pid >= 0, differs ? &want : nullptr);
+  }
 }
 
 void Runtime::Impl::post_tick() {
@@ -18557,7 +19916,7 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
       bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
@@ -18582,8 +19941,8 @@ void Runtime::set_scene_capable(bool on) { m_->scene_capable = m_->mount_scenes 
 void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
 bool Runtime::mount_scenes() const { return m_->mount_scenes; }
 bool Runtime::main_window_shows_scene() {
-  if (!m_->front_scene().empty())
-    return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
+  if (!m_->front_shown().empty())
+    return false; // ARIADNE_SHELL.md 4.4 an application's scene (or canvas) is in front
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
 void Runtime::set_system_appearance(const std::string &mode) {
@@ -18614,6 +19973,13 @@ UiLook Runtime::ui_look() const {
 }
 std::string Runtime::front_scope() const { return m_->front_scope(); }
 std::string Runtime::front_scene() const { return m_->front_scene(); }
+std::string Runtime::focus() const { return m_->focused_app_; }
+bool Runtime::focus_on_main() const { return m_->focus_on_ == Impl::FocusOn::Main; }
+bool Runtime::has_focus(const std::string &scope) const {
+  return m_->focused_app_.empty() ? m_->focus_app_of(scope).empty()
+                                  : path_under(scope, m_->focused_app_);
+}
+bool Runtime::main_view_has_keys() const { return m_->main_keys_.load(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 
@@ -18859,7 +20225,7 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
@@ -18869,6 +20235,17 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // prefix, and every key is its own.
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  std::vector<std::string> warnings;
+  // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'
+  // sends are: a sandboxed document's '/' copy is left out. A program that sends on the channel
+  // later, a sandboxed module through a grant included, gets what is kept (declare_flow).
+  const se::channel_policy *checks = &m_->channel_policy_;
+  se::channel_policy boxed;
+  if (const ScopePrincipal who = scope_principal(m_->app, m_->prefix); !who.local()) {
+    boxed = m_->channel_policy_;
+    boxed.sandbox = who.principal;
+    checks = &boxed;
+  }
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -18876,11 +20253,37 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
     p.bytes = f.capacity != 0 && f.capacity_bytes;
     if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
       p.full = *full;
-    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+    std::string key = se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name);
+    // IO-1b: tee:, each copy by its key. A copy is checked as a program's send to it is, with
+    // the declaration enforced whatever the lint: one that fails is left out, named.
+    for (const std::string &t : f.tee) {
+      std::string why;
+      std::string to;
+      if (t.find('#') != std::string::npos) {
+        why = "a runtime channel takes no copies";
+      } else {
+        why = se::copy_target_refusal(*checks, t);
+        if (why.empty())
+          to = se::resolve_channel_key(m_->prefix, t);
+        if (why.empty() && to == key)
+          why = "it is the channel itself";
+        if (why.empty() && std::find(p.copies.begin(), p.copies.end(), to) != p.copies.end())
+          why = "it is named already";
+        if (why.empty() && p.copies.size() >= se::kMaxChannelCopies)
+          why = "a channel copies to at most " + std::to_string(se::kMaxChannelCopies);
+      }
+      if (why.empty())
+        p.copies.push_back(std::move(to));
+      else
+        warnings.push_back("ari: channels: '" + f.name + "' tee: the copy to '" + t +
+                           "' is left out: " + why);
+    }
+    out.emplace_back(std::move(key), std::move(p));
   }
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  return warnings;
 }
 
 void Runtime::post_input(const InputEvent &ev) {
@@ -18888,17 +20291,24 @@ void Runtime::post_input(const InputEvent &ev) {
   // deliver it. The pump in drain() steps the resident; feed input BEFORE drain() for same-frame
   // delivery (see the header contract). Host thread, outside a pump (S1.10).
   assert_outside_pump(m_->app, m_->group_.get());
+  // ARIADNE_SHELL_SH20.md F2, F3 the user's input in the order it was posted: a serial for each
+  // key-down and press, the host's UI's or not.
+  const bool counted =
+      ev.kind == InputEvent::Kind::KeyDown || ev.kind == InputEvent::Kind::MouseButtonDown;
+  const std::uint64_t serial = counted ? ++m_->input_serial_ : 0;
   // ARIADNE_SHELL.md 4.4 (SH6) Escape held, and a press on the main view, whoever takes them.
-  m_->note_main_view_input(ev);
+  m_->note_main_view_input(ev, serial);
   // ARIADNE_SHELL.md 4.6 a mounted application that holds delegate.keys or delegate.pointer may
   // take it: the next drain routes it (route_mount_input), after the document's bindings.
   if (m_->mount_input_wanted_.load()) {
     std::lock_guard<std::mutex> lock(m_->mount_input_mutex_);
     if (m_->mount_input_.size() < 1024) // a host that feeds input and never drains
-      m_->mount_input_.push_back(ev);
+      m_->mount_input_.push_back({ev, serial});
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -18915,20 +20325,70 @@ void Runtime::post_input(const InputEvent &ev) {
 
 void Runtime::post_focus_lost() {
   // ARIADNE_CANVAS.md 13.6: a key let go in another window sends no release here.
-  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
-  if (!m_->keys_held_.empty()) {
-    m_->keys_held_.clear();
-    m_->keys_held_changed_ = true;
+  // ARIADNE_SHELL_SH20.md F6: so each is let go as if released: the document's on_key: and the
+  // application its press went to see it (routing passes it on through keys_down_), then the keys
+  // the document never saw (the host's UI took their presses), to their applications alone.
+  std::vector<std::string> held;
+  {
+    std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+    held = m_->keys_held_;
   }
+  std::set<std::string> seen;
+  for (const std::string &k : held) {
+    InputEvent up;
+    up.kind = InputEvent::Kind::KeyUp;
+    up.key = k;
+    seen.insert(canonical_key(k));
+    post_input(up);
+  }
+  std::vector<std::string> theirs;
+  for (const auto &[key, target] : m_->keys_down_)
+    if (!seen.count(key))
+      theirs.push_back(key);
+  for (const std::string &k : theirs) {
+    InputEvent up;
+    up.kind = InputEvent::Kind::KeyUp;
+    up.key = k;
+    up.ui = true;
+    post_input(up);
+  }
+  {
+    std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+    if (!m_->keys_held_.empty()) {
+      m_->keys_held_.clear();
+      m_->keys_held_changed_ = true;
+    }
+    m_->pads_held_ = {}; // CV10 5.4: a gamepad drives nothing behind another window
+  }
+  m_->escape_down_ = false; // a hold of Escape ends
+  m_->escape_since_ = -1.0;
+  // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
+  // application's the button went down over. A browser page hears nothing of a button let go over
+  // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
 void Runtime::post_pad_press(const std::string &input) {
-  if (input.empty() || !m_->have_key_bindings_.load())
+  if (input.empty())
+    return;
+  if (m_->window_focused_)
+    ++m_->input_serial_; // SH20 F2 (c) the user's input, as a key-down and a press are
+  if (!m_->have_key_bindings_.load())
     return;
   std::lock_guard<std::mutex> lock(m_->pressed_mutex_);
   m_->pressed_pads_.push_back(input);
+}
+
+void Runtime::post_pad(int slot, const std::map<std::string, double> &inputs) {
+  if (slot < 0 || slot >= kPadSlots)
+    return;
+  std::string text = json_readings(inputs);
+  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+  m_->pads_held_[static_cast<std::size_t>(slot)] = std::move(text);
 }
 
 void Runtime::forget_layout() { m_->forget_layout_pending = true; }
@@ -19253,6 +20713,8 @@ void Runtime::drain_begin() {
   m.run_key_bindings();
   // ARIADNE_SHELL.md 4.6 then the applications': (app-focus) and (app-signal) since, and the input
   // a mounted application holds the token for, each queued as an action in its mount.
+  const std::string focus_was = m.focused_app_;
+  const Impl::FocusOn focus_on_was = m.focus_on_;
   m.take_app_requests();
   m.route_mount_input();
   m.pump_open_requests(); // ARIADNE_SHELL.md 4.12 (SH14) what request.open's verbs asked since
@@ -19296,6 +20758,10 @@ void Runtime::drain_begin() {
   // §7.1 resident on:tick: submit the resident once (idempotent), then post it this frame's tick,
   // after the frame's clock and the keys held (ARIADNE_CANVAS.md 13.6).
   m.ensure_tick_resident();
+  // ARIADNE_SHELL_SH20.md F8 the focus as this drain's verbs and commands moved it (a quit, an
+  // app-focus), before the keys held are written for it; else the frame's end writes it.
+  if (m.focused_app_ != focus_was || m.focus_on_ != focus_on_was)
+    m.write_focus_leaves();
   m.write_frame_clock();
   m.post_tick();
   // §4.6 input residents (on_key/on_pointer): ensure they exist (idempotent; post_input also does,

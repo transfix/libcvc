@@ -12,6 +12,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/frame_rate.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
@@ -257,6 +258,11 @@ MainWindow every_field() {
   mw.gradient_colors = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.1f, 0.2f, 0.3f}};
   mw.gradient_at = {0.0f, -1.0f, 0.9f};
   mw.gradient_angle = 135.0f;
+  mw.canvas_bind = "desk.icons";
+  mw.canvas_has_view = true;
+  mw.canvas_view = CanvasView{0.0, -20.0, 1920.0, 1080.5};
+  mw.canvas_fit = CanvasFit::Cover;
+  mw.canvas_y_up = true;
   mw.override = MainWindowOverride::Never;
   return mw;
 }
@@ -290,6 +296,10 @@ TEST(MainWindowLeaves, EveryFieldRoundTripsThroughTheStateTree) {
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.2"), "0.9");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.1"), "")
       << "a colour with no place has no at leaf";
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.bind"), "desk.icons");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.view"), "0,-20,1920,1080.5");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.fit"), "cover");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.y_up"), "1");
 
   cvc::app b;
   for (const auto &[leaf, text] : main_window_leaves(mw)) {
@@ -334,6 +344,33 @@ TEST(MainWindowLeaves, ABadLeafWarnsAndKeepsTheDefault) {
   MainWindowShow s;
   ASSERT_TRUE(parse_main_window_show("colour", s));
   EXPECT_EQ(s, MainWindowShow::Color);
+  ASSERT_TRUE(parse_main_window_show("Canvas", s));
+  EXPECT_EQ(s, MainWindowShow::Canvas);
+}
+
+// ARIADNE_CANVAS.md 5.1 show: canvas's leaves: a bind is a key (never an expression), a view four
+// numbers with a width and a height above 0, a fit contain, cover or fill.
+TEST(MainWindowLeaves, ACanvasLeafThatDoesNotParseWarns) {
+  std::vector<std::string> warns;
+  const MainWindow mw = from({{"show", "canvas"},
+                              {"canvas.bind", "(state-get \"elsewhere\")"},
+                              {"canvas.view", "0,0,0,100"},
+                              {"canvas.fit", "squash"},
+                              {"canvas.y_up", "upward"}},
+                             &warns);
+  EXPECT_EQ(mw.show, MainWindowShow::Canvas);
+  EXPECT_EQ(mw.canvas_bind, "");
+  EXPECT_FALSE(mw.canvas_has_view);
+  EXPECT_EQ(mw.canvas_fit, CanvasFit::Contain);
+  EXPECT_FALSE(mw.canvas_y_up);
+  ASSERT_EQ(warns.size(), 4u);
+  EXPECT_NE(warns[0].find("canvas.bind"), std::string::npos) << warns[0];
+  const MainWindow ok = from(
+      {{"canvas.bind", "/desk.icons"}, {"canvas.view", "[10 20 30 40]"}, {"canvas.fit", "fill"}});
+  EXPECT_EQ(ok.canvas_bind, "/desk.icons");
+  ASSERT_TRUE(ok.canvas_has_view);
+  EXPECT_EQ(ok.canvas_view.w, 30.0);
+  EXPECT_EQ(ok.canvas_fit, CanvasFit::Fill);
 }
 
 // What a user pastes into the Settings page's field, as the picture cache and a player read it
@@ -578,6 +615,276 @@ TEST(MainWindowRuntime, EachKindIsHandedToTheBackend) {
   rt.render();
   ASSERT_EQ(be.drawn.size(), 1u);
   EXPECT_EQ(be.drawn[0].look.show, MainWindowShow::Scene) << "a host with a scene shows it";
+  fs::remove_all(dir);
+}
+
+namespace {
+
+// ARIADNE_CANVAS.md 5.1: a main window 800 x 600 of the document's px, the pointer in the same
+// units, and what each frame's draw_main_window got of the canvas (its spec lives for the call).
+struct MainCanvasBackend : RecordingBackend {
+  int canvases = 0;      // draw_main_window calls with a canvas, this frame
+  std::size_t prims = 0; // its primitives
+  float w = 0.0f, h = 0.0f;
+  std::vector<std::pair<std::string, TooltipOptions>> tips; // the styled ones it was asked for
+  std::array<float, 4> main_window_area() const override { return {800.0f, 600.0f, 1.0f, 1.0f}; }
+  void set_tooltip_styled(const char *t, const TooltipOptions &o) override {
+    tips.emplace_back(t ? t : "", o);
+  }
+  void begin_frame() override {
+    RecordingBackend::begin_frame();
+    canvases = 0;
+  }
+  void draw_main_window(const MainWindowDraw &mw) override {
+    RecordingBackend::draw_main_window(mw);
+    if (mw.canvas) {
+      ++canvases;
+      prims = mw.canvas->prims ? mw.canvas->prims->size() : 0;
+      w = mw.canvas->w;
+      h = mw.canvas->h;
+    }
+  }
+};
+
+// Its view [0, 0, 400, 300] filled into 800 x 600: two px a unit. home is a square at 10..110,
+// docs a circle about (300, 200).
+const char *const kCanvasDoc = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+main_window:
+  bind: desk.mw
+  show: canvas
+  color: "#102030"
+  canvas:
+    bind: desk.icons
+    view: [0, 0, 400, 300]
+    fit: fill
+    pick: desk.picked
+    on_click: |
+      (state-set "desk.clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  desk:
+    icons:
+      shapes:
+        home: { kind: rect, x: 10, y: 10, w: 100, h: 100, fill: "#ff0000" }
+        docs: { kind: circle, cx: 300, cy: 200, r: 50, fill: "#00ff00" }
+root:
+  - window: Notes
+    children:
+      - text: hello
+)";
+
+InputEvent press(InputEvent::Kind kind, float x, float y, bool ui) {
+  InputEvent e;
+  e.kind = kind;
+  e.x = x;
+  e.y = y;
+  e.button = 1;
+  e.clicks = 1;
+  e.ui = ui;
+  return e;
+}
+
+// A click at window px (x, y): over a window (`ui`, the host's UI took it) or over no window.
+void click_at(Runtime &rt, float x, float y, bool ui) {
+  rt.post_input(press(InputEvent::Kind::MouseMove, x, y, ui));
+  rt.post_input(press(InputEvent::Kind::MouseButtonDown, x, y, ui));
+  rt.post_input(press(InputEvent::Kind::MouseButtonUp, x, y, ui));
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.1: show: canvas hands the backend the list as a canvas, across the main
+// window; a press over no window runs the block's on_click: with the shape under it and writes its
+// pick:, and a press a window took does not.
+TEST(MainWindowCanvas, TheBackendDrawsItAndAPressOverNoWindowNamesTheShape) {
+  const TempPath dir("ariadne_main_window_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+
+  rt.render();
+  ASSERT_EQ(be.drawn.size(), 1u);
+  EXPECT_EQ(be.drawn[0].look.show, MainWindowShow::Canvas);
+  EXPECT_EQ(be.drawn[0].look.canvas_bind, "desk.icons") << "the block's literal leaf";
+  EXPECT_EQ(be.canvases, 1);
+  EXPECT_EQ(be.prims, 2u) << "a rect and a circle";
+  EXPECT_FLOAT_EQ(be.w, 800.0f) << "across the main window";
+  EXPECT_FLOAT_EQ(be.h, 600.0f);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.status"), "ready");
+
+  const auto clicked = [&] { return peek(app, "ui.desk.desk.clicked"); };
+  click_at(rt, 120.0f, 100.0f, false); // (60, 50): home
+  ASSERT_TRUE(pump_until(rt, [&] { return !clicked().empty(); })) << "no click ran";
+  EXPECT_EQ(clicked(), "+home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "60") << "in canvas units";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.y"), "50");
+
+  click_at(rt, 600.0f, 400.0f, true); // docs, but a window took it
+  for (int i = 0; i < 3; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(clicked(), "+home") << "a press over a window is not the canvas's";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+
+  click_at(rt, 600.0f, 400.0f, false); // (300, 200): docs
+  ASSERT_TRUE(pump_until(rt, [&] { return clicked() != "+home"; }));
+  EXPECT_EQ(clicked(), "+docs");
+  click_at(rt, 790.0f, 10.0f, false); // (395, 5): no shape
+  ASSERT_TRUE(pump_until(rt, [&] { return clicked() != "+docs"; }));
+  EXPECT_EQ(clicked(), "+");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "395");
+
+  // The subtree's leaves win over the block's: another list, and the colour without one.
+  put(app, "ui.desk.desk.other.shapes.only.kind", "rect");
+  put(app, "ui.desk.desk.other.shapes.only.w", "5");
+  put(app, "ui.desk.desk.other.shapes.only.h", "5");
+  put(app, "ui.desk.desk.mw.canvas.bind", "desk.other");
+  rt.render();
+  EXPECT_EQ(be.canvases, 1);
+  EXPECT_EQ(be.prims, 1u);
+  fs::remove_all(dir);
+}
+
+// Its tooltip: takes a canvas's options too (§10.2): a document with them is valid, and they reach
+// the backend with the text for the shape under the pointer.
+TEST(MainWindowCanvas, ItsTooltipTakesTheOptions) {
+  std::string text = kCanvasDoc;
+  const std::string at = "    pick: desk.picked\n";
+  ASSERT_NE(text.find(at), std::string::npos);
+  text.insert(text.find(at), "    tooltip: { text: \"about {shape}\", max_width: 200 }\n");
+  const TempPath dir("ariadne_main_window_canvas_tip");
+  const fs::path doc = write_doc(dir, "desk.ari", text);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  rt.render();
+  EXPECT_TRUE(be.tips.empty()) << "the pointer is nowhere yet";
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, false)); // home
+  ASSERT_TRUE(pump_until(rt, [&] { return !be.tips.empty(); }));
+  EXPECT_EQ(be.tips.back().first, "about home");
+  EXPECT_FLOAT_EQ(be.tips.back().second.max_width.value, 200.0f);
+  fs::remove_all(dir);
+}
+
+// The pointer's state over no window is each runtime's own: two apps on two threads click their
+// own canvases, in both orders, and each sees only its own shapes and handler.
+TEST(MainWindowCanvas, TwoAppsEachClickTheirOwnOnTheirOwnThread) {
+  const std::string mine = kCanvasDoc;
+  std::string other = mine;
+  for (const auto &[from, to] :
+       {std::pair<std::string, std::string>{"\"+\"", "\"-\""}, {"home:", "house:"}}) {
+    const std::size_t at = other.find(from);
+    ASSERT_NE(at, std::string::npos) << from;
+    other.replace(at, from.size(), to);
+  }
+  // One app's run: ten clicks over no window, by turns on its square and its circle, and what its
+  // on_click: wrote for each.
+  const auto run = [](const std::string &text, const std::string &tag) {
+    const TempPath dir("ariadne_main_window_canvas_" + tag);
+    const fs::path doc = write_doc(dir, "desk.ari", text);
+    cvc::app app;
+    AppRuntime art(app, "ui.desk");
+    MainCanvasBackend be;
+    art.set_backend(be);
+    art.load(doc.string());
+    Runtime &rt = art.runtime();
+    rt.render();
+    std::string seen;
+    for (int i = 0; i < 10; ++i) {
+      put(app, "ui.desk.desk.clicked", "");
+      if (i % 2 == 0)
+        click_at(rt, 120.0f, 100.0f, false);
+      else
+        click_at(rt, 600.0f, 400.0f, false);
+      pump_until(rt, [&] { return !peek(app, "ui.desk.desk.clicked").empty(); });
+      seen += peek(app, "ui.desk.desk.clicked") + " ";
+    }
+    fs::remove_all(dir);
+    return seen;
+  };
+  const std::string want_a = "+home +docs +home +docs +home +docs +home +docs +home +docs ";
+  const std::string want_b = "-house -docs -house -docs -house -docs -house -docs -house -docs ";
+  for (int order = 0; order < 2; ++order) { // both orders
+    const std::string &first = order == 0 ? mine : other;
+    const std::string &second = order == 0 ? other : mine;
+    std::string got1, got2;
+    std::thread t1([&] { got1 = run(first, "a" + std::to_string(order)); });
+    std::thread t2([&] { got2 = run(second, "b" + std::to_string(order)); });
+    t1.join();
+    t2.join();
+    EXPECT_EQ(got1, order == 0 ? want_a : want_b) << "order " << order;
+    EXPECT_EQ(got2, order == 0 ? want_b : want_a) << "order " << order;
+  }
+}
+
+// ARIADNE_CANVAS.md 5.1: every host that has colour draws a canvas, a terminal too; a mono terminal
+// draws none of it and says so.
+TEST(MainWindowCanvas, ATerminalGetsItAndAMonoTerminalShowsNone) {
+  const TempPath dir("ariadne_main_window_canvas_term");
+  const fs::path doc = write_doc(dir, "desk.ari", kCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  be.terminal = true;
+  art.set_backend(be);
+  art.load(doc.string());
+  Runtime &rt = art.runtime();
+  rt.render();
+  ASSERT_EQ(be.drawn.size(), 1u);
+  EXPECT_EQ(be.canvases, 1) << "a colour terminal draws it (as a picture, its texts as cells)";
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  be.mono = true;
+  rt.render();
+  EXPECT_TRUE(be.drawn.empty());
+  EXPECT_EQ(be.canvases, 0);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "none");
+  fs::remove_all(dir);
+}
+
+// §8.4 its on_hover_end: runs once the pointer leaves it, onto a window, as a widget's: not while
+// the pointer is over it, and once.
+TEST(MainWindowCanvas, ItsHoverEndRunsWhenThePointerLeaves) {
+  std::string text = kCanvasDoc;
+  const std::string at = "    pick: desk.picked\n";
+  ASSERT_NE(text.find(at), std::string::npos);
+  text.insert(text.find(at), "    on_hover_end: |\n"
+                             "      (state-set \"desk.left\" (str-concat (if (is-null (state-get "
+                             "\"desk.left\")) \"\" (state-get \"desk.left\")) \"x\"))\n");
+  const TempPath dir("ariadne_main_window_canvas_hover_end");
+  const fs::path doc = write_doc(dir, "desk.ari", text);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, false)); // home
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "") << "the pointer is still over it";
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, true)); // onto a window
+  EXPECT_TRUE(pump_until(rt, [&] { return peek(app, "ui.desk.desk.left") == "x"; }))
+      << "its on_hover_end: ran: " << peek(app, "ui.desk.desk.left");
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "x") << "once";
   fs::remove_all(dir);
 }
 
@@ -1163,6 +1470,10 @@ TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
       {"(dict \"show\" \"image\" \"image.src\" \"state://scene/frame\")", "a state:// URI"},
       {"(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:7/far.png\")", "127.0.0.1:7"},
       {"(dict \"color\" (list 1 2))", "not a string, a number or a boolean"},
+      // ARIADNE_CANVAS.md 5.2 a canvas is the application's own state, which a look outlives.
+      {"(dict \"show\" \"canvas\")", "show is canvas"},
+      {"(dict \"show\" \"color\" \"canvas.bind\" \"apps.racer.icons\")", "names canvas.bind"},
+      {"(dict \"canvas.view\" \"0,0,10,10\")", "names canvas.view"},
   };
   // A file outside its directory, when it runs sandboxed (SH12).
   if (principal != "local")
@@ -1181,6 +1492,7 @@ TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
   EXPECT_EQ(look_leaf(s, "show"), "");
   EXPECT_EQ(look_leaf(s, "image.src"), "");
   EXPECT_EQ(look_leaf(s, "override"), "");
+  EXPECT_EQ(look_leaf(s, "canvas.bind"), "");
   const std::string once = warned_in_racer(s);
   EXPECT_EQ(set_look(s, cases.front().look), "refused");
   s.rt().render();
@@ -1510,6 +1822,493 @@ TEST(MainWindowTerminal, TvisionDrawsTheMainWindowAsItsDesktop) {
   fs::remove_all(dir);
 }
 
+namespace {
+
+// ARIADNE_CANVAS.md 5.1 a desk in a terminal of 80 x 24 cells, 640 x 384 of a canvas's px (8 x 16
+// a cell), one unit a px: home a square over columns 2..11 and rows 2..5, docs a circle about
+// column 20, row 4, a name in row 10, and a window well right of them.
+const char *const kTermCanvasDoc = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+main_window:
+  bind: desk.mw
+  show: canvas
+  color: "#102030"
+  canvas:
+    bind: desk.icons
+    pick: desk.picked
+    on_click: |
+      (state-set "desk.clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  desk:
+    icons:
+      shapes:
+        home: { kind: rect, x: 16, y: 32, w: 80, h: 64, fill: "#ff0000" }
+        docs: { kind: circle, cx: 160, cy: 64, r: 32, fill: "#00ff00" }
+        name: { kind: text, x: 16, y: 160, text: Desk }
+windows:
+  - window: Notes
+    pos: [400, 160]
+    size: [200, 96]
+    children:
+      - text: notes body
+)";
+
+// The runs of cells in `ansi` (render_to_string's, which names a colour where it changes) whose
+// either colour is RGB `rgb` ("255;0;0").
+int runs_coloured(const std::string &ansi, const std::string &rgb) {
+  int n = 0;
+  for (std::size_t at = ansi.find(";2;" + rgb + "m"); at != std::string::npos;
+       at = ansi.find(";2;" + rgb + "m", at + 1))
+    ++n;
+  for (std::size_t at = ansi.find(";2;" + rgb + ";"); at != std::string::npos;
+       at = ansi.find(";2;" + rgb + ";", at + 1))
+    ++n;
+  return n;
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.1 FTXUI draws a canvas as its backdrop, rasterized over the colour across
+// the screen's cells with its texts as cells, behind the windows; a click over no window runs the
+// block's on_click: with the shape under the cell's middle, and a click in a window does not.
+TEST(MainWindowTerminal, FtxuiDrawsTheCanvasBehindTheWindowsAndAClickNamesTheShape) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kTermCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const std::string text = be.render_to_string(rt, 80, 24);
+  const std::string ansi = be.render_to_string(rt, 80, 24, /*ansi=*/true);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  EXPECT_NE(text.find("Desk"), std::string::npos) << "its text, as cells:\n" << text;
+  EXPECT_NE(text.find("notes body"), std::string::npos) << "the window over it";
+  EXPECT_GE(runs_coloured(ansi, "16;32;48"), 24) << "the colour under it, on every row";
+  EXPECT_GE(runs_coloured(ansi, "255;0;0"), 4) << "home's square, on each of its rows";
+  EXPECT_GE(runs_coloured(ansi, "0;255;0"), 4) << "docs' circle, on each of its rows";
+  const std::array<float, 4> area = be.main_window_area();
+  EXPECT_FLOAT_EQ(area[0], 640.0f) << "80 columns of 8 px";
+  EXPECT_FLOAT_EQ(area[1], 384.0f) << "24 rows of 16 px";
+
+  const auto clicked = [&] { return peek(app, "ui.desk.desk.clicked"); };
+  const auto click = [&](int x, int y) {
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y, 1));
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y, 1));
+  };
+  click(6, 3); // (52, 56): home
+  ASSERT_TRUE(term_until(be, rt, 80, 24, [&] { return !clicked().empty(); })) << "no click ran";
+  EXPECT_EQ(clicked(), "+home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "52") << "the cell's middle, in canvas units";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.y"), "56");
+  click(20, 4); // (164, 72): docs
+  ASSERT_TRUE(term_until(be, rt, 80, 24, [&] { return clicked() != "+home"; }));
+  EXPECT_EQ(clicked(), "+docs");
+
+  int wx = 0, wy = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  put(app, "ui.desk.desk.clicked", "");
+  click(wx + 1, wy); // in the window: its own
+  for (int i = 0; i < 5; ++i) {
+    be.render_to_string(rt, 80, 24);
+    rt.drain();
+  }
+  EXPECT_EQ(clicked(), "") << "a click in a window is not the canvas's";
+  fs::remove_all(dir);
+}
+
+namespace {
+
+FtxuiBackend::Options palette_options(FtxuiBackend::Options::Palette palette) {
+  FtxuiBackend::Options o;
+  o.palette = palette;
+  return o;
+}
+
+// A half-block (▀ or ▄) anywhere in `screen`: a picture's cells.
+bool has_half_blocks(const std::string &screen) {
+  return screen.find("\xE2\x96\x80") != std::string::npos ||
+         screen.find("\xE2\x96\x84") != std::string::npos;
+}
+
+} // namespace
+
+// §5.12, §5.31 a terminal with no colour draws nothing behind the windows: under NO_COLOR, with
+// graphics on auto, as under --graphics mono. The canvas draws neither its half-blocks (with no
+// colour, a block in every cell) nor its texts, and takes no press; a canvas widget in a window
+// keeps its text form there, as it does.
+TEST(MainWindowTerminal, WithoutColourTheCanvasDrawsNothingAsAWidgetsKeepsItsTextForm) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_mono");
+  std::string text_doc = kTermCanvasDoc; // its window larger, for a canvas widget's lines
+  const std::string window = "    pos: [400, 160]\n    size: [200, 96]\n";
+  ASSERT_NE(text_doc.find(window), std::string::npos);
+  text_doc.replace(text_doc.find(window), window.size(),
+                   "    pos: [240, 96]\n    size: [320, 240]\n");
+  text_doc += "      - canvas: Plan\n        bind: desk.icons\n        size: [80, 64]\n";
+  const fs::path doc = write_doc(dir, "desk.ari", text_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Mono)); // graphics: auto
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const std::string text = be.render_to_string(rt, 80, 24);
+  EXPECT_FALSE(has_half_blocks(text)) << "no picture behind the windows:\n" << text;
+  std::vector<std::string> rows;
+  for (std::size_t at = 0, nl; at < text.size(); at = nl + 1) {
+    nl = text.find('\n', at);
+    if (nl == std::string::npos)
+      nl = text.size();
+    rows.push_back(text.substr(at, nl - at));
+  }
+  ASSERT_GT(rows.size(), 10u) << text;
+  EXPECT_EQ(rows[10].substr(0, 12).find_first_not_of(' '), std::string::npos)
+      << "nor its texts (Desk, at row 10 from column 2):\n"
+      << text;
+  EXPECT_NE(text.find("notes body"), std::string::npos) << "the window, as ever:\n" << text;
+  EXPECT_NE(text.find("canvas 80x64, 3 shapes"), std::string::npos) << "the widget's text form:\n"
+                                                                    << text;
+  const std::array<float, 4> area = be.main_window_area();
+  EXPECT_FLOAT_EQ(area[0], 0.0f) << "nothing drawn, nothing to point at";
+
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, 6, 3, 1)); // home's cells
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, 6, 3, 1));
+  for (int i = 0; i < 5; ++i) {
+    be.render_to_string(rt, 80, 24);
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.clicked"), "") << "no canvas under the press";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "");
+  fs::remove_all(dir);
+}
+
+// So does a colour, as a window's background does (§5.12): not a character for its brightness in
+// every cell.
+TEST(MainWindowTerminal, WithoutColourTheColourDrawsNothing) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_mono_colour");
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  show: color\n  color: \"#808080\"\n"
+                                 "windows:\n  - window: Win\n    children:\n      - text: hi\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Mono));
+  art.set_backend(be);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  be.render_to_string(art.runtime(), 40, 10);
+  const std::string text = be.render_to_string(art.runtime(), 40, 10);
+  const std::size_t last = text.rfind('\n', text.size() - 2);
+  const std::string bottom = text.substr(last == std::string::npos ? 0 : last + 1);
+  EXPECT_EQ(bottom.find_first_not_of(" \n"), std::string::npos)
+      << "the bottom row, under no window, is empty:\n"
+      << text;
+  EXPECT_NE(text.find("hi"), std::string::npos) << text;
+  fs::remove_all(dir);
+}
+
+// tvision draws a canvas as its desktop: the hosted backend's background body (window ""), the
+// windows apart from it.
+TEST(MainWindowTerminal, TvisionDrawsTheCanvasAsItsDesktop) {
+  if (!TvisionBackend::available())
+    GTEST_SKIP() << "libcvc built without tvision";
+  const TempPath dir("ariadne_main_window_tvision_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kTermCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
+  TvisionBackend tv(o);
+  art.set_backend(tv);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  tv.render_to_string(art.runtime(), 80, 24); // the walk that collects the bodies
+  const TermRows rows = tv.render_window("", 80, 24);
+  int floor = 0, red = 0, green = 0;
+  std::string chars;
+  for (const auto &row : rows) {
+    for (const TermCell &c : row) {
+      const std::string both = c.fg + "|" + c.bg;
+      floor += both.find(";2;16;32;48") != std::string::npos ? 1 : 0;
+      red += both.find(";2;255;0;0") != std::string::npos ? 1 : 0;
+      green += both.find(";2;0;255;0") != std::string::npos ? 1 : 0;
+      chars += c.ch;
+    }
+    chars += "\n";
+  }
+  EXPECT_GT(floor, 500) << "the colour under it, in the desktop's cells";
+  EXPECT_GE(red, 30) << "home's square";
+  EXPECT_GE(green, 10) << "docs' circle";
+  EXPECT_NE(chars.find("Desk"), std::string::npos) << "its text, as cells:\n" << chars;
+  EXPECT_EQ(chars.find("notes body"), std::string::npos) << "the window is tvision's own";
+  fs::remove_all(dir);
+}
+
+namespace {
+
+// ARIADNE_CANVAS.md 5.2 an application whose main_window: shows a canvas: home a square over
+// columns 50..69 and rows 15..20 of an 80 x 24 terminal (one unit a px, 8 x 16 a cell), well away
+// from what the shell and it draw at the top left.
+const char *const kDeskApp = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+requires:
+  - {name: request.main_view, optional: true}
+main_window:
+  show: canvas
+  color: "#203040"
+  canvas:
+    bind: icons
+    pick: picked
+    on_click: |
+      (state-set "clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  icons:
+    shapes:
+      home: { kind: rect, x: 400, y: 240, w: 160, h: 96, fill: "#ff0000" }
+root:
+  - text: desk app
+)";
+
+// A shell in a terminal (FTXUI: no gl.scene) with the desk in its slot as `desk`, the slot
+// granting request.main_view unless `slot` says otherwise, drawn in `palette`. Its Settings window
+// is closed.
+struct TermShell {
+  fs::path dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  FtxuiBackend be;
+  explicit TermShell(const std::string &name, const std::string &app_doc,
+                     const std::string &slot = kGrantingSlot,
+                     FtxuiBackend::Options::Palette palette = FtxuiBackend::Options::Palette::Rgb24)
+      : dir(cvc_test::own_temp_path(name)), be(palette_options(palette)) {
+    fs::remove_all(dir);
+    const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
+    uri = write_doc(dir, "desk.ari", app_doc).generic_string();
+    art.set_backend(be);
+    art.load(shell.string());
+    put(app, "ui.shell.tree.Settings.open", "0");
+  }
+  ~TermShell() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  Runtime &rt() { return art.runtime(); }
+  std::string draw(bool ansi = false) {
+    be.render_to_string(rt(), 80, 24);
+    rt().drain();
+    return be.render_to_string(rt(), 80, 24, ansi);
+  }
+  template <class Pred> bool until(Pred pred) { return term_until(be, rt(), 80, 24, pred); }
+  bool open() {
+    put(app, "ui.shell.shell.apps.desk.uri", uri);
+    return until([&] { return peek(app, "ui.shell.shell.apps.desk.status") == "open"; });
+  }
+  std::string ask(const std::string &to = "main") {
+    const std::string how = run_in(rt(), "ui.shell.includes.desk",
+                                   "(state-set \"answer\" (app-request-view \"" + to + "\"))");
+    return how.empty() ? peek(app, "ui.shell.includes.desk.answer") : how;
+  }
+  std::string front() { return peek(app, "ui.shell.shell.front"); }
+  std::string clicked() { return peek(app, "ui.shell.includes.desk.clicked"); }
+  void click(int x, int y) {
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y, 1));
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y, 1));
+  }
+  std::string uri;
+};
+
+// The desk in front of `s` (granted under always), its square clicked over no window: what its
+// on_click: wrote, and the pick it named.
+std::string desk_in_front_and_clicked(TermShell &s) {
+  if (!s.open())
+    return "not open: " + peek(s.app, "ui.shell.shell.apps.desk.status");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  if (const std::string got = s.ask(); got != "granted")
+    return "asked: " + got;
+  if (!s.until([&] { return s.front() == "desk"; }))
+    return "not in front";
+  s.click(60, 18); // (484, 296): home
+  if (!s.until([&] { return !s.clicked().empty(); }))
+    return "no click ran";
+  return s.clicked() + " " + peek(s.app, "ui.shell.includes.desk.picked");
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.2 an application with a main canvas and request.main_view goes in front on
+// a host without gl.scene (FTXUI) and draws there, its colour for the shell's, and its click runs
+// its own on_click: in its scope; Escape held for a second puts it back in its window.
+TEST(MainWindowFrontCanvas, ItGoesInFrontInATerminalAndEscapeHeldPutsItBack) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas", kDeskApp);
+  EXPECT_EQ(desk_in_front_and_clicked(s), "+home home");
+  const std::string ansi = s.draw(/*ansi=*/true);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_GE(runs_coloured(ansi, "32;48;64"), 20) << "its colour, behind every row";
+  EXPECT_GE(runs_coloured(ansi, "255;0;0"), 6) << "its square";
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.apps.desk.view"), "main");
+
+  // Escape held for a second: back in its window, and the shell's own main window again.
+  InputEvent down;
+  down.kind = InputEvent::Kind::KeyDown;
+  down.key = "Escape";
+  InputEvent up = down;
+  up.kind = InputEvent::Kind::KeyUp;
+  const auto at = [&](double t) {
+    s.rt().set_frame_clock(t);
+    s.draw();
+  };
+  at(100.0);
+  s.rt().post_input(down);
+  at(100.1); // the hold counts from the first frame that sees it down
+  at(100.6);
+  EXPECT_EQ(s.front(), "desk") << "under a second";
+  at(101.15);
+  EXPECT_EQ(s.front(), "") << "held a second";
+  s.rt().post_input(up);
+  at(101.5);
+  s.rt().set_frame_clock(std::nullopt);
+  const std::string after = s.draw(/*ansi=*/true);
+  EXPECT_EQ(runs_coloured(after, "32;48;64"), 0) << "its canvas is gone";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
+  EXPECT_TRUE(s.until([&] { return peek(s.app, "ui.shell.shell.apps.desk.view") == "window"; }));
+}
+
+// Without request.main_view it is refused, as a scene's application is: nobody is asked and the
+// shell's main window stays.
+TEST(MainWindowFrontCanvas, WithoutTheTokenItIsRefused) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas_ungranted", kDeskApp, "");
+  ASSERT_TRUE(s.open());
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  EXPECT_EQ(s.ask(), "refused");
+  EXPECT_EQ(s.front(), "");
+  s.draw();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
+}
+
+// ARIADNE_SHELL_SH20.md for a canvas in front as for a scene: the shell's (app-view AS "main") is
+// the user's act and gives it the keyboard focus on the main view (F1); its own request, with no
+// input to anything since it opened, takes it too (F2 (c)), with no attention asked; and once
+// (app-focus "") has left the main view to no application, a press on its canvas over no window
+// gives it the focus back (F3, by front_shown).
+TEST(MainWindowFrontCanvas, TheFocusFollowsItInFrontAsItFollowsAScene) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const std::string focus = "ui.shell.ariadne.focus", focus_on = "ui.shell.ariadne.focus_on";
+  const std::string attention = "ui.shell.ariadne.apps.desk.attention";
+  {
+    TermShell s("ariadne_main_window_front_canvas_focus_view", kDeskApp);
+    ASSERT_TRUE(s.open());
+    s.draw();
+    ASSERT_EQ(run_in(s.rt(), "ui.shell", "(app-view \"desk\" \"main\")"), "");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    s.draw();
+    EXPECT_EQ(peek(s.app, focus), "includes.desk");
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+  }
+  {
+    TermShell s("ariadne_main_window_front_canvas_focus_ask", kDeskApp);
+    ASSERT_TRUE(s.open());
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    ASSERT_EQ(s.ask(), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    EXPECT_TRUE(s.until([&] { return peek(s.app, focus) == "includes.desk"; }))
+        << peek(s.app, focus);
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+    EXPECT_NE(peek(s.app, attention), "1") << "no input since it opened: nothing to ask";
+    ASSERT_EQ(run_in(s.rt(), "ui.shell", "(app-focus \"\")"), "");
+    ASSERT_TRUE(s.until([&] { return peek(s.app, focus).empty(); })) << peek(s.app, focus);
+    s.click(60, 18); // its square, over no window
+    EXPECT_TRUE(s.until([&] { return peek(s.app, focus) == "includes.desk"; }))
+        << peek(s.app, focus);
+    EXPECT_EQ(peek(s.app, focus_on), "main");
+    EXPECT_EQ(s.clicked(), "+home") << "the press is its canvas's click too";
+  }
+}
+
+// Its pictures' load state is its own: a picture that fails to load, while it is in front, reads
+// failed in its scope's ariadne.main_window.status, with why, and never in the shell's.
+TEST(MainWindowFrontCanvas, ItsPicturesLoadStateIsItsOwn) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  std::string doc = kDeskApp;
+  const std::size_t at = doc.find("root:");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(
+      at, "      gone: { kind: image, x: 0, y: 0, w: 40, h: 40, src: \"file://no_such.png\" }\n");
+  TermShell s("ariadne_main_window_front_canvas_status", doc);
+  ASSERT_TRUE(s.open());
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask(), "granted");
+  ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+  const std::string own = "ui.shell.includes.desk.ariadne.main_window.";
+  EXPECT_TRUE(s.until([&] { return peek(s.app, own + "status") == "failed"; }))
+      << "its status: " << peek(s.app, own + "status");
+  EXPECT_FALSE(peek(s.app, own + "error").empty()) << "why it failed";
+  EXPECT_NE(peek(s.app, "ui.shell.ariadne.main_window.status"), "failed") << "not the shell's";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.error"), "");
+}
+
+// The front canvas's state is each runtime's own: two shells on two threads, in both orders, each
+// with its desk in front, each clicking its own square (named apart).
+TEST(MainWindowFrontCanvas, TwoAppsEachPutTheirOwnInFrontOnTheirOwnThread) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  std::string other = kDeskApp;
+  const std::size_t at = other.find("home:");
+  ASSERT_NE(at, std::string::npos);
+  other.replace(at, 5, "house:");
+  const auto run = [](const std::string &doc, const std::string &tag) {
+    TermShell s("ariadne_main_window_front_canvas_" + tag, doc);
+    return desk_in_front_and_clicked(s);
+  };
+  for (int order = 0; order < 2; ++order) {
+    const std::string first = order == 0 ? std::string(kDeskApp) : other;
+    const std::string second = order == 0 ? other : std::string(kDeskApp);
+    std::string got1, got2;
+    std::thread t1([&] { got1 = run(first, "a" + std::to_string(order)); });
+    std::thread t2([&] { got2 = run(second, "b" + std::to_string(order)); });
+    t1.join();
+    t2.join();
+    EXPECT_EQ(got1, order == 0 ? "+home home" : "+house house") << "order " << order;
+    EXPECT_EQ(got2, order == 0 ? "+house house" : "+home home") << "order " << order;
+  }
+}
+
+// §5.12 an application's canvas in front of a terminal with no colour (NO_COLOR, graphics on auto)
+// is drawn as the document's own is there: not at all, and a press over no window is not its.
+TEST(MainWindowFrontCanvas, WithoutColourItDrawsNothingInFront) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas_mono", kDeskApp, kGrantingSlot,
+              FtxuiBackend::Options::Palette::Mono);
+  ASSERT_TRUE(s.open()) << peek(s.app, "ui.shell.shell.apps.desk.status");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask(), "granted");
+  ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+  const std::string text = s.draw();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_FALSE(has_half_blocks(text)) << "no picture behind the windows:\n" << text;
+  s.click(60, 18); // home's cells
+  for (int i = 0; i < 5; ++i)
+    s.draw();
+  EXPECT_EQ(s.clicked(), "") << "no canvas under the press";
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.desk.picked"), "");
+}
+
 // The real shell.ari in a terminal (ari on FTXUI): it loads without a warning, its Settings window
 // shows the Main window page and the override, an open application's own page is in it, in its
 // scope, and the page says when the host shows the colour in place of what was chosen.
@@ -1555,6 +2354,308 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
       << "ari draws no scene: the colour";
   EXPECT_EQ(screen.find("Racer \xE2\x80\x94 Driving"), std::string::npos) << "not in front";
   fs::remove_all(dir);
+}
+
+// ---- §8.4 the main window's canvas's tooltip, in a terminal ------------------------------------
+
+namespace {
+
+// `doc` with `from` replaced by `to`, once; empty when `from` is not in it.
+std::string with(std::string doc, const std::string &from, const std::string &to) {
+  const std::size_t at = doc.find(from);
+  return at == std::string::npos ? std::string() : doc.replace(at, from.size(), to);
+}
+
+// The last row of a screen render_to_string drew, where FTXUI puts a tooltip.
+std::string last_row(const std::string &screen) {
+  std::string s = screen;
+  while (!s.empty() && s.back() == '\n')
+    s.pop_back();
+  const std::size_t at = s.rfind('\n');
+  return at == std::string::npos ? s : s.substr(at + 1);
+}
+
+} // namespace
+
+// §8.4 the main window's canvas shows its tooltip: as a canvas: widget does, its tokens filled in
+// for the shape under the pointer (home, with its tip; docs, with none), on the tooltip line at
+// the screen's foot, while the pointer is over no window; over a window, none. Without colour
+// (§5.12) nothing is drawn there, so there is nothing to show one for.
+TEST(MainWindowTerminal, TheCanvasShowsItsTooltipOverNoWindow) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip");
+  const std::string tip_doc =
+      with(with(kTermCanvasDoc, "    pick: desk.picked\n",
+                "    pick: desk.picked\n    tooltip: \"{shape} at {cx},{cy}: {tip}\"\n"),
+           "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the home square }");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  for (const FtxuiBackend::Options::Palette palette :
+       {FtxuiBackend::Options::Palette::Rgb24, FtxuiBackend::Options::Palette::Mono}) {
+    const bool mono = palette == FtxuiBackend::Options::Palette::Mono;
+    SCOPED_TRACE(mono ? "without colour" : "in colour");
+    cvc::app app;
+    AppRuntime art(app, "ui.desk");
+    FtxuiBackend be(palette_options(palette));
+    art.set_backend(be);
+    const std::vector<std::string> warns = art.load(doc.string());
+    EXPECT_TRUE(warns.empty()) << warns.front();
+    Runtime &rt = art.runtime();
+    be.render_to_string(rt, 80, 24);
+    const auto move = [&](int x, int y) {
+      be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Move, x, y, 0));
+    };
+    const auto shows = [&](const std::string &want) {
+      return term_until(be, rt, 80, 24, [&] { return be.tooltip() == want; });
+    };
+    move(6, 3); // (52, 56): home
+    if (mono) {
+      for (int i = 0; i < 5; ++i) {
+        be.render_to_string(rt, 80, 24);
+        rt.drain();
+      }
+      EXPECT_EQ(be.tooltip(), "") << "no canvas drawn, so none under the pointer";
+      continue;
+    }
+    const std::string home = "home at 52,56: the home square";
+    EXPECT_TRUE(shows(home)) << "the tooltip line says: " << be.tooltip();
+    const std::string text = be.render_to_string(rt, 80, 24);
+    EXPECT_NE(last_row(text).find(home), std::string::npos) << "at the foot:\n" << text;
+    move(20, 4); // (164, 72): docs, which has no tip
+    EXPECT_TRUE(shows("docs at 164,72: ")) << "the tooltip line says: " << be.tooltip();
+    int wx = 0, wy = 0;
+    ASSERT_TRUE(be.find_text("notes body", wx, wy));
+    move(wx + 1, wy); // in the window: no shape there, but the tooltip: would still say where
+    EXPECT_TRUE(shows("")) << "over a window, the canvas's is not shown: " << be.tooltip();
+  }
+  fs::remove_all(dir);
+}
+
+// §10.2 the main window's canvas's tooltip: as a map keeps its options on the tooltip line, as a
+// widget's does (tvision draws them from render_tooltip's cells).
+TEST(MainWindowTerminal, ItsTooltipKeepsItsOptions) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip_options");
+  const std::string tip_doc =
+      with(kTermCanvasDoc, "    pick: desk.picked\n",
+           "    pick: desk.picked\n    tooltip: { text: \"{shape}\", background: \"#202428\" }\n");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Move, 6, 3, 0)); // home
+  EXPECT_TRUE(term_until(be, rt, 80, 24, [&] { return be.tooltip() == "home"; }))
+      << "the tooltip line says: " << be.tooltip();
+  EXPECT_TRUE(be.tooltip_styled()) << "with its options";
+  fs::remove_all(dir);
+}
+
+// §8.4 the windows keep the pointer from the canvas behind them, in a terminal as under ImGui: a
+// middle press on a window does not make the canvas hovered again, a focused widget's tooltip
+// does not hide the canvas's while the pointer rests on the canvas, and while a combo's list is
+// open the pointer is the UI's wherever it is. (A right press there opens the window's menu.)
+TEST(MainWindowTerminal, TheWindowsKeepThePointerFromTheCanvas) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip_ui");
+  const std::string tip_doc =
+      with(with(with(kTermCanvasDoc, "    pick: desk.picked\n",
+                     "    pick: desk.picked\n    tooltip: \"{shape} at {cx},{cy}: {tip}\"\n"),
+                "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the home square }"),
+           "    size: [200, 96]\n    children:\n      - text: notes body\n",
+           "    size: [240, 160]\n    children:\n      - text: notes body\n"
+           "      - button: Go\n        tooltip: the button's tip\n"
+           "        on: (state-set \"desk.went\" \"1\")\n"
+           "      - combo: Pick\n        bind: desk.choice\n        options: [one, two, three]\n");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const auto mouse = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.deliver(art, TermEvent::mouse_event(kind, x, y, button));
+  };
+  const auto shows = [&](const std::string &want) {
+    return term_until(be, rt, 80, 24, [&] { return be.tooltip() == want; });
+  };
+  const auto settle = [&] {
+    for (int i = 0; i < 5; ++i) {
+      be.render_to_string(rt, 80, 24);
+      rt.drain();
+    }
+  };
+  const std::string home = "home at 52,56: the home square";
+  int wx = 0, wy = 0, gx = 0, gy = 0, px = 0, py = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  ASSERT_TRUE(be.find_text("Go", gx, gy));
+  ASSERT_TRUE(be.find_text("Pick", px, py));
+
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // home
+  ASSERT_TRUE(shows(home)) << "the tooltip line says: " << be.tooltip();
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // the window
+  ASSERT_TRUE(shows("")) << be.tooltip();
+  mouse(TermEvent::Mouse::Press, wx + 1, wy, 2); // the middle button
+  mouse(TermEvent::Mouse::Release, wx + 1, wy, 2);
+  settle();
+  EXPECT_EQ(be.tooltip(), "") << "a middle press on a window is the window's";
+
+  mouse(TermEvent::Mouse::Move, gx, gy, 0); // the button: its tooltip, under the pointer
+  EXPECT_TRUE(shows("the button's tip")) << "hovered: " << be.tooltip();
+  mouse(TermEvent::Mouse::Press, gx, gy, 1);
+  mouse(TermEvent::Mouse::Release, gx, gy, 1); // ... which keeps the focus
+  EXPECT_TRUE(shows("the button's tip")) << "focused: " << be.tooltip();
+  EXPECT_EQ(peek(app, "ui.desk.desk.went"), "1") << "the click was the button's";
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // home, the button still focused
+  EXPECT_TRUE(shows(home)) << "the canvas's, where the pointer rests: " << be.tooltip();
+
+  mouse(TermEvent::Mouse::Move, px, py, 0);
+  mouse(TermEvent::Mouse::Press, px, py, 1);
+  mouse(TermEvent::Mouse::Release, px, py, 1); // its list opens
+  settle();
+  mouse(TermEvent::Mouse::Move, 6, 3, 0);
+  settle();
+  EXPECT_NE(be.tooltip(), home) << "a combo's list open: the pointer is the UI's";
+  be.deliver(art, TermEvent::key_event("Escape")); // it closes
+  settle();
+  mouse(TermEvent::Mouse::Move, 7, 3, 0);
+  EXPECT_TRUE(shows("home at 60,56: the home square")) << be.tooltip();
+  fs::remove_all(dir);
+}
+
+// ARIADNE_CANVAS.md 5.1 a gesture that begins on the main window's canvas is the document's to
+// its end, as ImGui keeps one: dragged over a window, the canvas's on_drag: and pointer:, and the
+// document's on_pointer:, still get its moves, and its release there ends it. With nothing held,
+// a move over a window is the window's. A scene behind the windows (arigl run --terminal's
+// camera, the host's background) keeps its drag over a window the same way.
+TEST(MainWindowTerminal, ADragFromTheCanvasStaysTheDocumentsOverAWindow) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_drag");
+  const std::string drag_doc = with(
+      with(kTermCanvasDoc, "    pick: desk.picked\n",
+           "    pick: desk.picked\n"
+           "    pointer: desk.under\n"
+           "    on_drag: |\n"
+           "      (state-set \"desk.dragged\" (get-attr event \"shape\"))\n"
+           "    on_drag_end: |\n"
+           "      (state-set \"desk.dropped\" (get-attr event \"shape\"))\n"),
+      "state:\n",
+      "on_pointer: |\n"
+      "  (if (= (get-attr event \"kind\") \"mouse_move\")\n"
+      "      (state-set \"desk.moves\" (str-concat (if (is-null (state-get \"desk.moves\"))\n"
+      "                                               \"\" (state-get \"desk.moves\")) \"m\"))\n"
+      "      #f)\n"
+      "state:\n");
+  ASSERT_FALSE(drag_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", drag_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const auto mouse = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.deliver(art, TermEvent::mouse_event(kind, x, y, button));
+  };
+  const auto val = [&](const std::string &leaf) { return peek(app, "ui.desk.desk." + leaf); };
+  const auto until = [&](const std::string &leaf, const std::string &want) {
+    return term_until(be, rt, 80, 24, [&] { return val(leaf) == want; });
+  };
+  const auto settle = [&] {
+    for (int i = 0; i < 5; ++i) {
+      be.render_to_string(rt, 80, 24);
+      rt.drain();
+    }
+  };
+  int wx = 0, wy = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // over home, no window
+  ASSERT_TRUE(until("moves", "m")) << "the document's on_pointer: says: " << val("moves");
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // over the window, nothing held
+  settle();
+  EXPECT_EQ(val("moves"), "m") << "a move over a window, nothing held, is the window's";
+  mouse(TermEvent::Mouse::Move, 6, 3, 0);
+  ASSERT_TRUE(until("moves", "mm")) << val("moves");
+  mouse(TermEvent::Mouse::Press, 6, 3, 1);      // on home
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // dragged over the window
+  EXPECT_TRUE(until("moves", "mmm"))
+      << "its move over the window is the document's: " << val("moves");
+  EXPECT_TRUE(until("dragged", "home")) << "the canvas's on_drag: names its press's shape";
+  EXPECT_TRUE(term_until(be, rt, 80, 24, [&] { return !val("under.x").empty(); }))
+      << "its pointer: is written there";
+  mouse(TermEvent::Mouse::Release, wx + 1, wy, 1);
+  EXPECT_TRUE(until("dropped", "home")) << "its release over the window ends it";
+  mouse(TermEvent::Mouse::Move, wx + 2, wy, 0); // let go: the window's again
+  settle();
+  EXPECT_EQ(val("moves"), "mmm") << "after the release, a move over the window is the window's";
+  EXPECT_EQ(val("under.x"), "") << "and the canvas's pointer: is emptied";
+
+  std::string camera; // what the scene behind the windows was given
+  const auto scene = [&](const TermEvent &ev) {
+    camera += ev.mouse == TermEvent::Mouse::Press     ? "p"
+              : ev.mouse == TermEvent::Mouse::Move    ? "m"
+              : ev.mouse == TermEvent::Mouse::Release ? "r"
+                                                      : "?";
+    return true; // the scene takes all it is given
+  };
+  const auto via_scene = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.route(rt, TermEvent::mouse_event(kind, x, y, button), scene, {});
+    be.render_to_string(rt, 80, 24);
+  };
+  via_scene(TermEvent::Mouse::Press, 30, 20, 2); // the middle button, on no window
+  via_scene(TermEvent::Mouse::Move, wx + 1, wy, 2);
+  via_scene(TermEvent::Mouse::Release, wx + 1, wy, 2);
+  via_scene(TermEvent::Mouse::Move, wx + 2, wy, 0);
+  EXPECT_EQ(camera, "pmr") << "its drag over the window is the scene's; the move after, not";
+  fs::remove_all(dir);
+}
+
+// §8.4 an application's canvas in front shows its own tooltip, read in its scope: with no
+// tooltip: on its canvas, the tip of the shape under the pointer, over no window. Without colour,
+// none: nothing is drawn there.
+TEST(MainWindowFrontCanvas, ItShowsItsShapesTipInFront) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const std::string app_doc =
+      with(kDeskApp, "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the desk's home }");
+  ASSERT_FALSE(app_doc.empty());
+  for (const FtxuiBackend::Options::Palette palette :
+       {FtxuiBackend::Options::Palette::Rgb24, FtxuiBackend::Options::Palette::Mono}) {
+    const bool mono = palette == FtxuiBackend::Options::Palette::Mono;
+    SCOPED_TRACE(mono ? "without colour" : "in colour");
+    TermShell s(mono ? "ariadne_main_window_front_tip_mono" : "ariadne_main_window_front_tip",
+                app_doc, kGrantingSlot, palette);
+    ASSERT_TRUE(s.open()) << peek(s.app, "ui.shell.shell.apps.desk.status");
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    ASSERT_EQ(s.ask(), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    s.be.deliver(s.art, TermEvent::mouse_event(TermEvent::Mouse::Move, 60, 18, 0)); // home
+    if (mono) {
+      for (int i = 0; i < 5; ++i)
+        s.draw();
+      EXPECT_EQ(s.be.tooltip(), "") << "no canvas drawn, so none under the pointer";
+      continue;
+    }
+    EXPECT_TRUE(s.until([&] { return s.be.tooltip() == "the desk's home"; }))
+        << "the tooltip line says: " << s.be.tooltip();
+    const std::string text = s.draw();
+    EXPECT_NE(last_row(text).find("the desk's home"), std::string::npos) << text;
+  }
 }
 
 // ---- a picture or a video chosen on the shell's Settings page ----------------------------------
@@ -3111,4 +4212,326 @@ TEST(MainWindowRelay, TheHostChecksTheRelaysOriginAndCredential) {
     else
       EXPECT_EQ(why, "") << c.policy;
   }
+}
+
+// ---- the main view's frame rate (ARIADNE_SHELL.md 4.14, the main window's fps leaf) ------------
+// Joe (2026-12-26): the shell's display settings have an FPS checkbox, and while it is on the live
+// frame rate of the main rendering shows in the top-right corner, in a monospace font. It is
+// measured on the host's frame clock (Runtime::set_frame_clock pins it here), drawn by the backend
+// over the main window and under every window, takes no input, and is kept across runs with the
+// rest of shell.settings.
+
+namespace {
+
+// The meter driven at `hz` for `seconds` after `t`; the time it ends at. `readings` counts the
+// frames that read the rate again.
+double run_meter(FrameRateMeter &m, double t, double hz, double seconds, int *readings = nullptr) {
+  const int n = static_cast<int>(std::lround(seconds * hz));
+  for (int i = 1; i <= n; ++i)
+    if (m.tick(t + i / hz) && readings)
+      ++*readings;
+  return t + n / hz;
+}
+
+// A RecordingBackend that keeps each frame's frame-rate text, and ticks the checkbox labelled
+// `tick` once.
+struct RateBackend : RecordingBackend {
+  std::vector<std::string> rates; // this frame's draw_frame_rate calls
+  std::string tick;
+  void begin_frame() override {
+    RecordingBackend::begin_frame();
+    rates.clear();
+  }
+  void draw_frame_rate(const std::string &text) override { rates.push_back(text); }
+  BoolEdit checkbox(const char *label, bool value) override {
+    BoolEdit e = RecordingBackend::checkbox(label, value);
+    if (!tick.empty() && tick == label) {
+      tick.clear();
+      e.changed = e.committed = true;
+      e.value = !value;
+    }
+    return e;
+  }
+};
+
+// `n` frames drawn back to back at `hz` on the pinned frame clock, after `t`; the time after them.
+double frames_at(Runtime &rt, double t, double hz, int n) {
+  for (int i = 0; i < n; ++i) {
+    t += 1.0 / hz;
+    rt.set_frame_clock(t);
+    rt.render();
+  }
+  return t;
+}
+
+// The screen's rows, and a row's column at a byte of it (each glyph one cell, as these are).
+std::vector<std::string> screen_rows(const std::string &screen) {
+  std::vector<std::string> rows;
+  std::size_t at = 0;
+  while (at <= screen.size()) {
+    const std::size_t nl = screen.find('\n', at);
+    rows.push_back(screen.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+    if (nl == std::string::npos)
+      break;
+    at = nl + 1;
+  }
+  return rows;
+}
+int column_at(const std::string &row, std::size_t byte) {
+  int col = 0;
+  for (std::size_t i = 0; i < byte && i < row.size(); ++i)
+    col += (static_cast<unsigned char>(row[i]) & 0xC0) != 0x80 ? 1 : 0;
+  return col;
+}
+
+} // namespace
+
+TEST(MainWindowFrameRate, TheMeterReadsTheFrameClockAFewTimesASecond) {
+  FrameRateMeter m;
+  EXPECT_FALSE(m.measured());
+  EXPECT_EQ(frame_rate_text(m), "   -- fps");
+  EXPECT_EQ(frame_rate_value(m), "");
+  EXPECT_FALSE(m.tick(10.0)) << "the first frame starts the count";
+  int readings = 0;
+  double t = run_meter(m, 10.0, 60.0, 2.0, &readings);
+  ASSERT_TRUE(m.measured());
+  EXPECT_NEAR(m.fps(), 60.0, 1e-6);
+  EXPECT_EQ(frame_rate_text(m), " 60.0 fps");
+  EXPECT_EQ(frame_rate_value(m), "60.0");
+  EXPECT_GE(readings, 7) << "four readings a second";
+  EXPECT_LE(readings, 8) << "not one a frame";
+
+  // Down to 30 a second: it follows, smoothed (not there at the first reading), and settles.
+  t = run_meter(m, t, 30.0, 0.25);
+  EXPECT_LT(m.fps(), 60.0);
+  EXPECT_GT(m.fps(), 40.0) << "smoothed: not there at once";
+  t = run_meter(m, t, 30.0, 1.0);
+  EXPECT_NEAR(m.fps(), 30.0, 3.0) << "most of the way in a second";
+  t = run_meter(m, t, 30.0, 5.0);
+  EXPECT_EQ(frame_rate_text(m), " 30.0 fps");
+
+  // An uneven clock, frames 1/50 and 1/70 s apart in turn (58.3 a second): steady readings.
+  double lo = 1e9, hi = 0.0;
+  for (int i = 0; i < 600; ++i) {
+    t += i % 2 ? 1.0 / 70.0 : 1.0 / 50.0;
+    if (m.tick(t) && i > 300) {
+      lo = std::min(lo, m.fps());
+      hi = std::max(hi, m.fps());
+    }
+  }
+  EXPECT_NEAR(lo, 58.33, 1.5);
+  EXPECT_NEAR(hi, 58.33, 1.5);
+
+  // A frame two seconds late (a stall), right after a reading: read as it is, not smoothed away.
+  while (!m.tick(t += 1.0 / 60.0)) {
+  }
+  ASSERT_TRUE(m.tick(t + 2.0));
+  t += 2.0;
+  EXPECT_NEAR(m.fps(), 0.5, 1e-9);
+  EXPECT_EQ(frame_rate_text(m), "  0.5 fps");
+
+  // A pinned clock that does not move counts nothing; one set back starts afresh.
+  EXPECT_FALSE(m.tick(t));
+  EXPECT_FALSE(m.tick(t - 5.0));
+  EXPECT_FALSE(m.measured());
+  t = run_meter(m, t - 5.0, 120.0, 0.5);
+  EXPECT_EQ(frame_rate_value(m), "120.0");
+  EXPECT_EQ(frame_rate_text(m), "120.0 fps");
+}
+
+// The leaf turns it on and off; it reads the frame clock the host pins, measured while it was off
+// too; and the mirror is the Runtime's: a document's write to it is put back at the next frame.
+TEST(MainWindowFrameRate, TheFpsLeafDrawsTheRateAndMirrorsIt) {
+  const TempPath dir("ariadne_main_window_fps");
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  bind: desk.mw\n  show: color\nroot:\n  - text: hello\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  RateBackend be;
+  art.set_backend(be);
+  ASSERT_TRUE(art.load(doc.string()).empty());
+  Runtime &rt = art.runtime();
+  const std::string mirror = "ui.desk.ariadne.main_window.fps";
+  double t = frames_at(rt, 100.0, 60.0, 30);
+  EXPECT_TRUE(be.rates.empty()) << "off by default";
+  EXPECT_EQ(cvc::state::instance(app).findDescendant(mirror), nullptr) << "nothing mirrored";
+
+  put(app, "ui.desk.desk.mw.fps", "1");
+  t = frames_at(rt, t, 60.0, 1);
+  ASSERT_EQ(be.rates.size(), 1u) << "once a frame";
+  EXPECT_EQ(be.rates[0], " 60.0 fps") << "measured while it was off, so read at once";
+  EXPECT_EQ(peek(app, mirror), "60.0");
+  put(app, mirror, "999");
+  t = frames_at(rt, t, 60.0, 1);
+  EXPECT_EQ(peek(app, mirror), "60.0") << "a document's write is put back";
+
+  // At 20 frames a second it follows down to 20, never past it.
+  for (int i = 0; i < 120; ++i) {
+    t = frames_at(rt, t, 20.0, 1);
+    ASSERT_EQ(be.rates.size(), 1u);
+    const double shown = std::stod(be.rates[0]);
+    EXPECT_GE(shown, 19.95);
+    EXPECT_LE(shown, 60.05);
+  }
+  EXPECT_EQ(be.rates[0], " 20.0 fps");
+  EXPECT_EQ(peek(app, mirror), "20.0");
+
+  put(app, "ui.desk.desk.mw.fps", "0");
+  t = frames_at(rt, t, 20.0, 1);
+  EXPECT_TRUE(be.rates.empty()) << "off";
+  EXPECT_EQ(peek(app, mirror), "") << "the mirror emptied";
+  put(app, "ui.desk.desk.mw.fps", "true"); // as a program writes a bool
+  t = frames_at(rt, t, 20.0, 1);
+  EXPECT_EQ(be.rates.size(), 1u);
+  fs::remove_all(dir);
+}
+
+// FTXUI: at the right end of the row below the menu bar; a window over that corner hides it; a
+// right-click on it opens the document's own menu over the main view, so the click was the main
+// view's. tvision: at the right end of its desktop's top row.
+TEST(MainWindowFrameRate, ATerminalDrawsItTopRightUnderTheWindowsAndItTakesNoClicks) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_fps_term");
+  const std::string head = "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                           "  bind: desk.mw\n  show: color\n  color: \"0.2,0.6,0.3\"\n";
+  const fs::path doc = write_doc(dir, "desk.ari", head + R"(menubar:
+  - menu: File
+    items:
+      - { menu_item: Quit, on: (state-set "quit" "1") }
+context_menu:
+  id: scene
+  items:
+    - { menu_item: Spawn here, on: (state-set "spawned" "1") }
+windows:
+  - window: Note
+    id: note
+    closable: true
+    pos: [320, 0]
+    size: [160, 64]
+    children:
+      - text: note text
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be;
+  art.set_backend(be);
+  ASSERT_TRUE(art.load(doc.string()).empty());
+  Runtime &rt = art.runtime();
+  put(app, "ui.desk.desk.mw.fps", "1");
+  double t = 0.0;
+  std::string screen;
+  const auto draw = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      t += 1.0 / 20.0;
+      rt.set_frame_clock(t);
+      screen = be.render_to_string(rt, 60, 16);
+      art.drain();
+    }
+    return screen_rows(screen);
+  };
+  std::vector<std::string> rows = draw(12);
+  ASSERT_GE(rows.size(), 2u) << screen;
+  EXPECT_EQ(rows[0].find("fps"), std::string::npos) << "not on the menu bar\n" << screen;
+  EXPECT_EQ(rows[1].find("fps"), std::string::npos) << "under the window there\n" << screen;
+  EXPECT_NE(rows[1].find("Note"), std::string::npos) << screen;
+
+  put(app, "ui.desk.tree.note.open", "0");
+  rows = draw(2);
+  ASSERT_GE(rows.size(), 2u) << screen;
+  const std::size_t at = rows[1].find(" 20.0 fps");
+  ASSERT_NE(at, std::string::npos) << screen;
+  EXPECT_EQ(column_at(rows[1], at + 9), 60) << "its last cell the screen's last\n" << screen;
+  EXPECT_EQ(rows[0].find("fps"), std::string::npos) << screen;
+
+  // A right-click on its digits opens the main view's own menu: it took nothing.
+  const int x = column_at(rows[1], at) + 2;
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, x, 1, 3));
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, x, 1, 3));
+  rows = draw(1);
+  int mx = -1, my = -1;
+  for (std::size_t r = 0; r < rows.size() && my < 0; ++r)
+    if (const std::size_t b = rows[r].find("Spawn here"); b != std::string::npos) {
+      mx = column_at(rows[r], b) + 1;
+      my = static_cast<int>(r);
+    }
+  ASSERT_GE(my, 0) << "the document's menu opened\n" << screen;
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, mx, my));
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, mx, my));
+  ASSERT_TRUE(term_until(be, rt, 60, 16, [&] { return peek(app, "ui.desk.spawned") == "1"; }))
+      << screen;
+
+  if (TvisionBackend::available()) {
+    cvc::app app2;
+    AppRuntime art2(app2, "ui.desk");
+    TvisionBackend tv;
+    art2.set_backend(tv);
+    const fs::path bare = write_doc(dir, "bare.ari", head + "root:\n  - text: hi\n");
+    ASSERT_TRUE(art2.load(bare.string()).empty());
+    put(app2, "ui.desk.desk.mw.fps", "1");
+    for (int i = 1; i <= 12; ++i) {
+      art2.runtime().set_frame_clock(i / 20.0);
+      tv.render_to_string(art2.runtime(), 40, 10);
+    }
+    const TermRows desk = tv.render_window("", 40, 10);
+    ASSERT_FALSE(desk.empty());
+    std::string top;
+    for (const TermCell &c : desk[0])
+      top += c.ch.empty() ? std::string() : c.ch;
+    EXPECT_EQ(top.substr(top.size() - 9), " 20.0 fps") << "the desktop's top row: '" << top << "'";
+  }
+  fs::remove_all(dir);
+}
+
+// The real shell.ari: its Settings window has the FPS checkbox with the main window's options;
+// ticking it shows the rate, and the choice is kept across runs (shell.settings is saved:).
+TEST(MainWindowFrameRate, TheShellsFpsCheckboxShowsItAndIsKeptAcrossRuns) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_fps_shell");
+  const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  const auto run = [&](bool tick, std::vector<std::string> &rates, std::string &box) {
+    cvc::app app;
+    AppRuntime art(app, "ui.shell");
+    art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+    RateBackend be;
+    art.set_backend(be);
+    art.set_settings_store(store);
+    art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);
+    for (const std::string &w : art.load(shell.string()))
+      ADD_FAILURE() << "load warning: " << w;
+    Runtime &rt = art.runtime();
+    put(app, "ui.shell.tree.settings.open", "1");
+    double t = frames_at(rt, 1.0, 30.0, 3);
+    for (const std::string &c : be.checkboxes)
+      if (c.rfind("FPS=", 0) == 0)
+        box = c;
+    if (tick) {
+      EXPECT_TRUE(be.rates.empty()) << "off until it is ticked";
+      be.tick = "FPS";
+      t = frames_at(rt, t, 30.0, 1);
+      art.drain();
+    }
+    t = frames_at(rt, t, 30.0, 12);
+    rates = be.rates;
+    if (tick)
+      EXPECT_EQ(art.save_settings(), "");
+  };
+  std::vector<std::string> rates;
+  std::string box;
+  run(true, rates, box);
+  EXPECT_EQ(box, "FPS=0") << "in the Settings window, off";
+  ASSERT_EQ(rates.size(), 1u) << "ticked, it shows";
+  EXPECT_EQ(rates[0], " 30.0 fps");
+  rates.clear();
+  box.clear();
+  run(false, rates, box);
+  EXPECT_EQ(box, "FPS=1") << "kept for the next run";
+  ASSERT_EQ(rates.size(), 1u) << "and shown from its start";
+  EXPECT_EQ(rates[0], " 30.0 fps");
+  fs::remove_all(dir);
 }

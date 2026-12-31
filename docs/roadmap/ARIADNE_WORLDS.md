@@ -2979,9 +2979,17 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
 **As built (humanoid@1).**
 
 - **The controller.** `humanoid@1 { kernel: humanoid, version: 1, params: { max_vx, max_vy,
-  max_wz, k_yaw, walk_speed } }`.
+  max_wz, k_yaw, walk_speed, walk_policy, get_up } }`.
   - The knobs must lie within what the policy tracks: max_vx above 0 and at most 1 m/s, max_vy
     0 to 0.5 m/s, max_wz 0 to 1 rad/s, k_yaw above 0 (2 by default).
+  - `walk_policy` picks the robot's walking network (2026-12-27): 0, unitree_rl_gym's, trained
+    on flat ground (the default); 1, the same network trained on in MuJoCo over rough and sloped
+    ground (`g1_network_rough`, docs/MUJOCO.md, "Rough ground"); 2, that one trained on to
+    swing its arms as it walks (`g1_network_arms`, "Arm swing").
+  - `get_up` (2026-12-27): a fallen robot gets up with the get-up network
+    (`g1_network_getup`, `g1_walker_options::getup`, docs/MUJOCO.md, "Getting up") for up to
+    that many seconds, then stands again where it fell as before; 0, the default, stands it
+    again at once.
   - `controller_kernel_known` knows it in every build, so a client without MuJoCo takes the
     world's rules and predicts with the walker.
   - The archetype's `body` is the box nav and the other bodies see: about the G1's 1.32 m and

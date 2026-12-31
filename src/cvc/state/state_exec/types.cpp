@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/data_job.h>   // data_step_scope::release
+#include <cvc/state/state_exec/data_kind.h>  // a volume's and a mesh's type names
 #include <cvc/state/state_exec/exceptions.h> // dsl_error: a refused allocation is MemoryError
 #include <cvc/state/state_exec/types.h>
 #include <new>
@@ -510,9 +511,12 @@ std::string value_tag::type_name() const {
           return "dict";
         else if constexpr (std::is_same_v<T, native_fn>)
           return "native_fn";
-        else if constexpr (std::is_same_v<T, data_object_ptr>)
-          return "data_object";
-        else if constexpr (std::is_same_v<T, generator_ptr>)
+        else if constexpr (std::is_same_v<T, data_object_ptr>) {
+          // A volume or a mesh is a value of the language (data_kind.h); any other host value is
+          // a data object.
+          const char *kind = arg ? kind_name(kind_of(*arg)) : nullptr;
+          return kind ? kind : "data_object";
+        } else if constexpr (std::is_same_v<T, generator_ptr>)
           return "generator";
         else if constexpr (std::is_same_v<T, bytes_value>)
           return "bytes";

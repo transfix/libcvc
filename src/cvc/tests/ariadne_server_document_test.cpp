@@ -955,6 +955,17 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   ASSERT_TRUE(origin->outcome.ok) << origin->outcome.code << ": " << origin->outcome.message;
   EXPECT_EQ(text(origin->outcome.value), text(cvc::state_exec::value_t(std::string("builtin"))))
       << "a built-in's exception (ARIADNE_SPEC.md 11.3), not the writer's name";
+
+  // @pose is the path pose (path_native), so the gate checks it as it checks "pose": a gate
+  // that dropped the mark would read the node ("relay") and write somewhere else.
+  const auto at_pose = run_client(doc, "p1", "(state-set @pose \"teleported\")");
+  step_until_done(doc, {at_pose});
+  ASSERT_TRUE(at_pose->done);
+  EXPECT_FALSE(at_pose->outcome.ok);
+  EXPECT_NE(at_pose->outcome.message.find("PermissionError"), std::string::npos)
+      << at_pose->outcome.message;
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.relay"), "<absent>");
 }
 
 // T1-1: (<- @path v) writes through state-put, which the gate wraps as it wraps state-set, and
@@ -1014,6 +1025,34 @@ TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   }
   EXPECT_FALSE(doc.should_close()) << "(quit) is the document's, not a client's";
   EXPECT_EQ(value_at(app, "escaped"), "<absent>");
+}
+
+// IO-2 (S8): relay clients reach no stdio. None of the stdio verbs is in a client program's
+// default-deny environment.
+TEST(ServerDocumentTest, ClientProgramsHaveNoStdioVerbs) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", kClientProgramsDoc);
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+  const char *const sources[] = {"(print 1)",
+                                 "(eprint 1)",
+                                 "(read-line)",
+                                 "(stdio)",
+                                 "(spawn-opts (dict) \"1\")",
+                                 "(spawn-isolated-opts (dict) \"1\")",
+                                 "(msg-send \"stdout\" \"x\")"};
+  int i = 0;
+  for (const char *src : sources) {
+    const auto r = run_client(doc, "p" + std::to_string(i++), src);
+    step_until_done(doc, {r});
+    ASSERT_TRUE(r->done) << src;
+    EXPECT_FALSE(r->outcome.ok) << src << " ran";
+    EXPECT_EQ(r->outcome.code, "failed") << src;
+  }
 }
 
 // ARIADNE_STDIO.md 5.10 (IO-9a, IO-P3): the relay's document runs programs when arisrv allows

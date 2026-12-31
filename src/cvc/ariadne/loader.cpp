@@ -36,9 +36,11 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/builtins.h>     // literal_state_path: a channel written @chan
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
+#include <cvc/state/state_exec/stdio_binding.h> // IO-2: the reserved stdio names
 #include <cvc/state/state_exec/types.h>
 #include <cvc/tf/model.h> // tf_editor presets + the scene transfer_function: model
 #include <cvc/tf/vinay.h> // the scene transfer_function: vinay: import
@@ -1608,7 +1610,9 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
 // one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
 // never an expression). An entry at or above a key the document's main_window: reads the user's
 // answers to applications from (its bind: + ".override", 4.14, and + ".change", SH18b) is refused:
-// never theirs to change. Null when it shares nothing.
+// never theirs to change; so is one at or above its canvas's list key (+ ".canvas.bind",
+// docs/roadmap/ARIADNE_CANVAS.md 5.1), which decides what the document's own handlers act on.
+// Null when it shares nothing.
 CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
                                                             const YAML::Node &main_window,
                                                             const std::string &where) {
@@ -1619,14 +1623,25 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
     return nullptr;
   }
   // The override and change keys, without a leading '/': whether applications may take over the
-  // main window, and change its look.
-  std::vector<std::pair<std::string, const char *>> guarded;
+  // main window, and change its look; and the canvas's list key, which list the document's own
+  // handlers act on. Each with why it is never shared.
+  struct Guarded {
+    std::string key, leaf, why;
+  };
+  std::vector<Guarded> guarded;
   if (main_window && main_window.IsMap())
     if (const YAML::Node b = main_window["bind"];
         b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(') {
       const std::string at = b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar();
-      guarded.emplace_back(at + ".override", "take over the main window");
-      guarded.emplace_back(at + ".change", "change the main window");
+      const auto answer = [](const char *what) {
+        return std::string("whether applications may ") + what +
+               " is the user's answer, never shared";
+      };
+      guarded.push_back({at + ".override", "override", answer("take over the main window")});
+      guarded.push_back({at + ".change", "change", answer("change the main window")});
+      guarded.push_back({at + ".canvas.bind", "canvas.bind",
+                         "which list its canvas shows decides what the document's own handlers "
+                         "act on, never shared"});
     }
   auto out = std::make_shared<Shares>();
   for (const auto &kv : n) {
@@ -1658,14 +1673,12 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
                  "expression) — refused");
         continue;
       }
-      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const auto &g) {
-        return to == g.first || g.first.rfind(to + ".", 0) == 0;
+      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const Guarded &g) {
+        return to == g.key || g.key.rfind(to + ".", 0) == 0;
       });
       if (above != guarded.end()) {
-        const std::string leaf = above->first.substr(above->first.rfind('.') + 1);
-        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->first +
-                 ", which main_window: reads " + leaf + " from — refused: whether applications " +
-                 "may " + above->second + " is the user's answer, never shared");
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->key +
+                 ", which main_window: reads " + above->leaf + " from — refused: " + above->why);
         continue;
       }
       if (std::any_of(out->settings.begin(), out->settings.end(),
@@ -2138,12 +2151,15 @@ CVC_ARI_NOINLINE void parse_settings(Ctx &ctx, const YAML::Node &n, const std::s
 // subtree read each frame, and the literal fields, as leaves (main_window.h), the defaults for
 // leaves the subtree does not hold. `image:` and `video:` may be a URI alone; a colour may be
 // written as text or [r, g, b]; a gradient's colours as a list, each a colour or {color, at}.
+// `canvas:` (docs/roadmap/ARIADNE_CANVAS.md 5.1) gives leaves (bind, view as [x, y, w, h], fit,
+// y_up) and, as a canvas: widget of the block's own, the handlers, pick:, pointer:, tooltip: and
+// a view: that is a key or an expression.
 CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ctx,
                                                                          const YAML::Node &n) {
   auto spec = std::make_shared<MainWindowSpec>();
   if (!n.IsMap()) {
     ctx.warn("ari: main_window: must be a map (show:, image:, video:, color:, gradient:, "
-             "override:, bind:) — ignored");
+             "canvas:, override:, bind:) — ignored");
     return spec;
   }
   const auto scalar_text = [](const YAML::Node &v) -> std::string {
@@ -2196,6 +2212,42 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
       }
+    } else if (key == "canvas") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: canvas: is { bind, view, fit, y_up, and a canvas:'s "
+                 "handlers } — ignored");
+        continue;
+      }
+      // The handlers and what else is the document's own: a canvas: widget's keys, parsed as one.
+      // Its bind: is a stand-in, so it parses as a canvas with a list: the list it shows is the
+      // canvas.bind leaf's, which emit_main_canvas sets on it each frame.
+      YAML::Node own(YAML::NodeType::Map);
+      own["canvas"] = "main window";
+      own["bind"] = "main_window.canvas";
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk == "bind" || fk == "fit" || fk == "y_up") {
+          put("canvas." + fk, f.second);
+        } else if (fk == "view") {
+          if (f.second.IsSequence()) {
+            std::string t;
+            for (const YAML::Node &c : f.second)
+              t += (t.empty() ? "" : ",") + (c.IsScalar() ? c.Scalar() : std::string("?"));
+            spec->defaults.emplace_back("canvas.view", t);
+          } else {
+            own["view"] = f.second; // a key or an expression, read each frame
+          }
+        } else if (fk == "pick" || fk == "pointer" || fk == "on" || fk == "tooltip" ||
+                   fk == "on_click" || fk == "on_hover" || fk == "on_hover_end" ||
+                   fk == "on_drag" || fk == "on_drag_start" || fk == "on_drag_end") {
+          own[fk] = f.second;
+        } else if (!ext(fk)) {
+          ctx.warn("ari: main_window: canvas: has no key '" + fk + "' — ignored");
+        }
+      }
+      auto cw = std::make_shared<Widget>();
+      parse_widget(ctx, own, *cw);
+      spec->canvas = std::move(cw);
     } else if (key == "gradient") {
       if (!v.IsMap()) {
         ctx.warn("ari: main_window: gradient: is { angle, colors } — ignored");
@@ -3449,6 +3501,135 @@ bool one_color(const YAML::Node &c, ItemColor &fixed, std::string &src) {
 constexpr const char *kColorForms =
     "[r, g, b], \"#rrggbb\", c0..c7, { bind: <key> } or an expression";
 
+// §10.2 one of a tooltip's sizes: px (a number, 0 or more), or "N%" of the screen (0 to 100).
+bool tooltip_extent(const YAML::Node &v, TooltipExtent &out) {
+  if (!v || !v.IsScalar())
+    return false;
+  std::string s = v.Scalar();
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+    s.pop_back();
+  const bool percent = !s.empty() && s.back() == '%';
+  if (percent)
+    s.pop_back();
+  if (s.empty())
+    return false;
+  char *end = nullptr;
+  const double d = std::strtod(s.c_str(), &end);
+  if (end != s.c_str() + s.size() || !std::isfinite(d) || d < 0.0 || (percent && d > 100.0))
+    return false;
+  out.value = static_cast<float>(d);
+  out.percent = percent;
+  return true;
+}
+
+// §10.2 `tooltip:` written as a map: `text:` (Widget::tooltip, text or an expression) and how the
+// tooltip looks (Widget::tooltip_spec). A key not known, or a value that does not read, warns, and
+// that key is left out. A map with neither text: nor image: is no tooltip.
+void parse_tooltip(Ctx &ctx, const YAML::Node &t, Widget &w) {
+  TooltipSpec &sp = w.tooltip_spec;
+  TooltipOptions &o = sp.look;
+  const std::string where = "ari: '" + w.label + "' tooltip ";
+  const auto bad = [&](const std::string &key, const std::string &is) {
+    ctx.warn(where + key + ": is " + is + " — left out");
+  };
+  for (const auto &kv : t) {
+    const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    const YAML::Node v = kv.second;
+    if (k == "text") {
+      if (v.IsScalar())
+        w.tooltip = v.Scalar();
+      else
+        bad(k, "text, or an expression");
+    } else if (k == "width" || k == "height" || k == "max_width" || k == "max_height") {
+      TooltipExtent &e = k == "width"       ? o.width
+                         : k == "height"    ? o.height
+                         : k == "max_width" ? o.max_width
+                                            : o.max_height;
+      if (!tooltip_extent(v, e))
+        bad(k, "px (0 or more) or \"N%\" of the screen");
+    } else if (k == "font") {
+      if (!v.IsMap()) {
+        bad(k, "a map of family:, size: and weight:");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        double d = 0.0;
+        if (fk == "family") {
+          if (f.second.IsScalar())
+            o.font_family = f.second.Scalar();
+          else
+            bad("font family", "a font's name");
+        } else if (fk == "size") {
+          if (number_into(f.second, d) && d >= 6.0 && d <= 96.0)
+            o.font_size = static_cast<float>(d);
+          else
+            bad("font size", "px, 6 to 96");
+        } else if (fk == "weight") {
+          if (number_into(f.second, d) && d >= 100.0 && d <= 900.0)
+            o.font_weight = static_cast<int>(std::lround(d));
+          else
+            bad("font weight", "100 to 900");
+        } else if (fk.rfind("x-", 0) != 0) {
+          ctx.warn(where + "font: has no key '" + fk + "' (family, size, weight) — ignored");
+        }
+      }
+    } else if (k == "color" || k == "background") {
+      ItemColor &c = k == "color" ? o.color : o.background;
+      std::string &src = k == "color" ? sp.color_src : sp.background_src;
+      if (!one_color(v, c, src))
+        bad(k, kColorForms);
+    } else if (k == "border") {
+      if (v.IsScalar() && v.Scalar() == "none")
+        o.no_border = true;
+      else if (!one_color(v, o.border, sp.border_src))
+        bad(k, std::string(kColorForms) + ", or none");
+    } else if (k == "padding") {
+      double d = 0.0;
+      float xy[2] = {0.0f, 0.0f};
+      if (number_into(v, d))
+        xy[0] = xy[1] = static_cast<float>(d);
+      else if (!(v.IsSequence() && v.size() == 2 && numbers_into(v, 2, xy))) {
+        bad(k, "px, one number or [x, y], each 0 to 64");
+        continue;
+      }
+      if (xy[0] < 0.0f || xy[0] > 64.0f || xy[1] < 0.0f || xy[1] > 64.0f) {
+        bad(k, "px, one number or [x, y], each 0 to 64");
+        continue;
+      }
+      o.pad_x = xy[0];
+      o.pad_y = xy[1];
+    } else if (k == "image") {
+      if (v.IsScalar()) {
+        sp.image_src = v.Scalar();
+      } else if (v.IsMap()) {
+        sp.image_src = str(v, "src");
+        sp.image_bind = str(v, "bind");
+        sp.image_auth = str(v, "auth");
+        sp.image_status = str(v, "status");
+        for (const auto &f : v) {
+          const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+          if (fk != "src" && fk != "bind" && fk != "auth" && fk != "status" &&
+              fk.rfind("x-", 0) != 0)
+            ctx.warn(where + "image: has no key '" + fk + "' (src, bind, auth, status) — ignored");
+        }
+        if (sp.image_src.empty() && sp.image_bind.empty())
+          bad(k, "a picture: a URI or a published image's name, or a map with src: or bind:");
+      } else {
+        bad(k, "a picture: a URI or a published image's name, or a map with src: or bind:");
+      }
+    } else if (k.rfind("x-", 0) != 0) {
+      ctx.warn(where + "has no key '" + k +
+               "' (text, width, height, max_width, max_height, font, color, background, border, "
+               "padding, image) — ignored");
+    }
+  }
+  if (w.tooltip.empty() && sp.image_src.empty() && sp.image_bind.empty()) {
+    ctx.warn(where + "has neither text: nor image: — no tooltip");
+    sp = TooltipSpec();
+  }
+}
+
 // §5.26 a text's, radio's, button's or menu item's `color:`. On a radio it may also be a list, one
 // colour per option: [c0, c1, ...] or "c0;c1;...".
 void parse_item_color(Ctx &ctx, const YAML::Node &c, Widget &w) {
@@ -3525,6 +3706,69 @@ void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style. A
+// value that is not one warns and is left unset, so the widget keeps the font around it.
+void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
+  WidgetFont &f = w.font;
+  if (n.IsScalar()) {
+    double size = 0.0;
+    if (n.Scalar().empty() || number_into(n, size))
+      ctx.warn("ari: font: '" + n.Scalar() +
+               "' is not a family's name (a size is {size: N}) — ignored");
+    else
+      f.family = n.Scalar();
+    return;
+  }
+  if (!n.IsMap()) {
+    ctx.warn("ari: font: must be a family's name or a map (family, size, weight, style) — ignored");
+    return;
+  }
+  for (const auto &kv : n) {
+    const std::string k = kv.first.Scalar();
+    const YAML::Node v = kv.second;
+    const std::string s = v.IsScalar() ? v.Scalar() : std::string();
+    double x = 0.0;
+    if (k == "family") {
+      if (s.empty() || number_into(v, x))
+        ctx.warn("ari: font family: is a family's name (ui, mono or an installed one) — ignored");
+      else
+        f.family = s;
+    } else if (k == "size") {
+      if (!s.empty() && s.back() == '%') {
+        const YAML::Node pct(s.substr(0, s.size() - 1));
+        if (number_into(pct, x) && x > 0.0)
+          f.size = Extent{Unit::Percent, static_cast<float>(x)};
+        else
+          ctx.warn("ari: font size: '" + s + "' is not a percent above 0 — ignored");
+      } else if (number_into(v, x) && x > 0.0) {
+        f.size = Extent{Unit::Px, static_cast<float>(x)};
+      } else {
+        ctx.warn("ari: font size: '" + s + "' is not px above 0 or a percent — ignored");
+      }
+    } else if (k == "weight") {
+      if (s == "normal" || s == "regular")
+        f.weight = 400;
+      else if (s == "bold")
+        f.weight = 700;
+      else if (number_into(v, x) && x >= 100.0 && x <= 900.0)
+        f.weight = static_cast<int>(x);
+      else
+        ctx.warn("ari: font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
+    } else if (k == "style") {
+      if (s == "normal")
+        f.italic = 0;
+      else if (s == "italic")
+        f.italic = 1;
+      else
+        ctx.warn("ari: font style: '" + s + "' is not normal or italic — ignored");
+    } else {
+      ctx.warn("ari: font: has no key '" + k + "' (family, size, weight, style) — ignored");
+    }
+  }
+  if (n.size() == 0)
+    ctx.warn("ari: font: {} sets nothing — ignored");
+}
+
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
 // phone (maximized only where the view is a phone's).
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label) {
@@ -3557,7 +3801,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
     w.enabled_when = str(n, "enabled_when");
   if (has(n, "disabled_when"))
     w.disabled_when = str(n, "disabled_when");
-  if (has(n, "tooltip"))
+  if (const YAML::Node t = n["tooltip"]; t && t.IsMap())
+    parse_tooltip(ctx, t, w); // §10.2 text: and the tooltip's options
+  else if (has(n, "tooltip"))
     w.tooltip = str(n, "tooltip"); // literal, or a computed expr (starts with '(')
   if (has(n, "autofocus"))
     w.autofocus = flag(n, "autofocus", false);
@@ -3568,6 +3814,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   // A custom type's background: is one of its props, its handler's to read (ARIADNE_SPEC.md 10.4).
   if (has(n, "background") && w.kind != Kind::Custom)
     parse_background(ctx, n["background"], w);
+  // Its font: too; on any other widget the font it and its subtree are drawn in (10.2).
+  if (has(n, "font") && w.kind != Kind::Custom)
+    parse_font(ctx, n["font"], w);
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
   if (has(n, "color") && (w.kind == Kind::Text || w.kind == Kind::Radio || w.kind == Kind::Button ||
@@ -4906,6 +5155,13 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
 // §12 the mount, `w`, around its parsed fragment (its child): its id, scope and name, the scripts
 // and requirements the fragment carries for the Runtime, the holes and channels the mount grants,
 // and the needs the fragment declares. The fragment's warnings go to the host document's.
+// docs/roadmap/ARIADNE_CANVAS.md 5.2 a mounted fragment's main_window: that says show: canvas: read
+// (MountScene::main_window), as what the main view shows while its application is in front.
+bool mounted_main_canvas(const YAML::Node &frag) {
+  const YAML::Node mw = frag.IsMap() ? frag["main_window"] : YAML::Node();
+  return mw && mw.IsMap() && mw["show"] && mw["show"].IsScalar() && mw["show"].Scalar() == "canvas";
+}
+
 CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::string &uri,
                                    const YAML::Node &frag, Ctx &sub, Widget &w) {
   for (const std::string &m : sub.warnings)
@@ -5034,9 +5290,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   w.grants = std::move(grants);
   // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
   // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
-  // the Settings window of the document that loads it while it runs.
+  // the Settings window of the document that loads it while it runs. A main_window: that shows a
+  // canvas is read (ARIADNE_CANVAS.md 5.2): what the main view shows while it is in front.
   for (const char *k : {"main_window", "front"})
-    if (frag.IsMap() && frag[k])
+    if (frag.IsMap() && frag[k] && !(std::string(k) == "main_window" && mounted_main_canvas(frag)))
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
   // ARIADNE_THEMES.md 4.1 (Q11) so is the look: the shell's, never a module's.
@@ -5376,8 +5633,9 @@ void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommand
 }
 
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
-// `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
-// (its keys: are its grants', finish_mount). Null when the fragment has none of them.
+// `sub`: its scene:, scenes:, data: and assets:, its main_window: when it shows a canvas, and the
+// load: node's view: and in_background: (its keys: are its grants', finish_mount). Null when the
+// fragment has none of them.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
                                                                const YAML::Node &frag, Ctx &sub,
@@ -5408,7 +5666,11 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     else
       ctx.warn("ari: load '" + uri + "': in_background: is run or hold — it runs");
   }
-  if (!ms->has_scene() && ms->data.empty())
+  // ARIADNE_CANVAS.md 5.2 its main canvas, in its own context (its bind: and its canvas's are its
+  // own keys).
+  if (mounted_main_canvas(frag))
+    ms->main_window = parse_main_window(sub, frag["main_window"]);
+  if (!ms->has_scene() && ms->data.empty() && !ms->main_window)
     return nullptr;
   return ms;
 }
@@ -7316,6 +7578,37 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
         d.capacity_bytes = false;
         d.full.clear();
       }
+      // IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that each get a copy of every message
+      // this one takes. A bad tee warns and is ignored whole; a name given twice is kept once.
+      if (const YAML::Node tee = e["tee"]) {
+        const std::string self = d.global ? "/" + d.name : d.name;
+        std::vector<std::string> names;
+        std::string why;
+        if (!tee.IsSequence())
+          why = "is not a list of channels";
+        else if (tee.size() > cvc::state_exec::kMaxChannelCopies)
+          why =
+              "names more than " + std::to_string(cvc::state_exec::kMaxChannelCopies) + " channels";
+        for (std::size_t i = 0; why.empty() && tee.IsSequence() && i < tee.size(); ++i) {
+          const YAML::Node t = tee[i];
+          const std::string n = t.IsScalar() ? t.Scalar() : std::string();
+          if (n.empty())
+            why = "names a channel that is empty or not text";
+          else if (n.find('#') != std::string::npos)
+            why = "names '" + n + "', a runtime channel no program sends on";
+          else if (n == self)
+            why = "names the channel itself";
+          else if (std::find(names.begin(), names.end(), n) != names.end())
+            ctx.warn("ari: channels: '" + d.name + "' tee names '" + n + "' twice — kept once");
+          else
+            names.push_back(n);
+        }
+        if (!why.empty()) {
+          ctx.warn("ari: channels: '" + d.name + "' tee " + why + " — ignored");
+          names.clear();
+        }
+        d.tee = std::move(names);
+      }
     }
     if (std::any_of(out.begin(), out.end(),
                     [&](const ChannelDecl &x) { return x.name == d.name; })) {
@@ -7732,8 +8025,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
         if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
              head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
-          if (const auto *s = std::get_if<std::string>(&lst[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
+            out.push_back(std::move(*s)); // "chan" or @chan
       }
     }
     stack.push_back({&lst, 0});
@@ -7804,9 +8097,13 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   for (const KeyBinding &k : r.keys)
     refs_from_script(k.on, refs);
   refs_from_widget(r.root, refs);
+  for (const ChannelDecl &d : r.channels) // IO-1b: each tee: target is a channel the doc sends on
+    refs.insert(refs.end(), d.tee.begin(), d.tee.end());
   for (const std::string &ch : refs) {
     if (ch.find('#') != std::string::npos)
       continue; // a '#'-runtime channel (tick/key/pointer/signal) is never linted
+    if (cvc::state_exec::is_stdio_name(ch))
+      continue; // IO-2: stdin, stdout and stderr are reserved, never declared (ARIADNE.md §8)
     bool declared;
     std::string what;
     if (!ch.empty() && ch.front() == '/') {

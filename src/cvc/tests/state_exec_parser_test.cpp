@@ -1001,6 +1001,26 @@ TEST(Infix, BracketsAndBracesHaveItInBothDialects) {
   EXPECT_EQ(clew("row[i + 1] <- row[i] - 1\n"), "(<- (at row (+ i 1)) (- (at row i) 1))");
 }
 
+// `..` joins (Joe, 2026-12-25): below every number operator, above the comparisons, and a chain
+// is one call. A group or a parenthesized call stays a call of its own.
+// The dump writes the symbol `..` as |..| (bars around any name that starts with a dot and then a
+// dot, as |...|); the reader reads `..` itself as that symbol.
+TEST(Infix, AJoinChainIsOneCall) {
+  EXPECT_EQ(clew("title <- name .. \" (\" .. kind .. \")\"\n"),
+            "(<- title (|..| name \" (\" kind \")\"))");
+  EXPECT_EQ(clew("a .. b == c\nx + 1 .. s\na .. b | c\nprint a .. b\n"),
+            "(== (|..| a b) c)\n(|..| (+ x 1) s)\n(|..| a (|\\|| b c))\n(print (|..| a b))");
+  EXPECT_EQ(clew("{a .. b} .. c\na .. (.. b c)\na .. b .. c .. d\n.. a b\n"),
+            "(|..| (|..| a b) c)\n(|..| a (|..| b c))\n(|..| a b c d)\n(|..| a b)");
+  EXPECT_EQ(sexp("{a .. b .. c} row[i .. j] (.. a b)"),
+            "(|..| a b c)\n(at row (|..| i j))\n(|..| a b)");
+  EXPECT_EQ(clew_error("x <- a .."), "1:8 `..` needs a value after it");
+  // A long chain is one call, so it nests no deeper.
+  parse_options opts = clew_options();
+  opts.max_depth = 2;
+  EXPECT_EQ(dump::dump_all("a .. b .. c .. d .. e", opts), "(|..| a b c d e)");
+}
+
 // The rows of CLEW_GRAMMAR.md's error table that come from infix.
 TEST(Infix, ErrorsSayWhere) {
   EXPECT_EQ(clew_error("x <- a +"), "1:8 `+` needs a value after it");
@@ -1048,6 +1068,34 @@ TEST(Infix, ReadsInSlicesAsItDoesWhole) {
       sliced.push_back(dump::value(v));
     EXPECT_EQ(sliced, whole) << slice << " tokens a slice";
   }
+}
+
+// ++x, --x, x++ and x-- (Joe, 2026-12-25): a ++ or -- joined before a name, an @path or a `(`, or
+// after a name, a path's text, `]`, `)` or `"`, in either dialect and inside parentheses. Postfix
+// binds tighter than prefix and ~, and an index tighter than both, as in C. Apart, ++ is a symbol.
+TEST(Steps, ReadJoinedToTheirPlace) {
+  EXPECT_EQ(sexp("x++ ++x x-- --x"), "(post++ x)\n(++ x)\n(post-- x)\n(-- x)");
+  EXPECT_EQ(sexp("row[i]++ ++row[i] (nth xs 0)++ ++(nth xs 0) *n*++ r[x, y]--"),
+            "(post++ (at row i))\n(++ (at row i))\n(post++ (nth xs 0))\n(++ (nth xs 0))\n"
+            "(post++ *n*)\n(post-- (at r x y))");
+  EXPECT_EQ(sexp("@a.b++ ++@a.b @t.{i}++ @t.{i}.n-- @\"c++\"++ @3++"),
+            "(post++ (ref \"a.b\"))\n(++ (ref \"a.b\"))\n(post++ (ref \"t\" i))\n"
+            "(post-- (ref \"t\" i \"n\"))\n(post++ (ref \"c++\"))\n(post++ (ref \"3\"))");
+  EXPECT_EQ(sexp("(print x++ ++y) xs[i++] ~x++ ~++x 'x++ x++[0]"),
+            "(print (post++ x) (++ y))\n(at xs (post++ i))\n(~ (post++ x))\n(~ (++ x))\n"
+            "(post++ (quote x))\n(at (post++ x) 0)");
+  EXPECT_EQ(clew("y <- x++ * 2\nprint i++ + i++\nn--\n++@hits\n"),
+            "(<- y (* (post++ x) 2))\n(print (+ (post++ i) (post++ i)))\n(post-- n)\n"
+            "(++ (ref \"hits\"))");
+  // Apart, or with nothing a name starts with, ++ is a token as before; post++ is the form's name.
+  EXPECT_EQ(sexp("(++ x) (post-- x) ++ post++ c+ a++b +++ --5 x+++ x-++ a.++"),
+            "(++ x)\n(post-- x)\n++\npost++\nc+\na++b\n+++\n--5\nx+++\nx-++\na.++");
+  // (post++ x) is a level, as @x is: alone it fits max_depth 1, inside a call or around @a not.
+  parse_options opts;
+  opts.max_depth = 1;
+  EXPECT_EQ(dump::dump_all("x++ --y", opts), "(post++ x)\n(-- y)");
+  EXPECT_NE(sexp_error("(f x++)", opts), "no error");
+  EXPECT_NE(sexp_error("++@a", opts), "no error");
 }
 
 TEST(StateRef, ASymbolWhoseNameStartsWithAtDumpsInBars) {

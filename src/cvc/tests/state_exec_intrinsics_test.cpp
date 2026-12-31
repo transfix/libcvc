@@ -9,12 +9,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_host.h> // HZ-4: a future
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h>
 #include <cvc/state/state_exec/detail/lock_home.h> // HZ-4: a lock wait's type name
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
@@ -22,6 +24,7 @@
 #include <cvc/state/state_exec/group_scheduler_ref.h> // S3b (I)
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
+#include <cvc/state/state_exec/printer.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -31,6 +34,7 @@
 #include <cvc/state/state_exec/value_cbor.h> // msg-send: a value on the state bus
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_message_bus.h>
+#include <cvc/volume/volume.h>
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -338,6 +342,22 @@ TEST_F(StateTreeIntrinsicsTest, StateSetTypedChangesTheTypeAloneAsAChange) {
   EXPECT_EQ(fired, 2);
 }
 
+// state-fetch-incr (x++ on @path) is state-incr giving the number the node held before.
+TEST_F(StateTreeIntrinsicsTest, FetchIncrGivesTheNumberBefore) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  EXPECT_EQ(std::get<int64_t>(call("state-fetch-incr", {std::string("f.n")}).v), 0);
+  EXPECT_EQ(root("f.n").value(), "1");
+  EXPECT_EQ(
+      std::get<int64_t>(call("state-fetch-incr", {std::string("f.n"), value_t(int64_t{4})}).v), 1);
+  EXPECT_EQ(std::get<int64_t>(call("state-incr", {std::string("f.n")}).v), 6);
+  EXPECT_EQ(std::get<int64_t>(call("state-fetch-incr", {std::string("f.n"), value_t(0.5)}).v), 6)
+      << "the number before, as it was";
+  EXPECT_EQ(root("f.n").value(), "6.5");
+  root("f.s").value(std::string("x"));
+  EXPECT_THROW(call("state-fetch-incr", {std::string("f.s")}), dsl_error);
+  EXPECT_EQ(root("f.s").value(), "x") << "left as it was";
+}
+
 // state-incr, state-swap and state-cas keep a node's type when the new text is that type's stored
 // form, and make it text otherwise, as they made every node before.
 TEST_F(StateTreeIntrinsicsTest, AtomicUpdatesKeepATypeTheValueFits) {
@@ -523,6 +543,66 @@ TEST_F(StateTreeIntrinsicsTest, TransparentLinkReadsThroughData) {
   auto d = call("state-data-get", {std::string("dhole")});
   ASSERT_TRUE(std::holds_alternative<std::string>(d.v));
   EXPECT_EQ(std::get<std::string>(d.v), "dv");
+}
+
+// A volume or a mesh on a node is a value of the language (volumes and meshes as values, V0):
+// type-of names its kind, print and str give its size, and it is named as the verbs that make one
+// name it. Any other host value is a data object, as before.
+TEST_F(StateTreeIntrinsicsTest, AVolumeOrAMeshIsAValue) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("v").data(boost::any(
+      std::make_shared<const cvc::volume>(app_ctx, cvc::dimension(4, 3, 2), cvc::Float)));
+  auto mesh = std::make_shared<cvc::geometry>(app_ctx);
+  mesh->points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}};
+  mesh->tris().push_back({{0, 1, 2}});
+  mesh->tris().push_back({{0, 1, 3}});
+  mesh->lines().push_back({{0, 3}});
+  root("m").data(boost::any(mesh));
+  root("o").data(boost::any(std::make_shared<const std::vector<int>>(3, 1)));
+  root("n").data(boost::any(std::shared_ptr<const cvc::volume>()));
+
+  const value_t v = call("state-data-get", {std::string("v")});
+  ASSERT_TRUE(std::holds_alternative<data_object_ptr>(v.v));
+  EXPECT_EQ(v.type_name(), "volume");
+  EXPECT_EQ(to_string(v), "#<volume 4x3x2 float>");
+  EXPECT_EQ(std::get<data_object_ptr>(v.v)->type_name, "cvc::volume");
+  EXPECT_EQ(kind_of(*std::get<data_object_ptr>(v.v)), data_kind::volume);
+  // Shared with the node, not copied.
+  EXPECT_EQ(
+      boost::any_cast<std::shared_ptr<const cvc::volume>>(std::get<data_object_ptr>(v.v)->payload),
+      boost::any_cast<std::shared_ptr<const cvc::volume>>(root("v").data()));
+
+  const value_t m = call("state-data-get", {std::string("m")});
+  EXPECT_EQ(m.type_name(), "mesh");
+  EXPECT_EQ(to_string(m), "#<mesh 4 points 1 line 2 tris>");
+  EXPECT_EQ(std::get<data_object_ptr>(m.v)->type_name, "cvc::geometry");
+  auto empty = std::make_shared<data_object>();
+  empty->payload = std::shared_ptr<const cvc::geometry>(std::make_shared<cvc::geometry>());
+  EXPECT_EQ(to_string(value_t(empty)), "#<mesh 0 points>");
+
+  // In a list, as print shows it; the strict printer (ari fmt, state-set) names the kind it
+  // refuses.
+  EXPECT_EQ(to_string(make_list({v, m})), "(#<volume 4x3x2 float> #<mesh 4 points 1 line 2 tris>)");
+  try {
+    (void)print_source(v);
+    ADD_FAILURE() << "a volume was written as text";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_EQ(std::string(e.what()), "a volume can't be written as text");
+  }
+  try {
+    (void)print_source(m);
+    ADD_FAILURE() << "a mesh was written as text";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_EQ(std::string(e.what()), "a mesh can't be written as text");
+  }
+
+  // Any other host value, and a null volume pointer, are data objects as before.
+  for (const char *path : {"o", "n"}) {
+    const value_t o = call("state-data-get", {std::string(path)});
+    ASSERT_TRUE(std::holds_alternative<data_object_ptr>(o.v)) << path;
+    EXPECT_EQ(o.type_name(), "data_object") << path;
+    EXPECT_EQ(to_string(o).rfind("<data_object:", 0), 0u) << to_string(o);
+  }
 }
 
 // A hole on an interior node (an Ariadne `link:` on a subtree): a program chrooted to "mod" reads
@@ -3570,6 +3650,77 @@ TEST_P(AssignFormsTest, AnAtPathIsARef) {
   EXPECT_EQ(text_of("@t.nothing"), "nil");
 }
 
+// @path in every state-path argument (Joe, 2026-12-27): written directly where a built-in takes a
+// state path (path_native), @a.b is the path, as "a.b" is, and the node isn't read; anywhere else
+// it reads the node. t.p holds a path, so a read and the path give different answers.
+TEST_P(AssignFormsTest, AnAtPathWhereABuiltInTakesAPathIsThePath) {
+  text_of(R"((begin (<- @t.p "t.i") (<- @t.i 7)))");
+  EXPECT_EQ(text_of("(state-get @t.p)"), R"("t.i")") << "t.p itself, not the node it names";
+  EXPECT_EQ(text_of("(state-exists @no.such)"), "#f") << "no node needed";
+  EXPECT_EQ(text_of(R"((begin (state-set @t.new "x") (state-get "t.new")))"), R"("x")");
+  EXPECT_EQ(text_of(R"((begin (<- i 3) (state-set @t.row.{i} "z") (state-get "t.row.3")))"),
+            R"("z")")
+      << "segments are evaluated";
+  EXPECT_EQ(text_of(R"((begin (<- @t.k "row") (state-set (ref "t" @t.k 4) "w") )"
+                    R"((state-get "t.row.4")))"),
+            R"("w")")
+      << "a segment's @t.k is a read";
+  EXPECT_EQ(text_of(R"((state-get (string.join (list @t.p) "")))"), R"("7")")
+      << "inside another call, a read";
+  EXPECT_EQ(text_of(R"((state-get (or @t.p "t.none")))"), R"("7")")
+      << "the grammar's example: inside another expression, a read";
+  EXPECT_EQ(text_of("(begin (defun g (p) (state-get p)) (g @t.p))"), R"("7")")
+      << "a function of the program's gets the value";
+  EXPECT_EQ(text_of(R"((begin (<- @box "elsewhere") (msg-send @box "hi") )"
+                    R"((list (msg-pending @box) (msg-pending "elsewhere"))))"),
+            "(1 0)")
+      << "a channel is a path argument too";
+}
+
+TEST(PathNative, AMarkIsKeptReplacedAndRead) {
+  const native_fn plain = [](call_args) -> value_t { return value_t(); };
+  EXPECT_EQ(path_args_of(plain), 0u);
+  const native_fn marked = with_path_args(plain, 1);
+  EXPECT_EQ(path_args_of(marked), 1u);
+  EXPECT_EQ(path_args_of(with_path_args(marked, 4)), 4u) << "replaced, not nested";
+  EXPECT_EQ(path_args_of(with_path_args(marked, 0)), 0u) << "0 unmarks";
+  EXPECT_TRUE(is_path_arg(1, 0, 3));
+  EXPECT_FALSE(is_path_arg(1, 1, 3));
+  EXPECT_TRUE(is_path_arg(kLastPathArg, 2, 3)) << "the last, whatever the count";
+  EXPECT_FALSE(is_path_arg(kLastPathArg, 1, 3));
+  environment_ptr env = builtins::make_default_environment();
+  builtins::register_fn(env, "f", plain);
+  builtins::mark_path_args(env, "f", 2);
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("f")->v)), 2u);
+  builtins::mark_path_args(env, "unbound", 1);
+  EXPECT_EQ(env->lookup("unbound"), nullptr) << "nothing to mark, nothing bound";
+  // The intrinsics declare theirs.
+  scheduler sched;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  register_intrinsics(env, &ictx);
+  for (const char *name : {"state-get", "state-set", "state-data-get", "msg-send", "msg-recv",
+                           "state-expire", "lock-query"})
+    EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup(name)->v)), 1u) << name;
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("state-unwatch")->v)), 0u)
+      << "a watch id, not a path";
+}
+
+// A lint reads the path a program names in its text: a string, or @a.b / (ref seg ...) whose
+// segments are all written out.
+TEST(PathNative, ALiteralPathIsReadFromAProgramsText) {
+  const auto lit = [](const std::string &src) {
+    return literal_state_path(parse(src)).value_or("<none>");
+  };
+  EXPECT_EQ(lit(R"("a.b")"), "a.b");
+  EXPECT_EQ(lit("@a.b"), "a.b");
+  EXPECT_EQ(lit(R"((ref "t" "row" 3))"), "t.row.3");
+  EXPECT_EQ(lit("@t.row.{i}"), "<none>") << "a computed segment";
+  EXPECT_EQ(lit("@{p}"), "<none>");
+  EXPECT_EQ(lit("(f)"), "<none>");
+  EXPECT_EQ(lit("x"), "<none>");
+}
+
 // The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is
 // (at x i), a place as nth and get-attr are; @a.{i} joins its segments; a string is no longer a
 // place, and its error says what to write instead.
@@ -3599,6 +3750,55 @@ TEST_P(AssignFormsTest, APathSegmentInBracesIsAValue) {
   EXPECT_EQ(root()("t.row.3").valueTypeName(), "int");
   EXPECT_EQ(text_of("(begin (<- @cur.k \"row\") @t.{@cur.k}.3)"), "7");
   EXPECT_EQ(text_of("(begin (<- p \"t.row.3\") @{p})"), "7");
+}
+
+// ++x, --x, x++ and x-- (Joe, 2026-12-25): C's values, ++x the new and x++ the old, on a name, a
+// state node and an element.
+TEST_P(AssignFormsTest, StepsGiveCsValues) {
+  EXPECT_EQ(text_of("(begin (<- i 5) (list (post++ i) i (++ i) i (post-- i) (-- i) i))"),
+            "(5 6 7 7 7 5 5)");
+  // Joined; arguments run left to right, so i++ + i++ is defined.
+  EXPECT_EQ(text_of("(begin (<- i 1) (list (+ i++ i++) i))"), "(3 3)");
+  EXPECT_EQ(text_of("(begin (<- f 1.5) (list f++ f))"), "(1.5 2.5)");
+  // In a function, n++ changes n where it is bound.
+  EXPECT_EQ(text_of("(begin (<- n 0) (defun bump () n++) (bump) (bump) n)"), "2");
+  EXPECT_ERROR("(begin (<- m 9223372036854775807) m++)", "ArithmeticError", "integer overflow");
+  EXPECT_ERROR("(begin (<- s \"a\") s++)", "TypeError", "not a number");
+  EXPECT_ERROR("nobody++", "NameError", "'nobody' isn't bound");
+  EXPECT_ERROR("(post++ 5)", "TypeError", "post++: can't assign to 5");
+  EXPECT_ERROR("(++ x y)", "TypeError", "++: expected one place, got 2");
+  EXPECT_ERROR("(-- \"t.n\")", "TypeError", "--: a string isn't a place");
+}
+
+TEST_P(AssignFormsTest, StepsOnAStateNodeAreOneAtomicUpdate) {
+  EXPECT_EQ(text_of("(list @t.n++ ++@t.n)"), "(0 2)") << "a node never written counts as 0";
+  EXPECT_EQ(root()("t.n").value(), "2");
+  EXPECT_EQ(text_of("(list @t.n-- --@t.n)"), "(2 0)");
+  EXPECT_EQ(text_of("(begin (<- k \"n\") (list @t.{k}++ @t.{k}++))"), "(0 1)");
+  EXPECT_EQ(root()("t.n").value(), "2");
+  root()("t.c").value(5);
+  EXPECT_EQ(text_of("(list @t.c++ @t.c)"), "(5 6)");
+  EXPECT_EQ(root()("t.c").valueTypeName(), "int") << "an int counter stays an int";
+  // A segment's @path is read, as in any (ref seg ...), and the call form takes @path as the path.
+  EXPECT_EQ(text_of("(begin (<- @t.key \"r\") (list @t.{@t.key}++ ++(ref \"t\" @t.key)))"),
+            "(0 2)");
+  EXPECT_EQ(root()("t.r").value(), "2");
+  EXPECT_EQ(text_of("(list (state-fetch-incr @t.r) (state-incr @t.r 5) @t.r)"), "(2 8 \"8\")")
+      << "both give numbers; the node has no type, so it reads as text";
+  EXPECT_EQ(text_of("(state-fetch-incr @t.made)"), "0") << "the path, not the node's value";
+  EXPECT_EQ(root()("t.made").value(), "1");
+}
+
+TEST_P(AssignFormsTest, StepsOnAnElement) {
+  EXPECT_EQ(text_of("(begin (<- xs (list 1 2)) (list xs[0]++ ++xs[1] xs))"), "(1 3 (2 3))");
+  EXPECT_EQ(text_of("(begin (<- d (dict \"w\" 640)) "
+                    "(list d[\"w\"]-- (-- (get-attr d \"w\")) (get-attr d \"w\")))"),
+            "(640 638 638)");
+  EXPECT_EQ(text_of("(begin (<- r (list (list 0 0) (list 0 0))) (<- x 1) (<- y 0) r[x, y]++ "
+                    "++r[x, y] (++ (nth (nth r 0) 1)) r)"),
+            "((0 1) (2 0))");
+  EXPECT_ERROR("(post++ (at '(1 2) 0))", "TypeError", "would change the program");
+  EXPECT_ERROR("(begin (<- xs (list \"a\")) xs[0]++)", "TypeError", "not a number");
 }
 
 TEST_P(AssignFormsTest, AStringIsNotAPlace) {
@@ -3658,6 +3858,11 @@ TEST(AssignFormsSteps, EachFormTakesTheStepsOfTheCallItStandsFor) {
             steps("(begin (<- l (list 1)) (set-nth l 0 2))"));
   EXPECT_EQ(steps("(begin (<- d (dict)) (<- (get-attr d \"k\") 2))"),
             steps("(begin (<- d (dict)) (set-attr d \"k\" 2))"));
+  // ++x and x++ step as the calls they stand for, the delta (1 or -1) their last argument.
+  EXPECT_EQ(steps("(++ @t.a)"), steps("(state-incr \"t.a\" 1)"));
+  EXPECT_EQ(steps("@t.a++"), steps("(state-fetch-incr \"t.a\" 1)"));
+  EXPECT_EQ(steps("(begin (<- l (list 1)) l[0]++)"),
+            steps("(begin (<- l (list 1)) (fetch-incr-at l 0 1))"));
 }
 
 TEST(StateRefAndPut, AValueIsReadAsItsTypeSays) {
