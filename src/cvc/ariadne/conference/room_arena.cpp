@@ -44,14 +44,17 @@ std::string own_leaf(const std::string &room_id, const std::string &pid, const c
 }
 
 // An ask, one past LAST: touched first, as a new leaf's first write has to be (the distributed
-// state adapter's attach race), and so sent again when the relay missed the last.
+// state adapter's attach race), and so sent again when the relay missed the last. Pinned with its
+// ancestors, which the write signals: a client asks for its own participant while its connection's
+// thread may be applying the relay's delete of it.
 std::uint64_t ask(cvc::app &app, const std::string &path, std::uint64_t last, const char *word) {
   std::uint64_t seq = std::max(last, parse_arena_request(text_at(app, path)).seq) + 1;
   if (seq == 0) // past the largest there is: any other number is a new ask, and 0 is none
     seq = 1;
-  cvc::state &n = app.root()(path);
-  n.touch();
-  n.value(std::to_string(static_cast<unsigned long long>(seq)) + ":" + word);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().sharedChild(path, &chain);
+  n->touch();
+  n->value(std::to_string(static_cast<unsigned long long>(seq)) + ":" + word);
   return seq;
 }
 
