@@ -344,7 +344,10 @@ private:
     for (const symbol &p : cls.params)
       params.push_back().value(p.name);
     node("__variadic__").value(std::string(cls.variadic ? "1" : "0"));
-    if (cls.path_params != 0) // the @name parameters; absent for none, as an older writer wrote
+    // The @name parameters; absent for none, as an older writer wrote. A reader from before them
+    // (libcvc before #2202) skips this node, so a closure restored there takes node values where
+    // its @ parameters took paths: restore such a snapshot only on a libcvc that has them.
+    if (cls.path_params != 0)
       node("__path_params__").value(std::to_string(cls.path_params));
     env_ref(node("__env__"), cls.env_snapshot);
     cvc::state &items = node("__body__");

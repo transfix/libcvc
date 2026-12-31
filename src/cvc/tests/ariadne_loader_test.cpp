@@ -8673,6 +8673,15 @@ TEST(AriadneChannelLint, EveryFormOfAProgramIsLinted) {
   EXPECT_TRUE(quoted.ok) << quoted.error << ": quoted data is not a use";
 }
 
+// A functions: defun whose parameter list it refuses when it runs is warned about at load.
+TEST(AriadneChannelLint, ABadAtParameterInFunctionsWarnsAtLoad) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("functions: |\n  (defun f (@a.b) 1)\nwindows: []\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "functions: 'f': ")) << "no warning";
+  EXPECT_TRUE(has_warning(r, "@a.b: a path parameter is @ and a name"));
+}
+
 // A function that writes its own @ parameter as @name in its body is warned about, with or
 // without a channels: block; the document still loads.
 TEST(AriadneChannelLint, AnAtParameterWrittenInItsBodyWarns) {

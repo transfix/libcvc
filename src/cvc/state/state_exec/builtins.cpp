@@ -1703,9 +1703,17 @@ std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_
         std::uint32_t &mask = channels[fname];
         if (((d.paths >> i) & 1u) == 0 || ((mask >> i) & 1u) != 0)
           continue;
+        // The parameter by name, or as @{in}: (ref in), which a path place takes as the path.
         const auto names_param = [&](const value_t &a) {
-          const auto *s = std::get_if<symbol>(&a.v);
-          return s && s->name == d.params[i];
+          if (const auto *s = std::get_if<symbol>(&a.v))
+            return s->name == d.params[i];
+          const auto *l = std::get_if<list_ptr>(&a.v);
+          if (!l || !*l || (*l)->size() != 2)
+            return false;
+          const auto *h = std::get_if<symbol>(&(**l)[0].v);
+          const auto *s = std::get_if<symbol>(&(**l)[1].v);
+          return h && s && s->name == d.params[i] &&
+                 detail::special_form_of(h->name) == detail::special_form::ref;
         };
         bool used = false;
         for (std::size_t b = 3; b < d.form->size() && !used; ++b)

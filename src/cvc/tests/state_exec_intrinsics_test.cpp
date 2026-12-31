@@ -3736,6 +3736,19 @@ TEST_P(AssignFormsTest, AnAtParameterTakesAPath) {
   EXPECT_ERROR("(lambda (\"x\") 1)", "TypeError", "param must be a symbol or @name");
 }
 
+// The two evaluators agree on @ parameter lists and on the function a call applies: a method takes
+// no @ parameter, a defun's errors name defun, and an argument that binds the call's name anew
+// changes the function for the arguments after it (which take paths) and for the call.
+TEST_P(AssignFormsTest, BothEvaluatorsReadAtParametersAndCalleesAlike) {
+  EXPECT_ERROR("(defclass C (m (self @p) p))", "TypeError", "defclass: param must be symbol");
+  EXPECT_ERROR("(defun f (\"x\") 1)", "TypeError", "defun: param must be a symbol or @name");
+  EXPECT_ERROR("(defun f (@a.b) 1)", "TypeError", "defun: @a.b: a path parameter is @ and a name");
+  text_of(R"((<- @q.lines "a value"))");
+  EXPECT_EQ(text_of("(begin (defun show (x @ch) ch) (defun plain (x ch) ch) (<- f plain) "
+                    "(defun call-it () (f (<- f show) @q.lines)) (call-it))"),
+            R"("q.lines")");
+}
+
 // A function with @name parameters keeps them when it is written to the state tree and read back
 // (state_value_codec: a snapshot, a restore, a spawned function's copy).
 TEST_P(AssignFormsTest, AnAtParameterSurvivesASnapshot) {
@@ -3832,6 +3845,17 @@ TEST(PathNative, AChannelPassedToAnAtParameterIsReadFromAProgramsText) {
   EXPECT_TRUE(refs[0].empty() && refs[1].empty() && refs[2].empty()) << "names, not paths";
   EXPECT_EQ(refs[3], (std::vector<std::string>{"x.in", "x.up", "s.in", "c"}))
       << "pipe's through relay; a computed segment and note's state path are not channels";
+}
+
+// A body that passes its channel parameter as @{out}, the node its path names, uses the path in a
+// msg-* verb's path place, so the lint counts the argument as it does for `out`.
+TEST(PathNative, AChannelParameterWrittenInBracesIsCounted) {
+  const std::vector<value_t> programs = {parse("(defun put (@out v) (msg-send @{out} v))"),
+                                         parse(R"((begin (put @x.up 1) (put "q" 2)))")};
+  const std::vector<std::vector<std::string>> refs = static_channel_refs(programs);
+  ASSERT_EQ(refs.size(), 2u);
+  EXPECT_EQ(refs[1], (std::vector<std::string>{"x.up", "q"}));
+  EXPECT_TRUE(path_param_warnings(programs).empty()) << "@{out} is the parameter's node";
 }
 
 // A body that writes one of its own @ parameters as @name names a node of that name, not the path

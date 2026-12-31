@@ -4387,6 +4387,14 @@ std::vector<FunctionDef> parse_functions(Ctx &ctx, const YAML::Node &node,
                clip_form(form));
       continue;
     }
+    // A parameter list the defun refuses when it runs (@a.b, @ with &rest, ...): said at load.
+    try {
+      se::closure params;
+      se::read_closure_params((**l)[2], "defun", params);
+    } catch (const std::exception &e) {
+      ctx.warn("ari: " + where + "functions: '" + name->name + "': " + e.what() +
+               " (it fails when the function is defined)");
+    }
     const auto same = std::find_if(out.begin(), out.end(),
                                    [&](const FunctionDef &f) { return f.name == name->name; });
     if (same != out.end()) {

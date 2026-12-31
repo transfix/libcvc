@@ -1,6 +1,7 @@
 #include "assign_forms.h"
 #include "builtin_class.h"
 #include "closure_natives.h" // detail::class_constructor
+#include "scope_mark.h"      // find_marked: a call's function, as the stackless evaluator finds it
 #include "special_forms.h"
 
 #include <atomic>
@@ -371,29 +372,44 @@ value_t evaluator::eval_form(const value_t &expr, const environment_ptr &env) {
   }
 
   // --- Function call (built-in or user-defined) ---
-  auto *func_val = env->lookup(name);
-  if (!func_val)
+  // The function is what the name finds when it is used, as the stackless evaluator's callee_of
+  // has it: an argument that binds the name anew changes it for the arguments after it (which
+  // of them take paths) and for the call.
+  detail::scope_mark mark;
+  const auto *found = detail::find_marked(env.get(), name, mark);
+  if (!found)
     throw dsl_error("NameError", "unknown function: " + name);
+  const auto callee = [&]() -> const value_t & {
+    if (!detail::mark_holds(env.get(), mark)) {
+      found = detail::find_marked(env.get(), name, mark);
+      if (!found)
+        throw dsl_error("NameError", "unknown function: " + name);
+    }
+    return found->second;
+  };
   // with-lock waits and releases through a scheduler's process (docs/STATE_EXEC_LOCKS.md 5.5).
-  if (detail::lock_ops_of(*func_val))
+  if (detail::lock_ops_of(found->second))
     throw dsl_error("TypeError", "with-lock needs a scheduler");
 
   // Evaluate arguments: one a native or a closure (@name) declares a state path is
-  // path_argument's.
-  const std::uint32_t paths = callee_path_args(*func_val);
+  // path_argument's. Only a form (a list) can be a path there.
   spare_values evaled_values(spare_vectors_, args.size());
   std::vector<value_t> &evaled = evaled_values.values;
-  for (std::size_t i = 0; i < args.size(); ++i)
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::uint32_t paths =
+        std::holds_alternative<list_ptr>(args[i].v) ? callee_path_args(callee()) : 0;
     evaled.push_back(paths != 0 && is_path_arg(paths, i, args.size())
                          ? path_argument(args[i], env)
                          : eval_internal(args[i], env));
+  }
 
+  const value_t &func = callee();
   // native_fn
-  if (auto *fn = std::get_if<native_fn>(&func_val->v))
+  if (auto *fn = std::get_if<native_fn>(&func.v))
     return (*fn)(call_args(evaled, &ctx_));
 
   // closure
-  if (auto *cp = std::get_if<closure_ptr>(&func_val->v))
+  if (auto *cp = std::get_if<closure_ptr>(&func.v))
     return apply_closure(*cp, evaled);
 
   throw dsl_error("TypeError", "not callable: " + name);
@@ -587,7 +603,8 @@ value_t evaluator::do_quote(const std::vector<value_t> &args) {
   return args[0];
 }
 
-value_t evaluator::do_lambda(const std::vector<value_t> &args, const environment_ptr &env) {
+value_t evaluator::do_lambda(const std::vector<value_t> &args, const environment_ptr &env,
+                             const char *form) {
   if (args.size() < 2)
     throw dsl_error("TypeError", "lambda: expected at least 2 arguments");
   auto cls = std::make_shared<closure>();
@@ -595,9 +612,9 @@ value_t evaluator::do_lambda(const std::vector<value_t> &args, const environment
     // empty params
   } else if (!std::holds_alternative<list_ptr>(args[0].v)) {
     // single-symbol shorthand - not standard but handle gracefully
-    throw dsl_error("TypeError", "lambda: params must be a list");
+    throw dsl_error("TypeError", std::string(form) + ": params must be a list");
   }
-  read_closure_params(args[0], "lambda", *cls); // symbols, &rest, @name
+  read_closure_params(args[0], form, *cls); // symbols, &rest, @name
   cls->body = std::vector<value_t>(args.begin() + 1, args.end());
   cls->env_snapshot = env;
   // Bound back into env (a defun, a method, a lambda set there), it is a cycle that only the
@@ -721,7 +738,7 @@ value_t evaluator::do_defun(const std::vector<value_t> &args, const environment_
 
   // Build (lambda (params...) body...)
   std::vector<value_t> lambda_args(args.begin() + 1, args.end());
-  auto func = do_lambda(lambda_args, env);
+  auto func = do_lambda(lambda_args, env, "defun");
   env->set(name_sym->name, func);
   return func;
 }
@@ -813,6 +830,12 @@ value_t evaluator::do_defclass(const std::vector<value_t> &args, const environme
     if (!method_name_sym)
       continue;
 
+    // A method's parameters are symbols and &rest, as the stackless evaluator reads them: no
+    // @name (ARIADNE_SPEC.md 11.2).
+    if (const auto *pl = mlist.size() > 1 ? std::get_if<list_ptr>(&mlist[1].v) : nullptr; pl && *pl)
+      for (const value_t &p : **pl)
+        if (!std::holds_alternative<symbol>(p.v))
+          throw dsl_error("TypeError", "defclass: param must be symbol");
     // Create closure for the method (do_lambda tracks the scope it captures)
     std::vector<value_t> lambda_args(mlist.begin() + 1, mlist.end());
     auto method_val = do_lambda(lambda_args, env);

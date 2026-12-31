@@ -254,7 +254,9 @@ private:
   value_t do_for(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_set(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_quote(const std::vector<value_t> &args);
-  value_t do_lambda(const std::vector<value_t> &args, const environment_ptr &env);
+  // `form` names the form in its errors: "lambda", or "defun" for do_defun's.
+  value_t do_lambda(const std::vector<value_t> &args, const environment_ptr &env,
+                    const char *form = "lambda");
   value_t do_return(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_let(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_super(const std::vector<value_t> &args, const environment_ptr &env);

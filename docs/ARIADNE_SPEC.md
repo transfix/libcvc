@@ -4797,7 +4797,8 @@ is a binding the state verbs add, and a program may rebind it.
   - `with-lock`'s `key`, or an element of a `(list …)` there, and `lock-query`'s prefix (§11.6);
   - the first argument of every `state-*` and `msg-*` verb that takes a path;
   - `data-save`'s path, the inputs of a job's verb and the target of its `-start` form, and the
-    data arguments of the `mol.*` and `grid-contours.*` verbs that take a path (§11.7);
+    data arguments of the `mol.*`, `grid-contours.*` and `point-classes.*` verbs and of
+    `contours.info` that take a path (§11.7);
   - an argument of a function of the program's own whose parameter is written `@name` (`lambda`,
     below), in a call that names the function: `(relay @p.in @p.up string.upper)`.
 
@@ -4827,9 +4828,10 @@ is a binding the state verbs add, and a program may rebind it.
     with `k` = `""` as all of `cache`. The error gives that reading:
     `@in: "cache." is not a well-formed state path (an empty or space-padded segment): the tree
     would read it as "cache"`. A leading `/` (an app-root channel, §12) is part of its segment.
-  - In the body, the parameter is written `in`, its path, or `@{in}`, the node. `@in` there is
-    the node named "in", whatever the caller passed: the loader and `cvc exec` warn about it,
-    naming the function and what to write (`send: @ch in the body is the state node "ch", not
+  - In the body, the parameter is written `in`, its path, or `@{in}`, the node: `@{in}` and
+    `(state-ref in)` read its typed value, and `(state-get in)` its text, as for any path. `@in`
+    there is the node named "in", whatever the caller passed: the loader and `cvc exec` warn about
+    it, naming the function and what to write (`send: @ch in the body is the state node "ch", not
     the parameter @ch: write ch for its path, or @{ch} for its node`). `@in.x` warns too, and
     `@{in}.x` is the node under the path.
   - The path is used where the function uses it, in the caller's process, so it is relative to
@@ -4839,10 +4841,16 @@ is a binding the state verbs add, and a program may rebind it.
     on a parameter past the 31st and `@` with `&rest`. A method of a class (`defclass`) takes no
     `@` parameters.
   - The function keeps its `@` parameters when it is copied: by a snapshot or a restore of its
-    process, or by `spawn` of the function.
+    process, or by `spawn` of the function. A spawn's arguments are values, evaluated in the
+    parent: `(spawn-opts (dict "args" (list "p.in" "p.up")) …)` passes the paths as strings,
+    and `@p.in` there reads the node.
+  - `with-lock` takes a path forwarded this way: `(defun guarded (@k) (with-lock k …))` then
+    `(guarded @acct.s)` locks `acct.s`. With a plain `k`, the call reads the node and locks the
+    key its text names ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1).
   - A channel lint (§12) counts an argument passed to an `@` parameter that the function uses as
     a channel (as a `msg-*` verb's first argument, or by passing it on to another such
-    parameter): `(relay @p.in @p.up string.upper)` uses `p.in` and `p.up`.
+    parameter, written `out` or `@{out}`): `(relay @p.in @p.up string.upper)` uses `p.in` and
+    `p.up`. Only `defun` is followed: a `lambda` bound with `<-` is left to the run-time check.
 - `(defun name (param…) body…)`: `lambda`, and binds `name` to the closure in the current scope.
   It gives the closure.
 - `(return e)`: leaves the innermost function call with the value of `e`.
