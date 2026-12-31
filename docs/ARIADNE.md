@@ -348,6 +348,27 @@ on_tick: |
 without an `on_key:` of its own. It is emptied when the host says its window lost the focus, so a
 key let go elsewhere does not stay held.
 
+`ariadne.input.pad` is the same for the gamepad, where the host reads one (arigl): a JSON object
+of what is pushed now, `{"A":1,"LeftX":-0.5}`, a button 1, a trigger 0 to 1 and a stick -1 to 1,
+left and up below zero. An input that reads zero is not in it, where `(get-attr)` raises a
+`KeyError`, and a document no gamepad was read for has no leaf at all: give each a default. The
+sticks are as the gamepad reports them, with no dead zone, and a stick at rest may read a few
+hundredths, so take a small push as none:
+
+```yaml
+on_tick: |
+  (let ((pad (state-get "ariadne.input.pad")))
+    (let ((x (if (is-null pad)
+                 0.0
+                 (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+      (state-set "ship.x" (+ (float (state-get "ship.x"))
+                             (* 120.0 (float (state-get "ariadne.frame.dt"))
+                                (if (< (math.abs x) 0.15) 0.0 x))))))
+```
+
+It goes to the document while no application has the focus, or to the application that has it (when
+it holds `delegate.keys`), so a stick moves one game at a time.
+
 A `load:`ed module's own `on_tick:` is a tick resident too, one per mount (§6.3): chrooted to the
 mount's sub-prefix, with the mount's functions (§6.6), on the channel
 `<owner>#tick@<sub-prefix>`, and woken with the document's each drain. It starts the first frame
@@ -4752,6 +4773,7 @@ entry's warning already says so. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `relay.wss` | the host joins a relay at a `wss://` URL (`--relay`, a `relay:` block's `url:`, `relay-open`), its certificate verified as an `https://` request's: a browser page's own WebSocket, or natively libcurl's TLS (§9.8.3). A fact of the build, so a launcher can read it from `ari host-info --json` and pick `wss://` or another URL before it starts the host |
   | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
@@ -11318,10 +11340,11 @@ server's state, its scene included, is then a document and a stock host:
 
 ```yaml
 relay:
-  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), or ws:// (plain)
+  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), ws:// (plain) or wss:// (TLS)
   room: ops                           # the relay's --room (default standup)
   token: env:OPS_ROOM_TOKEN           # env:NAME, file:PATH, or credential:NAME / oidc:NAME
-  ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
+  ca: certs/ops-ca.pem                # grpcs://, wss://: the CA (default: gRPC's roots for
+                                      # grpcs://, the system's for wss://)
   subscribe: [cyprov]                 # the published namespaces to mirror
   optional: true                      # runs without the relay too (default false)
   entities: true                      # draws the room's vehicles (default false)
@@ -11335,8 +11358,8 @@ relay:
   `(oidc-sign-in ...)` keeps, §10.5; `--relay-credential NAME` on the command line), the token is
   read from the host's credential store at every join.
   - The credential must be bound to the relay's origin by a policy line, and that origin allowed:
-    `https://host:port` for `grpcs://`, `http://host:port` for `grpc://` and `ws://`, as in
-    `credential ops-sso https://ops.example.com:7700`.
+    `https://host:port` for `grpcs://` and `wss://`, `http://host:port` for `grpc://` and
+    `ws://`, as in `credential ops-sso https://ops.example.com:7700`.
   - The join waits until the credential holds a token (a sign-in the document starts), and
     happens from the host's frames. Until then `room-call` answers `unavailable`.
 - **Reconnects.** Once joined, a connection the relay closes (a restart, `host.disconnect`, a
@@ -11462,9 +11485,35 @@ relay:
     `conf.rooms.<room>` in the app's tree.
   - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
     relay): the load warns.
-- **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
-  TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
-  TLS for browsers, and the native client has no `wss://` yet.
+- **TLS for native clients.** A native host reaches a relay over TLS two ways, and checks its
+  certificate the same way on both: against `ca:` / `--relay-ca` alone when it is given, else
+  against default roots, and with the URL's host (or address) named by the certificate.
+  - `grpcs://host:port`: `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over TLS.
+    The default roots are gRPC's.
+  - `wss://host[:port]/path` (transfix/libcvc#2093): the WebSocket listener stays plain, and a
+    reverse proxy in front of it ends TLS, as a site publishes a relay beside its web pages on 443
+    (`wss://example.com/relay-ws`). Browsers and native hosts dial the same URL, the path
+    included. Natively, libcurl makes the TLS connection and verifies it as it does for the host's
+    `https://` requests: the default roots are the system's (on Windows its certificate store), a
+    proxy the environment names (`https_proxy`) is tunnelled through, and ALPN offers `http/1.1`
+    alone, so a site that also speaks HTTP/2 takes the upgrade. The same WebSocket then runs over
+    it as over `ws://`.
+  - A certificate that fails says why, where an unreachable relay is said: `relay: could not reach
+    wss://example.com/relay-ws: the relay's certificate failed verification: SSL certificate
+    problem: unable to get local issuer certificate`, or, for a certificate that names another
+    host, `... SSL: no alternative certificate subject name matches target hostname
+    'example.com'` (libcurl's words). A required block fails the load with it; an optional block runs on, its
+    `relay.status` `unreachable: could not reach wss://...: the relay's certificate failed
+    verification: ...`, and is dialed again as any unreachable relay is.
+  - The CA is the CA alone. A `--relay-ca` or `ca:` file that can't be read or is empty is an
+    error (it would mean the default roots). A libcurl whose TLS can't take a CA from memory
+    (GnuTLS, and others, in some builds) fails the dial rather than fall back to the system's
+    roots: `could not reach wss://...: this build's libcurl (GnuTLS/3.8.3) can't verify against a
+    relay's own CA; dial grpcs://`.
+  - A build without libcurl 7.77 or later, or with a libcurl without TLS, refuses `wss://` before
+    it dials: `relay: wss://...: this build has no TLS for a relay's WebSocket (...)`. The
+    capability `relay.wss` (§5.7) says whether a host dials it, so a document can ask
+    `(has? "relay.wss")` and a launcher can read `ari host-info --json` before it picks a URL.
 - **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
   `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
   to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the

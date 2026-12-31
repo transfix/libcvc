@@ -165,6 +165,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/state_value_codec.h
   ../../inc/cvc/state/state_exec/snapshot_digest.h
   ../../inc/cvc/state/state_exec/data_job.h
+  ../../inc/cvc/state/state_exec/data_kind.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
   ../../inc/cvc/state/state_exec/process_snapshot.h
@@ -500,6 +501,7 @@ set(SOURCE_FILES
   state/state_exec/value_cbor.cpp
   state/state_exec/snapshot_digest.cpp
   state/state_exec/data_job.cpp
+  state/state_exec/data_kind.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
   state/state_exec/printer.cpp
@@ -602,6 +604,7 @@ set(SOURCE_FILES
   state/state_transport.cpp
   state/state_transport_inproc.cpp
   state/state_transport_ipc.cpp
+  state/pose_snapshot_frame.cpp
   media/media_router.cpp
   media/media_rungs.cpp
   media/media_opus.cpp
@@ -1076,6 +1079,7 @@ option(CVC_ENABLE_GRPC "Enable gRPC-based state_transport (Phase 3e)" OFF)
 # (protobuf) + Boost.Beast (native) — independent of CVC_ENABLE_GRPC. OFF by default so a build with
 # no protobuf in its deps is unaffected; the wasm/conference builds turn it ON.
 option(CVC_ENABLE_WS "Enable WebSocket-based state_transport (wasm interop)" OFF)
+option(CVC_REQUIRE_WSS "With CVC_ENABLE_WS natively: the wss:// tests fail where they would skip, and configure stops without libcurl 7.77+ (CI's lanes)" OFF)
 # A sandboxed Ariadne document (a file: or remote: one) in an OS process of its own, ari-sandbox,
 # which talks to the shell over a private pipe carrying the state transport's protobuf Frame
 # (state_transport_pipe; docs/roadmap/ARIADNE_SHELL_SH17.md 4.10, SH17b; Joe, 2026-12-01: "Keep
@@ -2893,6 +2897,21 @@ endif()
 if(CVC_ENABLE_WS)
   message(STATUS "cvc::state: WebSocket transport ENABLED")
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_WS)
+  # A native client dials wss:// through libcurl 7.77 or later (state_transport_ws.cpp's
+  # CVC_WS_TLS); whether that libcurl has TLS is known only as it runs (dials_wss), so with
+  # CVC_REQUIRE_WSS it is the tests that fail.
+  set(_cvc_curl_version "${CURL_VERSION_STRING}")
+  if(NOT _cvc_curl_version AND CURL_VERSION)
+    set(_cvc_curl_version "${CURL_VERSION}")
+  endif()
+  if(NOT EMSCRIPTEN AND (TARGET CURL::libcurl OR CURL_FOUND) AND
+     _cvc_curl_version VERSION_GREATER_EQUAL 7.77)
+    message(STATUS "cvc::state: WebSocket transport dials wss:// (libcurl ${_cvc_curl_version})")
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(WARNING "CVC_REQUIRE_WSS: wss:// needs libcurl 7.77 or later, and this configure "
+                    "found '${_cvc_curl_version}' (empty: none, or its version unknown); the "
+                    "wss:// tests fail if it can't")
+  endif()
 endif()
 if(CVC_STATE_MEMORY_MANAGER)
   target_compile_definitions(cvc PUBLIC CVC_STATE_MEMORY_MANAGER)

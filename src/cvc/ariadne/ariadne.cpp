@@ -17,6 +17,7 @@
 #include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/signals2/connection.hpp> // the read-lane cache's watch on the state tree
 #include <cassert>
@@ -1124,11 +1125,13 @@ public:
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
-    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
-    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
-        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
-        "return", "quote", "yield", "break", "<-", "ref"}));
+    // call the lane's builtins govern (a write finds no state-put here), and so are ++x, --x, x++
+    // and x-- (no state-incr or incr-at here); ref reads through state-ref; `<<-` stays out, since
+    // it writes a scope that encloses the predicate's own.
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
+        std::set<std::string>{"if",  "begin",  "and",   "or",  "&&",     "||",    "let",   "while",
+                              "for", "lambda", "defun", "set", "return", "quote", "yield", "break",
+                              "<-",  "ref",    "++",    "--",  "post++", "post--"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -3342,6 +3345,15 @@ struct Runtime::Impl {
   bool keys_held_changed_ = false;
   std::string keys_held_text_ = "[]"; // what ariadne.input.keys last got
   void note_key_held(const InputEvent &ev);
+  // ARIADNE_CANVAS_CV10.md 5.4 each gamepad slot's readings now as JSON ("" for none; post_pad,
+  // under keys_held_mutex_), and what each scope's leaves were last written: a scope with every
+  // slot empty is not in the map, so one that never takes a gamepad is never written.
+  using PadTexts = std::array<std::string, Runtime::kPadSlots>;
+  PadTexts pads_held_;
+  std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
+  // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
+  void write_pads();
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -4696,6 +4708,9 @@ struct Runtime::Impl {
   void pass_focus_on(const std::string &gone, bool quit);
   void follow_front();
   bool takes_keys_now(const std::string &sub) const;
+  // CV10 5.4 whether a scope gets the gamepads' readings: a mount as it gets keys (F7); the
+  // document itself, which holds every token, while no application has the focus.
+  bool takes_pads_now(const std::string &scope) const;
   bool app_has_window(const std::string &sub) const;
   bool drawn_last(const std::string &raise_path) const; // the window drew in the last whole frame
   void take_focus_window(const FocusWin &w); // F4 a window of the history (or kept) gets it
@@ -16419,6 +16434,14 @@ bool Runtime::Impl::takes_keys_now(const std::string &sub) const {
   return !keyboard_scope_ || path_under(*keyboard_scope_, sub);
 }
 
+bool Runtime::Impl::takes_pads_now(const std::string &scope) const {
+  if (scope != prefix)
+    return takes_keys_now(scope);
+  if (!focused_app_.empty() || (modal_active() && !modal_owner().empty()))
+    return false;
+  return !keyboard_scope_ || focus_app_of(*keyboard_scope_).empty();
+}
+
 void Runtime::Impl::forget_focus_of(const std::string &sub) {
   std::erase_if(attention_, [&](const std::string &a) { return path_under(a, sub); });
   for (std::map<std::string, std::uint64_t>::iterator e = opened_serial_.begin();
@@ -16428,6 +16451,13 @@ void Runtime::Impl::forget_focus_of(const std::string &sub) {
     e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
   for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
     e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
+  // CV10 5.4 a gamepad's leaves stay in its state, which a quit keeps: what it last got no longer
+  // counts, so the next write_pads writes them again, {} while it does not take them.
+  for (auto &[scope, texts] : pads_written_)
+    if (path_under(scope, sub))
+      for (std::string &t : texts)
+        if (!t.empty())
+          t = "?";
   // F8 what its ariadne.focused leaves were last written: a restart drops its subtree, and the walk
   // makes it again, so they are written again.
   for (auto e = focused_written_.begin(); e != focused_written_.end();)
@@ -19440,27 +19470,60 @@ void Runtime::Impl::ensure_tick_resident() {
 
 namespace {
 
+// A name as a JSON string, appended to `out`.
+void append_json_name(std::string &out, const std::string &name) {
+  out += '"';
+  for (const char ch : name) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c < 0x20) {
+      char esc[8];
+      std::snprintf(esc, sizeof esc, "\\u%04x", c);
+      out += esc;
+    } else {
+      out += ch;
+    }
+  }
+  out += '"';
+}
+
 // A list of names as JSON text: ["Left","Space"]. What (json-parse ...) reads back as a list.
 std::string json_names(const std::vector<std::string> &names) {
   std::string out = "[";
   for (std::size_t i = 0; i < names.size(); ++i) {
-    out += i ? ",\"" : "\"";
-    for (const char ch : names[i]) {
-      const auto c = static_cast<unsigned char>(ch);
-      if (c == '"' || c == '\\') {
-        out += '\\';
-        out += ch;
-      } else if (c < 0x20) {
-        char esc[8];
-        std::snprintf(esc, sizeof esc, "\\u%04x", c);
-        out += esc;
-      } else {
-        out += ch;
-      }
-    }
-    out += '"';
+    if (i)
+      out += ',';
+    append_json_name(out, names[i]);
   }
   return out + "]";
+}
+
+// A gamepad's readings that are not zero as JSON text, by name: {"A":1,"LeftX":-0.5}; "" for none.
+// To a thousandth, so a resting stick's noise is not a write a frame; written from integers, so no
+// locale's decimal comma gets in.
+std::string json_readings(const std::map<std::string, double> &inputs) {
+  std::string out;
+  for (const auto &[name, reading] : inputs) {
+    if (name.empty() || !std::isfinite(reading))
+      continue;
+    const long n = std::lround(std::clamp(reading, -1.0, 1.0) * 1000.0);
+    if (n == 0)
+      continue;
+    out += out.empty() ? '{' : ',';
+    append_json_name(out, name);
+    out += n < 0 ? ":-" : ":";
+    const long m = std::labs(n);
+    if (m == 1000) {
+      out += '1';
+      continue;
+    }
+    std::string digits = std::to_string(1000 + m).substr(1); // 3 digits, zero-filled
+    digits.erase(digits.find_last_not_of('0') + 1);
+    out += "0." + digits;
+  }
+  return out.empty() ? out : out + '}';
 }
 
 } // namespace
@@ -19481,7 +19544,58 @@ void Runtime::Impl::note_key_held(const InputEvent &ev) {
   }
 }
 
+void Runtime::Impl::write_pads() {
+  PadTexts held;
+  {
+    std::lock_guard<std::mutex> lock(keys_held_mutex_);
+    held = pads_held_;
+  }
+  const PadTexts none;
+  if (held == none && pads_written_.empty())
+    return;
+  cvc::state &root = cvc::state::instance(app);
+  const auto write_at = [&](const std::string &scope, bool takes) {
+    const PadTexts &want = takes ? held : none;
+    const auto had = pads_written_.find(scope);
+    const PadTexts last = had == pads_written_.end() ? none : had->second;
+    if (want == last)
+      return;
+    if (!scope.empty() && !root.findDescendant(scope)) { // its subtree was deleted: not made again
+      pads_written_.erase(scope);
+      return;
+    }
+    for (std::size_t slot = 0; slot < want.size(); ++slot) {
+      if (want[slot] == last[slot])
+        continue;
+      const std::string text = want[slot].empty() ? "{}" : want[slot];
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.pads." + std::to_string(slot)),
+                         text);
+      if (slot == 0)
+        write<std::string>(app, resolve_bind(scope, "ariadne.input.pad"), text);
+    }
+    if (want == none)
+      pads_written_.erase(scope);
+    else
+      pads_written_[scope] = want;
+  };
+  // The scopes that stop taking them first, so no two hold a reading at once: one no longer
+  // ticking (its on_tick: went) stops too.
+  std::vector<std::string> stopped;
+  for (const auto &[scope, texts] : pads_written_)
+    if (!move_holds(scope) && // SH17f held while frozen for a move, as its keys are
+        ((scope != prefix && mount_ticks_.count(scope) == 0) || !takes_pads_now(scope)))
+      stopped.push_back(scope);
+  for (const std::string &scope : stopped)
+    write_at(scope, false);
+  if (takes_pads_now(prefix))
+    write_at(prefix, true);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (takes_pads_now(sub_prefix) && !move_holds(sub_prefix))
+      write_at(sub_prefix, true);
+}
+
 void Runtime::Impl::write_frame_clock() {
+  write_pads();
   // The keys held, for every document whether it ticks or not: a frame's write when they changed.
   std::string keys;
   {
@@ -20098,6 +20212,8 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -20147,19 +20263,37 @@ void Runtime::post_focus_lost() {
       m_->keys_held_.clear();
       m_->keys_held_changed_ = true;
     }
+    m_->pads_held_ = {}; // CV10 5.4: a gamepad drives nothing behind another window
   }
   m_->escape_down_ = false; // a hold of Escape ends
   m_->escape_since_ = -1.0;
-  m_->pointer_app_.clear();
+  // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
+  // application's the button went down over. A browser page hears nothing of a button let go over
+  // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
 void Runtime::post_pad_press(const std::string &input) {
-  if (input.empty() || !m_->have_key_bindings_.load())
+  if (input.empty())
+    return;
+  if (m_->window_focused_)
+    ++m_->input_serial_; // SH20 F2 (c) the user's input, as a key-down and a press are
+  if (!m_->have_key_bindings_.load())
     return;
   std::lock_guard<std::mutex> lock(m_->pressed_mutex_);
   m_->pressed_pads_.push_back(input);
+}
+
+void Runtime::post_pad(int slot, const std::map<std::string, double> &inputs) {
+  if (slot < 0 || slot >= kPadSlots)
+    return;
+  std::string text = json_readings(inputs);
+  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+  m_->pads_held_[static_cast<std::size_t>(slot)] = std::move(text);
 }
 
 void Runtime::forget_layout() { m_->forget_layout_pending = true; }

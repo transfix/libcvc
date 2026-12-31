@@ -6155,6 +6155,10 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 50
   return pred();
 }
 
+// The budget of a wait that includes a credential store's save. The save syncs its file, which a
+// busy runner's disk can hold up for many seconds. Only a wait that fails takes this long.
+constexpr int kDiskWriteBudgetMs = 60000;
+
 // Give every program's context `host` as its async host (ictx.host, td 4.9), as an isolated
 // document's context has its group's: a provider registered on `app` ahead of the providers under
 // test, so they see it. A test can then tell the context's host from the app's (S1.9).
@@ -6875,13 +6879,14 @@ LocalHttpServer::Reply txwtf(const LocalHttpServer::Request &req) {
 
 // Click a button that runs `program` and pump until the state node `done` has a value.
 bool run_program(cvc::app &app, Runtime &rt, MockBackend &mb, const std::string &program,
-                 const char *done) {
+                 const char *done, int budget_ms = 5000) {
   rt.set_root(group({button("Go", program)}));
   mb.button_click = true;
   rt.render();
   rt.drain();
   mb.button_click = false;
-  const bool ok = pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); });
+  const bool ok =
+      pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }, budget_ms);
   if (!ok) // why the program stopped (a budget, an error) is in the warnings
     for (const std::string &w : rt.take_reactive_warnings())
       std::fprintf(stderr, "run_program: %s\n", w.c_str());
@@ -7189,7 +7194,7 @@ TEST(AriadneNetHost, APersistedCredentialSurvivesARestart) {
     Runtime rt(app, "");
     MockBackend mb;
     rt.set_backend(&mb);
-    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done"));
+    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done", kDiskWriteBudgetMs));
     ASSERT_EQ(sval(app, "login.captured"), "true");
     EXPECT_EQ(whole_state(app).find(kNetToken), std::string::npos);
   }
@@ -7674,7 +7679,7 @@ TEST(AriadneNetHost, AnEnvironmentTokenNeedsABindingAndIsNeverWritten) {
             reg.url("/v1/auth/device/token") +
             "\" (dict \"capture_auth\" (dict \"name\" \"other\" \"field\" \"refresh_token\")))"
             "  (state-set \"done\" 1))",
-        "done"));
+        "done", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "has"), "true");
     EXPECT_EQ(sval(app, "bearer"), "200");
     EXPECT_EQ(sval(app, "header"), "200") << "a credential as a header value";
@@ -13612,7 +13617,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs));
   }
   {
     // The next run: no browser is opened; the kept session is refreshed and its claims shown.
@@ -13627,7 +13632,8 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in")) << sval(app, "oidc.id.error_description");
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs))
+        << sval(app, "oidc.id.error_description");
     EXPECT_EQ(sval(app, "oidc.id.flow"), "stored");
     EXPECT_EQ(sval(app, "oidc.id.claims.name"), "Ada Lovelace");
     EXPECT_EQ(me_status(app, rt, mb, op, "r.me"), "200");
@@ -13644,7 +13650,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_out"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_out", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "oidc.id.error"), "session_expired");
     run_program(app, rt, mb, "(state-set \"r.has\" (net-auth-has? \"id\"))", "r.has");
     EXPECT_EQ(sval(app, "r.has"), "false");
