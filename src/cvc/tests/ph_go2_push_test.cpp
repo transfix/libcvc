@@ -39,106 +39,198 @@ std::string sci(double v) {
 
 // ── the soft contact ────────────────────────────────────────────────────────────────────────────
 
-TEST(PhSoftContact, MujocosImpedanceAndItsEnergy) {
-  // The impedance runs from dmin at no compression to dmax at the width (MuJoCo's solimp curve,
-  // continuous at the midpoint); the force is the energy's derivative; the gate is d / (1 - d).
-  const soft_contact_law c(go2_foot_contact().contact);
-  const soft_contact_spec &p = c.spec();
-  EXPECT_NEAR(c.impedance(0.0), p.dmin, 1e-15);
-  EXPECT_NEAR(c.impedance(p.width), 0.9999, 1e-15); // dmax 1, held to 0.9999 as MuJoCo holds it
-  const double m = p.midpoint * p.width;
-  EXPECT_NEAR(c.impedance(m - 1e-12), c.impedance(m + 1e-12), 1e-9);
-  double worst = 0;
-  for (double s = 0.0; s < 0.03; s += 0.0007) {
-    const double h = 1e-7;
-    double xp = s + h, xm = s - h, x0 = s;
-    const double dH = (c.energy(&xp) - c.energy(&xm)) / (2 * h);
-    worst = std::max(worst, std::fabs(dH - c.force(s)) / (1 + c.force(s)));
-    if (s > p.offset) {
-      const double d = c.impedance(s - p.offset);
-      EXPECT_NEAR(c.gate(&x0), d / (1 - d), 1e-12);
-    } else {
-      EXPECT_EQ(c.gate(&x0), 0.0);
-      EXPECT_EQ(c.force(s), 0.0);
-    }
-  }
-  std::cout << "soft contact: dH/ds against f(s) " << sci(worst) << " (relative)\n";
-  EXPECT_LT(worst, 1e-5); // the central difference's own error, near the impedance's cap
-  // MuJoCo's standing Go2 carries 33 to 41 N on a foot 12.6 to 13.0 mm into the floor; the law,
-  // fitted over pushes, puts the same loads at about 12.5 to 13 mm.
-  EXPECT_GT(c.force(0.0126), 30.0);
-  EXPECT_LT(c.force(0.0126), 45.0);
-  EXPECT_THROW(soft_contact_law(soft_contact_spec{}), std::invalid_argument);
-}
-
-TEST(PhSoftContact, TheGo2StandsOnItsFeet) {
-  // The floating Go2 on four soft feet under its stance servos, from the home keyframe with each
-  // foot 13 mm into the floor: it settles where its feet carry its weight, and its books close to
-  // the split step's own error. Friction here is a damper (as MuJoCo's is, at a tenth of its
-  // stiffness), so the feet creep apart under the stance's sideways loads (F / c, a few mm/s) and
-  // the base sinks with them, slowly.
-  const auto L = go2_body_law();
+// The Go2 on four soft feet (and, with body, its 42 body points), each contact's compression its
+// point's depth below the floor at z = 0; from the home keyframe, the base `drop` above where each
+// foot is 13 mm into the floor.
+struct standing_go2 {
+  std::shared_ptr<const floating_law> L;
   composite s;
-  const int go2 = s.add_block(L, "go2");
-  int feet[4];
-  for (int l = 0; l < 4; ++l)
-    feet[l] = attach_foot(s, go2, 3 * l, go2_foot_contact(), to_string(static_cast<go2_leg>(l)));
+  std::vector<int> contacts;
+  vecd x;
+};
+
+standing_go2 make_standing(bool body, double drop = 0.0) {
+  standing_go2 g;
+  go2_body_options o;
+  o.dry_friction = true;
+  o.body_contacts = body;
+  g.L = go2_body_law(o);
+  const int go2 = g.s.add_block(g.L, "go2");
+  for (int l = 0; l < 4; ++l) {
+    const go2_leg leg = static_cast<go2_leg>(l);
+    g.contacts.push_back(attach_foot(g.s, go2, 3 * l, go2_foot_contact(leg), to_string(leg)));
+  }
+  for (int k = 0; k < g.L->points(); ++k)
+    g.contacts.push_back(attach_foot(g.s, go2, g.L->point_port(k), go2_body_contact(*g.L, k),
+                                     g.L->spec().points[k].name));
   vecd qpos(19, 0.0), qvel(18, 0.0);
   qpos[3] = 1.0;
   const double home[3] = {0.0, 0.9, -1.8};
   for (int j = 0; j < 12; ++j)
     qpos[7 + j] = home[j % 3];
-  vecd xb = floating_state(*L, qpos, qvel);
-  xb[2] = -0.013 - L->point(xb.data(), 0)[2];
-  vecd x(s.state_dim(), 0.0);
-  std::copy(xb.begin(), xb.end(), x.begin());
+  vecd xb = floating_state(*g.L, qpos, qvel);
+  xb[2] = drop - 0.013 - g.L->point(xb.data(), 0)[2];
+  g.x.assign(g.s.state_dim(), 0.0);
+  std::copy(xb.begin(), xb.end(), g.x.begin());
   for (int l = 0; l < 4; ++l)
-    x[s.state_offset(feet[l])] = -L->point(xb.data(), l)[2];
+    g.x[g.s.state_offset(g.contacts[l])] = -g.L->point(xb.data(), l)[2];
+  for (int k = 0; k < g.L->points(); ++k)
+    g.x[g.s.state_offset(g.contacts[4 + k])] = -g.L->body_point_position(xb.data(), k)[2];
+  return g;
+}
+
+transition_opts forecast_step(bool frozen = true) {
   transition_opts t;
-  t.dt = 0.002;
-  t.substeps = 4;
+  t.dt = 0.0005;
+  t.substeps = 1;
   t.coupling = coupling_scheme::cayley;
   t.order = split_order::inputs_with_coupling;
   t.solve.tol = 1e-10;
   t.solve.max_iter = 40;
-  vecd u(s.input_dim(), 0.0), v(L->dofs());
-  double residual = 0, gross = 0, z_mid = 0, splay_mid = 0;
+  t.frozen_coupling = frozen;
+  return t;
+}
+
+// The stance servo (kp 60, kd 2) on the home keyframe's angles.
+void servo(const floating_law &L, const vecd &x, vecd &u) {
+  const double home[3] = {0.0, 0.9, -1.8};
+  vecd v(L.dofs());
+  L.velocity(x.data(), v.data());
+  for (int a = 0; a < 12; ++a)
+    u[a] = 60.0 * (home[a % 3] - x[floating_law::angles + a]) - 2.0 * v[6 + a];
+}
+
+go2_body_options with_body_points() {
+  go2_body_options o;
+  o.body_contacts = true;
+  return o;
+}
+
+TEST(PhSoftContact, MujocosLawAndItsEnergy) {
+  // The impedance runs from dmin at no compression to dmax at the width (MuJoCo's solimp curve,
+  // continuous at the midpoint); the force is the energy's derivative and derivatives() its own,
+  // for a foot (its impedance capped at 0.9999 inside the width) and a body point (not).
+  const soft_contact_law foot(go2_foot_contact(go2_leg::front_left).contact);
+  const auto L = go2_body_law(with_body_points());
+  const soft_contact_law box(go2_body_contact(*L, 0).contact);
+  for (const soft_contact_law *c : {&foot, &box}) {
+    const soft_contact_spec &p = c->spec();
+    EXPECT_NEAR(c->impedance(0.0), p.dmin, 1e-15);
+    EXPECT_NEAR(c->impedance(p.width), std::min(p.dmax, 0.9999), 1e-15);
+    const double m = p.midpoint * p.width;
+    EXPECT_NEAR(c->impedance(m - 1e-12), c->impedance(m + 1e-12), 1e-9);
+    double worst = 0, worst_d = 0;
+    const double reach = 1.4 * p.width - p.offset;
+    for (int k = 0; k <= 60; ++k) {
+      const double s = p.offset + 1e-7 + reach * k / 60.0;
+      const double h = 1e-9;
+      double xp = s + h, xm = s - h, x0 = s;
+      const double dH = (c->energy(&xp) - c->energy(&xm)) / (2 * h);
+      worst = std::max(worst, std::fabs(dH - c->force(s)) / (1 + c->force(s)));
+      double df = 0, g = 0, dg = 0;
+      c->derivatives(s, df, g, dg);
+      EXPECT_NEAR(g, c->gate(&x0), 1e-12 * (1 + g));
+      const double fd = (c->force(s + h) - c->force(s - h)) / (2 * h);
+      worst_d = std::max(worst_d, std::fabs(df - fd) / (1 + std::fabs(fd)));
+    }
+    std::cout << "soft contact (dmax " << p.dmax << "): dH/ds against f " << sci(worst)
+              << ", f' against differences " << sci(worst_d) << " (relative)\n";
+    EXPECT_LT(worst, 1e-5); // the central difference's own error, near the cap
+    EXPECT_LT(worst_d, 1e-4);
+  }
+  // MuJoCo 4.0's standing Go2: its front-left foot carries 33.40 N 12.56 mm into the floor.
+  const double f = foot.force(0.01256);
+  std::cout << "foot law at 12.56 mm: " << f << " N (MuJoCo: 33.40 N)\n";
+  EXPECT_NEAR(f, 33.40, 0.4);
+  EXPECT_THROW(soft_contact_law(soft_contact_spec{}), std::invalid_argument);
+}
+
+TEST(PhSoftContact, MujocosInverseWeightsFromTheModel) {
+  // MuJoCo's contact and dry-friction constants come from invweight0, which MuJoCo 4.0 compiles
+  // for go2.xml as below; the floating Go2 gives the same at qpos0 (mobility at each body's centre
+  // of mass, M^-1's diagonal).
+  const auto L = go2_body_law();
+  const vecd x0 = go2_qpos0(*L);
+  const vecd inv = L->inverse_inertia(x0.data());
+  const double dof[12] = {28.6367482775, 28.5577374655, 79.8865664181, 28.6322202973,
+                          28.5576205705, 79.8865272942, 28.8344543207, 28.6916580676,
+                          79.8232064702, 28.8397551673, 28.6915309160, 79.8231784752};
+  const double body[13] = {0.0708133730, 0.1311024653, 0.1677906975, 1.7666946451, 0.1310612781,
+                           0.1677469270, 1.7666669780, 0.1424113029, 0.1796008483, 1.7731506858,
+                           0.1424572276, 0.1796462085, 1.7731735454};
+  double worst = 0;
+  for (int j = 0; j < 12; ++j)
+    worst = std::max(worst, std::fabs(inv[6 + j] - dof[j]) / dof[j]);
+  worst = std::max(worst,
+                   std::fabs(L->mobility(x0.data(), -1, L->spec().body.com) - body[0]) / body[0]);
+  for (int j = 0; j < 12; ++j) {
+    const auto &com = L->spec().limbs[j / 3].links[j % 3].com;
+    worst = std::max(worst, std::fabs(L->mobility(x0.data(), j, com) - body[1 + j]) / body[1 + j]);
+  }
+  std::cout << "invweight0 from the model against MuJoCo's: " << sci(worst) << " (relative)\n";
+  EXPECT_LT(worst, 1e-9);
+}
+
+TEST(PhSoftContact, TheGo2StandsOnItsFeet) {
+  // The floating Go2 with dry friction on four soft feet under its stance servos: it settles where
+  // its feet carry its weight, and its books (the step's own) close. Friction here is MuJoCo's: a
+  // stiff damper (impratio 100 times the normal's) in the cone, so a foot under a sustained
+  // sideways load creeps, as MuJoCo's do (0.37 and 0.47 mm/s front and rear for MuJoCo 4.0's
+  // standing Go2).
+  standing_go2 g = make_standing(false);
+  const transition_opts t = forecast_step();
+  vecd u(g.s.input_dim(), 0.0);
+  double residual = 0, gross = 0, splay_mid = 0;
   auto splay = [&]() { // the feet's mean distance from the base's centre line (y)
     double d = 0;
     for (int l = 0; l < 4; ++l)
-      d += std::fabs(L->point(x.data(), l)[1]) / 4;
+      d += std::fabs(g.L->point(g.x.data(), l)[1]) / 4;
     return d;
   };
-  const int steps = 300;
+  const int steps = 1200;
   for (int k = 0; k < steps; ++k) {
-    L->velocity(x.data(), v.data());
-    for (int a = 0; a < 12; ++a)
-      u[a] = 60.0 * (home[a % 3] - x[floating_law::angles + a]) - 2.0 * v[6 + a];
-    const vecd x0 = x;
-    step(s, t, u.data(), x.data());
-    const books b = step_books(s, t.dt, x0.data(), x.data(), u.data());
-    residual += b.residual;
-    gross += std::fabs(b.supplied) + std::fabs(b.dissipated);
-    if (k == steps / 2) {
-      z_mid = x[2];
+    if (k % 4 == 0)
+      servo(*g.L, g.x, u);
+    step_ledger l;
+    step(g.s, t, u.data(), g.x.data(), &l);
+    residual += l.residual();
+    gross += std::fabs(l.supplied) + l.block_loss + l.port_loss;
+    if (k == steps / 2)
       splay_mid = splay();
-    }
   }
   double load = 0;
-  for (int l = 0; l < 4; ++l)
-    load +=
-        dynamic_cast<const soft_contact_law &>(s.law(feet[l])).force(x[s.state_offset(feet[l])]);
-  const double weight = L->total_mass() * 9.81;
+  for (int c : g.contacts)
+    load += dynamic_cast<const soft_contact_law &>(g.s.law(c)).force(g.x[g.s.state_offset(c)]);
+  const double weight = g.L->total_mass() * 9.81;
   const double creep = (splay() - splay_mid) / (0.5 * steps * t.dt);
   std::cout << "Go2 standing on soft feet: the feet carry " << load << " N of " << weight
-            << " N; over the last 0.3 s the base moves " << sci(x[2] - z_mid)
-            << " m and the feet creep apart at " << sci(creep) << " m/s; books residual "
-            << sci(residual) << " J of " << sci(gross) << " J moved\n";
+            << " N; over the last 0.3 s they creep apart at " << sci(creep)
+            << " m/s; books residual " << sci(residual) << " J of " << sci(gross) << " J moved\n";
   EXPECT_NEAR(load, weight, 0.01 * weight);
   EXPECT_GT(creep, 0.0);
-  EXPECT_LT(creep, 5e-3);
-  EXPECT_LT(std::fabs(x[2] - z_mid), 2e-3);
-  EXPECT_LT(std::fabs(residual), 0.05);
+  EXPECT_LT(creep, 1.5e-3);
+  EXPECT_LT(std::fabs(residual), 1e-6 * gross);
+}
+
+TEST(PhSoftContact, FrozenCouplingIsTheReference) {
+  // The coupling step on frozen blocks (the analytic Jacobian on the active coordinates) against
+  // the finite-difference reference on the whole state: the Go2 dropped 5 mm onto its feet, with
+  // its body points, under the servos.
+  standing_go2 a = make_standing(true, 0.005), b = make_standing(true, 0.005);
+  vecd u(a.s.input_dim(), 0.0);
+  double worst = 0, scale = 0;
+  for (int k = 0; k < 8; ++k) {
+    servo(*a.L, a.x, u);
+    step(a.s, forecast_step(true), u.data(), a.x.data());
+    step(b.s, forecast_step(false), u.data(), b.x.data());
+    for (size_t i = 0; i < a.x.size(); ++i) {
+      worst = std::max(worst, std::fabs(a.x[i] - b.x[i]));
+      scale = std::max(scale, std::fabs(b.x[i]));
+    }
+  }
+  std::cout << "frozen coupling against the reference: " << sci(worst) << " (state up to "
+            << sci(scale) << ")\n";
+  EXPECT_LT(worst, 1e-9 * (1 + scale));
 }
 
 // ── the push study ──────────────────────────────────────────────────────────────────────────────
@@ -156,14 +248,15 @@ void report(const go2_push_result &r) {
   std::cout << "Go2 push " << r.push << " m/s: MuJoCo "
             << (r.fell ? "falls at control step " + std::to_string(r.failure_step)
                        : std::string("recovers"))
-            << "; forecast over " << r.compared << " control steps: joints " << sci(r.forecast_rmse)
-            << " rad (replayed forces " << sci(r.replay_rmse) << "), base height "
-            << sci(r.height_error) << " m; failure " << r.truth_failure << " / forecast "
-            << r.forecast_failure << "; energy " << r.truth.energy << " / " << r.forecast.energy
-            << " J (actuators " << r.truth.actuators << " / " << r.forecast.actuators
-            << ", contacts " << r.truth.contacts << " / " << r.forecast.contacts << ", damping "
-            << r.truth.damping << " / " << r.forecast.damping << "), model residual "
-            << r.forecast.residual << " J\n";
+            << "; forecast over 24 control steps: joints " << sci(r.forecast_rmse) << " rad ("
+            << sci(r.forecast_rmse_to_failure) << " to MuJoCo's failure; replayed forces "
+            << sci(r.replay_rmse) << "), base height " << sci(r.height_error) << " m; failure "
+            << r.truth_failure << " / forecast " << r.forecast_failure << "; energy "
+            << r.truth.energy << " / " << r.forecast.energy << " J (actuators " << r.truth.actuators
+            << " / " << r.forecast.actuators << ", contacts " << r.truth.contacts << " / "
+            << r.forecast.contacts << ", damping " << r.truth.damping << " / " << r.forecast.damping
+            << ", dry friction " << r.truth.friction << " / " << r.forecast.friction
+            << "), model residual " << r.forecast.residual << " J (" << r.seconds << " s)\n";
 }
 
 TEST(PhGo2Push, NeedsMujoco) {
@@ -175,8 +268,9 @@ TEST(PhGo2Push, NeedsMujoco) {
 
 TEST(PhGo2Push, ForecastsARecoverablePush) {
   // A 1 m/s lateral push, which the stance servos recover from: the forecast from the measured
-  // state follows MuJoCo for 24 control steps and warns of nothing; with MuJoCo's own forces
-  // replayed, the floating Go2 follows to the integrators' difference.
+  // state follows MuJoCo for 24 control steps and warns of nothing; its books close and its
+  // energy change and dry friction are MuJoCo's; with MuJoCo's own forces replayed, the floating
+  // Go2 follows to the integrators' difference.
   if (!mujoco_robot::available())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
   const go2_push_result r = go2_push_study(study(1.0));
@@ -186,18 +280,20 @@ TEST(PhGo2Push, ForecastsARecoverablePush) {
   EXPECT_EQ(r.forecast_failure, -1);
   EXPECT_EQ(r.compared, 24);
   ASSERT_EQ(r.joint_error.size(), 12u);
-  EXPECT_LT(r.forecast_rmse, 0.012);
-  EXPECT_LT(*std::max_element(r.joint_error.begin(), r.joint_error.end()), 0.03);
+  EXPECT_LT(r.forecast_rmse, 0.008);
+  EXPECT_LT(*std::max_element(r.joint_error.begin(), r.joint_error.end()), 0.02);
   EXPECT_LT(r.replay_rmse, 3e-4);
   EXPECT_LT(r.height_error, 3e-3);
-  EXPECT_LT(std::fabs(r.forecast.energy - r.truth.energy), 0.1 * std::fabs(r.truth.energy));
-  EXPECT_LT(std::fabs(r.forecast.residual), 0.1 * std::fabs(r.truth.energy));
+  EXPECT_LT(std::fabs(r.forecast.energy - r.truth.energy), 0.05 * std::fabs(r.truth.energy));
+  EXPECT_LT(std::fabs(r.forecast.friction - r.truth.friction), 0.3 * std::fabs(r.truth.friction));
+  EXPECT_LT(std::fabs(r.forecast.residual), 1e-6 * std::fabs(r.truth.energy));
   EXPECT_LT(std::fabs(r.truth.residual), 0.02 * std::fabs(r.truth.energy));
 }
 
-TEST(PhGo2Push, WarnsBeforeAFall) {
+TEST(PhGo2Push, ForecastsAFall) {
   // At 2.25 m/s (Fig. 6's boundary push) the stance servos lose the robot: the forecast reaches
-  // the failure predicate no later than MuJoCo does, and at most two control steps earlier.
+  // the failure predicate no later than MuJoCo does and at most two control steps earlier,
+  // follows the joints to the fall, and lands the body on the floor beside MuJoCo's.
   if (!mujoco_robot::available())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
   const go2_push_result r = go2_push_study(study(2.25));
@@ -207,7 +303,9 @@ TEST(PhGo2Push, WarnsBeforeAFall) {
   ASSERT_GT(r.forecast_failure, 0);
   EXPECT_LE(r.forecast_failure, r.truth_failure);
   EXPECT_GE(r.forecast_failure, r.truth_failure - 2);
-  EXPECT_LT(r.forecast_rmse, 0.012);
+  EXPECT_LT(r.forecast_rmse_to_failure, 0.006);
+  EXPECT_LT(r.forecast_rmse, 0.015);
+  EXPECT_LT(r.height_error, 0.03); // the body lands; it does not go through the floor
   EXPECT_LT(r.replay_rmse, 5e-4);
 }
 

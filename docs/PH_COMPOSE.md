@@ -47,10 +47,19 @@ Two laws are built in:
 Notes on the split step:
 
 - Euler coupling makes the step first order; midpoint and Cayley coupling make it second order.
-- `cayley` is the implicit midpoint of the coupling subflow, solved by Newton with a
-  central-difference Jacobian. For momentum ports (zero in the `q` rows, as every mechanical port
-  is) the subflow holds `q` and is linear in `p`, and this is Algorithm 2's Cayley map: each
-  half-step keeps its frozen-position kinetic energy `p . M(q)^-1 p` to rounding.
+- `cayley` is the implicit midpoint of the coupling subflow, solved by Newton. For momentum ports
+  (zero in the `q` rows, as every mechanical port is) the subflow holds `q` and is linear in `p`,
+  and this is Algorithm 2's Cayley map: each half-step keeps its frozen-position kinetic energy
+  `p . M(q)^-1 p` to rounding.
+- When every block gives a frozen view (`block_law::freeze`; every law here does), the Cayley step
+  solves on the active coordinates alone. The maps are evaluated once per half-step, and the
+  Jacobian is analytic: the blocks' effort Jacobians through the pairing, the gated dampers and
+  the frictions. With `opts.frozen_coupling` off it is the finite-difference solve on the whole
+  state, the reference it is tested against (to rounding on the Go2 and on random systems). On
+  the Go2 with 46 contacts that is 480 s against 3 to 6 s for a 0.48 s forecast.
+- Both solves backtrack, halving the step until the residual falls. A stiff friction's cone (a
+  stick region of millimetres a second) otherwise makes the full Newton step overshoot across its
+  kink, and the iteration cycles.
 - `opts.order` places the inputs:
   - `coupling_outside` (the default; phast's typed composition API): the kicks sit inside each
     block's local step;
@@ -81,6 +90,19 @@ The residual is not zero for any of these schemes:
 - per step it is O(dt^2) with Euler coupling and O(dt^3) with midpoint coupling;
 - for a quadratic `H`, the whole-field implicit midpoint closes the midpoint-rule books
   (`step_books_midpoint`) to its solver tolerance.
+
+`step(s, opts, u, x, &ledger)` gives the step's own books instead (`step_ledger`):
+
+- `supplied`: each kick's energy change and, in a port subflow with the inputs, the inputs' power
+  at the stage's midpoint;
+- `block_loss`: each damping stage's energy loss;
+- `port_loss`: the port dampers' and frictions' loss at each coupling stage's midpoint (Cayley's
+  own midpoint).
+
+For quadratic storage these are exactly what the stages did. The ledger's residual is then the
+conservative stages' error and the coupling's on non-quadratic storage (a soft contact). Stiff
+dampers, whose work the trapezoid over a step's endpoints misses by joules, are booked as they
+acted. The standing Go2 on MuJoCo's friction closes its ledger to 1e-7 J of every 3 J moved.
 
 `check_balance` tests the power balance at a state. `check_balance_random` tests it at random
 states.
@@ -259,6 +281,10 @@ coordinate `s` (the compression), `H = k/2 [s]_+^2`, one port whose output is th
 `k [s]_+`. Its loss is a damper on the foot's port, `composite::connect_damper(block, port, c,
 gate)`. That is a resistive termination `u_hat -= c [s]_+ y_hat` (Hunt-Crossley: zero at
 touchdown), booked as loss. `attach_contact` adds both and pairs them so that `ds/dt = -v`.
+`composite::connect_friction` adds friction on two tangential ports, gated by a contact: a damper
+`-c g v` while that lies within the cone `|f| <= mu f_n`, and `-mu f_n v / |v|` (sliding) past
+it, with `g` and `f_n` the contact's gate and normal force. It is the shape of MuJoCo's contact
+friction ("Contact with the floor").
 
 **The arm (Section 4.4, Appendix K.1).**
 - `arm_dataset` runs phast's planar-arm simulator in its interconnection setting:
@@ -381,6 +407,17 @@ slides. The inputs are the joint torques, a wrench on the body (MuJoCo's `xfrc_a
 at each foot, and, optionally, a generalized force in MuJoCo's coordinates (its constraint forces
 played back).
 
+**Dry friction and body points.**
+
+- A limb's joints can carry dry friction (MuJoCo's frictionloss): a damper of slope
+  `friction_damping` that saturates at `frictionloss`. In `R` it is the torque over the rate, and
+  `damp` solves the implicit midpoint with it by semismooth Newton. `go2_body_options::dry_friction`
+  gives go2.xml's 0.2 N m with MuJoCo's slope: `(dmin / (1 - dmin)) B / invweight0`, which is
+  33.1, 33.2 and 11.9 N m s/rad for hip, thigh and calf.
+- `floating_spec::points` adds ports anywhere on the robot: on the body, or on any joint's link,
+  optionally a sphere's lowest point. `go2_body_options::body_contacts` adds the 42 points where a
+  fallen Go2 meets the floor (`go2_body_points`).
+
 **Measured** (`ph_floating_test`; the MuJoCo checks run in CI's MuJoCo lane):
 
 - 100 random poses anywhere in the joints' ranges, with random velocities and torques, against
@@ -392,28 +429,40 @@ played back).
 - Free flight (no gravity, no damping) for 0.4 s at 1 ms: the world-frame momentum and angular
   momentum drift by 1.7e-5, the energy by 1.9e-6 J of 71 J, `|quat|^2` by 1.7e-15.
 
-## Feet on the ground
+## Contact with the floor
 
 `soft_contact_law` is a one-sided contact that behaves as MuJoCo's soft contacts do. Its force
-is `f(s) = k r d(r) / (1 - d(r))`, with `r = s - offset` and `d` MuJoCo's impedance curve
-(`solimp`). A MuJoCo soft constraint at rest pushes back with `(d / (1 - d)) k_ref |r| / A`, which
-is this law with `k = k_ref / A`. It damps with the same secant stiffness times `b / k_ref` (0.04
-s for `solref`'s defaults). The law's `gate()` (a new hook on `block_law`, which a port damper
-reads) is `d / (1 - d)`, so dampers on its port damp as MuJoCo's do.
+is `f(s) = k r d(r)^2 / (1 - d(r))`, with `r = s - offset` and `d` MuJoCo's impedance curve
+(`solimp`, held to [1e-4, 0.9999] as MuJoCo holds it).
 
-`attach_foot` puts one on a foot's z port, with its damper there and friction dampers on x and y,
-all gated by it. `go2_foot_contact` is the Go2 on MuJoCo's floor: `go2.xml`'s `solimp` (0.015, 1,
-0.022), `k` = 4216 N/m and a 2 mm offset fitted to MuJoCo's foot forces against their penetration
-over pushes, and the damping `0.04 k`.
+- **Why that law.** A MuJoCo constraint row asks for the acceleration `a_ref = -B v - K d r` and is
+  regularized by `R = (1 - d) / d A`, `A` the contact's inverse apparent mass. At rest that gives
+  the force `d^2 / (1 - d) K r / A`: this law with `k = K / A`. It damps with `d / (1 - d) B / A`.
+- **Its gate.** The law's `gate()` (a hook on `block_law` that a port damper or friction reads) is
+  `d / (1 - d)`. A damper of `B / A` on its normal port, and a friction of `impratio` times that on
+  the tangential ones, then damp as MuJoCo's do.
+- **Constants from MuJoCo's own.** `mujoco_contact` builds the options from a pair's `solref`,
+  `solimp`, margin (the force starts that far above the floor), impratio and friction. MuJoCo takes
+  `A` from the bodies' `invweight0` at qpos0, and `floating_law::mobility` computes it.
+  `ph_go2_push_test` checks all twelve joints' and all thirteen bodies' values against what MuJoCo
+  4.0 compiles for go2.xml, to 3e-10.
+- **The feet** (`go2_foot_contact`): go2.xml's solimp (0.015, 1, 0.022), solref's defaults, margin
+  0.001, friction 0.8, the scene's impratio 100, and `A` the calf's invweight0 (1.7667 front,
+  1.7732 rear). The front-left foot carries 33.37 N 12.56 mm into the floor; MuJoCo's carries
+  33.40 N there.
+- **The rest of the body** (`go2_body_contact`): every non-foot geom meets the floor with the
+  floor's friction (1) and the default solimp and solref, as MuJoCo mixes them.
+- **Friction** (`attach_foot`) is `composite::connect_friction`: a damper in the cone
+  `|f_t| <= mu f_n`. MuJoCo's friction is a soft velocity constraint of the same shape, with no
+  position term, so a foot under a sustained sideways load creeps in both. The standing Go2's feet
+  creep apart at 0.29 mm/s here; MuJoCo 4.0's creep at 0.37 mm/s (front) and 0.47 mm/s (rear).
 
-- The friction is 10 times the normal damping, not the scene's impratio of 100. On the pushes
-  below, 10, 30 and 100 forecast the joints within 2.5 mrad of each other, 10 the closest. At 100 the dampers are
-  stiff enough at the forecast's 0.5 ms that the books' trapezoid misses several joules.
-- Friction here is a damper, as MuJoCo's is, with no cone: a foot that should slide holds. Under
-  the stance's sideways loads the feet creep apart at about 4.5 mm/s; MuJoCo's friction is 10
-  times as stiff.
-- The floating Go2 stands on four of them under its stance servos with its weight carried to
-  0.3% and its books closed to 0.02 J (`PhSoftContact.TheGo2StandsOnItsFeet`).
+What is not modelled:
+
+- MuJoCo's rows also carry an inerter, an apparent mass `1 / R` on each contact and dry-friction
+  row. It is not a stored energy in MuJoCo's own books.
+- The feet's torsional and rolling friction (condim 6), and the lift a sliding contact gets from
+  MuJoCo's soft cone.
 
 ## The Go2 push study
 
@@ -426,75 +475,91 @@ with MuJoCo as the truth.
   (the paper's push).
 - One control step later (0.02 s; the paper decides at step 76 after a push at 75), the measured
   state goes to two models:
-  - **the forecast**: the floating Go2 on four soft feet, its servos re-run on the predicted state
-    every 2 ms step (the paper re-runs its frozen policy on predicted observations). Algorithm 2
-    rolls it out with Cayley coupling, the inputs with the coupling, and four substeps.
+  - **the forecast**: the floating Go2 with go2.xml's dry friction, on its four feet and the 42
+    body points where a fallen Go2 meets the floor (base box corners, head and nose, hips, thighs,
+    knees), each a MuJoCo soft contact with its friction. Its servos are re-run on the predicted
+    state every 2 ms MuJoCo step, as the paper re-runs its frozen policy on predicted
+    observations. Algorithm 2 rolls it out at 0.5 ms (Cayley coupling on frozen blocks, the inputs
+    with the coupling), keeping its own books.
   - **the replay**: the floating Go2 alone, given the actuator and constraint forces MuJoCo
     applied. This checks the body and legs apart from the contact law.
 - Both run for 0.48 s (24 control steps) and are scored joint by joint against MuJoCo's own
-  continuation. The scoring stops at MuJoCo's failure when it fails sooner: after that its body
-  is on the floor, and the model has no contact for it.
-- The energy books are compared over the same interval.
+  continuation, over the whole horizon and up to MuJoCo's failure. The energy books are compared
+  over the horizon.
 - MuJoCo runs on for 2.8 s after the push (140 control steps) to judge recovery, with the paper's
   failure predicate: base below 0.18 m, or roll or pitch past 0.85 rad, checked every control
   step.
 
 The paper's runs use a frozen RL locomotion policy in Isaac Lab and a learned body-plus-legs
-model. Here the policy is the stance servo and the model's physics is known from `go2.xml`, so
-these numbers measure the floating base and the contact law, not a learned law.
+model. Here the policy is the stance servo and the model's physics is known from `go2.xml` and
+MuJoCo's documented solver parameters, so these numbers measure the floating base and the contact
+law, not a learned law. None of the model's constants were fitted to the pushes.
 
-**Measured** (`cvc ph go2-push`; MuJoCo 4.0.0). Joint errors are RMSE in mrad over the steps
-compared: all twelve joints, and the worst single joint. Failure is in control steps after the
-decision (MuJoCo / forecast). The books (J, MuJoCo / forecast) cover the steps compared.
+**Measured** (`cvc ph go2-push`; MuJoCo 4.0.0). Joint errors are RMSE in mrad, over all twelve
+joints and the 240 MuJoCo steps of the horizon, then up to MuJoCo's failure, then the worst single
+joint. Failure is in control steps after the decision (MuJoCo / forecast). The books (J, MuJoCo /
+forecast) cover the horizon.
 
-| push (m/s) | MuJoCo | steps compared | forecast, all | worst joint | replay | base height (mm) | failure | dE | actuators | contacts | joint damping | dry friction (MuJoCo) | residual |
+| push (m/s) | MuJoCo | forecast | to failure | worst joint | replay | base height (mm) | failure | dE | actuators | contacts | joint damping | dry friction | residual |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| y 0.50 | recovers | 24 | 8.7 | 12.5 | 0.034 | 0.4 | none / none | -1.32 / -1.37 | -0.41 / -0.61 | -0.42 / -0.21 | -0.37 / -0.56 | -0.12 | -0.001 / 0.012 |
-| y 1.00 | recovers | 24 | 6.7 | 13.2 | 0.088 | 1.1 | none / none | -3.71 / -3.72 | -1.85 / -2.49 | -1.00 / -0.37 | -0.70 / -0.90 | -0.14 | -0.023 / 0.042 |
-| y 1.25 | falls, step 21 | 20 | 4.4 | 7.3 | 0.105 | 3.4 | 20 / 19 | -4.13 / -2.88 | -1.45 / -1.50 | -1.66 / -0.41 | -0.85 / -1.03 | -0.14 | -0.033 / 0.053 |
-| y 1.50 | falls, step 14 | 13 | 4.5 | 9.3 | 0.115 | 0.7 | 13 / 13 | -3.86 / -2.60 | -0.94 / -0.92 | -1.68 / -0.54 | -1.04 / -1.21 | -0.15 | -0.045 / 0.075 |
-| y 2.25 | falls, step 9 | 8 | 5.0 | 8.9 | 0.170 | 0.8 | 8 / 7 | -5.45 / -4.06 | -0.76 / -0.78 | -2.42 / -1.20 | -2.03 / -2.25 | -0.20 | -0.039 / 0.172 |
-| y 3.00 | falls, step 7 | 6 | 7.4 | 14.0 | 0.235 | 1.9 | 6 / 5 | -8.45 / -6.84 | -1.31 / -1.74 | -4.27 / -1.86 | -2.70 / -3.51 | -0.20 | 0.038 / 0.262 |
-| y -1.00 | recovers | 24 | 6.7 | 13.2 | 0.088 | 1.1 | none / none | -3.71 / -3.72 | -1.85 / -2.49 | -1.00 / -0.37 | -0.70 / -0.90 | -0.14 | -0.023 / 0.042 |
-| x 0.50 | recovers | 24 | 6.1 | 9.6 | 0.035 | 1.2 | none / none | -1.31 / -1.68 | -0.44 / -1.02 | -0.31 / -0.07 | -0.42 / -0.60 | -0.12 | -0.008 / 0.010 |
-| x 1.00 | recovers | 24 | 5.9 | 9.1 | 0.081 | 1.0 | none / none | -5.74 / -5.82 | -2.44 / -3.09 | -1.17 / -0.49 | -1.83 / -2.26 | -0.28 | -0.022 / 0.026 |
-| x 1.50 | recovers | 24 | 7.7 | 11.2 | 0.134 | 1.5 | none / none | -6.34 / -6.16 | -2.69 / -3.28 | -1.70 / -0.68 | -1.74 / -2.27 | -0.17 | -0.034 / 0.071 |
-| x 2.00 | falls, step 17 | 16 | 12.3 | 16.6 | 0.181 | 3.7 | 16 / 16 | -10.88 / -7.76 | -2.37 / -3.34 | -5.46 / -1.08 | -2.84 / -3.50 | -0.23 | 0.015 / 0.170 |
-| x -1.00 | recovers | 24 | 23.0 | 38.7 | 0.077 | 2.7 | none / none | -7.13 / -6.16 | -3.43 / -2.36 | -2.09 / -2.09 | -1.37 / -1.75 | -0.25 | 0.011 / 0.055 |
+| y 0.50 | recovers | 5.0 | 5.0 | 8.3 | 0.034 | 0.3 | none / none | -1.32 / -1.35 | -0.41 / -0.59 | -0.42 / -0.14 | -0.37 / -0.46 | -0.12 / -0.15 | -0.001 / 0.000 |
+| y 1.00 | recovers | 4.7 | 4.7 | 10.5 | 0.088 | 1.4 | none / none | -3.71 / -3.66 | -1.85 / -2.46 | -1.00 / -0.23 | -0.70 / -0.81 | -0.14 / -0.16 | -0.023 / 0.000 |
+| y 1.25 | falls, step 21 | 3.5 | 2.4 | 7.3 | 0.106 | 8.7 | 20 / 18 | -4.02 / -2.33 | -1.12 / -0.94 | -1.82 / -0.19 | -0.87 / -1.03 | -0.15 / -0.18 | -0.062 / 0.000 |
+| y 1.50 | falls, step 14 | 4.8 | 2.0 | 10.9 | 0.141 | 5.6 | 13 / 13 | -18.76 / -16.61 | -0.02 / -0.40 | -16.88 / -13.83 | -1.64 / -2.10 | -0.24 / -0.29 | 0.022 / 0.003 |
+| y 2.25 | falls, step 9 | 8.4 | 3.2 | 18.8 | 0.231 | 19.1 | 8 / 8 | -34.21 / -53.02 | -1.14 / -4.14 | -29.67 / -40.49 | -2.98 / -6.53 | -0.33 / -0.47 | -0.088 / -1.383 |
+| y 3.00 | falls, step 7 | 8.0 | 6.5 | 12.2 | 0.394 | 25.1 | 6 / 6 | -62.25 / -76.14 | -3.05 / -5.62 | -53.72 / -61.81 | -5.15 / -8.19 | -0.43 / -0.52 | 0.097 / 0.006 |
+| y -1.00 | recovers | 4.7 | 4.7 | 10.5 | 0.088 | 1.4 | none / none | -3.71 / -3.66 | -1.85 / -2.46 | -1.00 / -0.23 | -0.70 / -0.81 | -0.14 / -0.16 | -0.023 / 0.000 |
+| x 0.50 | recovers | 4.1 | 4.1 | 6.8 | 0.035 | 0.9 | none / none | -1.31 / -1.62 | -0.44 / -0.92 | -0.31 / -0.03 | -0.42 / -0.52 | -0.12 / -0.15 | -0.008 / 0.000 |
+| x 1.00 | recovers | 4.7 | 4.7 | 6.1 | 0.081 | 0.5 | none / none | -5.74 / -5.90 | -2.44 / -3.14 | -1.17 / -0.37 | -1.83 / -2.07 | -0.28 / -0.32 | -0.022 / 0.000 |
+| x 1.50 | recovers | 6.5 | 6.5 | 11.7 | 0.134 | 1.7 | none / none | -6.34 / -5.99 | -2.69 / -2.99 | -1.70 / -0.73 | -1.74 / -2.08 | -0.17 / -0.18 | -0.034 / 0.000 |
+| x 2.00 | falls, step 17 | 7.9 | 9.0 | 15.5 | 0.191 | 2.8 | 16 / 17 | -10.68 / -10.94 | -1.94 / -2.44 | -5.06 / -4.20 | -3.35 / -3.97 | -0.30 / -0.34 | -0.032 / 0.000 |
+| x -1.00 | recovers | 4.3 | 4.3 | 7.0 | 0.077 | 1.9 | none / none | -7.13 / -6.78 | -3.43 / -3.45 | -2.09 / -1.49 | -1.37 / -1.55 | -0.25 / -0.28 | 0.011 / 0.000 |
+
+Without parts of the model (the same pushes):
+
+| model | push (m/s) | forecast | to failure | base height (mm) | dE | dry friction |
+| --- | --- | --- | --- | --- | --- | --- |
+| no dry friction | y 1.00 | 7.0 | 7.0 | 1.3 | -3.71 / -3.77 | -0.14 / 0 |
+| no dry friction | y 2.25 | 8.9 | 3.7 | 18.8 | -34.21 / -53.13 | -0.33 / 0 |
+| feet only | y 2.25 | 28.0 | 3.2 | 149.8 | -34.21 / -99.46 | -0.33 / -0.58 |
+| feet only | y 3.00 | 57.5 | 6.5 | 189.6 | -62.25 / -119.48 | -0.43 / -0.81 |
 
 - **The response boundary.** Under the stance servo the Go2 recovers from lateral pushes up to 1
-  m/s and falls from 1.25 m/s up. It falls sooner the harder it is pushed: control step 21 at
-  1.25 m/s, 7 at 3 m/s. The paper's RL policy recovers at 1.5 m/s and fails at 2.25 m/s
-  (step 18 after the push) and 3 m/s (step 14), the same shape at a higher boundary. Pushed
-  forward, the servo holds through 1.5 m/s.
+  m/s and falls from 1.25 m/s up, sooner the harder it is pushed: control step 21 at 1.25 m/s, 7 at
+  3 m/s. The paper's RL policy recovers at 1.5 m/s and fails at 2.25 m/s (step 18 after the push)
+  and 3 m/s (step 14), the same shape at a higher boundary. Pushed forward, the servo holds through
+  1.5 m/s and falls at 2 m/s.
 - **The body and legs are MuJoCo's.** With MuJoCo's forces replayed, the floating Go2 follows to
-  0.03 to 0.24 mrad over the horizon: the two integrators' difference.
-- **The forecast** follows MuJoCo to 4.4 to 8.7 mrad RMSE (worst joint 7 to 14 mrad) on every
-  lateral push, and the base height to 0.4 to 3.4 mm. The floor is the contact law: a penalty law
-  against MuJoCo's soft constraints (which also act like added mass), with no dry friction in the
-  joints. A linear contact law (5e3 to 2e4 N/m), friction from 10 to 100 times, a stick spring
-  of 1e4 N/m in place of the friction dampers, and ports at the feet's centres instead of their
-  bottoms all forecast within 3 mrad of this on the pushes up to 1.25 m/s; stiffer stick springs
-  forecast worse. The backward push at 1 m/s is the worst case, 23 mrad.
-- **Early warning.** On every push that fails, the forecast reaches the failure predicate at the
-  same control step as MuJoCo or one earlier. It warns of nothing on the pushes that recover.
-  That is the paper's Table 11 claim (14 of 14 detected, 7 to 29 steps of lead, 2 false warnings
-  of 6) in this setting: here the lead is 0 or 1 step, because the decision comes 1 step after the
-  push and the stance servo fails fast.
-- **The books.** On the pushes that recover, the forecast's energy change matches MuJoCo's to
-  within 0.4 J (0.01 J at 1 m/s lateral), except the backward push (1 J). The split differs: the forecast's servos take out more
-  and its contacts less than MuJoCo's, and MuJoCo's dry joint friction (0.12 to 0.28 J here) is
-  not in the model. Before a fall, the forecast loses 19 to 33% less energy than MuJoCo, most of
-  the difference in the contacts. The forecast's own books close to 0.01 to 0.26 J (the split step's error,
-  booked every 0.5 ms substep), MuJoCo's to 0.05 J.
+  0.03 to 0.39 mrad over the horizon: the two integrators' difference.
+- **The forecast** follows MuJoCo to 4.1 to 6.5 mrad RMSE on every push that recovers (worst
+  joint 6 to 12 mrad), and to 2.0 to 9.0 mrad up to the failure on those that fall. The body
+  contacts carry it through the fall: over the whole horizon the joints stay within 8.4 mrad and
+  the base height within 25 mm. With the feet alone it is 28 to 58 mrad, with the base 150 to
+  190 mm through the floor. The joints' dry friction is worth 2.3 mrad at 1 m/s.
+- **Early warning.** On every push that fails, the forecast reaches the failure predicate within
+  two control steps of MuJoCo: at the same step on three, earlier on one (1.25 m/s, by two) and
+  later on one (forward, by one). It warns of nothing on the pushes that recover. That is the
+  paper's Table 11 claim (14 of 14 detected, 7 to 29 steps of lead, 2 false warnings of 6) in this
+  setting. The decision here comes one step after the push and the stance servo fails fast, so
+  there is little lead to have.
+- **The books.** The forecast's own books close to 0.006 J or better on every push but the fall
+  at 2.25 m/s (1.4 J, the stiff body contacts' impacts at 0.5 ms). On the pushes that
+  recover, its energy change matches MuJoCo's to within 0.35 J and its dry friction to within
+  0.04 J. The split differs: MuJoCo's contacts take out 0.3 to 1 J more and its servos less. The
+  likely cause is what the model leaves out: the contacts' inerters, and the feet's rolling and
+  torsional friction. After a fall the books part further: the forecast's robot loses less
+  energy than MuJoCo's at 1.25 and 1.5 m/s, and 22 to 55% more at 2.25 and 3 m/s.
+- **Speed.** A 0.48 s forecast with all 46 contacts takes about 3 to 6 s here, against 480 s for
+  the finite-difference reference (the same numbers). With the feet alone it takes 0.7 s, against
+  7 s before the coupling step solved on frozen blocks.
 
 Not here:
 
 - the paper's command selection (Table 12): it needs a locomotion policy that takes velocity
   commands, and libcvc's Go2 has only the stance servo;
 - a learned body-plus-legs law (Phase 4's training on MuJoCo rollouts, or Shubham's checkpoints);
-- contact for the body (a fall goes through the floor);
-- the joints' dry friction, and a friction cone;
+- MuJoCo's inerters, the feet's rolling and torsional friction, and contact between the robot's
+  own links;
 - pycvc bindings for the floating base and the study;
 - the `⊗ I_d` lift of the dense coupling for multi-DOF blocks. The floating base does not need it:
   it couples its legs exactly inside one block.
@@ -598,7 +663,7 @@ cvc ph arm arm.json [--train-n 4] [--test-n 2,3,4,5,6,8] [--arm-train 200] [--ar
 cvc ph leg leg.json [--leg FL|FR|RL|RR] [--load 20] [--stiffness 2e4] [--contact-damping 2e5] \
     [--clearance 0.02] [--dt 5e-4] [--order inputs_with_coupling]
 cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.5,1,1.5,2.25,3] \
-    [--axis y|x] [--forecast 0.48] [--substeps 4]
+    [--axis y|x] [--forecast 0.48] [--substeps 4] [--no-dry-friction] [--no-body-contacts]
 ```
 
 - `check` exits 1 when the pairing does work or `dH/dt` departs from `-loss + supplied`.

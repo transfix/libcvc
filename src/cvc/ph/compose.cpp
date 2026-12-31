@@ -146,21 +146,141 @@ double block_law::gate(const double *x) const { return std::max(x[0], 0.0); }
 
 int block_law::local_step(double dt, int nsub, const double *u, double *x,
                           const solve_opts &o) const {
+  return local_step(dt, nsub, u, x, o, nullptr, nullptr);
+}
+
+int block_law::local_step(double dt, int nsub, const double *u, double *x, const solve_opts &o,
+                          double *supplied, double *dissipated) const {
   if (nsub < 1)
     bad("local_step needs nsub >= 1");
   const double d = dt / nsub;
   int worst = 0;
   bool failed = false;
+  const bool book = supplied || dissipated;
+  const int n = state_dim();
+  vecd before;
+  // A stage's energy change, computed only when the stage moved x.
+  auto booked = [&](auto &&stage, double *into, double sign) {
+    if (!book) {
+      stage();
+      return;
+    }
+    before.assign(x, x + n);
+    stage();
+    if (!into || std::equal(before.begin(), before.end(), x))
+      return;
+    *into += sign * (energy(x) - energy(before.data()));
+  };
+  auto kicked = [&]() { booked([&] { kick(0.5 * d, u, x); }, supplied, 1.0); };
+  auto damped = [&]() { booked([&] { damp(0.5 * d, x); }, dissipated, -1.0); };
   for (int r = 0; r < nsub; ++r) {
-    kick(0.5 * d, u, x);
-    damp(0.5 * d, x);
+    kicked();
+    damped();
     const int it = conserve(d, x, o);
     failed = failed || it < 0;
     worst = std::max(worst, std::abs(it));
-    damp(0.5 * d, x);
-    kick(0.5 * d, u, x);
+    damped();
+    kicked();
   }
   return failed ? -worst : worst;
+}
+
+std::unique_ptr<frozen_block> block_law::freeze(const double *) const { return nullptr; }
+
+double frozen_block::gate(const double *x, double *dg) const {
+  if (dg)
+    std::fill(dg, dg + active.size(), 0.0);
+  if (dg && x[0] > 0 && !active.empty() && active[0] == 0)
+    dg[0] = 1.0;
+  return std::max(x[0], 0.0);
+}
+
+namespace {
+
+// freeze_generic's view: the maps evaluated once, the effort and gate from the law, their
+// Jacobians by central differences on the active coordinates.
+class generic_frozen final : public frozen_block {
+public:
+  generic_frozen(const block_law &law, const double *x) : law_(law) {
+    const int n = law.state_dim(), m = law.port_dim(), k = law.input_dim();
+    B.assign(size_t(n) * m, 0.0);
+    G.assign(size_t(n) * k, 0.0);
+    if (m > 0)
+      law.port_map(x, B.data());
+    if (k > 0)
+      law.input_map(x, G.data());
+    for (int r = 0; r < n; ++r) {
+      bool any = false;
+      for (int c = 0; c < m && !any; ++c)
+        any = B[size_t(r) * m + c] != 0;
+      for (int c = 0; c < k && !any; ++c)
+        any = G[size_t(r) * k + c] != 0;
+      if (any)
+        active.push_back(r);
+    }
+  }
+  void effort(const double *x, double *e, double *de) const override {
+    law_.effort(x, e);
+    if (!de)
+      return;
+    const int n = law_.state_dim(), na = static_cast<int>(active.size());
+    vecd xp(x, x + n), ep(n), em(n);
+    for (int b = 0; b < na; ++b) {
+      const int j = active[b];
+      const double h = 1e-6 * (1 + std::fabs(x[j]));
+      xp[j] = x[j] + h;
+      law_.effort(xp.data(), ep.data());
+      xp[j] = x[j] - h;
+      law_.effort(xp.data(), em.data());
+      xp[j] = x[j];
+      for (int a = 0; a < na; ++a)
+        de[size_t(a) * na + b] = (ep[active[a]] - em[active[a]]) / (2 * h);
+    }
+  }
+  double gate(const double *x, double *dg) const override {
+    const double g = law_.gate(x);
+    if (!dg)
+      return g;
+    const int n = law_.state_dim(), na = static_cast<int>(active.size());
+    vecd xp(x, x + n);
+    for (int b = 0; b < na; ++b) {
+      const int j = active[b];
+      const double h = 1e-6 * (1 + std::fabs(x[j]));
+      xp[j] = x[j] + h;
+      const double gp = law_.gate(xp.data());
+      xp[j] = x[j] - h;
+      const double gm = law_.gate(xp.data());
+      xp[j] = x[j];
+      dg[b] = (gp - gm) / (2 * h);
+    }
+    return g;
+  }
+
+private:
+  const block_law &law_;
+};
+
+// A contact's view: B = 1, the compression active, f = k [s]_+.
+class contact_frozen final : public frozen_block {
+public:
+  explicit contact_frozen(double k) : k_(k) {
+    active = {0};
+    B = {1.0};
+  }
+  void effort(const double *x, double *e, double *de) const override {
+    e[0] = k_ * std::max(x[0], 0.0);
+    if (de)
+      de[0] = x[0] > 0 ? k_ : 0.0;
+  }
+
+private:
+  double k_;
+};
+
+} // namespace
+
+std::unique_ptr<frozen_block> freeze_generic(const block_law &law, const double *x) {
+  return std::make_unique<generic_frozen>(law, x);
 }
 
 // ── linear_law ──────────────────────────────────────────────────────────────────────────────────
@@ -262,6 +382,10 @@ int linear_law::conserve(double tau, double *x, const solve_opts &) const {
   solve_in_place(n, lhs.data(), rhs.data());
   std::copy(rhs.begin(), rhs.end(), x);
   return 0;
+}
+
+std::unique_ptr<frozen_block> linear_law::freeze(const double *x) const {
+  return freeze_generic(*this, x);
 }
 
 // ── mlp ─────────────────────────────────────────────────────────────────────────────────────────
@@ -593,6 +717,26 @@ void canonical_law::input_map(const double *x, double *G) const {
     point_columns(s_.input_points, x, m, k, G);
 }
 
+std::unique_ptr<frozen_block> canonical_law::freeze(const double *x) const {
+  if (s_.port_points.empty() && s_.input_points.empty())
+    return freeze_generic(*this, x); // B and G are constant
+  // With attachment points the maps follow q: a frozen view only if q never moves in the port
+  // subflow, that is, B and G are zero in the q rows.
+  const int n = s_.n;
+  vecd B(size_t(2 * n) * port_dim_), G(size_t(2 * n) * input_dim_);
+  port_map(x, B.data());
+  input_map(x, G.data());
+  for (int r = 0; r < n; ++r) {
+    for (int c = 0; c < port_dim_; ++c)
+      if (B[size_t(r) * port_dim_ + c] != 0)
+        return nullptr;
+    for (int c = 0; c < input_dim_; ++c)
+      if (G[size_t(r) * input_dim_ + c] != 0)
+        return nullptr;
+  }
+  return freeze_generic(*this, x);
+}
+
 // ── serial_chain ────────────────────────────────────────────────────────────────────────────────
 
 namespace {
@@ -667,6 +811,9 @@ void contact_law::structure(const double *, double *J, double *R) const {
   R[0] = 0.0;
 }
 void contact_law::port_map(const double *, double *B) const { B[0] = 1.0; }
+std::unique_ptr<frozen_block> contact_law::freeze(const double *) const {
+  return std::make_unique<contact_frozen>(k_);
+}
 
 void canonical_law::damp(double tau, double *x) const {
   const int n = s_.n;
@@ -808,6 +955,20 @@ void composite::connect_damper(int i, int a, double c, int gate) {
   dampers_.push_back(port_damper{yoff_[i] + a, c, gate < 0 ? -1 : gate});
 }
 
+void composite::connect_friction(int i, int a, int b, double c, double mu, int gate) {
+  if (i < 0 || i >= blocks())
+    bad("connect_friction: block index out of range");
+  if (a < 0 || a >= laws_[i]->port_dim() || b < 0 || b >= laws_[i]->port_dim() || a == b)
+    bad("connect_friction needs two different ports of the block");
+  if (!(c >= 0) || !std::isfinite(c))
+    bad("connect_friction needs a finite c >= 0");
+  if (!(mu > 0))
+    bad("connect_friction needs mu > 0");
+  if (gate < 0 || gate >= blocks() || laws_[gate]->state_dim() < 1)
+    bad("connect_friction: the gate names no block with a state");
+  frictions_.push_back(port_friction{yoff_[i] + a, yoff_[i] + b, c, mu, gate});
+}
+
 double composite::energy(const double *x) const {
   double H = 0;
   for (int i = 0; i < blocks(); ++i)
@@ -872,6 +1033,17 @@ void coupling_inputs(const composite &s, const double *x, vecd &e, vecd &y, vecd
     const double c = damper_c(s, d, x);
     uh[d.port] -= c * y[d.port];
     loss += c * y[d.port] * y[d.port];
+  }
+  for (const port_friction &f : s.frictions()) {
+    const double ce = f.c * s.law(f.gate).gate(x + s.state_offset(f.gate));
+    if (!(ce > 0))
+      continue;
+    const double vx = y[f.px], vy = y[f.py], speed = std::hypot(vx, vy);
+    const double limit = f.mu * std::max(e[s.state_offset(f.gate)], 0.0);
+    const double k = ce * speed > limit ? (speed > 0 ? limit / speed : 0.0) : ce;
+    uh[f.px] -= k * vx;
+    uh[f.py] -= k * vy;
+    loss += k * speed * speed;
   }
   if (damped)
     *damped = loss;
@@ -993,7 +1165,7 @@ void coupling_cayley(const composite &s, double tau, double *x, const double *u)
   subflow(s, x, u, f.data());
   for (int i = 0; i < N; ++i)
     x1[i] = x[i] + tau * f[i];
-  for (int it = 0; it < 20; ++it) {
+  for (int it = 0; it < 50; ++it) {
     for (int i = 0; i < N; ++i)
       mid[i] = 0.5 * (x[i] + x1[i]);
     subflow(s, mid.data(), u, f.data());
@@ -1017,22 +1189,354 @@ void coupling_cayley(const composite &s, double tau, double *x, const double *u)
         A[size_t(i) * N + j] = (i == j ? 1.0 : 0.0) - 0.25 * tau * (fp[i] - fm[i]) / h;
     }
     solve_in_place(N, A.data(), g.data());
-    double dmax = 0;
-    for (int i = 0; i < N; ++i) {
-      x1[i] -= g[i];
+    // The same backtracking line search as the frozen path's: the full step unless it fails to
+    // lower max |x1 - x - tau f(mid)|.
+    double dmax = 0, alpha = 1.0;
+    for (int i = 0; i < N; ++i)
       dmax = std::max(dmax, std::fabs(g[i]));
+    for (int k = 0; k < 30; ++k, alpha *= 0.5) {
+      for (int i = 0; i < N; ++i) {
+        fp[i] = x1[i] - alpha * g[i];
+        mid[i] = 0.5 * (x[i] + fp[i]);
+      }
+      subflow(s, mid.data(), u, fm.data());
+      double m = 0;
+      for (int i = 0; i < N; ++i)
+        m = std::max(m, std::fabs(fp[i] - x[i] - tau * fm[i]));
+      if (m < gmax)
+        break;
     }
-    if (dmax <= 1e-15 * (1 + xmax))
+    x1.swap(fp);
+    if (alpha * dmax <= 1e-15 * (1 + xmax))
       break;
   }
   std::copy(x1.begin(), x1.end(), x);
 }
 
+// ── the coupling step on frozen blocks ──────────────────────────────────────────────────────────
+
+// Every block's frozen view at x (false when some law gives none), the coordinates the subflow
+// moves, G u on them, the pairing's nonzero entries, and, for the Jacobian, each port's owner and
+// the active coordinates its row of d(u_hat)/dz can involve (its owner's, its pairing partners',
+// its dampers' and frictions' gates' and partners'), with scratch reused across evaluations.
+struct frozen_system {
+  std::vector<std::unique_ptr<frozen_block>> blocks;
+  std::vector<int> active; // composite coordinates
+  std::vector<int> first;  // each block's first entry in `active`
+  vecd Gu;                 // on `active`
+  std::vector<int> crow, ccol;
+  vecd cval;
+  std::vector<int> owner;                // each port's block
+  std::vector<std::vector<int>> support; // each port's row of d(u_hat)/dz
+  // Scratch, and the rows of dy/dz of blocks whose effort is linear (computed once).
+  mutable vecd e, y, uh, dy, duh, dg;
+  mutable std::vector<vecd> de;
+  mutable std::vector<char> dy_done;
+};
+
+bool freeze_all(const composite &s, const double *x, const double *u, frozen_system &F) {
+  for (int i = 0; i < s.blocks(); ++i) {
+    const block_law &L = s.law(i);
+    const int o = s.state_offset(i), n = L.state_dim(), m = L.port_dim(), k = L.input_dim();
+    std::unique_ptr<frozen_block> fb = L.freeze(x + o);
+    if (!fb || fb->B.size() != size_t(n) * m || fb->G.size() != size_t(n) * k)
+      return false;
+    F.first.push_back(static_cast<int>(F.active.size()));
+    int last = -1;
+    for (int a : fb->active) {
+      if (a <= last || a >= n)
+        return false; // ascending, in range
+      last = a;
+      F.active.push_back(o + a);
+      double g = 0;
+      if (u)
+        for (int c = 0; c < k; ++c)
+          g += fb->G[size_t(a) * k + c] * u[s.input_offset(i) + c];
+      F.Gu.push_back(g);
+    }
+    for (int c = 0; c < m; ++c)
+      F.owner.push_back(i);
+    F.blocks.push_back(std::move(fb));
+  }
+  const int ny = s.port_dim(), na = static_cast<int>(F.active.size());
+  const vecd &C = s.pairing();
+  for (int a = 0; a < ny; ++a)
+    for (int b = 0; b < ny; ++b)
+      if (C[size_t(a) * ny + b] != 0) {
+        F.crow.push_back(a);
+        F.ccol.push_back(b);
+        F.cval.push_back(C[size_t(a) * ny + b]);
+      }
+  // The supports: a block's columns are a contiguous range of `active`.
+  std::vector<std::vector<int>> blocks_of(ny);
+  for (int p = 0; p < ny; ++p)
+    blocks_of[p].push_back(F.owner[p]);
+  for (size_t k = 0; k < F.cval.size(); ++k)
+    blocks_of[F.crow[k]].push_back(F.owner[F.ccol[k]]);
+  for (const port_damper &d : s.dampers())
+    if (d.gate >= 0)
+      blocks_of[d.port].push_back(d.gate);
+  for (const port_friction &f : s.frictions()) {
+    for (int p : {f.px, f.py}) {
+      blocks_of[p].push_back(f.gate);
+      blocks_of[p].push_back(F.owner[f.px]);
+      blocks_of[p].push_back(F.owner[f.py]);
+    }
+  }
+  F.support.resize(ny);
+  for (int p = 0; p < ny; ++p) {
+    std::vector<int> &b = blocks_of[p];
+    std::sort(b.begin(), b.end());
+    b.erase(std::unique(b.begin(), b.end()), b.end());
+    for (int i : b)
+      for (size_t a = 0; a < F.blocks[i]->active.size(); ++a)
+        F.support[p].push_back(F.first[i] + static_cast<int>(a));
+  }
+  F.e.assign(s.state_dim(), 0.0);
+  F.y.assign(ny, 0.0);
+  F.uh.assign(ny, 0.0);
+  F.dy.assign(size_t(ny) * na, 0.0);
+  F.duh.assign(size_t(ny) * na, 0.0);
+  F.de.resize(s.blocks());
+  F.dy_done.assign(s.blocks(), 0);
+  return true;
+}
+
+// The subflow at z (equal to the frozen state off the active coordinates) on the active
+// coordinates, and its Jacobian there when J is non-null (na x na). The same arithmetic as
+// coupling_inputs and coupling_field, with every block's maps held; the Jacobian touches only
+// each port's support.
+void frozen_subflow(const composite &s, const frozen_system &F, const double *z, double *f,
+                    double *J) {
+  const int ny = s.port_dim(), na = static_cast<int>(F.active.size());
+  vecd &e = F.e, &y = F.y, &uh = F.uh, &dy = F.dy, &duh = F.duh, &dg = F.dg;
+  for (int i = 0; i < s.blocks(); ++i) {
+    const frozen_block &fb = *F.blocks[i];
+    const int o = s.state_offset(i), m = s.law(i).port_dim(), yo = s.port_offset(i);
+    const int nai = static_cast<int>(fb.active.size()), fi = F.first[i];
+    const bool rows = J && !(fb.linear && F.dy_done[i]);
+    if (rows)
+      F.de[i].assign(size_t(nai) * nai, 0.0);
+    fb.effort(z + o, e.data() + o, rows ? F.de[i].data() : nullptr);
+    for (int c = 0; c < m; ++c) {
+      double v = 0;
+      for (int a = 0; a < nai; ++a)
+        v += fb.B[size_t(fb.active[a]) * m + c] * e[o + fb.active[a]];
+      y[yo + c] = v;
+      if (rows)
+        for (int b = 0; b < nai; ++b) {
+          double d = 0;
+          for (int a = 0; a < nai; ++a)
+            d += fb.B[size_t(fb.active[a]) * m + c] * F.de[i][size_t(a) * nai + b];
+          dy[size_t(yo + c) * na + fi + b] = d;
+        }
+    }
+    if (rows)
+      F.dy_done[i] = 1;
+  }
+  for (int p = 0; p < ny; ++p) {
+    uh[p] = 0.0;
+    if (J)
+      for (int j : F.support[p])
+        duh[size_t(p) * na + j] = 0.0;
+  }
+  for (size_t k = 0; k < F.cval.size(); ++k) {
+    const int a = F.crow[k], b = F.ccol[k];
+    uh[a] -= F.cval[k] * y[b];
+    if (J) {
+      const frozen_block &ob = *F.blocks[F.owner[b]];
+      const int fo = F.first[F.owner[b]], nao = static_cast<int>(ob.active.size());
+      for (int j = fo; j < fo + nao; ++j)
+        duh[size_t(a) * na + j] -= F.cval[k] * dy[size_t(b) * na + j];
+    }
+  }
+  // A port's own dy row, over its owner's columns: row += c * dy[q].
+  auto add_dy = [&](int row, int q, double c) {
+    const int fo = F.first[F.owner[q]], nao = static_cast<int>(F.blocks[F.owner[q]]->active.size());
+    for (int j = fo; j < fo + nao; ++j)
+      duh[size_t(row) * na + j] += c * dy[size_t(q) * na + j];
+  };
+  // A gate block's gate at z, and its gradient on its active coordinates in dg.
+  auto gate_of = [&](int g) {
+    const frozen_block &fb = *F.blocks[g];
+    dg.assign(fb.active.size(), 0.0);
+    return fb.gate(z + s.state_offset(g), J ? dg.data() : nullptr);
+  };
+  for (const port_damper &d : s.dampers()) {
+    const int p = d.port;
+    const double gv = d.gate < 0 ? 1.0 : gate_of(d.gate);
+    uh[p] -= d.c * gv * y[p];
+    if (!J)
+      continue;
+    add_dy(p, p, -d.c * gv);
+    if (d.gate >= 0)
+      for (size_t b = 0; b < dg.size(); ++b)
+        duh[size_t(p) * na + F.first[d.gate] + b] -= d.c * y[p] * dg[b];
+  }
+  for (const port_friction &fr : s.frictions()) {
+    const double gv = gate_of(fr.gate), ce = fr.c * gv;
+    const int g = fr.gate, px = fr.px, py = fr.py, fg = F.first[g];
+    const double vx = y[px], vy = y[py], speed = std::hypot(vx, vy);
+    const double fn = e[s.state_offset(g)], limit = fr.mu * std::max(fn, 0.0);
+    if (ce * speed <= limit) { // within the cone: -c g v
+      uh[px] -= ce * vx;
+      uh[py] -= ce * vy;
+      if (J) {
+        add_dy(px, px, -ce);
+        add_dy(py, py, -ce);
+        for (size_t b = 0; b < dg.size(); ++b) {
+          duh[size_t(px) * na + fg + b] -= fr.c * vx * dg[b];
+          duh[size_t(py) * na + fg + b] -= fr.c * vy * dg[b];
+        }
+      }
+      continue;
+    }
+    // sliding: -mu f_n v / |v|, whose Jacobian is -mu f_n (I - u u^T) / |v| on v
+    const double ux = vx / speed, uy = vy / speed;
+    uh[px] -= limit * ux;
+    uh[py] -= limit * uy;
+    if (!J)
+      continue;
+    const double k = limit / speed;
+    add_dy(px, px, -k * (1 - ux * ux));
+    add_dy(px, py, k * ux * uy);
+    add_dy(py, py, -k * (1 - uy * uy));
+    add_dy(py, px, k * ux * uy);
+    if (fn > 0) {
+      // f_n is the gate block's first effort: its row of de, if its coordinate 0 is active.
+      const frozen_block &fb = *F.blocks[g];
+      const int nag = static_cast<int>(fb.active.size());
+      if (nag > 0 && fb.active[0] == 0)
+        for (int b = 0; b < nag; ++b) {
+          const double dfn = F.de[g][size_t(b)];
+          duh[size_t(px) * na + fg + b] -= fr.mu * dfn * ux;
+          duh[size_t(py) * na + fg + b] -= fr.mu * dfn * uy;
+        }
+    }
+  }
+  for (int i = 0; i < s.blocks(); ++i) {
+    const frozen_block &fb = *F.blocks[i];
+    const int m = s.law(i).port_dim(), yo = s.port_offset(i), fi = F.first[i];
+    for (size_t a = 0; a < fb.active.size(); ++a) {
+      const int r = fb.active[a];
+      double v = F.Gu[fi + a];
+      for (int c = 0; c < m; ++c)
+        v += fb.B[size_t(r) * m + c] * uh[yo + c];
+      f[fi + a] = v;
+      if (J) {
+        double *row = J + size_t(fi + a) * na;
+        std::fill(row, row + na, 0.0);
+        for (int c = 0; c < m; ++c) {
+          const double b = fb.B[size_t(r) * m + c];
+          if (b != 0)
+            for (int j : F.support[yo + c])
+              row[j] += b * duh[size_t(yo + c) * na + j];
+        }
+      }
+    }
+  }
+}
+
+// coupling_cayley on frozen blocks: the same Newton iteration and stopping rule, on the active
+// coordinates, with the analytic Jacobian. False (x untouched) when some law gives no view.
+bool coupling_cayley_frozen(const composite &s, double tau, double *x, const double *u) {
+  frozen_system F;
+  if (!freeze_all(s, x, u, F))
+    return false;
+  const int N = s.state_dim(), na = static_cast<int>(F.active.size());
+  if (na == 0)
+    return true;
+  vecd z(x, x + N), mid(x, x + N), f(na), J(size_t(na) * na), A(J.size()), g(na), d(na), trial(N);
+  frozen_subflow(s, F, x, f.data(), nullptr);
+  for (int a = 0; a < na; ++a)
+    z[F.active[a]] = x[F.active[a]] + tau * f[a];
+  // max |g| at a candidate z (g = z - x - tau f((x + z) / 2)), into g.
+  auto residual = [&](const vecd &at) {
+    for (int a = 0; a < na; ++a)
+      mid[F.active[a]] = 0.5 * (x[F.active[a]] + at[F.active[a]]);
+    frozen_subflow(s, F, mid.data(), f.data(), nullptr);
+    double m = 0;
+    for (int a = 0; a < na; ++a) {
+      g[a] = at[F.active[a]] - x[F.active[a]] - tau * f[a];
+      m = std::max(m, std::fabs(g[a]));
+    }
+    return m;
+  };
+  // Newton with a backtracking line search on max |g|: a stiff friction's cone (a stick region
+  // of millimetres a second) makes the full step overshoot across its kink, where plain Newton
+  // cycles; halving the step until the residual falls restores convergence.
+  for (int it = 0; it < 50; ++it) {
+    for (int a = 0; a < na; ++a)
+      mid[F.active[a]] = 0.5 * (x[F.active[a]] + z[F.active[a]]);
+    frozen_subflow(s, F, mid.data(), f.data(), J.data());
+    double gmax = 0, xmax = 0;
+    for (int a = 0; a < na; ++a) {
+      g[a] = z[F.active[a]] - x[F.active[a]] - tau * f[a];
+      gmax = std::max(gmax, std::fabs(g[a]));
+    }
+    for (int i = 0; i < N; ++i)
+      xmax = std::max(xmax, std::fabs(z[i]));
+    if (gmax <= 1e-15 * (1 + xmax))
+      break;
+    for (int a = 0; a < na; ++a)
+      for (int b = 0; b < na; ++b)
+        A[size_t(a) * na + b] = (a == b ? 1.0 : 0.0) - 0.5 * tau * J[size_t(a) * na + b];
+    d = g;
+    solve_in_place(na, A.data(), d.data());
+    double alpha = 1.0, dmax = 0;
+    for (int a = 0; a < na; ++a)
+      dmax = std::max(dmax, std::fabs(d[a]));
+    for (int k = 0; k < 30; ++k, alpha *= 0.5) {
+      trial = z;
+      for (int a = 0; a < na; ++a)
+        trial[F.active[a]] -= alpha * d[a];
+      if (residual(trial) < gmax)
+        break;
+    }
+    z.swap(trial);
+    if (alpha * dmax <= 1e-15 * (1 + xmax))
+      break;
+  }
+  std::copy(z.begin(), z.end(), x);
+  return true;
+}
+
+// The loss and supply rates at x, split: the blocks' own (e . R e), the ports' (dampers and
+// frictions), and the external inputs' power (e . G u; zero without u).
+struct power_split {
+  double block_loss = 0, port_loss = 0, external = 0;
+};
+power_split split_powers(const composite &s, const double *x, const double *u) {
+  power_split p;
+  vecd e, y, uh, J, R, G, t;
+  coupling_inputs(s, x, e, y, uh, &p.port_loss);
+  for (int i = 0; i < s.blocks(); ++i) {
+    const block_law &L = s.law(i);
+    const int n = L.state_dim(), k = L.input_dim();
+    const double *xi = x + s.state_offset(i), *ei = e.data() + s.state_offset(i);
+    J.resize(size_t(n) * n);
+    R.resize(J.size());
+    L.structure(xi, J.data(), R.data());
+    t.resize(n);
+    matvec(n, n, R.data(), ei, t.data());
+    p.block_loss += dot(n, ei, t.data());
+    if (u && k > 0) {
+      G.resize(size_t(n) * k);
+      L.input_map(xi, G.data());
+      matvec(n, k, G.data(), u + s.input_offset(i), t.data());
+      p.external += dot(n, ei, t.data());
+    }
+  }
+  return p;
+}
+
 } // namespace
 
-void coupling_step(const composite &s, coupling_scheme c, double tau, double *x, const double *u) {
+void coupling_step(const composite &s, coupling_scheme c, double tau, double *x, const double *u,
+                   bool frozen) {
   if (c == coupling_scheme::cayley) {
-    coupling_cayley(s, tau, x, u);
+    if (!frozen || !coupling_cayley_frozen(s, tau, x, u))
+      coupling_cayley(s, tau, x, u);
     return;
   }
   const int N = s.state_dim();
@@ -1097,15 +1601,46 @@ step_stats step_implicit_midpoint(const composite &s, double dt, const double *u
   return st;
 }
 
-step_stats step(const composite &s, const transition_opts &o, const double *u, double *x) {
+step_stats step(const composite &s, const transition_opts &o, const double *u, double *x,
+                step_ledger *ledger) {
   if (!(o.dt > 0))
     bad("step needs dt > 0");
+  const int N = s.state_dim();
+  vecd x0;
+  if (ledger) {
+    *ledger = step_ledger{};
+    x0.assign(x, x + N);
+  }
+  // rk4 and implicit midpoint: the endpoints' trapezoid, or the midpoint rule, split.
+  auto whole_field = [&](bool midpoint) {
+    if (!ledger)
+      return;
+    ledger->dH = s.energy(x) - s.energy(x0.data());
+    if (midpoint) {
+      vecd mid(N);
+      for (int i = 0; i < N; ++i)
+        mid[i] = 0.5 * (x0[i] + x[i]);
+      const power_split p = split_powers(s, mid.data(), u);
+      ledger->supplied = o.dt * p.external;
+      ledger->block_loss = o.dt * p.block_loss;
+      ledger->port_loss = o.dt * p.port_loss;
+      return;
+    }
+    const power_split a = split_powers(s, x0.data(), u), b = split_powers(s, x, u);
+    ledger->supplied = 0.5 * o.dt * (a.external + b.external);
+    ledger->block_loss = 0.5 * o.dt * (a.block_loss + b.block_loss);
+    ledger->port_loss = 0.5 * o.dt * (a.port_loss + b.port_loss);
+  };
   if (o.scheme == step_scheme::rk4) {
     step_rk4(s, o.dt, u, x);
+    whole_field(false);
     return {};
   }
-  if (o.scheme == step_scheme::implicit_midpoint)
-    return step_implicit_midpoint(s, o.dt, u, x, o.solve);
+  if (o.scheme == step_scheme::implicit_midpoint) {
+    const step_stats st = step_implicit_midpoint(s, o.dt, u, x, o.solve);
+    whole_field(true);
+    return st;
+  }
   if (o.substeps < 1 || o.local_substeps < 1)
     bad("step needs substeps >= 1 and local_substeps >= 1");
   step_stats st;
@@ -1113,28 +1648,64 @@ step_stats step(const composite &s, const transition_opts &o, const double *u, d
   const bool outside = o.order == split_order::inputs_outside;
   const bool with = o.order == split_order::inputs_with_coupling;
   const vecd none(s.input_dim(), 0.0);
+  double *supplied = ledger ? &ledger->supplied : nullptr;
+  double *block_loss = ledger ? &ledger->block_loss : nullptr;
   auto kicks = [&]() {
     for (int i = 0; i < s.blocks(); ++i)
-      if (s.law(i).input_dim() > 0)
-        s.law(i).kick(0.5 * d, u + s.input_offset(i), x + s.state_offset(i));
+      if (s.law(i).input_dim() > 0) {
+        double *xi = x + s.state_offset(i);
+        const double e0 = ledger ? s.law(i).energy(xi) : 0.0;
+        s.law(i).kick(0.5 * d, u + s.input_offset(i), xi);
+        if (ledger)
+          ledger->supplied += s.law(i).energy(xi) - e0;
+      }
   };
   const double *port_u = with ? u : nullptr;
+  vecd xb, mid;
+  // A coupling half-step, booked at the stage's own midpoint (the scheme's evaluation point for
+  // Euler, the start).
+  auto coupling = [&]() {
+    if (ledger)
+      xb.assign(x, x + N);
+    coupling_step(s, o.coupling, 0.5 * d, x, port_u, o.frozen_coupling);
+    if (!ledger)
+      return;
+    mid.resize(N);
+    for (int i = 0; i < N; ++i)
+      mid[i] = o.coupling == coupling_scheme::euler ? xb[i] : 0.5 * (xb[i] + x[i]);
+    const power_split p = split_powers(s, mid.data(), port_u);
+    ledger->port_loss += 0.5 * d * p.port_loss;
+    ledger->supplied += 0.5 * d * p.external;
+  };
   for (int r = 0; r < o.substeps; ++r) {
     if (outside)
       kicks();
-    coupling_step(s, o.coupling, 0.5 * d, x, port_u);
+    coupling();
     for (int i = 0; i < s.blocks(); ++i) {
       const double *ui = (outside || with ? none.data() : u) + s.input_offset(i);
-      const int it = s.law(i).local_step(d, o.local_substeps, ui, x + s.state_offset(i), o.solve);
+      const int it = s.law(i).local_step(d, o.local_substeps, ui, x + s.state_offset(i), o.solve,
+                                         supplied, block_loss);
       if (it < 0)
         st.converged = false;
       st.iterations = std::max(st.iterations, std::abs(it));
     }
-    coupling_step(s, o.coupling, 0.5 * d, x, port_u);
+    coupling();
     if (outside)
       kicks();
   }
+  if (ledger)
+    ledger->dH = s.energy(x) - s.energy(x0.data());
   return st;
+}
+
+books step_ledger::as_books() const {
+  books k{};
+  k.dH = dH;
+  k.supplied = supplied;
+  k.dissipated = block_loss + port_loss;
+  k.floor = k.grade = k.limiter = 0;
+  k.residual = residual();
+  return k;
 }
 
 books step_books(const composite &s, double dt, const double *x0, const double *x1,
@@ -1360,7 +1931,10 @@ std::string describe(const composite &s) {
       o << " x gate(" << block_label(s, d.gate) << ")";
     o << "\n";
   }
-  if (pairs == 0 && s.dampers().empty())
+  for (const port_friction &f : s.frictions())
+    o << "  friction " << port_name(f.px) << ", " << port_name(f.py) << ": " << f.c << " x gate("
+      << block_label(s, f.gate) << "), cone " << f.mu << "\n";
+  if (pairs == 0 && s.dampers().empty() && s.frictions().empty())
     o << "  no pairings: the blocks evolve independently\n";
   return o.str();
 }
@@ -1794,8 +2368,13 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
           const std::string gate = c.get<std::string>("gate", "");
           s.connect_damper(block_of(s, c.get<std::string>("block"), w), integer(c, "port", 0, w),
                            c.get<double>("c"), gate.empty() ? -1 : block_of(s, gate, w));
+        } else if (type == "friction") {
+          s.connect_friction(block_of(s, c.get<std::string>("block"), w),
+                             integer(c, "port_a", 0, w), integer(c, "port_b", 1, w),
+                             c.get<double>("c"), c.get<double>("mu"),
+                             block_of(s, c.get<std::string>("gate"), w));
         } else {
-          file_error(w + ": unknown coupling type (pair, incidence, skew, damper)");
+          file_error(w + ": unknown coupling type (pair, incidence, skew, damper, friction)");
         }
       }
   } catch (const std::invalid_argument &e) {
@@ -2013,6 +2592,14 @@ std::string system_json(const composite &s) {
     if (d.gate >= 0)
       o << ", \"gate\": " << quoted(block_name(d.gate));
     o << "}";
+    first = false;
+  }
+  for (const port_friction &f : s.frictions()) {
+    const auto pa = port_of(f.px), pb = port_of(f.py);
+    o << (first ? "" : ", ")
+      << "{\"type\": \"friction\", \"block\": " << quoted(block_name(pa.first))
+      << ", \"port_a\": " << pa.second << ", \"port_b\": " << pb.second << ", \"c\": " << num(f.c)
+      << ", \"mu\": " << num(f.mu) << ", \"gate\": " << quoted(block_name(f.gate)) << "}";
     first = false;
   }
   o << "]}";

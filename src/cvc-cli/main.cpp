@@ -4658,7 +4658,9 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)")
     ("pushes", po::value<std::string>(&pushes)->default_value(pushes), "go2-push: the body's velocity changes (m/s), comma separated")
     ("axis", po::value<std::string>(&push_axis)->default_value(push_axis), "go2-push: along x or y (lateral, the paper's)")
-    ("forecast", po::value<double>(&forecast)->default_value(forecast), "go2-push: the forecast's horizon (s)");
+    ("forecast", po::value<double>(&forecast)->default_value(forecast), "go2-push: the forecast's horizon (s)")
+    ("no-dry-friction", "go2-push: leave the joints' dry friction out of the model")
+    ("no-body-contacts", "go2-push: leave the body points' contacts out of the model (feet only)");
   // clang-format on
   po::positional_options_description pos;
   pos.add("op", 1).add("file", 1);
@@ -4823,6 +4825,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     o.evaluate = std::max(o.evaluate, o.delay + o.horizon);
     if (!vm["substeps"].defaulted())
       o.substeps = substeps;
+    o.dry_friction = vm.count("no-dry-friction") == 0;
+    o.body_contacts = vm.count("no-body-contacts") == 0;
     for (double p : ph_numbers(pushes, "pushes")) {
       o.push = p;
       const cvc::ph::go2_push_result r = cvc::ph::go2_push_study(o);
@@ -4830,11 +4834,12 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       std::cerr << std::setprecision(3) << "go2-push " << push_axis << " " << p << " m/s: MuJoCo "
                 << (r.fell ? "falls at control step " + std::to_string(r.failure_step)
                            : std::string("recovers"))
-                << "; forecast over " << r.compared << " steps: joints " << r.forecast_rmse
-                << " rad (replay " << r.replay_rmse << "), base " << 1e3 * r.height_error
-                << " mm; failure in the horizon " << r.truth_failure << " / forecast "
-                << r.forecast_failure << "; energy " << r.truth.energy << " / " << r.forecast.energy
-                << " J\n";
+                << "; forecast: joints " << r.forecast_rmse << " rad ("
+                << r.forecast_rmse_to_failure << " over the " << r.compared
+                << " steps to MuJoCo's failure; replay " << r.replay_rmse << "), base "
+                << 1e3 * r.height_error << " mm; failure in the horizon " << r.truth_failure
+                << " / forecast " << r.forecast_failure << "; energy " << r.truth.energy << " / "
+                << r.forecast.energy << " J\n";
     }
     return 0;
   }

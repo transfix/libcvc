@@ -32,6 +32,7 @@
 #include <cvc/ph/rng.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -625,6 +626,143 @@ TEST(PhCompose, ASystemRoundTripsThroughFiles) {
   const vecd x = grid_start(4, 3);
   EXPECT_EQ(a.energy(x.data()), b.energy(x.data()));
   fs::remove_all(dir);
+}
+
+// ── friction, the step's own books, the frozen coupling step ────────────────────────────────────
+
+// A puck of mass m on the floor: a linear block (H = |p|^2 / 2m, its velocities its ports, a force
+// its inputs), a contact held at compression s0 (normal force k s0) gating a friction c [s]_+ on
+// it in the cone mu k s0.
+struct puck {
+  composite s;
+  int body = 0, contact = 0;
+};
+puck make_puck(double m, double k, double c, double mu) {
+  linear_spec l;
+  l.n = 2;
+  l.ports = 2;
+  l.inputs = 2;
+  l.Q = {1 / m, 0, 0, 1 / m};
+  l.J = {0, 0, 0, 0};
+  l.R = {0, 0, 0, 0};
+  l.B = {1, 0, 0, 1};
+  l.G = {1, 0, 0, 1};
+  puck p;
+  p.body = p.s.add_block(std::make_shared<linear_law>(l), "puck");
+  p.contact = p.s.add_block(std::make_shared<contact_law>(k), "floor");
+  p.s.connect_friction(p.body, 0, 1, c, mu, p.contact);
+  return p;
+}
+
+transition_opts puck_step(double dt) {
+  transition_opts t;
+  t.dt = dt;
+  t.substeps = 1;
+  t.coupling = coupling_scheme::cayley;
+  t.order = split_order::inputs_with_coupling;
+  return t;
+}
+
+TEST(PhCompose, FrictionCreepsInItsConeAndSlidesPastIt) {
+  // m = 2 kg, f_n = k s0 = 20 N, mu 0.5: a 4 N push creeps at F / (c s0); a 15 N one slides,
+  // accelerating at (F - mu f_n) / m. The friction does only negative work, and the step's own
+  // books close for a damper 10^4 times stiffer than the puck's step can follow.
+  const double m = 2.0, k = 2e4, s0 = 1e-3, c = 4e5, mu = 0.5;
+  for (double F : {4.0, 15.0}) {
+    puck p = make_puck(m, k, c, mu);
+    vecd x(p.s.state_dim(), 0.0), u = {F, 0.0};
+    x[p.s.state_offset(p.contact)] = s0;
+    const transition_opts t = puck_step(1e-3);
+    double residual = 0, loss = 0;
+    for (int i = 0; i < 1000; ++i) {
+      step_ledger l;
+      step(p.s, t, u.data(), x.data(), &l);
+      residual += l.residual();
+      loss += l.port_loss;
+    }
+    const double v = x[0] / m;
+    if (F < mu * k * s0) {
+      std::cout << "puck under " << F << " N: creeps at " << v << " m/s (F / (c s0) "
+                << F / (c * s0) << ")\n";
+      EXPECT_NEAR(v, F / (c * s0), 1e-9);
+    } else {
+      std::cout << "puck under " << F << " N: " << v << " m/s after 1 s ((F - mu f_n) / m "
+                << (F - mu * k * s0) / m << ")\n";
+      // less what it gained while its speed crossed the stick region, |v| < mu f_n / (c s0)
+      EXPECT_NEAR(v, (F - mu * k * s0) / m, mu * k * s0 / (c * s0));
+    }
+    EXPECT_GT(loss, 0.0);
+    EXPECT_LT(std::fabs(residual), 1e-9);
+  }
+  // Theorem 3.1's balance holds with the friction in every regime.
+  puck p = make_puck(m, k, c, mu);
+  EXPECT_LT(check_balance_random(p.s, 50, 3).worst.rate_error, 1e-12);
+}
+
+TEST(PhCompose, TheLedgerIsTheStagesBooks) {
+  // On a lossless system with quadratic storage the ledger's residual is the conservative stages'
+  // error alone; on random systems with dampers it closes as tightly as step_books does or more.
+  for (unsigned seed : {1u, 2u, 3u}) {
+    const composite s = random_system(seed);
+    rng g(seed);
+    vecd x = random_vec(g, s.state_dim(), 0.5), u = random_vec(g, s.input_dim(), 0.5);
+    for (coupling_scheme c :
+         {coupling_scheme::euler, coupling_scheme::midpoint, coupling_scheme::cayley}) {
+      transition_opts t;
+      t.dt = 0.01;
+      t.coupling = c;
+      vecd y = x;
+      double led = 0, trap = 0;
+      for (int i = 0; i < 50; ++i) {
+        const vecd y0 = y;
+        step_ledger l;
+        step(s, t, u.data(), y.data(), &l);
+        led += std::fabs(l.residual());
+        trap += std::fabs(step_books(s, t.dt, y0.data(), y.data(), u.data()).residual);
+        EXPECT_NEAR(l.dH, s.energy(y.data()) - s.energy(y0.data()), 1e-12);
+      }
+      EXPECT_TRUE(std::isfinite(led));
+      EXPECT_LT(led, 10 * trap + 1e-9) << "seed " << seed << ", " << to_string(c);
+    }
+  }
+}
+
+TEST(PhCompose, FrozenCouplingIsTheReferenceOnRandomSystems) {
+  // Every law here gives a frozen view; the Cayley coupling on frozen blocks (analytic Jacobian on
+  // the active coordinates) against the reference (finite differences on the whole state).
+  for (unsigned seed : {4u, 5u, 6u}) {
+    const composite s = random_system(seed);
+    rng g(seed);
+    const vecd x0 = random_vec(g, s.state_dim(), 0.5), u = random_vec(g, s.input_dim(), 0.5);
+    for (split_order o : {split_order::coupling_outside, split_order::inputs_outside,
+                          split_order::inputs_with_coupling}) {
+      transition_opts t;
+      t.dt = 0.01;
+      t.coupling = coupling_scheme::cayley;
+      t.order = o;
+      vecd a = x0, b = x0;
+      for (int i = 0; i < 20; ++i) {
+        t.frozen_coupling = true;
+        step(s, t, u.data(), a.data());
+        t.frozen_coupling = false;
+        step(s, t, u.data(), b.data());
+      }
+      double worst = 0;
+      for (size_t i = 0; i < a.size(); ++i)
+        worst = std::max(worst, std::fabs(a[i] - b[i]) / (1 + std::fabs(b[i])));
+      EXPECT_LT(worst, 1e-9) << "seed " << seed << ", " << to_string(o);
+    }
+  }
+}
+
+TEST(PhCompose, AFrictionRoundTripsThroughFiles) {
+  puck p = make_puck(2.0, 2e4, 4e5, 0.5);
+  const composite back = parse_system(system_json(p.s));
+  ASSERT_EQ(back.frictions().size(), 1u);
+  EXPECT_EQ(back.frictions()[0].c, 4e5);
+  EXPECT_EQ(back.frictions()[0].mu, 0.5);
+  EXPECT_EQ(back.frictions()[0].gate, p.contact);
+  EXPECT_NE(describe(back).find("friction"), std::string::npos);
 }
 
 } // namespace

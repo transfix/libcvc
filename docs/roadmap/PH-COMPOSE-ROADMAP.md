@@ -238,20 +238,27 @@ Decided by Joe (2026-11-14): after Phase 5, build a demo, gym and lab for C-PHAS
 MuJoCo's actuation and physics in the libcvc world. The first robot is the Unitree Go2,
 which lines up with the paper's Go2 push-recovery study.
 
-**First, in review: the floating base and the push study** (docs/PH_COMPOSE.md, "Floating base",
-"Feet on the ground", "The Go2 push study").
+**First, in review (transfix/libcvc#2076): the floating base and the push study**
+(docs/PH_COMPOSE.md, "Floating base", "Contact with the floor", "The Go2 push study").
 
 - `cvc/ph/floating.h`: a free body carrying limbs of revolute joints as one exact pH block (Hamel
-  form on SE(3), its energy the sum of its bodies'), the limbs' end points as attachment ports.
-  `go2_body_law` is the Go2 from `go2.xml`. Against MuJoCo 4.0's free-joint Go2: `M(q)` to
-  8.7e-15, accelerations at random poses to 5.0e-12, rollouts at RK4's and the split step's own
-  orders.
-- `soft_contact_law` and `attach_foot`: MuJoCo's soft contact law on a foot, its dampers gated by
-  the law (`block_law::gate`, new); `go2_foot_contact`, fitted to MuJoCo's floor.
+  form on SE(3), its energy the sum of its bodies'), with ports at the limbs' end points and at any
+  body point, and the joints' dry friction. `go2_body_law` is the Go2 from `go2.xml`. Against
+  MuJoCo 4.0's free-joint Go2: `M(q)` to 8.7e-15, accelerations at random poses to 5.0e-12,
+  rollouts at RK4's and the split step's own orders.
+- Contact as MuJoCo's: `soft_contact_law` (MuJoCo's static law, `d^2 / (1 - d) K r / A`),
+  `composite::connect_friction` (a damper in the cone), `attach_foot`. Every constant comes from
+  go2.xml, MuJoCo's documented solver parameters and the model's own invweight0, which matches
+  MuJoCo's to 3e-10.
+- The coupling step on frozen blocks (`block_law::freeze`): the same solve on the active
+  coordinates with an analytic Jacobian, 80 to 150 times faster on the Go2; a line search for
+  stiff friction's cone. The step's own books (`step_ledger`) close where the endpoints'
+  trapezoid misses stiff dampers' work.
 - `cvc/ph/go2_push.h`, `cvc ph go2-push`: the paper's push study natively, MuJoCo the truth. The
-  forecast from the measured state follows MuJoCo to 4 to 9 mrad RMSE over the joints, up to 24
-  control steps on lateral pushes, and reaches the failure predicate at MuJoCo's control step or
-  one before it. With MuJoCo's forces replayed, the floating base follows to 0.03 to 0.24 mrad.
+  forecast from the measured state follows MuJoCo to 4 to 7 mrad RMSE over the joints on every
+  push that recovers, and lands the falls (within 8.4 mrad and 25 mm over the horizon). It reaches
+  the failure predicate within two control steps of MuJoCo's. With MuJoCo's forces replayed, the
+  floating base follows to 0.03 to 0.39 mrad.
 - `mujoco_robot`: `set_state`, `accelerations`, `mass_matrix`, `constraint_forces`, an integrator
   option.
 - The `⊗ I_d` lift was optional here and is not done: the floating base couples its legs inside

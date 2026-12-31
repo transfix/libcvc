@@ -210,14 +210,35 @@ law_ptr go2_leg_law(go2_leg leg, const go2_leg_options &o = {});
 // (x, y, z each, world axes): the lowest point of each foot's sphere (go2.xml's 0.022 m), or its
 // centre with foot_radius 0. State and inputs as floating.h lays them out; MuJoCo's qpos and qvel
 // for the Go2 map onto it with floating_state.
+//
+// dry_friction adds go2.xml's frictionloss (0.2 N m on every joint) with MuJoCo's slope below the
+// bound: (dmin / (1 - dmin)) B / invweight0 with solimpfriction's dmin 0.9 and B = 2 / (dmax
+// timeconst) from solreffriction (0.02, 1) and dmax 0.95, invweight0 M^-1's diagonal at qpos0
+// (33.1, 33.2 and 11.9 N m s / rad for hip, thigh and calf).
+//
+// body_contacts adds 42 body points (floating.h) where a fallen Go2 meets the floor, after the
+// feet's 12 ports, in this order: the base box's 8 corners, the head cylinder as a sphere of its
+// radius, the nose sphere; each hip's cylinder as 4 spheres of its half-length around its axis;
+// each thigh's bar as 2 spheres at its ends; each calf's upper cylinder as spheres of its radius
+// at its ends (go2_body_points has their names and geometry).
 struct go2_body_options {
   double damping = 2.0, armature = 0.01;
   double foot_radius = 0.022;
   double gravity = 9.81;
   bool body_wrench = true, point_forces = true, generalized = false;
+  bool dry_friction = false;
+  double frictionloss = 0.2;
+  bool body_contacts = false;
 };
 floating_spec go2_body_spec(const go2_body_options &o = {});
 std::shared_ptr<const floating_law> go2_body_law(const go2_body_options &o = {});
+
+// The body points body_contacts adds, with each one's MuJoCo body (for its invweight0).
+std::vector<body_point> go2_body_points();
+
+// The Go2's state at MuJoCo's qpos0 (the base at the origin, unturned; every joint at 0), where
+// MuJoCo computes its invweight0.
+vecd go2_qpos0(const floating_law &go2);
 
 // ── contact ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -230,15 +251,20 @@ int attach_contact(composite &s, int block, int port, double stiffness, double d
                    std::string name = {});
 
 // A soft contact as MuJoCo's behaves (MuJoCo's documentation, "Solver parameters"): one coordinate
-// s, the compression, with the force f(s) = k r d(r) / (1 - d(r)) for r = s - offset > 0 (0
+// s, the compression, with the force f(s) = k r d(r)^2 / (1 - d(r)) for r = s - offset > 0 (0
 // below), d MuJoCo's impedance of r (solimp: dmin, dmax, width, midpoint, power; held to [1e-4,
-// 0.9999] as MuJoCo holds it) and H = the integral of f. A soft constraint of MuJoCo's at rest
-// pushes back with (d / (1 - d)) k_ref |r| / A (A the contact's inverse apparent mass), which is
-// this law with k = k_ref / A; it damps with (d / (1 - d)) b / A, the same secant stiffness times
-// b / k_ref (2 timeconst dampratio^2 for solref's defaults; 0.04 s for (0.02, 1)), and its friction
-// with impratio times that. So its gate (block_law::gate, for the dampers on its port) is
-// d(r) / (1 - d(r)): a damper of coefficient k b / k_ref on the normal port, and impratio times
-// that on the tangential ones, damp as MuJoCo's do. Paired as contact_law is.
+// 0.9999] as MuJoCo holds it) and H = the integral of f.
+//
+// Why that law: a MuJoCo constraint row asks for the acceleration a_ref = -B v - K d r and is
+// regularized by R = (1 - d) / d A, with A the contact's inverse apparent mass (MuJoCo takes it
+// from the bodies' invweight0 at qpos0: floating_law::mobility). At rest that gives the force
+// d^2 / (1 - d) K r / A, which is this law with k = K / A; its damping is d / (1 - d) B / A, the
+// same impedance's d / (1 - d) times B / A. So the law's gate (block_law::gate, which the dampers
+// on its port read) is d(r) / (1 - d(r)): a damper of coefficient B / A on the normal port, and a
+// friction of impratio times that on the tangential ones (composite::connect_friction), damp as
+// MuJoCo's do. Measured on MuJoCo 4.0's standing Go2, the law gives each foot's force to 0.05%.
+// MuJoCo's rows also carry an inerter (an apparent mass 1 / R on the contact's normal and
+// friction), which is not a stored energy in MuJoCo's own books and is not modelled here.
 struct soft_contact_spec {
   double stiffness = 0.0, offset = 0.0;
   double dmin = 0.9, dmax = 0.95, width = 0.001, midpoint = 0.5, power = 2.0; // MuJoCo's defaults
@@ -250,6 +276,8 @@ public:
   const soft_contact_spec &spec() const { return s_; }
   double impedance(double r) const; // d(r)
   double force(double s) const;     // f(s)
+  // f'(s), d(gate)/ds and the gate at s.
+  void derivatives(double s, double &df, double &gate, double &dgate) const;
 
   std::string kind() const override { return "soft_contact"; }
   int state_dim() const override { return 1; }
@@ -266,31 +294,49 @@ public:
   void damp(double, double *) const override {}
   int conserve(double, double *, const solve_opts &) const override { return 0; }
   double gate(const double *x) const override;
+  std::unique_ptr<frozen_block> freeze(const double *x) const override;
 
 private:
   soft_contact_spec s_;
 };
 
-// A foot on flat ground through ports x, y and z (first_port, + 1, + 2: world axes, a floating
-// base's foot): a soft contact on z, its damper there, and dampers on x and y for friction, all
-// gated by the contact. Returns the contact block; its state (the compression, ground height less
-// the port's height) is the caller's to set at the start. A foot that does not touch carries no
-// force, and the friction has no cone: a foot that should slide holds.
+// A contact on flat ground through ports x, y and z (first_port, + 1, + 2: world axes, a floating
+// base's foot or body point): a soft contact on z with its damper there, and friction on x and y in
+// the cone |f_t| <= mu f_n (composite::connect_friction), all gated by the contact. Returns the
+// contact block; its state (the compression: the ground's height less the port's) is the caller's
+// to set at the start. A point that does not touch carries no force.
 struct foot_contact_options {
   soft_contact_spec contact;
   double damping = 0.0;  // the normal damper's coefficient (N s / m per unit gate)
-  double friction = 0.0; // the tangential dampers' (impratio times damping, as MuJoCo's)
+  double friction = 0.0; // the friction's (N s / m per unit gate; MuJoCo's: impratio x damping)
+  double mu = 1.0;       // the cone
 };
 int attach_foot(composite &s, int block, int first_port, const foot_contact_options &o,
                 std::string name = {});
 
-// The Go2's feet on MuJoCo's floor (go2.xml's feet: solimp 0.015 1 0.022 and solref's defaults):
-// k = 4216 N/m and offset 2 mm, fitted to MuJoCo 4.0's standing and pushed Go2 (each foot's normal
-// force against its penetration, lateral pushes of 0.5, 1 and 1.5 m/s and -1 m/s), and the damping
-// k 0.04 s. The friction is 10 times that, not the scene's impratio of 100: on the pushes of
-// go2_push.h, 10, 30 and 100 forecast the joints within 2.5 mrad of each other (10 the closest),
-// and 100 is stiff enough at the forecast's 0.5 ms that the books' trapezoid misses joules of it.
-foot_contact_options go2_foot_contact();
+// MuJoCo's soft contact of a geom with the floor, as foot_contact_options: the pair's solref
+// (timeconst, dampratio), solimp, margin (the two geoms' summed), the scene's impratio and the
+// pair's sliding friction, and A, the contact's inverse apparent mass (the sum of the two bodies'
+// invweight0; the floor's is 0). k = K / A and damping = B / A, with K = 1 / (dmax^2 timeconst^2
+// dampratio^2) and B = 2 / (dmax timeconst) (dmax held to 0.9999), offset = -margin (the force
+// starts within the margin), friction = impratio x damping, mu = friction. timeconst is the
+// caller's to hold above twice MuJoCo's step (MuJoCo's refsafe).
+struct mujoco_contact_params {
+  double timeconst = 0.02, dampratio = 1.0;
+  double dmin = 0.9, dmax = 0.95, width = 0.001, midpoint = 0.5, power = 2.0;
+  double margin = 0.0, impratio = 1.0, friction = 1.0;
+};
+foot_contact_options mujoco_contact(const mujoco_contact_params &p, double inverse_mass);
+
+// The Go2's foot on MuJoCo's floor (go2.xml's feet: solimp 0.015 1 0.022, solref's defaults,
+// margin 0.001, friction 0.8; the scene's impratio 100), A the calf's invweight0 computed from the
+// floating Go2 at qpos0 (1.7667 front, 1.7732 rear).
+foot_contact_options go2_foot_contact(go2_leg leg);
+
+// The floor's contact for body point k of a Go2 with body_contacts (MuJoCo's: every non-foot geom
+// against the floor takes the floor's friction 1 and the default solimp and solref, margin 0.001,
+// impratio 100), A that point's body's invweight0 from `go2` at qpos0.
+foot_contact_options go2_body_contact(const floating_law &go2, int k);
 
 } // namespace ph
 } // namespace cvc

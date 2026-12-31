@@ -59,9 +59,9 @@ go2_push_books books_between(const cvc::physics::mujoco_books &a,
   k.actuators = b.actuators - a.actuators;
   k.contacts = b.contacts - a.contacts;
   k.damping = b.joint_damping - a.joint_damping;
-  k.friction = (b.joint_friction - a.joint_friction) + (b.joint_limits - a.joint_limits) +
-               (b.other - a.other) + (b.external - a.external);
-  k.residual = k.energy - (k.actuators + k.contacts + k.damping + k.friction);
+  k.friction = b.joint_friction - a.joint_friction;
+  k.other = (b.joint_limits - a.joint_limits) + (b.other - a.other) + (b.external - a.external);
+  k.residual = k.energy - (k.actuators + k.contacts + k.damping + k.friction + k.other);
   return k;
 }
 
@@ -86,8 +86,11 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   const double h = go2.timestep();
   auto steps_of = [&](double t) { return static_cast<int>(std::lround(t / h)); };
   const int per_control = std::max(1, steps_of(o.control_dt));
-  const auto L = go2_body_law();
-  go2_body_options replay_options;
+  go2_body_options model_options;
+  model_options.dry_friction = o.dry_friction;
+  model_options.body_contacts = o.body_contacts;
+  const auto L = go2_body_law(model_options);
+  go2_body_options replay_options; // MuJoCo's constraint forces carry its dry friction
   replay_options.generalized = true;
   const auto Lr = go2_body_law(replay_options);
   const int nj = L->joints();
@@ -125,8 +128,6 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   const cvc::physics::mujoco_books b0 = go2.books();
 
   // MuJoCo's continuation over the horizon, and the forces it applied.
-  // The comparison stops where MuJoCo's run fails, if it does within the horizon: after that its
-  // body is on the floor, which the model has no contact for.
   const int H = steps_of(o.horizon);
   std::vector<std::vector<double>> truth(H), forces(H), constraint(H);
   int compared = H;
@@ -140,20 +141,16 @@ go2_push_result go2_push_study(const go2_push_options &o) {
     if ((k + 1) % per_control == 0 && r.truth_failure < 0 && failed(p, o)) {
       r.truth_failure = (k + 1) / per_control;
       compared = k + 1;
-      r.truth = books_between(b0, go2.books());
     }
   }
-  if (r.truth_failure < 0)
-    r.truth = books_between(b0, go2.books());
+  r.truth = books_between(b0, go2.books());
   r.compared = compared / per_control;
   while (since_push < steps_of(o.evaluate)) {
     go2.step();
     watch();
   }
 
-  // The models, from the measured state.
-  // Each MuJoCo step is `substeps` model steps, each booked on its own (books over the whole step
-  // would miss the stiff friction dampers' work inside it).
+  // The models, from the measured state. Each MuJoCo step is `substeps` model steps.
   transition_opts t;
   t.dt = h / o.substeps;
   t.substeps = 1;
@@ -161,40 +158,54 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   t.order = split_order::inputs_with_coupling;
   t.solve.tol = 1e-10;
   t.solve.max_iter = 40;
+  t.frozen_coupling = o.frozen_coupling;
   composite s;
   const int body = s.add_block(L, "go2");
-  std::array<int, 4> feet{};
-  for (int l = 0; l < 4; ++l)
-    feet[l] = attach_foot(s, body, 3 * l, o.feet, std::string(to_string(static_cast<go2_leg>(l))));
+  std::vector<int> contacts;
+  for (int l = 0; l < 4; ++l) {
+    const go2_leg leg = static_cast<go2_leg>(l);
+    contacts.push_back(attach_foot(s, body, 3 * l, go2_foot_contact(leg), to_string(leg)));
+  }
+  for (int k = 0; k < L->points(); ++k)
+    contacts.push_back(
+        attach_foot(s, body, L->point_port(k), go2_body_contact(*L, k), L->spec().points[k].name));
   vecd x(s.state_dim(), 0.0);
   {
     const vecd xb = floating_state(*L, qpos0, qvel0);
     std::copy(xb.begin(), xb.end(), x.begin());
-    for (int l = 0; l < 4; ++l) // the compression: the floor (z = 0) less the foot's lowest point
-      x[s.state_offset(feet[l])] = -L->point(xb.data(), l)[2];
+    // Each contact's compression: the floor (z = 0) less its point's height.
+    for (int l = 0; l < 4; ++l)
+      x[s.state_offset(contacts[l])] = -L->point(xb.data(), l)[2];
+    for (int k = 0; k < L->points(); ++k)
+      x[s.state_offset(contacts[4 + k])] = -L->body_point_position(xb.data(), k)[2];
   }
   composite sr;
   sr.add_block(Lr, "go2");
   vecd xr = floating_state(*Lr, qpos0, qvel0);
 
-  std::vector<double> fmin(nj), fmax(nj), D(nj);
+  std::vector<double> fmin(nj), fmax(nj), C(nj, 0.0), F(nj, 0.0);
   for (int a = 0; a < nj; ++a) {
     fmin[a] = go2.force_min(a);
     fmax[a] = go2.force_max(a);
   }
   for (int l = 0; l < L->limbs(); ++l)
-    for (int i = 0; i < 3; ++i)
-      D[L->joint_offset(l) + i] = L->spec().limbs[l].damping[i];
+    for (size_t i = 0; i < L->spec().limbs[l].frictionloss.size(); ++i) {
+      C[L->joint_offset(l) + i] = L->spec().limbs[l].friction_damping[i];
+      F[L->joint_offset(l) + i] = L->spec().limbs[l].frictionloss[i];
+    }
+  auto contact_energy = [&](const vecd &at) {
+    double e = 0;
+    for (int c : contacts)
+      e += s.law(c).energy(at.data() + s.state_offset(c));
+    return e;
+  };
 
   r.joint_error.assign(nj, 0.0);
   r.replay_error.assign(nj, 0.0);
   vecd u(s.input_dim(), 0.0), ur(sr.input_dim(), 0.0), v0(L->dofs()), v1(L->dofs());
-  double sum_f = 0, sum_r = 0, sum_h = 0, sum_t = 0, sum_hr = 0;
-  double contact_energy0 = 0;
-  for (int l = 0; l < 4; ++l)
-    contact_energy0 += s.law(feet[l]).energy(x.data() + s.state_offset(feet[l]));
-  const double robot_energy0 = L->energy(x.data());
-  double dissipated = 0, joint_loss = 0, actuator_work = 0;
+  double sum_f = 0, sum_r = 0, sum_h = 0, sum_t = 0, sum_hr = 0, sum_failure = 0;
+  const double contact_energy0 = contact_energy(x), robot_energy0 = L->energy(x.data());
+  double supplied = 0, joint_loss = 0, port_loss = 0, dry_loss = 0;
   const auto t0 = std::chrono::steady_clock::now();
   for (int k = 0; k < H; ++k) {
     // The stance servo on the predicted state, held over the step (MuJoCo's position actuators).
@@ -203,15 +214,18 @@ go2_push_result go2_push_study(const go2_push_options &o) {
       u[a] = std::max(fmin[a], std::min(fmax[a], o.kp * (target[a] - x[floating_law::angles + a]) -
                                                      o.kd * v0[6 + a]));
     for (int sub = 0; sub < o.substeps; ++sub) {
-      const vecd xs = x;
       if (sub > 0)
         L->velocity(x.data(), v0.data());
-      step(s, t, u.data(), x.data());
-      dissipated += step_books(s, t.dt, xs.data(), x.data(), u.data()).dissipated;
+      step_ledger g;
+      step(s, t, u.data(), x.data(), &g);
+      supplied += g.supplied;
+      joint_loss += g.block_loss;
+      port_loss += g.port_loss;
+      // The dry friction's share of the joints' loss, at the step's mean rate.
       L->velocity(x.data(), v1.data());
       for (int a = 0; a < nj; ++a) {
-        actuator_work += 0.5 * t.dt * u[a] * (v0[6 + a] + v1[6 + a]);
-        joint_loss += 0.5 * t.dt * D[a] * (v0[6 + a] * v0[6 + a] + v1[6 + a] * v1[6 + a]);
+        const double w = 0.5 * (v0[6 + a] + v1[6 + a]);
+        dry_loss += t.dt * std::min(C[a] * std::fabs(w), F[a]) * std::fabs(w);
       }
     }
     // The replay: MuJoCo's actuator and constraint forces over the same step.
@@ -223,35 +237,21 @@ go2_push_result go2_push_study(const go2_push_options &o) {
       step(sr, t, ur.data(), xr.data());
 
     double ef = 0;
-    const bool in = k < compared;
     for (int a = 0; a < nj; ++a) {
       const double df = x[floating_law::angles + a] - truth[k][7 + a];
       const double dr = xr[floating_law::angles + a] - truth[k][7 + a];
       ef += df * df;
-      if (in) {
-        r.joint_error[a] += df * df;
-        r.replay_error[a] += dr * dr;
-        sum_r += dr * dr;
-      }
+      r.joint_error[a] += df * df;
+      r.replay_error[a] += dr * dr;
+      sum_r += dr * dr;
     }
+    sum_f += ef;
+    if (k < compared)
+      sum_failure += ef;
     const base_pose pt = pose_of(truth[k].data()), pf = pose_of(x.data()), pr = pose_of(xr.data());
-    if (in) {
-      sum_f += ef;
-      sum_h += (pf.height - pt.height) * (pf.height - pt.height);
-      sum_t += (pf.tilt - pt.tilt) * (pf.tilt - pt.tilt);
-      sum_hr += (pr.height - pt.height) * (pr.height - pt.height);
-    }
-    if (k + 1 == compared) { // the books over the compared interval
-      double ce = 0;
-      for (int l = 0; l < 4; ++l)
-        ce += s.law(feet[l]).energy(x.data() + s.state_offset(feet[l]));
-      r.forecast.energy = L->energy(x.data()) - robot_energy0;
-      r.forecast.actuators = actuator_work;
-      r.forecast.damping = -joint_loss;
-      r.forecast.contacts = -((ce - contact_energy0) + (dissipated - joint_loss));
-      r.forecast.residual =
-          r.forecast.energy - (r.forecast.actuators + r.forecast.contacts + r.forecast.damping);
-    }
+    sum_h += (pf.height - pt.height) * (pf.height - pt.height);
+    sum_t += (pf.tilt - pt.tilt) * (pf.tilt - pt.tilt);
+    sum_hr += (pr.height - pt.height) * (pr.height - pt.height);
     if ((k + 1) % per_control == 0) {
       r.joint_rmse.push_back(std::sqrt(ef / nj));
       if (r.forecast_failure < 0 && failed(pf, o))
@@ -260,14 +260,26 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   }
   r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   for (int a = 0; a < nj; ++a) {
-    r.joint_error[a] = std::sqrt(r.joint_error[a] / compared);
-    r.replay_error[a] = std::sqrt(r.replay_error[a] / compared);
+    r.joint_error[a] = std::sqrt(r.joint_error[a] / H);
+    r.replay_error[a] = std::sqrt(r.replay_error[a] / H);
   }
-  r.forecast_rmse = std::sqrt(sum_f / (double(compared) * nj));
-  r.replay_rmse = std::sqrt(sum_r / (double(compared) * nj));
-  r.height_error = std::sqrt(sum_h / compared);
-  r.tilt_error = std::sqrt(sum_t / compared);
-  r.replay_height_error = std::sqrt(sum_hr / compared);
+  r.forecast_rmse = std::sqrt(sum_f / (double(H) * nj));
+  r.replay_rmse = std::sqrt(sum_r / (double(H) * nj));
+  r.forecast_rmse_to_failure = std::sqrt(sum_failure / (double(compared) * nj));
+  r.height_error = std::sqrt(sum_h / H);
+  r.tilt_error = std::sqrt(sum_t / H);
+  r.replay_height_error = std::sqrt(sum_hr / H);
+
+  // The forecast's books: the inputs' work is the servos'; the joints' loss splits into the dry
+  // friction's and the viscous damping's; the contacts took what their storage and their dampers
+  // and friction did not keep.
+  r.forecast.energy = L->energy(x.data()) - robot_energy0;
+  r.forecast.actuators = supplied;
+  r.forecast.friction = -std::min(dry_loss, joint_loss);
+  r.forecast.damping = -(joint_loss + r.forecast.friction);
+  r.forecast.contacts = -((contact_energy(x) - contact_energy0) + port_loss);
+  r.forecast.residual = r.forecast.energy - (r.forecast.actuators + r.forecast.contacts +
+                                             r.forecast.damping + r.forecast.friction);
   return r;
 }
 
@@ -283,13 +295,16 @@ std::string to_json(const go2_push_result &r) {
   auto books = [&](const go2_push_books &b) {
     o << "{\"energy\": " << b.energy << ", \"actuators\": " << b.actuators
       << ", \"contacts\": " << b.contacts << ", \"damping\": " << b.damping
-      << ", \"friction\": " << b.friction << ", \"residual\": " << b.residual << "}";
+      << ", \"friction\": " << b.friction << ", \"other\": " << b.other
+      << ", \"residual\": " << b.residual << "}";
   };
   o << "{\"push\": " << r.push << ", \"axis\": \"" << (r.axis == 0 ? "x" : "y")
     << "\", \"fell\": " << (r.fell ? "true" : "false") << ", \"failure_step\": " << r.failure_step
     << ", \"min_height\": " << r.min_height << ", \"max_tilt\": " << r.max_tilt
-    << ", \"forecast_rmse\": " << r.forecast_rmse << ", \"replay_rmse\": " << r.replay_rmse
-    << ", \"height_error\": " << r.height_error << ", \"tilt_error\": " << r.tilt_error
+    << ", \"forecast_rmse\": " << r.forecast_rmse
+    << ", \"forecast_rmse_to_failure\": " << r.forecast_rmse_to_failure
+    << ", \"replay_rmse\": " << r.replay_rmse << ", \"height_error\": " << r.height_error
+    << ", \"tilt_error\": " << r.tilt_error
     << ", \"replay_height_error\": " << r.replay_height_error << ", \"compared\": " << r.compared
     << ", \"truth_failure\": " << r.truth_failure
     << ", \"forecast_failure\": " << r.forecast_failure << ", \"joint_rmse\": ";

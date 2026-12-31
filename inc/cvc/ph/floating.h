@@ -45,7 +45,8 @@
 // rollouts against MuJoCo's own for the Go2).
 //
 // Ports: each limb's end point (its chain's `point`, or the lowest point of a foot of the limb's
-// radius about it), the chain's components of it in world axes:
+// radius about it), then each of the spec's body points, the chosen components of each in world
+// axes:
 // force in, velocity out, collocated (B = [0; J_point^T], zero in the configuration rows, so
 // Algorithm 2's Cayley coupling and attach_contact work on it as on a fixed leg's foot).
 //
@@ -55,9 +56,11 @@
 // MuJoCo's free-joint coordinates (6 + n: the linear part in world axes, the angular in body
 // axes, then the joints), e.g. MuJoCo's own constraint forces played back.
 //
-// The local split maps: kick (the inputs at the start state), damp (the joints' damping by the
-// Cayley step with q frozen), conserve (the implicit midpoint of the lossless field by Picard
-// iteration; it keeps |quat| to the solve's tolerance).
+// The local split maps: kick (the inputs at the start state), damp (the joints' damping and dry
+// friction by the implicit midpoint with q frozen: the Cayley step without dry friction, a
+// semismooth Newton solve with it), conserve (the implicit midpoint of the lossless field by
+// Picard iteration; it keeps |quat| to the solve's tolerance). Its frozen view (freeze) holds
+// M(q)'s factor for the coupling step: the momenta are active, the effort M^-1 mu.
 
 #ifndef __CVC_PH_FLOATING_H__
 #define __CVC_PH_FLOATING_H__
@@ -86,18 +89,36 @@ struct rigid_inertial {
 // along world -z: the point of the last link that touches flat ground, whose velocity is the
 // centre's plus the link's spin crossed into it. A foot that rolls then moves its port only as far
 // as it slides, as a contact on that point should see it.
+//
+// A joint's dry friction (MuJoCo's frictionloss) is a damper of slope friction_damping that
+// saturates at frictionloss: the torque -clamp(c qdot, -f, f). MuJoCo's is a soft velocity
+// constraint of the same shape (its slope (d / (1 - d)) B / invweight0, see go2_body_spec).
 struct limb_spec {
   std::string name;
   serial_chain chain;
   std::vector<rigid_inertial> links; // one per joint
   vecd armature, damping;            // one per joint (kg m^2, N m s / rad); empty: zeros
   double radius = 0.0;               // m
+  vecd frictionloss, friction_damping; // one per joint (N m, N m s / rad); empty: none
+};
+
+// A port on a link: a point fixed in the body's frame (joint -1) or in the frame of the link a
+// joint carries (its index over all limbs, limb by limb), with a radius when it is a sphere's
+// centre (the port is then the sphere's lowest point, as a limb's foot). For contact anywhere on
+// the robot: a fallen body on the floor.
+struct body_point {
+  std::string name;
+  int joint = -1;
+  std::array<double, 3> point{};
+  double radius = 0.0;
+  std::vector<int> components{0, 1, 2};
 };
 
 struct floating_spec {
   rigid_inertial body;
   std::vector<limb_spec> limbs;
-  double gravity = 9.81; // m/s^2, along world -z
+  std::vector<body_point> points; // ports after the limbs' end points
+  double gravity = 9.81;          // m/s^2, along world -z
   bool body_wrench = true, point_forces = true, generalized = false;
 };
 
@@ -109,6 +130,8 @@ public:
   int joints() const { return nj_; }
   int dofs() const { return 6 + nj_; } // MuJoCo's nv
   int limbs() const { return static_cast<int>(s_.limbs.size()); }
+  int points() const { return static_cast<int>(s_.points.size()); }
+  int point_port(int k) const { return point_port_.at(k); }    // body point k's first port
   int joint_offset(int limb) const { return first_.at(limb); } // its first joint
   double total_mass() const { return mass_; }
   // Where the pieces of x are.
@@ -131,6 +154,7 @@ public:
   void input_map(const double *x, double *G) const override;
   void damp(double tau, double *x) const override;
   int conserve(double tau, double *x, const solve_opts &o) const override;
+  std::unique_ptr<frozen_block> freeze(const double *x) const override;
 
   // M(q) (dofs() square, row-major) from x's joint angles.
   void mass_matrix(const double *x, double *M) const;
@@ -146,6 +170,15 @@ public:
   // Limb l's port point (world: its end point, or its foot's lowest point) and the system's
   // centre of mass (world).
   std::array<double, 3> point(const double *x, int limb) const;
+  // Body point k's port point (world).
+  std::array<double, 3> body_point_position(const double *x, int k) const;
+  // A point's mean translational mobility, trace(J M^-1 J^T) / 3 (J its world velocity's
+  // Jacobian), for a point on the body (joint -1) or on joint's link, in that frame. At MuJoCo's
+  // qpos0 and a body's centre of mass this is MuJoCo's body_invweight0, the inverse apparent mass
+  // its contacts are regularized with.
+  double mobility(const double *x, int joint, const std::array<double, 3> &point) const;
+  // M^-1's diagonal (dofs()): at qpos0, MuJoCo's dof_invweight0.
+  vecd inverse_inertia(const double *x) const;
   std::array<double, 3> centre_of_mass(const double *x) const;
   // The joint origins (world), one per joint: for drawing.
   std::vector<std::array<double, 3>> joint_positions(const double *x) const;
@@ -156,6 +189,8 @@ private:
   int wrench_in_ = -1, point_in_ = -1, general_in_ = -1;
   double mass_ = 0.0;
   std::vector<int> first_; // each limb's first joint
+  std::vector<int> point_port_;
+  bool dry_ = false; // any joint has dry friction
   // The body's spatial inertia about its origin and each link's rotational inertia about its
   // centre in its joint's frame (row-major), from the spec.
   std::array<double, 36> body_inertia_{};

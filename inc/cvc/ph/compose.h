@@ -78,6 +78,31 @@ struct solve_opts {
   double tol = 1e-6;
 };
 
+// A block as the coupling step sees it at a frozen configuration (block_law::freeze). Algorithm
+// 2's port subflow moves momenta and port-integrated states and never a mechanical block's
+// configuration; a law whose port and input maps depend only on coordinates the subflow holds
+// gives this view, and the coupling step then solves its implicit midpoint on the active
+// coordinates alone, with the maps evaluated once and an analytic Jacobian.
+class frozen_block {
+public:
+  virtual ~frozen_block() = default;
+  // The coordinates the subflow moves (local indices, ascending): the rows of B and G that are
+  // not zero.
+  std::vector<int> active;
+  // B (n x ports) and G (n x inputs) at the frozen configuration, row-major.
+  vecd B, G;
+  // The effort is linear on the active coordinates (a constant Jacobian: the floating base's
+  // M^-1 mu at frozen q), so the coupling step evaluates its Jacobian once.
+  bool linear = false;
+  // The effort at x (only the active entries of e need be right, and only x's active entries
+  // differ from the frozen state's) and, when de is non-null, its Jacobian on the active
+  // coordinates (|active| x |active|, row-major: de[a][b] = d e_active[a] / d x_active[b]).
+  virtual void effort(const double *x, double *e, double *de) const = 0;
+  // The block's gate (block_law::gate) at x, and its gradient on the active coordinates when dg is
+  // non-null. The default is the law's [x_0]_+ when 0 is active.
+  virtual double gate(const double *x, double *dg) const;
+};
+
 // A component law. Matrices are row-major: J and R are n x n, B is n x ports, G is n x inputs.
 class block_law {
 public:
@@ -102,8 +127,16 @@ public:
   // conserve: the lossless field J grad H; returns the Picard iterations used (0 if explicit).
   virtual int conserve(double tau, double *x, const solve_opts &o) const = 0;
 
-  // LocalStep over dt in nsub substeps; returns the largest Picard count.
+  // LocalStep over dt in nsub substeps; returns the largest Picard count. With supplied and
+  // dissipated, adds each kick's energy change to *supplied and each damping stage's loss to
+  // *dissipated: what the stages applied.
   int local_step(double dt, int nsub, const double *u, double *x, const solve_opts &o) const;
+  int local_step(double dt, int nsub, const double *u, double *x, const solve_opts &o,
+                 double *supplied, double *dissipated) const;
+
+  // The block at the frozen configuration x, for the coupling step (frozen_block), or null (the
+  // default): the coupling step then re-evaluates the law throughout.
+  virtual std::unique_ptr<frozen_block> freeze(const double *x) const;
 
   // How far a damper this block gates is engaged at x (composite::connect_damper): its coefficient
   // is c gate(x). [x_0]_+ by default, a contact's compression (Hunt-Crossley damping).
@@ -137,6 +170,7 @@ public:
   void input_map(const double *x, double *G) const override;
   void damp(double tau, double *x) const override;
   int conserve(double tau, double *x, const solve_opts &o) const override;
+  std::unique_ptr<frozen_block> freeze(const double *x) const override; // its maps are constant
 
 private:
   linear_spec s_;
@@ -243,6 +277,10 @@ public:
   // The capacitor curve's effort for one coordinate's charge: v with q = sum_j capacitor[j] v^j.
   double capacitor_voltage(double q) const;
 
+  // A frozen view when its maps hold still in the port subflow: constant B and G (no attachment
+  // points), or attachment points with B and G zero in the q rows (momentum ports at frozen q).
+  std::unique_ptr<frozen_block> freeze(const double *x) const override;
+
   // The pieces at q (n each): V, its gradient, the diagonal of M and of D.
   double potential(const double *q, double *grad = nullptr) const;
   void mass(const double *q, double *m,
@@ -281,17 +319,23 @@ public:
   void input_map(const double *, double *) const override {}
   void damp(double, double *) const override {}
   int conserve(double, double *, const solve_opts &) const override { return 0; }
+  std::unique_ptr<frozen_block> freeze(const double *x) const override;
 
 private:
   double k_;
 };
+
+// A frozen view of any law whose B and G do not depend on the coordinates where they are not zero
+// (they are evaluated once, at x): the effort from the law, its Jacobian by central differences.
+// Laws use it from block_law::freeze when that holds.
+std::unique_ptr<frozen_block> freeze_generic(const block_law &law, const double *x);
 
 // ── composite: components and their pairing
 // ───────────────────────────────────────────────────────
 
 struct power_terms {
   double stored = 0;   // H_total
-  double loss = 0;     // e . R_hat e plus the dampers' c y^2, >= 0
+  double loss = 0;     // e . R_hat e plus the dampers' c y^2 and the frictions' work, >= 0
   double external = 0; // e . G_hat u, the power the external inputs supply
   double internal = 0; // -y_hat . C y_hat, the pairing's power: zero for a skew pairing
 };
@@ -301,6 +345,14 @@ struct port_damper {
   int port = 0;  // the composite's port index
   double c = 0;  // >= 0
   int gate = -1; // a block that gates it (c times the block's gate(): c [s]_+ for a contact), or -1
+};
+
+// Friction on a pair of ports in a cone (composite::connect_friction).
+struct port_friction {
+  int px = 0, py = 0; // the composite's port indices: the two tangential velocities
+  double c = 0;       // the damping per unit gate (>= 0)
+  double mu = 0;      // the cone: |force| <= mu f_n
+  int gate = 0;       // the contact that gates it and carries f_n (its effort[0])
 };
 
 class composite {
@@ -325,6 +377,14 @@ public:
   // touchdown).
   void connect_damper(int i, int a, double c, int gate = -1);
   const std::vector<port_damper> &dampers() const { return dampers_; }
+  // Friction on ports a and b of block i (two tangential velocities v at a contact), gated by the
+  // contact block `gate`: the force on the ports is -c g v while that lies within the cone
+  // |force| <= mu f_n, and -mu f_n v / |v| (sliding) once it would not, with g the contact's
+  // gate() and f_n its normal force (its first effort). It dissipates the force times the speed.
+  // MuJoCo's contact friction behaves this way: a soft velocity constraint (no position term, so
+  // a sustained load creeps) bounded by its elliptic cone.
+  void connect_friction(int i, int a, int b, double c, double mu, int gate);
+  const std::vector<port_friction> &frictions() const { return frictions_; }
 
   int blocks() const { return static_cast<int>(laws_.size()); }
   const block_law &law(int i) const { return *laws_.at(i); }
@@ -361,6 +421,7 @@ private:
   int nx_ = 0, nu_ = 0, ny_ = 0;
   vecd C_; // ny_ x ny_
   std::vector<port_damper> dampers_;
+  std::vector<port_friction> frictions_;
   void grow_pairing(int new_ny);
 };
 
@@ -392,6 +453,22 @@ struct transition_opts {
   step_scheme scheme = step_scheme::split;
   split_order order = split_order::coupling_outside;
   solve_opts solve;
+  // The Cayley coupling step on frozen blocks (block_law::freeze) when every block gives one:
+  // the same solve on the active coordinates with an analytic Jacobian. false re-evaluates every
+  // law with a finite-difference Jacobian (the reference the fast path is checked against).
+  bool frozen_coupling = true;
+};
+
+// A step's own books (step()'s ledger): what its stages applied, rather than a quadrature over its
+// endpoints (step_books). supplied is each kick's energy change and, in a port subflow with the
+// inputs, the inputs' power at the stage's midpoint; block_loss each damping stage's energy loss;
+// port_loss the port dampers' and frictions' loss at each coupling stage's midpoint (Cayley's own
+// midpoint). For quadratic storage these are exactly what the stages did, so the residual is the
+// conservative stages' error and the coupling's on non-quadratic storage (a soft contact).
+struct step_ledger {
+  double dH = 0.0, supplied = 0.0, block_loss = 0.0, port_loss = 0.0;
+  double residual() const { return dH - supplied + block_loss + port_loss; }
+  books as_books() const; // dissipated = block_loss + port_loss
 };
 
 struct step_stats {
@@ -399,11 +476,14 @@ struct step_stats {
   bool converged = true; // false when some solve stopped at max_iter
 };
 
-// Advances x (state_dim) by one step of opts.dt with u (input_dim) held.
-step_stats step(const composite &s, const transition_opts &opts, const double *u, double *x);
-// The coupling half-step E_tau alone; with u (input_dim), the port subflow f_c + G u.
+// Advances x (state_dim) by one step of opts.dt with u (input_dim) held. With a ledger, also its
+// own books (step_ledger; rk4's are step_books', implicit_midpoint's step_books_midpoint's).
+step_stats step(const composite &s, const transition_opts &opts, const double *u, double *x,
+                step_ledger *ledger = nullptr);
+// The coupling half-step E_tau alone; with u (input_dim), the port subflow f_c + G u. frozen: as
+// transition_opts::frozen_coupling.
 void coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
-                   const double *u = nullptr);
+                   const double *u = nullptr, bool frozen = true);
 // Whole-field references.
 void step_rk4(const composite &s, double dt, const double *u, double *x);
 step_stats step_implicit_midpoint(const composite &s, double dt, const double *u, double *x,

@@ -166,6 +166,7 @@ template <class S> struct frames {
   std::vector<v3<S>> origin, axis, com; // the joint's origin and axis, its link's centre of mass
   std::vector<m6<S>> inertia;           // its link's spatial inertia about the body origin
   std::vector<v6<S>> twist;             // the joint's unit twist S_j = (p_j x w_j, w_j)
+  std::vector<m3<S>> rot;               // its link's frame, body from link
   std::vector<v3<S>> end;               // each limb's end point
 };
 
@@ -194,6 +195,7 @@ frames<S> kinematics(const floating_spec &s, const std::vector<m3<double>> &Ic, 
       f.com.push_back(c);
       f.inertia.push_back(spatial<S>(l.links[i].mass, c, Ib));
       f.twist.push_back({pw[0], pw[1], pw[2], w[0], w[1], w[2]});
+      f.rot.push_back(R);
     }
     const v3<S> d = mv(R, lift<S>(l.chain.point));
     f.end.push_back({o[0] + d[0], o[1] + d[1], o[2] + d[2]});
@@ -348,11 +350,35 @@ floating_law::floating_law(floating_spec s) : s_(std::move(s)) {
         bad(what + "has a port component outside 0..2");
     if (!(L.radius >= 0) || !std::isfinite(L.radius))
       bad(what + "needs a finite radius >= 0");
+    if ((!L.frictionloss.empty() && L.frictionloss.size() != size_t(n)) ||
+        L.friction_damping.size() != L.frictionloss.size())
+      bad(what + "needs one frictionloss and one friction_damping per joint (or neither)");
+    for (size_t i = 0; i < L.frictionloss.size(); ++i) {
+      if (!(L.frictionloss[i] >= 0) || !(L.friction_damping[i] >= 0) ||
+          !std::isfinite(L.frictionloss[i]) || !std::isfinite(L.friction_damping[i]))
+        bad(what + "has a dry friction that is not finite and >= 0");
+      dry_ = dry_ || (L.frictionloss[i] > 0 && L.friction_damping[i] > 0);
+    }
     for (const rigid_inertial &b : L.links)
       mass_ += b.mass;
     first_.push_back(nj_);
     nj_ += n;
     ports_ += static_cast<int>(L.chain.components.size());
+  }
+  for (size_t k = 0; k < s_.points.size(); ++k) {
+    const body_point &b = s_.points[k];
+    const std::string what = "floating base point " + std::to_string(k) + " ";
+    if (b.joint < -1 || b.joint >= nj_)
+      bad(what + "names no link (joint -1 for the body, or a joint's index)");
+    if (!(b.radius >= 0) || !std::isfinite(b.radius))
+      bad(what + "needs a finite radius >= 0");
+    if (b.components.empty())
+      bad(what + "needs at least one port component");
+    for (int c : b.components)
+      if (c < 0 || c > 2)
+        bad(what + "has a port component outside 0..2");
+    point_port_.push_back(ports_);
+    ports_ += static_cast<int>(b.components.size());
   }
   inputs_ = nj_;
   if (s_.body_wrench) {
@@ -556,6 +582,18 @@ void floating_law::structure(const double *x, double *J, double *R) const {
     if (!s_.limbs[l].damping.empty())
       for (int i = 0; i < s_.limbs[l].chain.joints(); ++i)
         at(R, m + 6 + first_[l] + i, m + 6 + first_[l] + i) = s_.limbs[l].damping[i];
+  if (!dry_)
+    return;
+  // Dry friction as a state-dependent damping: its torque over the joint's rate.
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
+  for (size_t l = 0; l < s_.limbs.size(); ++l)
+    for (size_t i = 0; i < s_.limbs[l].frictionloss.size(); ++i) {
+      const int j = first_[l] + static_cast<int>(i);
+      const double c = s_.limbs[l].friction_damping[i], f = s_.limbs[l].frictionloss[i];
+      const double v = ev.v[6 + j];
+      at(R, m + 6 + j, m + 6 + j) += std::fabs(c * v) <= f ? c : f / std::fabs(v);
+    }
 }
 
 namespace {
@@ -565,6 +603,27 @@ v3<double> port_point(const floating_spec &s, const floating_eval &ev, size_t l)
   const double r = s.limbs[l].radius;
   const v3<double> &e = ev.f.end[l];
   return {e[0] - r * ev.R[6], e[1] - r * ev.R[7], e[2] - r * ev.R[8]}; // R^T e_z = row 2 of R
+}
+
+// Body point k's port point in body axes, and the joints that carry it: [a, a + n).
+v3<double> body_point_at(const floating_spec &s, const std::vector<int> &first,
+                         const floating_eval &ev, size_t k, int &a, int &n) {
+  const body_point &b = s.points[k];
+  v3<double> p = lift<double>(b.point);
+  a = 0;
+  n = 0;
+  if (b.joint >= 0) {
+    size_t l = 0;
+    while (l + 1 < first.size() && first[l + 1] <= b.joint)
+      ++l;
+    a = first[l];
+    n = b.joint - a + 1;
+    const v3<double> d = mv(ev.f.rot[b.joint], p);
+    p = {ev.f.origin[b.joint][0] + d[0], ev.f.origin[b.joint][1] + d[1],
+         ev.f.origin[b.joint][2] + d[2]};
+  }
+  const double r = b.radius;
+  return {p[0] - r * ev.R[6], p[1] - r * ev.R[7], p[2] - r * ev.R[8]};
 }
 
 // A force f (world) at the point p (body axes) on the links of one limb (joints [a, a + n)) as a
@@ -597,6 +656,14 @@ void floating_law::port_map(const double *x, double *B) const {
       point_column(ev, nj_, first_[l], s_.limbs[l].chain.joints(), port_point(s_, ev, l), fb, col++,
                    ports_, B);
     }
+  for (size_t k = 0; k < s_.points.size(); ++k) {
+    int a = 0, n = 0;
+    const v3<double> p = body_point_at(s_, first_, ev, k, a, n);
+    for (int c : s_.points[k].components) {
+      const v3<double> fb{ev.R[c * 3], ev.R[c * 3 + 1], ev.R[c * 3 + 2]};
+      point_column(ev, nj_, a, n, p, fb, col++, ports_, B);
+    }
+  }
 }
 
 void floating_law::input_map(const double *x, double *G) const {
@@ -633,13 +700,79 @@ void floating_law::input_map(const double *x, double *G) const {
   }
 }
 
+namespace {
+
+// The dry friction's torque magnitude, signed with the rate: clamp(c v, -f, f).
+double dry_torque(double c, double f, double v) {
+  const double t = c * v;
+  return t > f ? f : (t < -f ? -f : t);
+}
+
+} // namespace
+
 void floating_law::damp(double tau, double *x) const {
-  bool any = false;
+  bool any = dry_;
   for (const limb_spec &l : s_.limbs)
     for (double d : l.damping)
       any = any || d > 0;
   if (!any)
     return;
+  if (dry_) {
+    // The implicit midpoint with q frozen: for the midpoint rate w,
+    //   (2 / tau) M (w - v) + D w + phi(w) = 0,   v+ = 2 w - v,   mu+ = M v+,
+    // phi the joints' dry friction (monotone and piecewise linear), by semismooth Newton.
+    const floating_eval ev =
+        evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
+    const int nv = dofs();
+    vecd D(nv, 0.0), C(nv, 0.0), F(nv, 0.0);
+    for (size_t l = 0; l < s_.limbs.size(); ++l) {
+      const limb_spec &L = s_.limbs[l];
+      for (size_t i = 0; i < L.damping.size(); ++i)
+        D[6 + first_[l] + i] = L.damping[i];
+      for (size_t i = 0; i < L.frictionloss.size(); ++i) {
+        C[6 + first_[l] + i] = L.friction_damping[i];
+        F[6 + first_[l] + i] = L.frictionloss[i];
+      }
+    }
+    const double k = 2.0 / tau;
+    vecd w = ev.v, r(nv), A(size_t(nv) * nv);
+    for (int it = 0; it < 50; ++it) {
+      double rmax = 0, scale = 0;
+      for (int i = 0; i < nv; ++i) {
+        double v = 0;
+        for (int j = 0; j < nv; ++j)
+          v += ev.M[size_t(i) * nv + j] * (w[j] - ev.v[j]);
+        r[i] = k * v + D[i] * w[i] + dry_torque(C[i], F[i], w[i]);
+        rmax = std::max(rmax, std::fabs(r[i]));
+        scale = std::max(scale, std::fabs(k * x[momenta() + i]));
+      }
+      if (rmax <= 1e-15 * (1 + scale))
+        break;
+      for (int i = 0; i < nv; ++i)
+        for (int j = 0; j < nv; ++j)
+          A[size_t(i) * nv + j] =
+              k * ev.M[size_t(i) * nv + j] +
+              (i == j ? D[i] + (std::fabs(C[i] * w[i]) < F[i] ? C[i] : 0.0) : 0.0);
+      cholesky(nv, A);
+      cholesky_solve(nv, A, r.data());
+      double dmax = 0, wmax = 0;
+      for (int i = 0; i < nv; ++i) {
+        w[i] -= r[i];
+        dmax = std::max(dmax, std::fabs(r[i]));
+        wmax = std::max(wmax, std::fabs(w[i]));
+      }
+      if (dmax <= 1e-15 * (1 + wmax))
+        break;
+    }
+    double *mu = x + momenta();
+    for (int i = 0; i < nv; ++i) {
+      double s = 0;
+      for (int j = 0; j < nv; ++j)
+        s += ev.M[size_t(i) * nv + j] * (2 * w[j] - ev.v[j]);
+      mu[i] = s;
+    }
+    return;
+  }
   // (M + c D) v+ = mu - c D v, mu+ = M v+ (c = tau / 2, q frozen): the trapezoid step of
   // dmu/dt = -D M^-1 mu.
   const floating_eval ev =
@@ -705,11 +838,17 @@ void floating_law::acceleration(const double *x, const double *u, double *a) con
   effort_of(s_, first_, nj_, mass_, x, ev, e.data());
   lossless_field(nj_, x, ev.R, e.data(), f.data());
   // The damping and the inputs.
-  for (size_t l = 0; l < s_.limbs.size(); ++l)
-    for (size_t i = 0; i < s_.limbs[l].damping.size(); ++i) {
+  for (size_t l = 0; l < s_.limbs.size(); ++l) {
+    const limb_spec &L = s_.limbs[l];
+    for (size_t i = 0; i < L.damping.size(); ++i) {
       const int j = 6 + first_[l] + static_cast<int>(i);
-      f[m + j] -= s_.limbs[l].damping[i] * ev.v[j];
+      f[m + j] -= L.damping[i] * ev.v[j];
     }
+    for (size_t i = 0; i < L.frictionloss.size(); ++i) {
+      const int j = 6 + first_[l] + static_cast<int>(i);
+      f[m + j] -= dry_torque(L.friction_damping[i], L.frictionloss[i], ev.v[j]);
+    }
+  }
   if (u && inputs_ > 0) {
     vecd G(size_t(N) * inputs_);
     input_map(x, G.data());
@@ -737,6 +876,103 @@ std::array<double, 3> floating_law::point(const double *x, int limb) const {
   const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
   const v3<double> p = mv(ev.R, port_point(s_, ev, static_cast<size_t>(limb)));
   return {x[0] + p[0], x[1] + p[1], x[2] + p[2]};
+}
+
+std::array<double, 3> floating_law::body_point_position(const double *x, int k) const {
+  if (k < 0 || k >= points())
+    bad("body_point_position: no point " + std::to_string(k));
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
+  int a = 0, n = 0;
+  const v3<double> p = mv(ev.R, body_point_at(s_, first_, ev, static_cast<size_t>(k), a, n));
+  return {x[0] + p[0], x[1] + p[1], x[2] + p[2]};
+}
+
+double floating_law::mobility(const double *x, int joint,
+                              const std::array<double, 3> &point) const {
+  if (joint < -1 || joint >= nj_)
+    bad("mobility: no link for joint " + std::to_string(joint));
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
+  floating_spec one;
+  one.limbs = s_.limbs;
+  one.points = {body_point{"", joint, point, 0.0, {0, 1, 2}}};
+  int a = 0, n = 0;
+  const v3<double> p = body_point_at(one, first_, ev, 0, a, n);
+  const int N = state_dim(), nv = dofs(), m = momenta();
+  double sum = 0;
+  vecd col(N), z(nv);
+  for (int c = 0; c < 3; ++c) {
+    std::fill(col.begin(), col.end(), 0.0);
+    const v3<double> fb{ev.R[c * 3], ev.R[c * 3 + 1], ev.R[c * 3 + 2]};
+    point_column(ev, nj_, a, n, p, fb, 0, 1, col.data());
+    for (int i = 0; i < nv; ++i)
+      z[i] = col[m + i];
+    cholesky_solve(nv, ev.L, z.data());
+    for (int i = 0; i < nv; ++i)
+      sum += col[m + i] * z[i];
+  }
+  return sum / 3;
+}
+
+vecd floating_law::inverse_inertia(const double *x) const {
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
+  const int nv = dofs();
+  vecd d(nv), z(nv);
+  for (int i = 0; i < nv; ++i) {
+    std::fill(z.begin(), z.end(), 0.0);
+    z[i] = 1.0;
+    cholesky_solve(nv, ev.L, z.data());
+    d[i] = z[i];
+  }
+  return d;
+}
+
+namespace {
+
+// The frozen view: M's factor held, the momenta active, the effort M^-1 mu and its Jacobian M^-1.
+class floating_frozen final : public frozen_block {
+public:
+  floating_frozen(int m, int nv, vecd L)
+      : m_(m), nv_(nv), L_(std::move(L)), Minv_(size_t(nv) * nv) {
+    vecd z(nv);
+    for (int c = 0; c < nv; ++c) {
+      std::fill(z.begin(), z.end(), 0.0);
+      z[c] = 1.0;
+      cholesky_solve(nv, L_, z.data());
+      for (int r = 0; r < nv; ++r)
+        Minv_[size_t(r) * nv + c] = z[r];
+    }
+    for (int i = 0; i < nv; ++i)
+      active.push_back(m + i);
+    linear = true;
+  }
+  void effort(const double *x, double *e, double *de) const override {
+    std::copy(x + m_, x + m_ + nv_, e + m_);
+    cholesky_solve(nv_, L_, e + m_);
+    if (de)
+      std::copy(Minv_.begin(), Minv_.end(), de);
+  }
+
+private:
+  int m_, nv_;
+  vecd L_, Minv_;
+};
+
+} // namespace
+
+std::unique_ptr<frozen_block> floating_law::freeze(const double *x) const {
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
+  auto f = std::make_unique<floating_frozen>(momenta(), dofs(), ev.L);
+  const int N = state_dim();
+  f->B.assign(size_t(N) * ports_, 0.0);
+  f->G.assign(size_t(N) * inputs_, 0.0);
+  if (ports_ > 0)
+    port_map(x, f->B.data());
+  if (inputs_ > 0)
+    input_map(x, f->G.data());
+  return f;
 }
 
 std::array<double, 3> floating_law::centre_of_mass(const double *x) const {

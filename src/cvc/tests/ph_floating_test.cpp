@@ -230,6 +230,134 @@ TEST(PhFloating, PortsAreTheFeetsVelocities) {
   EXPECT_EQ(same, 0.0);
 }
 
+TEST(PhFloating, BodyPointsMoveWithTheirLinks) {
+  // A body point's port is its point's velocity, carried by the body or by its link: against the
+  // positions' change along the field (radius 0: the point itself), and with a radius its port
+  // sits that far below the point.
+  go2_body_options o;
+  o.body_contacts = true;
+  floating_spec bare = go2_body_spec(o);
+  for (body_point &b : bare.points)
+    b.radius = 0;
+  const auto R = std::make_shared<floating_law>(bare);
+  const auto L = go2_body_law(o);
+  ASSERT_EQ(L->points(), 42);
+  EXPECT_EQ(L->port_dim(), 12 + 3 * 42);
+  composite s;
+  s.add_block(R, "go2");
+  rng g(13);
+  double worst = 0, offset = 0;
+  for (int k = 0; k < 4; ++k) {
+    const vecd x = random_state(*R, g);
+    const int N = R->state_dim(), P = R->port_dim();
+    vecd y(P), f(N);
+    s.outputs(x.data(), y.data());
+    s.field(x.data(), vecd(R->input_dim(), 0.0).data(), f.data());
+    const double h = 1e-6;
+    vecd xp = x, xm = x;
+    for (int i = 0; i < N; ++i) {
+      xp[i] += h * f[i];
+      xm[i] -= h * f[i];
+    }
+    for (int b = 0; b < R->points(); ++b) {
+      const auto pa = R->body_point_position(xp.data(), b),
+                 pb = R->body_point_position(xm.data(), b);
+      for (int c = 0; c < 3; ++c)
+        worst = std::max(worst, std::fabs(y[R->point_port(b) + c] - (pa[c] - pb[c]) / (2 * h)));
+      const auto centre = R->body_point_position(x.data(), b),
+                 low = L->body_point_position(x.data(), b);
+      offset = std::max({offset, std::fabs(low[0] - centre[0]), std::fabs(low[1] - centre[1]),
+                         std::fabs(low[2] - (centre[2] - L->spec().points[b].radius))});
+    }
+  }
+  std::cout << "body points' ports against their motion: " << sci(worst) << " m/s\n";
+  EXPECT_LT(worst, 1e-7);
+  EXPECT_LT(offset, 1e-15);
+}
+
+TEST(PhFloating, DryFrictionIsClampedAndBalances) {
+  // go2.xml's frictionloss with MuJoCo's slope: the field's joint torque is -clamp(c qdot, -f, f)
+  // (against the same law without it, through M), and the power balance holds with it (a
+  // state-dependent R).
+  go2_body_options o;
+  o.dry_friction = true;
+  const auto D = go2_body_law(o);
+  const auto P = go2_body_law();
+  const limb_spec &hip = D->spec().limbs[0];
+  ASSERT_EQ(hip.frictionloss.size(), 3u);
+  std::cout << "dry friction slopes (FL): " << hip.friction_damping[0] << ", "
+            << hip.friction_damping[1] << ", " << hip.friction_damping[2] << " N m s / rad\n";
+  EXPECT_NEAR(hip.friction_damping[0], 33.08, 0.05); // MuJoCo 4.0: 33.1, 33.2, 11.9
+  EXPECT_NEAR(hip.friction_damping[2], 11.86, 0.05);
+  rng g(17);
+  double worst = 0;
+  for (int k = 0; k < 10; ++k) {
+    const vecd x = random_state(*D, g, k < 5 ? 0.002 : 1.0); // slow (inside) and fast (clamped)
+    const int nv = D->dofs();
+    vecd a(nv), b(nv), M(size_t(nv) * nv), v(nv);
+    const vecd u(D->input_dim(), 0.0);
+    D->acceleration(x.data(), u.data(), a.data());
+    P->acceleration(x.data(), u.data(), b.data());
+    D->mass_matrix(x.data(), M.data());
+    D->velocity(x.data(), v.data());
+    for (int i = 6; i < nv; ++i) {
+      double t = 0;
+      for (int j = 0; j < nv; ++j)
+        t += M[size_t(i) * nv + j] * (a[j] - b[j]);
+      const int l = (i - 6) / 3, q = (i - 6) % 3;
+      const double c = D->spec().limbs[l].friction_damping[q],
+                   f = D->spec().limbs[l].frictionloss[q];
+      worst = std::max(worst, std::fabs(t + std::max(-f, std::min(f, c * v[i]))));
+    }
+  }
+  EXPECT_LT(worst, 1e-9);
+  composite s;
+  s.add_block(D, "go2");
+  EXPECT_LT(check_balance_random(s, 50, 19, 0.3).worst.rate_error, 1e-12);
+}
+
+TEST(PhFloating, TheFrozenViewIsTheLaw) {
+  // freeze(): the momenta active, B and G the law's maps, the effort the law's on them and its
+  // Jacobian M^-1.
+  go2_body_options o;
+  o.body_contacts = true;
+  const auto L = go2_body_law(o);
+  rng g(23);
+  const vecd x = random_state(*L, g);
+  const auto f = L->freeze(x.data());
+  ASSERT_TRUE(f);
+  const int N = L->state_dim(), nv = L->dofs();
+  ASSERT_EQ(f->active.size(), size_t(nv));
+  EXPECT_EQ(f->active.front(), L->momenta());
+  vecd B(size_t(N) * L->port_dim()), G(size_t(N) * L->input_dim()), e(N), ef(N),
+      de(size_t(nv) * nv);
+  L->port_map(x.data(), B.data());
+  L->input_map(x.data(), G.data());
+  EXPECT_EQ(f->B, B);
+  EXPECT_EQ(f->G, G);
+  L->effort(x.data(), e.data());
+  f->effort(x.data(), ef.data(), de.data());
+  double worst = 0, worst_j = 0;
+  for (int i = 0; i < nv; ++i)
+    worst = std::max(worst, std::fabs(ef[L->momenta() + i] - e[L->momenta() + i]));
+  vecd xp = x, ep(N), em(N);
+  for (int b = 0; b < nv; ++b) {
+    const int j = L->momenta() + b;
+    const double h = 1e-6;
+    xp[j] = x[j] + h;
+    L->effort(xp.data(), ep.data());
+    xp[j] = x[j] - h;
+    L->effort(xp.data(), em.data());
+    xp[j] = x[j];
+    for (int a = 0; a < nv; ++a)
+      worst_j =
+          std::max(worst_j, std::fabs(de[size_t(a) * nv + b] -
+                                      (ep[L->momenta() + a] - em[L->momenta() + a]) / (2 * h)));
+  }
+  EXPECT_LT(worst, 1e-12);
+  EXPECT_LT(worst_j, 1e-6);
+}
+
 TEST(PhFloating, FreeFlightKeepsMomentumAndEnergy) {
   // Without gravity or damping, nothing outside acts: the world-frame momentum and angular
   // momentum stay, and so does the energy, to the step's own error (second order).

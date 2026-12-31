@@ -735,11 +735,96 @@ floating_spec go2_body_spec(const go2_body_options &o) {
   s.body_wrench = o.body_wrench;
   s.point_forces = o.point_forces;
   s.generalized = o.generalized;
+  if (o.dry_friction) {
+    // MuJoCo's slope below the bound: (dmin / (1 - dmin)) B / invweight0, solimpfriction's dmin
+    // 0.9 and B = 2 / (dmax timeconst) from solreffriction (0.02, 1) and dmax 0.95.
+    const floating_law plain(s);
+    const vecd inv = plain.inverse_inertia(go2_qpos0(plain).data());
+    const double dmin = 0.9, dmax = 0.95, timeconst = 0.02;
+    const double rate = dmin / (1 - dmin) * 2 / (dmax * timeconst);
+    for (int l = 0; l < 4; ++l)
+      for (int i = 0; i < 3; ++i) {
+        s.limbs[l].frictionloss.push_back(o.frictionloss);
+        s.limbs[l].friction_damping.push_back(rate / inv[6 + 3 * l + i]);
+      }
+  }
+  if (o.body_contacts)
+    s.points = go2_body_points();
   return s;
 }
 
 std::shared_ptr<const floating_law> go2_body_law(const go2_body_options &o) {
   return std::make_shared<floating_law>(go2_body_spec(o));
+}
+
+vecd go2_qpos0(const floating_law &go2) {
+  vecd qpos(7 + go2.joints(), 0.0), qvel(go2.dofs(), 0.0);
+  qpos[3] = 1.0;
+  return floating_state(go2, qpos, qvel);
+}
+
+namespace {
+
+// A point given in a geom's frame (go2.xml's pos and quat) in its body's frame.
+vec3 on_geom(const vec3 &pos, const std::array<double, 4> &quat, const vec3 &local) {
+  const vec3 d = turn(of_quat(quat), local);
+  return {pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]};
+}
+
+} // namespace
+
+std::vector<body_point> go2_body_points() {
+  // The collision geoms of go2.xml that meet the floor when the Go2 falls (MuJoCo 4.0, lateral
+  // pushes of 1.5 to 3 m/s and a forward one of 2 m/s): the base's box, cylinder and sphere, the
+  // hips, thighs and calves.
+  std::vector<body_point> p;
+  const vec3 box{0.1881, 0.04675, 0.057};
+  for (int k = 0; k < 8; ++k)
+    p.push_back({"base_box_" + std::to_string(k),
+                 -1,
+                 {(k & 1 ? 1 : -1) * box[0], (k & 2 ? 1 : -1) * box[1], (k & 4 ? 1 : -1) * box[2]},
+                 0.0,
+                 {0, 1, 2}});
+  p.push_back({"base_head", -1, {0.285, 0.0, 0.01}, 0.05, {0, 1, 2}});
+  p.push_back({"base_nose", -1, {0.293, 0.0, -0.06}, 0.047, {0, 1, 2}});
+  const std::array<double, 4> sideways{0.707107, 0.707107, 0.0, 0.0}; // the hips' cylinders
+  const std::array<double, 4> upright{0.707107, 0.0, 0.707107, 0.0};  // the thighs' bars
+  for (go2_leg leg :
+       {go2_leg::front_left, go2_leg::front_right, go2_leg::rear_left, go2_leg::rear_right}) {
+    const int l = static_cast<int>(leg);
+    const std::string n = to_string(leg);
+    const bool left = leg == go2_leg::front_left || leg == go2_leg::rear_left;
+    // The hip's cylinder (radius 0.046, half-length 0.02, its axis along y): 4 spheres of the
+    // half-length around the axis.
+    const vec3 hip{0.0, left ? 0.08 : -0.08, 0.0};
+    const vec3 around[4] = {{0.026, 0, 0}, {-0.026, 0, 0}, {0, 0.026, 0}, {0, -0.026, 0}};
+    for (int k = 0; k < 4; ++k)
+      p.push_back({n + "_hip_" + std::to_string(k),
+                   3 * l,
+                   on_geom(hip, sideways, around[k]),
+                   0.02,
+                   {0, 1, 2}});
+    // The thigh's bar (0.213 long): spheres of 0.015 at its ends.
+    for (int k = 0; k < 2; ++k)
+      p.push_back({n + "_thigh_" + std::to_string(k),
+                   3 * l + 1,
+                   on_geom({0.0, 0.0, -0.1065}, upright, {k ? 0.0915 : -0.0915, 0.0, 0.0}),
+                   0.015,
+                   {0, 1, 2}});
+    // The calf's upper cylinder: spheres of its radius at its ends.
+    const bool fl = leg == go2_leg::front_left;
+    const double r = fl ? 0.012 : 0.013;
+    const vec3 pos{fl ? 0.008 : 0.01, 0.0, -0.06};
+    const std::array<double, 4> q = fl ? std::array<double, 4>{0.994493, 0.0, -0.104807, 0.0}
+                                       : std::array<double, 4>{0.995004, 0.0, -0.0998334, 0.0};
+    for (int k = 0; k < 2; ++k)
+      p.push_back({n + "_calf_" + std::to_string(k),
+                   3 * l + 2,
+                   on_geom(pos, q, {0.0, 0.0, k ? 0.06 - r : -(0.06 - r)}),
+                   r,
+                   {0, 1, 2}});
+  }
+  return p;
 }
 
 // ── contact ─────────────────────────────────────────────────────────────────────────────────────
@@ -760,12 +845,19 @@ soft_contact_law::soft_contact_law(soft_contact_spec s) : s_(s) {
     bad("a soft contact needs 0 < dmin <= dmax <= 1, width > 0, 0 < midpoint < 1, power >= 1");
 }
 
+namespace {
+
+// v^p, multiplied out for MuJoCo's default power 2.
+double power_of(double v, double p) { return p == 2.0 ? v * v : (p == 1.0 ? v : std::pow(v, p)); }
+
+} // namespace
+
 double soft_contact_law::impedance(double r) const {
   // MuJoCo's mju_impedance-like curve: x = |r| / width, y rising from 0 to 1 by two power pieces
   // meeting at the midpoint, d = dmin + y (dmax - dmin).
   const double x = std::min(std::fabs(r) / s_.width, 1.0), m = s_.midpoint, p = s_.power;
-  const double y = x <= m ? std::pow(x, p) / std::pow(m, p - 1)
-                          : 1 - std::pow(1 - x, p) / std::pow(1 - m, p - 1);
+  const double y = x <= m ? power_of(x, p) / power_of(m, p - 1)
+                          : 1 - power_of(1 - x, p) / power_of(1 - m, p - 1);
   return std::min(std::max(s_.dmin + y * (s_.dmax - s_.dmin), 1e-4), 0.9999);
 }
 
@@ -779,14 +871,74 @@ double soft_contact_law::gate(const double *x) const {
 
 double soft_contact_law::force(double s) const {
   const double r = s - s_.offset;
-  return r > 0 ? s_.stiffness * r * gate(&s) : 0.0;
+  if (!(r > 0))
+    return 0.0;
+  const double d = impedance(r);
+  return s_.stiffness * r * d * d / (1 - d);
+}
+
+void soft_contact_law::derivatives(double s, double &df, double &g, double &dg) const {
+  const double r = s - s_.offset;
+  df = g = dg = 0.0;
+  if (!(r > 0))
+    return;
+  const double x = r / s_.width, m = s_.midpoint, p = s_.power;
+  double dy = 0.0; // dy/dx, zero past the width
+  if (x < 1)
+    dy = x <= m ? p * power_of(x, p - 1) / power_of(m, p - 1)
+                : p * power_of(1 - x, p - 1) / power_of(1 - m, p - 1);
+  const double raw = s_.dmin + (x < 1 ? (x <= m ? power_of(x, p) / power_of(m, p - 1)
+                                                : 1 - power_of(1 - x, p) / power_of(1 - m, p - 1))
+                                      : 1.0) *
+                                   (s_.dmax - s_.dmin);
+  const double d = impedance(r);
+  const double dd = (raw < 1e-4 || raw > 0.9999) ? 0.0 : dy * (s_.dmax - s_.dmin) / s_.width;
+  g = d / (1 - d);
+  dg = dd / ((1 - d) * (1 - d));
+  // f = k r d g:  f' = k (d g + r (dd g + d dg)).
+  df = s_.stiffness * (d * g + r * (dd * g + d * dg));
+}
+
+namespace {
+
+// A soft contact's frozen view: its compression active, the force and gate with their
+// derivatives in closed form.
+class soft_frozen final : public frozen_block {
+public:
+  explicit soft_frozen(const soft_contact_law &c) : c_(c) {
+    active = {0};
+    B = {1.0};
+  }
+  void effort(const double *x, double *e, double *de) const override {
+    e[0] = c_.force(x[0]);
+    if (de) {
+      double g = 0, dg = 0;
+      c_.derivatives(x[0], de[0], g, dg);
+    }
+  }
+  double gate(const double *x, double *dg) const override {
+    double df = 0, g = 0, d = 0;
+    c_.derivatives(x[0], df, g, d);
+    if (dg)
+      dg[0] = d;
+    return c_.gate(x);
+  }
+
+private:
+  const soft_contact_law &c_;
+};
+
+} // namespace
+
+std::unique_ptr<frozen_block> soft_contact_law::freeze(const double *) const {
+  return std::make_unique<soft_frozen>(*this);
 }
 
 double soft_contact_law::energy(const double *x) const {
   // The integral of f from the offset, piece by piece, by 8-point Gauss-Legendre: below the
-  // midpoint in r, then above it in u = 1 / (1 - r / width), where the impedance's approach to
-  // its cap (f ~ 1 / (1 - r / width)^power) is smooth, then exactly where d is held constant (past
-  // the cap, or past the width).
+  // midpoint in r, then above it in r, or in u = 1 / (1 - r / width) when d reaches MuJoCo's
+  // 0.9999 inside the width (f ~ 1 / (1 - r / width)^power there, smooth in u), then exactly where
+  // d is held constant (past the cap, or past the width).
   const double r = x[0] - s_.offset;
   if (!(r > 0))
     return 0.0;
@@ -816,12 +968,17 @@ double soft_contact_law::energy(const double *x) const {
   double H = gauss(0.0, std::min(r, m), 4, f);
   if (r > m) {
     const double top = std::min(r, held);
-    H += gauss(1 / (1 - m / W), 1 / (1 - top / W), 8, [&](double u) {
-      return f(W * (1 - 1 / u)) * W / (u * u); // dr = W du / u^2
-    });
+    if (held < W) // d reaches its cap inside the width: steep there, smooth in u
+      H += gauss(1 / (1 - m / W), 1 / (1 - top / W), 8, [&](double u) {
+        return f(W * (1 - 1 / u)) * W / (u * u); // dr = W du / u^2
+      });
+    else // d stays below the cap: f is bounded on [m, W]
+      H += gauss(m, top, 8, f);
   }
-  if (r > held) // f = k r g, g constant
-    H += 0.5 * s_.stiffness * gate(x) * (r * r - held * held);
+  if (r > held) { // f = k r d^2 / (1 - d), d constant
+    const double d = impedance(r);
+    H += 0.5 * s_.stiffness * d * d / (1 - d) * (r * r - held * held);
+  }
   return H;
 }
 
@@ -830,21 +987,66 @@ int attach_foot(composite &s, int block, int first_port, const foot_contact_opti
   const int c = s.add_block(std::make_shared<soft_contact_law>(o.contact), std::move(name));
   s.connect(block, first_port + 2, c, 0, -1.0);
   s.connect_damper(block, first_port + 2, o.damping, c);
-  s.connect_damper(block, first_port, o.friction, c);
-  s.connect_damper(block, first_port + 1, o.friction, c);
+  s.connect_friction(block, first_port, first_port + 1, o.friction, o.mu, c);
   return c;
 }
 
-foot_contact_options go2_foot_contact() {
+foot_contact_options mujoco_contact(const mujoco_contact_params &p, double inverse_mass) {
+  if (!(inverse_mass > 0) || !(p.timeconst > 0) || !(p.dampratio > 0) || !(p.impratio > 0) ||
+      !(p.friction > 0))
+    bad("mujoco_contact needs a positive inverse mass, timeconst, dampratio, impratio and "
+        "friction");
+  const double dmax = std::min(p.dmax, 0.9999);
+  const double K = 1 / (dmax * dmax * p.timeconst * p.timeconst * p.dampratio * p.dampratio);
+  const double B = 2 / (dmax * p.timeconst);
   foot_contact_options o;
-  o.contact.stiffness = 4216.0;
-  o.contact.offset = 0.002;
-  o.contact.dmin = 0.015;
-  o.contact.dmax = 1.0;
-  o.contact.width = 0.022;
-  o.damping = 0.04 * o.contact.stiffness;
-  o.friction = 10.0 * o.damping;
+  o.contact.stiffness = K / inverse_mass;
+  o.contact.offset = -p.margin;
+  o.contact.dmin = p.dmin;
+  o.contact.dmax = p.dmax;
+  o.contact.width = p.width;
+  o.contact.midpoint = p.midpoint;
+  o.contact.power = p.power;
+  o.damping = B / inverse_mass;
+  o.friction = p.impratio * o.damping;
+  o.mu = p.friction;
   return o;
+}
+
+namespace {
+
+// A link's centre of mass in its frame: the body's (joint -1) or the link joint j carries.
+std::array<double, 3> com_of(const floating_law &go2, int j) {
+  if (j < 0)
+    return go2.spec().body.com;
+  const int l = j / 3; // the Go2's limbs have three joints each
+  return go2.spec().limbs.at(l).links.at(j - 3 * l).com;
+}
+
+} // namespace
+
+foot_contact_options go2_foot_contact(go2_leg leg) {
+  const auto go2 = go2_body_law();
+  const int calf = 3 * static_cast<int>(leg) + 2;
+  mujoco_contact_params p;
+  p.dmin = 0.015;
+  p.dmax = 1.0;
+  p.width = 0.022;
+  p.margin = 0.001;
+  p.impratio = 100.0;
+  p.friction = 0.8;
+  return mujoco_contact(p, go2->mobility(go2_qpos0(*go2).data(), calf, com_of(*go2, calf)));
+}
+
+foot_contact_options go2_body_contact(const floating_law &go2, int k) {
+  if (k < 0 || k >= go2.points())
+    bad("go2_body_contact: no body point " + std::to_string(k));
+  const int j = go2.spec().points[k].joint;
+  mujoco_contact_params p; // the default solimp and solref
+  p.margin = 0.001;
+  p.impratio = 100.0;
+  p.friction = 1.0;
+  return mujoco_contact(p, go2.mobility(go2_qpos0(go2).data(), j, com_of(go2, j)));
 }
 
 } // namespace ph
