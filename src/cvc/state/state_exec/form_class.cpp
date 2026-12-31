@@ -241,6 +241,14 @@ classified_program classify_program(std::span<const value_t> forms) {
       case special_form::ref: // (ref seg ...)
         code_from(1);
         break;
+      case special_form::incr: // (++ place): a place form's operands are evaluated
+      case special_form::decr:
+      case special_form::post_incr:
+      case special_form::post_decr:
+        code_from(2);
+        if (n > 1 && is_place_form(e[1]))
+          at[1] = place::place_form;
+        break;
       case special_form::begin:
       case special_form::return_:
       case special_form::yield:

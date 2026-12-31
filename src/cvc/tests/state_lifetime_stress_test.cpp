@@ -25,7 +25,17 @@
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/signals2/connection.hpp>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cvc/ariadne/conference/room_aoi.h>
+#include <cvc/ariadne/conference/room_avatar.h>
+#include <cvc/ariadne/conference/room_entities.h>
+#include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_net.h>
+#include <cvc/ariadne/conference/room_people.h>
+#include <cvc/ariadne/conference/room_scene.h>
+#include <cvc/ariadne/holon_sync.h>
+#include <cvc/ariadne/section.h>
 #include <cvc/ariadne/stream/stream.h> // PIN-1: a stream's descriptor pins
 #include <cvc/ariadne/uri.h>           // PIN-1: a state:// store
 #include <cvc/ariadne/uri_state.h>
@@ -33,7 +43,9 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_json.h>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -666,4 +678,231 @@ TEST(StateLifetime, StreamDescriptorPinsReleaseTheLeafFirst) {
   EXPECT_TRUE(streams.died);
   EXPECT_FALSE(streams.parent_gone) << "streams died after its parent doc was freed";
   EXPECT_TRUE(doc_freed->load());
+}
+
+// --- a room's readers against a delete the transport applies ---
+
+namespace {
+
+namespace ar = cvc::ariadne;
+namespace conf = cvc::ariadne::conference;
+
+constexpr const char *kRoom = "r";
+constexpr const char *kPids[] = {"ann", "bob"};
+
+std::string dotted(const std::string &a, const std::string &b) { return a + state::SEPARATOR + b; }
+
+// A participant's subtree: the leaves a client and the relay write there.
+struct room_leaf {
+  const char *path, *value;
+};
+constexpr room_leaf kLeaves[] = {
+    {"presence.joined", "1"},
+    {"profile.name", "a name longer than a short string"},
+    {"watch.entities", "0"},
+    {"pose.pos.x", "1.5"},
+    {"pose.pos.y", "2.5"},
+    {"pose.pos.z", "3.5"},
+    {"pose.orient.w", "1"},
+    {"pose.orient.x", "0"},
+    {"pose.orient.y", "0"},
+    {"pose.orient.z", "0"},
+    {"pose.vel.lin.x", "0.25"},
+    {"pose.vel.ang.z", "0.5"},
+    {"pose.server_tick", "42"},
+    {"intent.move.x", "1"},
+    {"intent.move.y", "0"},
+    {"intent.move.z", "0"},
+    {"intent.yaw", "0.5"},
+    {"intent.steer", "nan"},
+    {"intent.jump", "1"},
+    {"intent.tick", "41"},
+    {"drive", "1:7"},
+    {"drive_status", "1 ok"},
+    {"driving", "7"},
+    {"avatar.archetype", "walker"},
+    {"avatar.color", "gold"},
+    {"avatar.accessory", "hat"},
+    {"archetype_status", "a:ok"},
+    {"spawn_near.x", "1"},
+    {"spawn_near.y", "2"},
+    {"spawn_near.heading", "90"},
+    {"spawn_near.sha256", "ab"},
+    {"net.rtt_ms", "12"},
+    {"net.in_kbps", "100"},
+    {"net.out_kbps", "50"},
+    {"net.relay.rtt_ms", "13"},
+    {"net.relay.video", "half"},
+    {"voice.talking", "1"},
+    {"video.off", "1"},
+    {"device", "0123456789abcdef"},
+};
+
+void seed_participant(state &root, const std::string &pid) {
+  const std::string base = conf::room_participant_path(kRoom, pid);
+  for (const auto &l : kLeaves)
+    root(dotted(base, l.path)).value(std::string(l.value));
+}
+
+// The sections the relay writes beside the participants.
+void seed_sections(cvc::app &a) {
+  conf::room_scene_env env;
+  env.lights.emplace_back();
+  env.lights.back().id = "key";
+  conf::write_scene_env(a, kRoom, env);
+  conf::write_avatar_catalog(a, kRoom, conf::default_avatar_catalog());
+  conf::write_aoi_params(a, kRoom, conf::hall_aoi_params());
+  conf::room_entity car;
+  car.id = 7;
+  conf::write_room_entities(a, kRoom, {car});
+  conf::room_person walker;
+  walker.id = 3;
+  conf::write_room_people(a, kRoom, {walker});
+  conf::write_server_net(a, kRoom, {10.0, 20.0, 2});
+}
+
+// Every read a client's frame or a relay's loop makes of a participant and of the room. How many
+// of them found what they read.
+constexpr int kReadsOfWholeRoom = 2 * 13 + 11;
+int read_room(cvc::app &a, conf::room_departures &departures) {
+  int found = 0;
+  const auto saw = [&](bool b) { found += b ? 1 : 0; };
+  for (const std::string pid : kPids) {
+    cvc::physics::body_state pose;
+    std::uint64_t tick = 0;
+    saw(ar::read_pose(a, kRoom, pid, pose, tick));
+    ar::avatar_intent intent;
+    saw(ar::read_intent(a, kRoom, pid, intent, &tick));
+    saw(ar::read_driving(a, kRoom, pid) == 7);
+    saw(ar::read_drive_status(a, kRoom, pid).ok);
+    saw(!ar::read_requested_archetype(a, kRoom, pid).empty());
+    saw(ar::read_archetype_status(a, kRoom, pid).answered);
+    ar::spawn_hint hint;
+    saw(ar::read_spawn_near(a, kRoom, pid, hint));
+    conf::net_sample net;
+    saw(conf::read_participant_net(a, kRoom, pid, net));
+    saw(!conf::read_relay_video_rung(a, kRoom, pid).empty());
+    bool on = false;
+    saw(conf::read_participant_voice(a, kRoom, pid, on));
+    saw(conf::read_participant_video_off(a, kRoom, pid, on));
+    saw(!conf::read_participant_device(a, kRoom, pid).empty());
+    saw(!conf::read_avatar_choice(a, kRoom, pid).color.empty() &&
+        !conf::room_own_state(a, kRoom, pid).empty());
+  }
+  saw(conf::room_roster(a, kRoom).size() == std::size(kPids));
+  saw(conf::room_watchers(a, kRoom).empty());
+  saw(departures.reap(a, kRoom, {}, std::chrono::steady_clock::now()).empty());
+  conf::room_scene_env env;
+  saw(conf::read_scene_env(a, kRoom, env) && env.lights.size() == 1);
+  saw(!conf::read_avatar_catalog(a, kRoom).colors.empty());
+  conf::aoi_params aoi;
+  saw(conf::read_aoi_params(a, kRoom, aoi));
+  saw(conf::read_room_entities(a, kRoom).size() == 1);
+  saw(conf::read_room_people(a, kRoom).size() == 1);
+  saw(ar::read_section_stamp(a, conf::room_entities_path(kRoom)).rev != 0);
+  saw(ar::read_section_stamp(a, conf::room_scene_path(kRoom)).rev != 0);
+  conf::server_net totals;
+  saw(conf::read_server_net(a, kRoom, totals) && totals.links == 2);
+  return found;
+}
+
+} // namespace
+
+// A connection's reader thread applies a peer's delete to the tree itself, while the frame (a
+// client) or the main loop (a relay) reads the room: here a participant's leaves go and come back
+// one by one, and now and then the whole participant or a section of the room. A read that held a
+// bare state* used a node another thread had just freed. This thread is the only one that deletes,
+// so its own writes need no pin; the readers only read. Several of them, so that they wait on each
+// other inside a read, which is where a node was freed under one. Run it under ASan or TSan: a
+// plain run seldom faults.
+TEST(StateLifetime, ConcurrentRoomReadsVsRemoval) {
+  using clock = std::chrono::steady_clock;
+  cvc::app a;
+  auto &root = state::instance(a);
+  const std::string room = dotted("conf.rooms", kRoom);
+  for (const std::string pid : kPids)
+    seed_participant(root, pid);
+  seed_sections(a);
+  {
+    conf::room_departures departures(std::chrono::hours(1));
+    ASSERT_EQ(read_room(a, departures), kReadsOfWholeRoom) << "each read finds what was seeded";
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<long> found{0}, passes{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t)
+    readers.emplace_back([&] {
+      conf::room_departures departures(std::chrono::hours(1)); // nobody's wait is over
+      while (!stop.load(std::memory_order_relaxed)) {
+        found.fetch_add(read_room(a, departures), std::memory_order_relaxed);
+        passes.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+
+  const clock::time_point start = clock::now();
+  const auto running = [&] {
+    const auto d = clock::now() - start;
+    return d < std::chrono::seconds(4) || (passes.load() < 8 && d < std::chrono::seconds(60));
+  };
+  for (int round = 0; running(); ++round) {
+    for (const std::string pid : kPids) {
+      const std::string base = conf::room_participant_path(kRoom, pid);
+      for (const room_leaf &l : kLeaves) {
+        const std::string path = dotted(base, l.path);
+        const std::size_t dot = path.rfind(state::SEPARATOR);
+        root(path.substr(0, dot)).removeChild(path.substr(dot + 1));
+        root(path).value(std::string(l.value));
+      }
+    }
+    if (round % 16 == 0) {
+      for (const std::string pid : kPids) {
+        root(dotted(room, "participants")).removeChild(pid);
+        seed_participant(root, pid);
+      }
+      for (const std::string &section : root(room).childNames())
+        if (section != "participants")
+          root(room).removeChild(section);
+      seed_sections(a);
+    }
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (std::thread &t : readers)
+    t.join();
+
+  EXPECT_GE(passes.load(), 8);
+  EXPECT_GT(found.load(), 0) << "the readers saw the room between its removals";
+  conf::room_departures departures(std::chrono::hours(1));
+  EXPECT_EQ(read_room(a, departures), kReadsOfWholeRoom) << "and it reads whole again at the end";
+}
+
+// A client writes its own subtree through the node it found there, and the relay may remove that
+// participant meanwhile. The write holds the node and every ancestor it signals: here the removal
+// lands inside the write, from a slot of the leaf's own change.
+TEST(StateLifetime, RoomWritesHoldTheChainTheySignal) {
+  cvc::app a;
+  auto &root = state::instance(a);
+  seed_participant(root, "ann");
+  const std::string ann = conf::room_participant_path(kRoom, "ann");
+  const auto expect_held = [&](const char *leaf, const auto &write) {
+    seed_participant(root, "ann");
+    bool freed = false, removed = false, freed_in_write = false;
+    boost::signals2::scoped_connection died =
+        root(ann).destroyed.connect([&freed] { freed = true; });
+    boost::signals2::scoped_connection remover = root(dotted(ann, leaf)).valueChanged.connect([&] {
+      if (removed)
+        return;
+      removed = root(dotted(dotted("conf.rooms", kRoom), "participants")).removeChild("ann");
+      freed_in_write = freed;
+    });
+    write();
+    EXPECT_TRUE(removed) << leaf;
+    EXPECT_FALSE(freed_in_write) << leaf << ": its participant was freed under the write";
+    EXPECT_TRUE(freed) << leaf << ": and is freed once the write is done";
+  };
+  expect_held("voice.talking", [&] { conf::write_participant_voice(a, kRoom, "ann", false); });
+  expect_held("voice.talking", [&] { conf::write_participant_voice(a, kRoom, "ann", true, true); });
+  expect_held("net.rtt_ms",
+              [&] { conf::write_participant_net(a, kRoom, "ann", {400.0, 1.0, 1.0}); });
+  expect_held("device", [&] { conf::write_participant_device(a, kRoom, "ann", ""); });
 }
