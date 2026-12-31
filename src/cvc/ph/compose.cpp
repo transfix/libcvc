@@ -22,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <locale>
 #include <map>
 #include <ostream>
 #include <sstream>
@@ -922,6 +923,10 @@ void composite::connect(int i, int a, int j, int b, double c) {
   const int r = yoff_[i] + a, s = yoff_[j] + b;
   C_[size_t(r) * ny_ + s] += c;
   C_[size_t(s) * ny_ + r] -= c;
+  // A unilateral damper whose pairing with its contact this cancels is a plain one from now on.
+  for (port_damper &d : dampers_)
+    if (d.unilateral && C_[size_t(d.port) * ny_ + yoff_[d.gate]] == 0)
+      d.unilateral = false;
 }
 
 void composite::connect_incidence(const std::vector<int> &buses, int bus_port,
@@ -956,6 +961,28 @@ void composite::connect_damper(int i, int a, double c, int gate, bool unilateral
     bad("connect_damper: the gate names no block with a state");
   if (unilateral && gate < 0)
     bad("connect_damper: a unilateral damper needs the contact that gates it");
+  if (unilateral) {
+    // The gate must be a contact: its first port carries its first effort, the normal force
+    // (B(0, 0) = 1, and nothing else on that row or column, at its zero state).
+    const block_law &g = *laws_[gate];
+    const int n = g.state_dim(), m = g.port_dim();
+    bool contact = m >= 1;
+    if (contact) {
+      vecd x0(n, 0.0), B(size_t(n) * m, 0.0);
+      g.port_map(x0.data(), B.data());
+      contact = B[0] == 1.0;
+      for (int c = 1; c < m; ++c)
+        contact = contact && B[c] == 0.0;
+      for (int r = 1; r < n; ++r)
+        contact = contact && B[size_t(r) * m] == 0.0;
+    }
+    if (!contact)
+      bad("connect_damper: a unilateral damper's gate must be a contact (its first port carries "
+          "its first effort, as contact_law's and soft_contact_law's do)");
+    if (C_[size_t(yoff_[i] + a) * ny_ + yoff_[gate]] == 0)
+      bad("connect_damper: a unilateral damper's port must be paired with its gate's first port "
+          "(connect them first)");
+  }
   dampers_.push_back(port_damper{yoff_[i] + a, c, gate < 0 ? -1 : gate, unilateral});
 }
 
@@ -1001,13 +1028,21 @@ void composite::outputs(const double *x, double *y) const {
 
 namespace {
 
+// A unilateral damper's sigma: the contact pushes its port with sigma f_n (0 for a plain damper;
+// connect() makes a unilateral one plain if it cancels that pairing).
+double damper_sigma(const composite &s, const port_damper &d) {
+  if (!d.unilateral)
+    return 0.0;
+  return -s.pairing()[size_t(d.port) * s.port_dim() + s.port_offset(d.gate)];
+}
+
 // A damper's coefficient at x.
 double damper_c(const composite &s, const port_damper &d, const double *x) {
   return d.gate < 0 ? d.c : d.c * s.law(d.gate).gate(x + s.state_offset(d.gate));
 }
 
 // e, y_hat and u_hat = -C y_hat - (dampers) y_hat at x. damped (when non-null) gets the dampers'
-// loss sum c y^2.
+// and frictions' loss, their work against y_hat (c y^2 for a plain damper).
 void coupling_inputs(const composite &s, const double *x, vecd &e, vecd &y, vecd &uh,
                      double *damped = nullptr) {
   e.assign(s.state_dim(), 0.0);
@@ -1036,8 +1071,10 @@ void coupling_inputs(const composite &s, const double *x, vecd &e, vecd &y, vecd
   for (const port_damper &d : s.dampers()) {
     const double c = damper_c(s, d, x);
     double force = -c * y[d.port];
-    if (d.unilateral) // its pull held to the gate's normal force
-      force = std::max(force, -std::max(e[s.state_offset(d.gate)], 0.0));
+    if (const double sigma = damper_sigma(s, d)) { // its force against the push held to the push
+      const double held = -sigma * std::max(e[s.state_offset(d.gate)], 0.0);
+      force = sigma > 0 ? std::max(force, held) : std::min(force, held);
+    }
     uh[d.port] += force;
     loss -= force * y[d.port];
   }
@@ -1444,14 +1481,15 @@ void frozen_subflow(const composite &s, const frozen_system &F, const double *z,
   for (const port_damper &d : s.dampers()) {
     const int p = d.port;
     const double gv = d.gate < 0 ? 1.0 : gate_of(d.gate);
-    if (d.unilateral) { // its pull held to the gate's normal force
-      const double fn = std::max(e[s.state_offset(d.gate)], 0.0);
-      if (-d.c * gv * y[p] < -fn) {
-        uh[p] -= fn;
+    if (const double sigma = damper_sigma(s, d)) { // its force against the push held to the push
+      const double fn = std::max(e[s.state_offset(d.gate)], 0.0), held = -sigma * fn;
+      const double force = -d.c * gv * y[p];
+      if (sigma > 0 ? force < held : force > held) {
+        uh[p] += held;
         if (J && fn > 0) {
           const frozen_block &fb = *F.blocks[d.gate];
           for (size_t b = 0; b < fb.active.size(); ++b)
-            duh[size_t(p) * na + F.first[d.gate] + b] -= F.de[d.gate][b];
+            duh[size_t(p) * na + F.first[d.gate] + b] -= sigma * F.de[d.gate][b];
         }
         continue;
       }
@@ -1673,6 +1711,7 @@ step_stats step_implicit_midpoint(const composite &s, double dt, const double *u
     }
   }
   std::copy(x1.begin(), x1.end(), x);
+  st.capped = !st.converged;
   return st;
 }
 
@@ -1737,13 +1776,15 @@ step_stats step(const composite &s, const transition_opts &o, const double *u, d
   };
   const double *port_u = with ? u : nullptr;
   vecd xb, mid;
-  // A coupling half-step, booked at the stage's own midpoint (the scheme's evaluation point for
+  // A coupling half-step, booked at the stage's endpoints' mean (the scheme's evaluation point for
   // Euler, the start).
   auto coupling = [&]() {
     if (ledger)
       xb.assign(x, x + N);
-    if (!coupling_step(s, o.coupling, 0.5 * d, x, port_u, o.frozen_coupling))
+    if (!coupling_step(s, o.coupling, 0.5 * d, x, port_u, o.frozen_coupling)) {
       st.converged = false;
+      ++st.unsolved_stages;
+    }
     if (!ledger)
       return;
     mid.resize(N);
@@ -1762,7 +1803,7 @@ step_stats step(const composite &s, const transition_opts &o, const double *u, d
       const int it = s.law(i).local_step(d, o.local_substeps, ui, x + s.state_offset(i), o.solve,
                                          supplied, block_loss);
       if (it < 0)
-        st.converged = false;
+        st.converged = false, st.capped = true;
       st.iterations = std::max(st.iterations, std::abs(it));
     }
     coupling();
@@ -2022,7 +2063,7 @@ std::string describe(const composite &s, const transition_opts &opts, const roll
   o.precision(9);
   const int steps = static_cast<int>(r.ledger.size());
   double supplied = 0, dissipated = 0, worst = 0;
-  int iterations = 0, unconverged = 0;
+  int iterations = 0, capped = 0, unsolved = 0;
   for (const books &b : r.ledger) {
     supplied += b.supplied;
     dissipated += b.dissipated;
@@ -2030,7 +2071,8 @@ std::string describe(const composite &s, const transition_opts &opts, const roll
   }
   for (const step_stats &st : r.stats) {
     iterations = std::max(iterations, st.iterations);
-    unconverged += st.converged ? 0 : 1;
+    capped += st.capped ? 1 : 0;
+    unsolved += st.unsolved_stages > 0 ? 1 : 0;
   }
   const double H0 = s.energy(r.x.front().data()), H1 = s.energy(r.x.back().data());
   o << steps << " steps of " << opts.dt << " s (" << to_string(opts.scheme);
@@ -2041,8 +2083,10 @@ std::string describe(const composite &s, const transition_opts &opts, const roll
   o << "  supplied " << supplied << ", dissipated " << dissipated << ", residual "
     << (H1 - H0) - supplied + dissipated << " (worst step " << worst << ")\n";
   o << "  solves: at most " << iterations << " iterations";
-  if (unconverged > 0)
-    o << ", " << unconverged << " steps stopped at the cap";
+  if (capped > 0)
+    o << ", " << capped << " steps stopped at the cap";
+  if (unsolved > 0)
+    o << ", " << unsolved << " steps with an unsolved coupling stage";
   o << "\n  end state:\n";
   for (int i = 0; i < s.blocks(); ++i) {
     o << "    " << block_label(s, i) << ":";
@@ -2162,12 +2206,24 @@ constexpr const char *kSystemFormat = "cvc-ph-system/1";
   throw std::runtime_error("cvc::ph: " + what);
 }
 
+// A finite number from a value's text (a JSON number, or a string holding one), read as the
+// property tree reads numbers: in the classic locale, a subnormal a number, surrounding space
+// allowed. False for anything else (trailing text, nan, inf, an overflow).
+bool finite_number(const std::string &text, double &d) {
+  std::istringstream in(text);
+  in.imbue(std::locale::classic());
+  in >> d;
+  if (in.fail())
+    return false;
+  in >> std::ws;
+  return in.eof() && std::isfinite(d);
+}
+
 double number(const pt::ptree &t, const std::string &what) {
-  try {
-    return std::stod(t.data());
-  } catch (const std::exception &) {
-    file_error(what + ": '" + t.data() + "' is not a number");
-  }
+  double d = 0;
+  if (!finite_number(t.data(), d))
+    file_error(what + ": '" + t.data() + "' is not a finite number");
+  return d;
 }
 
 // A number, or an array (of arrays) of numbers flattened in row-major order.
@@ -2201,6 +2257,24 @@ int integer(const pt::ptree &t, const std::string &key, int fallback, const std:
   } catch (const std::exception &) {
     file_error(what + "." + key + ": '" + *v + "' is not an integer");
   }
+}
+
+// A finite number at key, or the fallback when the key is missing (a value that is there but not
+// a number is an error, not the fallback).
+double number(const pt::ptree &t, const std::string &key, double fallback,
+              const std::string &what) {
+  auto v = t.get_child_optional(key);
+  if (!v)
+    return fallback;
+  return number(*v, what + "." + key);
+}
+
+// The same for a key that must be there.
+double number(const pt::ptree &t, const std::string &key, const std::string &what) {
+  auto v = t.get_child_optional(key);
+  if (!v)
+    file_error(what + ": no \"" + key + "\"");
+  return number(*v, what + "." + key);
 }
 
 activation activation_of(const std::string &s, const std::string &what) {
@@ -2323,19 +2397,19 @@ law_ptr read_law(const pt::ptree &t, const std::string &what) {
         s.cosine = numbers(*v, "cosine", what + ".potential");
         s.capacitor = numbers(*v, "capacitor", what + ".potential");
         s.center = numbers(*v, "center", what + ".potential");
-        s.v_scale = v->get<double>("scale", 1.0);
+        s.v_scale = number(*v, "scale", 1.0, what + ".potential");
         if (auto net = v->get_child_optional("net"))
           s.v_net = read_net(*net, what + ".potential.net");
       }
       if (auto m = t.get_child_optional("mass")) {
         s.mass = numbers(*m, "diag", what + ".mass");
-        s.m_min = m->get<double>("min", 0.0);
+        s.m_min = number(*m, "min", 0.0, what + ".mass");
         if (auto net = m->get_child_optional("net"))
           s.m_net = read_net(*net, what + ".mass.net");
       }
       if (auto d = t.get_child_optional("damping")) {
         s.damping = numbers(*d, "diag", what + ".damping");
-        s.d_min = d->get<double>("min", 0.0);
+        s.d_min = number(*d, "min", 0.0, what + ".damping");
         if (auto net = d->get_child_optional("net"))
           s.d_net = read_net(*net, what + ".damping.net");
       }
@@ -2344,7 +2418,7 @@ law_ptr read_law(const pt::ptree &t, const std::string &what) {
       return std::make_shared<canonical_law>(std::move(s));
     }
     if (kind == "contact")
-      return std::make_shared<contact_law>(t.get<double>("stiffness"));
+      return std::make_shared<contact_law>(number(t, "stiffness", what));
   } catch (const std::invalid_argument &e) {
     file_error(what + ": " + e.what());
   } catch (const pt::ptree_error &e) {
@@ -2434,7 +2508,7 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
         if (type == "pair") {
           s.connect(block_of(s, c.get<std::string>("a"), w), integer(c, "a_port", 0, w),
                     block_of(s, c.get<std::string>("b"), w), integer(c, "b_port", 0, w),
-                    c.get<double>("c", 1.0));
+                    number(c, "c", 1.0, w));
         } else if (type == "incidence") {
           s.connect_incidence(block_list(s, c, "buses", w), integer(c, "bus_port", 0, w),
                               block_list(s, c, "lines", w), integer(c, "line_port", 0, w),
@@ -2444,15 +2518,22 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
                          numbers(c, "C", w));
         } else if (type == "damper") {
           const std::string gate = c.get<std::string>("gate", "");
+          if (c.get_child_optional("gate") && gate.empty())
+            file_error(w + ": \"gate\" names no block (leave it out for an ungated damper)");
+          bool unilateral = false;
+          if (auto v = c.get_child_optional("unilateral")) {
+            if (v->data() != "true" && v->data() != "false")
+              file_error(w + ": \"unilateral\" is true or false, not '" + v->data() + "'");
+            unilateral = v->data() == "true";
+          }
           s.connect_damper(block_of(s, c.get<std::string>("block"), w), integer(c, "port", 0, w),
-                           c.get<double>("c"), gate.empty() ? -1 : block_of(s, gate, w),
-                           c.get<bool>("unilateral", false));
+                           number(c, "c", w), gate.empty() ? -1 : block_of(s, gate, w), unilateral);
         } else if (type == "friction") {
           const std::string mu = c.get<std::string>("mu", "");
           s.connect_friction(
               block_of(s, c.get<std::string>("block"), w), integer(c, "port_a", 0, w),
-              integer(c, "port_b", 1, w), c.get<double>("c"),
-              mu == "inf" ? std::numeric_limits<double>::infinity() : c.get<double>("mu"),
+              integer(c, "port_b", 1, w), number(c, "c", w),
+              mu == "inf" ? std::numeric_limits<double>::infinity() : number(c, "mu", w),
               block_of(s, c.get<std::string>("gate"), w));
         } else {
           file_error(w + ": unknown coupling type (pair, incidence, skew, damper, friction)");
@@ -2470,10 +2551,13 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
 
 namespace {
 
+// %.17g, in the classic locale (so a file written under a comma-decimal locale reads back).
 std::string num(double v) {
-  char b[40];
-  std::snprintf(b, sizeof b, "%.17g", v);
-  return b;
+  std::ostringstream o;
+  o.imbue(std::locale::classic());
+  o.precision(17);
+  o << v;
+  return o.str();
 }
 
 std::string quoted(const std::string &s) {

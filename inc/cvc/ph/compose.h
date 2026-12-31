@@ -335,7 +335,7 @@ std::unique_ptr<frozen_block> freeze_generic(const block_law &law, const double 
 
 struct power_terms {
   double stored = 0;   // H_total
-  double loss = 0;     // e . R_hat e plus the dampers' c y^2 and the frictions' work, >= 0
+  double loss = 0;     // e . R_hat e plus the dampers' and frictions' work against y, >= 0
   double external = 0; // e . G_hat u, the power the external inputs supply
   double internal = 0; // -y_hat . C y_hat, the pairing's power: zero for a skew pairing
 };
@@ -345,7 +345,7 @@ struct port_damper {
   int port = 0;  // the composite's port index
   double c = 0;  // >= 0
   int gate = -1; // a block that gates it (c times the block's gate(): c [s]_+ for a contact), or -1
-  bool unilateral = false; // its pull held to the gate's normal force (connect_damper)
+  bool unilateral = false; // its pull held to the contact's push on the port (connect_damper)
 };
 
 // Friction on a pair of ports in a cone (composite::connect_friction).
@@ -376,10 +376,14 @@ public:
   // dissipates c(x) y_hat_i[a]^2. c(x) = c, or c times the gate's block_law::gate() when `gate`
   // names a block: c [s]_+ for a contact_law of compression s (Hunt-Crossley damping, zero at
   // touchdown).
-  // unilateral (with a gate that is a contact pushing on the port, as attach_contact and
-  // attach_foot pair it): the damper's pull, -c(x) y_hat when the port separates, is held to the
-  // gate's normal force (its first effort), so the spring and the damper together never pull the
-  // port back, as MuJoCo's contact normal force (>= 0) never does.
+  // unilateral: the gate must be a contact (its first port carries its first effort, the normal
+  // force f_n, as contact_law's and soft_contact_law's do) and its first port already paired with
+  // this one (as attach_contact and attach_foot pair them). The contact pushes the port with
+  // sigma f_n, sigma = -C(port, the gate's port 0), and the damper's force against that push, when
+  // the port separates, is held to |sigma| f_n. The spring and the damper together then never
+  // pull the port back, as MuJoCo's contact normal force (>= 0) never does. The damper's loss is
+  // minus its force times y_hat: c(x) y_hat^2, or |sigma| f_n |y_hat| while held. (A connect()
+  // that cancels that pairing makes it a plain damper for good: its unilateral flag clears.)
   void connect_damper(int i, int a, double c, int gate = -1, bool unilateral = false);
   const std::vector<port_damper> &dampers() const { return dampers_; }
   // Friction on ports a and b of block i (two tangential velocities v at a contact), gated by the
@@ -466,13 +470,14 @@ struct transition_opts {
 
 // A step's own books (step()'s ledger): what its stages applied, rather than a quadrature over its
 // endpoints (step_books). supplied is each kick's energy change and, in a port subflow with the
-// inputs, the inputs' power at the stage's midpoint; block_loss each damping stage's energy loss;
-// port_loss the port dampers' and frictions' loss at each coupling stage's midpoint (Cayley's own
-// midpoint; the start for Euler coupling, the endpoints' mean for explicit midpoint). With Cayley
+// inputs, the inputs' power; block_loss each damping stage's energy loss; port_loss the port
+// dampers' and frictions' loss. A coupling stage books its loss and its inputs' power at one point:
+// the stage's endpoints' mean for Cayley (its own midpoint) and explicit midpoint (not that
+// scheme's predicted midpoint), the start for Euler (that scheme's own point). With Cayley
 // coupling and quadratic storage these are exactly what the stages did, so the residual is the
-// conservative stages' error and the coupling's on non-quadratic storage (a soft contact). With
-// Euler or explicit-midpoint coupling the coupling stages' books are those schemes' quadrature, and
-// the residual carries their error too.
+// conservative stages' error and the coupling's on non-quadratic storage (a soft contact). Euler's
+// and explicit midpoint's books are first-order and endpoint-mean quadratures of their stages,
+// and the residual carries their error too.
 struct step_ledger {
   double dH = 0.0, supplied = 0.0, block_loss = 0.0, port_loss = 0.0;
   double residual() const { return dH - supplied + block_loss + port_loss; }
@@ -480,9 +485,10 @@ struct step_ledger {
 };
 
 struct step_stats {
-  int iterations = 0;    // the largest Picard count of the step
-  bool converged = true; // false when some solve stopped at max_iter, or a Cayley coupling
-                         // stage was not solved
+  int iterations = 0;      // the largest Picard count of the step
+  bool converged = true;   // false when capped or unsolved_stages > 0
+  bool capped = false;     // some Picard solve stopped at max_iter
+  int unsolved_stages = 0; // the Cayley coupling stages left unsolved (coupling_step)
 };
 
 // Advances x (state_dim) by one step of opts.dt with u (input_dim) held. With a ledger, also its
@@ -493,7 +499,9 @@ step_stats step(const composite &s, const transition_opts &opts, const double *u
 // transition_opts::frozen_coupling, and a stage the frozen solve leaves unsolved is solved again
 // by the reference. False when cayley's implicit midpoint was not solved (Newton with a line
 // search, then continuation in the stage's length, both short of 1e-10 of the state's scale); x
-// then holds the best iterate. step() reports that in step_stats::converged.
+// then holds where the reference's first Newton attempt stopped (the continuation's attempts and,
+// on the frozen path, the frozen solve's are discarded). step() reports that in
+// step_stats::unsolved_stages and step_stats::converged.
 bool coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
                    const double *u = nullptr, bool frozen = true);
 // Whole-field references.

@@ -54,10 +54,10 @@ struct go2_push_options {
   double settle = 1.5;        // s on the floor before the push
   double push = 1.0;          // the body's velocity change (m/s)
   int axis = 1;               // along world x (0) or y (1, lateral)
-  double delay = 0.02;        // s from the push to the decision
-  double horizon = 0.48;      // s forecast (24 control steps)
+  double delay = 0.02;        // s from the push to the decision (whole control steps)
+  double horizon = 0.48;      // s forecast (24 control steps; a whole number of them)
   double control_dt = 0.02;   // the paper's control step: the report's sampling and the failure
-                              // checks'
+                              // checks' (a whole number of MuJoCo steps)
   double evaluate = 2.8;      // s MuJoCo runs on after the push to judge it (140 control steps)
   int substeps = 4;           // the model's steps per MuJoCo step
   // The model: the joints' dry friction, the body points' contacts, and the coupling step on
@@ -99,9 +99,11 @@ struct go2_push_result {
   double replay_height_error = 0.0;
   // The books over the horizon.
   go2_push_books truth, forecast;
-  // The forecast's steps left with an unsolved coupling stage (step_stats::converged), after
-  // retaking each such step as two of half its length, down to an eighth.
-  int unsolved = 0;
+  // A forecast step that does not converge (step_stats::converged: an unsolved coupling stage, or
+  // a local solve at its cap) is taken again as two of half its length, down to an eighth.
+  // retaken counts the retakes; unsolved, the steps (of whatever length) that still did not
+  // converge, whose results are kept.
+  int retaken = 0, unsolved = 0;
   double seconds = 0.0; // the forecast's wall time
 };
 

@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ph/compose.h>
@@ -811,8 +812,9 @@ TEST(PhCompose, AGateWithoutItsNormalCoordinateFallsBack) {
 }
 
 // A mass m on a contact of stiffness k with a damper c [s]_+ on its port, the damper unilateral
-// or not; the mass's momentum is x[0], its compression x[1].
-composite bounce(double m, double k, double c, bool unilateral) {
+// or not; the mass's momentum is x[0], its compression x[1]. The contact pushes the mass along
+// `sign` (+1: the port pairs as attach_contact pairs it; -1: the other way round).
+composite bounce(double m, double k, double c, bool unilateral, double sign = 1.0) {
   linear_spec l;
   l.n = 1;
   l.ports = 1;
@@ -822,40 +824,61 @@ composite bounce(double m, double k, double c, bool unilateral) {
   composite s;
   const int body = s.add_block(std::make_shared<linear_law>(l), "mass");
   const int floor = s.add_block(std::make_shared<contact_law>(k), "floor");
-  s.connect(body, 0, floor, 0, -1.0);
+  s.connect(body, 0, floor, 0, -sign);
   s.connect_damper(body, 0, c, floor, unilateral);
   return s;
 }
 
+transition_opts bounce_step(bool frozen) {
+  transition_opts t;
+  t.dt = 1e-4;
+  t.coupling = coupling_scheme::cayley;
+  t.frozen_coupling = frozen;
+  return t;
+}
+
 TEST(PhCompose, AUnilateralDamperNeverPulls) {
   // Leaving the floor at 1 m/s, 10 mm in: the plain damper (c s y = 1000 N against the spring's
-  // 100 N) pulls the mass back, sticking it to the floor; the unilateral one pulls no harder than
-  // the spring pushes, so the momentum never falls while they touch, and the balance holds.
+  // 100 N) pulls the mass back, slowing it to about k / c = 0.1 m/s before it leaves; the
+  // unilateral one pulls no harder than the spring pushes, so the momentum along the push never
+  // falls while they touch, and the balance holds. Either way round the port pairs.
   const double m = 1.0, k = 1e4, c = 1e5;
-  for (bool unilateral : {false, true}) {
-    for (bool frozen : {true, false}) {
-      const composite s = bounce(m, k, c, unilateral);
-      vecd x = {m * 1.0, 1e-2};
-      transition_opts t;
-      t.dt = 1e-4;
-      t.coupling = coupling_scheme::cayley;
-      t.frozen_coupling = frozen;
-      double fall = 0; // the momentum's largest drop over a step
-      for (int i = 0; i < 2000; ++i) {
-        const double p = x[0];
-        EXPECT_TRUE(step(s, t, nullptr, x.data()).converged);
-        fall = std::max(fall, p - x[0]);
+  for (double sign : {1.0, -1.0}) {
+    for (bool unilateral : {false, true}) {
+      for (bool frozen : {true, false}) {
+        const composite s = bounce(m, k, c, unilateral, sign);
+        vecd x = {sign * m * 1.0, 1e-2};
+        double fall = 0; // the momentum's largest drop along the push over a step
+        for (int i = 0; i < 2000; ++i) {
+          const double p = x[0];
+          EXPECT_TRUE(step(s, bounce_step(frozen), nullptr, x.data()).converged);
+          fall = std::max(fall, sign * (p - x[0]));
+        }
+        if (frozen)
+          std::cout << (unilateral ? "unilateral" : "plain") << " damper (sign " << sign
+                    << "): the momentum falls by up to " << sci(fall)
+                    << " N s in a step, leaves at " << sign * x[0] / m << " m/s\n";
+        if (unilateral)
+          EXPECT_LT(fall, 1e-12);
+        else
+          EXPECT_GT(fall, 1e-3);
       }
-      if (frozen)
-        std::cout << (unilateral ? "unilateral" : "plain")
-                  << " damper: the momentum falls by up to " << sci(fall)
-                  << " N s in a step, leaves at " << x[0] / m << " m/s\n";
-      if (unilateral)
-        EXPECT_LT(fall, 1e-12);
-      else
-        EXPECT_GT(fall, 1e-3);
+      EXPECT_LT(check_balance_random(bounce(m, k, c, unilateral, sign), 50, 7).worst.rate_error,
+                1e-12);
     }
-    EXPECT_LT(check_balance_random(bounce(m, k, c, unilateral), 50, 7).worst.rate_error, 1e-12);
+    // Dropping onto the floor at 1 m/s, the two dampers resist the compression alike: the same
+    // deepest compression (the clamp acts only while the port separates).
+    double deepest[2] = {0, 0};
+    for (bool unilateral : {false, true}) {
+      const composite s = bounce(m, k, c, unilateral, sign);
+      vecd x = {-sign * m * 1.0, 0.0};
+      for (int i = 0; i < 2000; ++i) {
+        step(s, bounce_step(true), nullptr, x.data());
+        deepest[unilateral] = std::max(deepest[unilateral], x[1]);
+      }
+    }
+    EXPECT_GT(deepest[0], 1e-3);
+    EXPECT_NEAR(deepest[1], deepest[0], 1e-12) << "sign " << sign;
   }
   const composite back = parse_system(system_json(bounce(m, k, c, true)));
   ASSERT_EQ(back.dampers().size(), 1u);
@@ -863,7 +886,120 @@ TEST(PhCompose, AUnilateralDamperNeverPulls) {
   EXPECT_NE(describe(back).find("unilateral"), std::string::npos);
 }
 
-// A block that cannot be stepped: its effort is NaN.
+TEST(PhCompose, AUnilateralDamperNeedsItsContact) {
+  // Its port must already pair with its gate's first port: in code, and in a file, where a bad
+  // flag is an error rather than a bilateral damper.
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1.0};
+  l.B = {1};
+  composite s;
+  const int body = s.add_block(std::make_shared<linear_law>(l), "mass");
+  const int floor = s.add_block(std::make_shared<contact_law>(1e4), "floor");
+  EXPECT_THROW(s.connect_damper(body, 0, 10.0, floor, true), std::invalid_argument);
+  EXPECT_NO_THROW(s.connect_damper(body, 0, 10.0, floor, false));
+  // A gate that is not a contact (its port the negative of its coordinate's effort) is refused.
+  linear_spec g;
+  g.n = 1;
+  g.ports = 1;
+  g.inputs = 0;
+  g.Q = {1e4};
+  g.B = {-1};
+  const int bad_gate = s.add_block(std::make_shared<linear_law>(g), "not a contact");
+  s.connect(body, 0, bad_gate, 0, -1.0);
+  EXPECT_THROW(s.connect_damper(body, 0, 10.0, bad_gate, true), std::invalid_argument);
+  // A pairing cancelled after the damper attaches makes it a plain damper for good: it steps,
+  // reads and is written as one, and pairing again does not bring the clamp back.
+  composite later = bounce(1.0, 1e4, 1e5, true), plain = bounce(1.0, 1e4, 1e5, false);
+  later.connect(0, 0, 1, 0, 1.0); // C(port, floor) back to 0
+  plain.connect(0, 0, 1, 0, 1.0);
+  EXPECT_FALSE(later.dampers()[0].unilateral);
+  for (bool frozen : {true, false}) {
+    vecd a = {-1.0, 1e-2}, b = a;
+    for (int i = 0; i < 100; ++i) {
+      step(later, bounce_step(frozen), nullptr, a.data());
+      step(plain, bounce_step(frozen), nullptr, b.data());
+    }
+    EXPECT_EQ(a, b) << (frozen ? "frozen" : "reference");
+  }
+  EXPECT_EQ(system_json(later).find("unilateral"), std::string::npos);
+  EXPECT_EQ(describe(later).find("unilateral"), std::string::npos);
+  later.connect(0, 0, 1, 0, -1.0);
+  EXPECT_FALSE(later.dampers()[0].unilateral);
+  std::string json = system_json(bounce(1.0, 1e4, 1e5, true));
+  ASSERT_NE(json.find("\"unilateral\": true"), std::string::npos);
+  for (const char *bad : {"\"yes\"", "\"True\"", "2"}) {
+    std::string b = json;
+    b.replace(b.find("true", b.find("\"unilateral\"")), 4, bad);
+    EXPECT_THROW(parse_system(b), std::runtime_error) << bad;
+  }
+}
+
+TEST(PhCompose, FilesRefuseNumbersThatAreNot) {
+  // A key that is there must be a finite number; only a missing one takes its default (a pair's
+  // c of 1, a potential's scale of 1, a mass's or damping's floor of 0).
+  std::string json = system_json(bounce(1.0, 1e4, 1e5, false));
+  const size_t at = json.find("\"c\": ", json.find("\"type\": \"pair\""));
+  ASSERT_NE(at, std::string::npos);
+  const size_t end = json.find_first_of(",}", at);
+  for (const char *bad : {"\"minus one\"", "\"-1x\"", "true", "null", "[-1]", "\"inf\""}) {
+    std::string b = json;
+    b.replace(at + 5, end - at - 5, bad);
+    EXPECT_THROW(parse_system(b), std::runtime_error) << bad;
+  }
+  std::string ok = json;
+  ok.replace(at + 5, end - at - 5, "\" -2.5 \"");
+  EXPECT_EQ(parse_system(ok).pairing()[1], -2.5);
+  // What the writer writes reads back, a subnormal coefficient too (stod refused it).
+  composite tiny = bounce(1.0, 1e4, 1e5, false);
+  tiny.connect(0, 0, 1, 0, -tiny.pairing()[1]); // cancel the pair, then pair by 1e-310
+  tiny.connect(0, 0, 1, 0, 1e-310);
+  ASSERT_EQ(tiny.pairing()[1], 1e-310);
+  EXPECT_EQ(parse_system(system_json(tiny)).pairing()[1], 1e-310);
+  // And under a comma-decimal C locale, written and read alike (where one is installed).
+  const char *saved = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string before = saved ? saved : "C";
+  bool comma = false;
+  for (const char *l : {"de_DE.UTF-8", "de_DE.utf8", "en_DK.UTF-8", "en_DK.utf8", "fr_FR.UTF-8",
+                        "fr_FR.utf8", "German_Germany.1252"})
+    if (std::setlocale(LC_NUMERIC, l)) {
+      comma = true;
+      break;
+    }
+  if (comma) {
+    const std::string where = std::setlocale(LC_NUMERIC, nullptr);
+    const composite half = bounce(0.5, 1.5e4, 2.5e5, true);
+    const composite back = parse_system(system_json(half)); // written in the locale
+    EXPECT_EQ(back.pairing(), half.pairing()) << where;
+    EXPECT_EQ(back.dampers()[0].c, 2.5e5) << where;
+    EXPECT_EQ(parse_system(ok).pairing()[1], -2.5) << where;
+    std::setlocale(LC_NUMERIC, before.c_str());
+  } else {
+    std::cout << "(no comma-decimal locale installed: the locale check is not run)\n";
+  }
+  // Arrays are as strict, and a damper's gate is a block or left out.
+  for (const char *bad : {R"("Q": [["2x"]])", R"("Q": [["nan"]])", R"("Q": [[1e400]])"}) {
+    std::string law = std::string(R"({"format": "cvc-ph-law/1", "kind": "linear", "n": 1, )") +
+                      bad + R"(, "ports": 1, "B": [1], "inputs": 0, "G": []})";
+    EXPECT_THROW(parse_law(law), std::runtime_error) << bad;
+  }
+  std::string gated = system_json(bounce(1.0, 1e4, 1e5, false));
+  gated.replace(gated.find("\"gate\": \"floor\""), 15, "\"gate\": \"\"");
+  EXPECT_THROW(parse_system(gated), std::runtime_error);
+  for (const char *law : {R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]], "scale": "two"}, "mass": {"diag": [1]}})",
+                          R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]]}, "mass": {"diag": [1], "min": "x"}})",
+                          R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]]}, "mass": {"diag": [1]},
+                              "damping": {"diag": [1], "min": "x"}})"})
+    EXPECT_THROW(parse_law(law), std::runtime_error) << law;
+}
+
+// A block that cannot be stepped: its effort is NaN. Its frozen view is the generic one, so the
+// frozen coupling solve runs (and fails) before the reference does.
 class broken_law final : public block_law {
 public:
   std::string kind() const override { return "broken"; }
@@ -879,27 +1015,47 @@ public:
   void input_map(const double *, double *) const override {}
   void damp(double, double *) const override {}
   int conserve(double, double *, const solve_opts &) const override { return 0; }
+  std::unique_ptr<frozen_block> freeze(const double *x) const override {
+    return freeze_generic(*this, x);
+  }
 };
 
 TEST(PhCompose, AStepSaysWhenItsCouplingIsUnsolved) {
+  // On both paths, in every order, with substeps and the ledger: the step reports its unsolved
+  // coupling stages (not a Picard cap), and a rollout's description says so.
   linear_spec l;
   l.n = 1;
   l.ports = 1;
   l.inputs = 0;
   l.Q = {1.0};
   l.B = {1};
-  for (bool frozen : {true, false}) {
-    composite s;
-    const int a = s.add_block(std::make_shared<linear_law>(l), "a");
-    const int b = s.add_block(std::make_shared<broken_law>(), "b");
-    s.connect(a, 0, b, 0, 1.0);
-    vecd x = {0.1, 0.2};
-    transition_opts t;
-    t.dt = 1e-3;
-    t.coupling = coupling_scheme::cayley;
-    t.frozen_coupling = frozen;
-    EXPECT_FALSE(step(s, t, nullptr, x.data()).converged) << (frozen ? "frozen" : "reference");
-  }
+  composite s;
+  const int a = s.add_block(std::make_shared<linear_law>(l), "a");
+  const int b = s.add_block(std::make_shared<broken_law>(), "b");
+  s.connect(a, 0, b, 0, 1.0);
+  for (bool frozen : {true, false})
+    for (split_order o : {split_order::coupling_outside, split_order::inputs_outside,
+                          split_order::inputs_with_coupling})
+      for (int substeps : {1, 3}) {
+        vecd x = {0.1, 0.2};
+        transition_opts t;
+        t.dt = 1e-3;
+        t.substeps = substeps;
+        t.order = o;
+        t.coupling = coupling_scheme::cayley;
+        t.frozen_coupling = frozen;
+        step_ledger g;
+        const step_stats st = step(s, t, nullptr, x.data(), &g);
+        EXPECT_FALSE(st.converged) << (frozen ? "frozen " : "reference ") << to_string(o);
+        EXPECT_FALSE(st.capped);
+        EXPECT_EQ(st.unsolved_stages, 2 * substeps);
+      }
+  transition_opts t;
+  t.dt = 1e-3;
+  t.coupling = coupling_scheme::cayley;
+  const std::string d = describe(s, t, rollout(s, t, {0.1, 0.2}, {}, 3));
+  EXPECT_NE(d.find("3 steps with an unsolved coupling stage"), std::string::npos) << d;
+  EXPECT_EQ(d.find("stopped at the cap"), std::string::npos) << d;
 }
 
 TEST(PhCompose, AFrictionRoundTripsThroughFiles) {

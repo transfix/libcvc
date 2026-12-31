@@ -14,6 +14,7 @@
 // skip).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/exception.h>
@@ -191,6 +192,152 @@ TEST(PhSoftContact, TheEnergyHoldsOnEveryCurve) {
   }
 }
 
+TEST(PhSoftContact, TheCurveIsClippedAsMujocosIs) {
+  // MuJoCo clips the midpoint to [1e-4, 0.9999] as it clips dmin and dmax, and draws a width
+  // below 1e-15 flat at the mean of dmin and dmax.
+  soft_contact_spec p;
+  p.stiffness = 1e4;
+  p.width = 0.001;
+  for (double m : {1e-6, 1 - 1e-6}) {
+    soft_contact_spec q = p, c = p;
+    q.midpoint = m;
+    c.midpoint = m < 0.5 ? 1e-4 : 0.9999;
+    const soft_contact_law a(q), b(c);
+    for (double r : {1e-9, 1e-7, 1e-5, 5e-4, 0.999e-3}) {
+      EXPECT_EQ(a.impedance(r), b.impedance(r));
+      const double s = r;
+      EXPECT_EQ(a.energy(&s), b.energy(&s));
+    }
+  }
+  soft_contact_spec f = p;
+  f.width = 1e-16;
+  const soft_contact_law flat(f);
+  EXPECT_EQ(flat.impedance(0.0), 0.5 * (0.9 + 0.95));
+  EXPECT_EQ(flat.impedance(1e-3), 0.5 * (0.9 + 0.95));
+  const double s = 2e-3, d = 0.925;
+  EXPECT_NEAR(flat.energy(&s), 0.5 * 1e4 * d * d / (1 - d) * s * s, 1e-12);
+}
+
+TEST(PhSoftContact, TheEnergyIsFiniteAndQuickOnEveryCurve) {
+  // Curves where the old integrand was 0 / 0 (a midpoint of 1e-4 at power 100: m^(p - 1)
+  // underflows), or where rounding kept the parts from ever agreeing (a width far below the
+  // offset; a power-50 curve's last 1e-4 of width at the 0.9999 cap; 1 - (1 - x)^p cancelling
+  // just past a small midpoint), sampled across the width and densely past the midpoint: each
+  // energy() is finite, rises with the compression, and the calls take well under a second
+  // (they took an hour, or milliseconds to seconds each).
+  struct curve {
+    double dmin, dmax, width, midpoint, power, offset;
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  int calls = 0;
+  for (const curve &v :
+       {curve{0.9, 0.95, 0.001, 1e-4, 100, 0.0}, curve{0.9, 0.95, 1e-7, 0.5, 2, -0.01},
+        curve{0.015, 1.0, 1e-6, 0.5, 2, -0.01}, curve{0.233, 0.79, 1.77e-9, 2.15e-5, 1, -1.44e-4},
+        curve{0.015, 1.0, 0.022, 0.9999, 50, 0.0}, curve{0.015, 1.0, 0.022, 0.99998, 52, 0.0},
+        curve{1e-4, 1.0, 1e-3, 1e-4, 100, -0.01}}) {
+    soft_contact_spec p;
+    p.stiffness = 1e4;
+    p.dmin = v.dmin;
+    p.dmax = v.dmax;
+    p.width = v.width;
+    p.midpoint = v.midpoint;
+    p.power = v.power;
+    p.offset = v.offset;
+    const soft_contact_law c(p);
+    std::vector<double> at;
+    for (int i = 1; i <= 200; ++i)
+      at.push_back(3 * p.width * i / 200);
+    for (int i = 1; i <= 100; ++i) // past the midpoint, by up to its own size
+      at.push_back(p.width * v.midpoint * (1 + i / 100.0));
+    std::sort(at.begin(), at.end());
+    double last = 0;
+    for (double r : at) {
+      const double s = p.offset + r;
+      const double H = c.energy(&s);
+      ++calls;
+      ASSERT_TRUE(std::isfinite(H)) << "curve " << v.width << " / " << v.power << " at " << s;
+      EXPECT_GE(H, last * (1 - 1e-12));
+      last = H;
+    }
+  }
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::cout << calls << " energies on hard curves in " << seconds << " s\n";
+  EXPECT_LT(seconds, 5.0); // generous for sanitizer builds; ~0.1 s optimized
+}
+
+TEST(PhSoftContact, TheCurveDoesNotCancelPastASmallMidpoint) {
+  // Just past a midpoint of 1e-4 the upper piece is m + (1 - m) (1 - (1 - u)^p): written as
+  // 1 - (1 - m) ((1 - x) / (1 - m))^p it loses 1e-11 of itself to cancellation. Against the
+  // same curve's binomial series.
+  soft_contact_spec p;
+  p.stiffness = 1e4;
+  p.dmin = 1e-4;
+  p.dmax = 1.0;
+  p.width = 1e-3;
+  p.midpoint = 1e-4;
+  p.power = 100;
+  const soft_contact_law c(p);
+  // The reference: 1 - (1 - u)^p by its binomial series, p u <= 2e-3 here (no cancellation, and
+  // no long double, which is double on MSVC and Apple's arm64).
+  const double lo = 1e-4, hi = 0.9999, m = 1e-4, P = 100;
+  double worst = 0;
+  for (int i = 1; i <= 200; ++i) {
+    const double x = 1e-4 * (1 + 1e-3 * i); // past the midpoint, by up to 20% of it
+    const double u = (x - m) / (1 - m);
+    double term = 1, rise = 0; // term: binom(P, k) (-u)^k
+    for (int k = 1; k <= 12; ++k) {
+      term *= -(P - k + 1) / k * u;
+      rise -= term;
+    }
+    const double d = lo + (m + (1 - m) * rise) * (hi - lo);
+    worst = std::max(worst, std::fabs((c.impedance(x * p.width) - d) / d));
+  }
+  std::cout << "impedance past a small midpoint against its series: " << sci(worst) << "\n";
+  EXPECT_LT(worst, 1e-13); // the cancelling form is off by about 1e-11
+}
+
+TEST(PhSoftContact, TheEnergyFollowsASteepCurve) {
+  // At power 4000 or 10000 the curve rises within W / p of the midpoint, between a part's nodes,
+  // and with the midpoint at 0.9999, 1 / (1 - d) peaks within about 1e-8 of it: the energy must
+  // still be the force's integral (against a long-double trapezoid, 2e6 points across the
+  // layer's 100 / p) and its derivative the force there.
+  for (double power : {4000.0, 10000.0})
+    for (double mid : {0.5, 0.9999}) {
+      soft_contact_spec p;
+      p.stiffness = 1e4;
+      p.dmin = 1e-4;
+      p.dmax = 1.0;
+      p.width = 1e-3;
+      p.midpoint = mid;
+      p.power = power;
+      const soft_contact_law c(p);
+      auto trapezoid = [&](double a, double b, int n) {
+        long double sum = 0, prev = c.force(a);
+        for (int i = 1; i <= n; ++i) {
+          const long double f = c.force(a + (b - a) * i / n);
+          sum += 0.5L * (prev + f) * ((b - a) / n);
+          prev = f;
+        }
+        return sum;
+      };
+      const double W = p.width, m = mid * W, a = m * (1 - 50 / power), b = m + (W - m) * 50 / power;
+      const double trap =
+          double(trapezoid(0, a, 200000) + trapezoid(a, b, 2000000) + trapezoid(b, W, 200000));
+      const double H = c.energy(&W);
+      EXPECT_NEAR(H, trap, 1e-6 * trap) << "power " << power << ", midpoint " << mid;
+      double worst = 0;
+      for (double t : {-2.0, -1.0, -0.5, 0.5, 1.0, 2.0}) {      // across the layer
+        const double off = t * (t < 0 ? mid : 1 - mid) / power; // from the midpoint, of W
+        const double s = p.width * (mid + off), h = 1e-3 * std::fabs(off) * p.width;
+        double sp = s + h, sm = s - h;
+        const double dH = (c.energy(&sp) - c.energy(&sm)) / (2 * h), f = c.force(s);
+        worst = std::max(worst, std::fabs(dH - f) / (1e-12 + std::fabs(f)));
+      }
+      EXPECT_LT(worst, 1e-3) << "power " << power << ", midpoint " << mid;
+    }
+}
+
 TEST(PhSoftContact, APuckOnMujocosContactSteps) {
   // A 2 kg point on a MuJoCo contact (impratio 100, friction 0.8) under gravity and a sideways
   // push, from a state where plain Newton on the coupling stalled, sliding into the cone's stick
@@ -350,13 +497,28 @@ void report(const go2_push_result &r) {
 
 TEST(PhGo2Push, NeedsMujoco) {
   // Without MuJoCo the study refuses; with it (no skip here, as the MuJoCo lane fails on one) the
-  // tests below run it, and it refuses a horizon shorter than half of MuJoCo's step.
+  // tests below run it, and it refuses a horizon or delay that is not a whole number of control
+  // steps, and a control step that is not a whole number of MuJoCo steps.
   if (!mujoco_robot::available()) {
     EXPECT_THROW(go2_push_study(study(1.0)), cvc::unsupported_exception);
     return;
   }
   go2_push_options o = study(1.0);
-  o.horizon = 1e-4;
+  for (double horizon : {1e-4, 0.05}) { // shorter than a control step; 2.5 of them
+    o.horizon = horizon;
+    EXPECT_THROW(go2_push_study(o), std::invalid_argument) << horizon;
+  }
+  o = study(1.0);
+  o.control_dt = 0.021; // 10.5 MuJoCo steps (the horizon, 231 of them, is 21 of 11)
+  o.horizon = 0.462;
+  o.delay = 0;
+  o.evaluate = 0.462;
+  EXPECT_THROW(go2_push_study(o), std::invalid_argument);
+  o = study(1.0);
+  o.horizon = 0.4809; // 24.045 control steps, within half a MuJoCo step of 24
+  EXPECT_THROW(go2_push_study(o), std::invalid_argument);
+  o = study(1.0);
+  o.delay = 0.03; // 1.5 control steps
   EXPECT_THROW(go2_push_study(o), std::invalid_argument);
 }
 
@@ -383,6 +545,21 @@ TEST(PhGo2Push, ForecastsARecoverablePush) {
   EXPECT_LT(std::fabs(r.forecast.friction - r.truth.friction), 0.3 * std::fabs(r.truth.friction));
   EXPECT_LT(std::fabs(r.forecast.residual), 1e-6 * std::fabs(r.truth.energy));
   EXPECT_LT(std::fabs(r.truth.residual), 0.02 * std::fabs(r.truth.energy));
+}
+
+TEST(PhGo2Push, RetakesAStepItCannotSolve) {
+  // At 3 m/s a hard impact leaves a coupling stage unsolved at the full step: the study takes it
+  // again at half the length, so no step is left unconverged and the books close (they left
+  // 0.23 J without the retake).
+  if (!mujoco_robot::available())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  const go2_push_result r = go2_push_study(study(3.0));
+  report(r);
+  std::cout << "retaken " << r.retaken << ", unsolved " << r.unsolved << "\n";
+  EXPECT_TRUE(r.fell);
+  EXPECT_GT(r.retaken, 0);
+  EXPECT_EQ(r.unsolved, 0);
+  EXPECT_LT(std::fabs(r.forecast.residual), 0.01);
 }
 
 TEST(PhGo2Push, ForecastsAFall) {

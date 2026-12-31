@@ -86,7 +86,16 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   mujoco_robot go2(mo);
   const double h = go2.timestep();
   auto steps_of = [&](double t) { return static_cast<int>(std::lround(t / h)); };
-  const int per_control = std::max(1, steps_of(o.control_dt));
+  // Whole numbers of MuJoCo steps: the control step, and the delay and horizon in control steps
+  // (the failure checks and the per-control errors sample on that grid).
+  auto whole = [&](double t, int n) { return n >= 1 && std::fabs(t / h - n) <= 1e-6 * n; };
+  const int per_control = steps_of(o.control_dt);
+  if (!whole(o.control_dt, per_control))
+    throw std::invalid_argument("cvc::ph: go2_push_study's control_dt must be a whole number of "
+                                "MuJoCo steps");
+  if (o.delay > 0 && !(whole(o.delay, steps_of(o.delay)) && steps_of(o.delay) % per_control == 0))
+    throw std::invalid_argument("cvc::ph: go2_push_study's delay must be a whole number of "
+                                "control steps");
   go2_body_options model_options;
   model_options.dry_friction = o.dry_friction;
   model_options.body_contacts = o.body_contacts;
@@ -130,9 +139,9 @@ go2_push_result go2_push_study(const go2_push_options &o) {
 
   // MuJoCo's continuation over the horizon, and the forces it applied.
   const int H = steps_of(o.horizon);
-  if (H < 1)
-    throw std::invalid_argument("cvc::ph: go2_push_study's horizon is shorter than half of "
-                                "MuJoCo's step");
+  if (!whole(o.horizon, H) || H % per_control != 0)
+    throw std::invalid_argument("cvc::ph: go2_push_study's horizon must be a whole number of "
+                                "control steps");
   std::vector<std::vector<double>> truth(H), forces(H), constraint(H);
   int compared = H;
   for (int k = 0; k < H; ++k) {
@@ -210,9 +219,9 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   double sum_f = 0, sum_r = 0, sum_h = 0, sum_t = 0, sum_hr = 0, sum_failure = 0;
   const double contact_energy0 = contact_energy(x), robot_energy0 = L->energy(x.data());
   double supplied = 0, joint_loss = 0, port_loss = 0, dry_loss = 0;
-  // One step of the forecast and its books. A step in which a coupling stage went unsolved (a
-  // hard impact) is taken again as two of half the length, down to an eighth; r.unsolved counts
-  // the steps unsolved even then.
+  // One step of the forecast and its books. A step that did not converge (a coupling stage
+  // unsolved at a hard impact) is taken again as two of half the length, down to an eighth;
+  // r.unsolved counts the steps that did not converge even then.
   std::function<void(double, int)> advance = [&](double dt, int halvings) {
     const vecd start = x;
     transition_opts th = t;
@@ -220,6 +229,7 @@ go2_push_result go2_push_study(const go2_push_options &o) {
     step_ledger g;
     const bool solved = step(s, th, u.data(), x.data(), &g).converged;
     if (!solved && halvings > 0) {
+      ++r.retaken;
       x = start;
       advance(0.5 * dt, halvings - 1);
       advance(0.5 * dt, halvings - 1);
@@ -336,7 +346,8 @@ std::string to_json(const go2_push_result &r) {
   books(r.truth);
   o << ", \"forecast\": ";
   books(r.forecast);
-  o << "}, \"unsolved\": " << r.unsolved << ", \"seconds\": " << r.seconds << "}";
+  o << "}, \"retaken\": " << r.retaken << ", \"unsolved\": " << r.unsolved
+    << ", \"seconds\": " << r.seconds << "}";
   return o.str();
 }
 

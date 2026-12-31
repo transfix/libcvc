@@ -720,11 +720,18 @@ void floating_law::damp(double tau, double *x) const {
   if (dry_) {
     // The implicit midpoint with q frozen: for the midpoint rate w,
     //   r(w) = (2 / tau) M (w - v) + D w + phi(w) = 0,   v+ = 2 w - v,   mu+ = M v+,
-    // phi the joints' dry friction, clamp(c w, -f, f). r is the gradient of the strictly convex
+    // phi the joints' dry friction, clamp(c w, -f, f). r is the gradient of the strictly convex,
+    // piecewise quadratic
     //   P(w) = 1/tau (w - v) . M (w - v) + 1/2 w . D w + sum_j Huber_j(w_j)
-    // (Huber_j(w) = c w^2 / 2 inside the bound, f |w| - f^2 / (2 c) past it), so Newton with an
-    // Armijo line search on P converges from anywhere; without it, Newton flips joints across their
-    // bounds and cycles once tau passes a few milliseconds.
+    // (Huber_j(w) = c w^2 / 2 inside the bound, f |w| - f^2 / (2 c) past it). Newton's direction
+    // descends P, and the step along it is P's exact minimum there: P' along the line is piecewise
+    // linear, with a kink where a joint crosses its bound, so the root is found between kinks.
+    // Without that, Newton flips joints across their bounds and cycles once tau passes a few
+    // milliseconds, and a backtracking search crawls when the slope is stiff against M / tau. Each
+    // step may stop at a kink (a joint entering its band), so the iterations grow with the joints
+    // that change regime; the cap, 100 plus 20 per dof, is far above what the Go2 takes (under 25,
+    // for tau up to 0.5 s and slopes up to 1e12 times go2.xml's; far stiffer slopes, whose band
+    // f / c is below the rates' rounding, are beyond it).
     const floating_eval ev =
         evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
     const int nv = dofs();
@@ -739,36 +746,28 @@ void floating_law::damp(double tau, double *x) const {
       }
     }
     const double k = 2.0 / tau;
-    auto huber = [&](int i, double w) {
-      if (!(C[i] > 0) || !(F[i] > 0))
-        return 0.0;
-      return std::fabs(C[i] * w) <= F[i] ? 0.5 * C[i] * w * w
-                                         : F[i] * std::fabs(w) - 0.5 * F[i] * F[i] / C[i];
-    };
-    auto objective = [&](const vecd &w) {
-      double p = 0;
-      for (int i = 0; i < nv; ++i) {
-        double t = 0;
-        for (int j = 0; j < nv; ++j)
-          t += ev.M[size_t(i) * nv + j] * (w[j] - ev.v[j]);
-        p += 0.5 * k * (w[i] - ev.v[i]) * t + 0.5 * D[i] * w[i] * w[i] + huber(i, w[i]);
-      }
-      return p;
-    };
     double scale = 0;
     for (int i = 0; i < nv; ++i)
       scale = std::max(scale, std::fabs(k * x[momenta() + i]));
-    vecd w = ev.v, r(nv), d(nv), trial(nv), A(size_t(nv) * nv);
-    for (int it = 0; it < 100; ++it) {
+    vecd w = ev.v, g(nv), r(nv), d(nv), Kd(nv), A(size_t(nv) * nv), kinks;
+    // P' at w - a d: d . (a (k M + D) d - g - phi(w - a d)), with g = k M (w - v) + D w.
+    auto slope = [&](double a) {
+      double s = 0;
+      for (int i = 0; i < nv; ++i)
+        s += d[i] * (a * Kd[i] - g[i] - dry_torque(C[i], F[i], w[i] - a * d[i]));
+      return s;
+    };
+    for (int it = 0; it < 100 + 20 * nv; ++it) {
       double rmax = 0;
       for (int i = 0; i < nv; ++i) {
         double v = 0;
         for (int j = 0; j < nv; ++j)
           v += ev.M[size_t(i) * nv + j] * (w[j] - ev.v[j]);
-        r[i] = k * v + D[i] * w[i] + dry_torque(C[i], F[i], w[i]);
+        g[i] = k * v + D[i] * w[i];
+        r[i] = g[i] + dry_torque(C[i], F[i], w[i]);
         rmax = std::max(rmax, std::fabs(r[i]));
       }
-      if (rmax <= 1e-15 * (1 + scale))
+      if (rmax <= 1e-15 * (1 + scale) || !std::isfinite(rmax))
         break;
       for (int i = 0; i < nv; ++i)
         for (int j = 0; j < nv; ++j)
@@ -778,23 +777,53 @@ void floating_law::damp(double tau, double *x) const {
       d = r;
       cholesky(nv, A);
       cholesky_solve(nv, A, d.data());
-      const double p0 = objective(w);
-      double slope = 0, dmax = 0, wmax = 0;
+      double dmax = 0, wmax = 0, q = 0, dg = 0, df = 0;
       for (int i = 0; i < nv; ++i) {
-        slope += r[i] * d[i];
+        double v = 0;
+        for (int j = 0; j < nv; ++j)
+          v += ev.M[size_t(i) * nv + j] * d[j];
+        Kd[i] = k * v + D[i] * d[i];
+        q += d[i] * Kd[i];
+        dg += d[i] * g[i];
+        if (C[i] > 0 && F[i] > 0)
+          df += std::fabs(d[i]) * F[i];
         dmax = std::max(dmax, std::fabs(d[i]));
       }
-      double alpha = 1.0;
-      for (int ls = 0; ls < 40; ++ls, alpha *= 0.5) {
-        for (int i = 0; i < nv; ++i)
-          trial[i] = w[i] - alpha * d[i];
-        if (objective(trial) <= p0 - 1e-4 * alpha * slope)
-          break;
-      }
-      w.swap(trial);
+      // P'(a) >= a q - d . g - sum |d_i| f_i, so the root is before reach: kinks past it do not
+      // matter (and a band far wider than any rate, f / c huge, would overflow P' there).
+      const double reach = (std::max(dg, 0.0) + df) / q;
+      kinks.clear();
       for (int i = 0; i < nv; ++i)
+        if (C[i] > 0 && F[i] > 0 && d[i] != 0)
+          for (double b : {F[i] / C[i], -F[i] / C[i]}) {
+            const double a = (w[i] - b) / d[i];
+            if (a > 0 && a <= reach)
+              kinks.push_back(a);
+          }
+      std::sort(kinks.begin(), kinks.end());
+      // P'(0) = -r . A^-1 r < 0; P' rises, linearly between kinks, and is >= 0 at reach.
+      double lo = 0, slo = slope(0), alpha = -1;
+      for (double b : kinks) {
+        if (!(b > lo))
+          continue;
+        const double sb = slope(b);
+        if (sb >= 0) {
+          alpha = lo - slo * (b - lo) / (sb - slo);
+          break;
+        }
+        lo = b;
+        slo = sb;
+      }
+      if (alpha < 0) { // no kink up to reach: P' is affine on [lo, reach] and P'(reach) >= 0
+        const double sr = slope(reach);
+        alpha = sr > slo ? lo - slo * (reach - lo) / (sr - slo) : lo;
+      }
+      for (int i = 0; i < nv; ++i) {
+        w[i] -= alpha * d[i];
         wmax = std::max(wmax, std::fabs(w[i]));
-      if (alpha * dmax <= 1e-15 * (1 + wmax))
+      }
+      // Newton's own step is negligible (a short step stopped at a kink is not: it goes on).
+      if (dmax <= 1e-15 * (1 + wmax))
         break;
     }
     double *mu = x + momenta();

@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace cvc {
 namespace ph {
@@ -841,11 +842,16 @@ soft_contact_law::soft_contact_law(soft_contact_spec s) : s_(s) {
   if (!(s_.stiffness > 0) || !std::isfinite(s_.stiffness) || !std::isfinite(s_.offset))
     bad("a soft contact needs a stiffness > 0 and a finite offset");
   if (!(s_.dmin > 0) || !(s_.dmax >= s_.dmin) || !(s_.dmax <= 1) || !(s_.width > 0) ||
-      !(s_.midpoint > 0) || !(s_.midpoint < 1) || !(s_.power >= 1))
-    bad("a soft contact needs 0 < dmin <= dmax <= 1, width > 0, 0 < midpoint < 1, power >= 1");
-  // MuJoCo clips solimp's dmin and dmax (getsolparam), then draws the curve between them.
+      !std::isfinite(s_.width) || !(s_.midpoint > 0) || !(s_.midpoint < 1) || !(s_.power >= 1) ||
+      !std::isfinite(s_.power))
+    bad("a soft contact needs 0 < dmin <= dmax <= 1, 0 < width and 1 <= power (finite), "
+        "0 < midpoint < 1");
+  // MuJoCo clips solimp's dmin, dmax and midpoint (getsolparam), then draws the curve between
+  // them (getimpedance), flat at their mean when dmin = dmax or the width is below mjMINVAL.
   lo_ = std::min(std::max(s_.dmin, 1e-4), 0.9999);
   hi_ = std::min(std::max(s_.dmax, 1e-4), 0.9999);
+  mid_ = std::min(std::max(s_.midpoint, 1e-4), 0.9999);
+  flat_ = lo_ == hi_ || s_.width <= 1e-15;
 }
 
 namespace {
@@ -855,14 +861,28 @@ double power_of(double v, double p) { return p == 2.0 ? v * v : (p == 1.0 ? v : 
 
 } // namespace
 
+namespace {
+
+// 1 - (1 - u)^p for u in [0, 1], without the cancellation of 1 - (1 - u)^p near u = 0.
+double rise(double u, double p) {
+  if (p == 1.0)
+    return u;
+  if (p == 2.0)
+    return u * (2 - u);
+  return u >= 1 ? 1.0 : -std::expm1(p * std::log1p(-u));
+}
+
+} // namespace
+
 double soft_contact_law::impedance(double r) const {
-  // MuJoCo's getimpedance: x = |r| / width, y rising from 0 to 1 by two power pieces meeting at
-  // the midpoint, d = dmin + y (dmax - dmin); flat when dmin = dmax.
-  if (lo_ == hi_)
-    return lo_;
-  const double x = std::min(std::fabs(r) / s_.width, 1.0), m = s_.midpoint, p = s_.power;
-  const double y = x <= m ? power_of(x, p) / power_of(m, p - 1)
-                          : 1 - power_of(1 - x, p) / power_of(1 - m, p - 1);
+  // x = |r| / width, y rising from 0 to 1 by two power pieces meeting at the midpoint m,
+  // y = m (x / m)^p below it and m + (1 - m) (1 - (1 - u)^p) above, u = (x - m) / (1 - m)
+  // (MuJoCo's x^p / m^(p - 1) and 1 - (1 - x)^p / (1 - m)^(p - 1), written so that neither
+  // underflows to 0 / 0 nor cancels near the midpoint), and d = dmin + y (dmax - dmin).
+  if (flat_)
+    return 0.5 * (lo_ + hi_);
+  const double x = std::min(std::fabs(r) / s_.width, 1.0), m = mid_, p = s_.power;
+  const double y = x <= m ? m * power_of(x / m, p) : m + (1 - m) * rise((x - m) / (1 - m), p);
   return lo_ + y * (hi_ - lo_);
 }
 
@@ -874,12 +894,14 @@ double soft_contact_law::gate(const double *x) const {
   return d / (1 - d);
 }
 
-double soft_contact_law::force(double s) const {
-  const double r = s - s_.offset;
-  if (!(r > 0))
-    return 0.0;
+double soft_contact_law::force_at(double r) const {
   const double d = impedance(r);
   return s_.stiffness * r * d * d / (1 - d);
+}
+
+double soft_contact_law::force(double s) const {
+  const double r = s - s_.offset;
+  return r > 0 ? force_at(r) : 0.0;
 }
 
 void soft_contact_law::derivatives(double s, double &df, double &g, double &dg) const {
@@ -887,12 +909,11 @@ void soft_contact_law::derivatives(double s, double &df, double &g, double &dg) 
   df = g = dg = 0.0;
   if (!(r > 0))
     return;
-  const double x = r / s_.width, m = s_.midpoint, p = s_.power;
+  const double x = r / s_.width, m = mid_, p = s_.power;
   double dd = 0.0; // d'(r): zero past the width and on a flat curve
-  if (x < 1 && lo_ != hi_)
-    dd = (x <= m ? p * power_of(x, p - 1) / power_of(m, p - 1)
-                 : p * power_of(1 - x, p - 1) / power_of(1 - m, p - 1)) *
-         (hi_ - lo_) / s_.width;
+  if (x < 1 && !flat_)
+    dd = p * (x <= m ? power_of(x / m, p - 1) : power_of((1 - x) / (1 - m), p - 1)) * (hi_ - lo_) /
+         s_.width;
   const double d = impedance(r);
   g = d / (1 - d);
   dg = dd / ((1 - d) * (1 - d));
@@ -950,31 +971,63 @@ template <class G> double gauss8(double a, double b, const G &g) {
   return hw * sum;
 }
 
-// The same, halving [a, b] until each part's halves agree with it to tol (absolute; the rule's
-// error falls as the part's length to the 16th, so the parts' own errors are far below tol).
-template <class G>
-double adaptive_gauss(double a, double b, double whole, double tol, int depth, const G &g) {
-  const double c = 0.5 * (a + b), left = gauss8(a, c, g), right = gauss8(c, b, g);
-  if (depth == 0 || std::fabs(left + right - whole) <= tol)
-    return left + right;
-  return adaptive_gauss(a, c, left, tol, depth - 1, g) +
-         adaptive_gauss(c, b, right, tol, depth - 1, g);
-}
-
-template <class G> double integral(double a, double b, const G &g) {
-  if (!(b > a))
+// The integral of g by globally adaptive 8-point Gauss-Legendre (QUADPACK's QAG, in short): each
+// part is valued by its two halves, and the part whose halves disagree most with the whole is
+// split, until the disagreements sum to 1e-13 of the integral or there are 400 parts. A part whose
+// halves agree with it to within rounding is not split further: 1e-14 of its size, or more for a
+// part so short that its abscissas round (eps |r| against its length, where a steep curve's 1 / (1
+// - d) turns that into noise). The cap bounds the cost whatever the curve, and a value that is not
+// finite ends it at once.
+template <class G> double integral(const std::vector<double> &at, const G &g) {
+  // at: the breakpoints, ascending (the limits first and last); each gap is a first part.
+  struct part {
+    double a, b, left, right, err;
+  };
+  auto make = [&](double lo, double hi, double whole) {
+    const double c = 0.5 * (lo + hi), l = gauss8(lo, c, g), r = gauss8(c, hi, g);
+    double err = std::fabs(l + r - whole);
+    const double rounding = 1e-14 + 4 * std::numeric_limits<double>::epsilon() *
+                                        (std::fabs(lo) + std::fabs(hi)) / (hi - lo);
+    if (err <= rounding * (std::fabs(l) + std::fabs(r)))
+      err = 0;
+    return part{lo, hi, l, r, err};
+  };
+  std::vector<part> parts;
+  double total = 0, err = 0;
+  for (size_t i = 0; i + 1 < at.size(); ++i)
+    if (at[i + 1] > at[i]) {
+      parts.push_back(make(at[i], at[i + 1], gauss8(at[i], at[i + 1], g)));
+      total += parts.back().left + parts.back().right;
+      err += parts.back().err;
+    }
+  if (parts.empty())
     return 0.0;
-  const double whole = gauss8(a, b, g);
-  // f is smooth on each piece but can be steep: with dmax at MuJoCo's 0.9999, 1 / (1 - d) rises
-  // to 1e4 over the last (1e-4)^(1 / power) of the width.
-  return adaptive_gauss(a, b, whole, 1e-14 * std::fabs(whole), 30, g);
+  while (std::isfinite(total) && std::isfinite(err) && err > 1e-13 * std::fabs(total) &&
+         parts.size() < 400) {
+    size_t worst = 0;
+    for (size_t i = 1; i < parts.size(); ++i)
+      if (parts[i].err > parts[worst].err)
+        worst = i;
+    const part p = parts[worst];
+    const double c = 0.5 * (p.a + p.b);
+    parts[worst] = make(p.a, c, p.left);
+    parts.push_back(make(c, p.b, p.right));
+    // The sums again, not updated in place: their rounding must not leave err stuck above 0.
+    total = err = 0;
+    for (const part &q : parts) {
+      total += q.left + q.right;
+      err += q.err;
+    }
+  }
+  return total;
 }
 
 } // namespace
 
 double soft_contact_law::energy(const double *x) const {
   // The integral of f from the offset: in closed form where d is constant (a flat curve, or past
-  // the width), adaptively below and above the midpoint (where the curve's pieces meet).
+  // the width), adaptively below and above the midpoint (where the curve's pieces meet), in r
+  // (f of r directly: going through s would round r to the offset's ulp).
   const double r = x[0] - s_.offset;
   if (!(r > 0))
     return 0.0;
@@ -982,11 +1035,28 @@ double soft_contact_law::energy(const double *x) const {
   auto held = [&](double d, double a, double b) {
     return 0.5 * k * d * d / (1 - d) * (b * b - a * a);
   };
-  if (lo_ == hi_)
-    return held(lo_, 0.0, r);
-  const double m = s_.midpoint * W;
-  auto f = [&](double rr) { return force(rr + s_.offset); };
-  double H = integral(0.0, std::min(r, m), f) + integral(m, std::min(r, W), f);
+  if (flat_)
+    return held(0.5 * (lo_ + hi_), 0.0, r);
+  const double m = mid_ * W;
+  auto f = [&](double rr) { return force_at(rr); };
+  // A steep curve (power p > 16) rises within about 1 / p of the midpoint on either side, a layer
+  // narrow enough to fall between a part's nodes, and when d nears 1 there its 1 / (1 - d) peaks
+  // within (1 - d(m)) / ((dmax - dmin) p) of it: each piece is broken there first, at m (1 - t)
+  // and m + (W - m) t for t = 1/16, 1/32, ... down to a quarter of the finer of the two.
+  const double lo_top = std::min(r, m), hi_top = std::min(r, W);
+  std::vector<double> lower{0.0}, upper{m};
+  const double layer = std::min(1.0, (1 - impedance(m)) / (hi_ - lo_)) / s_.power;
+  if (s_.power > 16)
+    for (double t = 1.0 / 16; t >= std::max(0.25 * layer, 1e-14); t *= 0.5) {
+      if (m * (1 - t) < lo_top)
+        lower.push_back(m * (1 - t));
+      if (m + (W - m) * t < hi_top)
+        upper.push_back(m + (W - m) * t);
+    }
+  lower.push_back(lo_top);
+  std::sort(upper.begin() + 1, upper.end());
+  upper.push_back(hi_top);
+  double H = integral(lower, f) + (r > m ? integral(upper, f) : 0.0);
   if (r > W)
     H += held(hi_, W, r);
   return H;

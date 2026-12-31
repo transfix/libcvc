@@ -316,16 +316,53 @@ TEST(PhFloating, DryFrictionIsClampedAndBalances) {
   EXPECT_LT(check_balance_random(s, 50, 19, 0.3).worst.rate_error, 1e-12);
 }
 
+// The residual of damp()'s implicit midpoint from its result (the public maps): for the rate w =
+// (v + v+) / 2, (2 / tau) M (w - v) + D w + clamp(c w, -f, f), largest over the dofs (N m or N),
+// and that against the largest term in it. Rebuilding w from M^-1 mu+ rounds it, and a stiff
+// slope c multiplies that rounding: the floor is about c times the rate's rounding.
+struct residual {
+  double abs = 0, rel = 0;
+};
+residual damp_residual(const floating_law &L, const vecd &x0, const vecd &x1, double tau) {
+  const int nv = L.dofs();
+  vecd M(size_t(nv) * nv), v0(nv), v1(nv);
+  L.mass_matrix(x0.data(), M.data());
+  L.velocity(x0.data(), v0.data());
+  L.velocity(x1.data(), v1.data());
+  double worst = 0, size = 0;
+  for (int i = 0; i < nv; ++i) {
+    double t = 0;
+    for (int j = 0; j < nv; ++j)
+      t += M[size_t(i) * nv + j] * 0.5 * (v1[j] - v0[j]);
+    double r = 2 / tau * t;
+    size = std::max(size, std::fabs(r));
+    if (i >= 6) {
+      const int l = (i - 6) / 3, q = (i - 6) % 3;
+      const limb_spec &limb = L.spec().limbs[l];
+      const double w = 0.5 * (v0[i] + v1[i]);
+      r += (limb.damping.empty() ? 0.0 : limb.damping[q] * w);
+      if (!limb.frictionloss.empty())
+        r += std::max(-limb.frictionloss[q],
+                      std::min(limb.frictionloss[q], limb.friction_damping[q] * w));
+    }
+    worst = std::max(worst, std::fabs(r));
+  }
+  return {worst, worst / (1 + size)};
+}
+
 TEST(PhFloating, DampingWithDryFrictionNeverGainsEnergy) {
-  // The damp map with dry friction (a convex minimization per step) at the push study's step and
-  // ten times it, from slow states (the joints inside the friction's slope) and fast ones: the
-  // kinetic energy never rises, the configuration and the body's momenta do not change (to the
-  // solve's tolerance), and a robot at rest stays at rest.
+  // The damp map with dry friction (a convex minimization per step) at the push study's own tau
+  // (2.5e-4: half its 0.5 ms step), at 0.005 and at 0.05, from slow states (the joints inside the
+  // friction's slope) and fast ones: it solves its implicit midpoint, the kinetic energy never
+  // rises, the configuration and the body's momenta do not change (to the solve's tolerance), and
+  // a robot at rest stays at rest. Then with the slope 1e3 to 1e6 times stiffer (nearly Coulomb
+  // friction), where a backtracking line search ran out of iterations.
   go2_body_options o;
   o.dry_friction = true;
   const auto D = go2_body_law(o);
   rng g(23);
-  for (double tau : {0.005, 0.05})
+  double worst = 0, worst_abs = 0;
+  for (double tau : {2.5e-4, 0.005, 0.05})
     for (int k = 0; k < 20; ++k) {
       const vecd x0 = random_state(*D, g, k < 10 ? 0.002 : 3.0);
       vecd x = x0;
@@ -338,7 +375,51 @@ TEST(PhFloating, DampingWithDryFrictionNeverGainsEnergy) {
         EXPECT_EQ(x[i], x0[i]);
       for (int i = D->momenta(); i < D->momenta() + 6; ++i) // only the joints are damped
         EXPECT_NEAR(x[i], x0[i], 1e-9 * (1 + std::fabs(x0[i])));
+      const residual r = damp_residual(*D, x0, x, tau);
+      worst = std::max(worst, r.rel);
+      worst_abs = std::max(worst_abs, r.abs);
     }
+  std::cout << "dry-friction damp, go2.xml's slope: implicit-midpoint residual " << sci(worst_abs)
+            << " N m (" << sci(worst) << " relative)\n";
+  EXPECT_LT(worst, 1e-10);
+  for (double stiffer : {1e3, 1e6}) {
+    floating_spec sp = D->spec();
+    for (limb_spec &l : sp.limbs)
+      for (double &c : l.friction_damping)
+        c *= stiffer;
+    const floating_law S(sp);
+    double hard = 0, hard_rel = 0;
+    for (double tau : {1e-3, 0.05, 0.5})
+      for (int k = 0; k < 50; ++k) {
+        const vecd x0 = random_state(S, g, 1.0);
+        vecd x = x0;
+        S.damp(tau, x.data());
+        EXPECT_LE(S.kinetic(x.data()), S.kinetic(x0.data()) * (1 + 1e-12) + 1e-15);
+        const residual r = damp_residual(S, x0, x, tau);
+        hard = std::max(hard, r.abs);
+        hard_rel = std::max(hard_rel, r.rel);
+      }
+    std::cout << "dry-friction damp, slope x" << stiffer << ": residual " << sci(hard) << " N m ("
+              << sci(hard_rel) << " relative; the bound is 0.2 N m)\n";
+    // A backtracking search left 0.35 N m at x1e6 (more than the bound itself); what is left now
+    // is the rebuilt rate's rounding times the slope.
+    EXPECT_LT(hard, 1e-3 * 0.2);
+  }
+  // A slope so small (subnormal) that the band f / c overflows: the band has no kinks, and the
+  // step is the plain damping's.
+  floating_spec tiny = D->spec();
+  for (limb_spec &l : tiny.limbs)
+    for (double &c : l.friction_damping)
+      c *= 1e-310;
+  const floating_law T(tiny);
+  for (int k = 0; k < 10; ++k) {
+    const vecd x0 = random_state(T, g, 1.0);
+    vecd x = x0;
+    T.damp(0.005, x.data());
+    for (double v : x)
+      ASSERT_TRUE(std::isfinite(v));
+    EXPECT_LE(T.kinetic(x.data()), T.kinetic(x0.data()) * (1 + 1e-12) + 1e-15);
+  }
   vecd x = random_state(*D, g, 0.0);
   vecd v(D->dofs(), 0.0);
   D->set_velocity(x.data(), v.data());

@@ -252,9 +252,10 @@ int attach_contact(composite &s, int block, int port, double stiffness, double d
 
 // A soft contact as MuJoCo's behaves (MuJoCo's documentation, "Solver parameters"): one coordinate
 // s, the compression, with the force f(s) = k r d(r)^2 / (1 - d(r)) for r = s - offset > 0 (0
-// below), d MuJoCo's impedance of r (solimp: dmin, dmax, width, midpoint, power; MuJoCo clips dmin
-// and dmax to [1e-4, 0.9999] before drawing the curve, and so does this law) and H = the integral
-// of f.
+// below), d MuJoCo's impedance of r (solimp: dmin, dmax, width, midpoint, power; MuJoCo clips dmin,
+// dmax and midpoint to [1e-4, 0.9999] before drawing the curve, and holds it flat at the mean of
+// dmin and dmax when they meet or the width is below 1e-15, and so does this law) and H = the
+// integral of f.
 //
 // Why that law: a MuJoCo constraint row asks for the acceleration a_ref = -B v - K d r and is
 // regularized by R = (1 - d) / d A, with A the contact's inverse apparent mass (MuJoCo takes it
@@ -277,6 +278,7 @@ public:
   const soft_contact_spec &spec() const { return s_; }
   double impedance(double r) const; // d(r)
   double force(double s) const;     // f(s)
+  double force_at(double r) const;  // f at r = s - offset > 0
   // f'(s), d(gate)/ds and the gate at s.
   void derivatives(double s, double &df, double &gate, double &dgate) const;
 
@@ -299,7 +301,8 @@ public:
 
 private:
   soft_contact_spec s_;
-  double lo_ = 0.0, hi_ = 0.0; // dmin and dmax, clipped
+  double lo_ = 0.0, hi_ = 0.0, mid_ = 0.5; // dmin, dmax and midpoint, clipped as MuJoCo clips them
+  bool flat_ = false;                      // d constant at (lo_ + hi_) / 2
 };
 
 // A contact on flat ground through ports x, y and z (first_port, + 1, + 2: world axes, a floating
