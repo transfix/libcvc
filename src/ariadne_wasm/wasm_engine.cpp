@@ -23,6 +23,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // current_pid: the process a call runs in
 #include <cvc/state/state_exec/data_job.h>        // kDataNodeBytes
+#include <cvc/state/state_exec/data_kind.h>       // payload_type_name
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/volume/volume.h>
 #include <filesystem>
@@ -75,7 +76,7 @@ const char *const kStateWriters[] = {"state-set",           "state-set-tree",  "
                                      "state-data-set",      "state-from-json", "state-delete",
                                      "state-cas",           "state-swap",      "state-incr",
                                      "state-expire",        "state-expire-at", "state-clear-expiry",
-                                     "state-sweep-expired", "state-put"};
+                                     "state-sweep-expired", "state-put",       "state-fetch-incr"};
 
 // The groups a block's imports: names (§8.6), by the function's name.
 const char *import_group(const std::string &f) {
@@ -197,7 +198,7 @@ template <class T> std::shared_ptr<const T> held(const se::data_object_ptr &o) {
 se::data_object_ptr volume_object(std::shared_ptr<const cvc::volume> vol) {
   auto obj = std::make_shared<se::data_object>();
   obj->payload = std::move(vol);
-  obj->type_name = obj->payload.type().name();
+  obj->type_name = se::payload_type_name(obj->payload);
   return obj;
 }
 

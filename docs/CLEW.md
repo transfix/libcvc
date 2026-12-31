@@ -343,6 +343,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 
 ```lisp
 (<- area (* w h))
+(<- y (* (post++ x) 2))
 (if (== (& n 1) 1)
   (print "odd"))
 (<- mask (| (<< 1 bit) (& flags 0xFF)))
@@ -350,10 +351,12 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 (<- (at row (+ i 1)) (- (at row i) 1))
 (<- ok (&& (< 0 i) (<= i n)))
 (* (+ a b) c)
+(<- title (.. name " (" kind ")"))
 ```
 
 ```clew printed
 area <- w * h
+y <- x++ * 2
 if n & 1 == 1
   print "odd"
 mask <- 1 << bit | flags & 255
@@ -361,6 +364,7 @@ print {a + 1} {b + 1}
 row[i + 1] <- row[i] - 1
 ok <- 0 < i && i <= n
 {a + b} * c
+title <- name .. " (" .. kind .. ")"
 ```
 
 | Operators, tightest first | |
@@ -372,12 +376,18 @@ ok <- 0 < i && i <= n
 | `&` | bit-and |
 | `^` | bit-xor |
 | `\|` | bit-or |
+| `..` | join strings, lists or byte strings; merge dicts |
 | `<` `<=` `>` `>=` `==` `!=` | compare; they don't chain |
 | `&&` | `and`, stopping early |
 | `\|\|` | `or`, stopping early |
 
 - Each binary operator is left-associative: `a - b - c` is `(a - b) - c`. `&`, `^` and `|` bind
   tighter than the comparisons, as in Rust and Python, so `n & 1 == 1` tests the low bit.
+- **`..` joins** two or more strings, lists or byte strings of one kind, and converts nothing
+  (Joe, 2026-12-25): `"n=" .. 5` is a TypeError. Make text of a value with `str` or `str-fmt`:
+  `"n=" .. (str n)`, `str-fmt "n=%0" n`. On dicts it merges: `defaults .. options` is a new dict
+  with both dicts' keys, a later dict's value winning, each key where it first appeared. A chain is one call, `a .. b .. c` is `(.. a b c)`, and
+  `x + 1 .. s` joins `x + 1`, since every number operator binds tighter.
 - **Where.** A line whose second item is an operator is one expression, and so is the value
   after `<-`. An operator further on makes the rest of the line the head's only argument:
   `print x + 1`, `if n & 1 == 1`, `return x * 2`. The same goes for each part of `[ ]` and the
@@ -392,6 +402,42 @@ ok <- 0 < i && i <= n
   back, and prefix inside parentheses.
 
 The grammar's [Infix](STATE_EXEC_GRAMMAR.md#infix) section has the exact rules and errors.
+
+## Increment and decrement
+
+`++x` adds 1 to a place and gives the new value; `x++` adds 1 and gives the old one, as in C
+(Joe, 2026-12-25). `--x` and `x--` subtract. The place is any place `<-` writes.
+
+```lisp
+(post++ hits)
+(<- n (post++ i))
+(<- n (++ i))
+(post++ (ref "stats.hits"))
+(post-- (at row i))
+(<- total (+ total (at xs (post++ k))))
+```
+
+```clew
+hits++
+n <- i++
+n <- ++i
+@stats.hits++
+row[i]--
+total <- total + xs[k++]
+```
+
+- **Joined.** Write the `++` against its place, with no space: `x ++` is a call of `x`. They
+  work in either dialect and inside parentheses: `(print i++)`.
+- **Binding.** They bind tighter than every operator, an index tighter still: `++row[i]` steps
+  the element, and `- x++` is `-(x++)`.
+- **State.** `@stats.hits++` is one atomic update of the node, so two processes counting at once
+  lose nothing. A node never written counts as 0.
+- **Names.** `n++` changes `n` where it is bound, a global from inside a function too, and `n`
+  must be bound already.
+- Arguments run left to right, so `i++ + i++` has one answer.
+
+The grammar's [Increment and decrement](STATE_EXEC_GRAMMAR.md#increment-and-decrement) section has
+the exact rules.
 
 ## Scope: `<-` and `<<-`
 

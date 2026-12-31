@@ -629,7 +629,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "append",  "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",  "del-attr",
       "send",    "apply",      "is-null",     "is-list", "type-of",    "print",     "not",
       "and",     "or",         "generator",   "next",    "generator?", "gen-done?", "range",
-      "collect", "json-parse", "json-encode", "parse",   "unparse",
+      "collect", "json-parse", "json-encode", "parse",   "unparse",    "eprint",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -1181,6 +1181,66 @@ TEST_F(BuiltinsTest, RandomTokenRejectsBadArguments) {
             "ValueError");
 }
 
+// ─── `..`: joins strings, lists, byte strings or dicts of one kind, and converts nothing ──
+
+TEST(JoinBuiltin, JoinsOneKindAndConvertsNothing) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
+  const auto text = [&](const std::string &program) { return to_string(run(program)); };
+  EXPECT_EQ(std::get<std::string>(run("(.. \"ab\" \"cd\" \"e\")").v), "abcde");
+  EXPECT_EQ(std::get<std::string>(run("(.. \"x\")").v), "x");
+  EXPECT_EQ(std::get<std::string>(run("(.. \"\" \"\")").v), "");
+  // A new list; neither operand changes.
+  EXPECT_EQ(text("(begin (set a (list 1 2)) (set b (.. a (list 3) a)) (list a b))"),
+            "((1 2) (1 2 3 1 2))");
+  EXPECT_EQ(text("(.. b\"ab\" b\"c\")"), "b\"abc\"");
+  // Infix in a { } group, in either dialect.
+  EXPECT_EQ(std::get<std::string>(run("(begin (set n \"x\") {n .. \"y\" .. n})").v), "xyx");
+  const auto why = [&](const std::string &program) {
+    try {
+      run(program);
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+    return std::string("no error");
+  };
+  EXPECT_NE(why("(.. \"n=\" 5)").find("not string and int"), std::string::npos)
+      << why("(.. \"n=\" 5)");
+  EXPECT_NE(why("(.. \"n=\" 5)").find("str-fmt"), std::string::npos);
+  EXPECT_NE(why("(.. 1 2)").find("not int"), std::string::npos) << why("(.. 1 2)");
+  EXPECT_NE(why("(.. \"a\" (list))").find("not string and list"), std::string::npos);
+  EXPECT_NE(why("(.. (list) b\"\")").find("not list and bytes"), std::string::npos)
+      << why("(.. (list) b\"\")");
+  EXPECT_NE(why("(..)").find(".."), std::string::npos);
+  EXPECT_NE(why("(.. (dict) (list))").find("not dict and list"), std::string::npos)
+      << why("(.. (dict) (list))");
+}
+
+// Dicts merge (Joe, 2026-12-25): a later value wins, a key keeps its first place, and neither
+// operand changes.
+TEST(JoinBuiltin, MergesDicts) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto json = [&](const std::string &program) {
+    return std::get<std::string>(ev.evaluate_script("(json-encode " + program + ")").v);
+  };
+  EXPECT_EQ(json("(.. (dict \"w\" 640 \"h\" 480) (dict \"h\" 600 \"d\" 3))"),
+            R"({"w":640,"h":600,"d":3})");
+  EXPECT_EQ(json("(.. (dict \"a\" 1) (dict \"b\" 2) (dict \"a\" 3))"), R"({"a":3,"b":2})");
+  EXPECT_EQ(json("(.. (dict \"a\" 1))"), R"({"a":1})");
+  EXPECT_EQ(json("(.. (dict) (dict))"), "{}");
+  EXPECT_EQ(json("(begin (set base (dict \"w\" 1)) (set over (dict \"w\" 2)) "
+                 "(set m {base .. over}) (list base over m))"),
+            R"([{"w":1},{"w":2},{"w":2}])");
+  // A dict holding a key twice holds the first (get-attr reads it), so only a later dict
+  // replaces it.
+  EXPECT_EQ(json("(.. (dict \"k\" 1 \"k\" 2))"), R"({"k":1})");
+  EXPECT_EQ(json("(.. (dict \"k\" 1 \"k\" 2) (dict \"k\" 3 \"k\" 4))"), R"({"k":3})");
+  // A value that is a list is the same list, as a list join's elements are.
+  EXPECT_EQ(json("(begin (set l (list 1)) (set m (.. (dict \"l\" l) (dict))) "
+                 "(append (get-attr m \"l\") 2) l)"),
+            "[1,2]");
+}
+
 // ─── booleans: #f is the bool false, nil no value; (bool x) converts as C does ──
 
 TEST(BoolBuiltin, FalseIsNotNilAndBoolConvertsAsC) {
@@ -1214,6 +1274,21 @@ TEST(BoolBuiltin, FalseIsNotNilAndBoolConvertsAsC) {
   EXPECT_THROW(run("(bool 1 2)"), std::exception);
   // JSON keeps them apart too: #f is false, nil null.
   EXPECT_EQ(std::get<std::string>(run("(json-encode (list #f nil #t))").v), "[false,null,true]");
+}
+
+// ─── incr-at and fetch-incr-at: ++x[i] and x[i]++ ──
+
+TEST(IncrAtBuiltin, AddsAtTheElementAndGivesTheNewOrOldNumber) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto text = [&](const std::string &program) {
+    return to_string(ev.evaluate_script(program));
+  };
+  EXPECT_EQ(text("(begin (set xs (list 1 2)) (list (incr-at xs 0 1) (fetch-incr-at xs 1 -1) xs))"),
+            "(2 2 (2 1))");
+  EXPECT_EQ(text("(begin (set d (dict \"w\" 1.5)) (list (incr-at d \"w\" 1) (get-attr d \"w\")))"),
+            "(2.5 2.5)");
+  EXPECT_THROW(ev.evaluate_script("(incr-at (list \"a\") 0 1)"), std::exception);
+  EXPECT_THROW(ev.evaluate_script("(incr-at (list 1) 1)"), std::exception);
 }
 
 // ─── parse: DSL text as code (SDK-9, the exec console's "evaluate this string") ──

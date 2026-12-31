@@ -28,14 +28,15 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #if defined(_WIN32)
-#include <io.h>     // _isatty, _fileno: print's terminal check
 #include <stdlib.h> // rand_s
 #elif defined(__APPLE__)
 #include <sys/random.h> // getentropy
-#include <unistd.h>     // isatty
+#include <unistd.h>
 #else
-#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues), isatty
+#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues)
 #endif
 
 namespace cvc::state_exec {
@@ -862,6 +863,105 @@ value_t builtin_set_attr(call_args args) {
   return args[2];
 }
 
+// (.. a b ...): the strings joined, the lists' elements in one new list, the byte strings joined,
+// or the dicts merged into a new one: a later dict's value wins, and a key keeps the place where it
+// first appeared (Joe, 2026-12-25). Clew writes it `a .. b` (infix, below every number operator and
+// above the comparisons; a chain is one call). Every argument must be of the first one's kind, so
+// (.. "n=" 5) is a TypeError, never "n=5": str-concat and str-fmt are the calls that convert. No
+// argument changes; an element or value that is a list or dict is the same one, not a copy.
+value_t builtin_join(call_args args) {
+  if (args.empty())
+    throw dsl_error("TypeError",
+                    "..: expected a string, list, byte string or dict, and more of that kind");
+  const value_t &first = args[0];
+  const auto check = [&](bool same, const value_t &v) {
+    if (!same)
+      throw dsl_error("TypeError", "..: joins strings, lists, byte strings or dicts of one kind, "
+                                   "not " +
+                                       first.type_name() + " and " + v.type_name() +
+                                       ": write (str x) or str-fmt to make text of a value");
+  };
+  if (std::holds_alternative<std::string>(first.v)) {
+    std::size_t size = 0;
+    for (const value_t &a : args) {
+      const auto *s = std::get_if<std::string>(&a.v);
+      check(s != nullptr, a);
+      size = s->size() > SIZE_MAX - size ? SIZE_MAX : size + s->size();
+    }
+    eval_alloc_check(args.context(), size, "..");
+    std::string out;
+    out.reserve(size);
+    for (const value_t &a : args)
+      out += std::get<std::string>(a.v);
+    return value_t{std::move(out)};
+  }
+  if (std::holds_alternative<list_ptr>(first.v)) {
+    std::size_t count = 0;
+    for (const value_t &a : args) {
+      check(std::holds_alternative<list_ptr>(a.v), a);
+      const std::size_t n = as_list(a, "..").size();
+      count = n > SIZE_MAX - count ? SIZE_MAX : count + n;
+    }
+    eval_alloc_check(args.context(), alloc_bytes(count, sizeof(value_t)), "..");
+    std::vector<value_t> out;
+    out.reserve(count);
+    for (const value_t &a : args) {
+      const auto &l = as_list(a, "..");
+      out.insert(out.end(), l.begin(), l.end());
+    }
+    return make_list(std::move(out));
+  }
+  if (std::holds_alternative<bytes_value>(first.v)) {
+    std::size_t size = 0;
+    for (const value_t &a : args) {
+      const auto *b = std::get_if<bytes_value>(&a.v);
+      check(b != nullptr, a);
+      size = b->data.size() > SIZE_MAX - size ? SIZE_MAX : size + b->data.size();
+    }
+    eval_alloc_check(args.context(), size, "..");
+    bytes_value out;
+    out.data.reserve(size);
+    for (const value_t &a : args) {
+      const auto &d = std::get<bytes_value>(a.v).data;
+      out.data.insert(out.data.end(), d.begin(), d.end());
+    }
+    return value_t{std::move(out)};
+  }
+  if (std::holds_alternative<dict_ptr>(first.v)) {
+    std::size_t count = 0;
+    for (const value_t &a : args) {
+      check(std::holds_alternative<dict_ptr>(a.v), a);
+      const std::size_t n = as_dict(a, "..").size();
+      count = n > SIZE_MAX - count ? SIZE_MAX : count + n;
+    }
+    eval_alloc_check(args.context(), alloc_bytes(count, sizeof(dict_type::value_type)), "..");
+    dict_type out;
+    out.reserve(count);
+    // Each key's entry in `out`, viewed in the argument it came from (they outlive the call), and
+    // the argument that set it: a dict's later duplicate of a key is not what it holds (get-attr
+    // reads the first), so only a later argument replaces a value.
+    std::unordered_map<std::string_view, std::size_t> entry;
+    std::vector<std::size_t> set_by;
+    entry.reserve(count);
+    set_by.reserve(count);
+    for (std::size_t i = 0; i < args.size(); ++i)
+      for (const auto &[k, v] : as_dict(args[i], "..")) {
+        const auto [it, fresh] = entry.try_emplace(std::string_view(k), out.size());
+        if (fresh) {
+          out.emplace_back(k, v);
+          set_by.push_back(i);
+        } else if (set_by[it->second] != i) {
+          out[it->second].second = v;
+          set_by[it->second] = i;
+        }
+      }
+    return make_dict(std::move(out));
+  }
+  throw dsl_error("TypeError", "..: joins strings, lists, byte strings or dicts, not " +
+                                   first.type_name() +
+                                   ": write (str x) or str-fmt to make text of a value");
+}
+
 // ---------------------------------------------------------------------------
 // Indexing: x[i, j] reads as (at x i j) (docs/STATE_EXEC_GRAMMAR.md, "Indexing")
 // ---------------------------------------------------------------------------
@@ -914,6 +1014,26 @@ value_t builtin_set_at(call_args args) {
   throw dsl_error("TypeError", "set-at: can't index " + c->type_name() +
                                    ": a list takes an int index, a dict a string key");
 }
+
+// (incr-at x i ... delta) and (fetch-incr-at x i ... delta): add `delta` to the number at x[i]...
+// (as at reaches it) and store the sum there, as set-at does; incr-at returns the sum,
+// fetch-incr-at the number that was there. ++x[i] and x[i]++ call them, and so do ++(nth xs i) and
+// the rest. An int plus an int stays an int (an overflow is an ArithmeticError); anything but a
+// number there is a TypeError.
+static value_t add_at(call_args args, const char *who, bool fetch) {
+  const std::span<const value_t> a = args;
+  expect_min(a, 3, who);
+  const value_t old = builtin_at(a.first(a.size() - 1));
+  const value_t sum = detail::add_number(old, a.back(), who);
+  std::vector<value_t> set(a.begin(), a.end() - 1);
+  set.push_back(sum);
+  builtin_set_at(call_args(set, args.context()));
+  return fetch ? old : sum;
+}
+
+value_t builtin_incr_at(call_args args) { return add_at(args, "incr-at", false); }
+
+value_t builtin_fetch_incr_at(call_args args) { return add_at(args, "fetch-incr-at", true); }
 
 value_t builtin_del_attr(std::span<const value_t> args) {
   expect_exact(args, 2, "del-attr");
@@ -1143,31 +1263,25 @@ namespace {
 // data job or DSL code, so lines printed from several threads, by any app, never interleave. The C
 // library's lock outlives static destruction: a thread can still print then (a daemon Python
 // thread inside Exec.run).
-struct stdout_lock {
+// eprint's lines to stderr take stderr's lock the same way.
+struct stream_lock {
 #ifdef _WIN32
-  stdout_lock() { _lock_file(stdout); }
-  ~stdout_lock() { _unlock_file(stdout); }
+  explicit stream_lock(FILE *f) : f_(f) { _lock_file(f_); }
+  ~stream_lock() { _unlock_file(f_); }
 #elif defined(__wasi__) && !defined(_REENTRANT)
   // wasip1 is single-threaded and its libc has no stdio locks: no other thread can print.
-  stdout_lock() {}
-  ~stdout_lock() {}
+  explicit stream_lock(FILE *f) : f_(f) {}
+  ~stream_lock() {}
 #else
-  stdout_lock() { flockfile(stdout); }
-  ~stdout_lock() { funlockfile(stdout); }
+  explicit stream_lock(FILE *f) : f_(f) { flockfile(f_); }
+  ~stream_lock() { funlockfile(f_); }
 #endif
-  stdout_lock(const stdout_lock &) = delete;
-  stdout_lock &operator=(const stdout_lock &) = delete;
-};
+  stream_lock(const stream_lock &) = delete;
+  stream_lock &operator=(const stream_lock &) = delete;
 
-// Whether stdout is a terminal, asked at each line that needs it: a host may redirect stdout while
-// it runs, and nothing is kept between calls.
-bool stdout_is_terminal() {
-#ifdef _WIN32
-  return _isatty(_fileno(stdout)) != 0;
-#else
-  return isatty(fileno(stdout)) != 0;
-#endif
-}
+private:
+  [[maybe_unused]] FILE *f_;
+};
 
 // Whether escape_controls would change `line`: a byte below 0x20 or DEL, or any byte of a
 // multi-byte sequence (a C1 control or a malformed one may be among them). Plain ASCII text, the
@@ -1179,8 +1293,8 @@ bool may_need_escape(std::string_view line) {
   });
 }
 
-// print's line from its arguments, handed to `sink` once it is whole. A compound argument is
-// printed by the concat data job, so a deep one is sliced a node a step.
+} // namespace
+
 value_t print_line(call_args args, print_sink sink) {
   if (std::any_of(args.begin(), args.end(), is_compound)) {
     // The line goes out once all of it is printed. A string prints quoted here, as to_string
@@ -1204,7 +1318,6 @@ value_t print_line(call_args args, print_sink sink) {
   sink(std::move(line));
   return nil_value();
 }
-} // namespace
 
 std::string escape_controls(std::string_view text) {
   constexpr char hex[] = "0123456789abcdef";
@@ -1234,12 +1347,23 @@ std::string escape_controls(std::string_view text) {
   return out;
 }
 
+// Whether stdout or stderr is a terminal is asked at each line that needs it (fd_is_terminal): a
+// host may redirect a stream while it runs, and nothing is kept between calls.
 void print_to_stdout(std::string line, bool raw) {
-  if (!raw && may_need_escape(line) && stdout_is_terminal())
+  if (!raw && may_need_escape(line) && fd_is_terminal(1))
     line = escape_controls(line);
   line += '\n';
-  stdout_lock lock;
+  stream_lock lock(stdout);
   std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+}
+
+void print_to_stderr(std::string line, bool raw) {
+  if (!raw && may_need_escape(line) && fd_is_terminal(2))
+    line = escape_controls(line);
+  line += '\n';
+  stream_lock lock(stderr);
+  std::cerr.write(line.data(), static_cast<std::streamsize>(line.size()));
+  std::cerr.flush(); // unitbuf already, unless a host changed it: a line is whole on arrival
 }
 
 native_fn make_print(print_sink sink) {
@@ -1248,6 +1372,10 @@ native_fn make_print(print_sink sink) {
 
 value_t builtin_print(call_args args) {
   return print_line(args, [](std::string line) { print_to_stdout(std::move(line)); });
+}
+
+value_t builtin_eprint(call_args args) {
+  return print_line(args, [](std::string line) { print_to_stderr(std::move(line)); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,6 +1607,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "nth", builtin_nth);
   register_fn(env, "set-nth", builtin_set_nth);
   register_fn(env, "length", builtin_length);
+  register_fn(env, "..", builtin_join);
   register_fn(env, "append", builtin_append);
   register_fn(env, "slice", builtin_slice);
   register_fn(env, "del-nth", builtin_del_nth);
@@ -1491,6 +1620,8 @@ environment_ptr builtins::make_default_environment() {
   // Indexing: x[i] is (at x i)
   register_fn(env, "at", builtin_at);
   register_fn(env, "set-at", builtin_set_at);
+  register_fn(env, "incr-at", builtin_incr_at);
+  register_fn(env, "fetch-incr-at", builtin_fetch_incr_at);
   register_fn(env, "del-attr", builtin_del_attr);
 
   // OOP
@@ -1525,6 +1656,7 @@ environment_ptr builtins::make_default_environment() {
 
   // I/O
   register_fn(env, "print", builtin_print);
+  register_fn(env, "eprint", builtin_eprint);
 
   // Logic
   register_fn(env, "not", builtin_not);

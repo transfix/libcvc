@@ -117,7 +117,7 @@ enum class UiVariant { dark, light };
 const char *ui_variant_name(UiVariant v);
 
 // The chart's categorical slots for each variant, c0..c7 when a theme gives none (as 0xRRGGBB:
-// chart_imgui.cpp's kDark and kLight).
+// what a chart's and a plot's series take, chart_draw.cpp, by the backend's Backend::ui_rgba).
 constexpr unsigned kUiSlotsDark[8] = {0x3987e5, 0xd95926, 0x199e70, 0xc98500,
                                       0xd55181, 0x008300, 0x9085e9, 0xe66767};
 constexpr unsigned kUiSlotsLight[8] = {0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100,
@@ -342,6 +342,7 @@ struct UiLook {
   UiMetrics metrics;
   UiFonts fonts;
   float scale = 1.0f;
+  bool scale_chosen = false; // a `scale` leaf gave it (Q1); else the host's own size stands
   std::array<TermColor, kUiRoleCount> ansi{}; // each role at 16 colours (section 3.8)
   UiTerminalColors terminal;
   UiColor ink, paper; // section 3.9 (paper transparent when the theme gives none)

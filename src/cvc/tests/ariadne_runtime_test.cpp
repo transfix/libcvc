@@ -368,8 +368,10 @@ struct MockBackend : Backend {
   void set_image(const std::string &name, const cvc::image &) override { rec("set_image:" + name); }
   // §10 tf_editor: a copy of what the core handed the backend (TfEditorInput's pointers do not
   // outlive the call), and a programmable edit. The default {drawn:false} makes the core compose
-  // the editor from the leaves above.
+  // the editor from the leaves above. tf_default: Backend::tf_editor's own (CV8c: the core's
+  // editor, on canvas(), which this backend draws as text) answers instead.
   TfEdit tf_ret{};
+  bool tf_default = false;
   // Per editor instance (the key the core passes, "<model path>#<id>"): an edit to return in place
   // of tf_ret, and the model each instance was last handed.
   std::map<std::string, TfEdit> tf_ret_by_key;
@@ -389,6 +391,8 @@ struct MockBackend : Backend {
     last_tf_overlays = in.overlays ? *in.overlays : cvc::tf::overlays();
     rec(std::string("tf_editor:") + l + "@" + last_tf_key);
     tf_models[last_tf_key] = last_tf_model;
+    if (tf_default)
+      return Backend::tf_editor(l, key, in);
     const auto it = tf_ret_by_key.find(last_tf_key);
     return it != tf_ret_by_key.end() ? it->second : tf_ret;
   }
@@ -3057,6 +3061,69 @@ TEST(AriadneInput, WidgetOnClickFiresWhenBackendReportsClick) {
   EXPECT_NE(cvc::state::instance(app)("widget.clicked").value(), "yes"); // never inside render()
   rt.drain();
   EXPECT_EQ(cvc::state::instance(app)("widget.clicked").value(), "yes");
+}
+
+// §10.2 a tooltip with options reaches the backend through set_tooltip_styled, its colours read
+// from their keys each frame and its picture named from its bind: key, looked up only while the
+// tooltip can show. One with no options is set_tooltip, as before.
+namespace {
+struct StyledTipBackend : MockBackend {
+  std::vector<std::pair<std::string, TooltipOptions>> styled;
+  void set_tooltip_styled(const char *t, const TooltipOptions &o) override {
+    styled.emplace_back(t ? t : "", o);
+  }
+};
+} // namespace
+
+TEST(AriadneRuntime, ATooltipsOptionsAreResolvedEachFrame) {
+  cvc::app app;
+  Runtime rt(app, "");
+  StyledTipBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tip_colour").value("1,0,0");
+  cvc::state::instance(app)("pic_key").value("avatar");
+  Widget styled = text("Styled");
+  styled.tooltip = "hello";
+  styled.tooltip_spec.look.max_width.value = 240.0f;
+  styled.tooltip_spec.look.pad_x = styled.tooltip_spec.look.pad_y = 6.0f;
+  styled.tooltip_spec.color_src = "tip_colour";
+  styled.tooltip_spec.image_src = "fallback";
+  styled.tooltip_spec.image_bind = "pic_key";
+  Widget plain = text("Plain");
+  plain.tooltip = "just words";
+  rt.set_root(group({styled, plain}));
+
+  mb.item_hovered_flag = true;
+  rt.render();
+  EXPECT_TRUE(mb.saw("tooltip:just words")) << "no options: set_tooltip, as before";
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_EQ(mb.styled[0].first, "hello");
+  const TooltipOptions &o = mb.styled[0].second;
+  EXPECT_FLOAT_EQ(o.max_width.value, 240.0f);
+  EXPECT_FLOAT_EQ(o.pad_x, 6.0f);
+  ASSERT_TRUE(o.color.set) << "read from tip_colour";
+  EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
+  EXPECT_FLOAT_EQ(o.color.rgb[1], 0.0f);
+  EXPECT_EQ(o.image, "avatar") << "bind: names the picture, over src:";
+  EXPECT_DOUBLE_EQ(o.image_scale, 1.0) << "a published image's pixels are px";
+
+  // The key changes: the next frame follows it.
+  cvc::state::instance(app)("tip_colour").value("0,0,1");
+  cvc::state::instance(app)("pic_key").value("badge");
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[2], 1.0f);
+  EXPECT_FLOAT_EQ(mb.styled[0].second.color.rgb[0], 0.0f);
+  EXPECT_EQ(mb.styled[0].second.image, "badge");
+
+  // Not hovered: the picture is not looked up (a URI would not be fetched); the text still goes,
+  // for the backend to show or not.
+  mb.item_hovered_flag = false;
+  mb.styled.clear();
+  rt.render();
+  ASSERT_EQ(mb.styled.size(), 1u);
+  EXPECT_TRUE(mb.styled[0].second.image.empty());
 }
 
 // §4.6 widget-level on_hover: the CONTINUOUS counterpart of on_click — the walk enqueues on_hover
@@ -6092,6 +6159,10 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 50
   return pred();
 }
 
+// The budget of a wait that includes a credential store's save. The save syncs its file, which a
+// busy runner's disk can hold up for many seconds. Only a wait that fails takes this long.
+constexpr int kDiskWriteBudgetMs = 60000;
+
 // Give every program's context `host` as its async host (ictx.host, td 4.9), as an isolated
 // document's context has its group's: a provider registered on `app` ahead of the providers under
 // test, so they see it. A test can then tell the context's host from the app's (S1.9).
@@ -6812,13 +6883,14 @@ LocalHttpServer::Reply txwtf(const LocalHttpServer::Request &req) {
 
 // Click a button that runs `program` and pump until the state node `done` has a value.
 bool run_program(cvc::app &app, Runtime &rt, MockBackend &mb, const std::string &program,
-                 const char *done) {
+                 const char *done, int budget_ms = 5000) {
   rt.set_root(group({button("Go", program)}));
   mb.button_click = true;
   rt.render();
   rt.drain();
   mb.button_click = false;
-  const bool ok = pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); });
+  const bool ok =
+      pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }, budget_ms);
   if (!ok) // why the program stopped (a budget, an error) is in the warnings
     for (const std::string &w : rt.take_reactive_warnings())
       std::fprintf(stderr, "run_program: %s\n", w.c_str());
@@ -7126,7 +7198,7 @@ TEST(AriadneNetHost, APersistedCredentialSurvivesARestart) {
     Runtime rt(app, "");
     MockBackend mb;
     rt.set_backend(&mb);
-    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done"));
+    ASSERT_TRUE(run_program(app, rt, mb, login_program(api), "login.done", kDiskWriteBudgetMs));
     ASSERT_EQ(sval(app, "login.captured"), "true");
     EXPECT_EQ(whole_state(app).find(kNetToken), std::string::npos);
   }
@@ -7611,7 +7683,7 @@ TEST(AriadneNetHost, AnEnvironmentTokenNeedsABindingAndIsNeverWritten) {
             reg.url("/v1/auth/device/token") +
             "\" (dict \"capture_auth\" (dict \"name\" \"other\" \"field\" \"refresh_token\")))"
             "  (state-set \"done\" 1))",
-        "done"));
+        "done", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "has"), "true");
     EXPECT_EQ(sval(app, "bearer"), "200");
     EXPECT_EQ(sval(app, "header"), "200") << "a credential as a header value";
@@ -8587,8 +8659,10 @@ TEST(AriadneRuntime, WindowsMenuJoinsTheDocumentsOwnMenuOfThatName) {
                       window_with_id("Beta", "b", true)}));
   rt2.render();
   EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "begin_menu:Windows"), 2);
-  EXPECT_FALSE(mb2.saw("separator"));
-  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "toggle:Beta"));
+  // ARIADNE_SHELL_SH20.md F1 the bar's own begins with Main view and its separator: no other.
+  EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "separator"), 1);
+  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "menu_action:Main view"));
+  EXPECT_LT(log_index(mb2, "menu_action:Main view"), log_index(mb2, "toggle:Beta"));
 }
 
 TEST(AriadneRuntime, WindowsMenuCanBePlacedOrTurnedOff) {
@@ -9972,7 +10046,8 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   for (int i = windows + 1; i < static_cast<int>(mb.log.size()) && mb.log[i] != "end_menu"; ++i)
     if (mb.log[i].rfind("toggle:", 0) == 0 || mb.log[i].rfind("menu_action:", 0) == 0)
       in.push_back(mb.log[i]);
-  const std::vector<std::string> want{"toggle:Main",
+  const std::vector<std::string> want{"menu_action:Main view", // ARIADNE_SHELL_SH20.md F1
+                                      "toggle:Main",
                                       "menu_action:Lab",
                                       "toggle:Bench",
                                       "menu_action:Lab \xE2\x80\xBA Tools",
@@ -11113,6 +11188,229 @@ TEST(AriadneTfEditor, ComposedFallbackEmitsARowPerNode) {
     EXPECT_TRUE(mb.saw(c)) << c;
   EXPECT_FALSE(mb.saw_prefix("set_image:")); // no pixels on this backend: no preview
   EXPECT_EQ(tf_val(app, "ui.tf"), src);      // drawing alone writes nothing
+}
+
+// CV8c: Backend::tf_editor's default is the core's editor on canvas(); a backend that draws no
+// canvas (canvas()'s default, its text form) gets the whole editor composed, as before, with
+// nothing of the picture's left behind: no id pushed and not popped, no menu, no tooltip.
+TEST(AriadneTfEditor, WithoutACanvasTheCoresEditorIsComposed) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  mb.tf_default = true;
+  rt.set_backend(&mb);
+  const std::string src = cvc::tf::to_string(tf_sample());
+  tf_set(app, "ui.tf", src);
+  rt.set_root(group({tf_editor("TF", "tf")}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("tf_editor:TF@ui.tf#TF"));
+  EXPECT_TRUE(mb.saw("text_line:TF"));
+  EXPECT_TRUE(mb.saw("text_value:domain=0 .. 1"));
+  EXPECT_TRUE(mb.saw("slider_double:colour 2"));
+  EXPECT_TRUE(mb.saw("slider_double:iso bone"));
+  EXPECT_TRUE(mb.saw("button:+ isocontour"));
+  EXPECT_FALSE(mb.saw_prefix("text_line:canvas ")) << "no canvas's text form printed";
+  EXPECT_EQ(mb.times("text_line:TF"), 1) << "the label once";
+  int depth = 0;
+  for (const std::string &s : mb.log) {
+    if (s.rfind("push_id:", 0) == 0)
+      ++depth;
+    else if (s == "pop_id")
+      --depth;
+    EXPECT_GE(depth, 0) << s;
+  }
+  EXPECT_EQ(depth, 0) << "every id pushed is popped";
+  EXPECT_EQ(tf_val(app, "ui.tf"), src); // drawing alone writes nothing
+  rt.render();
+  EXPECT_EQ(tf_val(app, "ui.tf"), src);
+}
+
+namespace {
+
+// CV8c: a MockBackend that draws canvases, recording each one it is handed (its label, box and
+// fields, and the prims it is given for a pointer over nothing), and the core's editor answering.
+struct PicTf : MockBackend {
+  struct Drawn {
+    std::string label;
+    float w = 0, h = 0, bleed = 0;
+    bool interactive = false, hover_keys = false, line_width = false;
+    std::vector<CanvasPrim> prims;
+  };
+  std::vector<Drawn> canvases;
+  bool terminal = false;
+  std::map<std::string, CanvasEvent> pointer; // a canvas's event by its label (its box's size set)
+  double now = 0.0;                           // ui_seconds
+  PicTf() { tf_default = true; }
+  double ui_seconds() const override { return now; }
+  Capabilities capabilities() const override {
+    Capabilities c = MockBackend::capabilities();
+    c.terminal = terminal;
+    return c;
+  }
+  CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
+    rec(std::string("canvas:") + (label ? label : ""));
+    const auto given = pointer.find(label ? label : "");
+    CanvasEvent ev = given != pointer.end() ? given->second : CanvasEvent{};
+    ev.box_w = spec.w;
+    ev.box_h = spec.h;
+    Drawn d;
+    d.label = label ? label : "";
+    d.w = spec.w;
+    d.h = spec.h;
+    d.bleed = spec.bleed;
+    d.interactive = spec.interactive;
+    d.hover_keys = spec.hover_keys;
+    d.line_width = spec.line_width;
+    std::uint64_t rev = 0;
+    if (spec.prims_for)
+      if (const std::vector<CanvasPrim> *p = spec.prims_for(ev, rev))
+        d.prims = *p;
+    canvases.push_back(std::move(d));
+    return ev;
+  }
+};
+
+// A gradient fill with a colour a vertex, not all one colour: a segment of the colour ramp.
+bool tf_has_ramp(const std::vector<CanvasPrim> &prims) {
+  for (const CanvasPrim &p : prims) {
+    const auto *f = std::get_if<CanvasFill>(&p.what);
+    if (!f || !f->gradient || f->rgba.empty() || f->rgba.size() != f->xy.size() / 2)
+      continue;
+    for (std::uint32_t c : f->rgba)
+      if (c != f->rgba.front())
+        return true;
+  }
+  return false;
+}
+
+} // namespace
+
+// CV8c: the core's editor is three canvases: the zoom strip (with the label above it), the
+// editor's canvas (its height the widget's; Delete and Backspace over it only while a node is
+// selected, which nothing is yet) and the axis line under it; the colour ramp among the canvas's
+// prims; every id pushed popped.
+TEST(AriadneTfEditor, ThePictureIsAStripACanvasAndAnAxis) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  PicTf be;
+  rt.set_backend(&be);
+  const std::string src = cvc::tf::to_string(tf_sample());
+  tf_set(app, "ui.tf", src);
+  rt.set_root(group(
+      {tf_editor("TF", "tf"), tf_with(tf_editor("Short", "tf"), "height", tf_scalar("120"))}));
+  rt.render();
+  ASSERT_EQ(be.canvases.size(), 6u);
+  const PicTf::Drawn &strip = be.canvases[0], &main = be.canvases[1], &axis = be.canvases[2];
+  EXPECT_EQ(strip.label, "TF");
+  EXPECT_FLOAT_EQ(strip.w, 320.f);
+  EXPECT_FLOAT_EQ(strip.h, 20.f);
+  EXPECT_TRUE(strip.interactive && strip.line_width);
+  EXPECT_FALSE(strip.hover_keys);
+  EXPECT_EQ(main.label, "");
+  EXPECT_FLOAT_EQ(main.w, 320.f);
+  EXPECT_FLOAT_EQ(main.h, 160.f);
+  EXPECT_TRUE(main.interactive && main.line_width);
+  EXPECT_FALSE(main.hover_keys) << "Delete and Backspace only while a node is selected";
+  EXPECT_FLOAT_EQ(main.bleed, 6.f) << "the handles reach past the canvas's edge";
+  EXPECT_TRUE(tf_has_ramp(main.prims)) << "the colour ramp, a colour a vertex";
+  EXPECT_FALSE(axis.interactive);
+  EXPECT_FLOAT_EQ(be.canvases[4].h, 120.f) << "height: sets the second editor's canvas";
+  EXPECT_FALSE(be.saw("text_line:TF")) << "the label is the strip canvas's, not a line of its own";
+  EXPECT_FALSE(be.saw("slider_double:colour 2")) << "no rows under a picture outside a terminal";
+  int depth = 0;
+  for (const std::string &s : be.log) {
+    if (s.rfind("push_id:", 0) == 0)
+      ++depth;
+    else if (s == "pop_id")
+      --depth;
+  }
+  EXPECT_EQ(depth, 0);
+  EXPECT_EQ(tf_val(app, "ui.tf"), src);
+}
+
+// CV8c: on a terminal the picture is laid on whole cells (no bleed past the canvas) and the core
+// composes the editor's rows of sliders, pickers and buttons under it, without the label again or
+// the old preview, so the keyboard reaches every node.
+TEST(AriadneTfEditor, OnATerminalTheRowsFollowThePicture) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  PicTf be;
+  be.terminal = true;
+  be.caps_bitmap = true;
+  rt.set_backend(&be);
+  tf_set(app, "ui.tf", cvc::tf::to_string(tf_sample()));
+  rt.set_root(group({tf_editor("TF", "tf")}));
+  rt.render();
+  ASSERT_GE(be.canvases.size(), 3u);
+  EXPECT_FLOAT_EQ(be.canvases[1].bleed, 0.f);
+  EXPECT_TRUE(be.saw("canvas:TF"));
+  EXPECT_FALSE(be.saw("text_line:TF"));
+  EXPECT_TRUE(be.saw("text_value:domain=0 .. 1"));
+  EXPECT_TRUE(be.saw("slider_double:colour 2"));
+  EXPECT_TRUE(be.saw("slider_double:iso bone"));
+  EXPECT_TRUE(be.saw("button:+ isocontour"));
+  EXPECT_FALSE(be.saw_prefix("set_image:")) << "the picture replaces the preview";
+  // The rows come after the picture's canvases.
+  const auto at = [&](const std::string &s) {
+    return std::find(be.log.begin(), be.log.end(), s) - be.log.begin();
+  };
+  EXPECT_LT(at("canvas:TF"), at("slider_double:colour 2"));
+}
+
+// CV8c: the zoom strip's bar under the pointer gets its tip once the pointer has rested there,
+// given right after the strip, while the strip is the backend's last item (a terminal shows a tip
+// only over its last item), and not again after the canvas.
+TEST(AriadneTfEditor, TheStripsBarTipFollowsTheStrip) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  PicTf be;
+  rt.set_backend(&be);
+  tf_set(app, "ui.tf", cvc::tf::to_string(tf_sample()));
+  rt.set_root(group({tf_editor("TF", "tf")}));
+  CanvasEvent over;
+  over.hovered = true;
+  over.x = 1.f; // the lower bar, at the strip's left edge
+  over.y = 10.f;
+  be.pointer["TF"] = over;
+  rt.render(); // the pointer arrives on the bar
+  EXPECT_FALSE(be.saw_prefix("tooltip:")) << "not before it has rested there";
+  be.log.clear();
+  be.now = 1.0;
+  rt.render();
+  const auto at = [&](const std::string &s) {
+    return std::find(be.log.begin(), be.log.end(), s) - be.log.begin();
+  };
+  const auto tip = std::find_if(be.log.begin(), be.log.end(),
+                                [](const std::string &s) { return s.rfind("tooltip:", 0) == 0; });
+  ASSERT_NE(tip, be.log.end()) << "the bar's tip";
+  EXPECT_NE(tip->find("Zoom from 0"), std::string::npos) << *tip;
+  EXPECT_LT(at("canvas:TF"), tip - be.log.begin());
+  EXPECT_LT(tip - be.log.begin(), at("canvas:")) << "before the editor's canvas";
+  EXPECT_EQ(std::count_if(be.log.begin(), be.log.end(),
+                          [](const std::string &s) { return s.rfind("tooltip:", 0) == 0; }),
+            1);
+}
+
+// CV8c: two editors on one key in one group keep the slot they were first drawn with, so hiding
+// the first changes nothing of the second's ids (its canvases, menus and drag stay its own).
+TEST(AriadneTfEditor, AnEditorsSlotOutlivesTheOthers) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  PicTf be;
+  rt.set_backend(&be);
+  tf_set(app, "ui.tf", cvc::tf::to_string(tf_sample()));
+  cvc::state::instance(app)("ui.show").value(std::string("1"));
+  Widget first = tf_editor("TF", "tf");
+  first.visible_when = "(= (state-get \"show\") \"1\")";
+  rt.set_root(group({first, tf_editor("TF", "tf")}));
+  rt.render();
+  EXPECT_EQ(std::count(be.log.begin(), be.log.end(), "push_id:#1"), 1) << "the second's slot";
+  cvc::state::instance(app)("ui.show").value(std::string("0"));
+  be.log.clear();
+  rt.render();
+  EXPECT_EQ(std::count(be.log.begin(), be.log.end(), "canvas:TF"), 1) << "the first is hidden";
+  EXPECT_EQ(std::count(be.log.begin(), be.log.end(), "push_id:#1"), 1)
+      << "the second keeps its slot";
 }
 
 TEST(AriadneTfEditor, ComposedSlidersAndButtonsEditTheModel) {
@@ -13546,7 +13844,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs));
   }
   {
     // The next run: no browser is opened; the kept session is refreshed and its claims shown.
@@ -13561,7 +13859,8 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_in")) << sval(app, "oidc.id.error_description");
+    ASSERT_TRUE(wait_phase(app, rt, "signed_in", kDiskWriteBudgetMs))
+        << sval(app, "oidc.id.error_description");
     EXPECT_EQ(sval(app, "oidc.id.flow"), "stored");
     EXPECT_EQ(sval(app, "oidc.id.claims.name"), "Ada Lovelace");
     EXPECT_EQ(me_status(app, rt, mb, op, "r.me"), "200");
@@ -13578,7 +13877,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
     MockBackend mb;
     rt.set_backend(&mb);
     ASSERT_TRUE(run_program(app, rt, mb, oidc_sign_in(op, " \"interactive\" #f"), "r.started"));
-    ASSERT_TRUE(wait_phase(app, rt, "signed_out"));
+    ASSERT_TRUE(wait_phase(app, rt, "signed_out", kDiskWriteBudgetMs));
     EXPECT_EQ(sval(app, "oidc.id.error"), "session_expired");
     run_program(app, rt, mb, "(state-set \"r.has\" (net-auth-has? \"id\"))", "r.has");
     EXPECT_EQ(sval(app, "r.has"), "false");
@@ -19024,8 +19323,10 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   Runtime &rt = shell.rt();
   ASSERT_TRUE(shell.opened());
   std::string sbx = "pending", loc = "pending", doc = "pending";
-  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
-                              "\"no\")) (spawn-isolated \"(+ 1 2)\"))";
+  const std::string program =
+      "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" \"no\"))"
+      " (state-set \"has_opts\" (if (has? \"spawn-isolated-opts\") \"yes\" \"no\"))"
+      " (spawn-isolated \"(+ 1 2)\"))";
   ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
   ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
   rt.run_program(program, [&](const std::string &h) { doc = h; });
@@ -19034,18 +19335,22 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
   EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has_opts"), "no"); // IO-2's spawn-isolated-opts too
+  EXPECT_EQ(peek(app, "docs.pa5.includes.loc.has_opts"), "yes");
   EXPECT_EQ(loc.find("PermissionError"), std::string::npos) << loc;
   EXPECT_EQ(doc.find("PermissionError"), std::string::npos) << doc;
   // A sandboxed entry's init: (the init lane's own has?).
   const fs::path init_doc =
       write_doc(shell.dir, "init.ari", R"(meta: { name: Init, min_libcvc: "0.0.0" }
-init: (state-set "init_has" (if (has? "spawn-isolated") "yes" "no"))
+init: (begin (state-set "init_has_opts" (if (has? "spawn-isolated-opts") "yes" "no"))
+             (state-set "init_has" (if (has? "spawn-isolated") "yes" "no")))
 root:
   - text: init
 )");
   cvc::state::instance(app)("docs.pa5.apps.sbi.uri").value(init_doc.generic_string());
   ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.pa5.includes.sbi.init_has").empty(); }));
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has_opts"), "no");
 }
 
 // PA-6 (S3d.1): a stream an action opened in an action group posts there; when the document turns
@@ -21638,4 +21943,166 @@ TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
   EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
+}
+
+// ===========================================================================
+// IO-1b (docs/roadmap/ARIADNE_STDIO.md 5.5.1): a document's tee: copies what a channel takes into
+// other channels; a `wait` copy paces its sender, and the action lane's cap bounds the wait.
+// ===========================================================================
+
+namespace {
+
+const char *kTeeDoc = "meta: {min_libcvc: 3.4.0}\n"
+                      "channels:\n"
+                      "  - {channel: out, tee: [log, /bus]}\n"
+                      "  - {channel: log, capacity: 8, full: drop}\n"
+                      "  - {channel: bus, global: true}\n"
+                      "  - {channel: paced, tee: [slow]}\n"
+                      "  - {channel: slow, capacity: 1, full: wait}\n"
+                      "root:\n  - text: tee\n";
+
+} // namespace
+
+TEST(AriadneChannelTee, ADocumentsTeeCopiesEachSendOnTheChannel) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.tee");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (state-set "sent" (why (msg-send "out" "hello")))
+    (state-set "counts" (json-encode (list (msg-pending "out") (msg-pending "log")
+                                           (get-attr (msg-stats "out") "copies"))))
+    (state-set "same" (if (= (get-attr (msg-recv "log") "payload")
+                             (get-attr (msg-recv "out") "payload"))
+                          "same" "differs"))
+    (state-set "bus" (get-attr (msg-recv "/bus") "payload"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.sent"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.counts"), "[1,1,2]");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.same"), "same");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.bus"), "hello") << "the global copy";
+}
+
+TEST(AriadneChannelTee, AnActionParkedOnAFullWaitCopyGoesOnOnceTheCopyIsRead) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_wait.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  AppRuntime art(app, "ui.docs.teewait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "paced" "1")
+    (state-set "second" (why (msg-send "paced" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room on its copy: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((state-set "got" (get-attr (msg-recv "slow") "payload")))"), "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!sender_ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.got"), "1");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.second"), "ok");
+}
+
+TEST(AriadneChannelTee, TheActionLanesTimeCapBoundsASenderAWaitCopyHolds) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_cap.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.teecap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  // IO-1's D3: the wait ends the action as its time cap ends one, which a try can't catch.
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "paced" "1")
+    (try (msg-send "paced" "2") (catch (TimeoutError e) "caught"))
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.teecap.after"), "sent");
+}
+
+// A host's post to a teed channel that the document's programs only receive on is copied too: the
+// document's policies, copies included, are declared when it loads (IO-1's declare_flows). A host
+// can't wait, so a full `wait` copy drops its copy and counts it (default 2).
+TEST(AriadneChannelTee, AHostPostToATeedChannelOnlyReceivedOnIsCopied) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_fed.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "channels:\n"
+                        "  - {channel: in, tee: [in_log, in_slow]}\n"
+                        "  - {channel: in_log}\n"
+                        "  - {channel: in_slow, capacity: 1, full: wait}\n"
+                        "root:\n  - text: fed\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teefed");
+  art.load(doc.string());
+  namespace se = cvc::state_exec;
+  for (int i = 1; i <= 3; ++i)
+    app.exec_scheduler().post_message("ui.docs.teefed.channels.in", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((state-set "counts"
+    (json-encode (list (msg-pending "in") (msg-pending "in_log") (msg-pending "in_slow")
+                       (get-attr (msg-stats "in_slow") "dropped")
+                       (msg-recv "in_log")))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teefed.counts"), R"([3,3,1,2,"1"])");
+}
+
+// The runtime checks each copy as a program's send is checked, whatever the lint mode: with
+// lint.channels: off, a copy into a channel the document did not declare, or into a global it did
+// not declare global, is left out with a warning, and the rest of the tee stands.
+TEST(AriadneChannelTee, ACopyTargetTheDocumentDidNotDeclareIsLeftOutWhateverTheLint) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_lint.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "lint: {channels: off}\n"
+                        "channels:\n"
+                        "  - {channel: out, tee: [log, stray, /shell]}\n"
+                        "  - log\n"
+                        "root:\n  - text: tee\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teelint");
+  const std::vector<std::string> warnings = art.load(doc.string());
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string &w) {
+      return w.find(needle) != std::string::npos && w.find("tee") != std::string::npos;
+    });
+  };
+  EXPECT_TRUE(warned("stray")) << "an undeclared copy target was not named";
+  EXPECT_TRUE(warned("/shell")) << "an undeclared global copy target was not named";
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "out" "x")
+    (state-set "counts" (json-encode (list (msg-pending "log") (msg-pending "stray")
+                                           (msg-pending "/shell")
+                                           (get-attr (msg-stats "out") "copies"))))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teelint.counts"), "[1,0,0,1]");
 }

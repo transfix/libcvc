@@ -48,9 +48,9 @@ stackless_evaluator::stackless_evaluator(environment_ptr global_env)
 namespace {
 // The special forms' names (read-only data).
 constexpr std::string_view kSpecialFormNames[] = {
-    "if",    "begin", "while", "for",      "set",  "quote", "lambda", "return",   "yield",
-    "break", "let",   "defun", "defmacro", "eval", "root",  "super",  "defclass", "try",
-    "raise", "and",   "or",    "<-",       "<<-",  "ref",   "&&",     "||"};
+    "if",  "begin", "while",    "for",  "set",  "quote", "lambda",   "return", "yield",  "break",
+    "let", "defun", "defmacro", "eval", "root", "super", "defclass", "try",    "raise",  "and",
+    "or",  "<-",    "<<-",      "ref",  "&&",   "||",    "++",       "--",     "post++", "post--"};
 } // namespace
 
 std::set<std::string> stackless_evaluator::all_special_forms() {
@@ -263,7 +263,8 @@ const value_t *callee_of(const eval_frame &frame, const std::string &name) {
 // A form call's native_site (S2a.7): the callee's name, as a string that outlives the step.
 const char *form_call_site(const std::string &callee) {
   for (const char *c :
-       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt})
+       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt,
+        detail::kStateIncr, detail::kStateFetchIncr, detail::kIncrAt, detail::kFetchIncrAt})
     if (callee == c)
       return c;
   return "native";
@@ -873,11 +874,17 @@ struct step_depth_guard {
 
 // An await_call frame keeps
 //   extra_strs  = {the channel its process waits on, the function's name, "retry" or "",
-//                  the retried call's slot or ""},
+//                  the retried call's slot or "", and the field it projects when it has one},
 //   extra_vals  = {the handle of what it waits for (nil: a channel)},
 //   extra_lists = {the call's arguments},
 // and index 0 while it waits, 1 once delivered to (results = {what was}), 2 once timed out.
-enum await_slot_index : std::size_t { await_channel, await_function, await_retry, await_item };
+enum await_slot_index : std::size_t {
+  await_channel,
+  await_function,
+  await_retry,
+  await_item,
+  await_project
+};
 
 void begin_await(eval_frame &frame, detail::await_request r) {
   frame.phase = eval_phase::await_call;
@@ -888,6 +895,8 @@ void begin_await(eval_frame &frame, detail::await_request r) {
   frame.extra_strs = {std::move(r.channel), std::move(r.function),
                       r.retry ? std::string("retry") : std::string(),
                       r.slot ? std::to_string(*r.slot) : std::string()};
+  if (!r.project.empty()) // IO-2 (read-line): only a call that projects pays for the slot
+    frame.extra_strs.push_back(std::move(r.project));
   frame.extra_env = nullptr;
   if (r.ready) {
     frame.results.assign(1, std::move(*r.ready));
@@ -1621,6 +1630,24 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     begin_form_call(state, frame, detail::kStateRef, args, nullptr);
     return;
   }
+  case detail::special_form::incr:        // ++x, assign_forms.h (plan_step)
+  case detail::special_form::decr:        // --x
+  case detail::special_form::post_incr:   // x++
+  case detail::special_form::post_decr: { // x--
+    const bool up = form == detail::special_form::incr || form == detail::special_form::post_incr;
+    const bool post =
+        form == detail::special_form::post_incr || form == detail::special_form::post_decr;
+    const int64_t delta = up ? 1 : -1;
+    const char *spelled = detail::step_form_name(delta, post);
+    const detail::assign_plan plan = detail::plan_step(args, spelled, post);
+    if (plan.name) { // changed where it is bound, in this step
+      pop_frame(state, detail::step_name(*env, plan.name->name, delta, post, &ctx(), spelled));
+      return;
+    }
+    const value_t by(delta); // copied into the frame
+    begin_form_call(state, frame, plan.callee, plan.operands, &by);
+    return;
+  }
   case detail::special_form::quote: {
     if (args.size() != 1)
       throw dsl_error("TypeError", "quote: expected 1 arg");
@@ -1948,6 +1975,12 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
       }
     } else if (*name == detail::kStatePut)
       join_path_args(evaled, evaled.size() - 1, "<-");
+    else if (*name == detail::kStateIncr || *name == detail::kStateFetchIncr)
+      join_path_args(
+          evaled, evaled.size() - 1,
+          detail::step_form_name(
+              sf == detail::special_form::incr || sf == detail::special_form::post_incr ? 1 : -1,
+              *name == detail::kStateFetchIncr));
   }
 
   const value_t *func_val = callee_of(frame, *name);
@@ -2814,6 +2847,18 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
     return;
   }
   value_t value = awaited ? awaited->outcome() : std::move(frame.results[0]);
+  if (frame.extra_strs.size() > await_project && !frame.extra_strs[await_project].empty())
+    if (const auto *d = std::get_if<dict_ptr>(&value.v)) {
+      // IO-2 (await_request::project): the field of what was delivered, nil when it has none.
+      value_t field;
+      if (*d)
+        for (const auto &[k, v] : **d)
+          if (k == frame.extra_strs[await_project]) {
+            field = v;
+            break;
+          }
+      value = std::move(field);
+    }
   pop_frame(state, std::move(value));
 }
 
