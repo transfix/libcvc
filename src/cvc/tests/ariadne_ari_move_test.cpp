@@ -32,6 +32,7 @@
 #include <cvc/ariadne/ari_move.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
@@ -570,6 +571,32 @@ TEST_F(AriMove, AMoveIsOffByDefault) {
   ASSERT_TRUE(pump_until({&a}, [&] { return posted(a.app, "was not moved") != ""; }));
   EXPECT_TRUE(contains(posted(a.app, "was not moved"), "this ari moves nothing"));
   EXPECT_EQ(a.status(), "open");
+}
+
+// The move host does not keep its relay session: the host that joined it holds it, and the session
+// leaves when that host lets it go, while its runtime is still there. ari's main declares its relay
+// after its runtime; kept by the move host on the app, the session went with ~app instead, after
+// the runtime, and its leave() wrote into freed memory: glibc aborted both ari of a move through
+// the relay as they exited.
+TEST_F(AriMove, TheMoveHostDoesNotKeepItsRelaySession) {
+  Ari a(dir);
+  auto relay = std::make_shared<ca::conference::relay_session>(a.app);
+  const std::weak_ptr<ca::conference::relay_session> held = relay;
+  ca::MoveHost::Options o;
+  o.accept = "relay:target";
+  o.to = "relay:target";
+  o.creds.insecure = true;
+  std::string error;
+  std::shared_ptr<ca::MoveHost> h = ca::MoveHost::make(a.app, std::move(o), relay, error);
+  ASSERT_TRUE(h) << error;
+  ca::install_move_host(a.app, std::move(h));
+  relay.reset();
+  EXPECT_TRUE(held.expired()) << "the move host kept the relay session alive";
+  // With its session gone it says so, not that it never joined one.
+  ASSERT_TRUE(ca::move_host(a.app));
+  std::string why;
+  EXPECT_EQ(ca::move_host(a.app)->dial("relay:target", why), nullptr);
+  EXPECT_EQ(why, "its relay has gone");
 }
 
 // --- ari_move.h on its own -------------------------------------------------------------------

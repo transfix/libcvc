@@ -1056,7 +1056,12 @@ struct MoveHost::Impl {
   Options o;
   MoveAddress accept;
   bool accepting = false;
-  std::shared_ptr<conference::relay_session> relay;
+  // Its relay's session, not owned: the host that joined it (ari's main) holds it and lets go of
+  // it before its runtime goes, and the session leaves then. Held here, it lived on into ~app,
+  // after the runtime, and its leave() wrote into what was freed (glibc aborted both ari of a
+  // move through the relay as they exited).
+  std::weak_ptr<conference::relay_session> relay;
+  bool had_relay = false; // given one: a session that went is not one it never joined
 #if defined(CVC_ARI_MOVE_TCP)
   std::unique_ptr<TcpListener> listener;
 #endif
@@ -1064,11 +1069,11 @@ struct MoveHost::Impl {
   std::vector<std::unique_ptr<MoveChannel>> incoming;
   std::string published; // the participant path its name went under
 
-  std::shared_ptr<room_stream_client> streams() const {
-    return relay && relay->joined() ? room_stream_client::for_app(*app) : nullptr;
+  std::shared_ptr<room_stream_client> streams(const conference::relay_session &r) const {
+    return r.joined() ? room_stream_client::for_app(*app) : nullptr;
   }
-  std::string participants() const {
-    const std::string p = conference::room_participant_path(relay->room(), "x");
+  static std::string participants(const std::string &room) {
+    const std::string p = conference::room_participant_path(room, "x");
     return p.substr(0, p.size() - 2);
   }
 };
@@ -1080,7 +1085,8 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
   h->m_ = std::make_shared<Impl>();
   Impl &m = *h->m_;
   m.app = &app;
-  m.relay = std::move(relay);
+  m.relay = relay;
+  m.had_relay = relay != nullptr;
   if (o.name.empty())
     o.name = default_name();
   if (const char *t = std::getenv("CVC_ARI_MOVE_TEST"); t && *t)
@@ -1098,7 +1104,7 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
       return nullptr;
     }
     if (m.accept.kind == MoveAddress::Kind::relay) {
-      if (!m.relay) {
+      if (!relay) {
         error = "--accept-moves " + m.o.accept + " needs a relay (--relay)";
         return nullptr;
       }
@@ -1123,7 +1129,7 @@ std::shared_ptr<MoveHost> MoveHost::make(cvc::app &app, Options o,
       error = "--move-to: " + why;
       return nullptr;
     }
-    if (to.kind == MoveAddress::Kind::relay && !m.relay) {
+    if (to.kind == MoveAddress::Kind::relay && !relay) {
       error = "--move-to " + m.o.to + " needs a relay (--relay)";
       return nullptr;
     }
@@ -1164,9 +1170,12 @@ std::unique_ptr<MoveChannel> MoveHost::dial(const std::string &to, std::string &
     return nullptr;
 #endif
   }
-  const std::shared_ptr<room_stream_client> client = m.relay ? m.streams() : nullptr;
+  const std::shared_ptr<conference::relay_session> relay = m.relay.lock();
+  const std::shared_ptr<room_stream_client> client = relay ? m.streams(*relay) : nullptr;
   if (!client) {
-    why = m.relay ? "its relay is not joined (" + m.relay->status() + ")" : "it joined no relay";
+    why = relay         ? "its relay is not joined (" + relay->status() + ")"
+          : m.had_relay ? std::string("its relay has gone")
+                        : std::string("it joined no relay");
     return nullptr;
   }
   // The target's pid: the participant whose ari.moves is the name and who is in the room now. One
@@ -1176,11 +1185,11 @@ std::unique_ptr<MoveChannel> MoveHost::dial(const std::string &to, std::string &
   std::vector<std::string> here, gone;
   try {
     cvc::state &tree = cvc::state::instance(*m.app);
-    if (cvc::state *all = tree.findDescendant(m.participants()))
+    if (cvc::state *all = tree.findDescendant(Impl::participants(relay->room())))
       for (const std::string &p : all->childNames()) {
         cvc::state *n = all->findDescendant(p + cvc::state::SEPARATOR + "ari" +
                                             cvc::state::SEPARATOR + "moves");
-        if (!n || n->value() != a.name || p == m.relay->pid())
+        if (!n || n->value() != a.name || p == relay->pid())
           continue;
         cvc::state *j = all->findDescendant(p + cvc::state::SEPARATOR + "presence" +
                                             cvc::state::SEPARATOR + "joined");
@@ -1189,12 +1198,12 @@ std::unique_ptr<MoveChannel> MoveHost::dial(const std::string &to, std::string &
   } catch (const std::exception &) {
   }
   if (here.size() > 1) {
-    why = "more than one ari in room " + m.relay->room() + " accepts moves as '" + a.name +
+    why = "more than one ari in room " + relay->room() + " accepts moves as '" + a.name +
           "' (pids " + here[0] + ", " + here[1] + (here.size() > 2 ? ", ..." : "") + ")";
     return nullptr;
   }
   if (here.empty()) {
-    why = "no ari in room " + m.relay->room() + " accepts moves as '" + a.name + "'" +
+    why = "no ari in room " + relay->room() + " accepts moves as '" + a.name + "'" +
           (gone.empty() ? std::string() : " now (pid " + gone[0] + " did, and has left)");
     return nullptr;
   }
@@ -1228,7 +1237,8 @@ std::vector<std::unique_ptr<MoveChannel>> MoveHost::take_incoming() {
 
 void MoveHost::pump() {
   Impl &m = *m_;
-  const std::shared_ptr<room_stream_client> client = m.relay ? m.streams() : nullptr;
+  const std::shared_ptr<conference::relay_session> relay = m.relay.lock();
+  const std::shared_ptr<room_stream_client> client = relay ? m.streams(*relay) : nullptr;
   if (!client)
     return;
   client->reserve_tag(kAriMoveTag);
@@ -1236,18 +1246,18 @@ void MoveHost::pump() {
   // A relay lets the room's present participants stream to each other (arisrv's roster): this ari
   // is one while it moves through the relay, as a document's (room-join) makes it.
   try {
-    const std::string joined = conference::room_participant_path(m.relay->room(), m.relay->pid()) +
+    const std::string joined = conference::room_participant_path(relay->room(), relay->pid()) +
                                cvc::state::SEPARATOR + "presence" + cvc::state::SEPARATOR +
                                "joined";
     if (cvc::state *p = cvc::state::instance(*m.app).findDescendant(joined);
         !p || p->value() != "1")
-      conference::room_join(*m.app, m.relay->room(), m.relay->pid());
+      conference::room_join(*m.app, relay->room(), relay->pid());
   } catch (const std::exception &) {
   }
   const bool by_relay = m.accepting && m.accept.kind == MoveAddress::Kind::relay;
   // The name it accepts moves as, in its participant subtree (the relay sends it on).
   if (by_relay) {
-    const std::string at = conference::room_participant_path(m.relay->room(), m.relay->pid()) +
+    const std::string at = conference::room_participant_path(relay->room(), relay->pid()) +
                            cvc::state::SEPARATOR + kAriMoveNameKey;
     try {
       cvc::state &n = cvc::state::instance(*m.app)(at);

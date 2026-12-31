@@ -219,6 +219,8 @@ public:
   };
   // "" or why not: a bad address, a port taken, a relay: address with no relay joined, a target
   // with neither token nor trusted keys. `relay` is the session relay: addresses go through.
+  // The host does not keep it: the caller holds it, and must let it go before the runtime it
+  // was attached to goes (a session that outlived it would leave into freed memory).
   static std::shared_ptr<MoveHost> make(cvc::app &app, Options o,
                                         std::shared_ptr<conference::relay_session> relay,
                                         std::string &error);
