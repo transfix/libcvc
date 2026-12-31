@@ -2966,8 +2966,35 @@ float ImGuiBackend::hover_delay(bool brief) const {
 // pixels at its scale.
 void ImGuiBackend::set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) {
 #ifdef CVC_ENABLE_IMGUI
-  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    show_styled_tooltip(text, o);
+#else
+  (void)text;
+  (void)o;
+#endif
+}
+
+// §8.4 the main window's canvas's. The core gives one while the last pointer event it was posted
+// was over the canvas and over no window, which can be stale: the pointer has left the OS window
+// (or a finger lifted), or a menu, a window or a modal opened under a resting pointer, or the
+// host marked the move with the frame before's WantCaptureMouse. So it shows only while ImGui,
+// this frame, has a pointer and does not want it.
+void ImGuiBackend::set_main_window_tooltip(const char *text, const ariadne::TooltipOptions *o) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::IsMousePosValid() || ImGui::GetIO().WantCaptureMouse)
     return;
+  if (o)
+    show_styled_tooltip(text, *o);
+  else if (text && *text)
+    fit_tip::show(text);
+#else
+  (void)text;
+  (void)o;
+#endif
+}
+
+void ImGuiBackend::show_styled_tooltip(const char *text, const ariadne::TooltipOptions &o) {
+#ifdef CVC_ENABLE_IMGUI
   const ImVec2 screen = ImGui::GetMainViewport()->Size;
   const auto extent = [](const ariadne::TooltipExtent &e, float across) {
     if (!e.set())

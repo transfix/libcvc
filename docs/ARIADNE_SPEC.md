@@ -1392,9 +1392,10 @@ none of its handlers. The block's literal `canvas:` gives the leaves' defaults (
 `pick:`, `pointer:`, `on:`, `tooltip:` and pointer handlers (`on_click:`, `on_hover:`,
 `on_hover_end:`, `on_drag_start:`, `on_drag:`, `on_drag_end:`). They run in the document's scope
 with a canvas's `event`, for the pointer over no window: a press a window takes never reaches them,
-and the document's `on_pointer:` still gets what they get. The main view's context menu, opened over
-the canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`.
-Its pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
+and the document's `on_pointer:` still gets what they get. Its `tooltip:`, which may be a map
+(§10.2), shows at the pointer while it rests there. The main view's context menu, opened over the
+canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`. Its
+pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
 
 A mounted application's own `main_window:` is read when it says `show: canvas`: it is what the main
 view shows while that application is in front (`front:`), in place of its scene where it has one.

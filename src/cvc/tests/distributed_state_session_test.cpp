@@ -19,6 +19,7 @@
 #include <cvc/state/state_compression_registry.h>
 #include <cvc/state/state_data_hydrator.h>
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -742,6 +743,28 @@ TEST(DistributedStateSession, PumpThreadRuns) {
   session->stop();
 }
 
+// Dropping the last reference stops a session whose pump thread runs: the thread holds no
+// reference of its own, so the destructor comes and its stop() detaches the shard from the app.
+// (When the thread held a shared_ptr, the session kept running and its shard stayed the app's
+// default.)
+TEST(DistributedStateSession, DestructorStopsThePumpThread) {
+  app a;
+  distributed_state_config cfg;
+  cfg.cluster_id = "c";
+  cfg.node_id = "n";
+  cfg.pump_interval_ms = 1;
+
+  {
+    auto session = distributed_state_session::join(a, cfg);
+    EXPECT_EQ(state_cluster_shard::default_for(a), &session->shard());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (session->pump_cycles() == 0 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_GT(session->pump_cycles(), 0u);
+  }
+  EXPECT_EQ(state_cluster_shard::default_for(a), nullptr);
+}
+
 // ---- sync_path ----
 
 TEST(DistributedStateSession, SyncPath) {
@@ -841,6 +864,29 @@ TEST(DistributedStateSession, AdminAttached) {
   auto &admin = session->admin();
   (void)admin;
   session->stop();
+}
+
+// ---- a node that dials ----
+
+// The ipc and gRPC transports dial only once they listen, so a node with seeds and no listen
+// address would join connected to nothing: join refuses it. (Before, the gRPC one joined with no
+// peer, and the ipc one with a connection whose reader had ended, which killed the process at
+// exit.)
+TEST(DistributedStateSession, SeedsNeedAListenAddress) {
+  for (auto kind : {transport_kind::ipc, transport_kind::grpc}) {
+    app a;
+    distributed_state_config cfg;
+    cfg.cluster_id = "c";
+    cfg.node_id = "n";
+    cfg.transport = kind;
+    cfg.seeds = {"peer"};
+    try {
+      distributed_state_session::join(a, cfg);
+      ADD_FAILURE() << "joined without a listen address";
+    } catch (const std::runtime_error &e) {
+      EXPECT_NE(std::string(e.what()).find("listen_address"), std::string::npos) << e.what();
+    }
+  }
 }
 
 // ---- IPC transport selection ----

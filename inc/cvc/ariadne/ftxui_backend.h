@@ -178,6 +178,8 @@ public:
   void begin_trailer() override; // CV8c: the item before them stays the last item
   void end_trailer() override;
   void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, on the tooltip line as any other.
+  void set_main_window_tooltip(const char *text, const TooltipOptions *o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
