@@ -714,7 +714,10 @@ set(SOURCE_FILES
   ph/compose.cpp
   ph/mechanical.cpp
   ph/microgrid.cpp
+  ph/microgrid_lab.cpp
   ph/query.cpp
+  ph/query_io.cpp
+  ph/query_bounds.cpp
   ph/train.cpp
   ph/se2_data.cpp
   ph/se2_model.cpp

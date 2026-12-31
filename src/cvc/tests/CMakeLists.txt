@@ -356,6 +356,9 @@ add_executable(ph_compose_test ph_compose_test.cpp)
 add_executable(ph_compose_parity_test ph_compose_parity_test.cpp)
 add_executable(ph_microgrid_test ph_microgrid_test.cpp)
 add_executable(ph_query_test ph_query_test.cpp)
+add_executable(ph_query_io_test ph_query_io_test.cpp)
+add_executable(ph_bounds_test ph_bounds_test.cpp)
+add_executable(ph_lab_test ph_lab_test.cpp)
 add_executable(ph_train_test ph_train_test.cpp)
 # TheTapesDerivativesMatchFiniteDifferences holds the tape's value, rounded once per operation, to
 # the same expression over double here (EXPECT_DOUBLE_EQ, 4 ulps). Under clang's default contraction
@@ -776,6 +779,9 @@ set(TEST_TARGETS
   ph_compose_parity_test
   ph_microgrid_test
   ph_query_test
+  ph_query_io_test
+  ph_bounds_test
+  ph_lab_test
   ph_train_test
   ph_mech_test
   ph_convoy_test
@@ -3332,6 +3338,27 @@ target_link_libraries(ph_query_test
     GTest::gtest_main
 )
 
+target_link_libraries(ph_query_io_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ph_bounds_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ph_lab_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(ph_train_test
   PRIVATE
     cvc
@@ -3910,6 +3937,9 @@ target_compile_features(ph_compose_test PRIVATE cxx_std_17)
 target_compile_features(ph_compose_parity_test PRIVATE cxx_std_17)
 target_compile_features(ph_microgrid_test PRIVATE cxx_std_17)
 target_compile_features(ph_query_test PRIVATE cxx_std_17)
+target_compile_features(ph_query_io_test PRIVATE cxx_std_17)
+target_compile_features(ph_bounds_test PRIVATE cxx_std_17)
+target_compile_features(ph_lab_test PRIVATE cxx_std_17)
 target_compile_features(ph_train_test PRIVATE cxx_std_17)
 target_compile_features(ph_mech_test PRIVATE cxx_std_17)
 target_compile_features(ph_convoy_test PRIVATE cxx_std_17)
@@ -4705,6 +4735,10 @@ cvc_discover_tests(ph_microgrid_test)
 # The candidate query and the history fit roll out RK4 references (about 4.5 s and 3 s in Release):
 # the same budget as the convoy's, below, so a slow Debug runner fails on a real hang only.
 cvc_discover_tests(ph_query_test PROPERTIES TIMEOUT 1200)
+cvc_discover_tests(ph_query_io_test PROPERTIES TIMEOUT 600)
+cvc_discover_tests(ph_bounds_test PROPERTIES TIMEOUT 600)
+# The microgrid lab runs every candidate in the truth (RK4 at dt / 16) over several seeds.
+cvc_discover_tests(ph_lab_test PROPERTIES TIMEOUT 1200)
 # A short training run through the tape (a few seconds in Release).
 cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
 cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)
