@@ -87,15 +87,18 @@ void set_replicated(cvc::app &app, const std::string &path, const std::string &v
   n.value(val);
 }
 
+// The reads pin the node they read: a connection's thread applies its peer's deletes to the tree
+// itself, so a bare state* may be freed under the pump. The pose writes below walk bare: `pose` is
+// the relay's (room_write_gate), and only the thread that writes it removes it.
 double read_double(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n ? std::strtod(n->value().c_str(), nullptr) : 0.0;
 }
 bool node_present(cvc::app &app, const std::string &path) {
-  return app.root().findDescendant(path) != nullptr;
+  return static_cast<bool>(app.root().findDescendantShared(path));
 }
 bool leaf_valued(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n && !n->value().empty();
 }
 
@@ -201,7 +204,7 @@ bool read_pose(cvc::app &app, const std::string &room, const std::string &pid,
                         read_double(app, leaf(room, pid, {"pose", "vel", "ang", "y"})),
                         read_double(app, leaf(room, pid, {"pose", "vel", "ang", "z"}))};
   s.active = true;
-  cvc::state *t = app.root().findDescendant(tick_path);
+  const cvc::state::state_ptr t = app.root().findDescendantShared(tick_path);
   out = s;
   out_server_tick =
       t ? static_cast<std::uint64_t>(std::strtoull(t->value().c_str(), nullptr, 10)) : 0;
@@ -244,7 +247,8 @@ bool read_intent(cvc::app &app, const std::string &room, const std::string &pid,
   const double jump = axis("jump");
   out.jump = std::isfinite(jump) && jump != 0.0;
   if (out_tick) {
-    cvc::state *t = app.root().findDescendant(leaf(room, pid, {"intent", "tick"}));
+    const cvc::state::state_ptr t =
+        app.root().findDescendantShared(leaf(room, pid, {"intent", "tick"}));
     *out_tick = t ? std::strtoull(t->value().c_str(), nullptr, 10) : 0;
   }
   return true;
@@ -254,7 +258,7 @@ std::uint64_t request_drive(cvc::app &app, const std::string &room, const std::s
                             std::uint64_t entity) {
   const std::string path = leaf(room, pid, {"drive"});
   std::uint64_t seq = read_drive_status(app, room, pid).seq;
-  if (cvc::state *n = app.root().findDescendant(path))
+  if (const cvc::state::state_ptr n = app.root().findDescendantShared(path))
     seq = std::max<std::uint64_t>(seq, std::strtoull(n->value().c_str(), nullptr, 10));
   ++seq;
   set_replicated(app, path,
@@ -264,13 +268,14 @@ std::uint64_t request_drive(cvc::app &app, const std::string &room, const std::s
 }
 
 std::uint64_t read_driving(cvc::app &app, const std::string &room, const std::string &pid) {
-  cvc::state *n = app.root().findDescendant(leaf(room, pid, {"driving"}));
+  const cvc::state::state_ptr n = app.root().findDescendantShared(leaf(room, pid, {"driving"}));
   return n ? std::strtoull(n->value().c_str(), nullptr, 10) : 0;
 }
 
 drive_status read_drive_status(cvc::app &app, const std::string &room, const std::string &pid) {
   drive_status out;
-  cvc::state *n = app.root().findDescendant(leaf(room, pid, {"drive_status"}));
+  const cvc::state::state_ptr n =
+      app.root().findDescendantShared(leaf(room, pid, {"drive_status"}));
   if (!n)
     return out;
   const std::string v = n->value();
@@ -286,7 +291,8 @@ drive_status read_drive_status(cvc::app &app, const std::string &room, const std
 
 void serve_drive(holon &h, cvc::app &app, const std::string &room, const std::string &pid) {
   // A new ask: "<seq>:<entity>", answered once (its seq in drive_status).
-  if (cvc::state *ask = app.root().findDescendant(leaf(room, pid, {"drive"}))) {
+  if (const cvc::state::state_ptr ask =
+          app.root().findDescendantShared(leaf(room, pid, {"drive"}))) {
     const std::string v = ask->value();
     const std::size_t colon = v.find(':');
     char *end = nullptr;
@@ -315,7 +321,8 @@ void request_archetype(cvc::app &app, const std::string &room, const std::string
 
 std::string read_requested_archetype(cvc::app &app, const std::string &room,
                                      const std::string &pid) {
-  cvc::state *n = app.root().findDescendant(leaf(room, pid, {"avatar", "archetype"}));
+  const cvc::state::state_ptr n =
+      app.root().findDescendantShared(leaf(room, pid, {"avatar", "archetype"}));
   return n ? n->value() : std::string();
 }
 
@@ -323,7 +330,8 @@ archetype_status read_archetype_status(cvc::app &app, const std::string &room,
                                        const std::string &pid) {
   // "<archetype>:ok" or "<archetype>:refused: <why>"
   archetype_status out;
-  cvc::state *n = app.root().findDescendant(leaf(room, pid, {"archetype_status"}));
+  const cvc::state::state_ptr n =
+      app.root().findDescendantShared(leaf(room, pid, {"archetype_status"}));
   if (!n || n->value().empty())
     return out;
   const std::string v = n->value();
@@ -623,7 +631,8 @@ bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &
                      spawn_hint &out) {
   const std::string x = leaf(room, pid, {"spawn_near", "x"});
   const std::string y = leaf(room, pid, {"spawn_near", "y"});
-  cvc::state *sha = app.root().findDescendant(leaf(room, pid, {"spawn_near", "sha256"}));
+  const cvc::state::state_ptr sha =
+      app.root().findDescendantShared(leaf(room, pid, {"spawn_near", "sha256"}));
   if (!leaf_valued(app, x) || !leaf_valued(app, y) || !sha || sha->value().empty())
     return false;
   out.x = read_double(app, x);
@@ -832,6 +841,26 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
   h.advance(wall_dt);
 }
 
+namespace {
+// S to ENTITIES (null: dropped) when it is an entity's sample or a gone one: an entity's gone
+// sample lets the entity go, a participant's is ignored (the roster says who is in the room).
+// True when S was handled here, counting an entity sample applied in APPLIED; false for a
+// participant's live sample, which is the caller's.
+bool apply_entity_sample(entity_playout *entities, const pose_sample &s, std::uint64_t server_tick,
+                         std::size_t &applied) {
+  if (s.gone) {
+    if (entities && conference::is_entity_pid(s.pid))
+      entities->forget(s.pid);
+    return true;
+  }
+  if (!conference::is_entity_pid(s.pid))
+    return false;
+  if (entities && entities->apply(s.pid, s.state, server_tick))
+    ++applied;
+  return true;
+}
+} // namespace
+
 std::size_t apply_pose_snapshot(holon &h, pose_stream_decoder &decoder,
                                 const cvc::pose_snapshot &snap, entity_playout *entities) {
   std::vector<pose_sample> samples;
@@ -844,16 +873,8 @@ std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples
                                std::uint64_t server_tick, entity_playout *entities) {
   std::size_t applied = 0;
   for (const pose_sample &s : samples) {
-    if (s.gone) {
-      if (entities && conference::is_entity_pid(s.pid))
-        entities->forget(s.pid);
-      continue; // a participant: the roster decides
-    }
-    if (conference::is_entity_pid(s.pid)) {
-      if (entities && entities->apply(s.pid, s.state, server_tick))
-        ++applied;
+    if (apply_entity_sample(entities, s, server_tick, applied))
       continue;
-    }
     if (h.has_participant(s.pid)) {
       h.apply_authoritative(s.pid, s.state, server_tick, s.steer);
       humanoid_pose joints; // a humanoid's joint block, when the entry carried one
@@ -863,6 +884,17 @@ std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples
       ++applied;
     }
   }
+  return applied;
+}
+
+std::size_t apply_pose_snapshot(entity_playout &entities, pose_stream_decoder &decoder,
+                                const cvc::pose_snapshot &snap) {
+  std::vector<pose_sample> samples;
+  if (!decoder.decode(snap, samples))
+    return 0;
+  std::size_t applied = 0;
+  for (const pose_sample &s : samples)
+    apply_entity_sample(&entities, s, snap.server_tick, applied); // a participant's: skipped
   return applied;
 }
 

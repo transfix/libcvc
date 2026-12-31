@@ -6,10 +6,14 @@ on:
   pull_request:
     branches: [ main, master, develop, 'perf/**' ]
   push:
-    # ci/full/**: a branch pushed there gets master's push run, heavy suites included, which
-    # pull_request runs skip. For proving a change to those suites, or to how they run, before
-    # it merges.
-    branches: [ main, master, 'ci/full/**' ]
+    # ci/full/**: a branch pushed there gets the lanes of master's push run that pull_request runs
+    # skip: the macOS packages, and the Linux and Windows package lanes that also run the heavy
+    # suites. It goes with the PR's run on the same commit, which has the rest. Until 2026-12-30
+    # it ran everything: of its 260 jobs queued that day, 184 had a job of the same name in the
+    # PR's run.
+    # ci/all/**: master's whole push run, for a commit with no PR run of this workflow (no PR yet,
+    # or a PR stacked on another branch).
+    branches: [ main, master, 'ci/full/**', 'ci/all/**' ]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
 
@@ -41,7 +45,7 @@ env:
 #    closes, which cancels the run it leaves behind. (Until 2026-11-03 each PR
 #    run had a group of its own and every push's run ran to the end: on that
 #    day 9 of 28 queued runs were for merged PRs or replaced commits.)
-#  * Pushes (master, tags, ci/full/**): one run per ref at a time, and a newer
+#  * Pushes (master, tags, ci/full/**, ci/all/**): one run per ref at a time, and a newer
 #    push replaces that ref's run still waiting to start. A running run is
 #    not cancelled: merges land faster than a 20-job run clears the shared
 #    runners, so cancelling would leave master with no finished run at all.
@@ -83,6 +87,12 @@ concurrency:
 # ───────────────────────────────────────────────────────────────────
 
 jobs:
+  # A job that pull requests run too is skipped on ci/full/** (see `on:`), and its name is an
+  # expression. A skipped job still reports a check on the commit, GitHub counts it as passed, and
+  # that commit is the PR's head: under the usual name it could stand in for a required check whose
+  # own run hasn't finished. GitHub reports a skipped job's name unexpanded (the expression's text,
+  # or `${{ matrix.name }}`), which no rule requires.
+
   # ──────────────────── Recipe version drift ───────────────────
   #
   # CMakeLists.txt is the source of truth for the libcvc version, but
@@ -95,7 +105,8 @@ jobs:
   # A data package (`kind: data`, the FUMPE cases) holds no libcvc code
   # and carries its dataset's version, so both steps skip it.
   recipe-version:
-    name: recipes match CMakeLists version
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'recipes match CMakeLists version' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-recipe-version
@@ -177,7 +188,8 @@ jobs:
   # `git clang-format <merge-base>` locally before pushing, or
   # `clang-format -i <file>` on touched files.
   format-check:
-    name: clang-format (changed lines)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'clang-format (changed lines)' }}
     runs-on: ubuntu-24.04
     # Cheap job: cancel previous in-progress runs on new pushes for fast feedback.
     concurrency:
@@ -264,7 +276,8 @@ jobs:
   # WebGL contexts -- no browser and no wasm build. Only when those files changed: the node
   # comes from the cvcpkg emsdk bundle (hermetic, no apt), which is a big download.
   cvcgl-wasm-js:
-    name: cvcGL wasm JS tests
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'cvcGL wasm JS tests' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-cvcgl-wasm-js
@@ -323,6 +336,7 @@ jobs:
   # and single-threaded (wasm), and runs it under the emsdk's node. Only when physics, what it
   # builds on, or this file changed: the emsdk is a big download.
   physics-wasm:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: physics replay (${{ matrix.flavor }}, node)
     runs-on: ubuntu-24.04
     strategy:
@@ -359,6 +373,10 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/cvc/physics inc/cvc/physics \
                    src/cvc/tests/physics_replay.cpp src/cvc/tests/data/physics_replay_trace.json \
                    src/cvc/tests/plant_gate.cpp src/cvc/tests/data/plant_gate_trace.json \
+                   inc/cvc/ariadne/arena.h src/cvc/ariadne/arena_internal.h \
+                   src/cvc/ariadne/arena_step.cpp src/cvc/ariadne/arena_levels.cpp \
+                   src/cvc/ariadne/arena_codec.cpp inc/cvc/lsys/rng.h \
+                   src/cvc/tests/arena_gate_test.cpp src/cvc/tests/data/arena_gate_trace.json \
                    src/cvc/ariadne/vehicle_kinematics.cpp src/cvc/ariadne/vehicle_dynamics.cpp \
                    inc/cvc/ariadne/vehicle_kinematics.h inc/cvc/ariadne/vehicle_dynamics.h \
                    inc/cvc/ariadne/vehicle_drive.h inc/cvc/nav/detail src/cvc/algo inc/cvc/algo \
@@ -417,7 +435,8 @@ jobs:
             | tee configure.log
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the $FLAVOR configure did not find Jolt"; exit 1; }
-          cmake --build build-wasm --target physics_replay_test plant_gate_test -j"$(nproc)"
+          cmake --build build-wasm --target physics_replay_test plant_gate_test arena_gate_test \
+            -j"$(nproc)"
 
       - name: Replay the native trace under node
         if: steps.paths.outputs.run == 'true'
@@ -439,6 +458,16 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" build-wasm/bin/plant_gate_test.js src/cvc/tests/data/plant_gate_trace.json
 
+      - name: The Tierwall arena kernel against its gate under node
+        if: steps.paths.outputs.run == 'true'
+        # ARIADNE_CANVAS_CV10.md 7.8 (BK1): every step's hash at 60, 120 and 240 Hz against the
+        # native trace (its chain every 120 ticks), and copies decoded mid-run; the [arena-gate]
+        # lines say what ran, and the first window that differs lists its step hashes.
+        timeout-minutes: 10
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" build-wasm/bin/arena_gate_test.js src/cvc/tests/data/arena_gate_trace.json
+
   # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
   #
   # world_identity_golden_test generates every spec in src/cvc/tests/data/world_identity_golden.json
@@ -448,6 +477,7 @@ jobs:
   # and single-threaded (wasm), and runs it under the emsdk's node. Only when the generator, what it
   # builds on, or this file changed: the emsdk is a big download.
   world-wasm:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: world goldens (${{ matrix.flavor }}, node)
     runs-on: ubuntu-24.04
     strategy:
@@ -561,7 +591,8 @@ jobs:
   # no wasm-mt googletest), and runs each under the emsdk's node. Only when what they test, their
   # build or this file changed: the emsdk is a big download.
   ports-wasm:
-    name: ports (wasm-mt, node)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'ports (wasm-mt, node)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-ports-wasm
@@ -690,7 +721,8 @@ jobs:
   # from source: the catalog has no wasm googletest. Only when what the job builds or runs changed:
   # the emsdk is a big download.
   wasm-guests:
-    name: wasm-guests (wasm, node)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'wasm-guests (wasm, node)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-wasm-guests
@@ -847,7 +879,8 @@ jobs:
   # as they are), and arix's documents with a guest (arix_wasm_block, arix_wasi_stubs; arix with
   # the cvcpkg python312 embedded). Only when the engine, the tests or this file changed.
   wasm-wamr:
-    name: wasm-wamr (linux, WAMR)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'wasm-wamr (linux, WAMR)' }}
     runs-on: ubuntu-22.04
     concurrency:
       group: ci-${{ github.ref }}-wasm-wamr
@@ -965,7 +998,8 @@ jobs:
   # (state_exec_wasm_smoke, image_magick_roundtrip_test). It packs and publishes nothing. Only when
   # what cvc is built from, its CMake, the recipe or this file changed.
   wasi-build:
-    name: wasi build (wasm32-wasip1, wasmtime)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'wasi build (wasm32-wasip1, wasmtime)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     concurrency:
@@ -1091,7 +1125,8 @@ jobs:
   # threads; a plain main()) built against a wasm-mt libcvc and run under node, as it runs under
   # ctest natively. Only when those libraries, the test, the build or this file changed.
   permissive-wasm:
-    name: permissive geometry (wasm-mt, node)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'permissive geometry (wasm-mt, node)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-permissive-wasm
@@ -1201,7 +1236,8 @@ jobs:
   # test executable does, and it is never installed or packaged. Only when the code it compares,
   # its build or this file changed.
   cgal-ab:
-    name: CGAL A/B (permissive geometry vs CGAL)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'CGAL A/B (permissive geometry vs CGAL)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-cgal-ab
@@ -1292,7 +1328,8 @@ jobs:
   # (test_pycvc_mujoco.py, the gym's reset and step). No other lane turns MuJoCo on. Only when the
   # robot's code, what it stands on, its build or this file changed.
   mujoco:
-    name: MuJoCo robot (Go2, linux)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'MuJoCo robot (Go2, linux)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-mujoco
@@ -1323,6 +1360,9 @@ jobs:
                    src/cvc/tests/physics_mujoco_robot_test.cpp src/cvc/tests/CMakeLists.txt \
                    src/cvc/tests/physics_g1_walk_test.cpp \
                    src/cvc/tests/data/g1_rlgym_walk_trace.json \
+                   src/cvc/tests/physics_legged_test.cpp src/cvc/tests/data/legged_policies \
+                   tools/legged_policies bindings/pycvc/test_pycvc_legged.py \
+                   src/cvc/nav inc/cvc/nav bindings/pycvc/pycvc_physics.i \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
@@ -1373,7 +1413,7 @@ jobs:
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
-            cvc-cli pycvc -j"$(nproc)"
+            physics_legged_test cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
         if: steps.paths.outputs.run == 'true'
@@ -1396,6 +1436,16 @@ jobs:
           if grep -q '^\[  SKIPPED \]' ph_mech_test.txt; then
             echo "::error::ph_mech_test's MuJoCo check skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # The Go2 lab: the checkpoint format against torch, the stand-in trot, pushes, energy and
+          # nav on Go2s (docs/MUJOCO.md, "The Go2 lab"); the converter against its fixtures.
+          # MeasurePushLimits is the opt-in push table (CVC_LEGGED_MEASURE=1); nothing else may skip.
+          build-mj/bin/physics_legged_test --gtest_filter='-Go2Lab.MeasurePushLimits' 2>&1 \
+            | tee legged_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' legged_test.txt; then
+            echo "::error::Go2 lab tests skipped in the lane that builds MuJoCo"; exit 1
+          fi
+          "$MJ_DEPS/bin/python3.12" tools/legged_policies/test_convert_policy.py
           go2="$MJ_DEPS/share/mujoco-menagerie/unitree_go2/scene.xml"
           build-mj/bin/cvc mujoco info "$go2"
           build-mj/bin/cvc mujoco stand "$go2" --slope 10 --push 0,60,0 | tee stand.json
@@ -1410,6 +1460,11 @@ jobs:
           if grep -q 'skipping\|built without MuJoCo' pycvc_mujoco.txt; then
             echo "::error::test_pycvc_mujoco.py skipped in the lane that builds MuJoCo"; exit 1
           fi
+          PYTHONFAULTHANDLER=1 ctest --test-dir build-mj -R '^pycvc_legged$' -V --timeout 600 \
+            2>&1 | tee pycvc_legged.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -q 'pycvc legged: [0-9]* checks passed$' pycvc_legged.txt \
+            || { echo "::error::test_pycvc_legged.py skipped or did not run"; exit 1; }
           {
             echo "### MuJoCo robot (Go2)"
             echo '```'
@@ -1421,6 +1476,9 @@ jobs:
             cat stand.json
             echo
             grep -E '(stand|books|trial|checks passed)' pycvc_mujoco.txt || true
+            echo
+            echo "### Go2 lab"
+            grep -E '^  ' legged_test.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1430,7 +1488,8 @@ jobs:
   # it is linked into libcvc. When they differ, the goldens this run made are uploaded. Only when
   # the tool, its inputs, the goldens or this file changed.
   volrover-goldens:
-    name: volrover goldens (legacy parity data)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'volrover goldens (legacy parity data)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-volrover-goldens
@@ -1499,7 +1558,8 @@ jobs:
   # goldens to come out again. Nothing built here is linked into libcvc. When they differ, the
   # goldens this run made are uploaded. Only when the tool, the goldens or this file changed.
   texmol-goldens:
-    name: texmol goldens (legacy parity data)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'texmol goldens (legacy parity data)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-texmol-goldens
@@ -1559,7 +1619,8 @@ jobs:
   # artifact to try by hand (serve the directory over http and open ari.html). Only when Ariadne,
   # the runner or this file changed.
   ari-wasm:
-    name: ari terminal backend (wasm, node)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'ari terminal backend (wasm, node)' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ci-${{ github.ref }}-ari-wasm
@@ -1679,12 +1740,29 @@ jobs:
               || { echo "::error::the wasm ari snapshot is missing '$want'"; exit 1; }
           done
 
+      - name: Draw a canvas from the wasm ari under node
+        # CV3 (docs/roadmap/ARIADNE_CANVAS.md): tests/canvas_terminal.ari's canvas as half-blocks
+        # and its text as cells, not the text form, and a click on the text picks it, as the
+        # ctest ari_canvas_terminal checks natively.
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          "$node" build-wasm/bin/ari.js snapshot --graphics color --width 40 --height 10 \
+            --click Kitchen /tests/canvas_terminal.ari | tee canvas.txt
+          for want in "▀▀▀▀▀▀▀▀▀▀" "Kitchen" "Picked: kitchen"; do
+            grep -qF "$want" canvas.txt \
+              || { echo "::error::the wasm ari canvas snapshot is missing '$want'"; exit 1; }
+          done
+          if grep -qF "canvas 160x64," canvas.txt; then
+            echo "::error::the wasm ari drew the canvas's text form"; exit 1
+          fi
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens
         # from one reply), refreshes with a form credential and fetches with the refreshed token
         # against tests/net_probe_server.py, and is refused another origin. No token may reach the
-        # output.
+        # output. The browser build has no net-* socket verbs ("sockets: no").
         if: steps.paths.outputs.run == 'true'
         run: |
           node="$JSPI_NODE"
@@ -1696,7 +1774,7 @@ jobs:
           timeout 120 "$node" --require ./src/ari/tests/xhr-shim.cjs build-wasm/bin/ari.js \
             snapshot --net-allow "$base" --width 140 --height 14 /tests/net_probe.ari \
             --base "$base" 2>&1 | tee probe.txt
-          for want in "device: true" "refresh: true" "me: 200" \
+          for want in "device: true" "refresh: true" "me: 200" "sockets: no" \
                       "https://evil.example is not an origin this host allows" '[redacted]'; do
             grep -qF "$want" probe.txt \
               || { echo "::error::the wasm ari's network check is missing '$want'"; exit 1; }
@@ -1818,20 +1896,27 @@ jobs:
   # the error (src/arigl/web/test/arigl_web_smoke.mjs); and the context menu's Copy, Cut and Paste
   # must go through the browser's clipboard (arigl_web_clipboard.mjs); the Ariadne shell must take
   # clicks through Apps › Counter › Add one and the Windows menu (the smoke); on a Mac's platform Cmd
-  # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
+  # must be the shortcut key (arigl_web_mac_keys.mjs); the page's CSS variables must follow the
+  # document's look, and its variant the system's dark or light (arigl_web_appearance.mjs, TH3); a
+  # gamepad and the keys held must be the document's until the page loses the focus or is hidden
+  # (arigl_web_gamepad.mjs); a picture's Save image...
   # and (save-url) must download the file (arigl_web_save.mjs); still pictures must be decoded by
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
-  # (arigl_web_pictures.mjs). Two mounted applications with
+  # (arigl_web_pictures.mjs); a canvas must draw its shapes in WebGL2 and a click on one name it,
+  # 2000 sprites' frame time is printed, and ari's page must show the canvas
+  # (arigl_web_canvas.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
   # against the catalog's arisrv. Two relay: documents must send the page's mic and camera on
   # their link, and the voice be heard with either tab hidden (arigl_web_links.mjs, CR2c).
   # xterm.js for ari's page comes from the prefix's xterm-js packages when installed, else the
   # pinned npm download. Only when the pages, their document loader, the clipboard, the overlay's
   # keys, the recipe, how a viewport widget's view draws (it draws into a WebGL2 framebuffer of its
-  # own: the orthoslicer's and volume_grid's slice views), the media on a link or this file
-  # changed: it builds libcvc and cvcGL for wasm.
+  # own: the orthoslicer's and volume_grid's slice views), the canvas (its core and ImGui's drawing
+  # of it, with the split of a frame's draw lists past 16-bit indices), the media on a link or this
+  # file changed: it builds libcvc and cvcGL for wasm.
   arigl-web:
-    name: arigl-web shell + ari page (wasm, headless Chrome)
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'arigl-web shell + ari page (wasm, headless Chrome)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     concurrency:
@@ -1879,11 +1964,17 @@ jobs:
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
-                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvc/ariadne/components/shell.ari \
+                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvcGL/ariadne/canvas_imgui.cpp \
+                   inc/cvc/core/text.h src/cvcGL/ImGuiVtxSplit.cpp \
+                   inc/cvc/gl/ImGuiVtxSplit.h inc/cvc/ariadne/canvas.h src/cvc/ariadne/canvas.cpp \
+                   src/cvc/ariadne/canvas_emit.cpp src/cvc/ariadne/components/shell.ari \
                    examples/ariadne/documents/apps/counter.ari \
                    examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
+                   src/cvcGL/SdlInput.cpp src/cvcGL/SdlGamepad.cpp \
                    src/cvcGL/Viewport.cpp inc/cvc/gl/Viewport.h src/cvcGL/ariadne/scene_views.cpp \
+                   src/cvcGL/ariadne/AriRuntime.cpp src/cvcGL/ariadne/ui_theme_imgui.cpp \
+                   inc/cvc/gl/ariadne/ui_theme_imgui.h src/cvc/ariadne/themes \
                    .github/workflows/ci.yml | grep -q .; then
               run=false
             fi
@@ -1918,14 +2009,14 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_download.mjs --chrome "$chrome"
 
-      - name: Install the recipe's wasm deps, and xterm.js for ari's pages
+      - name: Install the recipe's wasm deps, xterm.js for ari's pages, and the Liberation fonts
         if: steps.paths.outputs.run == 'true'
         run: |
           cvcpkg install-deps cvcpkg/recipes/arigl-web --prefix "$WASM_DEPS" \
             --platform wasm --arch wasm32 --config release --link static --no-fallback-to-source
           # Noarch, so not resolvable from the recipe's (static) wasm deps: the recipe says why.
           cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
-            xterm-js-addon-unicode11 \
+            xterm-js-addon-unicode11 liberation-fonts \
             --prefix "$WASM_DEPS" --platform any --config release --link shared --no-fallback-to-source
 
       - name: Build arigl-web (wasm, single-threaded) with the recipe's script
@@ -1981,6 +2072,25 @@ jobs:
           "$node" src/arigl/web/test/arigl_web_mac_keys.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
 
+      - name: A gamepad and held keys as state, and a hidden page, in headless Chrome
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_gamepad.mjs --web stage-arigl-web/share/arigl-web \
+            --chrome "$chrome"
+
+      # docs/roadmap/ARIADNE_THEMES.md 5.3: the page's CSS variables and color-scheme are the
+      # look's, and under mode: system the variant follows prefers-color-scheme (DevTools'
+      # Emulation.setEmulatedMedia).
+      - name: The page follows the look and the system's dark or light in headless Chrome
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_appearance.mjs --web stage-arigl-web/share/arigl-web \
+            --chrome "$chrome"
+
       - name: Save a picture and a video as browser downloads in headless Chrome
         if: steps.paths.outputs.run == 'true'
         run: |
@@ -1996,6 +2106,14 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
+
+      - name: A canvas drawn, picked and timed in headless Chrome, and in ari's page
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_canvas.mjs --web stage-arigl-web/share/arigl-web \
+            --docset src/cvc/tests/data/ariadne_docset --chrome "$chrome"
 
       # Media on a relay: link in the page (ARIADNE_CALLS.md §3.2, CR2c): two relay: documents send
       # the browser's fake mic and camera with link: "relay" through the catalog's arisrv, and the
@@ -2032,6 +2150,7 @@ jobs:
   # docset or workflow edit builds the wasm leg only. Both legs still start on every push and pull
   # request, to check. Nothing is uploaded.
   ariglx-web:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: ariglx-web shell + Python (${{ matrix.platform }}, headless Chrome)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -2161,7 +2280,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Five lanes on a push (master, tags, ci/full/**), three on a pull request:
+        # Five lanes on a push (master, tags, ci/all/**), three on a pull request, and the other
+        # two on ci/full/** (release-grpc-static runs the heavy suites there):
         #  * libcvc-debug: every run; its coverage is the gate (COVERAGE_MIN).
         #  * libcvc-release: every run. Its tests run with Ariadne document coverage on, and it
         #    reports and gates that figure (ARI_COVERAGE_MIN; ACV-D5 put it here, not in the Debug
@@ -2182,6 +2302,9 @@ jobs:
           {"name": "libcvc-debug", "kind": "libcvc", "build_type": "Debug"},
           {"name": "libcvc-release", "kind": "libcvc", "build_type": "Release"},
           {"name": "libcvc-release-grpc", "kind": "libcvc", "build_type": "Release", "enable_grpc": true}
+          ]' || startsWith(github.ref, 'refs/heads/ci/full/') && '[
+          {"name": "libcvc-debug-grpc", "kind": "libcvc", "build_type": "Debug", "enable_grpc": true},
+          {"name": "libcvc-release-grpc-static", "kind": "libcvc", "build_type": "Release", "enable_grpc": true, "grpc_link": "static"}
           ]' || '[
           {"name": "libcvc-debug", "kind": "libcvc", "build_type": "Debug"},
           {"name": "libcvc-release", "kind": "libcvc", "build_type": "Release"},
@@ -2421,6 +2544,7 @@ jobs:
             -DCVC_ENABLE_MESHER=ON \
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_WS=$grpc \
+            -DCVC_REQUIRE_WSS=$grpc \
             -DCVC_ENABLE_GRPC=$grpc \
             | tee configure.log
 
@@ -2864,7 +2988,8 @@ jobs:
   # On the glibc floor, ubuntu-22.04, like package-linux and every published pycvc.
   pycvc-linux:
     runs-on: ubuntu-22.04
-    name: pycvc-linux / cp312
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
+    name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'pycvc-linux / cp312' }}
     concurrency:
       group: ci-${{ github.ref }}-pycvc-linux
       cancel-in-progress: true
@@ -2951,6 +3076,7 @@ jobs:
             -DCVC_PYCVCGL_VTK_BRIDGE=OFF \
             -DCVC_ENABLE_GRPC=ON \
             -DCVC_ENABLE_WS=ON \
+            -DCVC_REQUIRE_WSS=ON \
             -DPython3_EXECUTABLE="$PY_PREFIX/bin/python3.12" \
             -DSWIG_EXECUTABLE="$PY_PREFIX/bin/swig"
 
@@ -3223,9 +3349,22 @@ jobs:
   # detach) and exec_pool_test (the weights' larger share, worker_class on the workers only),
   # which every leg runs already. Its cases are required in all three legs: SAN_REQUIRED_S2C,
   # appended as SAN_REQUIRED_S1A is.
+  # Channel flow (docs/roadmap/ARIADNE_STDIO.md IO-1 and IO-1b: a channel's end, capacity, full
+  # policy and tee, both schedulers, parked senders and their admission) adds
+  # state_exec_channel_flow_test to every leg; its router cases are in state_exec_router_test.
   sanitizers:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: sanitizers / ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    # A pull request from a branch of this repository runs these lanes on its self-hosted sanitizer
+    # runners (label libcvc-noble: two incus containers on prettyhatemachine, Ubuntu 24.04 with
+    # gcc 13 and clang 18, 8 CPUs and 32 GiB each, below the host's own work in CPU priority) while
+    # the repository variable LIBCVC_SELF_HOSTED, a comma-separated list of lane families with no
+    # spaces, names `sanitizers`. On the account's hosted runners they queued 10-15 hours
+    # (2026-12-20: the hosted pool ran its 40 jobs all day). Pushes (master, ci/all/**, tags) and
+    # pull requests from forks keep ubuntu-24.04; a fork's workflows also wait for approval (all
+    # external contributors). Emptying the variable puts the lanes back on hosted runners without
+    # a commit. The job's name, the check branch protection requires, is the same on both.
+    runs-on: ${{ (contains(format(',{0},', vars.LIBCVC_SELF_HOSTED), ',sanitizers,') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux", "X64", "libcvc-noble"]') || 'ubuntu-24.04' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -3425,6 +3564,7 @@ jobs:
               ariadne_runtime_test state_lifetime_stress_test stream_test net_ws_client_test
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
+              state_exec_channel_flow_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3450,6 +3590,7 @@ jobs:
         state_exec_gaps_test state_exec_advanced_integration_test state_exec_deep_data_test
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
+        state_exec_channel_flow_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
@@ -4063,15 +4204,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The dependency prefix: fetch-cvcpkg's default, $HOME/libcvc-deps, on a hosted runner, which
+      # starts each job with an empty home; $RUNNER_TEMP's on a self-hosted one, whose home outlives
+      # the job (the runner empties $RUNNER_TEMP before each), so no job builds against what an
+      # earlier one installed.
       - name: Fetch cvcpkg
         id: libcvc-deps
         uses: ./.github/actions/fetch-cvcpkg
         with:
           build_type: Release
           link: shared
+          prefix: ${{ runner.environment == 'self-hosted' && format('{0}/libcvc-deps', runner.temp) || '' }}
 
       - name: Install build tools (cvcpkg)
         uses: ./.github/actions/cvcpkg-build-tools
+        with:
+          tools: ${{ runner.environment == 'self-hosted' && 'cmake ninja pkg-config ccache' || 'cmake ninja pkg-config' }}
+
+      # A self-hosted runner keeps a compiler cache between jobs, in the directory its environment
+      # names in LIBCVC_CCACHE_DIR (/ccache, a volume both sanitizer runners mount). A hosted runner
+      # has none and builds without one, as before. The build took 37-56 of these lanes' 49-107
+      # minutes on hosted runners (2026-12-20). Each lane's flags differ, so the three share the
+      # directory but not entries. Both runners build in the same paths (the checkout, and
+      # $RUNNER_TEMP's dependency prefixes), so each hits what the other compiled.
+      #   No CCACHE_BASEDIR: ccache would rewrite the absolute paths under it to relative ones,
+      #     __FILE__ among them, and the tests that find their data beside their source
+      #     (path(__FILE__).parent_path(), e.g. LocksModel.PythonTraces) would look for it relative
+      #     to the repository root that run.sh runs them from.
+      #   CCACHE_COMPILERCHECK=content: the compiler's contents, not its mtime, so a reinstalled
+      #     gcc or clang of the same build keeps the cache.
+      #   CCACHE_STATSLOG: this job's hits and misses alone (the directory's own counters are
+      #     every job's), shown after the build.
+      - name: Set up the compiler cache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${LIBCVC_CCACHE_DIR:-}" ]; then
+            echo "This runner names no LIBCVC_CCACHE_DIR: building without a compiler cache."
+            exit 0
+          fi
+          {
+            echo "CCACHE_DIR=$LIBCVC_CCACHE_DIR"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=${LIBCVC_CCACHE_MAXSIZE:-50G}"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/ccache-stats.log"
+            echo "SAN_CCACHE=1"
+          } >> "$GITHUB_ENV"
+          ccache --version | sed -n 1p
 
       # Its own prefix, as in pycvc-linux: the interpreter bundle's zlib, openssl and friends must
       # not shadow the deps bundle's.
@@ -4085,9 +4266,32 @@ jobs:
           echo "PY_PREFIX=$py_prefix" >> "$GITHUB_ENV"
 
       # ubuntu-24.04's kernel randomizes mmap with 32 bits, more than gcc 13's sanitizer runtimes
-      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping").
+      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping"). A hosted runner
+      # narrows it to 28 bits for its whole VM. A self-hosted runner is a container, which can't
+      # set the host kernel's sysctl, and the host keeps its own: there, whatever runs a sanitized
+      # program (the TSan check, the build, the suites) runs under `setarch -R`, with randomization
+      # off for those processes alone.
+      # It runs them on every CPU of its container too (taskset). A self-hosted runner's process can
+      # hold an affinity mask narrower than the container's CPUs, and its jobs inherit it: 3 CPUs
+      # of 8 on 2026-12-27, where exec_pool_test skipped a case these lanes require (three workers
+      # beside the caller: 4 CPUs). Naming every CPU replaces that mask; the kernel keeps to the
+      # container's. SAN_RUN is the whole prefix, empty on a hosted runner.
       - name: Narrow mmap randomization for the sanitizer runtimes
-        run: sudo sysctl vm.mmap_rnd_bits=28
+        shell: bash
+        run: |
+          if [ "${{ runner.environment }}" = self-hosted ]; then
+            run="taskset -c 0-1023 setarch $(uname -m) -R"
+            mask() { "$@" sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status; }
+            echo "The runner's CPUs: $(mask). The lane's: $(mask $run)."
+            cpus=$($run nproc)
+            if [ "$cpus" -lt 4 ]; then
+              echo "::error::this runner gives the lane $cpus CPU(s); its suites need 4"
+              exit 1
+            fi
+            echo "SAN_RUN=$run" >> "$GITHUB_ENV"
+          else
+            sudo sysctl vm.mmap_rnd_bits=28
+          fi
 
       # clang-tsan: the runner's clang must link -fsanitize=thread. Its runtime ships in
       # libclang-rt-<major>-dev, installed for that clang if the image lacks it.
@@ -4104,7 +4308,7 @@ jobs:
             sudo apt-get install -y "libclang-rt-$major-dev"
             clang -fsanitize=thread "$RUNNER_TEMP/tsan_check.c" -o "$RUNNER_TEMP/tsan_check"
           fi
-          "$RUNNER_TEMP/tsan_check"
+          ${SAN_RUN:-} "$RUNNER_TEMP/tsan_check"
           # The leg's --gcc-install-dir must name an installed gcc 13 (its libstdc++).
           test -d /usr/lib/gcc/x86_64-linux-gnu/13 ||
             { echo "::error::/usr/lib/gcc/x86_64-linux-gnu/13 is missing"; exit 1; }
@@ -4126,6 +4330,9 @@ jobs:
           compilers=()
           if [ -n "${{ matrix.cc }}" ]; then
             compilers=(-DCMAKE_C_COMPILER="${{ matrix.cc }}" -DCMAKE_CXX_COMPILER="${{ matrix.cxx }}")
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            compilers+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
           fi
           cmake -B build -G Ninja "${compilers[@]}" \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -4150,7 +4357,19 @@ jobs:
           SAN_CXX_TESTS: ${{ matrix.cxx_tests || env.SAN_CXX_TESTS }}
         # -k 0: build on past a failing object, so one run lists every error (a new compiler leg
         # such as clang-tsan otherwise shows them one push at a time).
-        run: cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+        run: ${SAN_RUN:-} cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+
+      - name: Compiler cache statistics (self-hosted)
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          # Reports only: an older ccache without --show-log-stats does not fail the lane.
+          if [ -n "${SAN_CCACHE:-}" ] && [ -f "${CCACHE_STATSLOG:-}" ]; then
+            ccache --show-log-stats -v || true
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            ccache --show-stats || true
+          fi
 
       - name: Run the suites under ${{ matrix.name }}
         shell: bash
@@ -4172,7 +4391,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3C }}
             ${{ env.SAN_REQUIRED_S2C }}
             ${{ env.SAN_REQUIRED_NET }}
-        run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
+        run: ${SAN_RUN:-} bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
       - name: Upload the sanitizer logs
         if: always()
@@ -4184,7 +4403,8 @@ jobs:
           retention-days: ${{ env.ARTIFACT_DAYS }}
 
   package-macos:
-    # Pushes only (master, tags, ci/full/**): pull requests skip the four macOS package lanes.
+    # Pushes only (master, tags, ci/full/**, ci/all/**): pull requests skip the four macOS package
+    # lanes.
     # The account runs 5 hosted macOS jobs at a time (40 in all), and with these four every PR
     # needed six macOS jobs to merge, so macOS set the merge rate (2026-11-13: 777 jobs queued,
     # 177 of them macOS, the oldest 17 h old). The two macOS recipe lanes (ci-recipe.yml) moved
@@ -4311,6 +4531,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             | tee configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the
@@ -4514,7 +4735,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Three lanes on a push (master, tags, ci/full/**), one on a pull request:
+        # Three lanes on a push (master, tags, ci/all/**), one on a pull request, and the other
+        # two on ci/full/** (both run the heavy suites there):
         #  * libcvc-release: every run. Release only. There are no windows-debug dep bundles on
         #    the catalog, so fetch-cvcpkg(build_type: Debug) finds nothing, falls back to an empty
         #    prefix, and configure fails at find_package(libiimod). Even with deps, a Debug libcvc
@@ -4532,6 +4754,9 @@ jobs:
         include: >-
           ${{ fromJSON(github.event_name == 'pull_request' && '[
           {"name": "libcvc-release", "kind": "libcvc", "build_type": "Release"}
+          ]' || startsWith(github.ref, 'refs/heads/ci/full/') && '[
+          {"name": "libcvc-release-grpc", "kind": "libcvc", "build_type": "Release", "enable_grpc": true},
+          {"name": "libcvc-release-grpc-static", "kind": "libcvc", "build_type": "Release", "enable_grpc": true, "grpc_link": "static"}
           ]' || '[
           {"name": "libcvc-release", "kind": "libcvc", "build_type": "Release"},
           {"name": "libcvc-release-grpc", "kind": "libcvc", "build_type": "Release", "enable_grpc": true},
@@ -4649,6 +4874,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON `
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             | Tee-Object -FilePath configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the

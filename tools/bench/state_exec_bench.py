@@ -139,7 +139,8 @@ def load(path):
 # their children live past their groups' 10th pumps).
 IMPLICIT_DEFAULTS = {"policy": "rr", "locks": "none", "chroot": "0", "writes": "none",
                      "base": "own", "slice_steps": "1", "pump": "fork_join", "shape": "even",
-                     "heap": "0", "force_process_move": "off", "pump_steps": "slice"}
+                     "heap": "0", "force_process_move": "off", "pump_steps": "slice",
+                     "flow": "none"}
 
 
 def param(r, name):

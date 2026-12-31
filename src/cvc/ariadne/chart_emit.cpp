@@ -262,7 +262,7 @@ bool chart_log_y(ChartContext &ctx, const Widget &w) {
 ChartTime chart_x_time(ChartContext &ctx, const Widget &w) {
   const std::string &v = w.x_time;
   if (v.empty())
-    return ChartTime::None;
+    return ChartTime::Off;
   if (v == "utc")
     return ChartTime::Utc;
   if (v == "local")
@@ -389,8 +389,9 @@ ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown) 
   return b;
 }
 
-// The text chart (the default for every backend without one of its own: the terminals).
-ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
+// The text chart: a chart's text form, where no picture is drawn (a terminal without colour; a
+// backend without canvases), as every backend without a chart of its own drew it before CV8a.
+void chart_text_form(Backend &bk, const char *label, const ChartSpec &spec) {
   const ChartBounds b = chart_bounds(spec);
   std::string head = label ? label : "";
   std::string notes;
@@ -399,7 +400,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (b.ok) {
     if (!notes.empty())
       notes += "; ";
-    if (spec.x_time != ChartTime::None) // the times name the axis: no x_label
+    if (spec.x_time != ChartTime::Off) // the times name the axis: no x_label
       notes += chart_time_range(b.x0, b.x1, spec.x_time);
     else
       notes += (spec.x_label.empty() ? std::string("x") : spec.x_label) + " " + short_number(b.x0) +
@@ -407,13 +408,13 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   }
   // An x for a marker's or the cursor's line: a time on a time axis, else x=<number>.
   const auto x_text = [&](double x) {
-    return spec.x_time != ChartTime::None ? chart_time_text(x, spec.x_time, b.x1 - b.x0)
-                                          : "x=" + short_number(x);
+    return spec.x_time != ChartTime::Off ? chart_time_text(x, spec.x_time, b.x1 - b.x0)
+                                         : "x=" + short_number(x);
   };
   if (!notes.empty())
     head += head.empty() ? notes : " (" + notes + ")";
   if (!head.empty())
-    text_line(head.c_str());
+    bk.text_line(head.c_str());
 
   // The names padded to one width, so the sparklines line up in a monospaced terminal.
   const auto name_of = [&](std::size_t i) {
@@ -457,14 +458,13 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
       line += " no data";
     else
       line += " " + short_number(last) + " (" + short_number(lo) + ".." + short_number(hi) + ")";
-    text_value(name.c_str(), line);
+    bk.text_value(name.c_str(), line);
   }
   for (const ChartMarker &m : spec.markers)
-    text_value(chart_marker_kind_name(m.kind),
-               x_text(m.x) + (m.label.empty() ? "" : " " + m.label));
+    bk.text_value(chart_marker_kind_name(m.kind),
+                  x_text(m.x) + (m.label.empty() ? "" : " " + m.label));
   if (spec.has_cursor)
-    text_value("cursor", x_text(spec.cursor));
-  return {};
+    bk.text_value("cursor", x_text(spec.cursor));
 }
 
 void emit_chart(ChartContext &ctx, const Widget &w) {
@@ -520,9 +520,20 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
     cache.spec.markers = cache.markers;
     cache.log_y = cache.spec.log_y = log_y;
     cache.built = true;
+    ++cache.draw.data;
   }
 
   ChartSpec &spec = cache.spec;
+  cache.draw.id = key;
+  // The set its legend hides, made once it has a legend that can hide a series.
+  const auto known = ctx.hidden.find(key);
+  if (known != ctx.hidden.end())
+    cache.draw.hidden = &known->second;
+  else if (w.legend != ChartLegend::Off && spec.series.size() >= 2)
+    cache.draw.hidden = &ctx.hidden[key];
+  else
+    cache.draw.hidden = nullptr;
+  spec.draw = &cache.draw;
   spec.legend = w.legend;
   spec.x_label = w.x_label;
   spec.x_time = chart_x_time(ctx, w);

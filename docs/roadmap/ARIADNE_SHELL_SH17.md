@@ -543,7 +543,8 @@ This is a `state_inbound_gate`, as `room_write_gate` is.
   gets an owner and a rule in SH17b, from a complete list:
   - **The shell's alone, refused from the child:** `tree.*`, `ariadne.*` (`scene`, `scene_focus`,
     `focus`, `permissions.app`, `main_window.shows`), `args`, `argv`, and the hole nodes
-    themselves.
+    themselves. The action caps the document asks for itself (`ariadne.limits.action_max_*`) are
+    the exception under `ariadne` (SH17d-11, 5.5).
   - **Both write, and the last write the shell applies wins:** `viewers.main.camera.*`. The camera
     controller writes it from input, and a program writes it from code.
   - **The world's, refused from the child while a world runs:** `scene.world`, `physics`,
@@ -649,7 +650,9 @@ process with a `TypeError`, as room-call does.
 
 **Handles.** A host object crosses as a handle, in a table per sandbox process (`cbor_handles`).
 The shell sends `release {handle}` when it drops the object, and drops every handle when the
-process stops.
+process stops. As built, the one host object a call's arguments carry is a dataset's output, by
+the reference the child holds for it (SH17d-10, 5.5): it lives as long as the child holds the
+output, so it needs no release.
 
 #### 3. Notifications and the widgets' read lane
 
@@ -903,9 +906,10 @@ says *not isolated*. A setting refuses such documents instead.
 whose sandbox process the OS does not confine says *not isolated* on its badge.
 `SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
 reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
-the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
-`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
-and the badge goes there: Windows first (5.7).
+the one it moved out to, 4.14). `processes.own` stayed off by default (SH17-Q10) until SH17e-6,
+whose default, `confined`, is on exactly where the platform confines the process (5.7). SH17e
+makes `confined()` true on a platform once the confinement above is applied and checked before
+`Hello`, and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -1782,7 +1786,8 @@ land.
 
   A link that leads anywhere else crosses as its node's own value, as before. A data store link
   (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those. Its dataset's status,
-  error and progress cross too since SH17d-9 (5.5), read-only; nothing else of the store does.
+  error and progress cross too since SH17d-9 (5.5), read-only, and its `rev` and its outputs, by
+  reference, since SH17d-10; nothing else of the store does.
 - **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
   `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
   entries a message. Not as state: a link is the shell's record, not a write of the application's,
@@ -2549,7 +2554,9 @@ presenter does in process.
     DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
     them, which SH17e's win32k lockdown forbids. cvcMedia's recorder uses neither, so a recipe
     built without `dxva2`, `d3d11va` and `mediafoundation` (or a decode-only variant for
-    `ari-sandbox-media`) would remove them; a cvcpkg change;
+    `ari-sandbox-media`) would remove them; a cvcpkg change. Done: `ffmpeg-lgpl` 7.1.2+cvc.4
+    (cy-pca/cvcpkg#684) is built without them, and `ari-sandbox-media` has the win32k lockdown
+    (5.7, SH17e-1);
   - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
     sandboxed applications' videos say their process plays no media until it builds and ships
     `ari-sandbox-media`;
@@ -2833,7 +2840,7 @@ Joe's ruling: fix it, read-only, for those leaves alone.
   before it starts. That is an output the document puts itself, with `data-put`
   (`DataStore::set_output`), from `(state-data-get "data.ct.volume")`, the decoder's volume. Both
   are outputs of the store node, which do not cross, so its start still never comes in its own
-  process.
+  process. Ruled 2026-12-25: they cross by reference (SH17d-10, below).
 - **Tested** (`ariadne_sandbox_replica_test`):
   - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: each leaf, below one, a
     delete and a reset that take one, at the apply too, and the entry's other keys as before;
@@ -2843,6 +2850,83 @@ Joe's ruling: fix it, read-only, for those leaves alone.
   - `Shell.ADocumentThatWaitsForItsDataStartsInItsOwnProcess`: tight_cocone_lab's gate, reduced,
     starts in its own process; a dataset whose file is missing is read with its error; a write to
     a status from its process is refused and answered.
+
+**SH17d-10: a dataset's outputs, by reference.** volume_filters' `on_tick` puts the decoder's
+volume again under another name and starts once that one is there:
+`(data-put "ct" "original" (state-data-get "data.ct.volume"))`, then
+`(not (is-null (state-data-get "data.ct.original")))`. In its own process neither output was
+there, so it never started. The ruling (2026-12-25, via the coordinator): the shell lets the
+document copy an output by name, with no change a document can see, and the dataset's `rev`
+read-only beside its status. Choice (A): the child holds each output by reference, and the shell
+puts the store's own payload in its place. Not (B), an output that crosses itself: a call's
+arguments are at most 64 KiB of CBOR (4.5), and a volume is megabytes, so it would need a bulk
+path, and a copy of each output in the child, for a document that only passes it on.
+
+- **Presence.** For each dataset SH17d-9 mirrors, each output of its store node is in the child's
+  replica under the entry (`<entry>.<item>`): each child of the store node that is no key of the
+  store's own (`data_store_key`: status, error, progress, bytes, sha256, uri, canonical, as,
+  size, rev, files) and whose payload a program reads as a data object (`state-data-get`; not a
+  value, read as a copy, nor bytes). Its node has the store's value, and on its `data()` a
+  `SandboxDataOutput {id}`, the reference the shell gave it, under its own codec
+  (`register_sandbox_codecs`, which ari-sandbox registers on its replica's shard at open). The
+  reference is the replica's, a new one for each store node an entry's output is given for; a new
+  payload on the same node keeps it.
+  - It goes as the status leaves go (in the snapshot at open, and each time the store node's
+    revision moves); one the store no longer has, or a dataset no longer bound, goes from the
+    child.
+  - A payload is looked at again only when its node's revision moves.
+  - `rev` joins the status leaves (`kDatasetStatusLeaves`): a document polls it to see an output
+    change.
+- **Read.** `(state-data-get "data.ct.volume")` in the child returns a data object, as in process,
+  so `is-null` is false once the output is there.
+- **Crossing.** The child encodes a host call's arguments with a handle table
+  (`SandboxOutputHandles`): a reference crosses as its id, under `kCborHandleTag`. Any other data
+  object still does not cross, with 4.5's `TypeError`.
+- **Resolving.** `run_call` decodes them with `SandboxOutputLookup` over the mount's replica: an id
+  names one of the outputs its datasets have now, and reads as a data object of the store's own
+  payload, as `state-data-get` gives it in process. An id that names none refuses the call with a
+  `TypeError`. The verb then runs as before: `data-put` copies the output inside the store.
+  Nothing bulk crosses either way, and no data object crosses back.
+- **Read-only.** The gate holds the outputs it sent (`MountWriteGate::set_dataset_outputs`, each
+  frame and at open): a write at or below one, or a reset or delete that takes one, is refused
+  ("a key the shell owns (its dataset's output original)"), and answered with the store's value
+  and the reference.
+- **Left for later.** An output a program reads as a value or as bytes does not cross. A program
+  that stores a reference elsewhere in its own state keeps it in its process alone: the gate
+  refuses its codec from the child. A job's debug print shows the reference's C++ type, not the
+  payload's.
+- **Tested** (`ariadne_sandbox_replica_test`):
+  - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: `rev` and an output, below
+    one, a delete that takes one, at the apply too;
+  - `Replicated.ADatasetsOutputsAreInTheChildByReference`, against a real ari-sandbox-test: at
+    open, read back through `SandboxOutputLookup` as the store's payload, a new payload, a new
+    output, a value and bytes left out, writes to an output and to `rev` refused and answered, an
+    output removed, the entry linked to another store node;
+  - `Shell.ADocumentPutsItsDataAgainUnderAnotherNameInItsOwnProcess`: volume_filters' gate,
+    reduced, starts in its own process, and the store's `original` is the decoder's volume, the
+    same object. It fails without SH17d-10.
+
+**SH17d-11: the action caps an application asks for itself.** Found in SH17d-10's trial on #2101's
+master. A mounted document may set its own action caps, up to the most its outer document allows
+(`limits.own_max.<cap>`), in its `state:` or from its programs (ARIADNE_SPEC.md 7.5, guide 2.2).
+Its `state:` counted in its own process too, as the shell writes the seeds. What its programs wrote
+did not: the gate held every key under `ariadne`.
+
+- **Taken.** A value on `ariadne.limits.action_max_steps`, `action_max_time` or
+  `action_max_memory` of the mount itself (`kOwnActionCaps`). Every other key under `ariadne` is
+  still refused, one above or below those three included, and so is anything but a value on them. A
+  document withdraws a request with an empty value.
+- **A request, no more.** `Runtime::Impl::action_caps` reads it in the shell at each submission,
+  as it reads one written in the shell's process: it counts only when the entry's
+  `limits.own_max.<cap>` is there, held to that and to the outer document's own cap. Those leaves
+  are the shell's, outside the mount, where the gate takes nothing.
+- **Tested.**
+  - `MountWriteGateCaps.ItsOwnActionCapsPassAndNothingElseUnderAriadne`
+    (`ariadne_sandbox_replica_test`): the three, their neighbours under `ariadne`, another mount's,
+    the root's and the shell's leaves;
+  - `Programs.ItsOwnActionCapsAreARequestAsInTheShellsProcess` (`ariadne_sandbox_programs_test`),
+    in the shell's process and in its own: a request not allowed, allowed, over the most, over the
+    shell's own cap, and withdrawn; and writes to another application's caps and to the shell's.
 
 ### 5.6 As built in SH17f
 
@@ -3020,20 +3104,22 @@ covers a post from the host and a send from one of the shell's programs.
   CPU rate cap is not set (optional in 4.7).
 - **The mitigations, at creation:** win32k system calls off, no child processes (the child process
   policy), no images from remote or low-label files, strict handle checks, extension points off,
-  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
-  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
-  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
-  included), so a media application keeps *not isolated* until the follow-up that turns win32k
-  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
-  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
-  load at the first decode); `ari-sandbox` has no FFmpeg.
+  dynamic code prohibited. `ari-sandbox-media` gets the same. It first ran with win32k calls on,
+  since cvcpkg's ffmpeg-lgpl imported `user32`, `gdi32` and `ole32`, and so was not
+  `confined()` (coordinator's ruling: confined means every part of 4.7, win32k included). Its
+  follow-up pins `ffmpeg-lgpl` 7.1.2+cvc.4 (cy-pca/cvcpkg#684), built without DXVA2, D3D11VA and
+  Media Foundation, whose libraries import none of the three, and drops the exception: a media
+  application now has no badge on Windows. It loads FFmpeg in its warm-up
+  (`cvc::media::warm_up_media_decoder`), since a confined process can load no library, so one
+  that plays nothing now loads it too (5.5 had it load at the first decode); `ari-sandbox` has no
+  FFmpeg.
 - **The shell's check**, at `Hello`, before the application's first byte: its integrity is
   untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
   it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
   holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
   (&lt;what&gt;)*, and the application stops with that reason.
-- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
-  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+- **`confined()`** is that check's result, for `ari-sandbox-media` as for `ari-sandbox`.
+  `sandbox_processes_confined()` says whether this build
   confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
   build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
   Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
@@ -3083,9 +3169,10 @@ mapped each.
 
 `OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
 entry and the title, also after a Quit and open; the *not isolated* test now starts its process
-with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
-(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
-sandbox suites run confined on Windows as they are.
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is confined, win32k
+lockdown included, and loaded FFmpeg in its warm-up (it checked that it had not), and
+`Move.AMoveStartsTheSandboxAnOpenStarts` that its application has no badge where the platform
+confines. The other sandbox suites run confined on Windows as they are.
 
 **Found.** The state accounting counts a key at 256 bytes plus its name and value
 (`kSandboxStateNodeBytes`), but a key costs the process several times that. In
@@ -3099,8 +3186,6 @@ limit before its own accounting parks it.
 - The accounting's cost of a key against the process's own, or headroom in the OS limit over the
   cap: a decision for 4.8.
 - The CPU rate cap, and a memory limit for the decode-only process.
-- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
-  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
 
 **SH17e-2, Linux.** The same files, on x86-64 and aarch64; elsewhere on Linux `confined()` stays
@@ -3260,6 +3345,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
     shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - It closes every descriptor it inherited before it waits. Two launchers that fork at the same
+    moment can each leave their child the write end of the other's pipe, and two children that
+    waited with those open both stayed there until the 15 s limit for `Hello`.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
     the scope share none the user may write (an ssh session's, a system service's), the user's
     systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
@@ -3416,6 +3504,145 @@ release's `publish-cvcpkg.yml`.
 - 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
   the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
 
+**SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
+`sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)
+turn both on where they land without a change here.
+
+- **`processes.own` by default** (SH17-Q10). It takes `1`, `0` or `confined`, and `confined` is
+  the default, for the slot's literal and for a leaf that holds none: on where the platform
+  confines the processes the shell starts (`Runtime::Impl::processes_of`, through
+  `unconfined_why`: the shell starts processes, and `SandboxOptions::platform_confines`, which is
+  `sandbox_processes_confined()`), off elsewhere. `ProcessesSpec::own` is an enum (`off`, `on`,
+  `confined`); the loader and the schema take the third value.
+  - **Why a value of its own.** A checkbox writes its default into its key the first time it is
+    drawn, and SH16 keeps `shell.settings`: a platform's answer written there as `0` would stay
+    after its confinement arrived. So Settings shows `own` as a radio, *Run each in a process of
+    its own*: *Where this computer can isolate it* (`confined`, the default), *Always* (`1`),
+    *Never* (`0`).
+  - **The kept 0, migrated once** (coordinator 2026-12-19, Joe can say no). The earlier checkbox
+    wrote `0` the first time Settings drew it, so a kept `0` was nobody's choice, the owner's
+    included. At the first load with kept settings, `AppRuntime`'s restore
+    (`confine_kept_processes`) reads a kept `0` (or `false`) of a slot's bound `own` as
+    `confined`, once, and writes the mark `own_migrated` beside it, which is kept with the rest;
+    a store that has kept nothing yet is marked at once. With the mark, a `0` chosen later stays.
+    It only moves toward isolation, so it is safe for someone who did choose off: *Never* again
+    keeps it. An `own` the host set over before the load (`--set`) is the host's: neither changed
+    nor marked.
+  - Where the platform confines the process, every top-level `file:` or `remote:` document in
+    the shell now runs in a process of its own unless Settings says *Never*: on Windows, and on
+    Linux and macOS since SH17e-2 and SH17e-4 (merged before this part).
+- **The refusal** (SH17-Q9's setting). `processes.refuse_unconfined`, off by default, and in
+  Settings *Refuse documents that would run not isolated*, refuses exactly the documents the shell
+  would otherwise badge *not isolated*, before any of them runs, with the reason in the entry's
+  `error` and the *Not opened* notice, then *and the shell refuses documents that would run not
+  isolated (its Refuse documents that would run not isolated setting)*, as the unsigned refusal
+  names its setting:
+  - before a process starts (`open_or_start`, by `unconfined_why`): *this shell starts no process
+    of its own for it* (a build without protobuf), or *this platform does not confine the
+    processes the shell starts*;
+  - at its process's `Hello`, where the process that answered is not confined
+    (`SandboxOptions::confine` off; `ari-sandbox-media` on Windows until it had the win32k
+    lockdown): *its process is not confined (&lt;binary&gt;)*. The process is closed and its
+    routes let go, as at a refusal after its open.
+
+  It is read when a document opens, as the slot's other settings are; one already running keeps
+  running, badged. With `own` `0` a document runs in the shell's process unbadged, as chosen, and
+  is not refused. A move out (SH17f) does not read it.
+- **The test hook** (coordinator 2026-12-19, Joe can say no: test-only).
+  `SandboxOptions::platform_confines` stands for the platform a CI leg is not on: with it true and
+  `confine` off, a Linux or macOS leg starts the process a confining platform would, and sees it
+  refused at its `Hello`; with it false, Windows sees an unconfined platform's default and
+  refusal. Only a build with the tests reads it: CMake defines `CVC_SANDBOX_TEST_HOOKS` on
+  `ariadne.cpp` when `CVC_BUILD_TESTS` is on, and any other build takes
+  `sandbox_processes_confined()`, so no caller can say a platform confines when it does not.
+- **At `Hello`, before anything of it** (coordinator 2026-12-19, Joe can say no). The refusal
+  comes before `open_mount` and the replica's snapshot, so the shell applies none of the process's
+  state and shows none of its windows.
+
+**Tests** (`ariadne_sandbox_process_test`, every leg):
+
+- `ItsOwnIsOnByDefaultWhereThePlatformConfinesItsProcesses`: no leaf, then `confined`, start a
+  process; `0` keeps it in the shell's process, unbadged;
+- `ItsOwnIsOffByDefaultWhereThePlatformConfinesNone`: no leaf and `confined` run it in the shell's
+  process, unbadged; `1` starts one, badged *not isolated*;
+- `ADocumentThatWouldRunNotIsolatedIsRefusedWhereTheSettingSaysSo`: refused before a process
+  starts, naming the platform and the setting, with nothing run; `own` `0` opens; the setting off
+  opens it badged;
+- `ADocumentIsRefusedWhenTheShellStartsNoProcessForIt`: with `available` off, unbadged by default,
+  badged with `own` `1`, and refused with the setting;
+- `AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused`: started, then refused at its
+  `Hello`, naming its binary, its process closed, nothing run, nothing under its scope in the tree
+  and none of its windows shown;
+- `WhereThePlatformConfinesItsProcessesTheDefaultOpensItConfined`: on a confining platform
+  (Windows), the default opens it in a confined process, unbadged, with the setting on;
+- `AriSandboxLoader.ASlotsProcessesIsReadAndABadOneWarns` and
+  `TheSchemaTakesASlotsProcessesAndFindsItsMistakes`: `confined` and `refuse_unconfined`, and their
+  bad values;
+- `SavedSettingsRuntime.AKeptOwnOfZeroReadsConfinedOnceAndAZeroChosenAfterItStays`
+  (`ariadne_saved_settings_test`): a kept `0` reads `confined` once and is marked; a `0` chosen
+  after the mark stays; a `--set` `0` is the host's and not marked; a store that kept nothing is
+  marked at its first load.
+
+### 5.8 As built in SH17g
+
+**The golden with SH17 on.** This covers SH15's `shell_remote_golden` and its picture,
+`cvcgl_shell_remote_golden`. Both now load the shell with its settings as they ship:
+`processes.own` is `confined`.
+
+- **Where the platform confines its processes** (`sandbox_processes_confined()`: Windows, Linux
+  since SH17e-2 and macOS since SH17e-4), each application a post's link opens runs in a process
+  of its own. SH15's checks hold there.
+- **Elsewhere,** the applications run in the shell's process, as SH15 has them.
+
+SH17e-6's pins to `own` `0` are gone. The GL-free golden starts `ari-sandbox-test`, which has the
+probes; the picture starts `ari-sandbox`.
+
+**SH15's checks, as they were, with its waits longer and one reading changed:**
+
+- **Its waits.** A minute, up from 15 s, as the sandbox suites wait for a process. Each opening now
+  starts a process, and on a loaded machine (this one at 100% CPU with other builds) one sat in
+  `starting` past 15 s.
+- **The busy loop's notice.** In a process of its own, the application's readings come as its
+  process sends them, not with the frame.
+  - The runtime host draws its fifty frames in well under a second, before three held frames'
+    readings have come.
+  - So the check steps on, a frame and a 5 ms wait at a time (at most 400 frames), until the
+    notice is posted, as `ariadne_sandbox_programs_test`'s does.
+
+**Two checks more** (`shell_remote_golden`, both hosts). Both skip where the platform confines
+none.
+
+- `ItsProcessIsConfinedAndRefusedWhatTheSandboxForbids`:
+  - The opened application's process is its own, confined, and `ari-sandbox-test`. The feed, a
+    local application, is in the shell's process. The application's badge has no *not isolated*.
+  - From inside the process, SH17e's probes are refused (4.7):
+    - the user's file (the feed the test wrote);
+    - a file of its own making;
+    - a socket to its own site;
+    - starting a process, and opening the shell's;
+    - the clipboard;
+    - executable memory (printed, not checked, on macOS: SH17e-4's `MAP_JIT`).
+  - It runs on afterwards, and its `http-get` to its site, which goes through the shell, still
+    answers 200.
+- `KillingItsProcessLeavesTheShellAndTheFeedRunning`:
+  - The application's process is killed from outside (`TerminateProcess`, `SIGKILL`).
+  - Its entry stops with its reason, and the shell posts it.
+  - The shell draws on. The feed, nicotina's stand-in, still answers, and its credential still
+    works.
+  - Another post's link opens that application in a confined process of its own.
+
+**The picture.** `cvcgl_shell_remote_golden` checks that the application runs in a confined
+process of its own where the platform confines one. It compares its scene window with the same
+golden. On Windows (Intel Arc) the picture with the process matched the one with the application in
+the shell's process: largest channel difference 4, and 14866 pixels differing at all, the same both
+ways.
+
+**Found.** In a process of its own, a document's programs read `data.<name>` as the link node's own
+value. So `(state-get "data.sun.status")` returned nothing there, though the document's windows
+showed the status, since the shell draws them. SH17d-9 (transfix/libcvc#2027, 5.5) sends a dataset's
+status, error and progress to its process, read-only. So the golden reads the status as SH15 does,
+from a program in the application's scope, which runs in its process.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled
@@ -3547,7 +3774,8 @@ decided first, then the alternatives that were weighed, kept as history.
   - Alternative: always refuse on such platforms.
 - **SH17-Q10. The default.**
   - **Decided:** off until SH17e, since without confinement a sandbox process buys only crash
-    isolation. Then on, wherever confinement exists.
+    isolation. Then on, wherever confinement exists. SH17e-6 built that as `own`'s default,
+    `confined` (5.7).
 - **SH17-Q11. Crashes** (4.8).
   - **Decided:** no automatic restart. The feed posts a notice, whose window has Restart.
   - Alternative: one automatic restart, then stop.

@@ -108,6 +108,14 @@ const char *op_words(cvc::state_mutation_op op) {
   return "an operation";
 }
 
+// SH17d-11 whether the write is a value on one of the action caps a document asks for itself: that
+// key of its own mount's ariadne.limits, and nothing above or below it.
+bool asks_own_cap(cvc::state_mutation_op op, const std::vector<std::string> &rest) {
+  return op == cvc::state_mutation_op::set_value && rest.size() == 3 && rest[0] == "ariadne" &&
+         rest[1] == "limits" &&
+         std::find(kOwnActionCaps.begin(), kOwnActionCaps.end(), rest[2]) != kOwnActionCaps.end();
+}
+
 std::string join(const std::vector<std::string> &segs, std::size_t n) {
   std::string out;
   for (std::size_t i = 0; i < n && i < segs.size(); ++i)
@@ -139,17 +147,35 @@ void MountWriteGate::set_datasets(std::vector<std::string> entries) {
     _datasets = std::move(entries);
 }
 
+void MountWriteGate::set_dataset_outputs(std::vector<std::string> paths) {
+  std::lock_guard<std::mutex> l(_mu);
+  if (paths != _outputs)
+    _outputs = std::move(paths);
+}
+
 std::string MountWriteGate::dataset_refusal(const cvc::state_mutation &m) const {
   const bool subtree = subtree_op(m.op);
+  const auto owned = [&](const std::string &key, const std::string &what) {
+    if (at_or_below(m.path, key))
+      return "a key the shell owns (its dataset's " + what + ")";
+    if (subtree && at_or_below(key, m.path))
+      return std::string(op_words(m.op)) + " that takes its dataset's " + what + " with it";
+    return std::string();
+  };
   for (const std::string &entry : _datasets)
-    for (const std::string_view leaf : kDatasetStatusLeaves) {
-      const std::string key = entry + cvc::state::SEPARATOR + std::string(leaf);
-      if (at_or_below(m.path, key))
-        return "a key the shell owns (its dataset's " + std::string(leaf) + ")";
-      if (subtree && at_or_below(key, m.path))
-        return std::string(op_words(m.op)) + " that takes its dataset's " + std::string(leaf) +
-               " with it";
-    }
+    for (const std::string_view leaf : kDatasetStatusLeaves)
+      if (std::string why =
+              owned(entry + cvc::state::SEPARATOR + std::string(leaf), std::string(leaf));
+          !why.empty())
+        return why;
+  // SH17d-10 an output it holds by reference: the store's, by its name.
+  for (const std::string &path : _outputs) {
+    const std::size_t dot = path.rfind(cvc::state::SEPARATOR);
+    if (std::string why =
+            owned(path, "output " + path.substr(dot == std::string::npos ? 0 : dot + 1));
+        !why.empty())
+      return why;
+  }
   return std::string();
 }
 
@@ -287,7 +313,8 @@ std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
       if (std::none_of(own.begin(), own.end(),
                        [&](const std::string &id) { return id_matches(id, rest[1]); }))
         return "a key the shell owns (tree)";
-    } else if (top == "tree" || top == "ariadne" || top == "args" || top == "argv") {
+    } else if (top == "tree" || (top == "ariadne" && !asks_own_cap(m.op, rest)) || top == "args" ||
+               top == "argv") {
       return "a key the shell owns (" + top + ")";
     }
     if (world_running()) {

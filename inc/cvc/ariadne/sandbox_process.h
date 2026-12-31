@@ -46,9 +46,8 @@
 // sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
 // confined (<what>)". confined() is then true, and the shell badges the application "not
 // isolated" only where it is false: every platform but Windows, Linux and macOS until their own
-// SH17e parts, and ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg
-// imports user32 and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked
-// there.
+// SH17e parts. ari-sandbox-media is confined as ari-sandbox is, win32k lockdown included on
+// Windows: its FFmpeg (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4) imports neither user32, gdi32 nor ole32.
 //
 // On Linux (SH17e-2) it is started in user, mount, PID, network, IPC and UTS namespaces of its own
 // where the kernel makes them; ari-sandbox is then its PID namespace's init, and forks the process
@@ -226,6 +225,12 @@ struct SandboxOptions {
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
+  // SH17e-6: whether the platform confines the processes this shell starts
+  // (sandbox_processes_confined()). Where it does, a slot's processes.own is on by default, and a
+  // document refused when it would run not isolated may start a process, to be checked at its
+  // Hello. A test sets it to stand for the platform it is not on; only a build with the tests
+  // (CVC_BUILD_TESTS: CVC_SANDBOX_TEST_HOOKS) reads it, and any other takes the platform's answer.
+  bool platform_confines = sandbox_processes_confined();
 };
 
 class SandboxLauncher;
@@ -255,10 +260,10 @@ public:
   std::filesystem::path binary() const;
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
-  // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
-  // lockdown until cvcpkg's ffmpeg-lgpl fix, on Linux (SH17e-2) and on macOS (SH17e-4); false
-  // elsewhere until SH17e confines it there, and with SandboxOptions::confine off. The shell badges
-  // an application whose process is not confined "not isolated".
+  // is running. True on Windows (SH17e-1), ari-sandbox-media's included, on Linux (SH17e-2) and on
+  // macOS (SH17e-4); false elsewhere until SH17e confines it there, and with
+  // SandboxOptions::confine off. The shell badges an application whose process is not confined "not
+  // isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;

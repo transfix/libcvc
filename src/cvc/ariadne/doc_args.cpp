@@ -17,7 +17,7 @@ namespace ariadne {
 
 const char *arg_type_name(ArgSpec::Type type) {
   switch (type) {
-  case ArgSpec::Type::Bool:
+  case ArgSpec::Type::Boolean:
     return "bool";
   case ArgSpec::Type::Int:
     return "int";
@@ -34,7 +34,7 @@ bool canonical_arg_value(ArgSpec::Type type, const std::string &in, std::string 
   case ArgSpec::Type::String:
     out = in;
     return true;
-  case ArgSpec::Type::Bool:
+  case ArgSpec::Type::Boolean:
     if (in == "true" || in == "1" || in == "yes" || in == "on") {
       out = "true";
       return true;
@@ -169,7 +169,7 @@ DocumentArgs parse_document_args(const std::vector<ArgSpec> &spec,
     const ArgSpec *a = find_option(spec, name);
     if (!a && !has_text && name.rfind("no-", 0) == 0) { // --no-flag clears a bool
       const ArgSpec *neg = find_option(spec, name.substr(3));
-      if (neg && neg->type == ArgSpec::Type::Bool) {
+      if (neg && neg->type == ArgSpec::Type::Boolean) {
         set_value(out, neg->name, "false");
         continue;
       }
@@ -178,7 +178,7 @@ DocumentArgs parse_document_args(const std::vector<ArgSpec> &spec,
       out.errors.push_back("unknown option '--" + name + "'");
       continue;
     }
-    if (a->type == ArgSpec::Type::Bool && !has_text) {
+    if (a->type == ArgSpec::Type::Boolean && !has_text) {
       set_value(out, a->name, "true"); // a bare --flag never consumes the next token
       continue;
     }
@@ -231,7 +231,7 @@ std::string format_document_usage(const std::string &invocation, const std::stri
   for (const ArgSpec &a : spec) {
     std::string left = a.positional ? "<" + a.name + ">"
                                     : "--" + a.name +
-                                          (a.type == ArgSpec::Type::Bool
+                                          (a.type == ArgSpec::Type::Boolean
                                                ? ""
                                                : " <" + std::string(arg_type_name(a.type)) + ">");
     std::string right = a.help;
@@ -255,7 +255,7 @@ namespace se = cvc::state_exec;
 
 se::value_t typed_value(ArgSpec::Type type, const std::string &canonical) {
   switch (type) {
-  case ArgSpec::Type::Bool:
+  case ArgSpec::Type::Boolean:
     return se::value_t(canonical == "true");
   case ArgSpec::Type::Int: {
     std::int64_t v = 0;

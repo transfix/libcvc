@@ -15,6 +15,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // is_async_future
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h>        // data_object_text
 #include <cvc/state/state_exec/detail/lock_home.h> // lock_ops, the lock objects' type names
 #include <cvc/state/state_exec/evaluator.h>        // evaluation_stats
 #include <cvc/state/state_exec/exceptions.h>       // class_chain, field
@@ -173,7 +174,7 @@ private:
           } else if constexpr (std::is_same_v<T, native_fn>)
             out_ += "<native_fn>";
           else if constexpr (std::is_same_v<T, data_object_ptr>)
-            out_ += arg ? "<data_object:" + arg->type_name + ">" : "<data_object:null>";
+            out_ += arg ? data_object_text(*arg) : "<data_object:null>";
           else if constexpr (std::is_same_v<T, generator_ptr>)
             out_ += arg && arg->exhausted ? "<generator:exhausted>" : "<generator>";
           else
@@ -933,6 +934,7 @@ value_t call_here(exec_context &ctx, const data_job::call_request &call) {
 value_t run_to_completion(exec_context *ctx, data_job &job) {
   std::optional<exec_context> own; // a call from outside any state_exec work: a run of its own
   exec_context &c = ctx ? *ctx : own.emplace();
+  const detail::data_job_running running(c); // its steps and the calls it makes
   for (;;) {
     const std::size_t before = job.nodes();
     job.bind(&c);
@@ -983,11 +985,15 @@ value_t run_data_job(exec_context *ctx, std::unique_ptr<data_job> job,
   for (;;) {
     const std::size_t before = job->nodes();
     job->bind(ctx);
-    const bool done = job->step(slicing ? scope->remaining() : 0);
+    bool done;
+    {
+      const detail::data_job_running running(*ctx);
+      done = job->step(slicing ? scope->remaining() : 0);
+    }
     count_data_nodes(ctx, job->nodes() - before);
     if (done) {
       value_t r = job->result();
-      return then ? then(std::move(r)) : r;
+      return then ? then(std::move(r)) : r; // the native call finishing, as if it had no job
     }
     const data_job::call_request *pending = job->pending_call();
     const native_fn *fn = pending ? std::get_if<native_fn>(&pending->fn->v) : nullptr;
@@ -996,6 +1002,7 @@ value_t run_data_job(exec_context *ctx, std::unique_ptr<data_job> job,
     const data_job::call_request call = *job->take_call();
     value_t value;
     {
+      const detail::data_job_running running(*ctx);
       detail::native_nesting level(*ctx, call.who);
       value = (*fn)(call_args(call.args, ctx));
     }

@@ -1,0 +1,79 @@
+# canvas_main_window.ari — golden: a desktop of application icons behind every window
+# (docs/roadmap/ARIADNE_CANVAS.md 5.1, CV5). The main window shows a canvas: a gradient sky across
+# it, then four icons, each a group of a rounded tile, a picture and its name, hit as a whole; the
+# second one lit, as a document lights the icon under the pointer. A window stands over part of
+# it. Its view is 960 x 720, the harness's size, so a unit is a pixel.
+
+meta:
+  name: golden canvas_main_window
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+main_window:
+  show: canvas
+  color: "#0b0f18"
+  canvas:
+    bind: desk
+    view: [0, 0, 960, 720]
+
+state:
+  desk:
+    shapes:
+      sky:
+        kind: rect
+        w: 960
+        h: 720
+        fill: "linear-gradient(160deg, #2b3a55, #0b0f18)"
+        hit: none
+        z: -1
+      sun: {kind: circle, cx: 820, cy: 120, r: 60, fill: "#eda10033", hit: none, z: -1}
+      a: {kind: group, translate: "40, 40", hit: whole, tip: Counter}
+      a_tile: {kind: rect, parent: a, w: 96, h: 96, r: 12, fill: "#ffffff14"}
+      a_icon:
+        kind: image
+        parent: a
+        src: file://data/canvas/checker.png
+        x: 24
+        y: 12
+        w: 48
+        h: 48
+        sampling: nearest
+      a_name: {kind: text, parent: a, x: 48, y: 70, text: Counter, size: 13, anchor: middle,
+               fill: "#e8e8e8"}
+      b: {kind: group, translate: "40, 160", hit: whole, tip: Feed}
+      b_tile: {kind: rect, parent: b, w: 96, h: 96, r: 12, fill: "#ffffff40",
+               stroke: "#6cb4ff", width: 2}
+      b_icon: {kind: circle, parent: b, cx: 48, cy: 36, r: 22, fill: "#1baf7a"}
+      b_name: {kind: text, parent: b, x: 48, y: 70, text: Feed, size: 13, anchor: middle,
+               fill: "#ffffff"}
+      c: {kind: group, translate: "40, 280", hit: whole, tip: Notes}
+      c_tile: {kind: rect, parent: c, w: 96, h: 96, r: 12, fill: "#ffffff14"}
+      c_icon: {kind: polygon, parent: c, points: "30,14 66,14 66,58 30,58", fill: "#eda100"}
+      c_lines: {kind: path, parent: c, d: "M 36 26 L 60 26 M 36 36 L 60 36 M 36 46 L 54 46",
+                stroke: "#3a3a3a", width: 2}
+      c_name: {kind: text, parent: c, x: 48, y: 70, text: Notes, size: 13, anchor: middle,
+               fill: "#e8e8e8"}
+      d: {kind: group, translate: "40, 400", hit: whole, tip: Sprites}
+      d_tile: {kind: rect, parent: d, w: 96, h: 96, r: 12, fill: "#ffffff14"}
+      d_icon:
+        kind: sprites
+        parent: d
+        src: file://data/canvas/sheet.png
+        sheet: "4,1"
+        w: 20
+        h: 20
+        at: "26,36 48,36 70,36"
+        frames: "0,1,2"
+        sampling: nearest
+      d_name: {kind: text, parent: d, x: 48, y: 70, text: Sprites, size: 13, anchor: middle,
+               fill: "#e8e8e8"}
+
+root:
+  - window: Notes
+    id: notes_win
+    pos: [420, 260]
+    size: [360, 200]
+    children:
+      - text: A window over the desktop. The icons are behind it, on the main window.

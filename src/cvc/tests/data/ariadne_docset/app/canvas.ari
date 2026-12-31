@@ -1,0 +1,45 @@
+# canvas.ari — a canvas in the browser (src/arigl/web/test/arigl_web_canvas.mjs; docs/roadmap/
+# ARIADNE_CANVAS.md, CV4): three shapes to pick and a text, drawn by arigl-web's ImGui in WebGL2
+# and by ari's terminal page. A click on a shape writes its name to canvas.picked (pick:), and the
+# text under the canvas says which; each change is printed too, so a test reads it from the page's
+# console. The pointer over the canvas is kept at canvas.hover (pointer:): its point, in canvas
+# units (one a px), tells a test where the canvas's box is on the page.
+
+meta:
+  name: canvas
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+init: |
+  (begin (state-set "canvas.picked" "") (state-set "canvas.said" ""))
+on_tick: |
+  (if (!= (state-get "canvas.picked") (state-get "canvas.said"))
+    (begin
+      (state-set "canvas.said" (state-get "canvas.picked"))
+      (print (str-concat "canvas: picked " (state-get "canvas.picked")))))
+
+state:
+  board:
+    shapes:
+      red: { kind: rect, x: 20, y: 20, w: 120, h: 90, r: 6, fill: "#e03030", tip: Red }
+      green: { kind: circle, cx: 220, cy: 65, r: 45, fill: "#30c050", tip: Green }
+      blue: { kind: polygon, points: "290,110 340,20 390,110", fill: "#3060e0", tip: Blue }
+      label: { kind: text, x: 20, y: 140, text: Pick a shape, size: 16, fill: "#ffffff",
+               hit: none }
+
+windows:
+  - window: Canvas
+    pos: [40, 40]
+    size: [460, 320]
+    children:
+      - canvas: Board
+        bind: board
+        size: [410, 180]
+        background: { color: "#11151c" }
+        pick: canvas.picked
+        pointer: canvas.hover
+      - text: ""
+        bind: |-
+          (str-concat "picked: " (state-get "canvas.picked"))

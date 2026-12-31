@@ -480,6 +480,13 @@ const std::vector<classify_case> &classify_cases() {
       {"(<- (f (a)) (v))",
        {"(<- (f (a)) (v)) => code", "(f (a)) => syntax", "(a) => syntax", "(v) => code"}},
       {"(<<- x (v))", {"(<<- x (v)) => code", "(v) => code"}},
+      // ++x and x++ (Joe, 2026-12-25): the place as <-'s is, nothing else.
+      {"(++ x)", {"(++ x) => code"}},
+      {"(post-- (nth (xs) (i)))",
+       {"(post-- (nth (xs) (i))) => code", "(nth (xs) (i)) => syntax", "(xs) => code",
+        "(i) => code"}},
+      {"(-- @a.b)", {"(-- (ref \"a.b\")) => code", "(ref \"a.b\") => syntax"}},
+      {"(post++ (f (a)))", {"(post++ (f (a))) => code", "(f (a)) => syntax", "(a) => syntax"}},
       {"(ref \"a\" (i))", {"(ref \"a\" (i)) => code", "(i) => code"}},
       {"(quote (a (b)))", {"(quote (a (b))) => code", "(a (b)) => data", "(b) => data"}},
       {"'(a '(b))",

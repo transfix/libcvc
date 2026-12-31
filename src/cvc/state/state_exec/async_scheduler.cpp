@@ -558,6 +558,7 @@ process_ptr async_scheduler::make_submitted(int pid, const execute_options &opts
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -808,8 +809,10 @@ void async_scheduler::execute_process_step(const process_ptr &pp, uint64_t max_r
         proc.state.stats.add_step_time(
             std::chrono::duration<double>(clock::now() - step_start).count() -
             proc.step_async_wall);
+      // A parked sender's wait that outlived its time limit ends it as the cap does (IO-1).
       const bool out_of_time =
-          dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired();
+          dynamic_cast<const wait_time_limit_exceeded *>(&e) != nullptr ||
+          (dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired());
       kill_process(proc, out_of_time ? "time_limit_exceeded" : e.what());
       return;
     }
@@ -1606,10 +1609,17 @@ int async_scheduler::deliver_to_receivers(const std::string &path, const value_t
     e.value = msg;
     return post_routed(std::move(home), std::move(e)) > 0 ? 0 : -1;
   }
-  return deliver_home(path, msg, false);
+  return deliver_home(path, msg, false, /*tee=*/true);
 }
 
-int async_scheduler::deliver_home(const std::string &path, const value_t &msg, bool uncapped) {
+int async_scheduler::deliver_home(const std::string &path, const value_t &msg, bool uncapped,
+                                  bool tee) {
+  // IO-1: a key with a policy or an end (channel_flow.h); none for every other key.
+  detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(path);
+  if (flow && flow->closed && !uncapped) {
+    ++flow->dropped; // a host's post, or another group's send, to a closed channel
+    return 0;
+  }
   // The processes waiting on `path`, from the receiver index (no scan).
   std::vector<process *> list;
   list.swap(woken_);
@@ -1634,16 +1644,35 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   // The remote waiters this home recorded (S2b.4), each by a deliver to its group.
   const std::size_t remote = remote_waiters_.empty() ? 0 : deliver_remote(path, msg, woken > 0);
   // If no process was waiting, queue for later msg-recv calls. A message past the cap is dropped,
-  // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap.
+  // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap. A key
+  // with a policy has its own cap (a program's send to it was refused or parked before this, so
+  // what is dropped here is a host's post, another group's send, or a `drop` policy's).
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
-    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages) {
+    const std::size_t bytes = flow ? detail::message_bytes(msg) : 0;
+    const bool fits =
+        flow && flow->policy
+            ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
+            : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
+    if (fits) {
       q.push_back(msg);
+      if (flow) {
+        flow->bytes += bytes;
+        ++flow->sent;
+        if (tee && flow->policy && !flow->policy->copies.empty())
+          tee_out(*flow->policy, msg); // IO-1b: what it took, copied
+      }
       if (routing_on())
         pending_changed_.note(path, q.size()); // for the next publish (MS-11)
     } else {
+      if (flow)
+        ++flow->dropped;
       ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
     }
+  } else if (flow) {
+    ++flow->sent;
+    if (tee && flow->policy && !flow->policy->copies.empty())
+      tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   }
   return woken + static_cast<int>(remote);
 }
@@ -1674,6 +1703,25 @@ bool async_scheduler::deliver_to(int pid, std::uint64_t seq, const std::string &
   return true;
 }
 
+bool async_scheduler::raise_to(int pid, std::uint64_t seq, const std::string &key,
+                               const value_t &error) {
+  process *const p = procs_.find(pid);
+  if (!p || p->status != process_status::waiting || !p->recv_path || p->recv_seq != seq ||
+      *p->recv_path != key)
+    return false;
+  raise_at_park(p->state, error);
+  deliver_patched_ = true;
+  p->recv_path.reset();
+  p->recv_deadline.reset();
+  procs_.set_status(*p, process_status::ready);
+  if (!remote_waits_.empty()) {
+    const auto w = remote_waits_.find(pid);
+    if (w != remote_waits_.end() && w->second.seq == seq)
+      forget_remote_wait(w); // answered: its home used the record
+  }
+  return true;
+}
+
 std::optional<value_t> async_scheduler::pop_pending_message(const std::string &path) {
   if (homed_elsewhere(path, nullptr))
     return std::nullopt; // its FIFO is at its home: a receive subscribes there (S2b.4)
@@ -1686,6 +1734,8 @@ std::optional<value_t> async_scheduler::pop_pending_message(const std::string &p
     pending_changed_.note(path, it->second.size()); // MS-11
   if (it->second.empty())
     pending_messages_.erase(it);
+  if (!channels_.empty())
+    channel_popped(path, detail::message_bytes(msg)); // IO-1: room for a parked sender
   return msg;
 }
 
@@ -1783,6 +1833,499 @@ std::size_t async_scheduler::total_pending_messages() const {
   for (const auto &[_, q] : pending_messages_)
     total += q.size();
   return total;
+}
+
+// ---------------------------------------------------------------------------
+// Channel flow (IO-1: channel_flow.h; docs/roadmap/ARIADNE_STDIO.md 5.3)
+// ---------------------------------------------------------------------------
+
+bool async_scheduler::parked_sender(const process &p, const std::string &key) const {
+  const std::string *on = channels_.parked_on(p.pid);
+  return on && *on == key && p.status == process_status::waiting && p.recv_path &&
+         *p.recv_path == detail::send_wait_key(key);
+}
+
+void async_scheduler::wake_with(process &p, const value_t &v) {
+  p.recv_path.reset();
+  p.recv_deadline.reset();
+  p.state.result = v;
+  // An await_call frame (a parked sender's msg-send) takes it; else msg-recv's placeholder.
+  if (!deliver_await(p.state, v) && !p.state.stack.empty() && !p.state.stack.back().results.empty())
+    p.state.stack.back().results.back() = v;
+  procs_.set_status(p, process_status::ready); // out of the receiver index
+  if (!remote_waits_.empty())
+    end_remote_wait(p.pid);
+}
+
+void async_scheduler::prune_senders(detail::channel_table::entry &e, const std::string &key) {
+  for (auto it = e.senders.begin(); it != e.senders.end();) {
+    const process *p = procs_.find(it->pid);
+    if (p && parked_sender(*p, key)) {
+      ++it;
+      continue;
+    }
+    if (const std::string *on = channels_.parked_on(it->pid); on && *on == key)
+      channels_.forget(it->pid);
+    it = e.senders.erase(it);
+  }
+}
+
+void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) {
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return;
+  e->bytes = e->bytes > bytes ? e->bytes - bytes : 0;
+  // IO-1b: a key that copies, or that a key copies into, admits by park order across them.
+  if (!e->pacing.empty() || (e->policy && !e->policy->copies.empty())) {
+    admit_tee(key);
+    return;
+  }
+  if (e->senders.empty())
+    return;
+  prune_senders(*e, key);
+  while (!e->senders.empty()) {
+    const auto q = pending_messages_.find(key);
+    const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+    if (!detail::channel_table::fits(*e, count, e->senders.front().bytes))
+      return;
+    detail::channel_table::parked next = std::move(e->senders.front());
+    e->senders.pop_front();
+    channels_.forget(next.pid);
+    // Published on the state bus now that it is admitted, not when it parked; then queued (or
+    // taken by a receiver waiting, though none waits while senders are parked), counted and
+    // copied, as a send that found room; then its msg-send returns.
+    if (next.admit)
+      next.admit(next.msg, next.reply);
+    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
+    if (process *p = procs_.find(next.pid)) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    e = channels_.find(key); // deliver_home made no entry, but stays safe if one went
+    if (!e)
+      return;
+  }
+}
+
+bool async_scheduler::declare_channel(const std::string &key, const channel_flow_policy &policy) {
+  if (homed_elsewhere(key, nullptr))
+    return false; // declared at its home, by a program that runs there
+  if (!policy.copies.empty() && !detail::copies_refusal(key, policy.copies).empty())
+    return false; // IO-1b: more than 8 copies, itself, a '#' key, or one twice
+  detail::channel_table::entry *e = channels_.find(key);
+  if (e && e->policy)
+    return *e->policy == policy;
+  if (!e)
+    e = &flow_entry(key);
+  e->policy = policy; // new, or closed (or copied into) before it was declared
+  // IO-1b: each copy homed here paces this key's senders: a pop or a close there admits them. A
+  // copy homed elsewhere is recorded too (copy_room gives it room meanwhile), so the entry made
+  // when its key comes here, as a document placed back in this group, paces this key at once.
+  for (const std::string &c : policy.copies) {
+    channels_.note_copier(c, key);
+    if (!homed_elsewhere(c, nullptr)) {
+      std::vector<std::string> &pacing = flow_entry(c).pacing;
+      if (std::find(pacing.begin(), pacing.end(), key) == pacing.end())
+        pacing.push_back(key);
+    }
+  }
+  return true;
+}
+
+send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes) {
+  if (channels_.empty())
+    return send_gate::open;
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return send_gate::open;
+  if (e->closed)
+    return send_gate::closed;
+  if (!e->policy)
+    return send_gate::open;
+  if (!e->policy->copies.empty())
+    return check_tee_send(*e, key, bytes); // IO-1b
+  if (procs_.receivers_on(key) > 0)
+    return send_gate::open; // a receiver takes it
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
+      return send_gate::open; // one in another group takes it
+  if (!e->senders.empty())
+    prune_senders(*e, key);
+  if (e->policy->full == channel_full::wait && !e->senders.empty())
+    return send_gate::park; // behind the senders parked before it
+  const auto q = pending_messages_.find(key);
+  const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+  if (detail::channel_table::fits(*e, count, bytes))
+    return send_gate::open;
+  switch (e->policy->full) {
+  case channel_full::drop:
+    return send_gate::open; // deliver_home drops it, and counts it
+  case channel_full::refuse:
+    ++e->refused;
+    return send_gate::full;
+  case channel_full::wait:
+    return send_gate::park;
+  }
+  return send_gate::open;
+}
+
+bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                                  std::optional<double> seconds, send_admit_fn admit) {
+  const std::string wait = detail::send_wait_key(key);
+  // The wait key has a '#': never routed, so the wait is here.
+  const bool parked =
+      seconds ? receive_message_until(pid, wait, *seconds) : receive_message(pid, wait);
+  if (!parked)
+    return false;
+  const std::size_t bytes = detail::message_bytes(msg);
+  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes, std::move(admit)});
+  ++channels_.get(key).waited;
+  return true;
+}
+
+int async_scheduler::close_channel(const std::string &key, const std::string &code,
+                                   const std::string &reason) {
+  if (homed_elsewhere(key, nullptr))
+    return -1;
+  detail::channel_table::entry *found = channels_.find(key);
+  if (found && found->closed)
+    return 0;
+  if (!found)
+    found = &flow_entry(key);
+  found->closed = true;
+  found->end = {code, reason};
+  // Every receiver parked on it (none waits while messages are queued): nil after done, else a
+  // raise at its receive; here, and in the groups whose receivers subscribed here. Each raise
+  // gets its own error: a raise writes its traceback and cause into the one it throws.
+  std::vector<process *> list;
+  procs_.take_receivers(key, list);
+  for (process *p : list) {
+    if (found->end.code == "done")
+      wake_with(*p, value_t());
+    else
+      raise_with(*p, end_answer(*found));
+  }
+  if (!remote_waiters_.empty() && pending_message_count(key) == 0)
+    end_remote_waiters(key, end_answer(*found));
+  // Every sender parked on it: its msg-send returns closed, and its message is dropped.
+  std::deque<detail::channel_table::parked> senders;
+  senders.swap(found->senders);
+  wake_senders_closed(senders, key, found->end);
+  // IO-1b: a closed copy paces no more (a copy into it is dropped), so the senders it held go on.
+  if (!found->pacing.empty())
+    admit_tee(key);
+  return 1;
+}
+
+std::size_t async_scheduler::release_channels(const std::string &prefix) {
+  if (channels_.empty())
+    return 0;
+  auto taken = channels_.take_under(prefix);
+  for (auto &[key, e] : taken)
+    wake_senders_closed(e.senders, key, detail::released_end());
+  if (!taken.empty())
+    admit_all_tees(); // IO-1b: a released copy paces no more
+  return taken.size();
+}
+
+bool async_scheduler::release_channel(const std::string &key) {
+  if (homed_elsewhere(key, nullptr))
+    return false;
+  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process waits on it, to receive or to send
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
+      return false; // one in another group waits on it
+  bool paced = false;
+  if (!channels_.empty())
+    if (detail::channel_table::entry *e = channels_.find(key)) {
+      prune_senders(*e, key);
+      if (!e->senders.empty())
+        return false;
+      paced = !e->pacing.empty();
+      channels_.erase(key);
+    }
+  if (pending_messages_.erase(key) > 0 && routing_on())
+    pending_changed_.note(key, 0); // for the next publish (MS-11)
+  if (paced)
+    admit_all_tees(); // IO-1b: a released copy paces no more
+  return true;
+}
+
+int async_scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
+  check_not_in_kernel("async_scheduler::deliver_past_capacity");
+  if (routing_on() && homed_elsewhere(key, nullptr))
+    return deliver_to_receivers(key, msg); // its home's rule
+  const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
+  if (!e || !e->policy || e->closed)
+    return deliver_home(key, msg, false, /*tee=*/true);
+  // Queued whatever the room (IO-Q3 (a)), and copied as what it took (IO-1b).
+  return deliver_home(key, msg, /*uncapped=*/true, /*tee=*/true);
+}
+
+// ---------------------------------------------------------------------------
+// Tee (IO-1b: channel_flow.h; docs/roadmap/ARIADNE_STDIO.md 5.5.1)
+// ---------------------------------------------------------------------------
+
+detail::channel_table::entry &async_scheduler::flow_entry(const std::string &key) {
+  if (detail::channel_table::entry *e = channels_.find(key))
+    return *e;
+  detail::channel_table::entry &e = channels_.get(key);
+  if (const auto q = pending_messages_.find(key); q != pending_messages_.end())
+    for (const value_t &m : q->second)
+      e.bytes += detail::message_bytes(m);
+  // The keys declared to copy into it already (its state was released, and is made again):
+  // the table keeps them, so a new entry costs no walk over the others.
+  if (const std::vector<std::string> *by = channels_.copiers_of(key))
+    e.pacing = *by;
+  return e;
+}
+
+bool async_scheduler::taker_waits(const std::string &key) const {
+  if (procs_.receivers_on(key) > 0)
+    return true;
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
+      return true;
+  return false;
+}
+
+bool async_scheduler::copy_room(const std::string &key, std::size_t bytes) const {
+  // No credit crosses groups: a copy homed elsewhere never paces (its home drops it when full).
+  if (homed_elsewhere(key, nullptr))
+    return true;
+  const detail::channel_table::entry *e = channels_.find(key);
+  if (!e || e->closed || !e->policy || e->policy->full != channel_full::wait)
+    return true; // undeclared, closed, drop or refuse: a full one drops the copy, and counts it
+  if (taker_waits(key))
+    return true;
+  const auto q = pending_messages_.find(key);
+  return detail::channel_table::fits(*e, q == pending_messages_.end() ? 0 : q->second.size(),
+                                     bytes);
+}
+
+void async_scheduler::tee_out(const channel_flow_policy &policy, const value_t &msg) {
+  // One hop: each copy is delivered without its own target's copies, in an envelope of its own.
+  for (const std::string &c : policy.copies) {
+    if (group_ref home; homed_elsewhere(c, &home)) {
+      detail::route_entry e;
+      e.what = detail::route_entry::kind::send;
+      e.key = c;
+      e.value = detail::copy_envelope(msg);
+      e.copy = true;
+      post_routed(std::move(home), std::move(e)); // refused at its home's cap: ingress_refused
+      continue;
+    }
+    deliver_home(c, detail::copy_envelope(msg), /*uncapped=*/false, /*tee=*/false);
+  }
+}
+
+send_gate async_scheduler::check_tee_send(detail::channel_table::entry &e, const std::string &key,
+                                          std::size_t bytes) {
+  // The primary answers first, as one with no copies does: full, a `drop` primary drops it (and
+  // makes no copies), a `refuse` one refuses it, a `wait` one parks the sender.
+  if (!e.senders.empty())
+    prune_senders(e, key);
+  const auto q = pending_messages_.find(key);
+  const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+  if (!taker_waits(key) && !detail::channel_table::fits(e, count, bytes)) {
+    switch (e.policy->full) {
+    case channel_full::drop:
+      return send_gate::open; // deliver_home drops it, and counts it
+    case channel_full::refuse:
+      ++e.refused;
+      return send_gate::full;
+    case channel_full::wait:
+      return send_gate::park;
+    }
+  }
+  // The primary would take it: behind the senders parked before it, and once every `wait` copy
+  // has room, all at once.
+  if (!e.senders.empty())
+    return send_gate::park;
+  for (const std::string &c : e.policy->copies)
+    if (!copy_room(c, bytes))
+      return send_gate::park;
+  return send_gate::open;
+}
+
+bool async_scheduler::admit_head(const std::string &key) {
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e || e->closed)
+    return false;
+  while (!e->senders.empty()) { // its oldest sender still parked (not timed out, killed, ...)
+    const int pid = e->senders.front().pid;
+    if (const process *p = procs_.find(pid); p && parked_sender(*p, key))
+      break;
+    if (const std::string *on = channels_.parked_on(pid); on && *on == key)
+      channels_.forget(pid);
+    e->senders.pop_front();
+  }
+  if (e->senders.empty())
+    return false;
+  const std::size_t bytes = e->senders.front().bytes;
+  if (e->policy)
+    for (const std::string &c : e->policy->copies)
+      if (!copy_room(c, bytes))
+        return false;
+  const auto q = pending_messages_.find(key);
+  const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+  const bool room = taker_waits(key) || detail::channel_table::fits(*e, count, bytes);
+  if (!room && (!e->policy || e->policy->full == channel_full::wait))
+    return false;
+  detail::channel_table::parked next = std::move(e->senders.front());
+  e->senders.pop_front();
+  channels_.forget(next.pid);
+  process *const p = procs_.find(next.pid);
+  if (room) {
+    // On the state bus now that it is admitted (IO-1's D5); then queued (or taken by a receiver
+    // waiting), counted and copied, as a send that found room.
+    if (next.admit)
+      next.admit(next.msg, next.reply);
+    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
+    if (p) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    return true;
+  }
+  // A `drop` or `refuse` primary that filled while its sender waited for a copy's room (a host's
+  // post): settled as a send now would be, with no copies. A dropped one was sent, as a send to a
+  // full `drop` channel is (on the state bus, {status path}); a refused one was not.
+  if (e->policy->full == channel_full::drop) {
+    if (next.admit)
+      next.admit(next.msg, next.reply);
+    ++e->dropped;
+    ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
+    if (p) // a print's line dropped by a full `drop` stdout gives nil, as one made now would
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+  } else {
+    ++e->refused;
+    if (const auto *verb = p ? std::get_if<symbol>(&next.reply.v) : nullptr) {
+      // IO-2: a print refused by a full `refuse` stdout raises, as one made now would.
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, stdio_refused_error(verb->name.c_str(), key));
+      procs_.set_status(*p, process_status::ready);
+    } else if (p)
+      wake_with(*p, make_dict({{"status", value_t(std::string("error"))},
+                               {"path", field(next.reply, "path") ? *field(next.reply, "path")
+                                                                  : value_t(std::string())},
+                               {"reason", value_t(std::string("full"))}}));
+  }
+  return true;
+}
+
+void async_scheduler::admit_tee(const std::string &key) {
+  const detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return;
+  // The senders parked on `key` and on the keys that copy into it: the one that parked first gets
+  // the room first. After each one settled, again from the oldest.
+  std::vector<std::string> keys;
+  keys.reserve(1 + e->pacing.size());
+  keys.push_back(key);
+  keys.insert(keys.end(), e->pacing.begin(), e->pacing.end());
+  std::vector<std::pair<std::uint64_t, std::size_t>> heads;
+  for (;;) {
+    heads.clear();
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      if (const detail::channel_table::entry *x = channels_.find(keys[i]); x && !x->senders.empty())
+        heads.emplace_back(x->senders.front().seq, i);
+    std::sort(heads.begin(), heads.end());
+    const auto settled = std::find_if(heads.begin(), heads.end(),
+                                      [&](const auto &h) { return admit_head(keys[h.second]); });
+    if (settled == heads.end())
+      return;
+  }
+}
+
+void async_scheduler::admit_all_tees() {
+  std::vector<std::string> keys;
+  for (const auto &[k, e] : channels_.all())
+    if (!e.senders.empty() && e.policy && !e.policy->copies.empty())
+      keys.push_back(k);
+  for (const std::string &k : keys)
+    while (admit_head(k)) {
+    }
+}
+
+value_t async_scheduler::end_answer(const detail::channel_table::entry &e) {
+  return e.end.code == "done" ? value_t() : channel_closed_error("msg-recv", e.end);
+}
+
+void async_scheduler::raise_with(process &p, const value_t &error) {
+  p.recv_path.reset();
+  p.recv_deadline.reset();
+  raise_at_park(p.state, error);
+  procs_.set_status(p, process_status::ready);
+  if (!remote_waits_.empty())
+    end_remote_wait(p.pid);
+}
+
+void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                                          const std::string &key, const channel_end &end) {
+  for (detail::channel_table::parked &s : senders) {
+    process *p = procs_.find(s.pid);
+    if (!p || !parked_sender(*p, key)) {
+      if (const std::string *on = channels_.parked_on(s.pid); on && *on == key)
+        channels_.forget(s.pid);
+      continue;
+    }
+    channels_.forget(s.pid);
+    if (const auto *verb = std::get_if<symbol>(&s.reply.v)) {
+      // IO-2: a parked print raises as a later one would (IO-Q2 (a)).
+      raise_with(*p, channel_closed_error(verb->name.c_str(), end));
+      continue;
+    }
+    value_t closed = make_dict(
+        {{"status", value_t(std::string("error"))},
+         {"path", field(s.reply, "path") ? *field(s.reply, "path") : value_t(std::string())},
+         {"reason", value_t(std::string("closed"))}});
+    wake_with(*p, closed);
+  }
+  senders.clear();
+}
+
+const channel_end *async_scheduler::channel_closed(const std::string &key) const {
+  if (channels_.empty())
+    return nullptr;
+  const detail::channel_table::entry *e = channels_.find(key);
+  return e && e->closed ? &e->end : nullptr;
+}
+
+channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
+  channel_stats s;
+  s.policy.capacity = max_pending_messages;
+  if (homed_elsewhere(key, nullptr)) {
+    s.remote = true;
+    s.queued = pending_message_count(key);
+    return s;
+  }
+  const auto q = pending_messages_.find(key);
+  s.queued = q == pending_messages_.end() ? 0 : q->second.size();
+  s.receivers = procs_.receivers_on(key);
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end())
+      s.receivers += r->second.size();
+  const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
+  if (!e) {
+    if (q != pending_messages_.end())
+      for (const value_t &m : q->second)
+        s.bytes += detail::message_bytes(m);
+    return s;
+  }
+  s.state = true;
+  s.declared = e->policy.has_value();
+  if (e->policy)
+    s.policy = *e->policy;
+  s.bytes = e->bytes;
+  for (const detail::channel_table::parked &p : e->senders)
+    if (const process *proc = procs_.find(p.pid); proc && parked_sender(*proc, key))
+      ++s.senders;
+  s.sent = e->sent;
+  s.dropped = e->dropped;
+  s.refused = e->refused;
+  s.waited = e->waited;
+  s.closed = e->closed;
+  s.end = e->end;
+  return s;
 }
 
 bool async_scheduler::post_message(const std::string &path, const value_t &msg) {
@@ -2329,6 +2872,14 @@ void async_scheduler::park_restored_receiver(process &p) {
       pending_changed_.note(key, queue->second.size()); // MS-11
     if (queue->second.empty())
       pending_messages_.erase(queue);
+    if (!channels_.empty())
+      channel_popped(key, detail::message_bytes(msg)); // IO-1
+  } else if (const channel_end *end = channel_closed(key)) {
+    // Closed and drained (IO-1): answered as the close answered the receivers parked then.
+    if (end->code == "done")
+      wake_with(p, value_t());
+    else
+      raise_with(p, channel_closed_error("msg-recv", *end));
   } else if (routing_on()) {
     subscribe_if_remote(p, key);
   }
@@ -2755,8 +3306,26 @@ bool async_scheduler::snapshot(int pid, cvc::state &node) const {
   const auto it = procs_.all().find(pid);
   if (it == procs_.all().end())
     return false;
+  if (!channel_wait_refusal(*it->second).empty())
+    return false; // IO-1 and IO-2: the codec carries no channel flow or stdio binding yet
   encode_process(node, *it->second);
   return true;
+}
+
+std::string async_scheduler::channel_wait_refusal(const process &p) const {
+  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
+  if (p.stdio && p.stdio->any_bound())
+    return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry it "
+           "yet)";
+  if (channels_.empty())
+    return {};
+  if (const std::string *on = channels_.parked_on(p.pid); on && parked_sender(p, *on))
+    return "is a sender parked on the full channel " + *on +
+           " (a snapshot can't carry channel flow yet)";
+  if (p.status == process_status::waiting && p.recv_path && channels_.find(*p.recv_path))
+    return "waits on the channel " + *p.recv_path +
+           ", which has a policy or an end (a snapshot can't carry them yet)";
+  return {};
 }
 
 int async_scheduler::restore(cvc::state &node, environment_ptr natives) {
@@ -2778,6 +3347,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
+    env.admit(*proc);
   const int pid = proc->pid;
   return restore_at(std::move(proc), pid, false, env.context).pid;
 }
@@ -2829,8 +3400,19 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
       return refuse(move_refusal::holder, pid,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
+    // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
+    // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
+    // process can be written.
+    if (std::string why = channel_wait_refusal(*p); !why.empty())
+      return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }
+  if (!channels_.empty() && !members.empty())
+    for (const auto &[key, e] : channels_.all())
+      if (key_under_any(key, opts.key_roots))
+        return refuse(move_refusal::channel_flow, members.front()->pid,
+                      "is of a family whose channel " + key +
+                          " has a policy or an end (a snapshot can't carry them yet)");
   // The isolation walk, in reach mode (S3-Q2): nothing a member holds may be reached by a process
   // outside the family. The messages waiting on the family's keys travel with it, so they count
   // as its own; those on other keys, and the tracked broadcasts' copies, are outsiders' values.
@@ -3007,7 +3589,7 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
       if (group_ref home; routing_on() && homed_elsewhere_slow(m.key, &home))
         send_routed_copy(std::move(home), m.key, msg);
       else
-        deliver_home(m.key, msg, /*uncapped=*/true);
+        deliver_home(m.key, msg, /*uncapped=*/true, /*tee=*/false);
     }
   std::unordered_map<int, int> by_old; // the snapshot's pid -> here, for the parent links
   for (const auto &[from, to] : out.pid_map)
@@ -3086,6 +3668,11 @@ int async_scheduler::fork(int pid) {
   // child without it is whole, unless the measurement runs on top of such work.
   if (waits_on_data_work(parent.state))
     return -1;
+  // Nor the work a job does in its own step (a native's job forking the process stepping, or a
+  // generator's body): the job lives on the native stack, not in the state, and the call at the
+  // top of the stack waits on it.
+  if (pid == current_pid() && evaluator_.context().data_jobs > 0)
+    return -1;
   // A holder can't fork: the child would run inside sections it doesn't hold (design 5.11).
   if (parent.locks && !parent.locks->holds.empty())
     return -1;
@@ -3101,6 +3688,7 @@ int async_scheduler::fork(int pid) {
   child->root_path = parent.root_path;
   child->owner = parent.owner; // td B28: a host reaps the child with its parent (kill_owner)
   child->owner_root = parent.owner_root;
+  child->stdio = parent.stdio; // IO-2: a fork keeps its parent's stdin, stdout and stderr
   adopt_account(*child, parent.account);         // the parent's frame budget
   child->priority_floor = parent.priority_floor; // design 7.2: fork copies the floor
   child->priority_floor_explicit = parent.priority_floor_explicit;
@@ -3112,6 +3700,7 @@ int async_scheduler::fork(int pid) {
   child->heap_check_steps = parent.heap_check_steps;
   child->max_messages = parent.max_messages;
   child->max_message_bytes = parent.max_message_bytes;
+  child->async_steps_per_cpu_ms = parent.async_steps_per_cpu_ms; // what its async calls cost
   child->signal_handlers = parent.signal_handlers;
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;
@@ -3411,7 +4000,8 @@ void async_scheduler::apply_entry(ingress_entry &e, bool &counted_out) {
   // in the same drain walks its receiver's frame as the only holder (S3-Q2's counts).
   if (posted_message *m = std::get_if<posted_message>(&e)) {
     const value_t msg = std::move(m->value);
-    deliver_home(m->key, msg, false); // a host's message for a key homed here (or '#')
+    // A host's message for a key homed here (or '#'), copied as a program's would be.
+    deliver_home(m->key, msg, /*uncapped=*/false, /*tee=*/true);
   } else if (posted_control *c = std::get_if<posted_control>(&e)) {
     apply_control(c->pid, c->cmd, counted_out);
   } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
@@ -3609,6 +4199,9 @@ process_info async_scheduler::make_info(const process &proc) const {
   if (proc.status == process_status::waiting) {
     if (proc.lock_waiting)
       info.waiting_on = "lock /" + detail::lock_home::waiting_key(proc);
+    else if (const std::string *sends = channels_.empty() ? nullptr : channels_.parked_on(proc.pid);
+             sends && parked_sender(proc, *sends))
+      info.waiting_on = "send " + *sends; // IO-1: a sender parked on a full `wait` channel
     else if (proc.recv_path)
       info.waiting_on = "msg " + *proc.recv_path;
     else if (proc.wake_time)
@@ -3826,6 +4419,8 @@ std::string to_string(move_refusal r) {
     return "target closed";
   case move_refusal::unwritable:
     return "unwritable";
+  case move_refusal::channel_flow:
+    return "channel flow";
   }
   return "unknown refusal";
 }

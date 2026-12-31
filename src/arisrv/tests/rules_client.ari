@@ -85,8 +85,12 @@ tests:
       (set i (+ i 1)))
     (assert (!= found nil) "walker@2 is still a controller")
     (set w (str-concat c (str found) "."))
+    ; Wait for policy.names, not max_speed: the controller's values are written first and its
+    ; names list after them (room_rules.cpp), and the leaves replicate in the order they were
+    ; written, so once the list is here every value below is too. max_speed comes first: waiting
+    ; for it alone read reserve_max before it arrived.
     (set n 0)
-    (while (and (< n 100) (!= (state-get (str-concat w "policy.max_speed")) "1.25"))
+    (while (and (< n 100) (!= (state-get (str-concat w "policy.names")) "max_speed"))
       (sleep 0.1)
       (set n (+ n 1)))
     (assert (= (state-get (str-concat w "policy.max_speed")) "1.25")
