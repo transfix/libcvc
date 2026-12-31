@@ -14,8 +14,8 @@ namespace cvc::ariadne {
 /// The program blocks a document whose dsl: is clew writes in clew (docs/CLEW.md): each is a text,
 /// or a map or a list of texts (tests: is a map of them). The loader reads them so
 /// (read_clew_fields), and fmt converts them.
-inline constexpr const char *kClewProgramBlocks[] = {"functions",  "init",      "on_tick", "on_key",
-                                                     "on_pointer", "on_signal", "tests"};
+inline constexpr const char *kClewProgramBlocks[] = {
+    "functions", "init", "on_ready", "on_tick", "on_key", "on_pointer", "on_signal", "tests"};
 
 /// The fields of a widget, a menu item, a key binding and a scene node that hold a program or a
 /// predicate (the schema's $defs/program and $defs/predicate below the document's own blocks). A

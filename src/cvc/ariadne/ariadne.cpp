@@ -949,6 +949,11 @@ CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
 }
 } // namespace
 
+// A load-time seed/compute is generous — well above the per-tick action budget (§7.4): init:'s,
+// and §5.17 on_ready:'s, the rest of a document's setup once its data is in.
+static constexpr uint64_t kInitMaxSteps = 10'000'000;
+static constexpr double kInitMaxSeconds = 5.0;
+
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
               const ActionIntrinsicProvider &own, std::uint64_t max_bytes,
@@ -959,9 +964,6 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   };
   if (script.empty())
     return true; // nothing to run
-  // A load-time seed/compute is generous — well above the per-tick action budget (§7.4).
-  static constexpr uint64_t kInitMaxSteps = 10'000'000;
-  static constexpr double kInitMaxSeconds = 5.0;
   const std::string e =
       run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, max_bytes, has, own);
   if (coverage_tables *cov = exec_coverage(app)) [[unlikely]]
@@ -2783,6 +2785,8 @@ struct Runtime::Impl {
     // Runtime::run_program's step cap, in place of ariadne.limits.action_max_steps (0: none).
     // Empty: the tree setting's, as every other action's.
     std::optional<std::uint64_t> max_steps;
+    // ... and its time cap, for ariadne.limits.action_max_time (§5.17 on_ready:'s, init:'s).
+    std::optional<double> max_time;
   };
   std::vector<QueuedAction> queued_events;
 
@@ -3457,6 +3461,25 @@ struct Runtime::Impl {
   // `fns`: its scope's functions, run ahead of `script` (FunctionScope::prelude).
   void run_mount_init(const std::string &sub_prefix, const std::string &fns,
                       const std::string &script);
+
+  // §5.17 on_ready: the programs waiting for their document's data: to land, by scope (the
+  // document's prefix, or a mount's sub-prefix). Each drain queues, as an action, every one whose
+  // eager entries are all ready or failed (fire_ready), and forgets it. A mount's is armed once its
+  // init: has run (arm_ready), and like ran_inits ready_armed_ keeps it from being armed again: a
+  // reopened application resumes with its on_ready: run already.
+  struct ReadyHook {
+    std::string body;
+    std::string functions;            // its scope's (a mount's); the document's as it fires
+    std::vector<std::string> entries; // the state paths of its eager data: entries
+    bool document = false;            // the document's own (set_ready_program)
+  };
+  std::map<std::string, ReadyHook> pending_ready_;
+  std::set<std::string> ready_armed_;
+  void arm_ready(const std::string &sub, const Widget &w);
+  bool ready_now(const std::string &scope, const ReadyHook &h);
+  void fire_ready();
+  // A closed or emptied scope's: forgotten unarmed, so it is armed again with the next init:.
+  void forget_ready_under(const std::string &scope);
 
   // §12 load: a mounted fragment's on_tick: — one resident per mount sub-prefix, chrooted there
   // with the mount's functions, on its own channel, woken by post_tick like the document's. Started
@@ -5708,6 +5731,61 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
 }
 
+void Runtime::Impl::arm_ready(const std::string &sub, const Widget &w) {
+  // After its init: (which a process not running yet has not run: ran_inits does not hold it).
+  if (w.ready_script.empty() || (!w.init_script.empty() && !ran_inits.count(sub)) ||
+      !ready_armed_.insert(sub).second)
+    return;
+  ReadyHook h;
+  h.body = w.ready_script;
+  h.functions = w.functions ? w.functions->prelude : std::string();
+  if (w.mount_scene)
+    for (const DataSpec &d : w.mount_scene->data)
+      if (!d.lazy) // a lazy one loads only when asked for: nothing waits for it
+        h.entries.push_back(resolve_bind(sub, "data." + d.name));
+  pending_ready_[sub] = std::move(h);
+}
+
+bool Runtime::Impl::ready_now(const std::string &scope, const ReadyHook &h) {
+  if (!h.document) {
+    // ARIADNE_SHELL_SH17.md 4.3 an out-of-process application's init: runs in its process: not
+    // before it has ended there.
+    bool held = false;
+    if (const ProgramLink *l = link_for(scope, nullptr, &held); held || (l && l->init_id != 0))
+      return false;
+  }
+  for (const std::string &e : h.entries) {
+    const std::string s = data_status(app, e);
+    if (!s.empty() && s != "ready" && s != "error") // "": never bound (its uri argument absent)
+      return false;
+  }
+  return true;
+}
+
+void Runtime::Impl::fire_ready() {
+  for (auto it = pending_ready_.begin(); it != pending_ready_.end();) {
+    if (!ready_now(it->first, it->second)) {
+      ++it;
+      continue;
+    }
+    QueuedAction a;
+    a.event = "(begin\n" + it->second.body + "\n)";
+    a.prefix = it->first;
+    a.functions = it->second.document ? doc_functions : it->second.functions;
+    a.input = false;             // the document's own program, not the user's input
+    a.max_steps = kInitMaxSteps; // the rest of its setup: init:'s budget, not a click's
+    a.max_time = kInitMaxSeconds;
+    const std::string where = it->second.document ? std::string("ari: on_ready: ")
+                                                  : "ari: on_ready: at '" + it->first + "': ";
+    a.done = [this, where](const std::string &how) {
+      if (!how.empty())
+        warn_once(where + how);
+    };
+    queued_events.push_back(std::move(a));
+    it = pending_ready_.erase(it);
+  }
+}
+
 void Runtime::Impl::emit_container(const Widget &w) {
   Backend &b = *backend;
   // §12: a mount point (Widget::scope) scopes its CHILDREN — the loaded fragment — to a deeper
@@ -5747,6 +5825,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
         run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
                        w.init_script);
     }
+    arm_ready(sub_prefix, w); // §5.17 its on_ready:, once its init: has run and its data landed
     if (!w.tick_script.empty())
       ensure_mount_tick(sub_prefix, w); // after its init:, so the first tick sees the seed
     // §5.25 the application's name, as its menu has it: the mount's name:, else the loaded
@@ -9501,6 +9580,17 @@ bool path_under(const std::string &path, const std::string &scope) {
 }
 } // namespace
 
+void Runtime::Impl::forget_ready_under(const std::string &scope) {
+  for (auto it = pending_ready_.begin(); it != pending_ready_.end();) {
+    if (!it->second.document && path_under(it->first, scope)) {
+      ready_armed_.erase(it->first);
+      it = pending_ready_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 // §5.25 this frame's applications: the plan's, a repeated one as many as its repeat: makes now,
 // each named "<name> <n>" with its instance's scope and its bar's per-instance copy.
 void Runtime::Impl::plan_frame_apps() {
@@ -10037,7 +10127,9 @@ void Runtime::Impl::restart_app(const std::string &scope) {
   }
   // What the walk writes under a mount once, before its init: (emit_container), it writes again
   // now that its subtree went: for it and every load: inside it.
-  for (std::set<std::string> *done : {&wired_mounts, &ran_inits, &prepared_mounts_, &data_bound_})
+  forget_ready_under(scope); // §5.17 and its on_ready:, armed again after that init:
+  for (std::set<std::string> *done :
+       {&wired_mounts, &ran_inits, &prepared_mounts_, &data_bound_, &ready_armed_})
     for (auto it = done->begin(); it != done->end();)
       it = path_under(*it, scope) ? done->erase(it) : std::next(it);
   // A mounts: entry's command line is published as it opens (open_mount), not by the walk: again
@@ -10714,6 +10806,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     if (!wrapper.init_script.empty())
       run_mount_init(sub, fns, wrapper.init_script);
   }
+  arm_ready(sub, wrapper); // §5.17 its on_ready:, once its init: has run and its data landed
   if (!slot.wrapper->tick_script.empty())
     ensure_mount_tick(sub, *slot.wrapper);
 }
@@ -10764,9 +10857,13 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   for (std::map<std::string, std::string> *m : {&mount_names, &mount_functions})
     for (auto e = m->begin(); e != m->end();)
       e = path_under(e->first, sub) ? m->erase(e) : std::next(e);
+  // §5.17 an on_ready: still waiting goes, armed again as it reopens; one that ran is kept with its
+  // init:.
+  forget_ready_under(sub);
   if (forget_init)
-    for (auto e = ran_inits.begin(); e != ran_inits.end();)
-      e = path_under(*e, sub) ? ran_inits.erase(e) : std::next(e);
+    for (std::set<std::string> *done : {&ran_inits, &ready_armed_})
+      for (auto e = done->begin(); e != done->end();)
+        e = path_under(*e, sub) ? done->erase(e) : std::next(e);
   mount_instances_.clear(); // made from templates that may be the mount's
   // Its nested slots' mounts go with it (their slot was in its tree).
   for (auto s = mount_slots_.begin(); s != mount_slots_.end();) {
@@ -11346,8 +11443,11 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
       } catch (const std::exception &) {
       }
     for (auto &[id, p] : gone->pending) {
-      if (p.kind == "init") // it never finished there: it runs again in the next process
+      if (p.kind == "init") { // it never finished there: it runs again in the next process,
         ran_inits.erase(p.scope);
+        forget_ready_under(p.scope); // and its on_ready: after it
+        ready_armed_.erase(p.scope);
+      }
       if (p.done)
         p.done("did not complete: its application's process stopped");
     }
@@ -17623,13 +17723,14 @@ std::string Runtime::Impl::isolation_verdict(bool &host_affinity) const {
                                                &signal_script_, &doc_functions};
   for (const KeyBinding &b : key_bindings_)
     programs.push_back(&b.on);
-  for (const std::string &p : document_programs_) // its init: and tests:, run elsewhere
+  for (const std::string &p : document_programs_) // its init:, on_ready: and tests:, elsewhere
     programs.push_back(&p);
   for (std::vector<const Widget *> todo{&tree}; !todo.empty();) { // tree order, no recursion
     const Widget &w = *todo.back();
     todo.pop_back();
-    for (const std::string *p : {&w.on, &w.on_click, &w.on_hover, &w.on_drag, &w.on_drag_start,
-                                 &w.on_drag_end, &w.on_top, &w.init_script, &w.tick_script})
+    for (const std::string *p :
+         {&w.on, &w.on_click, &w.on_hover, &w.on_drag, &w.on_drag_start, &w.on_drag_end, &w.on_top,
+          &w.init_script, &w.tick_script, &w.ready_script})
       programs.push_back(p);
     if (w.functions)
       programs.push_back(&w.functions->prelude);
@@ -19001,7 +19102,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     std::vector<std::pair<std::string, se::value_t>> fields{
         {"max_steps",
          se::value_t(static_cast<std::int64_t>(action.max_steps ? *action.max_steps : caps.steps))},
-        {"max_time", se::value_t(caps.time)},
+        {"max_time", se::value_t(action.max_time ? *action.max_time : caps.time)},
         {"max_memory", se::value_t(static_cast<std::int64_t>(caps.memory))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
     std::vector<std::pair<std::string, se::value_t>> event;
@@ -19079,7 +19180,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
     opts.max_steps = action.max_steps ? *action.max_steps : caps.steps;
-    opts.max_time = caps.time;
+    opts.max_time = action.max_time ? *action.max_time : caps.time;
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
     const int pid = sched.execute(action.functions + script, opts);
@@ -20299,6 +20400,25 @@ void Runtime::run_program(std::string script, std::function<void(const std::stri
   m_->queued_events.push_back(std::move(a));
 }
 
+void Runtime::set_ready_program(std::string script, std::vector<std::string> entries) {
+  for (auto it = m_->pending_ready_.begin(); it != m_->pending_ready_.end();)
+    it = it->second.document ? m_->pending_ready_.erase(it) : std::next(it);
+  if (script.empty())
+    return;
+  Impl::ReadyHook h;
+  h.body = std::move(script);
+  h.entries = std::move(entries);
+  h.document = true;
+  m_->pending_ready_[m_->prefix] = std::move(h);
+}
+
+bool Runtime::ready_due() const {
+  for (const auto &[scope, h] : m_->pending_ready_)
+    if (m_->ready_now(scope, h))
+      return true;
+  return false;
+}
+
 bool Runtime::run_program_in_mount(const std::string &as, std::string script,
                                    std::function<void(const std::string &)> done,
                                    std::optional<std::uint64_t> max_steps) {
@@ -20494,6 +20614,7 @@ void Runtime::drain_begin() {
   m.pump_saves(); // §5.29 the saves asked for since, and the steps of those under way
   if (m.images) // §5.11: a build without threads loads its pictures here, a step per drain
     m.images->pump();
+  m.fire_ready(); // §5.17 each on_ready: whose data has landed, queued to run with the rest
   std::vector<Impl::QueuedAction> events;
   events.swap(m.queued_events);
   for (const Impl::QueuedAction &a : events) {

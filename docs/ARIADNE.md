@@ -1158,7 +1158,7 @@ The built-in top-level keys (`is_builtin_block`,
 
 ```
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
-state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
+state  init  on_ready  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
 notifications  context_menu  main_window  front  contributes  dsl
 ```
@@ -1239,12 +1239,14 @@ wrote, without the program:
   written at its mount's sub-prefix just before the module's `init:` (§12), and again when the
   module is restarted (§5.25). A `mounts:` entry's is written the same way, as it opens (§6.8).
 
-`init`, `on_tick`, `on_key`, `on_pointer`, and `on_signal` are scalar `state_exec` strings
-the loader only *captures*. The host wires them:
+`init`, `on_ready`, `on_tick`, `on_key`, `on_pointer`, and `on_signal` are scalar `state_exec`
+strings the loader only *captures*. The host wires them:
 
 - **`init_script`** runs **once** at load time, at the document prefix, via `run_init`.
   Because it runs first, an `init:` seed such as `(state-set "demo.n" 3)` wins over a
   widget's `def:` default for the same key.
+- **`on_ready_script`** runs **once**, after `init:`, when the document's `data:` has landed
+  (§5.17, *Once the data is in*): `Runtime::set_ready_program`.
 - **`on_tick` / `on_key` / `on_pointer`** become the resident processes of §2.3, fed
   events through `Runtime::post_input`.
 - **`on_signal`** becomes the signal resident (§2.3), fed through `Runtime::post_signal`.
@@ -6078,6 +6080,43 @@ photo), as the nav demos tinted Austin.
 draws, and `frame: always` does so each time. It writes the bounds to the camera's `frame` request
 (`<prefix>.viewers.main.camera.frame`, "min_x min_y min_z max_x max_y max_z"), which any program
 or host can write as well.
+
+**Once the data is in (`on_ready:`).** The loads run off the frame thread, so a document's `init:`
+can run before its datasets have landed. Whether it does depends on the host:
+- a build without threads (arigl-web's page) loads each dataset where it is bound, before `init:`;
+- natively, the load is a thread of its own, and `init:` runs first unless the load is quick;
+- in a browser build with threads, `init:` always runs first: a load's thread starts only once
+  the page runs again.
+
+A document that sets itself up from a dataset's values does that in `on_ready:`. It is a program
+run once, after `init:`, at the first frame where every eager entry of the `data:` block is
+`ready` or `error`:
+
+```yaml
+data:
+  entry: {uri: shell_entry.json, as: json}
+init: |
+  (state-set "site" "https://example.org")      ; the default, until the file is in
+on_ready: |
+  (if (= (data-status "entry") "ready")
+      (state-set "site" (state-get "data.entry.json.instance")))
+```
+
+- **How it runs.** It runs as an `on:` program does: at the document's prefix, with its functions,
+  in its sandbox or its process. So it may call the runtime's verbs, which `init:` may not. It has
+  `init:`'s budget, not a click's: it is the rest of the document's setup.
+- **What it waits for.** A dataset that failed doesn't hold it back: that entry's `status` is
+  `error` and its `error` says why. It doesn't wait for a `load: lazy` entry, or for one whose
+  `uri: {arg:}` wasn't given. With no eager entry it runs at the first frame.
+- **How often.** Once per load of the document: a reload runs it again after its `init:`. A later
+  `data-load` or `data-reload` doesn't; a program that follows a dataset watches its `rev`.
+- **Modules and applications.** A `load:`ed module and a `mounts:` entry run their own `on_ready:`
+  for their own `data:` block, after their own `init:`. A reopened application doesn't run it
+  again, as it doesn't run its `init:` again.
+- **Settling.** A host's settle (`ari snapshot`) waits for it, as it waits for a load. `ari test`
+  starts its first test after the first frame, as before.
+- **Failures and older hosts.** A failure is a warning, as an `init:`'s is. libcvc 4.0.24 and
+  earlier don't know the block: they warn about an unknown key and never run it.
 
 **Document logic.**
 - `(data-load NAME URI [AS [PATH]])` points `data.NAME` at a new request and starts it. The

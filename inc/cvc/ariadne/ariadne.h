@@ -196,6 +196,17 @@ public:
   // channel policy, it is read by the isolation rules, so the placement is decided again.
   void set_tick_program(std::string script);
 
+  // §5.17 on_ready: the document's program to run ONCE, as an action at its prefix with its
+  // functions, at the first drain() where every one of `entries` (the state paths of the eager
+  // data: entries the host bound, e.g. "<prefix>.data.city") has a status of ready or error. Call
+  // it after init: has run (a LoadResult::on_ready_script); with no entries it runs at the next
+  // drain(). A failure is a warning, as init:'s is. "" clears it. A mounted document's own
+  // on_ready: is the Runtime's to run (Widget::ready_script). Host thread, outside a pump.
+  void set_ready_program(std::string script, std::vector<std::string> entries);
+  // Whether an on_ready: (the document's or a mount's) is due: its data has landed and the next
+  // drain() runs it. AppRuntime::idle is false meanwhile, so a settle runs it.
+  bool ready_due() const;
+
   // §4.6 document-level input handlers — register a state_exec PROGRAM run per input event. Like
   // on:tick, each is ONE long-lived resident (owner-tagged, reaped with the Runtime); it parks and
   // is woken by post_input with the event bound as `event`, which the body reads via
