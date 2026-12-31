@@ -11,9 +11,12 @@
 #define CVC_STATE_EXEC_BUILTINS_H
 
 #include <cvc/state/state_exec/types.h>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace cvc {
 class app;
@@ -47,6 +50,29 @@ public:
 /// and `@a.b` or `(ref seg ...)` whose segments are all strings or integers, joined. Otherwise
 /// (a variable, a call, a computed segment) nothing.
 std::optional<std::string> literal_state_path(const value_t &arg);
+
+/// A lambda's or defun's parameter list (`params`, the form's first list) read into `cls`'s
+/// params, variadic and path_params (docs/ARIADNE_SPEC.md 11.2): each a symbol, `&rest`, or
+/// `@name`, read as `(ref "name")`, a parameter that takes a state path. `form` names the form
+/// in a TypeError: a parameter that is none of these, an `@name` whose name is not one symbol
+/// (`@a.b`, `@42`), `@` past the 31st parameter, or `@` with `&rest`.
+void read_closure_params(const value_t &params, const char *form, closure &cls);
+
+/// The arguments `callee` takes as state paths, as path_native::paths (is_path_arg reads it): a
+/// marked native's, or a closure's `@name` parameters; else 0. `@a.b` or `(ref seg ...)`
+/// written directly in such an argument passes the path.
+std::uint32_t callee_path_args(const value_t &callee) noexcept;
+
+/// A call's arguments checked against `cls`'s `@name` parameters before they are bound: a
+/// non-string there is a TypeError naming the parameter.
+void check_path_params(const closure &cls, std::span<const value_t> args);
+
+/// The channels each of `programs` names statically, for a channel lint (docs/ARIADNE_SPEC.md
+/// 12), in source order, one list a program: the first argument of each `msg-send`, `msg-recv`,
+/// `msg-pending`, `msg-close` and `msg-stats` call, and each argument a call passes to a defun's
+/// `@name` parameter that its body uses as a channel (a msg-* verb's first argument, or another
+/// such parameter), when literal_state_path reads it. A defun in any of `programs` counts.
+std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_t> programs);
 
 /// `app`'s frozen default environment: built at the first call for the app, then frozen, so the
 /// app's groups on any thread share it (docs/STATE_EXEC_THREADED.md 4.2). A group's global env is

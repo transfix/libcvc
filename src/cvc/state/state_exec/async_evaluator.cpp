@@ -365,31 +365,16 @@ task<value_t> async_evaluator::do_quote(const std::vector<value_t> &args) {
 task<value_t> async_evaluator::do_lambda(const std::vector<value_t> &args, environment_ptr env) {
   if (args.size() < 2)
     throw std::runtime_error("lambda: expected at least 2 arguments");
-  std::vector<symbol> params;
-  bool variadic = false;
-  auto *params_val = std::get_if<list_ptr>(&args[0].v);
-  if (params_val && *params_val) {
-    for (auto &p : **params_val) {
-      auto *ps = std::get_if<symbol>(&p.v);
-      if (!ps)
-        throw std::runtime_error("lambda: param must be symbol");
-      if (ps->name == "&rest") {
-        variadic = true;
-        continue;
-      }
-      params.push_back(*ps);
-    }
-  } else if (auto *nil_sym = std::get_if<symbol>(&args[0].v); nil_sym && nil_sym->name == "nil") {
+  auto cls = std::make_shared<closure>();
+  if (auto *nil_sym = std::get_if<symbol>(&args[0].v); nil_sym && nil_sym->name == "nil") {
     // empty params
   } else if (!std::holds_alternative<list_ptr>(args[0].v)) {
     throw std::runtime_error("lambda: params must be a list");
   }
-
-  std::vector<value_t> body(args.begin() + 1, args.end());
-  auto cls = std::make_shared<closure>();
-  cls->params = std::move(params);
-  cls->variadic = variadic;
-  cls->body = std::move(body);
+  // Symbols, &rest and @name. A call here passes values: this evaluator reads no path arguments,
+  // a native's or a closure's.
+  read_closure_params(args[0], "lambda", *cls);
+  cls->body = std::vector<value_t>(args.begin() + 1, args.end());
   cls->env_snapshot = env;
   // Bound back into env (a defun, a method, a lambda set there), it is a cycle that only the
   // collector frees, as in the stackless evaluator.
@@ -676,6 +661,7 @@ task<value_t> async_evaluator::do_await(const std::vector<value_t> &args, enviro
 
 task<value_t> async_evaluator::apply_closure(const closure_ptr &cls,
                                              const std::vector<value_t> &args) {
+  check_path_params(*cls, args); // an @name parameter takes a string
   auto local = environment::extend(cls->env_snapshot);
   if (cls->variadic) {
     if (cls->params.empty())

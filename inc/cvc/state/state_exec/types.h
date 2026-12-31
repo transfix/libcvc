@@ -334,6 +334,9 @@ struct closure {
   /// defun or the class method), which names the function its calls count for; a call ignores
   /// it, as any list that is not (begin body...).
   list_ptr body_expr;
+  /// The parameters written `@name` (read_closure_params), which take state paths as a marked
+  /// native's arguments do (path_native, is_path_arg): bit i for params[i]. 0 for a variadic one.
+  std::uint32_t path_params = 0;
 };
 
 namespace detail {

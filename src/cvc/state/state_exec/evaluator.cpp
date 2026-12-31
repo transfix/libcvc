@@ -378,9 +378,9 @@ value_t evaluator::eval_form(const value_t &expr, const environment_ptr &env) {
   if (detail::lock_ops_of(*func_val))
     throw dsl_error("TypeError", "with-lock needs a scheduler");
 
-  // Evaluate arguments: one a native declares a state path is path_argument's.
-  const auto *callee_native = std::get_if<native_fn>(&func_val->v);
-  const std::uint32_t paths = callee_native ? path_args_of(*callee_native) : 0;
+  // Evaluate arguments: one a native or a closure (@name) declares a state path is
+  // path_argument's.
+  const std::uint32_t paths = callee_path_args(*func_val);
   spare_values evaled_values(spare_vectors_, args.size());
   std::vector<value_t> &evaled = evaled_values.values;
   for (std::size_t i = 0; i < args.size(); ++i)
@@ -590,33 +590,15 @@ value_t evaluator::do_quote(const std::vector<value_t> &args) {
 value_t evaluator::do_lambda(const std::vector<value_t> &args, const environment_ptr &env) {
   if (args.size() < 2)
     throw dsl_error("TypeError", "lambda: expected at least 2 arguments");
-  // Parse parameter list
-  std::vector<symbol> params;
-  bool variadic = false;
-  auto *params_val = std::get_if<list_ptr>(&args[0].v);
-  if (params_val && *params_val) {
-    for (auto &p : **params_val) {
-      auto *ps = std::get_if<symbol>(&p.v);
-      if (!ps)
-        throw dsl_error("TypeError", "lambda: param must be symbol");
-      if (ps->name == "&rest") {
-        variadic = true;
-        continue;
-      }
-      params.push_back(*ps);
-    }
-  } else if (auto *nil_sym = std::get_if<symbol>(&args[0].v); nil_sym && nil_sym->name == "nil") {
+  auto cls = std::make_shared<closure>();
+  if (auto *nil_sym = std::get_if<symbol>(&args[0].v); nil_sym && nil_sym->name == "nil") {
     // empty params
   } else if (!std::holds_alternative<list_ptr>(args[0].v)) {
     // single-symbol shorthand - not standard but handle gracefully
     throw dsl_error("TypeError", "lambda: params must be a list");
   }
-
-  std::vector<value_t> body(args.begin() + 1, args.end());
-  auto cls = std::make_shared<closure>();
-  cls->params = std::move(params);
-  cls->variadic = variadic;
-  cls->body = std::move(body);
+  read_closure_params(args[0], "lambda", *cls); // symbols, &rest, @name
+  cls->body = std::vector<value_t>(args.begin() + 1, args.end());
   cls->env_snapshot = env;
   // Bound back into env (a defun, a method, a lambda set there), it is a cycle that only the
   // collector frees, as in the stackless evaluator.
@@ -1012,6 +994,7 @@ value_t evaluator::do_raise(const std::vector<value_t> &args, const environment_
 // ---------------------------------------------------------------------------
 
 value_t evaluator::apply_closure(const closure_ptr &cls, const std::vector<value_t> &args) {
+  check_path_params(*cls, args); // an @name parameter takes a string
   auto local = environment::extend(cls->env_snapshot);
   if (cls->variadic) {
     if (cls->params.empty())

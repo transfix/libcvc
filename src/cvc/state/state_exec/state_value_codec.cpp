@@ -344,6 +344,8 @@ private:
     for (const symbol &p : cls.params)
       params.push_back().value(p.name);
     node("__variadic__").value(std::string(cls.variadic ? "1" : "0"));
+    if (cls.path_params != 0) // the @name parameters; absent for none, as an older writer wrote
+      node("__path_params__").value(std::to_string(cls.path_params));
     env_ref(node("__env__"), cls.env_snapshot);
     cvc::state &items = node("__body__");
     open_items(items, cls.body.size());
@@ -739,6 +741,17 @@ private:
     }
     if (has_child(node, "__variadic__"))
       cls->variadic = node("__variadic__").value() == "1";
+    if (has_child(node, "__path_params__")) { // bits of the parameters written @name
+      const std::string text = node("__path_params__").value();
+      std::uint32_t paths = 0;
+      const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), paths);
+      const std::size_t n = cls->params.size();
+      if (ec != std::errc() || end != text.data() + text.size() || cls->variadic ||
+          (n < 31 && (paths >> n) != 0) || (paths >> 31) != 0)
+        throw std::runtime_error("decode_value: a closure's __path_params__ '" + text +
+                                 "' doesn't fit its " + std::to_string(n) + " parameters");
+      cls->path_params = paths;
+    }
     // Written now: an __env__ that is an env_ref or nil. Anything else is an older snapshot.
     bool current = false;
     if (has_child(node, "__env__")) {

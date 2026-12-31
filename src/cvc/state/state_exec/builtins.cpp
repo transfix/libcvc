@@ -1544,6 +1544,190 @@ std::optional<std::string> literal_state_path(const value_t &arg) {
   return detail::join_state_path(segments, "ref");
 }
 
+namespace {
+// The name an `@name` parameter binds: `p` is `(ref "name")`, `name` one token that reads as a
+// symbol (no dots, not a number, nil or a boolean). Else nothing.
+std::optional<std::string> path_param_name(const value_t &p) {
+  const auto *form = std::get_if<list_ptr>(&p.v);
+  if (!form || !*form || (*form)->size() != 2)
+    return std::nullopt;
+  const auto *head = std::get_if<symbol>(&(**form)[0].v);
+  const auto *name = std::get_if<std::string>(&(**form)[1].v);
+  if (!head || detail::special_form_of(head->name) != detail::special_form::ref || !name)
+    return std::nullopt;
+  return *name;
+}
+
+bool symbol_name(std::string_view name) {
+  if (name.empty() || name.front() == '@' || name.front() == '~' || name == "nil" ||
+      name == "true" || name == "false" || name == "#t" || name == "#f")
+    return false;
+  for (const char c : name)
+    if (c == '.' || std::string_view(" \t\r\n\"'(),;[]{}\\`").find(c) != std::string_view::npos)
+      return false;
+  return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
+}
+} // namespace
+
+void read_closure_params(const value_t &params, const char *form, closure &cls) {
+  const auto *pl = std::get_if<list_ptr>(&params.v);
+  if (!pl || !*pl)
+    return;
+  for (const value_t &p : **pl) {
+    if (const auto *ps = std::get_if<symbol>(&p.v)) {
+      if (ps->name == "&rest")
+        cls.variadic = true;
+      else
+        cls.params.push_back(*ps);
+      continue;
+    }
+    const std::optional<std::string> name = path_param_name(p);
+    if (!name)
+      throw dsl_error("TypeError", std::string(form) + ": param must be a symbol or @name");
+    if (!symbol_name(*name))
+      throw dsl_error("TypeError", std::string(form) + ": @" + *name +
+                                       ": a path parameter is @ and a name, such as @in");
+    if (cls.params.size() >= 31)
+      throw dsl_error("TypeError", std::string(form) + ": @" + *name +
+                                       ": only the first 31 parameters can take paths");
+    cls.path_params |= std::uint32_t{1} << cls.params.size();
+    cls.params.push_back(symbol{*name});
+  }
+  if (cls.variadic && cls.path_params != 0)
+    throw dsl_error("TypeError", std::string(form) + ": &rest and @name parameters don't mix");
+}
+
+std::uint32_t callee_path_args(const value_t &callee) noexcept {
+  if (const auto *fn = std::get_if<native_fn>(&callee.v))
+    return path_args_of(*fn);
+  if (const auto *cls = std::get_if<closure_ptr>(&callee.v))
+    return *cls ? (*cls)->path_params : 0;
+  return 0;
+}
+
+void check_path_params(const closure &cls, std::span<const value_t> args) {
+  if (cls.path_params == 0)
+    return;
+  for (std::size_t i = 0; i < cls.params.size() && i < args.size(); ++i)
+    if (((cls.path_params >> i) & 1u) != 0 && !std::holds_alternative<std::string>(args[i].v))
+      throw dsl_error("TypeError", "@" + cls.params[i].name +
+                                       ": expected a state path (a string), got " +
+                                       args[i].type_name());
+}
+
+namespace {
+bool msg_verb(std::string_view name) {
+  return name == "msg-send" || name == "msg-recv" || name == "msg-pending" || name == "msg-close" ||
+         name == "msg-stats";
+}
+
+// Each list in `v` given to `visit`, depth first in source order. The open lists are on a heap
+// stack, so any depth the parser accepts is walked.
+template <class Visit> void each_list(const value_t &v, Visit &&visit) {
+  std::vector<std::pair<const std::vector<value_t> *, std::size_t>> stack;
+  const auto enter = [&](const value_t &e) {
+    const auto *lp = std::get_if<list_ptr>(&e.v);
+    if (!lp || !*lp)
+      return;
+    visit(**lp);
+    stack.emplace_back(lp->get(), 0);
+  };
+  enter(v);
+  while (!stack.empty()) {
+    auto &[elems, next] = stack.back();
+    if (next == elems->size()) {
+      stack.pop_back();
+      continue;
+    }
+    enter((*elems)[next++]); // may push, invalidating the reference
+  }
+}
+} // namespace
+
+std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_t> programs) {
+  // The defuns with @name parameters, by name (a later one replaces an earlier one).
+  struct path_defun {
+    const std::vector<value_t> *form;
+    std::vector<std::string> params;
+    std::uint32_t paths;
+  };
+  std::unordered_map<std::string, path_defun> defuns;
+  for (const value_t &program : programs)
+    each_list(program, [&](const std::vector<value_t> &l) {
+      const auto *head = l.size() >= 4 ? std::get_if<symbol>(&l[0].v) : nullptr;
+      const auto *name = head ? std::get_if<symbol>(&l[1].v) : nullptr;
+      if (!name || head->name != "defun")
+        return;
+      closure c;
+      try {
+        read_closure_params(l[2], "defun", c);
+      } catch (const std::exception &) {
+        return; // its error shows when it runs
+      }
+      if (c.path_params == 0)
+        return;
+      path_defun d{&l, {}, c.path_params};
+      for (const symbol &s : c.params)
+        d.params.push_back(s.name);
+      defuns.insert_or_assign(name->name, std::move(d));
+    });
+  // Which of those parameters are channels: the body passes the parameter, as a name, to a msg-*
+  // verb's first argument or to another defun's channel parameter. Until nothing changes, so a
+  // defun that hands its channel to another is seen however they are ordered.
+  std::unordered_map<std::string, std::uint32_t> channels;
+  for (bool changed = !defuns.empty(); changed;) {
+    changed = false;
+    for (const auto &[fname, d] : defuns)
+      for (std::size_t i = 0; i < d.params.size(); ++i) {
+        std::uint32_t &mask = channels[fname];
+        if (((d.paths >> i) & 1u) == 0 || ((mask >> i) & 1u) != 0)
+          continue;
+        const auto names_param = [&](const value_t &a) {
+          const auto *s = std::get_if<symbol>(&a.v);
+          return s && s->name == d.params[i];
+        };
+        bool used = false;
+        for (std::size_t b = 3; b < d.form->size() && !used; ++b)
+          each_list((*d.form)[b], [&](const std::vector<value_t> &l) {
+            const auto *head = !used && l.size() >= 2 ? std::get_if<symbol>(&l[0].v) : nullptr;
+            if (!head)
+              return;
+            if (msg_verb(head->name)) {
+              used = names_param(l[1]);
+              return;
+            }
+            const auto callee = channels.find(head->name);
+            if (callee != channels.end())
+              for (std::size_t j = 1; j < l.size() && j <= 31 && !used; ++j)
+                used = ((callee->second >> (j - 1)) & 1u) != 0 && names_param(l[j]);
+          });
+        if (used) {
+          mask |= std::uint32_t{1} << i;
+          changed = true;
+        }
+      }
+  }
+  std::vector<std::vector<std::string>> out(programs.size());
+  for (std::size_t p = 0; p < programs.size(); ++p)
+    each_list(programs[p], [&](const std::vector<value_t> &l) {
+      const auto *head = l.size() >= 2 ? std::get_if<symbol>(&l[0].v) : nullptr;
+      if (!head)
+        return;
+      if (msg_verb(head->name)) {
+        if (std::optional<std::string> s = literal_state_path(l[1]))
+          out[p].push_back(std::move(*s)); // "chan" or @chan
+        return;
+      }
+      const auto callee = channels.find(head->name);
+      if (callee != channels.end())
+        for (std::size_t j = 1; j < l.size() && j <= 31; ++j)
+          if (((callee->second >> (j - 1)) & 1u) != 0)
+            if (std::optional<std::string> s = literal_state_path(l[j]))
+              out[p].push_back(std::move(*s)); // (relay @p.in @p.up f)
+    });
+  return out;
+}
+
 environment_ptr builtins::make_default_environment() {
   auto env = std::make_shared<environment>();
   // The stdlib modules (string.*, bytes.*, math.*, collections.*) are reached through a frozen

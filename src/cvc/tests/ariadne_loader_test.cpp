@@ -8630,6 +8630,23 @@ TEST(AriadneChannelLint, AnAtPathChannelIsLinted) {
   EXPECT_NE(r.error.find("'b'"), std::string::npos) << r.error;
 }
 
+// A channel passed to a defun's @name parameter that the defun uses as a channel is linted as if
+// it were written in the msg-* call: (relay @pin @pup f) uses pin and pup.
+TEST(AriadneChannelLint, AChannelPassedToAnAtParameterIsLinted) {
+  SKIP_WITHOUT_YAML();
+  const std::string functions = "functions: |\n"
+                                "  (defun relay (@in @out f) (msg-send out (f (msg-recv in))))\n"
+                                "  (defun note (@at) (state-set at \"1\"))\n";
+  LoadResult ok = fresh_load("channels:\n  - pin\n  - pup\n" + functions +
+                             "init: '(begin (relay @pin @pup string.upper) (note @n.p))'\n"
+                             "windows: []\n");
+  ASSERT_TRUE(ok.ok) << ok.error << ": n.p is a state path, not a channel";
+  LoadResult bad = fresh_load("channels:\n  - pin\n" + functions +
+                              "init: '(relay @pin @pup string.upper)'\nwindows: []\n");
+  EXPECT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("'pup'"), std::string::npos) << bad.error;
+}
+
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
 // (string.split (state-get "cam.devices") "\n")). The Layer-2 schema accepts both.
 TEST(AriadneLoader, ComboOptionsMayBeAReactiveExpression) {

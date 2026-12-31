@@ -30,6 +30,7 @@
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8
+#include <cvc/state/state_exec/state_value_codec.h> // @name parameters in a snapshot
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/value_cbor.h> // msg-send: a value on the state bus
 #include <cvc/state/state_message.h>
@@ -3677,6 +3678,87 @@ TEST_P(AssignFormsTest, AnAtPathWhereABuiltInTakesAPathIsThePath) {
       << "a channel is a path argument too";
 }
 
+// @name parameters (Joe, 2026-12-31): a defun or lambda parameter written @name takes a state
+// path, as a built-in's path argument does. Written directly there, @a.b, @a.{i} or (ref seg ...)
+// is the path, and the node isn't read; any other expression is evaluated, and a string is the
+// path. q.lines holds a value, so a read and the path give different answers.
+TEST_P(AssignFormsTest, AnAtParameterTakesAPath) {
+  text_of(R"((<- @q.lines "a value"))");
+  EXPECT_EQ(text_of("(begin (defun show (ch) (list (type-of ch) ch)) (show @q.lines))"),
+            R"(("string" "a value"))")
+      << "an unmarked parameter still gets the node's value";
+  EXPECT_EQ(text_of("(begin (defun show (@ch) (list (type-of ch) ch)) (show @q.lines))"),
+            R"(("string" "q.lines"))");
+  EXPECT_EQ(text_of("(begin (defun show (@ch) ch) (show @no.such.node))"), R"("no.such.node")")
+      << "no node needed";
+  EXPECT_EQ(text_of(R"((begin (defun show (@ch) ch) (show (ref "a" 3))))"), R"("a.3")");
+  EXPECT_EQ(text_of("(begin (defun show (@ch) ch) (<- i 4) (show @a.{i}))"), R"("a.4")")
+      << "a segment in braces is evaluated";
+  EXPECT_EQ(text_of(R"((begin (defun show (@ch) ch) (<- v "q.lines") (show v)))"), R"("q.lines")")
+      << "a variable holding a string is the path";
+  EXPECT_EQ(text_of(R"((begin (defun show (@ch) ch) (show (string.join (list "q" "lines") "."))))"),
+            R"("q.lines")")
+      << "a computed path";
+  EXPECT_EQ(text_of(R"((begin (defun show (@ch) ch) (show (or @q.lines "x"))))"), R"("a value")")
+      << "inside another expression, @q.lines reads the node";
+  EXPECT_EQ(text_of(R"((begin (<- show (lambda (x @ch) (list x ch))) (show @q.lines @q.lines)))"),
+            R"(("a value" "q.lines"))")
+      << "a lambda's, bound to a name, and only the marked parameter";
+  // The paper's relay: a stage between two channels, called with @path channels.
+  EXPECT_EQ(text_of(R"((begin (defun relay (@in @out f) )"
+                    R"((msg-send out (f (get-attr (msg-recv in) "payload")))) )"
+                    R"((msg-send @p.in "hi") (relay @p.in @p.up string.upper) )"
+                    R"((list (msg-pending @p.in) (get-attr (msg-recv @p.up) "payload"))))"),
+            R"((0 "HI"))");
+  EXPECT_ERROR("(begin (defun show (@ch) ch) (show 5))", "TypeError",
+               "@ch: expected a state path (a string), got int");
+  EXPECT_ERROR("(begin (defun show (@ch) ch) (show nil))", "TypeError",
+               "@ch: expected a state path");
+  EXPECT_ERROR("(defun f (@a.b) 1)", "TypeError", "a path parameter is @ and a name");
+  EXPECT_ERROR("(defun f (@42) 1)", "TypeError", "a path parameter is @ and a name");
+  EXPECT_ERROR("(defun f (&rest @xs) 1)", "TypeError", "&rest and @name parameters don't mix");
+  EXPECT_ERROR("(lambda (\"x\") 1)", "TypeError", "param must be a symbol or @name");
+}
+
+// A function with @name parameters keeps them when it is written to the state tree and read back
+// (state_value_codec: a snapshot, a restore, a spawned function's copy).
+TEST_P(AssignFormsTest, AnAtParameterSurvivesASnapshot) {
+  // Bodies that call no native: the decoded closure's scope is the snapshot's, without builtins.
+  const auto copy_of = [&](const std::string &lambda, const char *at) {
+    const value_t f = run(lambda);
+    cvc::state &node = root()(at);
+    encode_value(node, f);
+    return decode_value(node);
+  };
+  const value_t first = copy_of("(lambda (x @in @out) x)", "snap.first");
+  const value_t last = copy_of("(lambda (x @in @out) out)", "snap.last");
+  ASSERT_TRUE(std::holds_alternative<closure_ptr>(last.v));
+  EXPECT_EQ(std::get<closure_ptr>(last.v)->path_params, 6u);
+  env->set("first", first);
+  env->set("last", last);
+  text_of(R"((<- @a.b "the value"))");
+  EXPECT_EQ(text_of("(first @a.b @a.b @c.d)"), R"("the value")") << "x still gets the value";
+  EXPECT_EQ(text_of("(last @a.b @a.b @c.d)"), R"("c.d")") << "@out still takes the path";
+  EXPECT_ERROR("(last 1 2 3)", "TypeError", "@in: expected a state path");
+  copy_of("(lambda (x) x)", "snap.plain");
+  EXPECT_EQ(root()("snap.plain").findDescendant("__path_params__"), nullptr)
+      << "written only when there are some";
+  root()("snap.last.__path_params__").value(std::string("8")); // a 4th parameter: it has 3
+  EXPECT_THROW(decode_value(root()("snap.last")), std::runtime_error);
+}
+
+// An @name parameter's path is the caller's: under a chroot it names the node there, as the same
+// path written in the caller does, for a state write and for a channel.
+TEST_F(SpawnContext, AnAtParameterIsAPathInTheCallersRoot) {
+  const int pid = run(R"S((begin (defun put (@at v) (<- @{at} v)) (put @x.y 5)
+    (defun send (@ch m) (msg-send ch m)) (send @box "hi")
+    (list (msg-pending @box) (state-get "x.y"))))S");
+  ASSERT_TRUE(sched.get_result(pid).has_value()) << sched.get_exit_error(pid).value_or("");
+  EXPECT_EQ(to_string(*sched.get_result(pid)), R"((1 "5"))");
+  EXPECT_EQ(tree("doc.x.y").value(), "5");
+  EXPECT_EQ(tree.findDescendant("x.y"), nullptr) << "nothing outside the chroot";
+}
+
 TEST(PathNative, AMarkIsKeptReplacedAndRead) {
   const native_fn plain = [](call_args) -> value_t { return value_t(); };
   EXPECT_EQ(path_args_of(plain), 0u);
@@ -3719,6 +3801,21 @@ TEST(PathNative, ALiteralPathIsReadFromAProgramsText) {
   EXPECT_EQ(lit("@{p}"), "<none>");
   EXPECT_EQ(lit("(f)"), "<none>");
   EXPECT_EQ(lit("x"), "<none>");
+}
+
+// A channel lint reads a channel passed to a defun's @name parameter that the defun uses as a
+// channel, through any chain of such defuns, as if it were written in the msg-* call.
+TEST(PathNative, AChannelPassedToAnAtParameterIsReadFromAProgramsText) {
+  const std::vector<value_t> programs = {
+      parse("(defun relay (@in @out f) (msg-send out (f (msg-recv in))))"),
+      parse("(defun pipe (@a @b) (relay a b string.upper))"),
+      parse("(defun note (@at x) (state-set at x))"),
+      parse(R"((begin (pipe @x.in @x.up) (relay "s.in" @s.{i} f) (note @n.p 1) (msg-close @c)))")};
+  const std::vector<std::vector<std::string>> refs = static_channel_refs(programs);
+  ASSERT_EQ(refs.size(), 4u);
+  EXPECT_TRUE(refs[0].empty() && refs[1].empty() && refs[2].empty()) << "names, not paths";
+  EXPECT_EQ(refs[3], (std::vector<std::string>{"x.in", "x.up", "s.in", "c"}))
+      << "pipe's through relay; a computed segment and note's state path are not channels";
 }
 
 // The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is
