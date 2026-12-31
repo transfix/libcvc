@@ -4193,7 +4193,9 @@ struct test_hooks_scope {
 // unless CVC_LOCKS_LT03B_RUNS sets the count, and never fewer than a twentieth of them: on macOS
 // sched_yield gives up the core for up to a quantum (10 ms) while other threads are runnable, and
 // the spins, the dropper's wait and libc++'s barrier all yield, so a run on a loaded runner takes
-// 20-30 ms there against about 1 ms on Linux.
+// 20-30 ms there against about 1 ms on Linux. Under the sanitizers the floor is a fiftieth: a
+// sanitizer job on a free agent finishes its 10^4 runs in 50-70 s (or 6,200 in the 90 s), and on
+// a shared one it ran 361 to 497 (2026-12-31) with no report; one of 378 saw all four outcomes.
 TEST_P(LocksThreads, LT03b_PostRacesDestruction) {
   const std::string kind = GetParam();
   const std::size_t runs = lane_size("CVC_LOCKS_LT03B_RUNS", 10000, 1000, 10000);
@@ -4319,9 +4321,10 @@ TEST_P(LocksThreads, LT03b_PostRacesDestruction) {
               static_cast<unsigned long long>(landed_discarded),
               static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(no_note),
               run < runs && !::testing::Test::HasFailure() ? " (the 90 s budget ended it)" : "");
+  const std::size_t least = under_sanitizer() ? runs / 50 : runs / 20;
   if (!::testing::Test::HasFailure())
-    EXPECT_GE(run, runs / 20) << "the 90 s budget ended LT-3b after " << run << " of " << runs
-                              << " runs";
+    EXPECT_GE(run, least) << "the 90 s budget ended LT-3b after " << run << " of " << runs
+                          << " runs";
   EXPECT_FALSE(a->broken);
   EXPECT_NO_THROW(mgr->check());
   EXPECT_TRUE(mgr->table().empty()) << mgr->table().canonical();
