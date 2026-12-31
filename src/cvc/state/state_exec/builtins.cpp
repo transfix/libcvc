@@ -1728,6 +1728,77 @@ std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_
   return out;
 }
 
+std::vector<std::string> path_param_warnings(std::span<const value_t> programs) {
+  std::vector<std::string> out;
+  // The parameter list of a (lambda params ...) or (defun name params ...) form, else null.
+  const auto params_of = [](const std::vector<value_t> &l) -> const value_t * {
+    const auto *head = l.empty() ? nullptr : std::get_if<symbol>(&l[0].v);
+    if (head && head->name == "lambda" && l.size() >= 3)
+      return &l[1];
+    if (head && head->name == "defun" && l.size() >= 4)
+      return &l[2];
+    return nullptr;
+  };
+  for (const value_t &program : programs)
+    each_list(program, [&](const std::vector<value_t> &fn) {
+      const value_t *params = params_of(fn);
+      if (!params)
+        return;
+      closure c;
+      try {
+        read_closure_params(*params, "defun", c);
+      } catch (const std::exception &) {
+        return; // its error shows when it runs
+      }
+      if (c.path_params == 0)
+        return;
+      const auto *name = std::get_if<symbol>(&fn[1].v);
+      const std::string who =
+          name && name->name != "lambda" && params != &fn[1] ? name->name : std::string("a lambda");
+      std::vector<std::string> said;
+      // The body, depth first, past each nested function's parameter list.
+      std::vector<std::pair<const std::vector<value_t> *, std::size_t>> stack{
+          {&fn, static_cast<std::size_t>(params - fn.data()) + 1}};
+      while (!stack.empty()) {
+        auto [elems, next] = stack.back();
+        if (next == elems->size()) {
+          stack.pop_back();
+          continue;
+        }
+        stack.back().second = next + 1;
+        const value_t &e = (*elems)[next];
+        const auto *lp = std::get_if<list_ptr>(&e.v);
+        if (!lp || !*lp)
+          continue;
+        const std::vector<value_t> &l = **lp;
+        const auto *head = l.size() == 2 ? std::get_if<symbol>(&l[0].v) : nullptr;
+        const auto *path = head ? std::get_if<std::string>(&l[1].v) : nullptr;
+        if (path && detail::special_form_of(head->name) == detail::special_form::ref) {
+          for (std::size_t i = 0; i < c.params.size(); ++i) {
+            const std::string &p = c.params[i].name;
+            if (((c.path_params >> i) & 1u) == 0 || path->compare(0, p.size(), p) != 0 ||
+                (path->size() > p.size() && (*path)[p.size()] != '.'))
+              continue;
+            if (std::find(said.begin(), said.end(), *path) != said.end())
+              break;
+            said.push_back(*path);
+            const std::string rest = path->substr(p.size()); // "" or ".x"
+            out.push_back(who + ": @" + *path + " in the body is the state node \"" + *path +
+                          "\", not " + (rest.empty() ? "" : "one under ") + "the parameter @" + p +
+                          ": write " +
+                          (rest.empty() ? p + " for its path, or @{" + p + "} for its node"
+                                        : "@{" + p + "}" + rest));
+            break;
+          }
+          continue;
+        }
+        const value_t *inner = params_of(l);
+        stack.emplace_back(&l, inner ? static_cast<std::size_t>(inner - l.data()) + 1 : 0);
+      }
+    });
+  return out;
+}
+
 environment_ptr builtins::make_default_environment() {
   auto env = std::make_shared<environment>();
   // The stdlib modules (string.*, bytes.*, math.*, collections.*) are reached through a frozen

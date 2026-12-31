@@ -3818,6 +3818,23 @@ TEST(PathNative, AChannelPassedToAnAtParameterIsReadFromAProgramsText) {
       << "pipe's through relay; a computed segment and note's state path are not channels";
 }
 
+// A body that writes one of its own @ parameters as @name names a node of that name, not the path
+// the caller passed: a warning says what to write instead, once per function and spelling.
+TEST(PathNative, AnAtParameterWrittenInItsBodyIsWarnedAbout) {
+  const std::vector<value_t> programs = {
+      parse("(defun send (@ch v) (msg-send @ch v) (msg-send @ch v) (state-set @ch.count 1))"),
+      parse("(defun fine (@ch v) (msg-send ch v) (state-set @{ch}.count 1) (<- @chx 1) @v)"),
+      parse("(defun outer (@in) (lambda (@in) in))"), parse("(<- f (lambda (@p) @p))")};
+  const std::vector<std::string> w = path_param_warnings(programs);
+  ASSERT_EQ(w.size(), 3u);
+  EXPECT_EQ(w[0], "send: @ch in the body is the state node \"ch\", not the parameter @ch: write ch "
+                  "for its path, or @{ch} for its node");
+  EXPECT_EQ(w[1], "send: @ch.count in the body is the state node \"ch.count\", not one under the "
+                  "parameter @ch: write @{ch}.count");
+  EXPECT_EQ(w[2], "a lambda: @p in the body is the state node \"p\", not the parameter @p: write p "
+                  "for its path, or @{p} for its node");
+}
+
 // The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is
 // (at x i), a place as nth and get-attr are; @a.{i} joins its segments; a string is no longer a
 // place, and its error says what to write instead.

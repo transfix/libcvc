@@ -3434,6 +3434,18 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     return 0;
   }
 
+  // A function that writes its own @name parameter as @name in its body names a node, not the
+  // path it was passed (ARIADNE_SPEC.md 11.2): said before the run. A script that doesn't parse
+  // gets its error from the run.
+  try {
+    cvc::state_exec::parse_options lint_opts;
+    lint_opts.dialect = dialect;
+    for (const std::string &w :
+         cvc::state_exec::path_param_warnings(cvc::state_exec::parse_all(script, lint_opts)))
+      std::cerr << "cvc exec: warning: " << w << "\n";
+  } catch (const std::exception &) {
+  }
+
   // The registry outlives the scheduler, which merges its counts into it as it goes.
   std::unique_ptr<cvc::state_exec::coverage_registry> coverage;
   if (!coverage_dir.empty()) {

@@ -8033,6 +8033,32 @@ void programs_of_widget(const Widget &root, std::vector<cvc::state_exec::value_t
   }
 }
 
+// Every program of the document that can hold a call, parsed: its init:, residents, tests:,
+// functions:, key bindings and widget handlers.
+std::vector<cvc::state_exec::value_t> document_programs(const LoadResult &r) {
+  std::vector<cvc::state_exec::value_t> programs;
+  program_of_script(r.init_script, programs);
+  program_of_script(r.on_tick_script, programs);
+  program_of_script(r.on_key_script, programs);
+  program_of_script(r.on_pointer_script, programs);
+  program_of_script(r.on_signal_script, programs);
+  for (const TestSpec &t : r.tests)
+    program_of_script(t.program, programs);
+  for (const FunctionDef &f : r.functions)
+    program_of_script(f.source, programs);
+  for (const KeyBinding &k : r.keys)
+    program_of_script(k.on, programs);
+  programs_of_widget(r.root, programs);
+  return programs;
+}
+
+// A function that writes one of its own @name parameters as @name in its body names a node of
+// that name, not the path it was passed (ARIADNE_SPEC.md 11.2): a warning, whatever lint: says.
+void lint_path_params(Ctx &ctx, const LoadResult &r) {
+  for (const std::string &w : cvc::state_exec::path_param_warnings(document_programs(r)))
+    ctx.warn("ari: " + w);
+}
+
 // Run the §12 channel lint against a fully-built LoadResult (root + scripts populated). Sets
 // r.error on a STRICT violation (fails the load), else appends warnings. A no-op unless the doc
 // declared a `channels:` block and lint.channels != Off.
@@ -8049,19 +8075,7 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   if (warn_only && !r.lint.quiet)
     ctx.warn("ari: channel lint is in WARN mode (lint.channels: warn) — undeclared channel use "
              "warns instead of failing the load");
-  std::vector<cvc::state_exec::value_t> programs;
-  program_of_script(r.init_script, programs);
-  program_of_script(r.on_tick_script, programs);
-  program_of_script(r.on_key_script, programs);
-  program_of_script(r.on_pointer_script, programs);
-  program_of_script(r.on_signal_script, programs);
-  for (const TestSpec &t : r.tests)
-    program_of_script(t.program, programs);
-  for (const FunctionDef &f : r.functions)
-    program_of_script(f.source, programs);
-  for (const KeyBinding &k : r.keys)
-    program_of_script(k.on, programs);
-  programs_of_widget(r.root, programs);
+  const std::vector<cvc::state_exec::value_t> programs = document_programs(r);
   std::vector<std::string> refs;
   for (std::vector<std::string> &each : cvc::state_exec::static_channel_refs(programs))
     refs.insert(refs.end(), std::make_move_iterator(each.begin()),
@@ -8525,6 +8539,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   }
   // §12 channel lint (A): now that root + all scripts are populated, scan static msg-* refs
   // (only if the doc declared channels:). A strict violation fails the load (r.error set).
+  lint_path_params(ctx, r);
   lint_channels(ctx, r);
   if (!r.error.empty()) {
     r.warnings = std::move(ctx.warnings); // keep the warnings gathered before the violation

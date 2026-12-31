@@ -8647,6 +8647,18 @@ TEST(AriadneChannelLint, AChannelPassedToAnAtParameterIsLinted) {
   EXPECT_NE(bad.error.find("'pup'"), std::string::npos) << bad.error;
 }
 
+// A function that writes its own @ parameter as @name in its body is warned about, with or
+// without a channels: block; the document still loads.
+TEST(AriadneChannelLint, AnAtParameterWrittenInItsBodyWarns) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("functions: |\n"
+                            "  (defun send (@ch v) (msg-send @ch v))\n"
+                            "init: '(send @jobs \"x\")'\nwindows: []\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "send: @ch in the body is the state node \"ch\"")) << "no warning";
+  EXPECT_TRUE(has_warning(r, "@{ch} for its node"));
+}
+
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
 // (string.split (state-get "cam.devices") "\n")). The Layer-2 schema accepts both.
 TEST(AriadneLoader, ComboOptionsMayBeAReactiveExpression) {

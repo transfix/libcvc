@@ -74,6 +74,13 @@ void check_path_params(const closure &cls, std::span<const value_t> args);
 /// such parameter), when literal_state_path reads it. A defun in any of `programs` counts.
 std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_t> programs);
 
+/// Warnings for a likely slip with `@name` parameters (docs/ARIADNE_SPEC.md 11.2): a defun's or
+/// lambda's body that writes `@in` or `@in.x`, where `in` is one of its own `@` parameters, names
+/// the node "in" or "in.x", not the path the caller passed. Each warning names the function and
+/// what to write instead (`in`, `@{in}`, `@{in}.x`), once per function and spelling, in source
+/// order. A nested lambda's or defun's own parameter list is not its body.
+std::vector<std::string> path_param_warnings(std::span<const value_t> programs);
+
 /// `app`'s frozen default environment: built at the first call for the app, then frozen, so the
 /// app's groups on any thread share it (docs/STATE_EXEC_THREADED.md 4.2). A group's global env is
 /// environment::extend() of it, so a set lands in the group's own scope: set() on this one
