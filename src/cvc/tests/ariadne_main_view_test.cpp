@@ -835,6 +835,54 @@ TEST(AriadneMainView, ARequestGrantedWithoutTheUserAsksForAttention) {
   EXPECT_FALSE(s.marked("a"));
 }
 
+// F2 (c) a gamepad's button is the user's input too: an application the user has left alone since
+// takes no focus from the one played with the gamepad. One pressed while another program's window
+// has the system's focus is not.
+TEST(AriadneMainView, AGamepadsButtonIsInputToo) {
+  for (const bool behind : {false, true}) {
+    Shell s("ariadne_main_view_sh20_pad", true, kKeyShellDoc);
+    ASSERT_TRUE(s.open_keys("b"));
+    ASSERT_TRUE(s.open_keys("a"));
+    ASSERT_EQ(s.run("(app-focus \"b\")"), "");
+    s.frame();
+    ASSERT_EQ(s.focus(), "includes.b");
+    if (behind)
+      s.rt().post_focus_lost();
+    s.rt().post_pad_press("A");
+    if (behind)
+      s.rt().post_focus_gained();
+    s.frame();
+    EXPECT_EQ(s.ask("a"), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "a"; }));
+    s.frame();
+    EXPECT_EQ(s.focus(), behind ? "includes.a" : "includes.b") << behind;
+    EXPECT_EQ(s.attention("a"), behind ? "0" : "1") << behind;
+  }
+}
+
+// A host that says only that its window lost the focus: a key down there says it is back, and the
+// gamepad's buttons count again.
+TEST(AriadneMainView, AKeyDownSaysTheWindowHasTheFocusAgain) {
+  for (const bool key : {false, true}) {
+    Shell s("ariadne_main_view_sh20_pad_key", true, kKeyShellDoc);
+    ASSERT_TRUE(s.open_keys("b"));
+    s.rt().post_focus_lost();
+    if (key)
+      s.key("x");
+    s.frame();
+    ASSERT_TRUE(s.open_keys("a"));
+    ASSERT_EQ(s.run("(app-focus \"b\")"), "");
+    s.frame();
+    ASSERT_EQ(s.focus(), "includes.b");
+    s.rt().post_pad_press("A");
+    s.frame();
+    EXPECT_EQ(s.ask("a"), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "a"; }));
+    s.frame();
+    EXPECT_EQ(s.focus(), key ? "includes.b" : "includes.a") << key;
+  }
+}
+
 // F2 (b) a request within a second of its own input (a click in it) takes the focus.
 TEST(AriadneMainView, ARequestRightAfterItsOwnInputTakesTheFocus) {
   Shell s("ariadne_main_view_sh20_own_input", true, kKeyShellDoc);

@@ -375,6 +375,9 @@ field names with `bind:` is resolved in the slot's scope.
   - With `own` on, such an entry is held, its `status` `starting`, until its process has started
     and answered. Nothing of its document runs before then, its `init:` included. Past `max`, the
     entry is refused, naming the limit.
+  - An entry that opens after one asked for later opens its windows behind that one's, without
+    the focus, so the order they stack in does not depend on which process answered first. A
+    modal window, and one raised by `tree.<id>.raise`, still comes to the front.
   - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
@@ -384,11 +387,12 @@ field names with `bind:` is resolved in the slot's scope.
     which the reader runs for them, checked against the entry's sandbox and its grants as they
     are at the call. Its writes reach the reader's state only under the entry's own subtree, never
     a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
-    keys), and only within its memory cap. Two kinds of those keys take a value from it, as they
+    keys), and only within its memory cap. Three kinds of those keys take a value from it, as they
     take one from a document in the reader's process: the `open` of one of its document's own
-    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`), and,
-    while its world runs, the world's inputs, the keys the world reads and does not write (a
-    vehicle's spawn request, say).
+    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`); the
+    budget it asks for its own actions (`ariadne.limits.<cap>`, §7.5, which its outer document
+    holds to a most); and, while its world runs, the world's inputs, the keys the world reads and
+    does not write (a vehicle's spawn request, say).
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
@@ -666,7 +670,8 @@ The focus moves as in a click-to-focus window manager:
    granted without the user (the `override` is `always`, or the user allowed an earlier request in
    the run) puts the application in front. It takes the focus as well only if it has the focus
    already, the user's own input to it came within the last second, the user has given no input
-   to anything since it opened, or the main view had the focus with nothing in front. Otherwise
+   (a key, a press or a gamepad's button) to anything since it opened, or the main view had the
+   focus with nothing in front. Otherwise
    the focus stays where it was, and the application asks for attention: the reader writes
    `ariadne.apps.<key>.attention` as `1` (`<key>` is the application's key in the reader's
    application mirror, guide §5.25) and marks its menu, until it gets the focus, leaves the front
@@ -945,7 +950,7 @@ has `channels:`. **Guide:** §8.
 **Schema:** `$defs/document/properties/channels`. **When:** load steps 5 and 11; start step 7.
 
 The message channels the document's programs use: each a name, or `{channel, shared, global,
-capacity, full}`.
+capacity, full, tee}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
@@ -966,6 +971,17 @@ capacity, full}`.
   `meta.min_libcvc` to 4.0.24, the first release that has them, or later: an older reader
   doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive
   and a close do with a policy.
+- `tee:` is a list of at most 8 channels, each of which gets a copy of every message the channel
+  takes (§11.6). It gives the channel a policy as `capacity:` does. Each is checked at load as a
+  program's channel is, and again when the document starts, whatever `lint.channels` says: one
+  that is not a declared channel, or `/x` a declared global, is left out with a warning, and so
+  is a sandboxed document's `/x`. The check is the declaring document's: a program that sends on
+  the channel, a sandboxed module through a grant included, gets the copies, and its send is never
+  refused for one. A `tee:` that is not a list, names more than 8, a `#` channel, the
+  channel itself, or an empty name warns and is ignored whole; a name given twice is kept once.
+  A document loaded with `load:` or mounted doesn't read its `channels:`, `tee:` included.
+  A document that uses `tee:` sets `meta.min_libcvc` to a release that has it (one after 4.0.24):
+  an older reader doesn't know it, and makes no copies.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -1132,6 +1148,18 @@ the token it warns and is ignored.
   (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
   `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
   When the host says its window lost the focus, every key is let go (§6.1, rule 6).
+- `ariadne.input.pads.<slot>` holds what the gamepad the host has in that slot (0 to 3) reads now:
+  a JSON object of its inputs that are not zero, to a thousandth (`{"A":1,"LeftX":-0.5}`, `{}` for
+  none). A button is 1: `A`, `B`, `X` and `Y` (by position, as an Xbox controller has them), `LB`,
+  `RB`, `Back`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`, `DPadDown`, `DPadLeft`,
+  `DPadRight`. A trigger is 0 to 1: `LT`, `RT`. A stick's axis is -1 to 1, left and up below zero:
+  `LeftX`, `LeftY`, `RightX`, `RightY`. They are as the gamepad reports them: no dead zone is
+  applied, so a stick at rest may read a few hundredths. `ariadne.input.pad` is slot 0's. Each is
+  written when it changes, whether or not there is an `on_key:`, only in the one scope that has the
+  focus (§6.1): the document's while no application has it and no application's modal prompt shows,
+  or a ticking mount's while it gets `ariadne.input.keys`. It is written `{}` once as that stops,
+  as it is when the host says its window lost the focus. A scope no gamepad was held in has
+  neither leaf. arigl reads the first gamepad plugged in, as slot 0; a terminal has none.
 
 **Guide:** §2.3, §6.3.
 
@@ -1343,13 +1371,13 @@ change what the window shows (§11.7, *Applications*, `app-set-main-window`). Th
 (`1`/`0`, the user's; no literal field) shows the main view's frame rate at the main window's top
 right, and `ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its
 capabilities allow and shows the colour in place of the rest; a host without `ui.color` draws none
-of it, and neither does a terminal that draws without colour (`--graphics mono`), though it holds
-`ui.color`. What its capabilities allow is mirrored to `ariadne.main_window.shows` (`scene`,
-`image`, `video`, `color`, `gradient`, `canvas` or `none`; `front` while an application is in the
-main view; empty without the block), and how its picture loads to `ariadne.main_window.status`
-(`loading`, `ready`, `failed`, or empty with no picture) and `.error`. Only the outermost document's
-counts: a fragment's warns and is ignored, but for a mounted application's `show: canvas` (below).
-**Guide:** §5.31.
+of it, and neither does a terminal that draws without colour (`--graphics mono`, or `NO_COLOR` with
+graphics on auto), though it holds `ui.color`. What its capabilities allow is mirrored to
+`ariadne.main_window.shows` (`scene`, `image`, `video`, `color`, `gradient`, `canvas` or `none`;
+`front` while an application is in the main view; empty without the block), and how its picture
+loads to `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty with no picture) and
+`.error`. Only the outermost document's counts: a fragment's warns and is ignored, but for a mounted
+application's `show: canvas` (below). **Guide:** §5.31.
 
 `show: canvas` draws the display list at the leaf `canvas.bind` (a state key, as a `canvas:`'s
 `bind:`, §10.3) over the colour, across the whole main window, its units mapped as a `canvas:` maps
@@ -1644,7 +1672,18 @@ connection its principal may share, and left as it closes; a `load:` module's is
 reader warns.
 
 - **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
-  none and leave it to the host.
+  none and leave it to the host. It is `grpc://host:port`, `grpcs://host:port`,
+  `ws://host[:port][/path]` or `wss://host[:port][/path]`; a browser page dials only the last two.
+- **TLS.** For `grpcs://` and `wss://` the relay's certificate must chain to `ca`'s certificates
+  when the block or the host (`--relay-ca FILE`) gives them, and to default roots when neither
+  does: gRPC's for `grpcs://`, and for `wss://` the system's, which the host's `https://` requests
+  use (a browser page's own). It must name the URL's host or address. A certificate that does not
+  is a relay that could not be reached, with the reason after the URL, as in `could not reach
+  wss://relay.example/relay-ws: the relay's certificate failed verification: ...`. A `ca` (or
+  `--relay-ca`) that can't be read or is empty is an error. A host that cannot verify against
+  the given CA alone fails the dial the same way, and never verifies against default roots in
+  its place. A host that cannot dial `wss://` at all refuses such a URL as malformed, and its
+  capability `relay.wss` (§11.9) does not hold.
 - **The join** is made at the load, before `init:` runs, except when it waits for a credential's
   token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
   are begun at the load and made from the frames.
@@ -4613,7 +4652,9 @@ column.
 | `"closure"` | a function made by `lambda`, `defun` or `defclass` |
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
-| `"data_object"` | a value a host made: a volume, a mesh, a stream |
+| `"volume"` | a volume a host made or loaded: a `data:` block's, `state-data-get`'s |
+| `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
+| `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
 - Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included. Nil is not
   false: `(= #f nil)` and `(is-null #f)` are false.
@@ -4630,8 +4671,11 @@ column.
 - A string is its text between double quotes, with nothing escaped.
 - Bytes are `b"…"`: printable ASCII as it is, `"` and `\` escaped, every other octet `\xNN`.
 - A symbol is its name. A list is `(a b c)`, a dict `{"k": v, "k2": w}`.
-- A function is `<closure>` or `<native_fn>`, a generator `<generator>`, a host value
-  `<data_object:TYPE>`.
+- A function is `<closure>` or `<native_fn>`, a generator `<generator>`.
+- A volume is `#<volume 64x64x64 float>`: its dimensions and its voxel type. A mesh is
+  `#<mesh 8 points 12 tris>`: its points and each kind of element it has (`lines`, `tris`,
+  `quads`, `tets`, `hexes`). Any other host value is `<data_object:TYPE>`. None of these reads
+  back as the value.
 - Past 64 KiB the text stops, and ends with `…` (U+2026).
 
 **Errors.** A built-in that fails raises an exception (§11.3, *Errors and exceptions*), which a
@@ -5124,6 +5168,10 @@ The built-in classes:
   (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
 - While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
   instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
+- `(eprint x…)` is `print` to standard error: the same line, escaped when standard error is a
+  terminal, and to the host's log under a full-screen UI.
+- A process whose `stdout` (or `stderr`, for `eprint`) is bound (§11.6, "stdin, stdout and
+  stderr") sends the line there instead, newline included, as one `text/plain` message.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -5440,6 +5488,18 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   channels, whoever uses them: a channel it only receives on, or that only the host posts to, holds
   its policy too. Only a program's send is refused or made to wait: a host's post, or a send from
   another execution group, is dropped and counted when the channel is full.
+- **A channel's tee** (§8.1's `tee:`). Each message the channel takes, when a send queues it or
+  hands it to a receiver or when a waiting sender goes on, is copied to each target, as a message
+  of its own; a message dropped, refused or sent to a closed channel makes none. A copy goes one
+  hop: the target's own `tee:` does not copy it. The target's policy settles the copy: a full
+  `drop` or `refuse` target drops it and counts it in its `dropped`. A full `wait` target in the
+  channel's execution group makes a program's `msg-send` wait until the channel and the target
+  both have room, as a full `wait` channel does, time limit included; waiting senders go on in the
+  order they began to wait, across the channel and its targets. A host's post, a send from another
+  execution group, and a target in another group never wait: a full `wait` target drops the copy
+  and counts it. A full channel whose own `full` is `drop` or `refuse` answers at once, as it
+  would with no `tee:`, whatever its targets hold. A close of the
+  channel leaves its targets open; a close of a `wait` target lets the senders it held go on.
 - **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
   default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A
   runtime channel (`#`) can't be closed. After a close:
@@ -5456,13 +5516,52 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
   outlive its document. A `global:` channel's stays.
 - `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
-  (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
+  (`"messages"` or `"bytes"`), `full`, `copies` (how many targets its `tee:` copies to),
+  `declared`, `closed`, `code` and `reason` (nil while
   open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and
   `senders` (waiting now). A channel whose home is another execution group gives `remote #t` and
   only its `queued`, as `msg-pending` does.
 - A document with a channel that has a policy or an end, or a program waiting to send, can't be
   moved to another process yet ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) SH17's move): the
   move is refused, naming the channel.
+
+#### stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names: a `channels:` policy and its lint take
+them undeclared ([ARIADNE.md](ARIADNE.md) §8.5). A process may carry a **binding** that points
+each at a channel, or at `null`. A process without one keeps today's path for all three, and the
+document's own processes have none yet.
+
+| Call | Result |
+|---|---|
+| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
+| `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
+| `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
+
+- `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `opts`' `stdio` is a
+  dict that maps a name to `"inherit"` (the default; nil too), `"null"`, the caller's own `stdin`,
+  `stdout` or `stderr` of the same direction, a key `(stdio)` gave, or a channel name. A channel
+  name is checked as `msg-send` (for `stdout` and `stderr`) or `msg-recv` (for `stdin`) checks
+  it: an undeclared channel under a policy is a `RuntimeError`, a `/` channel in a sandbox and a
+  read-only grant as `stdout` or `stderr` are a `PermissionError`, and a `#` channel is a
+  `ValueError`. A name that is not one of the three, an option that is not listed, or a slot of
+  the other direction raises too. A child of `spawn-isolated-opts` bound to a channel runs beside
+  its parent, never in a spawn group.
+- Through a bound name, `print` and `eprint` send one `text/plain` message a line. On a full
+  `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
+  line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
+  `code` and `reason`, a program already waiting there included.
+- `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
+  and where a program cannot wait with nothing queued (a generator's body).
+- Through a bound name `msg-send` on `stdout` or `stderr` takes the data it takes on a channel,
+  and sends it on the channel alone, with no state node; `msg-recv` and `msg-pending` on them, and `msg-send` on `stdin`, are a
+  `PermissionError`. A `null` name takes a send and drops it (`{status "delivered"}`), gives nil
+  to a receive and 0 to `msg-pending`; `msg-close` of it gives `#f`, and `msg-stats` gives
+  `null #t`.
+- A process with a binding can't be moved to another process yet. A sandboxed program's
+  `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts` is a
+  `PermissionError`.
 
 #### Waiting
 
@@ -5531,9 +5630,10 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `"current"`), has an async call in flight (`"async call"`), holds a lock (`"holder"`) or waits
   for one (`"lock wait"`), has deep-data work in flight (`"data work"`), holds a value another
   process can reach, as a fork's child shares its parent's (`"shared"`), holds a generator other
-  than a range or a host object (`"unwritable"`), waits on a channel with a capacity, a full
-  policy or an end, or to send on a full one (`"channel flow"`), or when its snapshot is bigger
-  than the program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
+  than a range or a host object (`"unwritable"`), has its stdin, stdout or stderr bound, waits on a
+  channel with a capacity, a full policy, a `tee:` or an end, on one another channel's `tee:`
+  copies to, or to send on a full one (`"channel flow"`), or when its snapshot is bigger than the
+  program may allocate at once (`"too big"`). Each `RuntimeError` names the process as
   `pid`. A process of another user, or one outside the program's chroot, is a `PermissionError`
   (`reason` `"uid"`, `"scope"`), since its snapshot holds its values; a pid of another owner or
   execution group is nil.
@@ -5551,8 +5651,8 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   must keep its process when the restore is refused pauses it, takes the snapshot without `end`,
   restores, and then kills the source, or resumes it if the restore was refused.
 - A restored process takes nothing from its snapshot that its restorer lacks. It is the
-  restorer's child, with the restorer's user id and owner; it has the verbs a `spawn`ed child of
-  the restorer has, so a function its snapshot's process had and those children lack is unbound;
+  restorer's child, with the restorer's user id, owner, stdin, stdout and stderr; it has the verbs
+  a `spawn`ed child of the restorer has, so a function its snapshot's process had and those children lack is unbound;
   each of its budgets (`max_steps`, `max_time`, `max_step_time`, `max_memory`, `max_messages`,
   `max_message_bytes`, `max_alloc_bytes`) is the lower of the snapshot's and the restorer's; and
   its priority is clamped as a `spawn`ed child's is. It must have run at the restorer's chroot,
@@ -5564,7 +5664,8 @@ program of every host. **Lanes:** the action lane; `time-now` is also on the rea
   `get-priority` and `snapshot` of another's process are a `PermissionError`, and of a pid its
   group does not have give false (nil for `get-priority` and `snapshot`), or a `PermissionError`
   where the host knows the pid is another's. It may `snapshot` and `restore`, and `has?` says so.
-  Its `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
+  Its `spawn-isolated` and `spawn-isolated-opts` are a `PermissionError`, and
+  `(has? "spawn-isolated")` and `(has? "spawn-isolated-opts")` are false.
 
 #### Time and budgets
 
@@ -6208,9 +6309,11 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
 
-- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots) or
-  `ws://host:port[/path]`; in the browser build, `ws://` or `wss://`. An empty `url`, another
-  scheme, a gRPC URL with a path, or a transport the build lacks is a `ValueError`.
+- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots),
+  `ws://host:port[/path]` or `wss://host[:port][/path]` (TLS, under the system's roots, §8.6
+  `relay:`); in the browser build, `ws://` or `wss://`. An empty `url`, another scheme, a gRPC URL
+  with a path, or a transport the build lacks (`wss://` where `relay.wss` does not hold) is a
+  `ValueError`.
 - The options: `call`, a call token; or `token`, a room token, with `room`, its room (`standup`);
   and `name`, the start of the participant id (`call` on a call's link, else `link`). The
   participant id is `name` with each byte that is not an ASCII letter or digit made `_`, with `n_`
@@ -6638,9 +6741,10 @@ is replaced. `mol.dock-input` sets no preset.
   `TypeError`.
 - `mol.pose-rmsd` of two molecules with different atom counts is a `ValueError`; of two with no
   atoms, 0.
-- The data objects these verbs make print (§11.1) as `<data_object:cvc::volume>` (volumes),
-  `cvc::geometry` (meshes), `cvc::mol::f2d_points`, `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`),
-  `cvc::mol::molecule`, `cvc::mol::dock_input` and `cvc::mol::dock_results`.
+- The volumes and meshes these verbs make print (§11.1) as `#<volume ...>` and `#<mesh ...>`,
+  and their other data objects as `<data_object:TYPE>`: `cvc::mol::f2d_points`,
+  `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`), `cvc::mol::molecule`, `cvc::mol::dock_input` and
+  `cvc::mol::dock_results`.
 
 **Guide:** §5.4, §5.17.
 
@@ -6707,8 +6811,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
-  guide's §5.7 says when each holds.
+  `browser`, `relay`, `relay.wss`, `saved.mounted`, `python`, `python.<module>`, `wasm`,
+  `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

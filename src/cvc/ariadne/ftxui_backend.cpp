@@ -1146,6 +1146,7 @@ struct FtxuiBackend::Impl {
     bool maximizable = false;        // Window: drawn with a maximize marker
     bool resizable = true;           // Window: the user may resize it (hosted: the host)
     bool raise = false;              // Window: raised this walk (hosted: the host raises it)
+    std::vector<std::string> behind; // Window: it opens behind these (hosted: the host puts it so)
     bool focusable = false;          // ItemGroup: Tab reaches it, Enter fires it
     bool highlight = false;          // ItemGroup: lit while the pointer is over it
     // Window: its inside's width in cells, as far as the walk knows it (its own width, else the
@@ -1251,6 +1252,7 @@ struct FtxuiBackend::Impl {
       fx::Elements popups;
       bool resizable = true;
       bool raise = false;
+      std::vector<std::string> behind;
     };
     std::map<std::string, Body> bodies;
     std::vector<FtxuiBackend::HostedMenu> menus;
@@ -1738,6 +1740,7 @@ struct FtxuiBackend::Impl {
   bool *pending_max = nullptr; // the next window's tree.<id>.maximized (next_window_maximize)
   bool raise_next = false;     // the next window comes to the front (focus_next_window)
   bool lift_next = false;      // ... without the focus (raise_next_window)
+  std::vector<std::string> behind_next; // the next window opens behind these (next_window_behind)
   bool next_resizable = true;  // the next window's `resizable:` (next_window_resizable)
   bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
@@ -2531,6 +2534,22 @@ struct FtxuiBackend::Impl {
   void raise(const std::string &win) {
     if (!win.empty())
       windows[win].z = ++z_top;
+  }
+
+  // `win` directly behind the one of `ids` furthest back, when one of them has been drawn: that
+  // one and every window over it move up by one.
+  void put_behind(const std::string &win, const std::vector<std::string> &ids) {
+    long at = 0;
+    for (const std::string &id : ids)
+      if (const auto w = windows.find(id); w != windows.end() && id != win && w->second.z > 0)
+        at = at == 0 ? w->second.z : std::min(at, w->second.z);
+    if (at == 0)
+      return;
+    for (auto &[id, w] : windows)
+      if (w.z >= at)
+        ++w.z;
+    ++z_top;
+    windows[win].z = at;
   }
 
   void set_focus(const std::string &id) {
@@ -4267,6 +4286,11 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   // answers with select()), so the window stays where it is.
   if (m.lift_next && !raise && !m.opt.hosted)
     m.raise(wid);
+  // Behind (next_window_behind); hosted, the host places its window (HostedWindow::behind).
+  const std::vector<std::string> behind = std::move(m.behind_next);
+  m.behind_next.clear();
+  if (!behind.empty() && !raise && !m.lift_next && !m.opt.hosted)
+    m.put_behind(wid, behind);
   m.lift_next = false;
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
@@ -4307,6 +4331,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   f.maximizable = maximize != nullptr;
   f.resizable = m.next_resizable;
   f.raise = raise;
+  f.behind = behind;
   m.next_resizable = true;
   m.stack.push_back(std::move(f));
   m.wins.push_back(wid);
@@ -4362,6 +4387,7 @@ void FtxuiBackend::end_window() {
                          std::move(m.win_popups[f.id])};
     m.walk.bodies[f.id].resizable = f.resizable;
     m.walk.bodies[f.id].raise = f.raise;
+    m.walk.bodies[f.id].behind = std::move(f.behind);
     m.walk.windows.push_back(f.id);
     return;
   }
@@ -4851,6 +4877,9 @@ void FtxuiBackend::end_disabled() {
 
 void FtxuiBackend::focus_next_window() { m_->raise_next = true; }
 void FtxuiBackend::raise_next_window() { m_->lift_next = true; }
+void FtxuiBackend::next_window_behind(const std::vector<std::string> &ids) {
+  m_->behind_next = ids;
+}
 void FtxuiBackend::next_window_resizable(bool resizable) { m_->next_resizable = resizable; }
 void FtxuiBackend::next_window_modal() { m_->next_modal = true; }
 
@@ -6350,8 +6379,10 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   s.main_bg.clear();
   const ImageMode md = s.mode();
   // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
-  // a terminal without colour draws no picture behind the windows (§5.12).
-  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+  // a terminal without colour draws no picture behind the windows (§5.12): --graphics mono, or
+  // auto on a terminal FTXUI draws in one colour (NO_COLOR), as a window's background and a
+  // canvas's picture ask it (image_mode), not s.mode(), which says auto there.
+  if (mw.look.show == MainWindowShow::Scene || image_mode() == ImageMode::Mono)
     return;
   // ARIADNE_CANVAS.md 5.1 a canvas: rasterized as a window's canvas is (make_canvas), across the
   // screen's cells, with the colour under it and under its own background, so every cell is drawn;
@@ -6403,7 +6434,13 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
 
 std::array<float, 4> FtxuiBackend::main_window_area() const {
   const Impl &s = *m_;
-  if (s.mode() == ImageMode::Mono)
+  // Without colour, as draw_main_window asks it; on auto, as the last drawn walk saw the terminal
+  // (drawn_mono, set as a walk begins, so a walk's own call reads its palette), since a headless
+  // draw sets FTXUI's palette for its walk alone.
+  const bool mono = s.drawn_mono >= 0 && s.mode() == ImageMode::Auto
+                        ? s.drawn_mono == 1
+                        : image_mode() == ImageMode::Mono;
+  if (mono)
     return {0.0f, 0.0f, 1.0f, 1.0f}; // nothing drawn, nothing to point at
   int cols = 0, rows = 0;
   s.main_canvas_cells(cols, rows);
@@ -6664,6 +6701,8 @@ fx::Terminal::Color ftxui_palette(FtxuiBackend::Options::Palette p) {
     return fx::Terminal::Color::Palette256;
   case P::Colors16:
     return fx::Terminal::Color::Palette16;
+  case P::Mono:
+    return fx::Terminal::Color::Palette1;
   case P::Auto:
     break;
   }
@@ -6842,6 +6881,7 @@ std::vector<FtxuiBackend::HostedWindow> FtxuiBackend::hosted_windows() const {
     hw.closable = b->second.closable;
     hw.resizable = b->second.resizable;
     hw.raise = b->second.raise;
+    hw.behind = b->second.behind;
     if (const auto w = m.windows.find(id); w != m.windows.end()) {
       hw.x = w->second.x;
       hw.y = w->second.y;
@@ -7569,6 +7609,7 @@ bool FtxuiBackend::tooltip_styled() const { return false; }
 TermRows FtxuiBackend::render_tooltip(int, int) { return {}; }
 void FtxuiBackend::focus_next_window() {}
 void FtxuiBackend::raise_next_window() {}
+void FtxuiBackend::next_window_behind(const std::vector<std::string> &) {}
 void FtxuiBackend::next_window_resizable(bool) {}
 void FtxuiBackend::next_window_modal() {}
 bool FtxuiBackend::next_window_maximize(bool *) { return false; }

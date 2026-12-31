@@ -1339,10 +1339,17 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     limits.cpus = p.opt.cpus > 0 ? p.opt.cpus : p.opt.cpus < 0 ? 0.0 : default_cpus();
     cgroup = cgroups.make("p" + std::to_string(p.slot), limits, cgroup_why);
   }
-  if (!cgroup.empty() && pipe2(hold, O_CLOEXEC) != 0) {
-    cgroup_why = std::string("its cgroup's pipe: ") + std::strerror(errno);
-    sandbox_confine::remove_cgroup(cgroup);
-    cgroup.clear();
+  if (!cgroup.empty()) {
+    if (pipe2(hold, O_CLOEXEC) == 0)
+      hold[0] = high_fd(hold[0]); // past 0-4, which the child fills
+    if (hold[0] < 0) {
+      cgroup_why = std::string("its cgroup's pipe: ") + std::strerror(errno);
+      if (hold[1] >= 0)
+        ::close(hold[1]);
+      hold[1] = -1;
+      sandbox_confine::remove_cgroup(cgroup);
+      cgroup.clear();
+    }
   }
 #else
   cgroup_why = "this platform has none";
@@ -1389,12 +1396,6 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
 #else
     (void)parent;
 #endif
-    if (hold[0] >= 0) { // SH17e-3: until the shell has moved it into its cgroup (EOF)
-      ::close(hold[1]);
-      char c = 0;
-      while (::read(hold[0], &c, 1) < 0 && errno == EINTR) {
-      }
-    }
     setsid(); // a session of its own: a Ctrl-C at the terminal reaches the shell alone
     sigset_t none;
     sigemptyset(&none);
@@ -1403,13 +1404,26 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     dup2(child_log, 1);
     dup2(child_log, 2);
     dup2(child_sock, 3);
+    const bool waits = hold[0] >= 0;
+    if (waits)
+      dup2(hold[0], 4);
+    // Every other descriptor goes before the wait below. A launcher that forks at the same moment
+    // leaves this child the write end of its own child's `hold`: two children that each waited
+    // with the other's still open would both wait until they were killed.
+    const int first = waits ? 5 : 4;
     bool closed = false;
 #if defined(__linux__) && defined(SYS_close_range)
-    closed = syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+    closed = syscall(SYS_close_range, static_cast<unsigned>(first), ~0u, 0u) == 0;
 #endif
     if (!closed)
-      for (long fd = 4; fd < max_fd; ++fd)
+      for (long fd = first; fd < max_fd; ++fd)
         ::close(static_cast<int>(fd));
+    if (waits) { // SH17e-3: until the shell has moved it into its cgroup (EOF)
+      char c = 0;
+      while (::read(4, &c, 1) < 0 && errno == EINTR) {
+      }
+      ::close(4);
+    }
     if (!dir.empty() && chdir(dir.c_str()) != 0)
       _exit(127);
     execve(av[0], av, envp.data());

@@ -26,6 +26,7 @@
 #include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
+#include <set>
 #include <string>
 #include <string_view> // for_each_drawable
 #include <vector>
@@ -1739,6 +1740,24 @@ void ImGuiBackend::raise_next_window() { m_lift = true; }
 void ImGuiBackend::focus_main_view() { m_focusMain = true; }
 void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
 
+void ImGuiBackend::next_window_behind(const std::vector<std::string> &ids) { m_behind = ids; }
+
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// Of the windows drawn as `ids` (begin_window's), the one furthest back in ImGui's display order,
+// this frame or the last; null when none is drawn.
+ImGuiWindow *furthest_back(const std::vector<std::string> &ids) {
+  std::set<ImGuiID> wanted;
+  for (const std::string &id : ids) // as begin_window names it: its id hashes from the "###"
+    wanted.insert(ImHashStr(("###" + id).c_str()));
+  for (ImGuiWindow *w : GImGui->Windows)
+    if (wanted.count(w->ID) && (w->Active || w->WasActive))
+      return w;
+  return nullptr;
+}
+} // namespace
+#endif
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1754,6 +1773,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_lift = false;
   const bool unfocused = m_unfocused; // SH20 next_window_unfocused
   m_unfocused = false;
+  const std::vector<std::string> behind = std::move(m_behind); // next_window_behind
+  m_behind.clear();
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2142,6 +2163,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     ui::DragWindowAnywhere();
   if (modal || lift) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  else if (ImGuiWindow *const over = behind.empty() ? nullptr : furthest_back(behind))
+    ImGui::BringWindowToDisplayBehind(ImGui::GetCurrentWindow(), over);
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
     // or a corner: one that leaves it elsewhere is no longer maximized, at the size it was given.

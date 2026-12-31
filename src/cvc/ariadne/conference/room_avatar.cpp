@@ -86,17 +86,20 @@ void set_v3(cvc::app &app, const std::string &path, const float v[3], const char
   set_f(app, sub(path, {c}), v[2]);
 }
 
-cvc::state *find(cvc::app &app, const std::string &path) { return app.root().findDescendant(path); }
+// Pinned: a client reads while its connection's thread may be applying the relay's deletes.
+cvc::state::state_ptr find(cvc::app &app, const std::string &path) {
+  return app.root().findDescendantShared(path);
+}
 std::string get_s(cvc::app &app, const std::string &path, const std::string &def = {}) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n ? n->value() : def;
 }
 float get_f(cvc::app &app, const std::string &path, float def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n && !n->value().empty() ? std::strtof(n->value().c_str(), nullptr) : def;
 }
 bool get_b(cvc::app &app, const std::string &path, bool def) {
-  cvc::state *n = find(app, path);
+  const cvc::state::state_ptr n = find(app, path);
   return n && !n->value().empty() ? n->value() == "1" : def;
 }
 void get_v3(cvc::app &app, const std::string &path, float v[3], const char *a = "x",
@@ -106,23 +109,10 @@ void get_v3(cvc::app &app, const std::string &path, float v[3], const char *a = 
   v[2] = get_f(app, sub(path, {c}), v[2]);
 }
 
-// The immediate children of PATH (names only). cvc::state::children() is a DEEP pre-order walk of
-// full paths, so keep the entries exactly one segment below PATH (as room_roster does).
+// The immediate children of PATH (names only).
 std::vector<std::string> child_ids(cvc::app &app, const std::string &path) {
-  std::vector<std::string> out;
-  cvc::state *n = find(app, path);
-  if (!n)
-    return out;
-  const std::string prefix = path + cvc::state::SEPARATOR;
-  for (const std::string &full : n->children()) {
-    if (full.rfind(prefix, 0) != 0)
-      continue;
-    std::string rel = full.substr(prefix.size());
-    if (rel.empty() || rel.find(cvc::state::SEPARATOR) != std::string::npos)
-      continue;
-    out.push_back(std::move(rel));
-  }
-  return out;
+  const cvc::state::state_ptr n = find(app, path);
+  return n ? n->childNames() : std::vector<std::string>();
 }
 
 std::string colors_path(const std::string &room) {
@@ -154,7 +144,7 @@ std::vector<std::string> present_in_order(cvc::app &app, const std::string &path
 
 // Remove the ids under PATH that KEEP does not name: a delete each, which every client applies.
 void retire_others(cvc::app &app, const std::string &path, const std::set<std::string> &keep) {
-  cvc::state *parent = find(app, path);
+  const cvc::state::state_ptr parent = find(app, path);
   if (!parent)
     return;
   for (const std::string &id : child_ids(app, path))

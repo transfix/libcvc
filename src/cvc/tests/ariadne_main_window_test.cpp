@@ -1889,6 +1889,101 @@ TEST(MainWindowTerminal, FtxuiDrawsTheCanvasBehindTheWindowsAndAClickNamesTheSha
   fs::remove_all(dir);
 }
 
+namespace {
+
+FtxuiBackend::Options palette_options(FtxuiBackend::Options::Palette palette) {
+  FtxuiBackend::Options o;
+  o.palette = palette;
+  return o;
+}
+
+// A half-block (▀ or ▄) anywhere in `screen`: a picture's cells.
+bool has_half_blocks(const std::string &screen) {
+  return screen.find("\xE2\x96\x80") != std::string::npos ||
+         screen.find("\xE2\x96\x84") != std::string::npos;
+}
+
+} // namespace
+
+// §5.12, §5.31 a terminal with no colour draws nothing behind the windows: under NO_COLOR, with
+// graphics on auto, as under --graphics mono. The canvas draws neither its half-blocks (with no
+// colour, a block in every cell) nor its texts, and takes no press; a canvas widget in a window
+// keeps its text form there, as it does.
+TEST(MainWindowTerminal, WithoutColourTheCanvasDrawsNothingAsAWidgetsKeepsItsTextForm) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_mono");
+  std::string text_doc = kTermCanvasDoc; // its window larger, for a canvas widget's lines
+  const std::string window = "    pos: [400, 160]\n    size: [200, 96]\n";
+  ASSERT_NE(text_doc.find(window), std::string::npos);
+  text_doc.replace(text_doc.find(window), window.size(),
+                   "    pos: [240, 96]\n    size: [320, 240]\n");
+  text_doc += "      - canvas: Plan\n        bind: desk.icons\n        size: [80, 64]\n";
+  const fs::path doc = write_doc(dir, "desk.ari", text_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Mono)); // graphics: auto
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const std::string text = be.render_to_string(rt, 80, 24);
+  EXPECT_FALSE(has_half_blocks(text)) << "no picture behind the windows:\n" << text;
+  std::vector<std::string> rows;
+  for (std::size_t at = 0, nl; at < text.size(); at = nl + 1) {
+    nl = text.find('\n', at);
+    if (nl == std::string::npos)
+      nl = text.size();
+    rows.push_back(text.substr(at, nl - at));
+  }
+  ASSERT_GT(rows.size(), 10u) << text;
+  EXPECT_EQ(rows[10].substr(0, 12).find_first_not_of(' '), std::string::npos)
+      << "nor its texts (Desk, at row 10 from column 2):\n"
+      << text;
+  EXPECT_NE(text.find("notes body"), std::string::npos) << "the window, as ever:\n" << text;
+  EXPECT_NE(text.find("canvas 80x64, 3 shapes"), std::string::npos) << "the widget's text form:\n"
+                                                                    << text;
+  const std::array<float, 4> area = be.main_window_area();
+  EXPECT_FLOAT_EQ(area[0], 0.0f) << "nothing drawn, nothing to point at";
+
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, 6, 3, 1)); // home's cells
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, 6, 3, 1));
+  for (int i = 0; i < 5; ++i) {
+    be.render_to_string(rt, 80, 24);
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.clicked"), "") << "no canvas under the press";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "");
+  fs::remove_all(dir);
+}
+
+// So does a colour, as a window's background does (§5.12): not a character for its brightness in
+// every cell.
+TEST(MainWindowTerminal, WithoutColourTheColourDrawsNothing) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_mono_colour");
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  show: color\n  color: \"#808080\"\n"
+                                 "windows:\n  - window: Win\n    children:\n      - text: hi\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Mono));
+  art.set_backend(be);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  be.render_to_string(art.runtime(), 40, 10);
+  const std::string text = be.render_to_string(art.runtime(), 40, 10);
+  const std::size_t last = text.rfind('\n', text.size() - 2);
+  const std::string bottom = text.substr(last == std::string::npos ? 0 : last + 1);
+  EXPECT_EQ(bottom.find_first_not_of(" \n"), std::string::npos)
+      << "the bottom row, under no window, is empty:\n"
+      << text;
+  EXPECT_NE(text.find("hi"), std::string::npos) << text;
+  fs::remove_all(dir);
+}
+
 // tvision draws a canvas as its desktop: the hosted backend's background body (window ""), the
 // windows apart from it.
 TEST(MainWindowTerminal, TvisionDrawsTheCanvasAsItsDesktop) {
@@ -1950,19 +2045,17 @@ root:
 )";
 
 // A shell in a terminal (FTXUI: no gl.scene) with the desk in its slot as `desk`, the slot
-// granting request.main_view unless `slot` says otherwise. Its Settings window is closed.
+// granting request.main_view unless `slot` says otherwise, drawn in `palette`. Its Settings window
+// is closed.
 struct TermShell {
   fs::path dir;
   cvc::app app;
   AppRuntime art{app, "ui.shell"};
-  FtxuiBackend be{[] {
-    FtxuiBackend::Options o;
-    o.palette = FtxuiBackend::Options::Palette::Rgb24;
-    return o;
-  }()};
+  FtxuiBackend be;
   explicit TermShell(const std::string &name, const std::string &app_doc,
-                     const std::string &slot = kGrantingSlot)
-      : dir(cvc_test::own_temp_path(name)) {
+                     const std::string &slot = kGrantingSlot,
+                     FtxuiBackend::Options::Palette palette = FtxuiBackend::Options::Palette::Rgb24)
+      : dir(cvc_test::own_temp_path(name)), be(palette_options(palette)) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
     uri = write_doc(dir, "desk.ari", app_doc).generic_string();
@@ -2158,6 +2251,27 @@ TEST(MainWindowFrontCanvas, TwoAppsEachPutTheirOwnInFrontOnTheirOwnThread) {
     EXPECT_EQ(got1, order == 0 ? "+home home" : "+house house") << "order " << order;
     EXPECT_EQ(got2, order == 0 ? "+house house" : "+home home") << "order " << order;
   }
+}
+
+// §5.12 an application's canvas in front of a terminal with no colour (NO_COLOR, graphics on auto)
+// is drawn as the document's own is there: not at all, and a press over no window is not its.
+TEST(MainWindowFrontCanvas, WithoutColourItDrawsNothingInFront) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas_mono", kDeskApp, kGrantingSlot,
+              FtxuiBackend::Options::Palette::Mono);
+  ASSERT_TRUE(s.open()) << peek(s.app, "ui.shell.shell.apps.desk.status");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask(), "granted");
+  ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+  const std::string text = s.draw();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_FALSE(has_half_blocks(text)) << "no picture behind the windows:\n" << text;
+  s.click(60, 18); // home's cells
+  for (int i = 0; i < 5; ++i)
+    s.draw();
+  EXPECT_EQ(s.clicked(), "") << "no canvas under the press";
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.desk.picked"), "");
 }
 
 // The real shell.ari in a terminal (ari on FTXUI): it loads without a warning, its Settings window

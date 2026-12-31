@@ -52,6 +52,14 @@ namespace ariadne {
 // interact gets in (the nearest drivable vehicle within its reach) and out; it fires once held
 // for its `hold` (0.4 s), and letting go before then cancels it.
 //
+// A game's scheme drives no avatar (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.2), so it is in a list
+// of its own (game_control_schemes) and a 3D viewer's Controls rows leave it out:
+//
+//   paddle left, right, launch, pause
+//
+// Its left and right take a key's ramp (0.1 s: a tap nudges) or the stick as far as it is pushed;
+// launch is read held, pause as an edge (pressed()).
+//
 // A binding names keys and mouse buttons as the Controls window stores them (keys.h: SDL's names,
 // "Mouse1".."Mouse5" for the buttons) and a gamepad's inputs by their standard names (OW6b):
 //
@@ -71,7 +79,7 @@ namespace ariadne {
 // <viewer>.controls.<scheme>.<action> for the others; a gamepad's at
 // <viewer>.pad.<scheme>.<action>).
 
-enum class control_kind { walk, drive };
+enum class control_kind { walk, drive, paddle }; // for the record: nothing reads it
 
 struct control_binding {
   std::vector<std::string> keys; // keys and mouse buttons; any held holds it
@@ -103,9 +111,12 @@ struct control_scheme {
   bool operator==(const control_scheme &) const = default;
 };
 
-// The built-in schemes: walk, car, boat (above), with their default bindings.
+// The built-in schemes of what an avatar does: walk, car, boat (above), with their default
+// bindings. A host lists these beside each 3D viewer.
 std::vector<control_scheme> default_control_schemes();
-// One of them by id; one with an empty id for another.
+// The built-in schemes of games: paddle (above), its default bindings the first local player's.
+std::vector<control_scheme> game_control_schemes();
+// One of either list by id; one with an empty id for another.
 control_scheme default_control_scheme(const std::string &id);
 
 // A scheme's bindings, as they are being used: every frame, update() with what is held and the
@@ -150,6 +161,8 @@ public:
   void walk_axes(double &forward, double &right) const;
   // And the look's, for the camera: look_right - look_left, look_up - look_down.
   void look_axes(double &right, double &up) const;
+  // The paddle's: left - right, in [-1, 1], positive to the left as drive_axes' steer is.
+  double paddle_axis() const;
 
   // Whether the last input this scheme saw was the gamepad's (a prompt names its button then).
   bool from_pad() const { return _from_pad; }

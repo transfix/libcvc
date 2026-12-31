@@ -51,8 +51,11 @@ void set_changed(cvc::app &app, const std::string &path, const std::string &val)
   n.value(val);
 }
 
+// Pinned: a client reads a section each frame while its connection's thread may be applying the
+// relay's deletes. The writer's walks above and below are bare: a section has one writer, the only
+// one that deletes in it.
 std::string get(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n ? n->value() : std::string();
 }
 

@@ -424,6 +424,8 @@ struct Mistake {
 };
 
 const Mistake kMistakes[] = {
+    {"a tee of more than 8", "channels:\n  - {channel: out, tee: [a, b, c, d, e, f, g, h, i]}\n",
+     "/channels/0/tee", "too many items", 0, 0},
     {"a misspelt key",
      "windows:\n  - window: W\n    children:\n      - slider_int: N\n        bnd: n\n",
      "/windows/0/children/0", "unknown key 'bnd'", 5, 9},
@@ -533,6 +535,9 @@ const Mistake kMistakes[] = {
 };
 
 const char *const kValid[] = {
+    // IO-1b: a channel's tee:
+    "channels:\n  - {channel: out, tee: [log, /bus]}\n  - {channel: log, capacity: 64KiB, full: "
+    "drop}\n  - {channel: bus, global: true}\n",
     // §10.2 a tooltip with its options
     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip:\n          "
     "text: Hello\n          width: 320\n          max_width: 40%\n          max_height: 200\n"

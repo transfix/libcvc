@@ -122,6 +122,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/walk_policy.h
   ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/physics/getup_policy.h
+  ../../inc/cvc/physics/legged_policy.h
+  ../../inc/cvc/physics/go2_gait.h
+  ../../inc/cvc/physics/legged_robot.h
+  ../../inc/cvc/physics/legged_plant.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -161,6 +165,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/state_value_codec.h
   ../../inc/cvc/state/state_exec/snapshot_digest.h
   ../../inc/cvc/state/state_exec/data_job.h
+  ../../inc/cvc/state/state_exec/data_kind.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
   ../../inc/cvc/state/state_exec/process_snapshot.h
@@ -173,6 +178,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/exec_group.h
   ../../inc/cvc/state/state_exec/group_scheduler_ref.h
   ../../inc/cvc/state/state_exec/channel_flow.h
+  ../../inc/cvc/state/state_exec/stdio_binding.h
+  ../../inc/cvc/state/state_exec/stdio_pump.h
   ../../inc/cvc/state/state_exec/detail/spawn_targets.h
   ../../inc/cvc/state/state_exec/intrinsics.h
   ../../inc/cvc/state/state_exec/resource_policy.h
@@ -494,6 +501,7 @@ set(SOURCE_FILES
   state/state_exec/value_cbor.cpp
   state/state_exec/snapshot_digest.cpp
   state/state_exec/data_job.cpp
+  state/state_exec/data_kind.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
   state/state_exec/printer.cpp
@@ -511,6 +519,8 @@ set(SOURCE_FILES
   state/state_exec/exec_group.cpp
   state/state_exec/group_scheduler_ref.cpp
   state/state_exec/channel_flow.cpp
+  state/state_exec/stdio_binding.cpp
+  state/state_exec/fd_terminal.cpp
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp
@@ -575,6 +585,11 @@ set(SOURCE_FILES
   physics/getup_policy.cpp # the G1 getting up after a fall, and its weights
   physics/g1_getup_weights.cpp
   physics/g1_walker.cpp
+  # The Go2 lab (docs/LEGGED_POLICY.md): checkpoint-format policies, the stand-in trot, the robot.
+  physics/legged_policy.cpp
+  physics/go2_gait.cpp
+  physics/legged_robot.cpp
+  physics/legged_plant.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
   state/state_sync_adapter.cpp
@@ -589,6 +604,7 @@ set(SOURCE_FILES
   state/state_transport.cpp
   state/state_transport_inproc.cpp
   state/state_transport_ipc.cpp
+  state/pose_snapshot_frame.cpp
   media/media_router.cpp
   media/media_rungs.cpp
   media/media_opus.cpp
@@ -1063,6 +1079,7 @@ option(CVC_ENABLE_GRPC "Enable gRPC-based state_transport (Phase 3e)" OFF)
 # (protobuf) + Boost.Beast (native) — independent of CVC_ENABLE_GRPC. OFF by default so a build with
 # no protobuf in its deps is unaffected; the wasm/conference builds turn it ON.
 option(CVC_ENABLE_WS "Enable WebSocket-based state_transport (wasm interop)" OFF)
+option(CVC_REQUIRE_WSS "With CVC_ENABLE_WS natively: the wss:// tests fail where they would skip, and configure stops without libcurl 7.77+ (CI's lanes)" OFF)
 # A sandboxed Ariadne document (a file: or remote: one) in an OS process of its own, ari-sandbox,
 # which talks to the shell over a private pipe carrying the state transport's protobuf Frame
 # (state_transport_pipe; docs/roadmap/ARIADNE_SHELL_SH17.md 4.10, SH17b; Joe, 2026-12-01: "Keep
@@ -2880,6 +2897,21 @@ endif()
 if(CVC_ENABLE_WS)
   message(STATUS "cvc::state: WebSocket transport ENABLED")
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_WS)
+  # A native client dials wss:// through libcurl 7.77 or later (state_transport_ws.cpp's
+  # CVC_WS_TLS); whether that libcurl has TLS is known only as it runs (dials_wss), so with
+  # CVC_REQUIRE_WSS it is the tests that fail.
+  set(_cvc_curl_version "${CURL_VERSION_STRING}")
+  if(NOT _cvc_curl_version AND CURL_VERSION)
+    set(_cvc_curl_version "${CURL_VERSION}")
+  endif()
+  if(NOT EMSCRIPTEN AND (TARGET CURL::libcurl OR CURL_FOUND) AND
+     _cvc_curl_version VERSION_GREATER_EQUAL 7.77)
+    message(STATUS "cvc::state: WebSocket transport dials wss:// (libcurl ${_cvc_curl_version})")
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(WARNING "CVC_REQUIRE_WSS: wss:// needs libcurl 7.77 or later, and this configure "
+                    "found '${_cvc_curl_version}' (empty: none, or its version unknown); the "
+                    "wss:// tests fail if it can't")
+  endif()
 endif()
 if(CVC_STATE_MEMORY_MANAGER)
   target_compile_definitions(cvc PUBLIC CVC_STATE_MEMORY_MANAGER)
