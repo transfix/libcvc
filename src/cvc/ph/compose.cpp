@@ -1508,7 +1508,7 @@ void frozen_subflow(const composite &s, const frozen_system &F, const double *z,
     const double vx = y[px], vy = y[py], speed = std::hypot(vx, vy);
     const double fn = e[s.state_offset(g)];
     const double limit = fn > 0 ? fr.mu * fn : 0.0; // (mu may be +inf)
-    if (ce * speed <= limit) { // within the cone: -c g v
+    if (ce * speed <= limit) {                      // within the cone: -c g v
       uh[px] -= ce * vx;
       uh[py] -= ce * vy;
       if (J) {

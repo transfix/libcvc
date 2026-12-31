@@ -98,9 +98,9 @@ struct rigid_inertial {
 struct limb_spec {
   std::string name;
   serial_chain chain;
-  std::vector<rigid_inertial> links; // one per joint
-  vecd armature, damping;            // one per joint (kg m^2, N m s / rad); empty: zeros
-  double radius = 0.0;               // m
+  std::vector<rigid_inertial> links;   // one per joint
+  vecd armature, damping;              // one per joint (kg m^2, N m s / rad); empty: zeros
+  double radius = 0.0;                 // m
   vecd frictionloss, friction_damping; // one per joint (N m, N m s / rad); empty: none
 };
 
