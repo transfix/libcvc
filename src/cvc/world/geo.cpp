@@ -36,17 +36,15 @@ constexpr double kFalseNorthingSouth = 10000000.0;
 
 // Krüger's series to order 6 (Karney 2011, eqs. 35 and 36), and the rectifying radius A.
 struct series {
-  double e;      // first eccentricity
   double a_rect; // A: the meridian's rectifying radius
   double alpha[6];
   double beta[6];
 };
 
-series make_series() {
+constexpr series make_series() {
   const double n = kF / (2.0 - kF);
   const double n2 = n * n, n3 = n2 * n, n4 = n3 * n, n5 = n4 * n, n6 = n5 * n;
   series s{};
-  s.e = std::sqrt(kF * (2.0 - kF));
   s.a_rect = kA / (1.0 + n) * (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0);
   s.alpha[0] =
       n / 2 - 2 * n2 / 3 + 5 * n3 / 16 + 41 * n4 / 180 - 127 * n5 / 288 + 7891 * n6 / 37800;
@@ -65,10 +63,10 @@ series make_series() {
   return s;
 }
 
-const series &krueger() {
-  static const series s = make_series();
-  return s;
-}
+constexpr series kKrueger = make_series();
+
+// The first eccentricity.
+double eccentricity() { return std::sqrt(kF * (2.0 - kF)); }
 
 void check_zone(int zone) {
   if (zone < 1 || zone > 60)
@@ -130,10 +128,11 @@ utm_point to_utm(const lat_lon &p, int zone, bool north) {
   if (std::fabs(dlon) > 30.0)
     throw std::invalid_argument("geo: the point is more than 30 degrees off the zone's meridian");
 
-  const series &s = krueger();
+  const series &s = kKrueger;
+  const double e = eccentricity();
   const double phi = p.lat * kDeg;
   const double lam = dlon * kDeg;
-  const double t = tau_prime(det::tan(phi), s.e);
+  const double t = tau_prime(det::tan(phi), e);
   const double xi_p = det::atan2(t, det::cos(lam));
   const double eta_p = det_asinh(det::sin(lam) / std::sqrt(t * t + det::cos(lam) * det::cos(lam)));
   double xi = xi_p, eta = eta_p;
@@ -155,7 +154,8 @@ lat_lon from_utm(const utm_point &p) {
   check_zone(p.zone);
   if (!std::isfinite(p.easting) || !std::isfinite(p.northing))
     throw std::invalid_argument("geo: UTM coordinate is not finite");
-  const series &s = krueger();
+  const series &s = kKrueger;
+  const double e = eccentricity();
   const double xi = (p.northing - (p.north ? 0.0 : kFalseNorthingSouth)) / (kK0 * s.a_rect);
   const double eta = (p.easting - kFalseEasting) / (kK0 * s.a_rect);
   double xi_p = xi, eta_p = eta;
@@ -169,10 +169,10 @@ lat_lon from_utm(const utm_point &p) {
   const double lam = det::atan2(sh, c);
 
   // Newton's method for tau from tau' (Karney 2011, eqs. 19 and 20).
-  const double e2 = s.e * s.e;
+  const double e2 = e * e;
   double tau = tp;
   for (int i = 0; i < 8; ++i) {
-    const double tpi = tau_prime(tau, s.e);
+    const double tpi = tau_prime(tau, e);
     const double dtau = (tp - tpi) / std::sqrt(1.0 + tpi * tpi) * (1.0 + (1.0 - e2) * tau * tau) /
                         ((1.0 - e2) * std::sqrt(1.0 + tau * tau));
     tau += dtau;

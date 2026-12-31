@@ -12,7 +12,6 @@
 // client, kept in a content cache. Nothing here is deterministic; real_place.cpp builds the world
 // from what this returns.
 
-#include <atomic>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
@@ -62,13 +61,12 @@ bool read_file(const fs::path &path, std::string &out) {
 }
 
 // Write via a temporary name and a rename, so a reader never sees half a file. The name is this
-// write's own: two threads or processes may fetch the same place at once.
+// write's own (the clock and the thread): two threads or processes may fetch one place at once.
 void write_file(const fs::path &path, const std::string &bytes) {
-  static std::atomic<unsigned> count{0};
   const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
   const auto thread = std::hash<std::thread::id>{}(std::this_thread::get_id());
-  const fs::path tmp = path.string() + "." + std::to_string(ticks) + "_" + std::to_string(thread) +
-                       "_" + std::to_string(count++) + ".tmp";
+  const fs::path tmp =
+      path.string() + "." + std::to_string(ticks) + "_" + std::to_string(thread) + ".tmp";
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out)

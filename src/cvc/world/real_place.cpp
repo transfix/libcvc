@@ -171,17 +171,18 @@ std::string input_json(const real_place_input &in) {
   return "{\"sha256\":" + json_string(sha) + ",\"uri\":" + json_string(in.uri) + "}";
 }
 
-const char *kAttribution = "{\n"
-                           "  \"sources\": [\n"
-                           "    {\n"
-                           "      \"layer\": \"terrain\",\n"
-                           "      \"name\": \"USGS 3D Elevation Program (3DEP) Bare Earth DEM\",\n"
-                           "      \"licence\": \"Public domain (U.S. Government work)\",\n"
-                           "      \"credit\": \"USGS National Map 3D Elevation Program (3DEP)\",\n"
-                           "      \"url\": \"https://www.usgs.gov/3d-elevation-program\"\n"
-                           "    }\n"
-                           "  ]\n"
-                           "}\n";
+constexpr char kAttribution[] =
+    "{\n"
+    "  \"sources\": [\n"
+    "    {\n"
+    "      \"layer\": \"terrain\",\n"
+    "      \"name\": \"USGS 3D Elevation Program (3DEP) Bare Earth DEM\",\n"
+    "      \"licence\": \"Public domain (U.S. Government work)\",\n"
+    "      \"credit\": \"USGS National Map 3D Elevation Program (3DEP)\",\n"
+    "      \"url\": \"https://www.usgs.gov/3d-elevation-program\"\n"
+    "    }\n"
+    "  ]\n"
+    "}\n";
 
 } // namespace
 
