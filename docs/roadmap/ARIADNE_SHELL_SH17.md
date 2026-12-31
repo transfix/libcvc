@@ -464,6 +464,13 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
 
 - `init:` no longer completes inside the frame that opens the mount. The windows wait as
   *starting*, so the document's first drawing is the same as before, a frame or two later.
+- Which process answers first does not change what is in front. Each entry has its place in the
+  order they were asked for (`MountSlot::asked`: when the shell first sees it, or starts its
+  process again), and an application that opens after one asked for later opens its windows
+  behind that one's, without the focus (`Runtime::Impl::opens_behind`,
+  `Backend::next_window_behind`): those of its first walk, and its scene's window when its scene
+  is first drawn. What it opens after that is in front, as any new window is, and so are a modal
+  window and one raised by name.
 - A synchronous host verb, such as `notify` returning an id, becomes a call that parks the
   program. Where parking is forbidden (`park_forbidden`, `stackless_evaluator.cpp:754`), the call
   raises a `RuntimeError` saying the verb needs the shell.
@@ -543,7 +550,8 @@ This is a `state_inbound_gate`, as `room_write_gate` is.
   gets an owner and a rule in SH17b, from a complete list:
   - **The shell's alone, refused from the child:** `tree.*`, `ariadne.*` (`scene`, `scene_focus`,
     `focus`, `permissions.app`, `main_window.shows`), `args`, `argv`, and the hole nodes
-    themselves.
+    themselves. The action caps the document asks for itself (`ariadne.limits.action_max_*`) are
+    the exception under `ariadne` (SH17d-11, 5.5).
   - **Both write, and the last write the shell applies wins:** `viewers.main.camera.*`. The camera
     controller writes it from input, and a program writes it from code.
   - **The world's, refused from the child while a world runs:** `scene.world`, `physics`,
@@ -2907,6 +2915,28 @@ path, and a copy of each output in the child, for a document that only passes it
     reduced, starts in its own process, and the store's `original` is the decoder's volume, the
     same object. It fails without SH17d-10.
 
+**SH17d-11: the action caps an application asks for itself.** Found in SH17d-10's trial on #2101's
+master. A mounted document may set its own action caps, up to the most its outer document allows
+(`limits.own_max.<cap>`), in its `state:` or from its programs (ARIADNE_SPEC.md 7.5, guide 2.2).
+Its `state:` counted in its own process too, as the shell writes the seeds. What its programs wrote
+did not: the gate held every key under `ariadne`.
+
+- **Taken.** A value on `ariadne.limits.action_max_steps`, `action_max_time` or
+  `action_max_memory` of the mount itself (`kOwnActionCaps`). Every other key under `ariadne` is
+  still refused, one above or below those three included, and so is anything but a value on them. A
+  document withdraws a request with an empty value.
+- **A request, no more.** `Runtime::Impl::action_caps` reads it in the shell at each submission,
+  as it reads one written in the shell's process: it counts only when the entry's
+  `limits.own_max.<cap>` is there, held to that and to the outer document's own cap. Those leaves
+  are the shell's, outside the mount, where the gate takes nothing.
+- **Tested.**
+  - `MountWriteGateCaps.ItsOwnActionCapsPassAndNothingElseUnderAriadne`
+    (`ariadne_sandbox_replica_test`): the three, their neighbours under `ariadne`, another mount's,
+    the root's and the shell's leaves;
+  - `Programs.ItsOwnActionCapsAreARequestAsInTheShellsProcess` (`ariadne_sandbox_programs_test`),
+    in the shell's process and in its own: a request not allowed, allowed, over the most, over the
+    shell's own cap, and withdrawn; and writes to another application's caps and to the shell's.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
@@ -3324,6 +3354,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
     shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - It closes every descriptor it inherited before it waits. Two launchers that fork at the same
+    moment can each leave their child the write end of the other's pipe, and two children that
+    waited with those open both stayed there until the 15 s limit for `Hello`.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
     the scope share none the user may write (an ssh session's, a system service's), the user's
     systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
@@ -3558,6 +3591,66 @@ turn both on where they land without a change here.
   (`ariadne_saved_settings_test`): a kept `0` reads `confined` once and is marked; a `0` chosen
   after the mark stays; a `--set` `0` is the host's and not marked; a store that kept nothing is
   marked at its first load.
+
+### 5.8 As built in SH17g
+
+**The golden with SH17 on.** This covers SH15's `shell_remote_golden` and its picture,
+`cvcgl_shell_remote_golden`. Both now load the shell with its settings as they ship:
+`processes.own` is `confined`.
+
+- **Where the platform confines its processes** (`sandbox_processes_confined()`: Windows, Linux
+  since SH17e-2 and macOS since SH17e-4), each application a post's link opens runs in a process
+  of its own. SH15's checks hold there.
+- **Elsewhere,** the applications run in the shell's process, as SH15 has them.
+
+SH17e-6's pins to `own` `0` are gone. The GL-free golden starts `ari-sandbox-test`, which has the
+probes; the picture starts `ari-sandbox`.
+
+**SH15's checks, as they were, with its waits longer and one reading changed:**
+
+- **Its waits.** A minute, up from 15 s, as the sandbox suites wait for a process. Each opening now
+  starts a process, and on a loaded machine (this one at 100% CPU with other builds) one sat in
+  `starting` past 15 s.
+- **The busy loop's notice.** In a process of its own, the application's readings come as its
+  process sends them, not with the frame.
+  - The runtime host draws its fifty frames in well under a second, before three held frames'
+    readings have come.
+  - So the check steps on, a frame and a 5 ms wait at a time (at most 400 frames), until the
+    notice is posted, as `ariadne_sandbox_programs_test`'s does.
+
+**Two checks more** (`shell_remote_golden`, both hosts). Both skip where the platform confines
+none.
+
+- `ItsProcessIsConfinedAndRefusedWhatTheSandboxForbids`:
+  - The opened application's process is its own, confined, and `ari-sandbox-test`. The feed, a
+    local application, is in the shell's process. The application's badge has no *not isolated*.
+  - From inside the process, SH17e's probes are refused (4.7):
+    - the user's file (the feed the test wrote);
+    - a file of its own making;
+    - a socket to its own site;
+    - starting a process, and opening the shell's;
+    - the clipboard;
+    - executable memory (printed, not checked, on macOS: SH17e-4's `MAP_JIT`).
+  - It runs on afterwards, and its `http-get` to its site, which goes through the shell, still
+    answers 200.
+- `KillingItsProcessLeavesTheShellAndTheFeedRunning`:
+  - The application's process is killed from outside (`TerminateProcess`, `SIGKILL`).
+  - Its entry stops with its reason, and the shell posts it.
+  - The shell draws on. The feed, nicotina's stand-in, still answers, and its credential still
+    works.
+  - Another post's link opens that application in a confined process of its own.
+
+**The picture.** `cvcgl_shell_remote_golden` checks that the application runs in a confined
+process of its own where the platform confines one. It compares its scene window with the same
+golden. On Windows (Intel Arc) the picture with the process matched the one with the application in
+the shell's process: largest channel difference 4, and 14866 pixels differing at all, the same both
+ways.
+
+**Found.** In a process of its own, a document's programs read `data.<name>` as the link node's own
+value. So `(state-get "data.sun.status")` returned nothing there, though the document's windows
+showed the status, since the shell draws them. SH17d-9 (transfix/libcvc#2027, 5.5) sends a dataset's
+status, error and progress to its process, read-only. So the golden reads the status as SH15 does,
+from a program in the application's scope, which runs in its process.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

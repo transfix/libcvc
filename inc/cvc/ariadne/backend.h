@@ -25,11 +25,11 @@
 #include <algorithm>            // min (text_view's default)
 #include <array>
 #include <cstdint>
-#include <cstdio>               // snprintf (plot_lines' text sparkline)
 #include <cvc/ariadne/canvas.h> // CanvasSpec: a canvas's geometry (Kind::Canvas)
 #include <cvc/ariadne/files.h>  // pick_files: FilePickRequest / FilePickDone (§10.8)
 #include <cvc/ariadne/main_window.h> // draw_main_window (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media_save.h>
+#include <cvc/ariadne/ui_theme.h> // UiRole: a fixed widget's colours (Backend::ui_rgba)
 #include <cvc/ariadne/widget.h> // Size / Layout / Extent (§3.0.3b) passed to the backend
 #include <cvc/tf/editor.h>      // tf_editor: the model + view the backend edits
 #include <cvc/tf/overlays.h>    // tf_editor: the histogram / contour spectrum / tree layers
@@ -167,6 +167,10 @@ struct ColorEdit {
   float rgb[3] = {0.0f, 0.0f, 0.0f};
 };
 
+// What the core keeps for a transfer-function editor between frames (tf_editor_draw.h): its drag,
+// its selection, its menu and popups, and the drawing it kept.
+struct TfEditorDraw;
+
 // What the core hands a backend to draw a transfer-function editor (Kind::TfEditor). The core has
 // already read and parsed everything from cvc::state: the bound model, the overlays published
 // beside it, and this instance's persisted view (zoom window + layer toggles).
@@ -184,6 +188,9 @@ struct TfEditorInput {
   // the band between their bars. Both empty when none is published or either id is not in the
   // model (cvc::tf::interval_isocontours).
   std::string interval_a, interval_b;
+  // CV8c: what the core keeps for this instance between frames (Backend::tf_editor's default draws
+  // it on the canvas and keeps its drag, selection and menu there); null: kept for the frame only.
+  TfEditorDraw *draw = nullptr;
 };
 
 // A transfer-function editor's edit. `drawn` = the backend rendered one (false on a backend with no
@@ -196,6 +203,10 @@ struct TfEdit {
   cvc::tf::model model;
   bool view_changed = false;
   cvc::tf::view view;
+  // CV8c: a terminal drew the editor's picture; the core composes its rows of sliders, pickers and
+  // buttons under it (the keyboard's way to edit it), as it does the whole editor where nothing
+  // was drawn.
+  bool rows = false;
 };
 
 // What the core hands a backend to draw a chart (Kind::Chart): every series parsed from state, its
@@ -206,6 +217,7 @@ enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
 // A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
 // shown as a time in UTC or in the local zone. Off: plain numbers.
 enum class ChartTime { Off, Utc, Local };
+struct ChartDraw;
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -233,6 +245,9 @@ struct ChartSpec {
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
   float height = 160.0f; // px, where the backend has pixels
+  // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
+  // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
+  ChartDraw *draw = nullptr;
 };
 // `picked`: the user clicked the chart this frame, and `x` is the x of the nearest point of a
 // shown series. The core writes it to the chart's `pick:` path.
@@ -274,7 +289,24 @@ ChartTime chart_time_named(const std::string &text);
 // A marker kind's name (best, elbow, plateau, note), and the kind a name says (else Note).
 const char *chart_marker_kind_name(ChartMarkerKind kind);
 ChartMarkerKind chart_marker_kind(const std::string &name);
+// The ticks of a numeric axis over [lo, hi] in axis units, at most about max_ticks: a log axis
+// spanning a decade or more on whole decades (and, over four decades or less, the 2..9 between
+// them, unlabelled), else on a nice step (1, 2 or 5 times a power of ten), placed at their logs on
+// a log axis.
+struct ChartAxisTick {
+  double at = 0.0;  // axis units
+  std::string text; // "": a minor tick, a fainter rule with no label
+};
+std::vector<ChartAxisTick> chart_axis_ticks(double lo, double hi, bool log, int max_ticks);
+// A tick's text: up to six significant digits, never "-0".
+std::string chart_tick_text(double v);
 
+// Consecutive points (px, x y pairs) thinned to at most four a px column, the first, the lowest,
+// the highest and the last of each run of points in one column, in their order: a curve of more
+// points than its width has columns, drawn the same.
+std::vector<double> chart_thin(const std::vector<double> &xy);
+
+struct HeatmapDraw; // what the core keeps for a heatmap between frames (heatmap_draw.h)
 // What the core hands a backend to draw a heatmap (Kind::Heatmap): `rows` x `cols` cells, row
 // after row, each already coloured from the ramp by the core, so every backend shows the same
 // colours. A cell with no value (`has_value` false) is drawn empty, in the surface's frame colour.
@@ -296,9 +328,12 @@ struct HeatmapSpec {
   float mark_rgb[3] = {1.0f, 1.0f, 1.0f};
   int sel_row = -1, sel_col = -1; // the picked cell, outlined (-1: none)
   bool interactive = false; // a pick or an on_click: a click is wanted (a terminal takes focus)
-  // Moves each time the core reads the cells again (only after a write to the subtree), so a
-  // backend can keep what it derives from them until it does.
+  // Moves each time the core reads the cells again (only after a write to the subtree), so the
+  // drawing built from them is kept until it does.
   std::uint64_t revision = 0;
+  // What the core keeps for this heatmap between frames (its drawing and its keyboard's cell); null
+  // (a spec made by hand): nothing is kept.
+  HeatmapDraw *draw = nullptr;
 };
 // The cell under the pointer this frame (`hovered`), and the one clicked (`clicked`). The core
 // writes a click to the heatmap's `pick:`, runs its on_click / on_hover with the cell, and shows
@@ -308,6 +343,7 @@ struct HeatmapEvent {
   int row = -1, col = -1;
   bool clicked = false;
   int click_row = -1, click_col = -1;
+  std::string warning; // its canvas's (CanvasEvent::warning), warned once
 };
 // The ramp's colour at `v`: mixed between the two stops about it, the end stop's beyond them (a
 // mid grey with no stops). False (and `rgb` untouched) when `v` is not finite.
@@ -438,13 +474,20 @@ struct WindowGeom {
   bool authored = false;
 };
 
+struct CanvasSpec; // below
+
 // The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
 // draw_main_window: what the document's main_window: shows this frame, and its picture as a
 // published image (the picture, or the video's newest frame), "" while it loads, when it failed,
-// and for the kinds without one.
+// and for the kinds without one. For show: canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1), `canvas`
+// is its display list as a canvas: widget's (Backend::canvas), drawn over the colour across
+// main_window_area(); null for the other kinds.
 struct MainWindowDraw {
   MainWindow look;
   std::string image;
+  const CanvasSpec *canvas = nullptr;
+  // Where a backend that rasterizes the canvas puts its rasterizer's warning (CanvasEvent's).
+  std::string *canvas_warning = nullptr;
 };
 
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
@@ -474,6 +517,41 @@ struct ItemGroupOptions {
   bool focusable = false;
   bool highlight = false;
 };
+
+// The pointer over a canvas this frame (section 3.7), as a backend reports it. The core maps it to
+// canvas units, hit tests the geometry and runs the handlers; a backend never names a shape, except
+// the text form's lines (`shape`).
+struct CanvasEvent {
+  float box_w = 0.0f, box_h = 0.0f; // the box it drew, px (0: the spec's w x h)
+  bool hovered = false;             // the pointer is over the box
+  float x = 0.0f, y = 0.0f;         // the pointer, px from the box's top left
+  float dx = 0.0f, dy = 0.0f;       // the drag this gesture, px
+  bool clicked = false;             // a click on the box this frame
+  bool drag_started = false;        // a press on the box began this frame
+  bool dragging = false;            // the press goes on, the pointer moved
+  bool drag_ended = false;          // the press ended this frame
+  int button = 0;                   // from 1; 0 for none
+  bool held = false;                // CV8c: the press that began on it goes on, dragged or not
+  // CV8c: the press that began this frame (drag_started) is the user's how-manyth in a row at one
+  // place: 1, 2 a double-click (ImGui's own count and time; a terminal's double press); 0 no press.
+  // Backend::canvas reports held and clicks; the main window's canvas (CV5) leaves them unset.
+  int clicks = 0;
+  int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // A fixed widget's canvas that takes the keyboard (CanvasSpec::focusable, CV8b): whether it has
+  // the focus, and the key it took this frame ("Left", "Right", "Up", "Down", "Return" or
+  // "Space"; "" none). CV8c: or, with CanvasSpec::hover_keys, "Delete" or "Backspace" pressed with
+  // the pointer over it and the focus in its window.
+  bool focused = false;
+  std::string key;
+  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
+  std::string warning;
+  // CV8c: the event as prims_for gets it holds this frame's press, drag, release, clicks and key
+  // (ImGui's); unset, only the box and the pointer over it (a terminal's), and the rest comes in
+  // the event the call returns.
+  bool input = false;
+};
+
+class Backend;
 
 // What the core hands a backend to draw a canvas (Kind::Canvas, docs/roadmap/ARIADNE_CANVAS.md
 // sections 3.5 and 3.6): the geometry, built once per change in canvas units, and how they map into
@@ -507,27 +585,45 @@ struct CanvasSpec {
   // the shapes read from state since the canvas was first drawn, and the last build's work.
   std::size_t shapes_read = 0;
   CanvasBuildStats build;
+  // A fixed widget's canvas (CV8a: chart:, plot:; ARIADNE_CANVAS.md 13.2). `line_width`: the box
+  // is the line's width (the room across, as fill:'s) by h px, and w px where the layout has no
+  // room to give (a terminal's window that fits its content). `label_beside`: the label goes where
+  // the backend puts a control's (ImGui: at the right, as a slider's; a terminal keeps it above),
+  // and the box has a control's frame (ImGui: a look's control_border).
+  bool line_width = false;
+  bool label_beside = false;
+  // CV8b (heatmap:): `focusable`, the canvas takes the keyboard's focus where the backend gives a
+  // canvas one (a terminal: Tab or a press), and the arrows, Enter and Space reach it as
+  // CanvasEvent::key (a document's canvas takes no keys). `bleed`, px the drawing may reach past
+  // the box's edges (a picked cell's outline about its edge). `solid_cells`, the prims are laid
+  // out on whole terminal cells: a terminal draws it as cells whatever its graphics (no pixels to
+  // show), a cell the picture fills with one colour a space on that colour, not a half-block, and
+  // lets it be wider and taller than another canvas (FTXUI: 4096 cells, not 1024).
+  bool focusable = false;
+  float bleed = 0.0f;
+  bool solid_cells = false;
+  // CV8c (tf_editor:): where a canvas takes no focus of its own (ImGui), Delete and Backspace
+  // pressed while the pointer is over the box, its window has the focus (the main view, for a box
+  // in no window), and no text field has the keyboard, reach CanvasEvent::key: a selected node is
+  // deleted under the pointer, and never by a key typed for another window or application.
+  bool hover_keys = false;
+  // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
+  // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a
+  // chart lays its axes out for the box it gets, and draws its crosshair under the pointer with
+  // no frame's lag. A backend that draws the canvas calls it at most once a frame, before it
+  // draws; it returns the prims (kept until its next call) and sets `rev` as `revision` says.
+  // CV8c: where `ev.input` is set it is the whole event the call returns (the press, drag, release,
+  // clicks and key too), so a widget can apply a drag before it draws: no frame's lag either.
+  std::function<const std::vector<CanvasPrim> *(const CanvasEvent &ev, std::uint64_t &rev)>
+      prims_for;
+  // CV8a: where the canvas is not drawn as a picture (Backend::canvas's text form: a backend
+  // without one, a terminal without colour), the widget's own text form in its place (a chart's
+  // sparklines), label and all; null: the canvas's.
+  std::function<CanvasEvent(Backend &b, const char *label)> text_form;
   // Canvas units to the box's px, for a box of box_w x box_h px.
   CanvasAffine map_for(float box_w, float box_h) const {
     return canvas_view_map(box_w, box_h, view, fit, y_up);
   }
-};
-// The pointer over a canvas this frame (section 3.7), as a backend reports it. The core maps it to
-// canvas units, hit tests the geometry and runs the handlers; a backend never names a shape, except
-// the text form's lines (`shape`).
-struct CanvasEvent {
-  float box_w = 0.0f, box_h = 0.0f; // the box it drew, px (0: the spec's w x h)
-  bool hovered = false;             // the pointer is over the box
-  float x = 0.0f, y = 0.0f;         // the pointer, px from the box's top left
-  float dx = 0.0f, dy = 0.0f;       // the drag this gesture, px
-  bool clicked = false;             // a click on the box this frame
-  bool drag_started = false;        // a press on the box began this frame
-  bool dragging = false;            // the press goes on, the pointer moved
-  bool drag_ended = false;          // the press ended this frame
-  int button = 0;                   // from 1; 0 for none
-  int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
-  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
-  std::string warning;
 };
 
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of
@@ -537,6 +633,14 @@ namespace text_style {
 constexpr unsigned bold = 1u;
 constexpr unsigned italic = 2u;
 constexpr unsigned code = 4u;
+constexpr unsigned underline = 8u; // a canvas's text (a heatmap's picked cell); no document syntax
+// A terminal canvas's text only: the terminal's own colours dimmed, or swapped (a heatmap's cell
+// with no value, and the keyboard's cell there). No document syntax.
+constexpr unsigned dim = 16u;
+constexpr unsigned inverse = 32u;
+// A terminal canvas's too: in the terminal's own colours whatever the picture drew in its cells,
+// which it takes for itself, but under the texts already there (a chart's cursor and markers).
+constexpr unsigned own = 64u;
 } // namespace text_style
 
 // One piece of a line of text with pictures in it (a `text:` with `emoji:`, §5.11), handed to
@@ -606,6 +710,7 @@ struct Capabilities {
   bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
   bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
   bool raise_behind = false;    // raise_next_window raises a window without the focus (4.12)
+  bool popups = false;          // begin_popup opens a popup of the core's own: tf_editor's dialogs
 };
 
 // §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a
@@ -694,6 +799,16 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // The area draw_main_window covers, in the document's px, and how many of the pointer's units
+  // (post_input's InputEvent x, y) make one of them across and down: what a main window canvas
+  // maps its view into and the pointer from (docs/roadmap/ARIADNE_CANVAS.md 5.1). {w, h, sx, sy};
+  // {0, 0, 1, 1} where there is none.
+  virtual std::array<float, 4> main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
+  // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
+  // corner, below the menu bar, in a monospace font, over the main window and under every window
+  // and menu, taking no input. Default: nothing.
+  virtual void draw_frame_rate(const std::string &text) { (void)text; }
 
   // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
   // first frame and then only when the look changes (the theme, the variant, an override, the
@@ -857,6 +972,12 @@ public:
   // The NEXT window begun does not take the focus as it appears (F2: a window an application
   // opens without the focus). Default no-op: a backend whose new windows take no focus.
   virtual void next_window_unfocused() {}
+  // The NEXT window begun opens behind the windows named (their begin_window ids): directly behind
+  // the one of them drawn furthest back. The core calls it, with next_window_unfocused, for a
+  // window of an application that opens after applications asked for later than it, as one whose
+  // process was slow to start does, so the windows stack in the order the applications were asked
+  // for (ARIADNE_SHELL_SH17.md 4.2). Default no-op: a backend with no window z-order.
+  virtual void next_window_behind(const std::vector<std::string> & /*ids*/) {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;
@@ -909,10 +1030,71 @@ public:
   virtual void begin_disabled() {}
   virtual void end_disabled() {}
 
+  // Font scope (ARIADNE_SPEC.md 10.2 `font:`). The core wraps a widget whose `font:` sets anything,
+  // and its subtree, in begin_font()/end_font(), inside its disabled scope: the backend draws them
+  // in that font, each field the widget leaves unset kept from the scope around it (the UI font
+  // at the top). Balanced like the other begin/end pairs. NO-OP defaults: a terminal draws in its
+  // own font.
+  virtual void begin_font(const WidgetFont &) {}
+  virtual void end_font() {}
+
   // Attach a hover tooltip to the item JUST emitted (§4 read-lane `tooltip`). Called
   // immediately after a widget's primitive. Non-pure NO-OP default so a backend with no
   // tooltip concept still compiles; ImGuiBackend maps it to a hover-gated ImGui::SetTooltip.
   virtual void set_tooltip(const char *text) {}
+  // CV8c: a tooltip of the core's own lines over the item just drawn while the pointer is on it,
+  // or (`always`) whatever the pointer is over (a drag that left the item). True: the text calls
+  // up to end_tooltip go in it, a swatch() among them; false (a backend without one, or nothing
+  // hovered): nothing is shown, and the core may set_tooltip its text instead.
+  virtual bool begin_tooltip(bool always) {
+    (void)always;
+    return false;
+  }
+  virtual void end_tooltip() {}
+  // CV8c: a square of `rgb` a text line high, with the next item on its line (a colour beside its
+  // values in a tooltip). Default: not drawn.
+  virtual void swatch(const float rgb[3]) { (void)rgb; }
+  // CV8c: what a fixed widget draws after its main item (tf_editor's axis, legend and information
+  // table): the item drawn right before begin_trailer stays the last item through end_trailer, so
+  // the core's tooltip:, on_click and on_hover after the widget still see it. Balanced, nested.
+  // Default: the backend keeps no last item.
+  virtual void begin_trailer() {}
+  virtual void end_trailer() {}
+  // CV8c: a popup of the core's own (Capabilities::popups), as tf_editor's colour and file dialogs:
+  // `open` opens it this frame at the pointer; while it is open, begin_popup returns true and the
+  // calls up to end_popup go in it (only then is end_popup called). close_popup, inside it, closes
+  // it after this frame. A click outside closes it too (begin_popup then returns false). The id is
+  // the core's, under its push_id. Default: no popups (false).
+  virtual bool begin_popup(const char *id, bool open) {
+    (void)id;
+    (void)open;
+    return false;
+  }
+  virtual void end_popup() {}
+  virtual void close_popup() {}
+  // CV8c: the next item on the line of the item just drawn (a popup's Cancel beside its OK).
+  // Default: under it.
+  virtual void same_line() {}
+  // CV8c: a colour picker of its own (a saturation-value square and a hue bar), `ref` the colour it
+  // started from shown beside the one picked; for a popup's. The core keeps the colour between
+  // frames and passes it back each frame. Default: color()'s.
+  virtual ColorEdit color_picker(const char *label, const float rgb[3], const float ref[3]) {
+    (void)ref;
+    return color(label, rgb);
+  }
+  // CV8c: the UI's clock in seconds (ImGui's frame time, which a host stepping frames steps too; a
+  // terminal's steady clock), and how long the pointer rests before a tooltip shows: `brief`, a
+  // handle's (ImGui's HoverDelayShort), else a readout's (HoverDelayNormal).
+  virtual double ui_seconds() const;
+  virtual float hover_delay(bool brief) const { return brief ? 0.15f : 0.40f; }
+  // §10.2 set_tooltip with the options a document gave it (`tooltip:` as a map), resolved for this
+  // frame: its size, font, colours, padding and a published picture above `text` (which may be
+  // empty when there is a picture). A backend that draws no options shows the text alone.
+  virtual void set_tooltip_styled(const char *text, const TooltipOptions &o) {
+    (void)o;
+    if (text && *text)
+      set_tooltip(text);
+  }
   // §5.11 `badge:` on a picture: TEXT shown over the item just drawn (its picture dimmed under
   // it), a media grid's "+3" on its last tile. The picture stays the last item, so its on_click,
   // hover and tooltip are its own. Capabilities::badge says the backend shows it; the ImGui one
@@ -1010,44 +1192,32 @@ public:
   }
   virtual void separator() = 0;
   // A read-only line graph of VALUES (oldest first) between LO and HI (LO >= HI: fitted to them),
-  // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. By default a
-  // text sparkline of the last 32, with the newest value and the range, so every backend has one.
+  // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. No backend draws
+  // it itself (CV8a, chart_draw.cpp): it is a canvas the line's width, its label beside it, that
+  // reads out the value under the pointer, through Backend::canvas; its text form, where no
+  // picture is drawn, a text sparkline of the last 32 with the newest value and the range.
   virtual void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                          const std::string &overlay, double height) {
-    (void)height;
-    static const char kLevels[] = " _.-=+*#";
-    const std::size_t n = values.size(), first = n > 32 ? n - 32 : 0;
-    double a = lo, z = hi;
-    if (!(lo < hi) && n > 0) {
-      a = z = values[first];
-      for (std::size_t i = first; i < n; ++i)
-        a = values[i] < a ? values[i] : a, z = values[i] > z ? values[i] : z;
-    }
-    std::string line = overlay.empty() ? std::string() : overlay + " ";
-    line += "[";
-    for (std::size_t i = first; i < n; ++i) {
-      double f = z > a ? (values[i] - a) / (z - a) : 0.5;
-      f = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
-      line += kLevels[static_cast<int>(f * 7.0 + 0.5)];
-    }
-    line += "]";
-    if (n > 0) {
-      char buf[96];
-      std::snprintf(buf, sizeof(buf), " %.4g (%.4g..%.4g)", values[n - 1], a, z);
-      line += buf;
-    }
-    text_value(label, line);
-  }
+                          const std::string &overlay, double height);
   // Read-only curves (Kind::Chart), `spec.height` pixels tall where the backend has pixels; see
-  // ChartSpec. Returns a pick when the user clicked an x. By default text: a heading with the x
+  // ChartSpec. Returns a pick when the user clicked an x. No backend draws it itself (CV8a,
+  // chart_draw.cpp): the core lays out its axes, curves, markers, cursor and legend as canvases
+  // (the legend's on top its own, above the chart's), hit tests them (a legend entry hides its
+  // series, a click picks) and draws the crosshair and readout under the pointer, through
+  // Backend::canvas. Its text form, where no picture is drawn: a heading with the x
   // range, a 32-column sparkline for each series binned on the shared x and y with its newest
   // value and its range, a gap for a column with no finite value, then a line for each marker and
-  // for the cursor, so every backend has one. Defined in chart_emit.cpp.
+  // for the cursor, so every backend has one. Defined in chart_draw.cpp (its text form in
+  // chart_emit.cpp).
   virtual ChartEvent chart(const char *label, const ChartSpec &spec);
-  // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. By
-  // default text: the label, a line of column labels, then a line for each row, its label and
-  // each cell's text (else its value) with `*` after a marked one, `.` for a cell with no value,
-  // then the legend's stops, so every backend has one. Defined in heatmap_emit.cpp.
+  // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. No
+  // backend draws it itself (CV8b, heatmap_draw.cpp): the core lays out its cells, labels, marks,
+  // outlines and legend as a canvas (in px where the backend has pixels, on whole cells in a
+  // terminal, where the canvas takes the keyboard), hit tests its cells, and where the backend has
+  // pixels draws the hovered cell's outline under the pointer, through Backend::canvas. A warning
+  // from the canvas is the event's. Its text form, where no picture is
+  // drawn: the label, a line of column labels, then a line for each row, its label and each
+  // cell's text (else its value) with `*` after a marked one, `.` for a cell with no value, then
+  // the legend's stops, so every backend has one (heatmap_text_form, heatmap_emit.cpp).
   virtual HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec);
   // A canvas (Kind::Canvas); see CanvasSpec. Returns the pointer over its box this frame. By
   // default the text form (ARIADNE_CANVAS.md 3.6): the label, `canvas WxH, N shapes`, then a line
@@ -1068,6 +1238,21 @@ public:
   // closed shape and stroke of an open one with neither (ARIADNE_CANVAS.md 3.2).
   virtual float canvas_text_size() const { return 13.0f; }
   virtual void text_rgb(float rgb[3]) const { rgb[0] = rgb[1] = rgb[2] = 1.0f; }
+  // A UI colour role as this backend draws it, sRGB 0..1 and an opacity (CV8a: a chart's frame,
+  // grid and muted text, its series' slots c0..c7). False for a role it has none of its own for:
+  // the caller leaves that part out (a terminal's own background) or takes another. By default
+  // text is text_rgb, muted and border are it fainter, c0..c7 ui_theme.h's dark slots, and the
+  // surfaces none.
+  virtual bool ui_rgba(UiRole role, float rgba[4]) const;
+  // A plot's line, and its point under the pointer (`hovered`): c0, unless the backend has a colour
+  // of its own for them (ImGui: its style's PlotLines and PlotLinesHovered). False: the line takes
+  // c0's slot, the point the line's colour.
+  virtual bool plot_rgba(bool hovered, float rgba[4]) const {
+    (void)hovered;
+    return ui_rgba(UiRole::c0, rgba);
+  }
+  // A control's corner radius, px (a chart's and a plot's frame).
+  virtual float control_rounding() const { return 0.0f; }
   // A table's header cell (Kind::Table), in the cell grid_next_cell just opened: its column's
   // `label`, with the sort's arrow on the column the table is sorted by (`dir` 1 ascending, -1
   // descending, 0 not this column; table_header_text), and whether a click on it sorts
@@ -1160,6 +1345,9 @@ public:
   // still works). The ImGui backend returns IsItemHovered() / (IsItemActive() &&
   // IsMouseDragging()); a mock/test backend can drive them. A disabled item reports false for both.
   virtual bool item_hovered() { return false; }
+  // §10.2 whether a tooltip given now (set_tooltip) would show: the last item is under the pointer,
+  // or, where a backend shows the focused item's tooltip (a terminal), has the focus.
+  virtual bool item_shows_tooltip() { return item_hovered(); }
   virtual bool item_dragged() { return false; }
   // §4.6 a group with `on_click:`, `on_hover:`, `on_hover_end:` or `hover: highlight` is ONE item:
   // begin_item_group comes right before its children, end_item_group right after them (balanced,
@@ -1403,17 +1591,16 @@ public:
 
   // A transfer-function editor (Kind::TfEditor; a port of VolumeRover2's ColorTable2): the colour
   // ramp, opacity curve, isocontour bars and the overlay layers over a zoomable canvas. `key` is
-  // the stable per-instance id ("<resolved bind>#<instance id>") the backend keys its in-progress
-  // drag on, so two editors on one model keep their own drag and preview.
-  // NON-PURE: the default returns {drawn:false} and the core composes an editor from sliders,
-  // colour pickers and buttons instead (a terminal, a mock). A backend that draws it returns
-  // {drawn:true, ...} with the edited model; the core owns the state read/write.
-  virtual TfEdit tf_editor(const char *label, const char *key, const TfEditorInput &in) {
-    (void)label;
-    (void)key;
-    (void)in;
-    return {};
-  }
+  // the stable per-instance id ("<resolved bind>#<instance id>"); the drag, selection and menu are
+  // kept on `in.draw`, so two editors on one model keep their own. The core owns the state
+  // read/write.
+  // CV8c: the default is the core's (tf_editor_draw.cpp, ARIADNE_CANVAS.md 13.2): a zoom strip, the
+  // editor's canvas and an axis drawn on canvas() primitives, its right-click menu, popups and
+  // tooltips through the calls above; a terminal draws that picture and returns `rows`, the core
+  // composing its sliders, pickers and buttons under it. Where canvas() draws its text form (no
+  // canvas, a terminal without colour) it returns {drawn:false}, and the core composes the whole
+  // editor from sliders, colour pickers and buttons. Virtual for a test's backend.
+  virtual TfEdit tf_editor(const char *label, const char *key, const TfEditorInput &in);
 
   // An RGB colour picker bound to an "r,g,b" state key (each 0..1). NON-PURE: the default returns
   // {drawn:false}, so a backend that has no colour widget (a terminal) need not implement it — the

@@ -393,10 +393,59 @@ set(CVCGL_FONT_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/fonts/README.md")
 install(FILES ${CVCGL_FONT_FILES} DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/fonts)
 file(COPY ${CVCGL_FONT_FILES} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
-set(CVCGL_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fonts" CACHE INTERNAL
-    "cvcGL's fallback fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 target_compile_definitions(cvcGL PRIVATE
                            CVC_GL_FONT_DIR="${CMAKE_INSTALL_FULL_DATADIR}/libcvc/fonts")
+
+# Liberation Sans and Liberation Mono (OFL-1.1), from cvcpkg's liberation-fonts (noarch, in
+# <prefix>/share/fonts/truetype/liberation, its licence in <prefix>/share/doc/liberation-fonts):
+# the UI font where the system has none of its own (a browser build's) and the monospace font
+# after the system's (fonts/README.md). The first of CVC_LIBERATION_FONT_DIR, the package under
+# CMAKE_PREFIX_PATH or CMAKE_FIND_ROOT_PATH, and the system's. Optional: without it the overlay
+# keeps the bundled DejaVu Sans Mono. Not installed with cvcGL: the package sits in the same
+# prefix, where the overlay finds it beside cvcGL; a build tree gets a copy beside the bundled
+# fonts, and the program built here the directory it was found in.
+set(_cvcgl_liberation_dirs "")
+if(CVC_LIBERATION_FONT_DIR)
+  list(APPEND _cvcgl_liberation_dirs "${CVC_LIBERATION_FONT_DIR}")
+endif()
+foreach(_p IN LISTS CMAKE_PREFIX_PATH CMAKE_FIND_ROOT_PATH)
+  list(APPEND _cvcgl_liberation_dirs "${_p}/share/fonts/truetype/liberation")
+endforeach()
+if(NOT EMSCRIPTEN)
+  list(APPEND _cvcgl_liberation_dirs /usr/share/fonts/truetype/liberation
+       /usr/share/fonts/liberation-sans /usr/local/share/fonts/liberation)
+endif()
+set(CVCGL_LIBERATION_FONT_DIR "")
+foreach(_d IN LISTS _cvcgl_liberation_dirs)
+  if(EXISTS "${_d}/LiberationSans-Regular.ttf" AND EXISTS "${_d}/LiberationMono-Regular.ttf")
+    set(CVCGL_LIBERATION_FONT_DIR "${_d}")
+    break()
+  endif()
+endforeach()
+if(CVCGL_LIBERATION_FONT_DIR)
+  set(_cvcgl_liberation_files "")
+  foreach(_family LiberationSans LiberationMono)
+    foreach(_face Regular Bold Italic BoldItalic)
+      if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+        list(APPEND _cvcgl_liberation_files "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+      endif()
+    endforeach()
+  endforeach()
+  file(COPY ${_cvcgl_liberation_files} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
+  if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE")
+    configure_file("${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE"
+                   "${CMAKE_BINARY_DIR}/share/libcvc/fonts/LICENSE.Liberation" COPYONLY)
+  endif()
+  target_compile_definitions(cvcGL
+                             PRIVATE CVC_GL_LIBERATION_FONT_DIR="${CVCGL_LIBERATION_FONT_DIR}")
+  message(STATUS "cvcGL: Liberation Sans and Mono from ${CVCGL_LIBERATION_FONT_DIR}")
+else()
+  message(STATUS "cvcGL: no liberation-fonts (cvcpkg) -- the UI falls back on DejaVu Sans Mono")
+endif()
+# The fonts in the build tree (the bundled ones, and Liberation's where it was found), for the wasm
+# hosts to embed at /usr/share/libcvc/fonts.
+set(CVCGL_FONT_DIR "${CMAKE_BINARY_DIR}/share/libcvc/fonts" CACHE INTERNAL
+    "cvcGL's fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 
 # ---------------------------------------------------------------------------
 # SDL3 (optional): the input + peripheral seam — keyboard/mouse/gamepad and later
@@ -1235,6 +1284,15 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
 endif()
+# Applications in processes of their own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): the one asked for
+# first, whose process answers last, opens behind the others, its scene's window too, and leaves
+# them the keyboard. No window, no GL; ari-sandbox-test holds that process for it.
+if(TARGET ari-sandbox-test)
+  add_executable(cvcgl_imgui_own_process_order test/cvcgl_imgui_own_process_order.cpp)
+  target_link_libraries(cvcgl_imgui_own_process_order PRIVATE cvcGL)
+  add_dependencies(cvcgl_imgui_own_process_order ari-sandbox-test)
+  add_test(NAME cvcgl_imgui_own_process_order COMMAND cvcgl_imgui_own_process_order)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a
@@ -1323,8 +1381,9 @@ add_test(NAME cvcgl_imgui_spinner COMMAND cvcgl_imgui_spinner)
 add_executable(cvcgl_imgui_chart test/cvcgl_imgui_chart.cpp)
 target_link_libraries(cvcgl_imgui_chart PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
-# ImGuiBackend's heatmap, by its pixels (its draw data rasterized in the test): the ramp's colours,
-# a mark's corner, the hover tooltip and the picked cell's outline (a bare ImGui context, no GL).
+# The heatmap on ImGuiBackend's canvas (the core's, CV8b), by its pixels (its draw data rasterized
+# in the test): the ramp's colours, a mark's corner, the hover tooltip and the picked cell's
+# outline (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
@@ -1387,8 +1446,9 @@ add_executable(cvcgl_imgui_overlay_keys test/cvcgl_imgui_overlay_keys.cpp)
 target_link_libraries(cvcgl_imgui_overlay_keys PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_overlay_keys COMMAND cvcgl_imgui_overlay_keys)
 
-# The tf_editor transfer-function widget (ImGuiBackend::tf_editor) on a bare ImGui context, driven
-# by synthesized mouse input: drags, adds, deletes, the zoom strip, the context menu, commits.
+# The tf_editor transfer-function widget (the core's, drawn on ImGuiBackend::canvas, CV8c) on a bare
+# ImGui context, driven by synthesized mouse input: drags, adds, deletes, the zoom strip, the
+# context menu, commits.
 add_executable(cvcgl_tf_editor test/cvcgl_tf_editor.cpp)
 target_link_libraries(cvcgl_tf_editor PRIVATE cvcGL)
 add_test(NAME cvcgl_tf_editor COMMAND cvcgl_tf_editor)
@@ -1525,6 +1585,10 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_shell_remote_golden
            COMMAND cvcgl_shell_remote_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
                    ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
+  # Its application runs in ari-sandbox where the platform confines it (SH17g).
+  if(TARGET ari-sandbox)
+    add_dependencies(cvcgl_shell_remote_golden ari-sandbox)
+  endif()
 endif()
 
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the
@@ -1632,6 +1696,19 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_imgui_colors test/cvcgl_imgui_colors.cpp)
   target_link_libraries(cvcgl_imgui_colors PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_colors COMMAND cvcgl_imgui_colors)
+endif()
+
+# A look as ImGui draws it (docs/roadmap/ARIADNE_THEMES.md 5.2, TH3): a row for every ImGuiCol_,
+# `default` as ImGui's own style, the premade themes' text on ImGui's fills, a theme's imgui: table
+# and metrics, the page's variables; then, offscreen, a look's pixels, its sizes at UI size 2 and a
+# scale leaf. The built-in themes are read from the source tree. The offscreen half skips where
+# nothing rasterises unless CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_ui_theme test/cvcgl_imgui_ui_theme.cpp)
+  target_link_libraries(cvcgl_imgui_ui_theme PRIVATE cvcGL)
+  target_compile_definitions(cvcgl_imgui_ui_theme
+                             PRIVATE CVCGL_UI_THEME_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+  add_test(NAME cvcgl_imgui_ui_theme COMMAND cvcgl_imgui_ui_theme)
 endif()
 
 # Click-to-world picking in a viewport: an `input: pick` view's left button picks what it draws,

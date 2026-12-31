@@ -173,6 +173,10 @@
                   "origins": {
                     "$ref": "#/$defs/strings",
                     "description": "net.origin's: the network origins (https://host[:port]) it asks to reach beyond its own (docs/roadmap/ARIADNE_SHELL.md 4.12)."
+                  },
+                  "programs": {
+                    "$ref": "#/$defs/strings",
+                    "description": "proc.run's: the programs, or the host's lines as written, it asks to run (docs/roadmap/ARIADNE_STDIO.md 5.10)."
                   }
                 },
                 "required": ["name"],
@@ -282,6 +286,12 @@
                   "full": {
                     "enum": ["drop", "refuse", "wait"],
                     "description": "What a send finds when the channel is full: dropped, refused, or the sender waits."
+                  },
+                  "tee": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/string"},
+                    "maxItems": 8,
+                    "description": "Channels that each get a copy of every message this one takes (one hop, at most 8)."
                   }
                 },
                 "required": ["channel"],
@@ -371,11 +381,11 @@
           "type": ["object", "string"],
           "description": "For a host that joins a relay: the relay's URL alone, or a map with url: (or none, for the host's --relay). With optional: true the document runs without its relay too: relay.status is none, or unreachable: ... while the host dials it again.",
           "properties": {
-            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs:// or ws://: the relay to join; the host's --relay is used over it."},
+            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs://, ws:// or wss://: the relay to join; the host's --relay is used over it."},
             "room": {"$ref": "#/$defs/scalar", "description": "The relay's --room (default standup)."},
             "token": {"$ref": "#/$defs/string", "description": "env:NAME, file:PATH, credential:NAME or oidc:NAME; never the token itself."},
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
-            "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
+            "ca": {"$ref": "#/$defs/string", "description": "grpcs:// or wss://: the CA file the relay's certificate chains to (default: gRPC's roots for grpcs://, the system's for wss://)."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
             "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
             "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
@@ -622,7 +632,7 @@
         "version": {"type": "integer", "minimum": 1, "description": "Left out, the id's (walker@2: 2)."},
         "params": {
           "type": ["object", "null"],
-          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw.",
+          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw, charge, walk_policy (0 for unitree_rl_gym's walking network, 1 for the one trained over rough and sloped ground, 2 for that one swinging its arms) and get_up (the seconds a fallen robot tries to get up before it stands again where it fell; 0, at once).",
           "patternProperties": {"^.*$": {"type": "number"}}
         },
         "policy": {"$ref": "#/$defs/world_policy_override"}
@@ -1072,6 +1082,71 @@
       "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
+    "tooltip_extent": {
+      "description": "A tooltip's size: px at UI size 100% (0 or more), or \"N%\" of the screen (0 to 100).",
+      "anyOf": [
+        {"type": "number", "minimum": 0},
+        {"type": "string", "pattern": "^\\s*(100(\\.0*)?|[0-9]{1,2}(\\.[0-9]*)?|\\.[0-9]+)\\s*%\\s*$"}
+      ]
+    },
+    "tooltip": {
+      "description": "Hover text, or an expression \"(...)\" giving it; or a map with text: and how the tooltip looks (spec 10.2).",
+      "anyOf": [
+        {"$ref": "#/$defs/scalar"},
+        {
+          "type": "object",
+          "properties": {
+            "text": {"$ref": "#/$defs/scalar"},
+            "width": {"$ref": "#/$defs/tooltip_extent"},
+            "height": {"$ref": "#/$defs/tooltip_extent"},
+            "max_width": {"$ref": "#/$defs/tooltip_extent"},
+            "max_height": {"$ref": "#/$defs/tooltip_extent"},
+            "font": {
+              "type": "object",
+              "properties": {
+                "family": {"$ref": "#/$defs/string"},
+                "size": {"type": "number", "minimum": 6, "maximum": 96},
+                "weight": {"type": "number", "minimum": 100, "maximum": 900}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            },
+            "color": {"$ref": "#/$defs/color"},
+            "background": {"$ref": "#/$defs/color"},
+            "border": {"$ref": "#/$defs/color"},
+            "padding": {
+              "anyOf": [
+                {"type": "number", "minimum": 0, "maximum": 64},
+                {
+                  "type": "array",
+                  "items": {"type": "number", "minimum": 0, "maximum": 64},
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              ]
+            },
+            "image": {
+              "anyOf": [
+                {"$ref": "#/$defs/string"},
+                {
+                  "type": "object",
+                  "properties": {
+                    "src": {"$ref": "#/$defs/string"},
+                    "bind": {"$ref": "#/$defs/string"},
+                    "auth": {"$ref": "#/$defs/string"},
+                    "status": {"$ref": "#/$defs/string"}
+                  },
+                  "patternProperties": {"^x-": true},
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ]
+    },
     "frame": {
       "type": "object",
       "description": "The border width in px.",
@@ -1098,6 +1173,25 @@
             "banner_rows": {"type": "integer", "minimum": 1, "maximum": 60}
           },
           "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ]
+    },
+    "font": {
+      "description": "The font the widget and its subtree are drawn in (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
+      "anyOf": [
+        {"$ref": "#/$defs/string"},
+        {
+          "type": "object",
+          "properties": {
+            "family": {"$ref": "#/$defs/string", "description": "ui, mono or an installed family's name."},
+            "size": {
+              "description": "px at UI size 100 %, or a percent of the surrounding size.",
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string", "pattern": "^[0-9]*\\.?[0-9]+%$"}]
+            },
+            "weight": {"anyOf": [{"type": "number", "minimum": 100, "maximum": 900}, {"enum": ["normal", "regular", "bold"]}]},
+            "style": {"enum": ["normal", "italic"]}
+          },
           "additionalProperties": false
         }
       ]
@@ -1162,10 +1256,7 @@
         "visible_when": {"$ref": "#/$defs/predicate"},
         "enabled_when": {"$ref": "#/$defs/predicate"},
         "disabled_when": {"$ref": "#/$defs/predicate"},
-        "tooltip": {
-          "$ref": "#/$defs/scalar",
-          "description": "Hover text, or an expression \"(...)\" giving it."
-        },
+        "tooltip": {"$ref": "#/$defs/tooltip"},
         "autofocus": {"$ref": "#/$defs/flag"},
         "repeat": {"$ref": "#/$defs/widget_repeat"},
         "on_click": {"$ref": "#/$defs/program"},
@@ -1174,7 +1265,8 @@
         "on_drag_start": {"$ref": "#/$defs/program"},
         "on_drag_end": {"$ref": "#/$defs/program"},
         "on_hover_end": {"$ref": "#/$defs/program"},
-        "hover": {"enum": ["highlight", "none"]}
+        "hover": {"enum": ["highlight", "none"]},
+        "font": {"$ref": "#/$defs/font"}
       }
     },
     "context_menu": {
@@ -1207,7 +1299,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1227,7 +1319,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1243,7 +1335,7 @@
         "collapse": {"$ref": "#/$defs/collapse"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1259,7 +1351,7 @@
         "children": {"$ref": "#/$defs/widget_list"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1309,7 +1401,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1320,7 +1412,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"app_menus": {"$ref": "#/$defs/label", "description": "Ignored: the menu is the one it is in."}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1336,7 +1428,7 @@
         "on": {"$ref": "#/$defs/w_menu_item/properties/on"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1347,7 +1439,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"windows_menu": {"$ref": "#/$defs/label", "description": "The widget's label."}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1369,7 +1461,7 @@
         "auth": {"$ref": "#/$defs/string", "description": "Credentials for an icon by URL."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1405,7 +1497,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1441,7 +1533,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1465,7 +1557,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1488,7 +1580,7 @@
         "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the answer is written."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1509,7 +1601,7 @@
         "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the handle is written."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1527,7 +1619,7 @@
         "glyphs": {"enum": ["braille", "ascii"]}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1547,7 +1639,7 @@
         "overlay": {"$ref": "#/$defs/scalar", "description": "The caption over the bar."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1568,7 +1660,7 @@
         "height": {"type": "number", "exclusiveMinimum": 0}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1618,7 +1710,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1661,7 +1753,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1772,7 +1864,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2017,7 +2109,7 @@
       "description": "What the main window shows behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the literal fields are the defaults for the leaves of the bind: subtree, which is read each frame.",
       "properties": {
         "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from."},
-        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient"]},
+        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient", "canvas"]},
         "image": {
           "anyOf": [
             {"$ref": "#/$defs/string"},
@@ -2074,6 +2166,34 @@
           "patternProperties": {"^x-": true},
           "additionalProperties": false
         },
+        "canvas": {
+          "type": "object",
+          "description": "show: canvas's display list, drawn behind every window (docs/roadmap/ARIADNE_CANVAS.md 5.1): bind, view, fit and y_up are leaves; the handlers, pick:, pointer: and tooltip: are the document's own, run in its scope with a canvas:'s event, for the pointer over no window.",
+          "properties": {
+            "bind": {"$ref": "#/$defs/string", "description": "The state key of its display list, as a canvas:'s bind:."},
+            "view": {
+              "anyOf": [
+                {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                {"$ref": "#/$defs/string"}
+              ],
+              "description": "The canvas units the main window shows, [x, y, w, h]; or a key or an expression read each frame giving \"x,y,w,h\". The main window's px by default."
+            },
+            "fit": {"enum": ["contain", "cover", "fill"]},
+            "y_up": {"$ref": "#/$defs/flag"},
+            "pick": {"$ref": "#/$defs/string", "description": "As a canvas:'s pick:."},
+            "pointer": {"$ref": "#/$defs/string", "description": "As a canvas:'s pointer:."},
+            "on": {"$ref": "#/$defs/program", "description": "Run after a pick's writes."},
+            "tooltip": {"$ref": "#/$defs/tooltip"},
+            "on_click": {"$ref": "#/$defs/program"},
+            "on_hover": {"$ref": "#/$defs/program"},
+            "on_hover_end": {"$ref": "#/$defs/program"},
+            "on_drag": {"$ref": "#/$defs/program"},
+            "on_drag_start": {"$ref": "#/$defs/program"},
+            "on_drag_end": {"$ref": "#/$defs/program"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
         "override": {"enum": ["never", "ask", "always"], "description": "Whether an application may take over the main window when it asks."}
       },
       "patternProperties": {"^x-": true},
@@ -2118,7 +2238,7 @@
         "section": {"enum": ["applications", "main_window"]}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2211,7 +2331,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2241,7 +2361,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2294,7 +2414,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2316,7 +2436,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2342,7 +2462,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2370,7 +2490,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2399,7 +2519,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2429,7 +2549,7 @@
         "color": {"$ref": "#/$defs/option_colors"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2459,7 +2579,7 @@
         "color": {"$ref": "#/$defs/option_colors"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2485,7 +2605,7 @@
         "values": {"type": "array", "items": {"$ref": "#/$defs/scalar"}}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2514,7 +2634,7 @@
         "on_remove": {"$ref": "#/$defs/program"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2538,7 +2658,7 @@
         "password": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2559,7 +2679,7 @@
         "wrap": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2587,7 +2707,7 @@
         "on_change": {"$ref": "#/$defs/program"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2611,7 +2731,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2653,7 +2773,7 @@
         "interval": {"$ref": "#/$defs/string"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2677,7 +2797,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2705,7 +2825,7 @@
         "save": {"$ref": "#/$defs/flag", "description": "false: no Save image... in the picture's context menu (§5.29)."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2737,7 +2857,7 @@
         "save": {"$ref": "#/$defs/flag", "description": "false: no Save video... in the picture's context menu (§5.29)."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2768,7 +2888,7 @@
         "muted": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2791,7 +2911,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2802,7 +2922,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"separator": {}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2887,7 +3007,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2898,7 +3018,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2909,7 +3029,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2920,7 +3040,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2931,7 +3051,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2952,7 +3072,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2988,7 +3108,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -3058,7 +3178,7 @@
         },
         "track": {
           "$ref": "#/$defs/scalar",
-          "description": "With mode: track, the id of the node the camera follows."
+          "description": "With mode: track, the id of the node the camera follows, or entity:<name>, a vehicle a relay: block with entities: true draws, by its name (callsign)."
         },
         "azimuth": {
           "type": "number",
@@ -3251,7 +3371,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -3297,7 +3417,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false,
@@ -3371,7 +3491,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false,
@@ -3391,7 +3511,8 @@
         "request.main_view",
         "request.main_window",
         "request.open",
-        "net.origin"
+        "net.origin",
+        "proc.run"
       ],
       "description": "A grant token (docs/roadmap/ARIADNE_SHELL.md 4.5)."
     },
@@ -3401,7 +3522,7 @@
     },
     "grants": {
       "type": "array",
-      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
+      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {proc.run: [git, ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins, programs or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
       "items": {"$ref": "#/$defs/grant_item"}
     },
     "grant_item": {
@@ -3412,6 +3533,7 @@
           "properties": {
             "delegate.signals": {"$ref": "#/$defs/strings"},
             "net.origin": {"$ref": "#/$defs/strings"},
+            "proc.run": {"$ref": "#/$defs/strings"},
             "access.settings": {"$ref": "#/$defs/strings"},
             "access.settings.read": {"$ref": "#/$defs/strings"}
           },

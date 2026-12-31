@@ -860,6 +860,29 @@ TEST(AriadneMainView, AGamepadsButtonIsInputToo) {
   }
 }
 
+// A host that says only that its window lost the focus: a key down there says it is back, and the
+// gamepad's buttons count again.
+TEST(AriadneMainView, AKeyDownSaysTheWindowHasTheFocusAgain) {
+  for (const bool key : {false, true}) {
+    Shell s("ariadne_main_view_sh20_pad_key", true, kKeyShellDoc);
+    ASSERT_TRUE(s.open_keys("b"));
+    s.rt().post_focus_lost();
+    if (key)
+      s.key("x");
+    s.frame();
+    ASSERT_TRUE(s.open_keys("a"));
+    ASSERT_EQ(s.run("(app-focus \"b\")"), "");
+    s.frame();
+    ASSERT_EQ(s.focus(), "includes.b");
+    s.rt().post_pad_press("A");
+    s.frame();
+    EXPECT_EQ(s.ask("a"), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "a"; }));
+    s.frame();
+    EXPECT_EQ(s.focus(), key ? "includes.b" : "includes.a") << key;
+  }
+}
+
 // F2 (b) a request within a second of its own input (a click in it) takes the focus.
 TEST(AriadneMainView, ARequestRightAfterItsOwnInputTakesTheFocus) {
   Shell s("ariadne_main_view_sh20_own_input", true, kKeyShellDoc);

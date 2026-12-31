@@ -17,7 +17,8 @@
   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
-// ImGuiBackend::tf_editor on a bare ImGui context (no window, no GL), driven through an Ariadne
+// The tf_editor widget as ImGui draws it (the core's, on ImGuiBackend::canvas and its popups since
+// CV8c) on a bare ImGui context (no window, no GL), driven through an Ariadne
 // Runtime by synthesized mouse and key events, checking what lands in cvc::state: node drags
 // (committed every frame, or once on release with interactive_updates: false), pinned endpoints,
 // an outside write cancelling a drag, the zoom strip, double-click add, Delete, the context menu,
@@ -142,7 +143,22 @@ public:
       ImGui::LogFinish();
     }
     ImGui::End();
+    if (other) {
+      ImGui::SetNextWindowPos(ImVec2(740.0f, 10.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(200.0f, 200.0f), ImGuiCond_Always);
+      ImGui::Begin("other", nullptr, ImGuiWindowFlags_NoSavedSettings);
+      ImGui::End();
+    }
     ImGui::Render();
+  }
+
+  // Set to draw a second window beside the host's, at (740, 10), 200 x 200.
+  bool other = false;
+  // The main view takes the focus (SH20), as the Runtime asks for it: ImGui's focused window is
+  // cleared at the next frame.
+  void focus_main_view() {
+    be.focus_main_view();
+    frame();
   }
 
   // Set to capture each frame's submitted text in `text`.
@@ -712,6 +728,77 @@ void outside_insert_keeps_targets() {
   chk(!h.popup_open(), "Cancel still closes the picker");
 }
 
+// Delete and Backspace are the editor's only while its window has the focus (SH20): with the focus
+// in another window, or on the main view for an editor in a window, the pointer resting on the
+// editor deletes nothing. A click in its window makes them the editor's again.
+void delete_needs_the_focus() {
+  const auto keys = [](Host &h) {
+    h.key(ImGuiKey_Delete);
+    h.key(ImGuiKey_Backspace);
+  };
+  {
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.other = true;
+    h.root({editor("tf_a", "ed_a")});
+    const std::string seed = h.get("ui.tf_a");
+    float x, y;
+    at_alpha(h.layout(), kSeed.alpha[1], x, y);
+    h.click(x, y);
+    h.click(840.0f, 110.0f);
+    chk(GImGui->NavWindow && std::string(GImGui->NavWindow->Name) == "other",
+        "a click in another window gives it the focus");
+    h.move(x, y);
+    keys(h);
+    chk(h.get("ui.tf_a") == seed,
+        "Delete and Backspace with the focus in another window leave the selected node");
+    h.click(x, y);
+    h.key(ImGuiKey_Backspace);
+    chk(h.model("ui.tf_a").alpha.size() == 3, "...and a click back in the editor's makes them its");
+  }
+  {
+    // In no window (the main view's own): the main view having the focus is the editor's having it.
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.root({editor("tf_a", "ed_a")});
+    float x, y;
+    at_alpha(h.layout(), kSeed.alpha[1], x, y);
+    h.click(x, y);
+    h.focus_main_view();
+    chk(GImGui->NavWindow == nullptr, "the main view takes the focus: ImGui has no focused window");
+    h.key(ImGuiKey_Delete);
+    chk(h.model("ui.tf_a").alpha.size() == 3, "...and an editor in the main view keeps its Delete");
+  }
+  {
+    Host h;
+    h.put("ui.tf_a", tf::to_string(kSeed));
+    h.root({ari::window("Colours", {editor("tf_a", "ed_a")})});
+    const ImGuiWindow *w = nullptr;
+    for (const ImGuiWindow *it : GImGui->Windows)
+      if (std::string(it->Name).rfind("Colours", 0) == 0 && !it->ParentWindow)
+        w = it;
+    chk(w != nullptr, "the editor's window is drawn");
+    if (!w)
+      return;
+    // Empty canvas in the window: a double-click there adds a node and selects it.
+    const float x = std::floor(w->Pos.x + 0.4f * w->Size.x), y = std::floor(w->Pos.y + 120.0f);
+    h.click(x, y);
+    h.press();
+    h.release();
+    const std::string added = h.get("ui.tf_a");
+    chk(h.model("ui.tf_a").alpha.size() == 5, "a double-click in the window's editor adds a node");
+    h.focus_main_view();
+    h.move(x, y);
+    keys(h);
+    chk(h.get("ui.tf_a") == added,
+        "Delete and Backspace with the focus on the main view leave the window's editor alone");
+    h.click(w->Pos.x + 0.5f * w->Size.x, w->Pos.y + 6.0f); // its title bar
+    h.move(x, y);
+    h.key(ImGuiKey_Delete);
+    chk(h.model("ui.tf_a").alpha.size() == 4, "...and its window focused again, Delete is its");
+  }
+}
+
 // The editor's own Add (menu) inserts a node ahead of the selected one: the Delete key must still
 // remove the node that was selected.
 void own_insert_keeps_selection() {
@@ -942,6 +1029,30 @@ void interval_band() {
   chk(vertices_of(band).count == 4, "...and back with them");
 }
 
+// The drawings kept between frames follow the look: a new border colour is on the frames, a new
+// muted one on the axis's numbers, the frame after it changes, and the old ones are gone.
+void a_new_look() {
+  Host h;
+  h.put("ui.tf_a", tf::to_string(kSeed));
+  h.root({editor("tf_a", "ed_a")});
+  h.frame();
+  ImVec4 *const col = ImGui::GetStyle().Colors;
+  for (const ImGuiCol which : {ImGuiCol_Border, ImGuiCol_TextDisabled}) {
+    const ImVec4 was = col[which];
+    const std::string name = ImGui::GetStyleColorName(which);
+    // Two colours nothing else has (the editor's own mid grey is ImGui's disabled text's).
+    col[which] = ImVec4(0.9f, 0.3f, 0.7f, 1.f);
+    h.frame();
+    const ImU32 before = ImGui::GetColorU32(which);
+    chk(vertices_of(before).count > 0, name + ": drawn in the style's colour");
+    col[which] = ImVec4(0.2f, 0.9f, 0.4f, 1.f);
+    h.frame();
+    chk(vertices_of(ImGui::GetColorU32(which)).count > 0 && vertices_of(before).count == 0,
+        name + ": a new colour is drawn the next frame, and the old one is gone");
+    col[which] = was;
+  }
+}
+
 // Over empty canvas the bin under the pointer lights up at once; once the pointer settles a
 // readout gives the bin's count and share, the spectrum's values and the tree's components (each
 // while shown), and how to reach the menu. Over a handle, the handle's own tooltip shows instead.
@@ -1017,6 +1128,55 @@ void hover_readout() {
   h.log_text = false;
 }
 
+// The tooltip on the screen (not one a later tooltip of the frame replaced), null with none.
+const ImGuiWindow *shown_tooltip() {
+  for (const ImGuiWindow *w : GImGui->Windows)
+    if ((w->Flags & ImGuiWindowFlags_Tooltip) && w->Active && !w->Hidden)
+      return w;
+  return nullptr;
+}
+
+bool draws_colour(const ImGuiWindow *w, ImU32 c) {
+  for (int i = 0; w && i < w->DrawList->VtxBuffer.Size; ++i)
+    if (w->DrawList->VtxBuffer[i].col == c)
+      return true;
+  return false;
+}
+
+// A document's `tooltip:` with options (§10.2) on the editor is its canvas's, whatever the editor
+// draws under it, and its look stays its own: the editor's readout after it has the theme's.
+void document_tooltip() {
+  Host h;
+  h.put("ui.tf_a", tf::to_string(kSeed));
+  h.put("ui.tree.ed_a.view.info", "1"); // the information table, under the canvas
+  ari::Widget w = editor("tf_a", "ed_a");
+  w.tooltip = "About this curve";
+  w.tooltip_spec.look.background = ari::ItemColor{true, {0.8f, 0.2f, 0.6f}};
+  const ImU32 fill = ImGui::GetColorU32(ImVec4(0.8f, 0.2f, 0.6f, 1.0f));
+  h.root({w});
+  h.log_text = true;
+  const auto rest = [&h](float x, float y) {
+    h.move(x, y);
+    for (int i = 0; i < 30; ++i)
+      h.frame();
+  };
+  const tf::layout l = h.layout();
+  const float x = tf::x_of(l, tf::view(), 0.35), y = l.canvas_y + 0.5f * l.canvas_h;
+  chk(shown_tooltip() == nullptr, "no tooltip with the pointer elsewhere");
+  rest(x, y);
+  chk(h.text.find("About this curve") != std::string::npos && draws_colour(shown_tooltip(), fill),
+      "a tooltip with options on the editor shows over its canvas, in its own fill");
+  rest(x, l.canvas_y + l.canvas_h + 40.0f);
+  chk(shown_tooltip() == nullptr && h.text.find("About this curve") == std::string::npos,
+      "...and not over what the editor draws under the canvas");
+
+  h.root({editor("tf_a", "ed_a")});
+  rest(x, y);
+  chk(h.text.find("Right-click") != std::string::npos && shown_tooltip() != nullptr &&
+          !draws_colour(shown_tooltip(), fill),
+      "the editor's own readout after it is in the theme's look");
+}
+
 // tf::simplify_ramp: a sampled piecewise-linear ramp comes back as its knots; the cap holds.
 void simplify_ramp_fits() {
   std::vector<tf::color_node> dense;
@@ -1051,6 +1211,7 @@ int main() {
   pinned_endpoints();
   zoom_strip();
   double_click_and_delete();
+  delete_needs_the_focus();
   context_menu();
   colour_edit();
   vinay_files();
@@ -1062,6 +1223,8 @@ int main() {
   overlays_and_isocontours();
   interval_band();
   hover_readout();
+  document_tooltip();
+  a_new_look();
   simplify_ramp_fits();
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

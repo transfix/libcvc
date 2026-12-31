@@ -1100,6 +1100,10 @@ avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params) 
   double charge = 1.0;
   get("charge", charge);
   h.charge = charge != 0.0;
+  double net = 0.0;
+  get("walk_policy", net);
+  h.walk_policy = net == 0.0 ? 0 : net == 1.0 ? 1 : net == 2.0 ? 2 : -1;
+  get("get_up", h.get_up);
   return h;
 }
 
@@ -1128,6 +1132,12 @@ std::shared_ptr<ph::g1_walker> avatar_world::make_walker(const avatar_humanoid &
   o.x = at.x;
   o.y = at.y;
   o.yaw = quat_yaw(feet.rotation);
+  if (h.walk_policy == 1)
+    o.network = &ph::g1_network_rough();
+  else if (h.walk_policy == 2)
+    o.network = &ph::g1_network_arms();
+  if (h.get_up > 0.0)
+    o.getup = &ph::g1_network_getup();
   return std::make_shared<ph::g1_walker>(o);
 }
 
@@ -1173,7 +1183,9 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
     g.robot().clear_wrenches();
   const ph::vec3 to = g.pelvis_position();
   book_robot(a, before, g.energy(), std::hypot(to.x - from.x, to.y - from.y));
-  if (g.fallen()) { // it cannot get up: it stands again where it fell
+  // Fallen: it gets up for up to get_up seconds (g1_walker gets it up); past that, or with no
+  // get_up, it stands again where it fell.
+  if (g.fallen() && (!g.can_get_up() || g.getting_up_for() >= hk.get_up)) {
     const ph::vec3 p = g.pelvis_position();
     const ph::vec3 at = on_terrain(hk.terrain.get(), p.x, p.y);
     g.reset(at.x, at.y, g.heading());

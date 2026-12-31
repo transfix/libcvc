@@ -114,6 +114,9 @@ struct LaneProcess {
   // document: a relay's client's (server_document.h). `extend` binds over them. Empty: the lane's
   // whole environment.
   std::vector<std::string> allow;
+  // A guest's (ScriptLane::start): it runs no program (ARIADNE_STDIO.md 5.10), so neither it nor a
+  // child it starts has a proc-* verb, and has? says false for them, whatever the document holds.
+  bool no_programs = false;
   // Natives of its own, bound in a scope of their own over the lane's environment (or over
   // `allow`'s names of it). `ictx` is the process's intrinsics context, which lives as long as the
   // process.
@@ -290,14 +293,19 @@ public:
   // document's own channels' state is released first, and again when the Runtime goes. Each call
   // replaces the list (empty: none); set it once after load, beside set_channel_policy.
   // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
+  // IO-1b: `tee` names the channels that get a copy of each message the channel takes, as the
+  // document's programs name them; each is checked as such a program's send would be, against the
+  // policy set_channel_policy installed (so call that first), whatever its lint mode. The
+  // warnings it gives are for the copies it left out.
   struct ChannelFlow {
     std::string name;
     bool global = false;
     std::size_t capacity = 0;
     bool capacity_bytes = false;
     std::string full;
+    std::vector<std::string> tee;
   };
-  void set_channel_flow(std::vector<ChannelFlow> flows);
+  std::vector<std::string> set_channel_flow(std::vector<ChannelFlow> flows);
 
   // Feed one input event to the runtime — the host calls this each frame for every event from its
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the
@@ -316,9 +324,10 @@ public:
   // takes no input (set_arena_scopes) until the window has the focus again. Host thread, outside
   // a pump.
   void post_focus_lost();
-  // It has the focus again: arenas take input. A key down that is not the UI's says so too, for a
-  // host that reports only the loss; a gamepad does not, whatever window has the focus. A window
-  // has it until post_focus_lost(). Host thread, outside a pump.
+  // It has the focus again: arenas take input, and a gamepad's button counts as the user's
+  // (post_pad_press). A key down that is not the UI's says so too, for a host that reports only the
+  // loss; a gamepad does not, whatever window has the focus. A window has it until
+  // post_focus_lost(). Host thread, outside a pump.
   void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/

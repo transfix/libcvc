@@ -40,7 +40,7 @@ program        ::= bom? atmosphere* (datum atmosphere*)*
 single_datum   ::= bom? atmosphere* (datum atmosphere*)?
 
 /* Data */
-datum          ::= primary index* | tilde
+datum          ::= primary (index | step)* | tilde | prefix_step
 primary        ::= list | group | quoted | state_ref | text_literal | bytes_literal | atom
 list           ::= '(' atmosphere* (datum atmosphere*)* ')'
 quoted         ::= "'" atmosphere* (primary | tilde)
@@ -48,6 +48,8 @@ state_ref      ::= '@' (text_literal | list | quoted | state_ref | path)  /* no 
 path           ::= token | (token '.')? group ('.' (group | token))*  /* no atmosphere; see below */
 tilde          ::= '~' datum                     /* no atmosphere: `~ x` is the symbol ~, then x */
 index          ::= '[' part (',' part)* ']'      /* no atmosphere before the `[` */
+step           ::= '++' | '--'      /* x++: no atmosphere before it, no constituent after it */
+prefix_step    ::= ('++' | '--') datum           /* ++x: see "Increment and decrement" */
 group          ::= '{' part '}'
 part           ::= atmosphere* datum (atmosphere* datum)* atmosphere*
                    /* its items read as a clew line's: one, a call, or infix (see "Infix") */
@@ -241,7 +243,7 @@ then `state_exec.defaults.data.step_nodes`, then the scheduler's built-in defaul
 A node is an element visited: a list element or a dict entry walked, or an element freed. With
 `step_nodes` = N:
 
-- **Native calls.** `=`, `!=`, `str`, `str-concat`, `print`, `json-parse`, `json-encode`,
+- **Native calls.** `=`, `!=`, `str`, `str-concat`, `str-fmt`, `print`, `json-parse`, `json-encode`,
   `state-data-get`, `state-json`, `state-from-json`, `state-set-tree` and `state-set` of a list
   or dict (printed into the node) hand their walk to
   the evaluator (`run_data_job`). It does one slice inside the call's step; if the walk isn't
@@ -389,7 +391,7 @@ classified, in this order:
    `0x1G`, `0b102`, `#xyz` or `0x`. A typo in a hex literal is reported, not read as a symbol.
    So is a `leading_zero` token such as `017` or `00`: C reads `017` as octal, so it is refused
    rather than read as 17.
-4. Every other token is a `symbol`. That includes `+`, `-`, `...`, `->`, `1+`, `#foo`, `inf`,
+4. Every other token is a `symbol`. That includes `+`, `-`, `..`, `...`, `->`, `1+`, `#foo`, `inf`,
    `nan`, and C's operators `<<`, `>>`, `&`, `|`, `^`, `~`, `==`, `&&` and `||`.
 
 **Symbols** may use any character except whitespace, `other_space`, the delimiters
@@ -499,6 +501,24 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 - With `parse_options::coverage` set, the list `@` makes starts at the `@`.
 - `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
   so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- @n 1)` it is `1`.
+- Where a form or a built-in wants a path, `@x` is that path and nothing is read, so the node
+  need not exist:
+  - the place of `<-`;
+  - `with-lock`'s `KEY`, or an element of a `(list ...)` `KEY`
+    ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1);
+  - an argument a built-in takes as a state path: the first argument of every `state-*` and
+    `msg-*` function (`state-root-path` and `state-unwatch` take none), `lock-query`'s prefix, a
+    job's inputs and its `-start` target, `data-save`'s path, and the data argument of the
+    `mol.*`, `point-classes.*`, `grid-contours.*` and `contours.info` functions that take a path.
+    `(state-get @cfg)` is `(state-get "cfg")`, and `(msg-send @jobs.inbox x)` sends to
+    `jobs.inbox`.
+
+  Written anywhere else, `@x` reads the node. Inside another expression,
+  `(state-get (or @cfg "ui.default"))` reads `cfg` and gets the node its value names. A segment, `(ref "t" @i)`, reads `i`. A function of the
+  program's gets the value, so after `(defun g (p) (state-get p))`, `(g @cfg)` reads `cfg` first.
+  A host marks its own natives' path arguments (`builtins::mark_path_args`,
+  [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). Until 2026-12-27 a built-in got
+  the node's value here too; no script in the repository passed `@x` to one.
 - A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
   script fails when it runs instead of reading another path.
 - Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
@@ -564,6 +584,48 @@ parser, so they work in clew too, inside parentheses or not.
   special forms `and` and `or`. In parentheses they are prefix calls, as any call is:
   `(<< x 4)`, `(&& a b)`. Outside them, on a clew line or in a part, they are infix.
 
+## Increment and decrement
+
+Joe chose these on 2026-12-25, with C's values: `++x` adds 1 to `x` and gives the new value,
+`x++` adds 1 and gives the old one, and `--x` and `x--` subtract. The reader takes them in both
+dialects, inside parentheses or not, as it takes `[ ]` and `@`.
+
+| Text | Reads as | Gives |
+|---|---|---|
+| `++x`, `--x` | `(++ x)`, `(-- x)` | the new value |
+| `x++`, `x--` | `(post++ x)`, `(post-- x)` | the old value |
+| `row[i]++`, `++row[i]` | `(post++ (at row i))`, `(++ (at row i))` | |
+| `@hits++`, `++@hits` | `(post++ (ref "hits"))`, `(++ (ref "hits"))` | |
+| `@t.{i}.n--` | `(post-- (ref "t" i "n"))` | |
+| `(nth xs 0)++` | `(post++ (nth xs 0))` | |
+
+- **Joined.** A `++` or `--` at a datum's start is a prefix when it touches a name's first
+  character (a letter, `_`, `*` or a non-ASCII byte), an `@` or a `(`. Before anything else
+  (`+++`, `--5`, a space) it stays part of a token, as before. After a datum it is a postfix when
+  no token character follows it: a name with `++` at its end (`x++`) reads as the name and then
+  the `++`, a path's last text (`@a.b++`) as the path and then the `++`, and a `]`, `)`, `"` or a
+  path's `}` takes one too. The text before a postfix must not end in `+`, `-` or `.`, so
+  `x+++` and `a.++` stay tokens.
+- **Binding.** A postfix binds tighter than a prefix, and an index tighter than both, as in C:
+  `++row[i]` steps the element, `~x++` is `(~ (post++ x))`, and on a clew line `- x++` is
+  `(- (post++ x))`. A `'` or `@` takes the datum after it first, so `'x++` is `(post++ 'x)`, as
+  `'x[0]` is `(at 'x 0)`.
+- **What steps.** The place is one `<-` writes: a name, an `@path`, `x[i ...]`, `(nth xs i)` or
+  `(get-attr d k)`. A name must be bound already, and changes where it is bound, so a function's
+  `n++` changes a global `n`. A state node is one atomic update: `(state-incr path 1)` for `++x`,
+  `(state-fetch-incr path 1)` for `x++`; a node never written counts as 0, and an int node stays
+  an int. An element is `(incr-at x i ... 1)` or `(fetch-incr-at x i ... 1)`. An int stays an int
+  (past the int range is an `ArithmeticError`), a float steps by 1.0, and anything else is a
+  `TypeError`.
+- **Order.** Arguments run left to right, so `i++ + i++` is defined: with `i` at 1 it is 3, and
+  `i` ends at 3.
+- **Names.** `++`, `--`, `post++` and `post--` alone are the forms' names, so `(++ x)` and
+  `(post-- x)` read as before. A variable called `post` steps as `(post++ post)`. A symbol that
+  would read as a step, such as `x++`, has no text that reads back as it, and a path whose text
+  ends in `++` is written `@"c++"`.
+- **Printing.** The printer writes a step joined to its place where that reads back as the
+  step, and in parentheses elsewhere: `(++ 'x[0])`, `(post++ post)`.
+
 ## Infix
 
 Joe asked for this on 2026-12-20: C's operators infix, with Rust's precedence, and the prefix call
@@ -580,11 +642,14 @@ and braces, and never inside parentheses. `infix.h` reads it for the clew reader
 | `&` | |
 | `^` | |
 | `\|` | |
+| `..` | `(.. a b c)`: a chain is one call |
 | `<` `<=` `>` `>=` `==` `!=` | comparisons don't chain |
 | `&&` | the special form `and` |
 | `\|\|` | the special form `or` |
 
-Every binary operator is left-associative: `a - b - c` is `(- (- a b) c)`. `&`, `^` and `|` bind
+Every binary operator is left-associative: `a - b - c` is `(- (- a b) c)`. `..` (Joe, 2026-12-25)
+makes one call of a chain instead, `a .. b .. c` being `(.. a b c)`, since joining is associative;
+a `{ }` group keeps its own call. `&`, `^` and `|` bind
 tighter than the comparisons, as in Rust and Python and unlike C, so `n & 1 == 1` is
 `(== (& n 1) 1)`. An operator call is the same call its prefix form makes, so `a == b` is
 `(== a b)`, which is `=`, and `a && b` is `(&& a b)`, which stops early as `and` does.

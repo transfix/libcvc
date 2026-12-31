@@ -20,6 +20,8 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/scheduler_base.h>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace cvc::ariadne {
@@ -62,7 +64,8 @@ std::shared_ptr<ProgramContext> ProgramHost::make_context(
     cvc::state_exec::async_host &host, std::optional<double> lock_default_timeout,
     std::shared_ptr<const NotifyScope> notify,
     std::shared_ptr<cvc::state_exec::frame_account> account,
-    std::shared_ptr<const std::set<std::string>> held, cvc::state_exec::exec_group *group) {
+    std::shared_ptr<const std::set<std::string>> held, cvc::state_exec::exec_group *group,
+    bool no_programs, std::shared_ptr<const ProcGrant> proc_grant) {
   namespace se = cvc::state_exec;
   auto pc = std::make_shared<ProgramContext>();
   pc->proc = se::make_process();
@@ -80,6 +83,8 @@ std::shared_ptr<ProgramContext> ProgramHost::make_context(
   pc->notify = std::move(notify);
   pc->account = std::move(account); // under a mounts: entry: its frame budget
   pc->held = std::move(held);       // ... and what its mount holds (ARIADNE_SHELL.md 4.5)
+  pc->no_programs = no_programs;    // ... and whether it may run programs (ARIADNE_STDIO.md 5.10)
+  pc->proc_grant = std::move(proc_grant); // ... and which, in a mount
   finish(*pc, group);
   return pc;
 }
@@ -242,9 +247,13 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
             }
             return fn(args);
           });
-  // ... and at most kSandboxMaxProcesses of them live at once, a restored one too.
-  for (const char *verb : {"spawn", "fork", "restore"})
-    if (se::native_fn fn = core_fn(verb))
+  // ... and at most kSandboxMaxProcesses of them live at once, a restored one too (and spawn-opts',
+  // IO-2: its "stdio" channels are checked as the sandbox's msg verbs check them).
+  for (const std::string_view name : se::spawn_verbs()) {
+    if (se::is_isolated_spawn_verb(name))
+      continue; // refused below
+    const std::string verb(name);
+    if (se::native_fn fn = core_fn(verb.c_str()))
       se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
         if (c->sched) {
           std::size_t live = 0;
@@ -252,20 +261,27 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
             live += mine(p) && !se::is_finished(p.status) ? 1 : 0;
           if (live >= kSandboxMaxProcesses)
             throw se::dsl_error("PermissionError",
-                                std::string(verb) + ": a sandboxed document (" + principal +
+                                verb + ": a sandboxed document (" + principal +
                                     ") may run at most " + std::to_string(kSandboxMaxProcesses) +
                                     " processes at once (ARIADNE_SHELL.md 4.12)");
         }
         return fn(args);
       });
+  }
   // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
   // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
   // core name of that name never reaches a sandboxed program.
-  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
-    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
-                                               principal + "; ARIADNE_SHELL.md 4.12)");
-  });
-  denied.insert("spawn-isolated");
+  // spawn-isolated-opts (IO-2) alike.
+  for (const std::string_view name : se::spawn_verbs()) {
+    if (!se::is_isolated_spawn_verb(name))
+      continue;
+    const std::string verb(name);
+    se::builtins::register_fn(env, verb, [principal, verb](se::call_args) -> se::value_t {
+      throw se::dsl_error("PermissionError", verb + ": not allowed in a sandbox (" + principal +
+                                                 "; ARIADNE_SHELL.md 4.12)");
+    });
+    denied.insert(verb);
+  }
   // Its channels: its own tick and its own calls' replies of the owner's '#' ones, and no
   // '/'-global (state_exec channel_policy::sandbox).
   auto policy = channels_ ? std::make_shared<se::channel_policy>(*channels_)
@@ -284,7 +300,8 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
 cvc::state_exec::spawn_setup
 ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                          std::shared_ptr<const NotifyScope> notify,
-                         std::shared_ptr<const std::set<std::string>> held,
+                         std::shared_ptr<const std::set<std::string>> held, bool no_programs,
+                         std::shared_ptr<const ProcGrant> proc_grant,
                          cvc::state_exec::exec_group *group, std::vector<int> *record) {
   namespace se = cvc::state_exec;
   // Everything from the parent's context (td 4.15), nothing by path: no tree walk, so it is safe on
@@ -311,6 +328,8 @@ ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   pc->scope = parent.root_path;
   pc->notify = std::move(notify); // its parent's: the mounts' names are the host thread's
   pc->held = std::move(held);     // ... and its grants, for the same reason
+  pc->no_programs = no_programs;  // ... and whether it may run programs
+  pc->proc_grant = std::move(proc_grant);
   finish(*pc, group);
   // Recorded where it runs, so its host reaps it once it finishes: its process keeps `pc` alive. A
   // child it forks shares `pc`, which the fork's process keeps alive too (process::keep_alive).

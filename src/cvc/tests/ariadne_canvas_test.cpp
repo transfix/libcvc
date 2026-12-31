@@ -68,6 +68,7 @@ struct CanvasBackend : Backend {
   bool use_default = false;
   std::string press_line;
   std::string open_menu, pick_item; // a context menu opened this frame, and the item it picks
+  float bold_em = 0.6f;             // a bold character's width: another font's may differ alone
 
   Capabilities capabilities() const override { return {}; }
   bool begin_main_menu_bar() override { return true; }
@@ -111,6 +112,13 @@ struct CanvasBackend : Backend {
   IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
   StringEdit input_text(const char *, const char *, const std::string &, bool) override {
     return {};
+  }
+  std::array<float, 2> measure_styled_text(const std::string &t, float size_px,
+                                           unsigned style) const override {
+    std::array<float, 2> m = measure_text(t, size_px);
+    if (style & text_style::bold)
+      m[0] = bold_em * size_px * static_cast<float>(t.size());
+    return m;
   }
   void set_tooltip(const char *t) override { tips.emplace_back(t ? t : ""); }
   CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
@@ -221,6 +229,26 @@ CanvasEvent click(float x, float y) {
 }
 
 // ── 1. reading the list ─────────────────────────────────────────────────────────────────────────
+
+// The backend's font can change under a kept canvas (a `font:` around it, a theme): the texts are
+// laid out again, from the shapes as read, even where only one style of it measures another width.
+TEST(AriadneCanvas, ANewFontLaysTheTextsOutAgain) {
+  Doc d(plan());
+  put(d.app, "doc.plan.shapes.t.kind", "text");
+  put(d.app, "doc.plan.shapes.t.x", "10");
+  put(d.app, "doc.plan.shapes.t.y", "10");
+  put(d.app, "doc.plan.shapes.t.runs.0.text", "bold");
+  put(d.app, "doc.plan.shapes.t.runs.0.style", "bold");
+  put(d.app, "doc.plan.shapes.t.runs.1.text", " and plain");
+  const Seen first = d.frame();
+  EXPECT_EQ(first.prims, 1u);
+  EXPECT_EQ(d.frame().revision, first.revision);
+  d.be.bold_em = 0.7f;
+  const Seen other = d.frame();
+  EXPECT_NE(other.revision, first.revision) << "the plain run starts where the wider bold ends";
+  EXPECT_EQ(other.shapes_read, first.shapes_read) << "nothing read again";
+  EXPECT_EQ(d.frame().revision, other.revision);
+}
 
 // The list is read once; a frame with no write reads nothing; a write to one shape reads that shape
 // alone; adding or deleting a shape reads the names again and only the new shape.
@@ -1527,6 +1555,59 @@ TEST(AriadneCanvasTerminal, ACanvasTakingAnothersPlaceDrawsItsOwn) {
   EXPECT_NE(ansi.find("38;2;0;0;255"), std::string::npos);
 }
 
+// A colour is its palette's nearest from when it is made: a picture kept from a plain draw on a
+// terminal of 16 colours is made again for a full-colour one, its text's colour with it, and then
+// kept while the palette stays.
+TEST(AriadneCanvasTerminal, ItIsMadeAgainForAnotherPalette) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options opts;
+  opts.image_color = FtxuiBackend::Options::ImageColor::Kitty;
+  opts.palette = FtxuiBackend::Options::Palette::Colors16;
+  Tty t(board(80, 64), opts);
+  shape(t.app, "plan", "t",
+        {{"kind", "text"}, {"x", "0"}, {"y", "0"}, {"text", "hi"}, {"fill", "#ff8040"}});
+  t.draw();
+  t.draw();
+  EXPECT_EQ(t.be.canvas_rasters(), 1u);
+  const std::string ansi = t.draw(/*ansi=*/true);
+  EXPECT_NE(ansi.find("38;2;255;128;64"), std::string::npos) << ansi;
+  t.draw(true);
+  EXPECT_EQ(t.be.canvas_rasters(), 2u);
+}
+
+// The host's popup hands back an entry in a walk of its own, which draws nothing: the picture stays
+// the one drawn, whatever the palette of the process is beside the one it was drawn in.
+TEST(AriadneCanvasTerminal, AHostedMenusEntryLeavesThePicture) {
+  REQUIRE_FTXUI();
+  using Palette = FtxuiBackend::Options::Palette;
+  for (const Palette palette : {Palette::Colors16, Palette::Colors256, Palette::Rgb24}) {
+    SCOPED_TRACE(static_cast<int>(palette));
+    FtxuiBackend::Options o = colour();
+    o.palette = palette;
+    o.hosted = true;
+    o.host_draws_context_menu = true;
+    Widget card = group({checkbox("Pinned", "pinned"), board(80, 32)});
+    card.id = "card";
+    card = with_context_menu(card, {menu_action("Mark", R"((state-set "c" "1"))")});
+    Widget w = window("W", {card});
+    w.id = "w";
+    Tty t(std::move(w), o);
+    box(t.app, "plan", "a", 0, 0, 80, 32, "#ff8040");
+    t.draw();
+    ASSERT_TRUE(t.be.feed_window(t.rt, "w", TermEvent::key_event("Tab")));
+    ASSERT_TRUE(t.be.feed_window(t.rt, "w", TermEvent::key_event("F10", true)));
+    t.draw();
+    const FtxuiBackend::HostedContextMenu m = t.be.hosted_context_menu();
+    ASSERT_TRUE(m.open);
+    ASSERT_FALSE(m.items.empty());
+    EXPECT_EQ(t.be.canvas_rasters(), 1u);
+    t.be.pick_context_entry(t.rt, m.items.back().id);
+    EXPECT_EQ(t.be.canvas_rasters(), 1u) << "its walk";
+    t.draw();
+    EXPECT_EQ(t.be.canvas_rasters(), 1u) << "the frame after it";
+  }
+}
+
 // In a tvision window: its cells, and a press there picks the shape.
 TEST(AriadneCanvasTerminal, ATvisionWindowDrawsItAndItsPress) {
   REQUIRE_FTXUI();
@@ -1911,4 +1992,405 @@ TEST(AriadneCanvasTerminal, TwoAppsOnTheirOwnThreads) {
     EXPECT_EQ(got_a, "one/1") << "order " << order;
     EXPECT_EQ(got_b, "two/1") << "order " << order;
   }
+}
+
+// ---- chart: and plot: as pictures (CV8a) -------------------------------------------------------
+
+namespace {
+
+// A chart "Loss" of two series on step 0..4000 (train, held-out), bound to doc.learn.
+Widget loss_chart() {
+  Widget c = chart("Loss", "learn");
+  c.x_label = "step";
+  return c;
+}
+void seed_loss(cvc::app &app, const std::string &held_out_x = "0,2000,4000") {
+  put(app, "doc.learn.s.0.label", "train");
+  put(app, "doc.learn.s.0.x", "0,1000,2000,3000,4000");
+  put(app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.08");
+  put(app, "doc.learn.s.1.label", "held-out");
+  put(app, "doc.learn.s.1.x", held_out_x);
+  put(app, "doc.learn.s.1.y", "2.1,1,0.15");
+}
+
+} // namespace
+
+// chart: in a terminal with colour is a picture: its label, then its legend on top (its names as
+// cells), then the plot (grid and curves as half-blocks) with its tick labels and x label as
+// cells. No sparkline: that is the text form, for a terminal without colour (AriadneFtxui's).
+TEST(AriadneCanvasTerminal, AChartIsAPicture) {
+  REQUIRE_FTXUI();
+  Tty t(loss_chart());
+  t.width = 72;
+  t.height = 16;
+  seed_loss(t.app);
+  const std::string s = t.draw();
+  const std::vector<std::string> lines = lines_of(s);
+  ASSERT_GE(lines.size(), 4u) << s;
+  EXPECT_EQ(lines[0], "Loss") << s;
+  EXPECT_NE(lines[1].find("train"), std::string::npos) << "the legend on top: " << s;
+  EXPECT_NE(lines[1].find("held-out"), std::string::npos) << s;
+  EXPECT_NE(s.find("step"), std::string::npos) << "the x label: " << s;
+  EXPECT_NE(s.find("2000"), std::string::npos) << "an x tick: " << s;
+  EXPECT_NE(s.find(kHalf), std::string::npos) << "the grid and curves: " << s;
+  EXPECT_EQ(s.find("[#"), std::string::npos) << "no sparkline: " << s;
+  EXPECT_EQ(s.find("(0.08..2)"), std::string::npos) << s;
+
+  FtxuiBackend::Options mono;
+  mono.image_color = ImageColor::Mono;
+  Tty m(loss_chart(), mono);
+  m.width = 72;
+  m.height = 16;
+  seed_loss(m.app);
+  EXPECT_NE(m.draw().find("(0.08..2)"), std::string::npos) << "Mono: the text chart";
+  EXPECT_EQ(m.be.canvas_rasters(), 0u);
+}
+
+namespace {
+
+const std::string kRule = "\xE2\x94\x82", kDashedRule = "\xE2\x95\x8E";   // │ ╎
+const std::string kDottedRule = "\xE2\x94\x8A", kHandle = "\xE2\x96\xBC"; // ┊ ▼
+
+// loss_chart with a cursor and markers, one on the best's own step and before it in the list, in a
+// hosted window "w".
+Widget ruled_chart() {
+  Widget c = loss_chart();
+  c.cursor = "play";
+  Widget w = window("W", {c});
+  w.id = "w";
+  return w;
+}
+void seed_rules(cvc::app &app, const std::string &at) {
+  seed_loss(app);
+  put(app, "doc.play", at);
+  const char *const x[] = {"3000", "3000", "800", "3500"};
+  const char *const kind[] = {"elbow", "best", "elbow", "plateau"};
+  for (int i = 0; i < 4; ++i) {
+    put(app, "doc.learn.m." + std::to_string(i) + ".x", x[i]);
+    put(app, "doc.learn.m." + std::to_string(i) + ".kind", kind[i]);
+  }
+}
+
+// Where `ch` first is on a window's rows from row `from` down.
+bool glyph_at(const TermRows &rows, const std::string &ch, std::size_t from, std::size_t &x,
+              std::size_t &y) {
+  for (y = from; y < rows.size(); ++y)
+    for (x = 0; x < rows[y].size(); ++x)
+      if (rows[y][x].ch == ch)
+        return true;
+  return false;
+}
+
+// How many times `glyph` is drawn in a colour or on one, on an ANSI screen.
+int painted(const std::string &ansi, const std::string &glyph) {
+  int n = 0;
+  bool fg = false, bg = false;
+  for (std::size_t i = 0; i < ansi.size();) {
+    if (ansi.compare(i, 2, "\x1b[") == 0) {
+      const std::size_t end = ansi.find_first_not_of("0123456789;?", i + 2);
+      if (end == std::string::npos)
+        break;
+      std::vector<int> codes(1, 0);
+      for (std::size_t k = i + 2; k < end; ++k)
+        if (ansi[k] == ';')
+          codes.push_back(0);
+        else if (ansi[k] != '?')
+          codes.back() = codes.back() * 10 + (ansi[k] - '0');
+      for (std::size_t k = 0; ansi[end] == 'm' && k < codes.size(); ++k) {
+        const int c = codes[k];
+        if (c == 0 || c == 39)
+          fg = false;
+        if (c == 0 || c == 49)
+          bg = false;
+        if (c == 38 || (c >= 30 && c < 38) || (c >= 90 && c < 98))
+          fg = true;
+        if (c == 48 || (c >= 40 && c < 48) || (c >= 100 && c < 108))
+          bg = true;
+        if ((c == 38 || c == 48) && k + 1 < codes.size())
+          k += codes[k + 1] == 2 ? 4 : 2;
+      }
+      i = end + 1;
+    } else if (ansi.compare(i, glyph.size(), glyph) == 0) {
+      n += fg || bg;
+      i += glyph.size();
+    } else {
+      ++i;
+    }
+  }
+  return n;
+}
+// The rows of the hosted window `id`, drawn at the size it is walked for.
+TermRows window_rows(Tty &t, const std::string &id, int w = 72, int h = 16) {
+  t.draw();
+  t.be.render_window(id, w, h); // the box's size, for the walk after it
+  t.draw();
+  return t.be.render_window(id, w, h);
+}
+std::string text_of(const TermRows &rows) {
+  std::string out;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    out += row_text(rows, y) + "\n";
+  return out;
+}
+
+} // namespace
+
+// A chart's cursor and markers in a terminal are in its own text colour, which shows on a light
+// one too, as its text chart's are: no white of ours, whatever the palette. The cursor has its
+// handle; a marker less than the best is dimmed, and under the best in its column.
+TEST(AriadneCanvasTerminal, AChartsRulesAreInTheTerminalsColour) {
+  REQUIRE_FTXUI();
+  // Without colour: the text chart's lines, in no colour.
+  FtxuiBackend::Options mono;
+  mono.image_color = ImageColor::Mono;
+  mono.hosted = true;
+  Tty m(ruled_chart(), mono);
+  seed_rules(m.app, "2500");
+  m.draw();
+  const TermRows plain = m.be.render_window("w", 72, 16);
+  const std::string text = text_of(plain);
+  for (const std::vector<TermCell> &row : plain)
+    for (const TermCell &c : row)
+      EXPECT_EQ(c.fg + "|" + c.bg, "|") << c.ch;
+  EXPECT_NE(text.find("best: x=3000"), std::string::npos) << text;
+  EXPECT_NE(text.find("cursor: x=2500"), std::string::npos) << text;
+
+  using Palette = FtxuiBackend::Options::Palette;
+  for (const Palette palette : {Palette::Rgb24, Palette::Colors256, Palette::Colors16}) {
+    SCOPED_TRACE(static_cast<int>(palette));
+    FtxuiBackend::Options o = colour();
+    o.palette = palette;
+    o.hosted = true;
+    Tty t(ruled_chart(), o);
+    if (!t.be.unicode_glyphs())
+      GTEST_SKIP() << "a TERM of ASCII";
+    seed_rules(t.app, "2500");
+    const TermRows rows = window_rows(t, "w");
+    const std::string screen = text_of(rows);
+    std::size_t cx = 0, cy = 0;
+    ASSERT_TRUE(glyph_at(rows, kHandle, 0, cx, cy)) << screen;
+    EXPECT_EQ(rows[cy][cx].fg + "|" + rows[cy][cx].bg, "|") << "the handle";
+    // The rules under the labels, by their glyphs: the best marker's right of the cursor's.
+    const std::size_t top = cy + 2;
+    ASSERT_LT(top + 4, rows.size()) << screen;
+    std::size_t bx = 0, ex = 0, px = 0, y = 0;
+    for (std::size_t x = cx + 1; x < rows[top].size() && !bx; ++x)
+      bx = rows[top][x].ch == kRule ? x : 0;
+    ASSERT_GT(bx, cx) << screen;
+    ASSERT_TRUE(glyph_at(rows, kDashedRule, top, ex, y)) << screen;
+    ASSERT_TRUE(glyph_at(rows, kDottedRule, top, px, y)) << screen;
+    EXPECT_LT(ex, cx);
+    EXPECT_GT(px, bx);
+    const std::pair<std::size_t, std::string> rules[] = {
+        {cx, kRule}, {bx, kRule}, {ex, kDashedRule}, {px, kDottedRule}};
+    for (const auto &[x, glyph] : rules)
+      for (std::size_t r = top; r < top + 4; ++r) {
+        const TermCell &c = rows[r][x];
+        EXPECT_EQ(c.ch, glyph) << "column " << x << " row " << r << "\n" << screen;
+        EXPECT_EQ(c.fg + "|" + c.bg, "|") << "column " << x << " row " << r;
+        EXPECT_EQ(c.dim, x == ex || x == px) << "column " << x << " row " << r;
+      }
+    for (const std::vector<TermCell> &row : rows)
+      for (const TermCell &c : row)
+        EXPECT_EQ((c.fg + c.bg).find("254;254;254"), std::string::npos) << c.ch;
+
+    // The cursor on the markers' step: it, not they.
+    put(t.app, "doc.play", "3000");
+    const TermRows on = window_rows(t, "w");
+    std::size_t hx = 0, hy = 0;
+    ASSERT_TRUE(glyph_at(on, kHandle, 0, hx, hy)) << text_of(on);
+    EXPECT_EQ(hx, bx) << text_of(on);
+  }
+}
+
+// The same where the picture is pixels: a rule's cells are text, no part of the picture.
+TEST(AriadneCanvasTerminal, AChartsRulesAreTextOverAPixelPicture) {
+  REQUIRE_FTXUI();
+  for (const ImageColor mode : {ImageColor::Kitty, ImageColor::Sixel, ImageColor::Iterm}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    FtxuiBackend::Options o = colour();
+    o.image_color = mode;
+    Widget c = loss_chart();
+    c.cursor = "play";
+    Tty t(std::move(c), o);
+    if (!t.be.unicode_glyphs())
+      GTEST_SKIP() << "a TERM of ASCII";
+    t.width = 72;
+    t.height = 16;
+    t.be.set_terminal_graphics(mode == ImageColor::Kitty ? kitty() : sixel());
+    seed_rules(t.app, "2500");
+    t.draw();
+    const std::string s = t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(cell_of(s, kHandle, x, y)) << s;
+    EXPECT_GE(count(s, kRule), 10) << "the cursor's and the best marker's\n" << s;
+    const std::string ansi = t.draw(true);
+    EXPECT_EQ(ansi.find("254;254;254"), std::string::npos);
+    EXPECT_GE(count(ansi, kRule), 10);
+    EXPECT_EQ(painted(ansi, kRule) + painted(ansi, kHandle), 0) << "no cell of the picture's";
+    EXPECT_GT(painted(ansi, mode == ImageColor::Kitty ? kPlaceholder : kHalf), 0);
+  }
+}
+
+// The pointer's crosshair is in the terminal's colour too, dimmed, and under the cursor. What the
+// pointer marks shows through both, in its series' colour: the points and the readout's swatches.
+TEST(AriadneCanvasTerminal, AChartsCrosshairLeavesWhatItMarks) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o = colour();
+  o.hosted = true;
+  Tty t(ruled_chart(), o);
+  if (!t.be.unicode_glyphs())
+    GTEST_SKIP() << "a TERM of ASCII";
+  seed_rules(t.app, "2000"); // both series have a point there
+  TermRows rows = window_rows(t, "w");
+  std::size_t cx = 0, cy = 0;
+  ASSERT_TRUE(glyph_at(rows, kHandle, 0, cx, cy)) << text_of(rows);
+  const auto hover = [&](std::size_t x, int row) {
+    t.be.feed_window(
+        t.rt, "w",
+        TermEvent::mouse_event(Mouse::Move, static_cast<int>(x), static_cast<int>(cy) + row));
+    rows = window_rows(t, "w");
+  };
+  // How many of column x's plot rows are a rule, dimmed or not, and how many the picture's.
+  const auto column = [&](std::size_t x) {
+    int faint = 0, full = 0, coloured = 0;
+    for (std::size_t y = cy; y < cy + 8 && y < rows.size(); ++y) {
+      const TermCell &c = rows[y][x];
+      const bool rule = (c.ch == kRule || c.ch == kHandle) && (c.fg + c.bg).empty();
+      faint += rule && c.dim;
+      full += rule && !c.dim;
+      coloured += !rule && c.fg.rfind("38;2;", 0) == 0;
+    }
+    return std::array<int, 3>{faint, full, coloured};
+  };
+  hover(cx - 6, 3); // beside the cursor
+  EXPECT_GE(column(cx - 6)[0], 6) << text_of(rows);
+  EXPECT_EQ(column(cx - 6)[1], 0) << text_of(rows);
+  hover(cx, 3); // on it
+  EXPECT_EQ(column(cx)[0], 0) << "the cursor, not the crosshair\n" << text_of(rows);
+  EXPECT_GE(column(cx)[1], 3) << text_of(rows);
+  // held-out's point is on row 4, train's on the edge of rows 6 and 7.
+  EXPECT_EQ(column(cx)[2], 3) << text_of(rows);
+  for (const std::size_t y : {cy + 4, cy + 6, cy + 7})
+    EXPECT_EQ(rows[y][cx].fg.rfind("38;2;", 0), 0u) << "row " << y << "\n" << text_of(rows);
+  EXPECT_EQ(rows[cy][cx].ch, kHandle) << text_of(rows);
+  // Its readout's swatches lie over the cursor, and leave the cell beside them to it. The readout
+  // is a row up, so train's line is on row 5, which no point takes from the cursor.
+  const auto train_row = [&] {
+    for (std::size_t y = 0; y < rows.size(); ++y)
+      if (row_text(rows, y).find("train: ") != std::string::npos)
+        return y;
+    return std::size_t{0};
+  };
+  hover(cx - 3, 2);
+  ASSERT_EQ(train_row(), cy + 5) << text_of(rows);
+  EXPECT_NE(rows[cy + 5][cx].ch, kRule) << text_of(rows);
+  EXPECT_FALSE(rows[cy + 5][cx].fg.empty()) << text_of(rows);
+  hover(cx - 5, 2);
+  ASSERT_EQ(train_row(), cy + 5) << text_of(rows);
+  EXPECT_EQ(rows[cy + 5][cx].ch, kRule) << text_of(rows);
+
+  // The cursor in two markers' labels: its handle on the row under them.
+  put(t.app, "doc.play", "3120");
+  t.be.feed_window(t.rt, "w", TermEvent::mouse_event(Mouse::Move, 0, 0));
+  rows = window_rows(t, "w");
+  std::size_t hx = 0, hy = 0;
+  ASSERT_TRUE(glyph_at(rows, kHandle, 0, hx, hy)) << text_of(rows);
+  EXPECT_EQ(hy, cy + 2) << text_of(rows);
+  EXPECT_NE(row_text(rows, cy).find("elbow"), std::string::npos) << text_of(rows);
+  EXPECT_NE(row_text(rows, cy + 1).find("best"), std::string::npos) << text_of(rows);
+
+  // A plot's crosshair the same.
+  Widget w = window("P", {plot("Trace", "trace")});
+  w.id = "p";
+  Tty p(std::move(w), o);
+  put(p.app, "doc.trace", "1,2,3,4,5,6,7,8,9");
+  window_rows(p, "p", 60, 8);
+  p.be.feed_window(p.rt, "p", TermEvent::mouse_event(Mouse::Move, 12, 2));
+  rows = window_rows(p, "p", 60, 8);
+  std::size_t x = 0, y = 0;
+  ASSERT_TRUE(glyph_at(rows, kRule, 0, x, y)) << text_of(rows);
+  int points = 0;
+  for (const std::vector<TermCell> &row : rows) {
+    if (x < row.size() && row[x].ch == kRule) {
+      EXPECT_TRUE(row[x].dim);
+      EXPECT_EQ(row[x].fg + "|" + row[x].bg, "|");
+    }
+    points += x < row.size() && row[x].fg.rfind("38;2;", 0) == 0;
+    for (const TermCell &c : row)
+      EXPECT_EQ((c.fg + c.bg).find("254;254;254"), std::string::npos) << c.ch;
+  }
+  EXPECT_GE(points, 1) << "the value nearest it\n" << text_of(rows);
+}
+
+// A press on a legend name hides its series; with pick:, a press in the plot picks the nearest x
+// of the series shown. held-out reaches x 5000 and train 4000: a press at the plot's right edge
+// picks 5000 while held-out shows, and 4000 once it is hidden (the axis then ends at 4000).
+TEST(AriadneCanvasTerminal, AChartsLegendAndPickTakeAPress) {
+  REQUIRE_FTXUI();
+  Widget c = loss_chart();
+  c.pick = "seek";
+  Tty t(std::move(c));
+  t.width = 72;
+  t.height = 16;
+  seed_loss(t.app, "0,2500,5000");
+  std::string s = t.draw();
+  // The plot's right edge: the last column of the chart's rows, 14 px (two columns) in.
+  const std::vector<std::string> lines = lines_of(s);
+  int lx = 0, ly = 0;
+  ASSERT_TRUE(cell_of(s, "held-out", lx, ly)) << s;
+  const int mid = static_cast<int>(lines.size()) / 2 + 1;
+  int right = 0;
+  for (const std::string &l : lines) {
+    int cells = 0;
+    for (char ch : l)
+      cells += (static_cast<unsigned char>(ch) & 0xC0) != 0x80;
+    right = std::max(right, cells);
+  }
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "5000") << s;
+  t.click(lx + 1, ly); // held-out's name
+  s = t.draw();
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "4000") << "held-out hidden: train's last x\n" << s;
+  t.click(lx + 1, ly); // shown again
+  t.draw();
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "5000");
+}
+
+// plot: in a terminal with colour is a picture under its label, its overlay as cells at the top;
+// under the pointer, the value nearest it read out. Without colour, the text form.
+TEST(AriadneCanvasTerminal, APlotIsAPicture) {
+  REQUIRE_FTXUI();
+  const auto make = [] { return plot("Signal", "sig", -1.5, 1.5, "cap", 64.0); };
+  Tty t(make());
+  t.width = 48;
+  t.height = 12;
+  put(t.app, "doc.sig", "0,1,0,-1,0,1,0,-1");
+  put(t.app, "doc.cap", "sine"); // the overlay: a state path
+  std::string s = t.draw();
+  const std::vector<std::string> lines = lines_of(s);
+  ASSERT_GE(lines.size(), 3u) << s;
+  EXPECT_EQ(lines[0], "Signal") << s;
+  EXPECT_NE(s.find("sine"), std::string::npos) << "the overlay: " << s;
+  EXPECT_NE(s.find(kHalf), std::string::npos) << s;
+  EXPECT_EQ(s.find("(-1.5..1.5)"), std::string::npos) << "no text form: " << s;
+  // The pointer over the plot's middle: a readout "<i>: <value>".
+  int sx = 0, sy = 0;
+  ASSERT_TRUE(cell_of(s, "sine", sx, sy));
+  t.mouse(Mouse::Move, 4, sy + 2);
+  s = t.draw();
+  EXPECT_NE(s.find("1: 1"), std::string::npos) << "the readout: " << s;
+
+  FtxuiBackend::Options mono;
+  mono.image_color = ImageColor::Mono;
+  Tty m(make(), mono);
+  m.width = 48;
+  put(m.app, "doc.sig", "0,1,0,-1,0,1,0,-1");
+  put(m.app, "doc.cap", "sine");
+  EXPECT_NE(m.draw().find("sine [=*=_=*=_] -1 (-1.5..1.5)"), std::string::npos) << m.draw();
 }

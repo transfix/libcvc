@@ -18,7 +18,8 @@
 namespace cvc {
 namespace ariadne {
 
-struct arena_spec; // arena_spec.h
+struct arena_spec;
+struct MainWindowSpec; // main_window.h
 
 struct MountScene {
   Scene scene;                // its scene: (empty when it has none)
@@ -44,6 +45,11 @@ struct MountScene {
   // Its requires: lists gl.scene as optional: on a host that draws no scene it opens without its
   // scene, and the warning that entry gets already says so (no second one: AppRuntime).
   bool scene_optional = false;
+  // docs/roadmap/ARIADNE_CANVAS.md 5.2 its main_window: when it says `show: canvas`: what the main
+  // view shows while it is in front (in place of its scene), its handlers run in its scope and its
+  // bind: under its sub-prefix. Null otherwise: any other kind is the outermost document's, and
+  // the loader warns that it is ignored.
+  std::shared_ptr<const MainWindowSpec> main_window;
   bool has_scene() const { return scene.any() || !scenes.empty(); }
 };
 

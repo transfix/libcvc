@@ -53,6 +53,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -844,6 +845,30 @@ TEST(AriSandbox, EachDrawsItsPidsFromARangeOfItsOwn) {
   }
 }
 
+// SH17e-3: launchers of one shell program that fork at the same moment. A child in a cgroup of its
+// own waits until the shell has moved it there; one that waited while it held another's pipe open
+// kept that one waiting too, so neither said Hello. Each launcher's scope is open first, so the
+// starts that follow fork together.
+TEST(AriSandbox, LaunchersThatForkAtOnceAllStart) {
+  constexpr int kLaunchers = 4, kRounds = 4;
+  std::vector<std::unique_ptr<ca::SandboxLauncher>> launchers;
+  std::vector<std::shared_ptr<ca::SandboxProcess>> ps;
+  for (int i = 0; i < kLaunchers; ++i) {
+    launchers.push_back(std::make_unique<ca::SandboxLauncher>(test_options()));
+    ps.push_back(launchers.back()->start("first"));
+  }
+  for (const auto &p : ps)
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  for (int round = 0; round < kRounds; ++round) {
+    ps.clear();
+    for (const auto &l : launchers)
+      ps.push_back(l->start("together"));
+    for (const auto &p : ps)
+      ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0))
+          << "round " << round << ": " << p->reason();
+  }
+}
+
 TEST(AriSandbox, ItsOutputGoesToItsLogRateLimited) {
   ca::SandboxOptions o = test_options();
   o.extra_args = {"--test-print", "3"};
@@ -904,6 +929,9 @@ struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles; // label -> the tick it was drawn with
   std::set<std::string> titles;        // every window title drawn
+  // Each window told to open behind others (next_window_behind), by its id: which, each time.
+  std::map<std::string, std::vector<std::vector<std::string>>> behind;
+  std::vector<std::string> behind_next;
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
@@ -914,10 +942,14 @@ struct ShellBackend : ca::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *id, const ca::Size &, float, bool *) override {
     titles.insert(title);
+    if (!behind_next.empty())
+      behind[id].push_back(std::move(behind_next));
+    behind_next.clear();
     return false;
   }
+  void next_window_behind(const std::vector<std::string> &ids) override { behind_next = ids; }
   void end_window() override {}
   void push_id(const char *) override {}
   void pop_id() override {}
@@ -1407,6 +1439,143 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
+}
+
+// 4.2: the applications' windows stack in the order they were asked for, whichever process answers
+// first. The first one's process is held until the second is open: its window then opens behind the
+// second's, told so once. A window it opens later is told nothing, nor is an application asked for
+// after both, nor the first when it is opened again after Quit, which asks for it anew.
+TEST_F(OwnProcessShell, TheOneThatAnswersLastOpensBehindThoseAskedForAfterIt) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-hold", "first", (dir / "go").string()};
+  o.confine = false;
+  o.hello_timeout = 120.0;
+  start(true, o);
+  const std::string more = R"(  - window: Details
+    id: details
+    children:
+      - text: details
+)";
+  for (const char *as : {"first", "second", "third"}) {
+    write_doc(dir, std::string("apps/") + as + ".ari", boxed_doc(as) + more);
+    cvc::state::instance(app)(std::string("ui.shell.includes.") + as + ".tree.details.open")
+        .value("0");
+  }
+  EXPECT_EQ(open("first", dir / "apps/first.ari"), "starting");
+  open("second", dir / "apps/second.ari");
+  ASSERT_TRUE(pump_until([&] { return status("second") == "open"; })) << error("second");
+  pump_for(50ms);
+  EXPECT_EQ(status("first"), "starting") << "held";
+  EXPECT_TRUE(be.behind.empty()) << "nothing asked for after the second is open";
+
+  std::ofstream(dir / "go").put('1');
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open"; })) << error("first");
+  pump_for(50ms);
+  const std::string first = "main@ui.shell.includes.first",
+                    second = "main@ui.shell.includes.second";
+  ASSERT_EQ(be.behind.size(), 1u);
+  ASSERT_EQ(be.behind.count(first), 1u);
+  ASSERT_EQ(be.behind[first].size(), 1u) << "once, as it opens";
+  for (const std::string &id : be.behind[first][0])
+    EXPECT_EQ(id, second);
+  EXPECT_FALSE(be.behind[first][0].empty());
+
+  be.behind.clear();
+  cvc::state::instance(app)("ui.shell.includes.first.tree.details.open").value("1");
+  pump_for(50ms);
+  open("third", dir / "apps/third.ari");
+  ASSERT_TRUE(pump_until([&] { return status("third") == "open"; })) << error("third");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty());
+
+  const auto quit = process("first");
+  click_menu("Quit first");
+  ASSERT_TRUE(quit->wait(ca::SandboxState::stopped, 30.0));
+  pump_for(50ms);
+  tick("first");
+  ASSERT_TRUE(pump_until([&] { return process("first") && process("first") != quit; }));
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open" && be.toggles["first"]; }))
+      << status("first");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty()) << "asked for again, after the others";
+}
+
+// ... and the terminals draw them so: FTXUI by its own stack, tvision by where the host is told to
+// put the new window (HostedWindow::behind).
+TEST_F(OwnProcessShell, TheTerminalHostsStackThemInTheOrderTheyWereAskedFor) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const auto doc = [](const std::string &name) {
+    return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+root:
+  - window: Same
+    id: main
+    pos: [80, 80]
+    size: [320, 160]
+    children:
+      - text: body of )" +
+           name + "\n";
+  };
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    const fs::path at = dir / (tvision ? "tvision" : "ftxui");
+    const fs::path shell = write_doc(at, "shell.ari", kOwnShell);
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> be;
+    if (tvision)
+      be = std::make_unique<ca::TvisionBackend>();
+    else
+      be = std::make_unique<ca::FtxuiBackend>();
+    ca::SandboxOptions o = test_options();
+    o.extra_args = {"--test-hold", "first", (at / "go").string()};
+    o.confine = false;
+    o.hello_timeout = 120.0;
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*be);
+    term->runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(term_app);
+    tree("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    std::string screen;
+    std::vector<std::string> behind; // what the host is told of the first one's window
+    const auto draw = [&] {
+      screen = be->render_to_string(term->runtime(), 100, 30);
+      for (const ca::FtxuiBackend::HostedWindow &w : be->hosted_windows())
+        if (w.id == "main@ui.shell.includes.first" && !w.behind.empty())
+          behind = w.behind;
+      term->drain();
+    };
+    const auto opened = [&](const std::string &as) {
+      const auto end = std::chrono::steady_clock::now() + 60s;
+      while (std::chrono::steady_clock::now() < end &&
+             val(term_app, "ui.shell.apps." + as + ".status") != "open") {
+        draw();
+        std::this_thread::sleep_for(5ms);
+      }
+      for (int i = 0; i < 3; ++i)
+        draw();
+      return val(term_app, "ui.shell.apps." + as + ".status") == "open";
+    };
+    for (const char *as : {"first", "second"})
+      tree(std::string("ui.shell.apps.") + as + ".uri")
+          .value(write_doc(at, std::string(as) + ".ari", doc(as)).generic_string());
+    ASSERT_TRUE(opened("second"));
+    EXPECT_EQ(val(term_app, "ui.shell.apps.first.status"), "starting") << "held";
+    std::ofstream(at / "go").put('1');
+    ASSERT_TRUE(opened("first"));
+    if (tvision) {
+      ASSERT_FALSE(behind.empty());
+      for (const std::string &id : behind)
+        EXPECT_EQ(id, "main@ui.shell.includes.second");
+    } else {
+      EXPECT_TRUE(contains(screen, "body of second")) << screen;
+      EXPECT_FALSE(contains(screen, "body of first")) << "the second's window covers it\n"
+                                                      << screen;
+    }
+    term.reset();
+  }
 }
 
 // 4.7: an application whose process the OS does not confine (a platform SH17e has not reached, or,

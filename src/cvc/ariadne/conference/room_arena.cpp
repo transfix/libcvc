@@ -114,9 +114,10 @@ void write_room_arena(cvc::app &app, const std::string &room_id, arena_world &ga
     set_text(w, app, {"seats", "s" + std::to_string(n)}, game.seat_text(n));
   set_text(w, app, {"lanes"}, game.lanes_text());
 
-  // Whoever has left the tree has left the game: another participant may come under that pid.
+  // Whoever has left the tree has left the game: another participant may come under that pid. The
+  // walk is pinned (text_at): a connection's thread may delete a participant under it.
   for (const std::string &pid : game.departed()) {
-    if (app.root().findDescendant(room_participant_path(room_id, pid)))
+    if (app.root().findDescendantShared(room_participant_path(room_id, pid)))
       continue; // away, and may be back
     w.remove({"answers", pid});
     game.forget(pid);

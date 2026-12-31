@@ -396,6 +396,33 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(ref \"t\" (ref \"cur\" k))", "@t.{@cur.{k}}"},
       {"(<- (at row 0) 1)", "row[0] <- 1"},
       {"(<- (ref \"t.row\" i) (at row 0))", "@t.row.{i} <- row[0]"},
+      // ++x and x++ (Joe, 2026-12-25): joined to the place where that reads back as the step,
+      // else in parentheses.
+      {"(post++ x)", "x++"},
+      {"(++ x)", "++x"},
+      {"(post-- x)", "x--"},
+      {"(-- x)", "--x"},
+      {"(post++ (at row i))", "row[i]++"},
+      {"(++ (at row i))", "++row[i]"},
+      {"(post-- (at r x y))", "r[x, y]--"},
+      {"(post++ (ref \"a.b\"))", "@a.b++"},
+      {"(++ (ref \"a.b\"))", "++@a.b"},
+      {"(post++ (ref \"t\" i))", "@t.{i}++"},
+      {"(post-- (ref \"t\" i \"n\"))", "@t.{i}.n--"},
+      {"(post++ (ref \"c++\"))", "@\"c++\"++"},
+      {"(post++ (nth xs 0))", "(nth xs 0)++"},
+      {"(++ (get-attr d \"w\"))", "++(get-attr d \"w\")"},
+      {"(<- y (* (post++ x) 2))", "y <- x++ * 2"},
+      {"(print (post++ i) (++ j))", "print i++ ++j"},
+      {"(at (post++ x) 0)", "x++[0]"},
+      {"(at (++ x) 0)", "(++ x)[0]"},
+      {"(post++ (at (quote x) 0))", "'x[0]++"},
+      {"(++ (at (quote x) 0))", "(++ 'x[0])"},
+      {"(quote (post++ x))", "'(post++ x)"},
+      {"(ref (++ x))", "@(++ x)"},
+      {"(~ (post++ x))", "~x++"},
+      {"(post++ post)", "(post++ post)"},
+      {"(post++ (~ x))", "(post++ ~x)"},
       // Infix (S2): a binary operator's call on two values, where rule 7 reads it back, grouped in
       // { } where precedence or the line needs it; prefix where an operand would steer the line.
       {"(+ a b)", "a + b"},
@@ -424,6 +451,19 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(+ a -)", "(+ a -)"},
       {"(+ = b)", "(+ = b)"},
       {"(f (+ <- b))", "f (+ <- b)"},
+      // `..` (Joe, 2026-12-25): the reader makes one call of a chain, so a `..` operand on either
+      // side of one is grouped.
+      {"(.. a b)", "a .. b"},
+      {"(.. a b c)", "a .. b .. c"},
+      {"(.. (.. a b) c)", "{a .. b} .. c"},
+      {"(.. a (.. b c))", "a .. {b .. c}"},
+      {"(== (.. a b) c)", "a .. b == c"},
+      {"(.. (+ x 1) s)", "x + 1 .. s"},
+      {"(.. (== a b) c)", "{a == b} .. c"},
+      {"(.. a (| b c))", "a .. b | c"},
+      {"(<- title (.. name \" (\" kind \")\"))", "title <- name .. \" (\" .. kind .. \")\""},
+      {"(print (.. a b))", "print a .. b"},
+      {"(.. a)", ".. a"},
   };
   for (const auto &[src, want] : cases) {
     const se::value_t v = se::parse(src);

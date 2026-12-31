@@ -37,6 +37,7 @@
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 the runtime layer of document coverage
 #include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
+#include <cvc/ariadne/frame_rate.h> // ARIADNE_SHELL.md 4.14 the main view's frame rate
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
 #include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
@@ -48,6 +49,7 @@
 #include <cvc/ariadne/net_host.h>      // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>     // pump_oidc
 #include <cvc/ariadne/principal.h>     // set_scope_principal: what a mount runs as (SH11)
+#include <cvc/ariadne/proc_host.h>     // ARIADNE_STDIO.md 5.10 (IO-9a): proc-run
 #include <cvc/ariadne/program_host.h>  // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
 #include <cvc/ariadne/requires.h>      // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>     // §5.20 parse_text_style
@@ -358,6 +360,12 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.enabled_when);
   sub(out.disabled_when);
   sub(out.tooltip);
+  sub(out.tooltip_spec.color_src); // §10.2 `tooltip:` as a map: a row's colours and picture
+  sub(out.tooltip_spec.background_src);
+  sub(out.tooltip_spec.border_src);
+  sub(out.tooltip_spec.image_src);
+  sub(out.tooltip_spec.image_bind);
+  sub(out.tooltip_spec.image_status);
   sub(out.overlay); // a progress bar's or a plot's caption (overlay: runs.{i}.status)
   sub(out.badge);   // §5.11 a picture's "+3"
   sub(out.options_expr);
@@ -1118,11 +1126,13 @@ public:
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
-    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
-    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
-        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
-        "return", "quote", "yield", "break", "<-", "ref"}));
+    // call the lane's builtins govern (a write finds no state-put here), and so are ++x, --x, x++
+    // and x-- (no state-incr or incr-at here); ref reads through state-ref; `<<-` stays out, since
+    // it writes a scope that encloses the predicate's own.
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
+        std::set<std::string>{"if",  "begin",  "and",   "or",  "&&",     "||",    "let",   "while",
+                              "for", "lambda", "defun", "set", "return", "quote", "yield", "break",
+                              "<-",  "ref",    "++",    "--",  "post++", "post--"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -1565,16 +1575,18 @@ private:
         return;
       }
       se::native_fn inner = *fn;
-      env_->set(name,
-                se::value_t(se::native_fn([this, inner, live](se::call_args args) -> se::value_t {
-                  if (rec_) {
-                    if (live)
-                      rec_->live = true;
-                    else
-                      note_read(args);
-                  }
-                  return inner(args);
-                })));
+      const std::uint32_t paths = se::path_args_of(inner); // @a.b stays a path (path_native)
+      env_->set(name, se::value_t(se::with_path_args(
+                          [this, inner, live](se::call_args args) -> se::value_t {
+                            if (rec_) {
+                              if (live)
+                                rec_->live = true;
+                              else
+                                note_read(args);
+                            }
+                            return inner(args);
+                          },
+                          paths)));
     };
     for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
                              "state-json", "state-child-names", "state-info", "state-ref"})
@@ -1873,9 +1885,9 @@ int spawn_groups_on(cvc::state &root) {
   return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
-// The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
-// channel lint reads them. The walk
+// The channels a program names statically: the first argument of each (msg-send ...),
+// (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...) written as a string or a
+// literal @path (literal_state_path), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1889,8 +1901,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
         if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
             head->name == "msg-close" || head->name == "msg-stats")
-          if (const auto *s = std::get_if<std::string>(&l[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = se::literal_state_path(l[1]))
+            out.push_back(std::move(*s));
     stack.emplace_back(&l, 0);
   };
   enter(v);
@@ -1943,8 +1955,9 @@ struct MainViewGate {
   // program's start.
   std::map<std::string, bool> holds;
   // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
-  // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
-  // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
+  // applications whose scene this host draws or that have a main canvas (ARIADNE_CANVAS.md 5.2;
+  // id -> sub-prefix), and why each other one it knows of cannot be shown there (id -> why).
+  // Without gl.scene, only a canvas can (`scene_capable`).
   bool scene_capable = true;
   std::map<std::string, std::string> showable;
   std::map<std::string, std::string> unshowable;
@@ -1975,10 +1988,10 @@ struct MainViewGate {
 // SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
 // or when the frame does not know it yet (an entry opened this frame), which the frame settles.
 std::string why_not_shown(const MainViewGate &g, const std::string &id) {
+  if (g.showable.count(id)) // a scene this host draws, or a main canvas (ARIADNE_CANVAS.md 5.2)
+    return std::string();
   if (!g.scene_capable)
     return "the main view needs gl.scene, which this host does not provide";
-  if (g.showable.count(id))
-    return std::string();
   const auto it = g.unshowable.find(id);
   return it == g.unshowable.end() ? std::string() : it->second;
 }
@@ -2220,6 +2233,20 @@ std::string read_look(cvc::app &app, const std::string &scope, const std::string
   for (const auto &[k, v] : *look) {
     if (k == "override")
       return "LOOK names override, which is the user's answer to applications, never theirs";
+    // docs/roadmap/ARIADNE_CANVAS.md 5.2 a canvas's list is the application's state and goes with
+    // it, and a look outlives the application: as a published image's name is refused, so is a
+    // canvas. An application shows one by taking over the main view.
+    if (k.rfind("canvas.", 0) == 0 || k == "canvas")
+      return "LOOK names " + k +
+             ": a canvas is the application's own state, which a look outlives (an application "
+             "shows its canvas in the main view instead)";
+    if (k == "show") {
+      MainWindowShow s = MainWindowShow::Scene;
+      const std::string *t = std::get_if<std::string>(&v.v);
+      if (t && parse_main_window_show(*t, s) && s == MainWindowShow::Canvas)
+        return "LOOK's show is canvas: a canvas is the application's own state, which a look "
+               "outlives (an application shows its canvas in the main view instead)";
+    }
     if (!look_leaf(k))
       return "LOOK's key '" + k + "' is not a leaf of the main window's look";
     std::string text;
@@ -2372,6 +2399,8 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
     return "a colour";
   case MainWindowShow::Gradient:
     return "a gradient";
+  case MainWindowShow::Canvas: // never asked: read_look refuses it
+    return "a canvas";
   case MainWindowShow::Image:
   case MainWindowShow::Video:
     break;
@@ -2455,10 +2484,13 @@ struct Runtime::Impl {
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
   // (file-pick) parks it on.
-  // `scope` is the program's (its root_path): what it saves is fetched as its principal.
+  // `scope` is the program's (its root_path): what it saves is fetched as its principal. `ictx` is
+  // the program's context, which print and eprint ask for the running process's stdio binding
+  // (IO-2): it outlives the env's natives.
   void install_host_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                           cvc::state_exec::exec_group *group, cvc::state_exec::async_host &host,
-                          const NotifyScope &notify, const std::string &scope) const;
+                          const NotifyScope &notify, const std::string &scope,
+                          cvc::state_exec::intrinsics_context &ictx) const;
   // §10.8 (file-pick): whether a picker is open (one at a time), and the Runtime's own "Open
   // file" window, drawn by render() where the host has no picker. Shared with the verb, as a
   // program may outlive this Runtime. Drawn and opened on the drawing thread; `cancel` is set by a
@@ -2689,6 +2721,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken) // ARIADNE_STDIO.md 5.10: the host passed --proc-allow-any
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
   // `name` as (has? ...) answers it in init:, whose env has no runtime verbs
@@ -2698,6 +2732,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken)
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_init_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
 
@@ -2866,6 +2902,8 @@ struct Runtime::Impl {
   // Kind::Chart parse caches, one per chart instance: a series is re-parsed only when its text
   // changes. Swept of the charts no frame drew for a while (`chart_frame` counts render()s).
   std::unordered_map<std::string, ChartCache> chart_caches;
+  // The series each chart's legend hides, by the chart's key (never swept; ChartContext::hidden).
+  std::unordered_map<std::string, std::unordered_set<std::string>> chart_hidden;
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
@@ -3172,10 +3210,13 @@ struct Runtime::Impl {
   // the document's channel policy and resource scope, the intrinsics, the host's action intrinsic
   // providers (by kind) and has?, and the with-lock default (nullopt: a request with no :timeout
   // waits as long as it takes). `in`: an action group submit_action placed it in (S3d), whose
-  // scheduler and host it gets instead of the document's group's.
+  // scheduler and host it gets instead of the document's group's. `guest`: a guest's activation
+  // (LaneProcess::no_programs); it, and a load whose mount was never registered, runs no program
+  // (ProgramContext::no_programs), which is decided here, on the host thread.
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
                                                      std::optional<double> lock_default_timeout,
-                                                     cvc::state_exec::exec_group *in = nullptr);
+                                                     cvc::state_exec::exec_group *in = nullptr,
+                                                     bool guest = false);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?
   // (ProgramHost::finish).
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
@@ -3202,10 +3243,13 @@ struct Runtime::Impl {
   // context. It runs on the pumping thread (a worker in an `any` group). The child's process
   // keeps it alive, and the child keeps the document's owner (intrinsic_spawn), so ~Impl's
   // kill_owner reaps it. `notify` is its parent's notify scope, taken on the host thread, and
-  // `held` its parent's grants (ActionContext::held).
+  // `held` its parent's grants (ActionContext::held), and `no_programs` and `proc_grant` its
+  // parent's.
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
                                            std::shared_ptr<const NotifyScope> notify,
-                                           std::shared_ptr<const std::set<std::string>> held);
+                                           std::shared_ptr<const std::set<std::string>> held,
+                                           bool no_programs,
+                                           std::shared_ptr<const ProcGrant> proc_grant);
 
   // Submit a program `on:` as a process on the document's scheduler (owner-tagged, chrooted
   // to `prefix`), keeping its ActionContext alive in live_actions_. Returns immediately.
@@ -3312,6 +3356,7 @@ struct Runtime::Impl {
   using PadTexts = std::array<std::string, Runtime::kPadSlots>;
   PadTexts pads_held_;
   std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
   // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
   void write_pads();
   // Runtime::set_arena_scopes: the scopes with an arena, and what each one's ariadne.input.on was
@@ -3319,7 +3364,6 @@ struct Runtime::Impl {
   // scopes do.
   std::set<std::string> arena_scopes_;
   std::map<std::string, std::string> arena_on_text_;
-  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
   bool feeds_input(const std::string &sub) const { // a mount's keys and gamepads are written
     return mount_ticks_.count(sub) != 0 || arena_scopes_.count(sub) != 0;
   }
@@ -3751,6 +3795,9 @@ struct Runtime::Impl {
   void step_walk();
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
+  // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
+  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
   void begin_emit(const Widget &w); // as emit, on the walk running now
@@ -4067,6 +4114,12 @@ struct Runtime::Impl {
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
     std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL_SH17.md 4.2 its place in the order the entries were asked for (the entry seen,
+    // or its process started again), whenever its process answers; whether the walk has drawn it
+    // since, and the backend ids of its windows that have a place among the others (opens_behind).
+    std::uint64_t asked = 0;
+    bool drawn = false;
+    std::set<std::string> placed;
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -4245,6 +4298,8 @@ struct Runtime::Impl {
     // A load: under repeat:: its instances, counted each frame in parent_scope, are each a mount
     // of their own at their instance's scope (scope is ""). Not an application the main view shows.
     const Widget *repeat = nullptr;
+    // Its functions (§6.6), for its main canvas's handlers (ARIADNE_CANVAS.md 5.2).
+    const FunctionScope *functions = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
   // The mounts of this tree whose datasets are bound: a load:'s as emit_container first draws
@@ -4429,6 +4484,10 @@ struct Runtime::Impl {
   void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::uint64_t mounts_asked_ = 0;  // SH17.md 4.2 ... and in the order they were asked for
+  MountSlot *slot_around(const std::string &scope); // the innermost open mounts: entry, or null
+  std::vector<std::string> opens_behind(const std::string &id, const std::string &backend_id,
+                                        bool keeps_front);
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
   // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
@@ -4454,15 +4513,27 @@ struct Runtime::Impl {
   UiThemeRead ui_theme_named(const std::string &want, bool from_user, const std::string &base);
   void mirror_appearance(const std::string &leaf, const std::string &text);
   std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
+  // 4.14 the main view's frame rate (the main window's fps leaf): measured on the frame clock
+  // every frame, drawn and mirrored to ariadne.main_window.fps while the leaf is on.
+  FrameRateMeter frame_rate_;
+  std::string frame_rate_written_; // the value last mirrored, "" while off
+  void emit_frame_rate();
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
   // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
   // host draws it there (front_scene: its <sub>.ariadne.scene is "main").
   std::string front_scope() const;
   std::string front_scene() const;
-  // ARIADNE_SHELL_SH20.md 5.2 what the main view shows of an application: its scene (CV6 adds its
-  // main canvas). The one seam where the focus rules ask it.
-  std::string front_shown() const { return front_scene(); }
+  // ARIADNE_CANVAS.md 5.2 the front application while it has a main canvas, which the main view
+  // shows in place of its scene ("" for none), and its plan entry (null for none); front_shown is
+  // what the main view shows of an application: that one, else front_scene's (ARIADNE_SHELL_SH20.md
+  // 5.2: the one seam where the focus rules ask it).
+  std::string front_canvas() const;
+  const ScenePlan *main_canvas_plan(const std::string &sub) const;
+  std::string front_shown() const {
+    const std::string c = front_canvas();
+    return c.empty() ? front_scene() : c;
+  }
   // Each frame, with the gate's mutex held: which applications the main view can show (the
   // gate's showable and unshowable), a front: that names one it cannot sent back, said why, and
   // the view: main of what opened since put in front.
@@ -4484,6 +4555,30 @@ struct Runtime::Impl {
   // UI took are recorded by their serials (SH20 F3): the focus, the pointer and the Settings' scene
   // go to the front application (or the document's) for the first, the later of the two winning.
   void note_main_view_input(const InputEvent &ev, std::uint64_t serial);
+  // ARIADNE_CANVAS.md 5.1 the pointer over no window, for the main window's canvas, in
+  // post_input's units: where it is and whether it is over no window, the press over no window
+  // held (its button, where it went down, whether it went past a click), and what happened since
+  // the last frame (main_canvas_event takes those).
+  struct MainPointer {
+    bool over = false;
+    float x = 0.0f, y = 0.0f;
+    bool down = false;
+    int button = 0;
+    float x0 = 0.0f, y0 = 0.0f;
+    bool moved = false;
+    bool started = false, ended = false, clicked = false;
+  } main_pointer_;
+  CanvasEvent main_canvas_event(const std::array<float, 4> &area);
+  // The main window's canvas as a canvas: widget: the block's own (its handlers), with the look's
+  // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
+  // over last frame, for the main view's right-click menu.
+  Widget main_canvas_w_;
+  const Widget *main_canvas_from_ = nullptr;
+  MainWindow main_canvas_look_;
+  CanvasEmitted main_canvas_got_;
+  // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
+  // run in its scope with its functions.
+  void emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan = nullptr);
   // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
   // took the focus, when its scene is drawn, or the main view's (the front application's, ""
   // the document's) when the main view was last clicked. Opening a menu moves neither.
@@ -4511,6 +4606,13 @@ struct Runtime::Impl {
   std::string app_of(const std::string &scope) const;
   // What a program at `scope` holds: its mount's tokens (null: the document's own scope).
   std::shared_ptr<const std::set<std::string>> held_at(const std::string &scope) const;
+  // Whether `scope` is inside a load no mount was registered for: deeper in "includes" than the
+  // mount app_of finds (an instance of a repeated load:, which plan_windows_menu does not list).
+  // held_at can't say what it holds, so the proc-* verbs fail closed there (ARIADNE_STDIO.md 5.10).
+  bool unregistered_load(const std::string &scope) const;
+  // The lines the proc.run grant of the mount `scope` is under covers (ARIADNE_STDIO.md 5.10), or
+  // null: none, or the outermost document's own scope. Host thread (make_action_context).
+  std::shared_ptr<const ProcGrant> proc_grant_at(const std::string &scope) const;
   // Whether grant token `name` holds at `scope` (the read lane's has?).
   bool grant_holds(const std::string &scope, const std::string &name) const {
     const std::string sub = app_of(scope);
@@ -4587,6 +4689,7 @@ struct Runtime::Impl {
   // mount's sub-prefix), whose scene arigl's Settings follow when the window takes the focus.
   struct FocusWin {
     std::string backend_id, raise_path, app, own;
+    std::uint64_t asked = 0; // its mounts: application's MountSlot::asked, 0 for none
   };
   std::optional<FocusWin> focus_window_; // the window the Runtime treats as focused (Window only)
   // F4 the focus history, most recent first (at most kFocusHistory): windows by their raise key,
@@ -4680,6 +4783,8 @@ struct Runtime::Impl {
   void note_window(Backend &b, const std::string &backend_id, const std::string &raise_path) {
     const std::string scope = current_prefix();
     FocusWin w{backend_id, raise_path, focus_app_of(scope), app_of(scope)};
+    if (const MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(scope))
+      w.asked = slot->asked;
     if (focus_window_ && focus_window_->raise_path == raise_path)
       focus_window_->backend_id = backend_id; // one the Runtime raised before it was drawn
     bool known = false;
@@ -5200,9 +5305,15 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
       emit_path.push_back(k);
       backend->push_id(sub.c_str());
-      push_then([this] { // after the mount
+      push_then([this, sub] { // after the mount
         backend->pop_id();
         emit_path.pop_back();
+        if (const auto s = mount_slots_.find(sub); s != mount_slots_.end() && app_running(sub)) {
+          s->second.drawn = true;
+          // Its scene in the main view: the window it comes back to is in front, as any new one.
+          if (read_string(app, resolve_bind(sub, "ariadne.scene")) == "main")
+            s->second.placed.insert(std::string(kSceneWindowId) + "@" + sub);
+        }
       });
       begin_emit(*wrapper);
     });
@@ -5653,7 +5764,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -6294,6 +6406,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   };
   if (dis)
     b.begin_disabled();
+  if (w.font.any()) // ARIADNE_SPEC.md 10.2 its font, over its subtree; closed in emit_node_tail
+    b.begin_font(w.font);
   const char *label = w.label.c_str();
   bool inner_click = false; // a group: something inside it took this walk's click
   switch (w.kind) {
@@ -6508,6 +6622,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         raise = false;
       }
     }
+    const bool raised_by_name = raise || lift;
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6584,7 +6699,14 @@ void Runtime::Impl::emit_node(const Widget &w) {
         b.next_window_unfocused();
       }
     }
-    if (raise)
+    // ARIADNE_SHELL_SH17.md 4.2 it opens with an application that others, asked for later, came
+    // before: behind their windows, without the focus, maximized as it starts too.
+    if (const std::vector<std::string> behind =
+            opens_behind(id, backend_id, w.modal || raised_by_name);
+        !behind.empty()) {
+      b.next_window_behind(behind);
+      b.next_window_unfocused();
+    } else if (raise)
       b.focus_next_window();
     else if (lift)
       b.raise_next_window();
@@ -6768,6 +6890,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      [this](const std::string &event) { enqueue(event); },
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,
+                     chart_hidden,
                      chart_frame};
     emit_chart(ctx, w);
     break;
@@ -6785,6 +6908,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                        [this](const std::string &msg) { warn_once(msg); },
                        heatmap_caches,
                        chart_frame};
+    ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
     if (emit_heatmap(ctx, w)) // a cell's click is the heatmap's, not a clickable card's around it
       ++clicks_fired;
     break;
@@ -6817,6 +6941,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         chart_frame};
       ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
       ctx.disabled = dis;
+      ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
       ctx.has_background = backdrop_of(w, false, false, ctx.background);
       got = emit_canvas(ctx, w);
       if (got.took) // a click on it is the canvas's, not a clickable card's around it
@@ -7295,7 +7420,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         [this](const std::string &bind) { return resolve(bind); },
                         [this](const std::string &event) { enqueue(event); },
                         [this](const std::string &msg) { warn_once(msg); },
-                        tf_caches};
+                        tf_caches,
+                        chart_frame};
+    ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
     emit_tf_editor(ctx, w);
     break;
   }
@@ -7357,6 +7484,61 @@ void Runtime::Impl::emit_node(const Widget &w) {
   emit_node_tail(w, dis, inner_click);
 }
 
+// §10.2 a tooltip with its options. A colour from a key or an expression is read each frame, as
+// §10.2 `color:`'s. The picture is named as an image:'s is (bind: else src:, each text or an
+// expression), and is looked up only while the tooltip can show, so a picture by URI is fetched
+// when it is wanted, not for every widget that has one. A URI is fitted to a box as wide as the
+// tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
+// loaded, and when it failed, there is no picture.
+void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  const TooltipSpec &sp = w.tooltip_spec;
+  if (!sp.any()) {
+    if (!text.empty())
+      backend->set_tooltip(text.c_str());
+    return;
+  }
+  TooltipOptions o = sp.look;
+  const auto colour = [&](const std::string &src, ItemColor &c) {
+    if (src.empty())
+      return;
+    const std::vector<ItemColor> v = eval_colors(src);
+    c = v.empty() ? ItemColor() : v.front();
+  };
+  colour(sp.color_src, o.color);
+  colour(sp.background_src, o.background);
+  colour(sp.border_src, o.border);
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+    const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
+    const std::string name =
+        sp.image_bind.empty()
+            ? src
+            : (is_expr(sp.image_bind) ? eval_text(sp.image_bind)
+                                      : read_or<std::string>(app, resolve(sp.image_bind), src));
+    if (media::is_uri(name)) {
+      media::ImageRequest rq;
+      rq.uri = name;
+      rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+      rq.auth = sp.image_auth;
+      const TooltipExtent &box = sp.look.width.set() ? sp.look.width : sp.look.max_width;
+      rq.w =
+          box.set() && !box.percent ? std::max(1, static_cast<int>(std::lround(box.value))) : 512;
+      rq.scale = media::raster_scale(backend->display_scale());
+      media::ImageView v;
+      const std::string shown = media_picture(rq, v);
+      write_media_status(sp.image_status, v);
+      if (v.status == media::LoadStatus::Ready) {
+        o.image = shown;
+        o.image_scale = rq.scale;
+      }
+    } else {
+      o.image = name; // a published image's name ("" none)
+    }
+  }
+  if (text.empty() && o.image.empty())
+    return;
+  backend->set_tooltip_styled(text.c_str(), o);
+}
+
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
 // drawn, then the disabled scope ends.
 void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) {
@@ -7412,13 +7594,14 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   // mistaken for one. So: try to evaluate an expr-looking tooltip, but if it does NOT evaluate
   // cleanly, fall back to showing it verbatim (no spurious warning). A genuine computed tooltip
   // still works; a literal that happens to start with '(' is shown as-is.
-  if (!own_pointer && !w.tooltip.empty()) {
+  if (!own_pointer && (!w.tooltip.empty() || w.tooltip_spec.any())) {
     std::string tip = w.tooltip;
     if (is_expr(w.tooltip))
       tip = eval_text_or_literal(w.tooltip);
-    if (!tip.empty())
-      b.set_tooltip(tip.c_str());
+    emit_tooltip(w, tip); // §10.2 with its options, when it has any
   }
+  if (w.font.any())
+    b.end_font();
   if (dis)
     b.end_disabled();
 }
@@ -8718,11 +8901,22 @@ void Runtime::Impl::render() {
     }
     if (blocked)
       backend->end_disabled();
+    emit_frame_rate(); // 4.14 over the main window, under every window and menu
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
-    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main))
-      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick); });
+    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main)) {
+      // ARIADNE_CANVAS.md 5.1 over the main window's canvas, the shape and the point it opened at.
+      EventValues at;
+      if (main_shown_written == "canvas") {
+        namespace se = cvc::state_exec;
+        const CanvasEmitted &got = main_canvas_got_;
+        at.emplace_back("shape", se::value_t(got.over ? got.shape : std::string()));
+        at.emplace_back("cx", se::value_t(got.cx));
+        at.emplace_back("cy", se::value_t(got.cy));
+      }
+      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick, at); });
+    }
     runtime_windows_ = true;   // §5.32 none of these is blocked by a modal window
     emit_notify_window();      // §5.24, while Show all... has it open
     emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
@@ -8779,6 +8973,8 @@ void Runtime::Impl::render() {
       sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
+    if (!tf_caches.empty())
+      sweep_tf_editor_caches(tf_caches, chart_frame);
   }
 }
 
@@ -8921,7 +9117,7 @@ void Runtime::Impl::plan_windows_menu() {
         if (w.mount_scene && !slot_wrappers.count(&w)) // a load:'s (4.3)
           scene_plan.push_back(
               {inner, !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1),
-               scope, w.mount_scene, std::string(), nullptr});
+               scope, w.mount_scene, std::string(), nullptr, nullptr, w.functions.get()});
       }
       const Widget *const mount = v.mount;
       const std::string &mount_scope = v.mount_scope;
@@ -9010,7 +9206,8 @@ void Runtime::Impl::plan_windows_menu() {
           if (const Widget *wr = e->second.wrapper.get(); wr->mount_scene) {
             slot_wrappers.insert(wr);
             scene_plan.push_back({e->first, e->second.name, scope, wr->mount_scene,
-                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts});
+                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts, nullptr,
+                                  wr->functions.get()});
           }
         break;
       }
@@ -9810,8 +10007,8 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   // SH6 the main view or its window, the user's choice (whatever the document's override says):
   // offered while the document has a front: key and the application's scene is drawn here.
   if (!front_path().empty() && outer_app_scope(prefix, a.scope) == a.scope &&
-      mount_scene_drawn(a.scope)) {
-    const bool in_front = front_scene() == a.scope;
+      (mount_scene_drawn(a.scope) || main_canvas_plan(a.scope))) {
+    const bool in_front = front_shown() == a.scope;
     if (b.menu_item_action(in_front ? "Show in a window" : "Show in the main view"))
       queued_events.push_back(
           {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
@@ -10238,6 +10435,40 @@ Runtime::Impl::account_for(const std::string &scope) const {
       account = slot.account;
     }
   return account;
+}
+
+Runtime::Impl::MountSlot *Runtime::Impl::slot_around(const std::string &scope) {
+  MountSlot *best = nullptr;
+  std::size_t deepest = 0;
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > deepest && path_under(scope, sub)) {
+      deepest = sub.size();
+      best = &slot;
+    }
+  return best;
+}
+
+// ARIADNE_SHELL_SH17.md 4.2 the windows that window `id` of the scope being walked (`backend_id`)
+// opens behind: those of the applications asked for after its own that are drawn already, because
+// its process was slower to start than theirs. Only as it opens with its application: at the walk
+// that first draws the application, and its scene's window when its scene is first drawn, which is
+// some frames later. A window it opens after that is in front, as any new one is, and so is one
+// that `keeps_front` (a modal one, or one raised by name).
+std::vector<std::string> Runtime::Impl::opens_behind(const std::string &id,
+                                                     const std::string &backend_id,
+                                                     bool keeps_front) {
+  std::vector<std::string> out;
+  MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(current_prefix());
+  if (!slot)
+    return out;
+  const bool opens =
+      slot->placed.insert(backend_id).second && (!slot->drawn || id == kSceneWindowId);
+  if (opens && !keeps_front)
+    for (const auto *windows : {&last_frame_windows_, &frame_windows_})
+      for (const auto &[other, w] : *windows)
+        if (w.asked > slot->asked)
+          out.push_back(other);
+  return out;
 }
 
 // The entry's status for the slot's document to show: <slot_key>.<as>.status (open, refused) and
@@ -11018,6 +11249,9 @@ void Runtime::Impl::watch_sandboxes() {
       }
       quit_apps.insert(sub);
       slot.holding = true;
+      slot.asked = ++mounts_asked_; // 4.2 asked for now, after those that are open
+      slot.drawn = false;
+      slot.placed.clear();
       publish_mount_status(slot);
       continue;
     }
@@ -11361,8 +11595,11 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   std::vector<std::string> yes, init_yes;
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
-    const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
-                                      n == "spawn-isolated");
+    const bool denied =
+        (sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
+                       cvc::state_exec::is_isolated_spawn_verb(n))) ||
+        // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
+        (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
       yes.push_back(n);
     // init:'s, as run_mount_init answers it.
@@ -11371,7 +11608,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);
@@ -12380,6 +12617,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
+      const MountSlot *const in = slot_around(x.scope);
+      slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;
@@ -12512,6 +12752,11 @@ std::string Runtime::Impl::app_of(const std::string &scope) const {
     if (sub.size() > best.size() && path_under(scope, sub))
       best = sub;
   return best;
+}
+
+bool Runtime::Impl::unregistered_load(const std::string &scope) const {
+  const std::string sub = app_of(scope);
+  return mount_depth(scope, prefix) != (sub.empty() ? 0 : mount_depth(sub, prefix));
 }
 
 std::shared_ptr<const std::set<std::string>>
@@ -14513,10 +14758,31 @@ void Runtime::Impl::emit_main_window() {
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
     if (what != "image" && what != "video") { // no picture: nothing loading or failed
-      main_window_status(std::string(), std::string());
+      if (what != "canvas")                   // a canvas's pictures say (emit_main_canvas)
+        main_window_status(std::string(), std::string());
       drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
     }
   };
+  // ARIADNE_CANVAS.md 5.2 an application in front with a main canvas: the main view shows its
+  // canvas, over its colour, its handlers in its scope.
+  if (const std::string sub = front_canvas(); !sub.empty()) {
+    const ScenePlan *plan = main_canvas_plan(sub);
+    const MainWindowSpec &own = *plan->scene->main_window;
+    std::vector<std::string> own_warns;
+    MainWindowDraw fd;
+    fd.look = read_main_window(app, own.bind.empty() ? std::string() : resolve_bind(sub, own.bind),
+                               own.defaults, &own_warns);
+    for (const std::string &w : own_warns)
+      warn_once(w);
+    fd.look.show = MainWindowShow::Canvas;
+    shown("front");
+    if (fd.look.canvas_bind.empty()) { // nothing to show: its colour
+      fd.look.show = MainWindowShow::Color;
+      main_canvas_got_ = CanvasEmitted();
+      return backend->draw_main_window(fd);
+    }
+    return emit_main_canvas(fd, plan);
+  }
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
   if (!front_scene().empty())
@@ -14538,12 +14804,125 @@ void Runtime::Impl::emit_main_window() {
   if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
       (s == MainWindowShow::Gradient && !caps.color))
     s = MainWindowShow::Color;
-  if (s == MainWindowShow::Color && !caps.color)
+  // ARIADNE_CANVAS.md 5.1 every host draws a canvas, so only a list to show is needed; on a mono
+  // terminal the colour draws nothing either.
+  if (s == MainWindowShow::Canvas && (d.look.canvas_bind.empty() || !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color) {
+    main_canvas_got_ = CanvasEmitted();
     return shown("none");
+  }
   shown(main_window_show_name(s));
+  if (s == MainWindowShow::Canvas)
+    return emit_main_canvas(d);
+  main_canvas_got_ = CanvasEmitted();
   if (s == MainWindowShow::Image || s == MainWindowShow::Video)
     d.image = main_window_picture(d.look);
   backend->draw_main_window(d);
+}
+
+// ARIADNE_CANVAS.md 5.1 the main window's canvas: the block's canvas: widget with the look's leaves
+// put in, emitted as a canvas: widget is, drawn by draw_main_window across the main window, its
+// pointer what post_input saw over no window. Its handlers run in this document's scope.
+void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
+  const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
+  const Widget *own = spec ? spec->canvas.get() : nullptr;
+  const MainWindow &look = d.look;
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+      look.canvas_bind != main_canvas_look_.canvas_bind ||
+      look.canvas_has_view != main_canvas_look_.canvas_has_view ||
+      look.canvas_fit != main_canvas_look_.canvas_fit ||
+      look.canvas_y_up != main_canvas_look_.canvas_y_up ||
+      (look.canvas_has_view && (look.canvas_view.x != main_canvas_look_.canvas_view.x ||
+                                look.canvas_view.y != main_canvas_look_.canvas_view.y ||
+                                look.canvas_view.w != main_canvas_look_.canvas_view.w ||
+                                look.canvas_view.h != main_canvas_look_.canvas_view.h))) {
+    main_canvas_w_ = own ? *own : Widget();
+    main_canvas_w_.kind = Kind::Canvas;
+    if (main_canvas_w_.label.empty())
+      main_canvas_w_.label = "main window";
+    main_canvas_w_.bind = look.canvas_bind;
+    CanvasOptions &o = main_canvas_w_.canvas;
+    if (look.canvas_has_view) { // a leaf's view wins over the block's key or expression
+      o.view_given = true;
+      o.view = look.canvas_view;
+      o.view_src.clear();
+    }
+    o.fit = look.canvas_fit;
+    o.y_up = look.canvas_y_up;
+    main_canvas_from_ = own;
+    main_canvas_look_ = look;
+  }
+  const std::array<float, 4> area = backend->main_window_area();
+  CanvasContext ctx{
+      app,
+      *backend,
+      [this](const std::string &bind) { return resolve(bind); },
+      [this](const std::string &expr) { return eval_text(expr); },
+      [this](const std::string &expr) { return eval_text_or_literal(expr); },
+      [this](const std::string &path) { return ensure_reactive().written(path); },
+      [this](const std::string &event, const CanvasPointerEvent &p) { enqueue_canvas(event, p); },
+      [this](const std::string &src, const std::string &auth) { return canvas_picture(src, auth); },
+      [this](const std::string &msg) { warn_once(msg); },
+      canvas_caches,
+      chart_frame};
+  ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
+  ctx.box_w = area[0];
+  ctx.box_h = area[1];
+  ctx.draw = [&](const CanvasSpec &cs) {
+    std::string warning;
+    d.canvas = &cs;
+    d.canvas_warning = &warning;
+    backend->draw_main_window(d);
+    d.canvas = nullptr;
+    d.canvas_warning = nullptr;
+    CanvasEvent e = main_canvas_event(area);
+    if (!(area[0] > 0.0f && area[1] > 0.0f)) // no main window here: nothing to point at
+      e = CanvasEvent();
+    e.box_w = cs.w; // the box the core sized
+    e.box_h = cs.h;
+    e.warning = std::move(warning);
+    return e;
+  };
+  if (plan) { // 5.2 its list, its handlers and its pick: are the application's
+    const ScopedTo in(*this, plan->scope, plan->functions);
+    main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    // Its pictures' load state is its own: its main_window.status, not the document's (in the
+    // shell's tree, so a sandboxed one's reaches its process as the shell's write).
+    const auto mirror = [&](const char *leaf, const std::string &v) {
+      const std::string at = resolve_bind(plan->scope, leaf);
+      if (read_or<std::string>(app, at, std::string()) != v)
+        write<std::string>(app, at, v);
+    };
+    mirror("ariadne.main_window.status", main_canvas_got_.status);
+    mirror("ariadne.main_window.error", main_canvas_got_.error);
+    return;
+  }
+  main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  main_window_status(main_canvas_got_.status, main_canvas_got_.error);
+}
+
+// ARIADNE_SHELL.md 4.14 the main view's frame rate: the frame clock read at the top of this
+// render() (frame_t: the host calls render() once for each frame it draws, or pins the time it
+// draws at) is measured every frame, so the number is ready when the user turns it on. While the
+// main window's `fps` leaf is on (the user's, beside override and change; never a LOOK's) the
+// backend draws it in the top-right corner, and it is mirrored to ariadne.main_window.fps, which
+// only the Runtime writes: a value written there by anyone else is put back at the next frame.
+void Runtime::Impl::emit_frame_rate() {
+  frame_rate_.tick(frame_t);
+  if (look_key_.empty() && frame_rate_written_.empty())
+    return; // no main_window: bind:, so no leaf to turn it on, and nothing mirrored
+  const bool on =
+      !look_key_.empty() && read_bool_or(app, look_key_ + cvc::state::SEPARATOR + "fps", 0) != 0;
+  const std::string mirror = resolve_bind(prefix, "ariadne.main_window.fps");
+  const std::string value = on ? frame_rate_value(frame_rate_) : std::string();
+  if (value != frame_rate_written_ || read_string(app, mirror) != value) {
+    frame_rate_written_ = value;
+    write<std::string>(app, mirror, value);
+  }
+  if (on)
+    backend->draw_frame_rate(frame_rate_text(frame_rate_));
 }
 
 // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ---------------------------------------
@@ -14736,6 +15115,7 @@ void Runtime::Impl::update_appearance() {
                       : theme.first_variant() == UiVariant::dark ? UiMode::dark
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame
@@ -15081,6 +15461,18 @@ std::string Runtime::Impl::front_scene() const {
              : std::string();
 }
 
+std::string Runtime::Impl::front_canvas() const {
+  const std::string sub = front_scope();
+  return !sub.empty() && main_canvas_plan(sub) ? sub : std::string();
+}
+
+const Runtime::Impl::ScenePlan *Runtime::Impl::main_canvas_plan(const std::string &sub) const {
+  for (const ScenePlan &p : scene_plan_)
+    if (p.scope == sub && !p.repeat && p.scene && p.scene->main_window)
+      return &p;
+  return nullptr;
+}
+
 bool Runtime::Impl::mount_scene_drawn(const std::string &sub) const {
   const std::string v = read_string(app, resolve_bind(sub, "ariadne.scene"));
   return v == "1" || v == "main";
@@ -15097,8 +15489,20 @@ void Runtime::Impl::settle_front(ViewGate &g) {
   const auto top = [this](const std::string &scope) {
     return outer_app_scope(prefix, scope) == scope;
   };
+  const bool colour = backend && backend->capabilities().color;
   for (const ScenePlan &p : scene_plan_) {
-    if (p.repeat || !p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+    if (p.repeat || !p.scene || !top(p.scope) || !app_running(p.scope))
+      continue;
+    // ARIADNE_CANVAS.md 5.2 a main canvas: every host with colour draws one, so it can be in front
+    // without gl.scene, in place of its scene where it has one too.
+    if (p.scene->main_window) {
+      if (colour)
+        g.showable[app_id_of(p.scope)] = p.scope;
+      else
+        g.unshowable[app_id_of(p.scope)] = "this host has no colour to draw its canvas in";
+      continue;
+    }
+    if (!p.scene->has_scene())
       continue;
     if (scene_capable && mount_scenes)
       g.showable[app_id_of(p.scope)] = p.scope;
@@ -15209,6 +15613,62 @@ void Runtime::Impl::note_main_view_input(const InputEvent &ev, std::uint64_t ser
     else if (!hover_scope_)
       last_main_press_ = serial;
   }
+  // ARIADNE_CANVAS.md 5.1 the main window's canvas: the pointer over no window, and a gesture that
+  // began there, followed to its end wherever the pointer goes.
+  MainPointer &m = main_pointer_;
+  switch (ev.kind) {
+  case InputEvent::Kind::MouseMove:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (m.down) {
+      const float dx = m.x - m.x0, dy = m.y - m.y0;
+      m.moved = m.moved || dx * dx + dy * dy > 9.0f; // 3 px, ImGui's click distance
+    }
+    break;
+  case InputEvent::Kind::MouseButtonDown:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (!ev.ui && !m.down && ev.button == 1) { // the left button, as a canvas: widget takes
+      m.down = true;
+      m.button = ev.button;
+      m.x0 = ev.x;
+      m.y0 = ev.y;
+      m.moved = false;
+      m.started = true;
+    }
+    break;
+  case InputEvent::Kind::MouseButtonUp:
+    if (m.down && ev.button == m.button) {
+      m.down = false;
+      m.ended = true;
+      m.clicked = m.clicked || !m.moved;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+CanvasEvent Runtime::Impl::main_canvas_event(const std::array<float, 4> &area) {
+  MainPointer &m = main_pointer_;
+  const float sx = area[2] > 0.0f ? area[2] : 1.0f, sy = area[3] > 0.0f ? area[3] : 1.0f;
+  CanvasEvent e;
+  e.box_w = area[0];
+  e.box_h = area[1];
+  e.hovered = m.over;
+  e.x = m.x / sx;
+  e.y = m.y / sy;
+  e.dx = m.down || m.ended ? (m.x - m.x0) / sx : 0.0f;
+  e.dy = m.down || m.ended ? (m.y - m.y0) / sy : 0.0f;
+  e.clicked = m.clicked;
+  e.drag_started = m.started;
+  e.dragging = m.down && m.moved;
+  e.drag_ended = m.ended;
+  e.button = m.down || m.ended || m.clicked ? m.button : 0;
+  m.started = m.ended = m.clicked = false;
+  return e;
 }
 
 // 4.14 app_settings: the pages of its section the running applications add, the document's own
@@ -17506,6 +17966,8 @@ bool Runtime::Impl::has_snapshot(const std::string &name) const {
     std::lock_guard<std::mutex> lock(names_mutex);
     return capability_holds(name, facts_snapshot_);
   }
+  if (name == kProcAnyToken) // the app's slot, behind its own lock: safe on any thread
+    return proc_allows_any(app) && scope_principal(app, prefix).local();
   if (cvc::state_exec::stackless_evaluator::all_special_forms().count(name))
     return true;
   {
@@ -17530,7 +17992,7 @@ Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
 std::shared_ptr<Runtime::Impl::ActionContext>
 Runtime::Impl::make_action_context(const std::string &scope_prefix,
                                    std::optional<double> lock_default_timeout,
-                                   cvc::state_exec::exec_group *in) {
+                                   cvc::state_exec::exec_group *in, bool guest) {
   namespace se = cvc::state_exec;
   // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
   // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
@@ -17543,10 +18005,18 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
     used_scheduler_ = true;
   // Its group's host (S1.9, S1.10), its notify scope, under a mounts: entry its frame budget, and
   // what its mount holds (ARIADNE_SHELL.md 4.5), each taken here on the host thread.
-  return programs_.make_context(scope_prefix, sched, group ? group->host() : app.exec_async_host(),
-                                lock_default_timeout,
-                                std::make_shared<const NotifyScope>(notify_scope(scope_prefix)),
-                                account_for(scope_prefix), held_at(scope_prefix), group);
+  return programs_.make_context(
+      scope_prefix, sched, group ? group->host() : app.exec_async_host(), lock_default_timeout,
+      std::make_shared<const NotifyScope>(notify_scope(scope_prefix)), account_for(scope_prefix),
+      held_at(scope_prefix), group, guest || unregistered_load(scope_prefix),
+      proc_grant_at(scope_prefix));
+}
+
+std::shared_ptr<const ProcGrant> Runtime::Impl::proc_grant_at(const std::string &scope) const {
+  const MountGrants *g = grants_of(app_of(scope));
+  if (!g || !g->holds("proc.run"))
+    return nullptr;
+  return std::make_shared<const ProcGrant>(ProcGrant{g->every_program, g->proc_programs});
 }
 
 void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_group *group) {
@@ -17560,11 +18030,44 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
   hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
-    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path, ac.ictx);
+    // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
+    // document's own programs (`held` is null for them: no mount's) with every line the host
+    // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
+    // own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from a
+    // sandbox child run in such a context; a sandbox's grant of lines is IO-9c). None where it
+    // runs no program (no_programs: a guest's activation, a load whose mount was never registered,
+    // such as a repeated load:'s instance, which has a null `held` too, and their children).
+    if (!ac.no_programs && scope_principal(app, prefix).local() &&
+        scope_principal(app, ac.scope).local()) {
+      if (!ac.held)
+        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
+      else if (ac.held->count("proc.run") && ac.proc_grant) // taken on the host thread
+        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path, ac.proc_grant);
+    }
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
-    return program_has(group, ac.held);
+    std::function<bool(const std::string &)> has = program_has(group, ac.held);
+    // The document's names include proc-run when the host allows programs (load_names probes the
+    // outermost document's env); a mount's programs have it only with a proc.run grant, as
+    // program_hooks' fill binds it, and never proc.any. One that runs no program has none of it,
+    // nor proc.run's token.
+    if (ac.no_programs)
+      return std::function<bool(const std::string &)>([has](const std::string &n) {
+        return !is_proc_verb(n) && n != kProcAnyToken && n != "proc.run" && has(n);
+      });
+    if (ac.held) {
+      const bool runs = ac.held->count("proc.run") && ac.proc_grant &&
+                        scope_principal(app, prefix).local() &&
+                        scope_principal(app, ac.scope).local();
+      return std::function<bool(const std::string &)>([has, runs](const std::string &n) {
+        if (is_proc_verb(n))
+          return runs && has(n);
+        return n != kProcAnyToken && has(n);
+      });
+    }
+    return has;
   };
   return hooks;
 }
@@ -17610,23 +18113,36 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
                                        cvc::state_exec::exec_group *group,
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
-                                       const std::string &scope) const {
+                                       const std::string &scope,
+                                       cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
-  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
-  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
-  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
-                              if (!q->on.load(std::memory_order_relaxed)) {
-                                se::print_to_stdout(std::move(line));
-                                return;
-                              }
-                              const std::lock_guard<std::mutex> lock(q->m);
-                              q->lines.push_back(std::move(line));
-                              if (q->lines.size() > Runtime::kPrintLines) {
-                                q->lines.pop_front();
-                                ++q->dropped;
-                              }
-                            }));
+  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
+  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
+  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
+  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
+  // names, so a sandboxed program keeps them.
+  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
+    return [q, otherwise = std::move(otherwise)](std::string line) {
+      if (!q->on.load(std::memory_order_relaxed)) {
+        otherwise(std::move(line));
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(q->m);
+      q->lines.push_back(std::move(line));
+      if (q->lines.size() > Runtime::kPrintLines) {
+        q->lines.pop_front();
+        ++q->dropped;
+      }
+    };
+  };
+  se::builtins::register_fn(
+      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
+        se::print_to_stdout(std::move(line));
+      })));
+  se::builtins::register_fn(
+      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
+        se::print_to_stderr(std::move(line));
+      })));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -18655,14 +19171,15 @@ std::string resident_process_name(const std::string &channel) {
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
-                           std::shared_ptr<const std::set<std::string>> held) {
+                           std::shared_ptr<const std::set<std::string>> held, bool no_programs,
+                           std::shared_ptr<const ProcGrant> proc_grant) {
   namespace se = cvc::state_exec;
   // The document's group its parent runs in, an action group included (S3d); null: group 0. The
   // child is recorded where it runs (S3d: two groups' steps run at once, each writes its own list),
   // so the drain reaps it once it finishes.
   se::exec_group *const group = group_for(parent.sched);
-  return programs_.spawn_child(parent, std::move(notify), std::move(held), group,
-                               &children_in(group));
+  return programs_.spawn_child(parent, std::move(notify), std::move(held), no_programs,
+                               std::move(proc_grant), group, &children_in(group));
 }
 
 void Runtime::Impl::submit_action(const QueuedAction &action) {
@@ -18731,9 +19248,9 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
         make_action_context(action_prefix, action_lock_timeout(root), in);
     se::async_scheduler &sched = in ? in->sched() : current_sched(); // ... else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                              grant = ac->proc_grant](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no, grant);
     };
     // §4.6 event scope: a widget pointer handler runs with an `event` dict of the item's local
     // pointer coords, so the program can read (get-attr event "x"/"y"/"dx"/"dy"/"button").
@@ -19080,9 +19597,9 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     // A child it spawns runs in the resident's scope (its document's or its mount's); one it forks
     // shares the resident's context, which lives until the Runtime does. Both are reaped once they
     // end.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                              grant = ac->proc_grant](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no, grant);
     };
     ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
     // Park-then-run loop on `channel`: msg-recv parks the process between deliveries and BINDS each
@@ -19532,7 +20049,9 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
+    if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
+      bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
@@ -19555,8 +20074,8 @@ void Runtime::set_scene_capable(bool on) { m_->scene_capable = m_->mount_scenes 
 void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
 bool Runtime::mount_scenes() const { return m_->mount_scenes; }
 bool Runtime::main_window_shows_scene() {
-  if (!m_->front_scene().empty())
-    return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
+  if (!m_->front_shown().empty())
+    return false; // ARIADNE_SHELL.md 4.4 an application's scene (or canvas) is in front
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
 void Runtime::set_system_appearance(const std::string &mode) {
@@ -19910,7 +20429,7 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
@@ -19920,6 +20439,17 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // prefix, and every key is its own.
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  std::vector<std::string> warnings;
+  // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'
+  // sends are: a sandboxed document's '/' copy is left out. A program that sends on the channel
+  // later, a sandboxed module through a grant included, gets what is kept (declare_flow).
+  const se::channel_policy *checks = &m_->channel_policy_;
+  se::channel_policy boxed;
+  if (const ScopePrincipal who = scope_principal(m_->app, m_->prefix); !who.local()) {
+    boxed = m_->channel_policy_;
+    boxed.sandbox = who.principal;
+    checks = &boxed;
+  }
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -19927,11 +20457,37 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
     p.bytes = f.capacity != 0 && f.capacity_bytes;
     if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
       p.full = *full;
-    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+    std::string key = se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name);
+    // IO-1b: tee:, each copy by its key. A copy is checked as a program's send to it is, with
+    // the declaration enforced whatever the lint: one that fails is left out, named.
+    for (const std::string &t : f.tee) {
+      std::string why;
+      std::string to;
+      if (t.find('#') != std::string::npos) {
+        why = "a runtime channel takes no copies";
+      } else {
+        why = se::copy_target_refusal(*checks, t);
+        if (why.empty())
+          to = se::resolve_channel_key(m_->prefix, t);
+        if (why.empty() && to == key)
+          why = "it is the channel itself";
+        if (why.empty() && std::find(p.copies.begin(), p.copies.end(), to) != p.copies.end())
+          why = "it is named already";
+        if (why.empty() && p.copies.size() >= se::kMaxChannelCopies)
+          why = "a channel copies to at most " + std::to_string(se::kMaxChannelCopies);
+      }
+      if (why.empty())
+        p.copies.push_back(std::move(to));
+      else
+        warnings.push_back("ari: channels: '" + f.name + "' tee: the copy to '" + t +
+                           "' is left out: " + why);
+    }
+    out.emplace_back(std::move(key), std::move(p));
   }
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  return warnings;
 }
 
 void Runtime::post_input(const InputEvent &ev) {
@@ -20301,10 +20857,11 @@ int Runtime::start_process(LaneProcess p) {
   }
   std::shared_ptr<Impl::ActionContext> ac = m_->make_action_context(
       p.scope.empty() ? m_->prefix : p.scope,
-      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt);
-  ac->ictx.spawn_context = [this, notify = ac->notify,
-                            held = ac->held](const se::intrinsics_context &parent) {
-    return m_->spawn_child(parent, notify, held);
+      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt, nullptr,
+      p.no_programs);
+  ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                            grant = ac->proc_grant](const se::intrinsics_context &parent) {
+    return m_->spawn_child(parent, notify, held, no, grant);
   };
   ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
   ac->done = std::move(p.done); // without one, the sweep warns of a failure as it does an action's

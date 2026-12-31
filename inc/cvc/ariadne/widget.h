@@ -18,6 +18,7 @@
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/canvas.h>      // CanvasView, CanvasFit: a canvas's units (Kind::Canvas)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
+#include <cvc/ariadne/tooltip_options.h> // TooltipSpec: `tooltip:` as a map (§10.2)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <exception>
 #include <memory>
@@ -210,6 +211,16 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// ARIADNE_SPEC.md 10.2 `font:` the font a widget and everything inside it are drawn in. Each field
+// left unset keeps the font around it (the UI font at the top).
+struct WidgetFont {
+  std::string family; // "ui", "mono" or an installed family's name; "" the surrounding one
+  Extent size;        // Px: px at UI size 100 %; Percent: of the surrounding size; Auto: kept
+  int weight = 0;     // 100 to 900, bold from 600; 0 kept
+  int italic = -1;    // 1 italic, 0 upright; -1 kept
+  bool any() const { return !family.empty() || size.is_set() || weight != 0 || italic >= 0; }
+};
+
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
 // document's sizes with it, and a table its columns' widths from state (columns: {bind}).
@@ -309,6 +320,9 @@ struct HostRequirement {
   std::string name;
   bool optional = false;
   std::vector<std::string> origins;
+  // proc.run's (docs/roadmap/ARIADNE_STDIO.md 5.10): the programs, or the host's lines as written,
+  // it asks to run ({name: proc.run, programs: [...]}).
+  std::vector<std::string> programs;
 };
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
@@ -508,6 +522,9 @@ struct WidgetNode {
   // §4 read-lane: a hover tooltip. A literal string, OR (if it starts with '(') a computed
   // expression re-evaluated each frame. Empty = no tooltip.
   std::string tooltip;
+  // §10.2 `tooltip:` written as a map: its options beyond `text:` (which is `tooltip`). any()
+  // false: none, and the tooltip is drawn as text alone.
+  TooltipSpec tooltip_spec;
 
   // Kind::TrayIcon: the badge's tone, "info" (default), "warn" or "error", or an expression that
   // gives one each frame.
@@ -715,6 +732,9 @@ struct WidgetNode {
 
   // §5.12 a Window / Group's background picture (any() false: none).
   Background background;
+
+  // ARIADNE_SPEC.md 10.2 `font:` (any() false: the surrounding font).
+  WidgetFont font;
 
   // §5.13 Kind::Video / Kind::Audio: `src` (a URI, or a computed expression giving one) and
   // `media_auth` name the source; img_size / img_h / img_fit the picture's box; `bind` the state

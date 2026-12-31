@@ -1154,6 +1154,7 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(true);
             });
+        se::builtins::mark_path_args(env, "data-save", 1); // PATH: @a.b is the path
         se::builtins::register_fn(
             env, "data-save-files",
             [app, text, name, entry, writable,
@@ -1313,8 +1314,9 @@ struct ScannedProgram {
 
 // ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
 // module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
-// to the outermost document, which alone holds every delegate.* and extend.* token and
-// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+// to the outermost document, which alone holds every delegate.* and extend.* token, net.origin
+// and proc.run. "" when all of it is; else the token, and for net.origin the origins not granted,
+// for proc.run the programs (ARIADNE_STDIO.md 5.10).
 std::string grant_missing(const HostRequirement &req, const Widget *mount) {
   if (!mount)
     return held_alone(req.name) ? std::string() : req.name;
@@ -1334,6 +1336,18 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
         missing += " " + o + " (" + bad + ")";
       else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
         missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  if (req.name == "proc.run") { // what hold_grants refused it, of what it asked for
+    if (req.optional)
+      return {};
+    std::string missing;
+    for (const std::string &r : g.refused) {
+      if (r == "proc.run")
+        return req.name;
+      if (r.rfind("proc.run ", 0) == 0)
+        missing += r.substr(8); // " <entry>"
     }
     return missing.empty() ? std::string() : req.name + missing;
   }
@@ -1943,11 +1957,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     }
     rt_.set_channel_policy(declared, global, lr.lint.channels == LintConfig::Mode::Strict,
                            lr.lint.quiet);
-    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:
+    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:; IO-1b tee:
     for (const ChannelDecl &c : lr.channels)
       if (c.has_flow())
-        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full});
-    rt_.set_channel_flow(std::move(flows));
+        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full, c.tee});
+    for (std::string &w : rt_.set_channel_flow(std::move(flows))) // a copy left out, named
+      lr.warnings.push_back(std::move(w));
   } else {
     rt_.set_channel_policy({}, {}, false, false); // a previous document's must not carry over
     rt_.set_channel_flow({});
