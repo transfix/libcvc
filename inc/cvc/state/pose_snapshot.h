@@ -11,6 +11,7 @@
 #ifndef __CVC_STATE_POSE_SNAPSHOT_H__
 #define __CVC_STATE_POSE_SNAPSHOT_H__
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -54,6 +55,16 @@ struct pose_snapshot {
   static constexpr std::uint32_t kCarriesJoints = 2;
   std::uint32_t carries = 0;
 };
+
+// The snapshot as the transports carry it: proto/state_transport.proto's Frame with its
+// pose_snapshot set, the bytes of one WebSocket binary message from a relay. For a recording of a
+// pose stream (`cvc mujoco walk --record`) and for a reader that is not a libcvc transport, such as
+// a game engine's client. Empty in a build without the transports' protobuf (CVC_ENABLE_WS and
+// CVC_ENABLE_GRPC both off).
+std::string encode_pose_snapshot_frame(const pose_snapshot &snap);
+// The other way. False, with OUT untouched, for bytes that are not a Frame carrying a pose
+// snapshot, and in a build without the transports' protobuf.
+bool decode_pose_snapshot_frame(const void *data, std::size_t n, pose_snapshot &out);
 
 } // namespace cvc
 

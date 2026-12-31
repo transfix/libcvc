@@ -22,9 +22,13 @@
 // this same code. The label, then one item, the box (an InvisibleButton, which takes the pointer),
 // and in it, clipped to it, the background and the core's primitives in their order:
 //
-// - a fill's triangles as they are, each vertex in its colour, then its outline as an antialiased
-//   one-px line in its colour, so the edge is smooth and the seams between triangles never show
-//   (an opaque fill's only: over a translucent one the line would draw a darker rim);
+// - a fill by its CanvasEdge. Line (a shape's): its triangles as they are, each vertex in its
+//   colour, then its outline as an antialiased one-px line in its colour, so the edge is smooth and
+//   the seams between triangles never show (an opaque fill's only: over a translucent one the line
+//   would draw a darker rim). Hard: its triangles alone, unantialiased, each px the fill's or not,
+//   as AddRectFilled draws (a rectangle's two as AddRectFilled writes them: four vertices). Smooth:
+//   each contour as AddConvexPolyFilled fills it, antialiased half a px either side of its edge (a
+//   gradient's triangles as they are);
 // - a hairline as ImGui's antialiased polyline;
 // - a text's pieces in the faces rich_text draws them in (ImGuiBackend::text_faces), placed from
 //   its anchor and turned there by its angle;
@@ -40,8 +44,9 @@
 // (ImGuiVtxSplit, ImGuiOverlay), so a canvas of any size is drawn whole.
 //
 // The box is the document's px at the UI's size. The core maps the pointer (px from the box's top
-// left, reported here) into canvas units, hit tests and runs the handlers; this file only lays
-// out, draws and reports.
+// left, reported here, with a press's count and, for a fixed widget that asks, Delete or Backspace
+// over the box) into canvas units, hit tests and runs the handlers; this file only lays out, draws
+// and reports.
 
 #include <algorithm>
 #include <array>
@@ -294,12 +299,96 @@ struct Pen {
       polyline(p.data() + from, n - from, col, false, thick);
   }
 
+  // A fixed widget's rectangle (CanvasEdge::Hard, CV8c): its two triangles as ImGui's
+  // AddRectFilled writes one, four vertices and six indices, the shared diagonal kept, so it covers
+  // the same px in the same colours. False where the fill is anything else (more triangles, or two
+  // that are not one rectangle's corners in one colour a corner).
+  bool rect(const ariadne::CanvasFill &f, ImU32 flat) {
+    if (f.xy.size() != 12 || f.contours.size() != 1 || f.contours[0].size() != 8)
+      return false;
+    const std::vector<float> &c = f.contours[0];
+    float x0 = c[0], x1 = c[0], y0 = c[1], y1 = c[1];
+    for (std::size_t k = 0; k < 4; ++k) {
+      x0 = std::min(x0, c[2 * k]);
+      x1 = std::max(x1, c[2 * k]);
+      y0 = std::min(y0, c[2 * k + 1]);
+      y1 = std::max(y1, c[2 * k + 1]);
+    }
+    // Each vertex one of the corners (x0|x1, y0|y1): its corner's number, its colour the corner's.
+    int corner[6];
+    ImU32 col[4] = {0, 0, 0, 0};
+    bool seen[4] = {false, false, false, false};
+    for (std::size_t v = 0; v < 6; ++v) {
+      const float x = f.xy[2 * v], y = f.xy[2 * v + 1];
+      if ((x != x0 && x != x1) || (y != y0 && y != y1))
+        return false;
+      const int k = (x == x0 ? 0 : 1) + (y == y0 ? 0 : 2);
+      const ImU32 cv = v < f.rgba.size() ? f.rgba[v] : flat;
+      if (seen[k] && col[k] != cv)
+        return false;
+      seen[k] = true;
+      col[k] = cv;
+      corner[v] = k;
+    }
+    if (!(seen[0] && seen[1] && seen[2] && seen[3]) || x0 == x1 || y0 == y1)
+      return false;
+    // The diagonal: the two corners both triangles hold; then each triangle's third.
+    int diag[2], nd = 0, third[2] = {-1, -1};
+    for (int a = 0; a < 3; ++a) {
+      bool both = false;
+      for (int b = 3; b < 6; ++b)
+        both = both || corner[a] == corner[b];
+      if (both && nd < 2)
+        diag[nd++] = corner[a];
+      else
+        third[0] = corner[a];
+    }
+    for (int b = 3; b < 6; ++b)
+      if (nd == 2 && corner[b] != diag[0] && corner[b] != diag[1])
+        third[1] = corner[b];
+    if (nd != 2 || third[0] < 0 || third[1] < 0 || third[0] == third[1])
+      return false;
+    const int order[4] = {diag[0], third[0], diag[1], third[1]};
+    dl->PrimReserve(6, 4);
+    const ImDrawIdx i0 = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+    for (const int k : order)
+      dl->PrimWriteVtx(to(k & 1 ? x1 : x0, k & 2 ? y1 : y0), white, col[k]);
+    const ImDrawIdx idx[6] = {0, 1, 2, 0, 2, 3};
+    for (const ImDrawIdx i : idx)
+      dl->PrimWriteIdx(static_cast<ImDrawIdx>(i0 + i));
+    return true;
+  }
+
   void fill(const ariadne::CanvasFill &f) {
+    const ImU32 flat = ariadne::canvas_pack(f.color);
+    // A fixed widget's mark or outline (CanvasEdge::Smooth, CV8b): each contour as ImGui fills a
+    // convex polygon, antialiased within half a px either side of the edge, its points turned
+    // clockwise (y down) where they run the other way.
+    if (f.edge == ariadne::CanvasEdge::Smooth && !f.gradient) { // a flat fill's rgba is its colour
+      for (const std::vector<float> &c : f.contours) {
+        const std::size_t n = c.size() / 2;
+        if (n < 3)
+          continue;
+        pts.resize(n);
+        double area = 0.0;
+        for (std::size_t k = 0; k < n; ++k)
+          pts[k] = to(c[2 * k], c[2 * k + 1]);
+        for (std::size_t k = 0; k < n; ++k) {
+          const ImVec2 &a = pts[k], &b = pts[(k + 1) % n];
+          area += static_cast<double>(a.x) * b.y - static_cast<double>(b.x) * a.y;
+        }
+        if (area < 0.0)
+          std::reverse(pts.begin(), pts.end());
+        dl->AddConvexPolyFilled(pts.data(), static_cast<int>(n), flat);
+      }
+      return;
+    }
+    if (f.edge == ariadne::CanvasEdge::Hard && rect(f, flat))
+      return;
     // The triangles: a chunk a reserve, each under 65,536 vertices (ImGui moves to a new vertex
     // offset between reserves where one would pass it).
     constexpr std::size_t kChunk = 8192; // triangles
     const std::size_t verts = f.xy.size() / 2, tris = verts / 3;
-    const ImU32 flat = ariadne::canvas_pack(f.color);
     for (std::size_t t0 = 0; t0 < tris; t0 += kChunk) {
       const std::size_t n = std::min(kChunk, tris - t0);
       dl->PrimReserve(static_cast<int>(3 * n), static_cast<int>(3 * n));
@@ -310,8 +399,9 @@ struct Pen {
       }
     }
     // The edge: an opaque fill's outlines as antialiased one-px lines in its colour (a gradient's
-    // segment by segment, in pieces each in the colour at its middle).
-    if (!(dl->Flags & ImDrawListFlags_AntiAliasedFill))
+    // segment by segment, in pieces each in the colour at its middle); none on a fixed widget's,
+    // whose triangles (CanvasEdge::Hard) cover each px or not, as AddRectFilled's did.
+    if (f.edge != ariadne::CanvasEdge::Line || !(dl->Flags & ImDrawListFlags_AntiAliasedFill))
       return;
     for (const std::vector<float> &c : f.contours) {
       const std::size_t n = c.size() / 2;
@@ -406,7 +496,7 @@ struct Pen {
         if (f.italic) // lean the glyphs right about the baseline
           for (int v = gv0; v < dl->VtxBuffer.Size; ++v)
             dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
-        if (p.link >= 0) {
+        if (p.link >= 0 || (p.style & ariadne::text_style::underline)) {
           const float uy = std::floor(base_y + std::max(1.0f, fs / 12.0f));
           dl->AddLine(ImVec2(x0, uy), ImVec2(x0 + p.w * s, uy), p.rgba, 1.0f);
         }
@@ -597,9 +687,17 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   const auto finish = [&] {
     ImGui::PopID();
     if (beside) {
+      const ImGuiLastItemData box = ImGui::GetCurrentContext()->LastItemData;
       ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
       ImGui::AlignTextToFramePadding(); // on the line a slider's label is on
       ImGui::TextUnformatted(label, end);
+      // One item, as a slider and its label are: a tooltip set next is for the pointer on either.
+      ImGuiLastItemData &item = ImGui::GetCurrentContext()->LastItemData;
+      const ImRect text = item.Rect;
+      item = box;
+      item.Rect.Add(text);
+      if (ImGui::IsMouseHoveringRect(item.Rect.Min, item.Rect.Max))
+        item.StatusFlags |= ImGuiItemStatusFlags_HoveredRect;
     }
   };
   // Its id: spec.id where its label is computed (a chart's or a plot's title), so a title that
@@ -640,11 +738,27 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   ev.drag_started = ImGui::IsItemActivated();
   ev.dragging = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
   ev.drag_ended = ImGui::IsItemDeactivated();
+  ev.held = ImGui::IsItemActive();
   const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
   ev.dx = drag.x / s;
   ev.dy = drag.y / s;
   ev.button = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ev.clicked || ev.drag_ended ? 1 : 0;
-  ev.double_clicked = ev.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+  // CV8c: the press's count (2: a double-click, within ImGui's time and distance), and a fixed
+  // widget's Delete or Backspace with the pointer over it, while its window has the focus and no
+  // field takes the keyboard: a key typed for another window, or for the application in front, is
+  // not its. In no window of Ariadne's it is the main view's, which has the focus when ImGui has no
+  // focused window (focus_main_view).
+  ev.clicks = ev.drag_started ? io.MouseClickedCount[ImGuiMouseButton_Left] : 0;
+  const bool window_has_focus =
+      ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+      (m_windowStylePushes.empty() && ImGui::GetCurrentContext()->NavWindow == nullptr);
+  if (spec.hover_keys && ev.hovered && window_has_focus && !io.WantTextInput) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false))
+      ev.key = "Delete";
+    else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false))
+      ev.key = "Backspace";
+  }
+  ev.input = true; // prims_for gets this whole event
   // The wheel over a box that takes it is its own: its window does not scroll with it.
   if (spec.takes_wheel && ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY))
     ev.wheel = io.MouseWheel;
@@ -678,7 +792,9 @@ void ImGuiBackend::draw_canvas_on(ImDrawList *dl, const ariadne::CanvasSpec &spe
   const ImVec2 p0(x0, y0), p1(x1, y1);
   const float bw = x1 - x0, bh = y1 - y0;
   const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
-  dl->PushClipRect(p0, p1, true);
+  // The box, and as far past it as the drawing may reach (CV8b: a heatmap's picked cell's outline).
+  const float bleed = std::max(spec.bleed, 0.0f) * s;
+  dl->PushClipRect(ImVec2(p0.x - bleed, p0.y - bleed), ImVec2(p1.x + bleed, p1.y + bleed), true);
   if (spec.has_background) {
     int W = 0, H = 0;
     const unsigned int tex =
@@ -717,8 +833,15 @@ void ImGuiBackend::draw_canvas_on(ImDrawList *dl, const ariadne::CanvasSpec &spe
   };
 
   const std::size_t nprims = spec.prims ? spec.prims->size() : 0;
+  bool boxed = false; // the clip is the box alone (CanvasPrim::clip_to_box), not the box and bleed
   for (std::size_t pi = 0; pi < nprims; ++pi) {
     const ariadne::CanvasPrim &p = (*spec.prims)[pi];
+    if (bleed > 0.0f && p.clip_to_box != boxed) {
+      boxed = p.clip_to_box;
+      const float g = boxed ? 0.0f : bleed;
+      dl->PopClipRect();
+      dl->PushClipRect(ImVec2(p0.x - g, p0.y - g), ImVec2(p1.x + g, p1.y + g), true);
+    }
     if (const auto *f = std::get_if<ariadne::CanvasFill>(&p.what)) {
       pen.sampler(false);
       pen.fill(*f);
