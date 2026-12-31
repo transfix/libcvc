@@ -32,6 +32,13 @@ struct InputEvent {
     MouseButtonDown,
     MouseButtonUp,
     MouseWheel,
+    // The window lost or gained the system's keyboard focus; no other field. A page the browser
+    // hides counts as one that lost it. For the host: on the first it lets every held key go
+    // (cvc::ariadne::Runtime::post_focus_lost), and until the second it reads no gamepad. A window
+    // without the focus as attach() takes it says so first. Only cvcGL's SDL window and the browser
+    // report them: a window VTK made does not.
+    FocusLost,
+    FocusGained,
   };
   Kind kind = Kind::KeyDown;
 
@@ -75,10 +82,11 @@ public:
   bool attach(vtkRenderWindow *window);
   bool attached() const;
 
-  // This frame's keyboard/mouse events, translated (other event types — quit, window, etc. — are
-  // left for the host to handle). Attached to cvcGL's SDL window, the ones its interactor handed
-  // over; to VTK's window, VTK's keys. Not attached, it drains SDL's queue itself, but only while
-  // no cvcGL SDL window is open (that queue is the window's then). Empty when not available.
+  // This frame's keyboard, mouse and window-focus events, translated, in order (other event types —
+  // quit, resize, etc. — are left for the host to handle). Attached to cvcGL's SDL window, the ones
+  // its interactor handed over; to VTK's window, VTK's keys. Not attached, it drains SDL's queue
+  // itself, but only while no cvcGL SDL window is open (that queue is the window's then). Empty
+  // when not available.
   std::vector<InputEvent> poll();
 
   // Release the events subsystem (refcounted; safe to call more than once). Called by the dtor.
@@ -96,6 +104,15 @@ private:
   unsigned long vtkKeyTags_[2] = {0, 0};
   std::vector<std::string> held_; // VTK's keys down, to mark a repeat
   bool attach_vtk_keys(vtkRenderWindow *window);
+  // attach() found the page without the focus: SDL's browser window takes itself to have it from
+  // the start, so the page's first focus is no event of SDL's, and poll() watches for it.
+  bool awaitPageFocus_ = false;
+  void focus_at_attach(void *sdlWindow);
+  // Until then SDL's word that the window gained the focus is wrong: it says so as it makes the
+  // window, and again when a page nobody has clicked is uncovered.
+  bool too_early(const InputEvent &e) const {
+    return awaitPageFocus_ && e.kind == InputEvent::Kind::FocusGained;
+  }
 };
 
 } // namespace gl
