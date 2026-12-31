@@ -3169,7 +3169,7 @@ keys set how the tooltip looks:
 tooltip:
   text: Drag to move the slice
   max_width: 360          # px, or "N%" of the screen: the text wraps no wider
-  font: {size: 15}
+  font: {family: mono, size: 15, weight: bold}
   color: "#e0e0e0"
   background: "#202428"
   padding: [10, 6]
@@ -3181,10 +3181,12 @@ tooltip:
   width or height. A tooltip is never larger than the screen, as above: a size past the screen is
   the screen's. With both `width:` and `max_width:`, the smaller wins, and the same for the
   heights. Content taller than the tooltip is cut at its foot.
-- **Font.** `font:` is a map of `family:`, `size:` (px, 6 to 96) and `weight:` (100 to 900).
-  ImGui draws `size:` now. `family:` and `weight:` draw once the backends load fonts at run time
-  (themes, TH7); until then they draw in the UI's font, without a warning. A terminal draws in its
-  own font.
+- **Font.** `font:` takes the forms of a widget's `font:` (below, `$defs/font`): a family's name,
+  or a map of `family:`, `size:` (px at UI size 100 %, or a percent), `weight:` (100 to 900,
+  `normal` or `bold`) and `style:` (`normal` or `italic`). Each part it leaves out is the font
+  around the widget, the one the tooltip is drawn in without a `font:`, and a percent is of that
+  font's size. ImGui picks the face as for a widget: the family's bold face from 600, its italic
+  face, else the nearest it has. A terminal draws in its own font.
 - **Colours.** `color:` is the text's colour, `background:` the fill, and `border:` the border's
   colour, or `none` for no border. Each takes the forms of §10.2 `color:`, including a key's or an
   expression's value, read each frame.
@@ -3206,8 +3208,9 @@ tooltip:
   tooltip stays inverse. A `border:` that is a colour draws a frame. The picture is drawn in half
   blocks above the text, on at most half the tooltip's rows, or all of them with no text. tvision
   draws a tooltip with options on the rows above its status line, never in the line.
-- A key the reader does not know warns. A size, colour, font or padding it cannot read warns, and
-  that key is left out. A map with neither `text:` nor `image:` is no tooltip.
+- A key the reader does not know warns. A size, colour or padding it cannot read warns, and that
+  key is left out; in `font:` only the part it cannot read is, as in a widget's `font:`. A map with
+  neither `text:` nor `image:` is no tooltip.
 - A heatmap's and a canvas's tooltip take the map too, and their tokens fill its `text:`.
 
 Joe settled the options' design on 2026-12-26 ("Take all recommended"):
@@ -3218,6 +3221,9 @@ Joe settled the options' design on 2026-12-26 ("Take all recommended"):
 - a picture that is never enlarged;
 - half blocks on a terminal;
 - colours in `color:`'s forms, with role names coming for every colour at once (TH6).
+
+Since TH3 loaded fonts at run time, a tooltip's `font:` takes the forms of a widget's `font:`, and
+ImGui draws its family, weight and style.
 
 #### `autofocus:`
 
@@ -3250,6 +3256,7 @@ font around it: the nearest `font:` above it, and at the top the UI font.
   `{size: N}`), a size not above 0, a weight outside 100 to 900, a style other than `normal` or
   `italic`, or another key. On a custom type `font:` is one of its props, its handler's to read
   (§10.4), as `background:` is.
+- A tooltip's `font:` (`tooltip:` above) takes the same forms, inside the widget's font.
 - A terminal draws in its own font and ignores `font:`.
 
 #### `repeat:`
