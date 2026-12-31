@@ -1607,7 +1607,8 @@ TEST(AriadneChart, ADragPansAndADoubleClickFollows) {
   d.frame();
   CanvasEvent dbl;
   dbl.x = d.mid();
-  dbl.double_clicked = true;
+  dbl.drag_started = true;
+  dbl.clicks = 2; // the second press of a double-click (CV8c)
   d.with(dbl);
   EXPECT_EQ(get(d.app, "doc.view.hi"), "");
   EXPECT_EQ(d.spec().x_hi, 100.0);
@@ -1782,7 +1783,8 @@ TEST(AriadneChart, AnOverviewsBrushMovesResizesAndFollows) {
 
   CanvasEvent dbl;
   dbl.x = d.px(20.0);
-  dbl.double_clicked = true;
+  dbl.drag_started = true;
+  dbl.clicks = 2; // the second press of a double-click (CV8c)
   d.event(dbl);
   d.be.pointer_on = -1;
   d.frame();

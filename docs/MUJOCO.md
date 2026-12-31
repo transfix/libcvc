@@ -862,6 +862,53 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   The result has the settled and final height, tilt and speed, the worst tilt and the largest
   displacement, fell or recovered, and the energy books.
 
+
+### `cvc mujoco walk`: the G1's pose stream, for another engine
+
+```bash
+# serve it, as a relay would, to a viewer whose Hello is "unreal" (Ctrl-C ends it)
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --listen 127.0.0.1:7465 --loop
+# or record it, with MuJoCo's own pose of every body to check a reader against
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --record g1_tour.cvcpose \
+    --bodies g1_tour_bodies.csv --bodies-every 4
+```
+
+`walk` runs `g1_walker` on a script of velocity commands. It drives the walker as a room drives a
+humanoid@1 avatar (`avatar_world::drive_humanoid`): each holon tick advances MuJoCo by the steps
+that tick reaches, and a fall stands the G1 up again where it fell. Its pose goes out as a relay
+sends a viewer's. The stream is a `pose_stream_encoder`'s snapshots every `--send-every` ticks
+(default 2, so 60 a second at the default `--rate` of 120). Each snapshot carries the avatar's
+feet (`walker_feet`) as its pose and the humanoid@1 joint block about 30 times a second. A
+keyframe comes every 2 s, and the stream restarts whenever a viewer connects or leaves.
+
+- `--script` takes either `tour`, the built-in 28 s script, or a file of lines `t vx vy wz`. Each
+  line's command holds until the next line's time, and the last line's `t` ends the script. The
+  tour stands, walks at 0.5 m/s, walks while turning, runs at 1 m/s, turns the other way, steps
+  aside, then stops. `--seconds` cuts the run short, and `--loop` repeats the script.
+- `--listen HOST:PORT` serves the stream on a WebSocket (`state_transport_ws`, so it needs
+  `CVC_ENABLE_WS`), paced to the wall clock. It writes only to connections whose Hello carries
+  the node id `--viewer` (default `unreal`). Each binary message is one transport `Frame`
+  (`proto/state_transport.proto`) with its `pose_snapshot` set, exactly as a relay's WebSocket
+  sends it.
+- `--record FILE` writes a `.cvcpose` recording. Its layout:
+  1. `CVCPOSE1`;
+  2. a little-endian uint32 giving the length of a JSON header, then the header itself, e.g.
+     `{"format":"cvcpose","version":1,"tick_hz":120,"pid":"g1","skeleton":"g1",...}`;
+  3. the frames, each a little-endian uint32 length followed by one `Frame` holding a pose
+     snapshot (`encode_pose_snapshot_frame`, `pose_snapshot.h`), in the order sent.
+
+  Read it with `pose_stream_decoder`, after `decode_pose_snapshot_frame` on each frame.
+- `--bodies FILE` writes a CSV with columns `tick,body,x,y,z,qw,qx,qy,qz`. Each row is MuJoCo's
+  world pose of one of the G1's 30 bodies (`g1_body_name`), taken at a tick whose snapshot
+  carries a joint block (or at every Nth such tick, with `--bodies-every N`). The block's
+  kinematics (`g1_body_poses`), run on the stream's feet plus the block's pelvis, give the same
+  poses to within the stream's quantization: 1 mm, 1/32767, and 2^-16 of each joint's range. A
+  reader in another engine checks its decoder and skeleton against these rows.
+
+The command prints `{"ticks", "tick_hz", "snapshots", "joint_blocks", "falls", "walked_m"}`.
+CVC-DBG/unreal_simulator's `CvcPose` module reads this stream: live, from `--listen`, or from a
+recording. Its G1 pawn poses the Menagerie's meshes from it.
+
 ## Not here yet
 
 - **Trained Go2 policies.** The Go2 lab runs a hand-written stand-in (The Go2 lab, above). A trained
