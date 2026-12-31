@@ -2049,16 +2049,30 @@ TEST(AriadneCanvasTerminal, AChartIsAPicture) {
 
 // docs/roadmap/ARIADNE_THEMES.md 5.4: under `terminal: theme` a chart's tick and axis labels are
 // the look's `muted`, its series the look's slots, and a canvas's shape and text with no colour of
-// their own its `text`, so nothing is a pale grey on a light window. A new look draws both again;
-// `own` keeps the terminal's own text and the greys.
+// their own its `text`, so nothing is a pale grey on a light window; a tf_editor's axis and a
+// heatmap's labels alike. A new look draws them again; `own` keeps the terminal's own text and the
+// greys.
 TEST(AriadneCanvasTerminal, ALooksColoursReachChartsAndCanvases) {
   REQUIRE_FTXUI();
   cvc::app app;
   TvisionBackend be(colour());
   Runtime rt(app, "doc");
   rt.set_backend(&be);
-  rt.set_root(group({window("W", {loss_chart()}), window("V", {board(80, 48)})}));
+  HeatmapStop low, high;
+  low.at = 0.0;
+  high.at = 10.0;
+  high.rgb[1] = 1.0f;
+  rt.set_root(group({window("W", {loss_chart()}), window("V", {board(80, 48)}),
+                     window("E", {tf_editor("Transfer", "tf")}),
+                     window("H", {heatmap("Load", "load", {low, high})})}));
   seed_loss(app);
+  put(app, "doc.tf",
+      R"({"color":[[0,0,0,0],[1,1,1,1]],"alpha":[[0,0],[1,1]],"isocontours":[],"domain":"auto"})");
+  put(app, "doc.tf.range", "0,255");
+  put(app, "doc.load.rows", "1");
+  put(app, "doc.load.cols", "2");
+  put(app, "doc.load.cells.0.0", "5");
+  put(app, "doc.load.row_labels", "alpha");
   shape(app, "plan", "bar", {{"kind", "rect"}, {"x", "0"}, {"y", "0"}, {"w", "80"}, {"h", "16"}});
   shape(app, "plan", "runs",
         {{"kind", "text"},
@@ -2116,6 +2130,11 @@ TEST(AriadneCanvasTerminal, ALooksColoursReachChartsAndCanvases) {
     EXPECT_EQ(cell(rows, "copl").bg, rgb("48", UiRole::code));
     EXPECT_EQ(cell(rows, "pl").ch, "p");
     EXPECT_EQ(cell(rows, "pl").fg, "") << "the window's text colour";
+    rows = draw("E", 60, 26);
+    EXPECT_EQ(cell(rows, "255").fg, rgb("38", UiRole::muted)) << "tf_editor's axis";
+    rows = draw("H", 40, 10);
+    EXPECT_EQ(cell(rows, "alpha").ch, "a");
+    EXPECT_EQ(cell(rows, "alpha").fg, "") << "a heatmap's label: the window's text colour";
   }
 
   UiLook own = resolve_ui_look(default_ui_theme(), UiMode::light, {}, {});
@@ -2128,6 +2147,7 @@ TEST(AriadneCanvasTerminal, ALooksColoursReachChartsAndCanvases) {
   rows = draw("V", 30, 8);
   EXPECT_TRUE(half(rows, "38;2;254;254;254"));
   EXPECT_EQ(cell(rows, "copl").bg, "48;5;237");
+  EXPECT_EQ(cell(draw("E", 60, 26), "255").fg, "38;2;153;153;153");
 }
 
 namespace {
