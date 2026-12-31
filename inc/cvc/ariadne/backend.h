@@ -1095,6 +1095,18 @@ public:
     if (text && *text)
       set_tooltip(text);
   }
+  // §8.4 the main window's canvas's tooltip, at the pointer. No item is drawn for the canvas, so it
+  // is not the last item's: the core gives one only while the pointer is over the canvas and over
+  // no window, as the last input it was posted says. A backend that knows this frame's pointer
+  // asks it again (ImGui: a pointer, and none of its windows wants it). `o`: the canvas's options,
+  // as set_tooltip_styled's; null for the text alone. Default: as the last item's, which a backend
+  // that asks whether its last item is hovered refuses; ImGui and FTXUI show it at the pointer.
+  virtual void set_main_window_tooltip(const char *text, const TooltipOptions *o) {
+    if (o)
+      set_tooltip_styled(text, *o);
+    else if (text && *text)
+      set_tooltip(text);
+  }
   // §5.11 `badge:` on a picture: TEXT shown over the item just drawn (its picture dimmed under
   // it), a media grid's "+3" on its last tile. The picture stays the last item, so its on_click,
   // hover and tooltip are its own. Capabilities::badge says the backend shows it; the ImGui one
