@@ -334,8 +334,10 @@ bool reaches_channel(intrinsics_context *ctx, const std::string &key) {
     return true;
   if (sandboxed)
     return false;
-  // A strict policy's declared channels (an unchrooted program's are their own keys) and globals.
-  if (root.empty() && std::find(p->declared.begin(), p->declared.end(), key) != p->declared.end())
+  // A strict policy's declared channels (an unchrooted program's are their own keys), the reserved
+  // stdin, stdout and stderr (IO-2: no declaration needed), and globals.
+  if (root.empty() && (is_stdio_name(key) ||
+                       std::find(p->declared.begin(), p->declared.end(), key) != p->declared.end()))
     return true;
   return std::find(p->global.begin(), p->global.end(), key) != p->global.end();
 }
@@ -366,6 +368,7 @@ void admit(intrinsics_context *ctx, scheduler_base &home, const execute_options 
   p.owner = opts.owner;
   p.owner_root = opts.owner_root;
   p.parent_pid = opts.parent_pid;
+  p.stdio = opts.stdio; // IO-2: its restorer's, as a spawned child's (a bound process has none)
   p.priority = opts.priority;
   p.priority_floor = opts.priority_floor;
   p.priority_floor_explicit = opts.priority_floor_explicit;
@@ -426,8 +429,10 @@ value_t intrinsic_restore(intrinsics_context *ctx, call_args args) {
                              value_t(static_cast<int64_t>(decoded.priority))};
     opts = restore_options(ctx, asked, clamped);
     restore_env r;
-    if (ctx->spawn_context) {
-      spawn_setup s = ctx->spawn_context(*ctx);
+    // Bound stdio needs a print that reads the binding, which the bare builtins' never does (IO-2),
+    // so that child gets the plain intrinsics' context, as spawn's does.
+    if (ctx->spawn_context || (opts.stdio && opts.stdio->any_bound())) {
+      spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
       r.env = std::move(s.env);
       r.keep_alive = std::move(s.context);
       r.context = s.intrinsics;

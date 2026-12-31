@@ -419,10 +419,14 @@ public:
   int geom(const std::string &n) const override {
     return mj_name2id(_m.get(), mjOBJ_GEOM, n.c_str());
   }
+  int joint(const std::string &n) const override {
+    return mj_name2id(_m.get(), mjOBJ_JOINT, n.c_str());
+  }
   std::string actuator_name(int i) const override { return name_of(_m.get(), mjOBJ_ACTUATOR, i); }
   std::string body_name(int b) const override { return name_of(_m.get(), mjOBJ_BODY, b); }
   std::string geom_name(int g) const override { return name_of(_m.get(), mjOBJ_GEOM, g); }
   int geom_body(int g) const override { return _m->geom_bodyid[g]; }
+  int body_parent(int b) const override { return _m->body_parentid[b]; }
   int terrain_geom() const override { return _terrain; }
   int actuator_joint(int i) const override { return at(i).joint; }
   int actuator_qpos(int i) const override { return at(i).qpos; }
@@ -554,6 +558,11 @@ public:
     refresh();
     const mjtNum *q = _d->xquat + 4 * b;
     return {q[0], q[1], q[2], q[3]};
+  }
+  vec3 geom_position(int g) override {
+    refresh();
+    const mjtNum *p = _d->geom_xpos + 3 * g;
+    return {p[0], p[1], p[2]};
   }
 
   std::vector<double> actuator_forces() const override { return _forces; }

@@ -343,6 +343,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 
 ```lisp
 (<- area (* w h))
+(<- y (* (post++ x) 2))
 (if (== (& n 1) 1)
   (print "odd"))
 (<- mask (| (<< 1 bit) (& flags 0xFF)))
@@ -355,6 +356,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 
 ```clew printed
 area <- w * h
+y <- x++ * 2
 if n & 1 == 1
   print "odd"
 mask <- 1 << bit | flags & 255
@@ -400,6 +402,42 @@ title <- name .. " (" .. kind .. ")"
   back, and prefix inside parentheses.
 
 The grammar's [Infix](STATE_EXEC_GRAMMAR.md#infix) section has the exact rules and errors.
+
+## Increment and decrement
+
+`++x` adds 1 to a place and gives the new value; `x++` adds 1 and gives the old one, as in C
+(Joe, 2026-12-25). `--x` and `x--` subtract. The place is any place `<-` writes.
+
+```lisp
+(post++ hits)
+(<- n (post++ i))
+(<- n (++ i))
+(post++ (ref "stats.hits"))
+(post-- (at row i))
+(<- total (+ total (at xs (post++ k))))
+```
+
+```clew
+hits++
+n <- i++
+n <- ++i
+@stats.hits++
+row[i]--
+total <- total + xs[k++]
+```
+
+- **Joined.** Write the `++` against its place, with no space: `x ++` is a call of `x`. They
+  work in either dialect and inside parentheses: `(print i++)`.
+- **Binding.** They bind tighter than every operator, an index tighter still: `++row[i]` steps
+  the element, and `- x++` is `-(x++)`.
+- **State.** `@stats.hits++` is one atomic update of the node, so two processes counting at once
+  lose nothing. A node never written counts as 0.
+- **Names.** `n++` changes `n` where it is bound, a global from inside a function too, and `n`
+  must be bound already.
+- Arguments run left to right, so `i++ + i++` has one answer.
+
+The grammar's [Increment and decrement](STATE_EXEC_GRAMMAR.md#increment-and-decrement) section has
+the exact rules.
 
 ## Scope: `<-` and `<<-`
 

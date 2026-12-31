@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/tooltip_options.h>
 #include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
@@ -63,6 +64,7 @@ public:
   // opens without it.
   void focus_main_view() override;
   void next_window_unfocused() override;
+  void next_window_behind(const std::vector<std::string> &ids) override; // under all of those
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
   // begin_window) and the text field just drawn (post input_text / message_input).
   bool reports_focus() const override { return true; }
@@ -89,6 +91,8 @@ public:
   void begin_font(const cvc::ariadne::WidgetFont &f) override;
   void end_font() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
+  // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
+  void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -174,6 +178,7 @@ public:
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
+  bool item_shows_tooltip() override; // §10.2
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
@@ -531,6 +536,7 @@ private:
   bool m_lift = false;     // the next window to the front, not focused (raise_next_window)
   bool m_focusMain = false; // SH20 focus_main_view: FocusWindow(nullptr) at the next begin_frame
   bool m_unfocused = false; // SH20 next_window_unfocused: the next Begin, NoFocusOnAppearing
+  std::vector<std::string> m_behind; // the next window opens behind these (next_window_behind)
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;

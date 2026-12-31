@@ -95,8 +95,9 @@ public:
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
-    // at Rgb24, and tvision draws each colour as the nearest the terminal has.
-    enum class Palette { Auto, Rgb24, Colors256, Colors16 };
+    // at Rgb24, and tvision draws each colour as the nearest the terminal has. Mono is a terminal
+    // with no colour, as FTXUI takes one under NO_COLOR: every cell in the terminal's own colours.
+    enum class Palette { Auto, Rgb24, Colors256, Colors16, Mono };
     Palette palette = Palette::Auto;
   };
 
@@ -134,6 +135,7 @@ public:
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
   void raise_next_window() override; // to the top, the focus left where it is (not hosted)
+  void next_window_behind(const std::vector<std::string> &ids) override; // hosted: ::behind
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
   // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
   // holding the focused widget, else the one last clicked or raised), the window under the
@@ -173,6 +175,7 @@ public:
   void begin_disabled() override;
   void end_disabled() override;
   void set_tooltip(const char *text) override;
+  void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
@@ -232,6 +235,7 @@ public:
 
   bool item_clicked() override;
   bool item_hovered() override;
+  bool item_shows_tooltip() override; // §10.2
   bool item_dragged() override;
   bool item_drag_started() override;
   bool item_drag_ended() override;
@@ -422,6 +426,7 @@ public:
     bool closable = false;
     bool resizable = true; // the user may resize it (§5.9 `resizable:`)
     bool raise = false;    // bring it to the front: the core raised it in this walk (§5.9)
+    std::vector<std::string> behind; // new, it goes behind these windows (next_window_behind)
     int x = 0, y = 0; // placement from the authored pos / persisted geometry / the host (cells)
     // Outer size per axis: the user's (user_sized), else the authored size, else 0 (fit the
     // content). A size the host gave the window to fit its content is never reported back here,
@@ -465,6 +470,12 @@ public:
   // when it needs more, the last row shown ends with `ellipsis`. At least one row.
   static std::vector<std::string> tooltip_rows(const std::string &text, int cols, int max_rows,
                                                const std::string &ellipsis);
+  // §10.2 whether this frame's tooltip has options (`tooltip:` as a map): a host draws it from
+  // render_tooltip's cells, above its status line, never in it.
+  bool tooltip_styled() const;
+  // §10.2 this frame's tooltip as cells, `cols` wide and as tall as it is, at most `max_rows`: its
+  // text wrapped to fit, in its colours, its frame and its picture in half blocks. Empty: none.
+  TermRows render_tooltip(int cols, int max_rows);
   // §5.28 / §5.30 the context menu open, for a host that shows it itself
   // (Options::host_draws_context_menu): `win`, its window ("" the body outside every window), the
   // cell it hangs from in that body, and its entries: the leaf's own (ids "ctx#<i>"), then the

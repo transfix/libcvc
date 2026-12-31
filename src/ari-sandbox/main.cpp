@@ -61,6 +61,8 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-hold APP FILE           when it is APP's, wait before anything else until FILE is there
+//                                  (the test says which application's process answers last)
 //   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
 //   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
 //   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
@@ -117,12 +119,14 @@
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <locale>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -412,6 +416,7 @@ int main(int argc, char **argv) {
   bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
+  [[maybe_unused]] std::string hold_app, hold_file;
   [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
   [[maybe_unused]] long slow_adopt_ms = 0;
   [[maybe_unused]] bool keep_token = false;
@@ -450,7 +455,10 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
-      else if (a == "--test-refuse-adopt")
+      else if (a == "--test-hold" && i + 2 < argc) {
+        hold_app = argv[++i];
+        hold_file = argv[++i];
+      } else if (a == "--test-refuse-adopt")
         refuse_adopt = true;
       else if (a == "--test-ignore-adopt")
         ignore_adopt = true;
@@ -481,6 +489,9 @@ int main(int argc, char **argv) {
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   if (start_delay_ms > 0) // a slow start: the shell sees it starting, however fast its frames go
     std::this_thread::sleep_for(std::chrono::milliseconds(start_delay_ms));
+  if (!hold_file.empty() && app == hold_app)
+    for (std::error_code ec; !std::filesystem::exists(hold_file, ec);)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
   for (long i = 0; i < print_lines; ++i) {
     std::printf("ari-sandbox-test stdout line %ld\n", i);
     std::fprintf(stderr, "ari-sandbox-test stderr line %ld\n", i);

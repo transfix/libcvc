@@ -437,6 +437,18 @@ f {a + b} c
 (reduce + 0 xs)
 ```
 
+## `++` and `--`
+
+- **Joined or not at all.** `x++` and `++x` are steps only joined to their place. `x ++` is two
+  items, a call of `x`, and a line `++ x` is the call `(++ x)`, which is the prefix step after all.
+- **A token decides.** The reader looks at a token's own characters: `a+++b` is one symbol,
+  `x+++` too (the text before the `++` ends in `+`), and `--5` is a symbol, since a digit doesn't
+  start a name. `post++` is the form's name, never a step on `post`.
+- **Paths.** `@a.b++` gives up the `++` of its last text, `@t.{i}++` and `@t.{i}.n--` likewise;
+  a node named `c++` is `@"c++"`.
+- **Values.** They are expressions: `y <- x++ * 2` reads `x`, adds 1 to it, and doubles the old
+  value.
+
 ## What the printer keeps in parentheses
 
 The printer (`print_source`, `print_script`, `to_clew`) writes a list as a line whenever the line

@@ -36,6 +36,10 @@ enum class special_form : std::uint8_t {
   assign,       // (<- place value): set, a state write, or set-nth / set-attr, by the place
   assign_outer, // (<<- name value): the nearest enclosing scope that binds the name
   ref,          // (ref seg ...): the state node at the joined path
+  incr,         // (++ place), ++x: the number there plus 1, stored; the new value
+  decr,         // (-- place), --x: minus 1; the new value
+  post_incr,    // (post++ place), x++: plus 1, stored; the old value
+  post_decr,    // (post-- place), x--: minus 1; the old value
 };
 
 /// The special form `name` names, or special_form::none. A switch on the length and a letter or
@@ -55,6 +59,10 @@ inline special_form special_form_of(std::string_view name) {
       candidate = sf::and_, spelled = "&&"; // C's spelling of and
     else if (name[0] == '|')
       candidate = sf::or_, spelled = "||"; // C's spelling of or
+    else if (name[0] == '+')
+      candidate = sf::incr, spelled = "++";
+    else if (name[0] == '-')
+      candidate = sf::decr, spelled = "--";
     else
       candidate = sf::if_, spelled = "if";
     break;
@@ -134,6 +142,12 @@ inline special_form special_form_of(std::string_view name) {
       break;
     case 'r':
       candidate = sf::return_, spelled = "return";
+      break;
+    case 'p':
+      if (name[4] == '+')
+        candidate = sf::post_incr, spelled = "post++";
+      else
+        candidate = sf::post_decr, spelled = "post--";
       break;
     default:
       return sf::none;

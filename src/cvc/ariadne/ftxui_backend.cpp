@@ -1146,6 +1146,7 @@ struct FtxuiBackend::Impl {
     bool maximizable = false;        // Window: drawn with a maximize marker
     bool resizable = true;           // Window: the user may resize it (hosted: the host)
     bool raise = false;              // Window: raised this walk (hosted: the host raises it)
+    std::vector<std::string> behind; // Window: it opens behind these (hosted: the host puts it so)
     bool focusable = false;          // ItemGroup: Tab reaches it, Enter fires it
     bool highlight = false;          // ItemGroup: lit while the pointer is over it
     // Window: its inside's width in cells, as far as the walk knows it (its own width, else the
@@ -1251,6 +1252,7 @@ struct FtxuiBackend::Impl {
       fx::Elements popups;
       bool resizable = true;
       bool raise = false;
+      std::vector<std::string> behind;
     };
     std::map<std::string, Body> bodies;
     std::vector<FtxuiBackend::HostedMenu> menus;
@@ -1285,6 +1287,12 @@ struct FtxuiBackend::Impl {
   fx::Element menubar;
   fx::Element root = fx::text("");
   std::string tooltip;
+  // §10.2 this frame's tooltip's options (`tooltip:` as a map), with tooltip_has_opts set.
+  TooltipOptions tooltip_opts;
+  bool tooltip_has_opts = false;
+  // §10.2 the tooltip as a block at most `cols` wide and `max_rows` tall, on a screen `screen_rows`
+  // tall (a percent height's): `h` its rows. Defined with the pictures' cells, below.
+  fx::Element tooltip_block(int cols, int screen_rows, int max_rows, int &h);
   std::string clipboard_out;            // OSC 52 escapes clipboard-set queued, for run() to write
   FtxuiBackend *self = nullptr;         // its clipboard_copy / clipboard_request (tvision's own)
   // §5.28 the context menu open: the item it opened on ("" none), the window and dropdown it is
@@ -1731,6 +1739,7 @@ struct FtxuiBackend::Impl {
   bool *pending_max = nullptr; // the next window's tree.<id>.maximized (next_window_maximize)
   bool raise_next = false;     // the next window comes to the front (focus_next_window)
   bool lift_next = false;      // ... without the focus (raise_next_window)
+  std::vector<std::string> behind_next; // the next window opens behind these (next_window_behind)
   bool next_resizable = true;  // the next window's `resizable:` (next_window_resizable)
   bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
@@ -2524,6 +2533,22 @@ struct FtxuiBackend::Impl {
   void raise(const std::string &win) {
     if (!win.empty())
       windows[win].z = ++z_top;
+  }
+
+  // `win` directly behind the one of `ids` furthest back, when one of them has been drawn: that
+  // one and every window over it move up by one.
+  void put_behind(const std::string &win, const std::vector<std::string> &ids) {
+    long at = 0;
+    for (const std::string &id : ids)
+      if (const auto w = windows.find(id); w != windows.end() && id != win && w->second.z > 0)
+        at = at == 0 ? w->second.z : std::min(at, w->second.z);
+    if (at == 0)
+      return;
+    for (auto &[id, w] : windows)
+      if (w.z >= at)
+        ++w.z;
+    ++z_top;
+    windows[win].z = at;
   }
 
   void set_focus(const std::string &id) {
@@ -3546,18 +3571,13 @@ struct FtxuiBackend::Impl {
       screen.push_back(std::move(l.el));
     for (fx::Element &p : popups)
       screen.push_back(std::move(p));
-    if (!tooltip.empty()) {
+    if (!tooltip.empty() || tooltip_has_opts) {
       // §10.2 wrapped to the terminal's columns, a cell of margin each side, on as many rows as it
       // needs up to half the screen, the last on the screen's last row: one that fits a row is
-      // drawn as it always was.
-      const std::vector<std::string> rows =
-          FtxuiBackend::tooltip_rows(tooltip, std::max(1, term_w - 2), std::max(1, term_h / 2),
-                                     self && self->unicode_glyphs() ? "\xE2\x80\xA6" : "...");
-      fx::Elements lines;
-      for (const std::string &r : rows)
-        lines.push_back(fx::text(" " + r + " "));
-      screen.push_back(place(fx::vbox(std::move(lines)) | fx::inverted | fx::clear_under, 0,
-                             std::max(0, term_h - static_cast<int>(rows.size()))));
+      // drawn as it always was. With options, as they say (tooltip_block).
+      int rows = 0;
+      fx::Element tip = tooltip_block(term_w, term_h, std::max(1, term_h / 2), rows);
+      screen.push_back(place(tip | fx::clear_under, 0, std::max(0, term_h - rows)));
     }
     if (!gfx_walk.empty())
       screen.push_back(std::make_shared<PixelFinish>(gfx_walk)); // after every layer
@@ -3652,6 +3672,7 @@ void FtxuiBackend::begin_frame() {
   m.frame_rate.clear(); // ARIADNE_SHELL.md 4.14 drawn again this frame, or not at all
   m.menubar = nullptr;
   m.tooltip.clear();
+  m.tooltip_has_opts = false;
   m.last_item.clear();
   m.item_groups.clear();
   m.ctx_areas.clear();
@@ -4264,6 +4285,11 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   // answers with select()), so the window stays where it is.
   if (m.lift_next && !raise && !m.opt.hosted)
     m.raise(wid);
+  // Behind (next_window_behind); hosted, the host places its window (HostedWindow::behind).
+  const std::vector<std::string> behind = std::move(m.behind_next);
+  m.behind_next.clear();
+  if (!behind.empty() && !raise && !m.lift_next && !m.opt.hosted)
+    m.put_behind(wid, behind);
   m.lift_next = false;
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
@@ -4304,6 +4330,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   f.maximizable = maximize != nullptr;
   f.resizable = m.next_resizable;
   f.raise = raise;
+  f.behind = behind;
   m.next_resizable = true;
   m.stack.push_back(std::move(f));
   m.wins.push_back(wid);
@@ -4359,6 +4386,7 @@ void FtxuiBackend::end_window() {
                          std::move(m.win_popups[f.id])};
     m.walk.bodies[f.id].resizable = f.resizable;
     m.walk.bodies[f.id].raise = f.raise;
+    m.walk.bodies[f.id].behind = std::move(f.behind);
     m.walk.windows.push_back(f.id);
     return;
   }
@@ -4848,6 +4876,9 @@ void FtxuiBackend::end_disabled() {
 
 void FtxuiBackend::focus_next_window() { m_->raise_next = true; }
 void FtxuiBackend::raise_next_window() { m_->lift_next = true; }
+void FtxuiBackend::next_window_behind(const std::vector<std::string> &ids) {
+  m_->behind_next = ids;
+}
 void FtxuiBackend::next_window_resizable(bool resizable) { m_->next_resizable = resizable; }
 void FtxuiBackend::next_window_modal() { m_->next_modal = true; }
 
@@ -4873,10 +4904,29 @@ void FtxuiBackend::item_badge(const char *text) {
 
 void FtxuiBackend::set_tooltip(const char *text) {
   Impl &m = *m_;
-  if (text && !m.last_item.empty() &&
-      (m.last_item == m.focused || m.last_item == m.hovered || m.hover_groups.count(m.last_item)))
+  if (text && item_shows_tooltip()) {
     m.tooltip = text;
+    m.tooltip_has_opts = false;
+  }
 }
+
+// §10.2 a terminal shows the focused item's tooltip, and the hovered one's.
+bool FtxuiBackend::item_shows_tooltip() {
+  const Impl &m = *m_;
+  return !m.last_item.empty() && (m.last_item == m.focused || m.last_item == m.hovered ||
+                                  m.hover_groups.count(m.last_item));
+}
+
+void FtxuiBackend::set_tooltip_styled(const char *text, const TooltipOptions &o) {
+  Impl &m = *m_;
+  if (!item_shows_tooltip())
+    return;
+  m.tooltip = text ? text : "";
+  m.tooltip_opts = o;
+  m.tooltip_has_opts = true;
+}
+
+bool FtxuiBackend::tooltip_styled() const { return m_->tooltip_has_opts; }
 
 bool FtxuiBackend::item_clicked() {
   const Impl &m = *m_;
@@ -6287,8 +6337,10 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   s.main_bg.clear();
   const ImageMode md = s.mode();
   // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
-  // a terminal without colour draws no picture behind the windows (§5.12).
-  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+  // a terminal without colour draws no picture behind the windows (§5.12): --graphics mono, or
+  // auto on a terminal FTXUI draws in one colour (NO_COLOR), as a window's background and a
+  // canvas's picture ask it (image_mode), not s.mode(), which says auto there.
+  if (mw.look.show == MainWindowShow::Scene || image_mode() == ImageMode::Mono)
     return;
   // ARIADNE_CANVAS.md 5.1 a canvas: rasterized as a window's canvas is (make_canvas), across the
   // screen's cells, with the colour under it and under its own background, so every cell is drawn;
@@ -6340,7 +6392,13 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
 
 std::array<float, 4> FtxuiBackend::main_window_area() const {
   const Impl &s = *m_;
-  if (s.mode() == ImageMode::Mono)
+  // Without colour, as draw_main_window asks it; on auto, as the last drawn walk saw the terminal
+  // (drawn_mono, set as a walk begins, so a walk's own call reads its palette), since a headless
+  // draw sets FTXUI's palette for its walk alone.
+  const bool mono = s.drawn_mono >= 0 && s.mode() == ImageMode::Auto
+                        ? s.drawn_mono == 1
+                        : image_mode() == ImageMode::Mono;
+  if (mono)
     return {0.0f, 0.0f, 1.0f, 1.0f}; // nothing drawn, nothing to point at
   int cols = 0, rows = 0;
   s.main_canvas_cells(cols, rows);
@@ -6416,6 +6474,122 @@ void picture_cells(double aspect, double cell, int cols, int &c, int &r) {
 
 } // namespace
 
+// §10.2 the tooltip's block. With no options: its text wrapped to the columns less a cell of margin
+// each side, inverse, on at most `max_rows` rows, the last ending in an ellipsis when it needs more
+// (as since the wrap). With options, sizes are cells at the nominal cell (Options::cell_px_w x
+// cell_px_h): width: and height: that many, max_width: and max_height: no more, a percent of the
+// screen's; never more than `cols` x `max_rows`. Padding is whole cells (the theme's: a cell each
+// side, none above and below, as with no options); border: a colour draws a frame in it. color:
+// and background: replace the inverse video. The picture is half blocks above the text, on at most
+// half the rows (all of them with no text), no larger than its own pixels at its scale.
+fx::Element FtxuiBackend::Impl::tooltip_block(int cols, int screen_rows, int max_rows, int &h) {
+  cols = std::max(1, cols);
+  max_rows = std::max(1, max_rows);
+  const std::string ellipsis = self && self->unicode_glyphs() ? "\xE2\x80\xA6" : "...";
+  if (!tooltip_has_opts) {
+    const std::vector<std::string> rows =
+        FtxuiBackend::tooltip_rows(tooltip, std::max(1, cols - 2), max_rows, ellipsis);
+    fx::Elements lines;
+    for (const std::string &r : rows)
+      lines.push_back(fx::text(" " + r + " "));
+    h = static_cast<int>(rows.size());
+    return fx::vbox(std::move(lines)) | fx::inverted;
+  }
+  const TooltipOptions &o = tooltip_opts;
+  const float cw = static_cast<float>(std::max(1, opt.cell_px_w));
+  const float ch = static_cast<float>(std::max(1, opt.cell_px_h));
+  const auto cells = [](float px, float cell) {
+    return std::max(1, static_cast<int>(std::lround(px / cell)));
+  };
+  const float screen_w = cols * cw, screen_h = std::max(1, screen_rows) * ch;
+  int most_w = cols, most_h = max_rows;
+  if (o.max_width.set())
+    most_w = std::min(most_w, cells(o.max_width.px(screen_w), cw));
+  if (o.max_height.set())
+    most_h = std::min(most_h, cells(o.max_height.px(screen_h), ch));
+  const int fixed_w = o.width.set() ? std::min(most_w, cells(o.width.px(screen_w), cw)) : 0;
+  const int fixed_h = o.height.set() ? std::min(most_h, cells(o.height.px(screen_h), ch)) : 0;
+  const int frame = o.border.set && !o.no_border ? 1 : 0;
+  const int pad_x = o.pad_x >= 0.0f ? static_cast<int>(std::lround(o.pad_x / cw)) : 1;
+  const int pad_y = o.pad_y >= 0.0f ? static_cast<int>(std::lround(o.pad_y / ch)) : 0;
+  const int inner_w = std::max(1, (fixed_w ? fixed_w : most_w) - 2 * (frame + pad_x));
+  const int inner_h = std::max(1, (fixed_h ? fixed_h : most_h) - 2 * (frame + pad_y));
+
+  // The picture: as wide as its own pixels allow (at its scale, in nominal cells) and the room,
+  // its shape kept on the terminal's cell, then no taller than its share of the rows.
+  fx::Element picture;
+  int pic_rows = 0;
+  const auto it = o.image.empty() ? images.end() : images.find(o.image);
+  if (it != images.end() && !it->second.rgb.empty()) {
+    const Picture &p = it->second;
+    const double scale = o.image_scale > 0.0 ? o.image_scale : 1.0;
+    const int own_cols = std::max(1, static_cast<int>(p.rgb.width() / scale / cw));
+    const int own_rows = std::max(1, static_cast<int>(p.rgb.height() / scale / ch));
+    const int room_rows = tooltip.empty() ? inner_h : inner_h / 2;
+    if (room_rows >= 1) {
+      const double aspect = double(p.rgb.height()) / double(p.rgb.width());
+      const double cell = double(cell_w()) / double(cell_h());
+      int c = 1, r = 1;
+      picture_cells(aspect, cell, std::min(inner_w, own_cols), c, r);
+      const int most_rows = std::min(room_rows, own_rows);
+      if (r > most_rows) // narrower, so its shape fits the rows it may take
+        picture_cells(aspect, cell,
+                      std::max(1, static_cast<int>(most_rows / std::max(1e-6, aspect * cell))), c,
+                      r);
+      r = std::min(r, most_rows);
+      const double box_w = double(c) * cell_w(), box_h = double(r) * cell_h();
+      const cvc::image px =
+          cut_to_shape(p.rgb, box_w, box_h).resized(c, 2 * r, cvc::image::resize_filter::box);
+      const cvc::image al = p.alpha.empty()
+                                ? cvc::image()
+                                : cut_to_shape(p.alpha, box_w, box_h)
+                                      .resized(c, 2 * r, cvc::image::resize_filter::box);
+      picture = std::make_shared<HalfBlockImage>(px, c, r, opt.image_color, al);
+      pic_rows = r;
+    }
+  }
+
+  const std::vector<std::string> rows =
+      tooltip.empty()
+          ? std::vector<std::string>()
+          : FtxuiBackend::tooltip_rows(tooltip, inner_w, std::max(1, inner_h - pic_rows), ellipsis);
+  fx::Elements content;
+  if (picture)
+    content.push_back(picture);
+  for (const std::string &r : rows)
+    content.push_back(fx::text(r));
+  fx::Element body = fx::vbox(std::move(content));
+  if (fixed_w)
+    body = body | fx::size(fx::WIDTH, fx::EQUAL, inner_w);
+  if (fixed_h)
+    body = body | fx::size(fx::HEIGHT, fx::EQUAL, inner_h);
+  if (pad_x > 0)
+    body = fx::hbox({fx::text(std::string(static_cast<std::size_t>(pad_x), ' ')), body,
+                     fx::text(std::string(static_cast<std::size_t>(pad_x), ' '))});
+  if (pad_y > 0) {
+    fx::Elements stack;
+    for (int i = 0; i < pad_y; ++i)
+      stack.push_back(fx::text(""));
+    stack.push_back(body);
+    for (int i = 0; i < pad_y; ++i)
+      stack.push_back(fx::text(""));
+    body = fx::vbox(std::move(stack));
+  }
+  if (o.color.set || o.background.set) {
+    if (o.color.set)
+      body = body | fx::color(rgb_color(o.color.rgb));
+    if (o.background.set)
+      body = body | fx::bgcolor(rgb_color(o.background.rgb));
+  } else {
+    body = body | fx::inverted;
+  }
+  if (frame)
+    body = body | fx::borderStyled(fx::LIGHT, rgb_color(o.border.rgb));
+  body->ComputeRequirement();
+  h = std::min(std::max(1, body->requirement().min_y), max_rows);
+  return body;
+}
+
 bool FtxuiBackend::draw_image(const char *name, float width) {
   Impl &m = *m_;
   const auto it = m.images.find(name ? name : "");
@@ -6485,6 +6659,8 @@ fx::Terminal::Color ftxui_palette(FtxuiBackend::Options::Palette p) {
     return fx::Terminal::Color::Palette256;
   case P::Colors16:
     return fx::Terminal::Color::Palette16;
+  case P::Mono:
+    return fx::Terminal::Color::Palette1;
   case P::Auto:
     break;
   }
@@ -6663,6 +6839,7 @@ std::vector<FtxuiBackend::HostedWindow> FtxuiBackend::hosted_windows() const {
     hw.closable = b->second.closable;
     hw.resizable = b->second.resizable;
     hw.raise = b->second.raise;
+    hw.behind = b->second.behind;
     if (const auto w = m.windows.find(id); w != m.windows.end()) {
       hw.x = w->second.x;
       hw.y = w->second.y;
@@ -6695,6 +6872,43 @@ bool FtxuiBackend::hosted_root() const {
 }
 
 std::string FtxuiBackend::tooltip() const { return m_->tooltip; }
+
+// §10.2 the tooltip's cells for a host (tvision draws them above its status line): its block,
+// `cols` wide at most and `max_rows` tall at most, in the cells it takes. On a screen as tall as
+// the walk's, for a percent height (twice the rows when the walk has none).
+TermRows FtxuiBackend::render_tooltip(int cols, int max_rows) {
+  Impl &m = *m_;
+  TermRows rows;
+  if ((m.tooltip.empty() && !m.tooltip_has_opts) || cols <= 0 || max_rows <= 0)
+    return rows;
+  // As render_window's palette: FTXUI picks a colour's nearest when the colour is made.
+  const PaletteScope palette(false, m.opt.palette);
+  int h = 0;
+  fx::Element el = m.tooltip_block(cols, m.term_h > 0 ? m.term_h : 2 * max_rows, max_rows, h);
+  el->ComputeRequirement();
+  const int w = std::clamp(el->requirement().min_x, 1, cols);
+  h = std::clamp(h, 1, max_rows);
+  fx::Screen screen(w, h);
+  fx::Render(screen, el);
+  rows.resize(static_cast<std::size_t>(h));
+  for (int y = 0; y < h; ++y) {
+    std::vector<TermCell> &row = rows[static_cast<std::size_t>(y)];
+    row.resize(static_cast<std::size_t>(w));
+    for (int x = 0; x < w; ++x) {
+      const fx::Cell &c = screen.CellAt(x, y);
+      TermCell &t = row[static_cast<std::size_t>(x)];
+      t.ch = c.character;
+      t.fg = sgr(c.foreground_color, false);
+      t.bg = sgr(c.background_color, true);
+      t.bold = c.bold;
+      t.dim = c.dim;
+      t.italic = c.italic;
+      t.underlined = c.underlined;
+      t.inverted = c.inverted;
+    }
+  }
+  return rows;
+}
 
 TermRows FtxuiBackend::render_window(const std::string &id, int width, int height) {
   Impl &m = *m_;
@@ -7345,8 +7559,13 @@ int FtxuiBackend::grid_fit_rows() const { return -1; }
 void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
+void FtxuiBackend::set_tooltip_styled(const char *, const TooltipOptions &) {}
+bool FtxuiBackend::item_shows_tooltip() { return false; }
+bool FtxuiBackend::tooltip_styled() const { return false; }
+TermRows FtxuiBackend::render_tooltip(int, int) { return {}; }
 void FtxuiBackend::focus_next_window() {}
 void FtxuiBackend::raise_next_window() {}
+void FtxuiBackend::next_window_behind(const std::vector<std::string> &) {}
 void FtxuiBackend::next_window_resizable(bool) {}
 void FtxuiBackend::next_window_modal() {}
 bool FtxuiBackend::next_window_maximize(bool *) { return false; }

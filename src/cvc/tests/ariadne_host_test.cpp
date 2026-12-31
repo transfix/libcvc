@@ -2407,6 +2407,67 @@ TEST(AriadneLivePrints, TheListenerTakesEveryLineAndStdoutNone) {
   EXPECT_EQ(heard.size(), 2u);
 }
 
+// IO-2: eprint goes where print goes. Under a full-screen UI that is the capture, never the tty
+// (S4); fd 2's rule for a non-terminal is IO-3's.
+TEST(AriadneLivePrints, EprintGoesWherePrintGoesUnderAFullScreenUi) {
+  REQUIRE_YAML();
+  const fs::path doc =
+      write(test_dir("live_eprint"), "e.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "on_tick: |\n"
+            "  (if (not (state-exists \"done\"))\n"
+            "      (begin (eprint \"\\x1b]2;pwned\\x07\") (state-set \"done\" 1)))\n"
+            "root:\n  - text: e\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.le");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  const bool got = drain_until(art, [&] { return !heard.empty(); });
+  const std::string err = testing::internal::GetCapturedStderr();
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(err.find("pwned"), std::string::npos) << err;
+  EXPECT_EQ(out.find("pwned"), std::string::npos) << out;
+  ASSERT_TRUE(got) << "stderr: " << err;
+  EXPECT_NE(heard[0].find("pwned"), std::string::npos) << heard[0];
+}
+
+// IO-2: a child spawn-opts bound to a channel prints there, not to the print queue, and the
+// parent reads it.
+TEST(AriadneLivePrints, ABoundChildsPrintGoesToItsChannelNotToThePrintQueue) {
+  REQUIRE_YAML();
+  const fs::path doc = write(test_dir("live_bound_print"), "b.ari",
+                             "meta: {min_libcvc: 3.4.0}\nroot:\n  - text: b\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.bp");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  art.run_program("(begin (spawn-opts (dict \"stdio\" (dict \"stdout\" \"out\")) \"(print 42)\")"
+                  " (state-set \"got\" (get-attr (msg-recv \"out\") \"payload\")))");
+  const bool got = drain_until(art, [&] { return val(app, "ui.docs.bp.got") == "42\n"; });
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  EXPECT_TRUE(got) << "got: " << val(app, "ui.docs.bp.got") << "; warnings: " << warned;
+  for (const std::string &line : heard)
+    EXPECT_EQ(line.find("42"), std::string::npos) << line;
+}
+
+// IO-2 (6.1): the read lane has no stdio verbs: no print, eprint, read-line, (stdio) or spawn.
+TEST(AriadneReadLane, HasNoStdioVerbs) {
+  for (const char *name :
+       {"print", "eprint", "read-line", "stdio", "spawn-opts", "spawn-isolated-opts"})
+    for (const char *have : cvc::ariadne::read_lane_builtins())
+      EXPECT_STRNE(have, name);
+}
+
 // The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
 // more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
 // with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
