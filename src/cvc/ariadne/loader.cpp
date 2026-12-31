@@ -7688,19 +7688,11 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     error = "ari: args: must be a map of name -> {type:, default:, help:, required:, positional:}";
     return out;
   }
-  bool optional_positional = false;
   for (const auto &kv : a) {
     ArgSpec spec;
     spec.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-    if (!valid_arg_name(spec.name)) {
-      error = "ari: args: '" + spec.name +
-              "' is not a valid argument name (a letter, then letters, digits, '-' or '_'; "
-              "'help' is reserved)";
-      return out;
-    }
-    if (std::any_of(out.begin(), out.end(),
-                    [&](const ArgSpec &x) { return x.name == spec.name; })) {
-      error = "ari: args: '" + spec.name + "' is declared more than once";
+    if (std::string why = check_arg_name(spec.name, out); !why.empty()) {
+      error = "ari: args: " + why;
       return out;
     }
     const YAML::Node &e = kv.second;
@@ -7729,41 +7721,18 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
       error = "ari: args." + spec.name + ": must be a type name or a map";
       return out;
     }
-    if (type == "string")
-      spec.type = ArgSpec::Type::String;
-    else if (type == "bool")
-      spec.type = ArgSpec::Type::Boolean;
-    else if (type == "int")
-      spec.type = ArgSpec::Type::Int;
-    else if (type == "float")
-      spec.type = ArgSpec::Type::Float;
-    else {
+    if (!arg_type_named(type, spec.type)) {
       error =
           "ari: args." + spec.name + ": unknown type '" + type + "' (string, bool, int or float)";
       return out;
     }
-    if (spec.has_default) {
-      std::string canonical;
-      if (!canonical_arg_value(spec.type, spec.default_value, canonical)) {
-        error = "ari: args." + spec.name + ": default '" + spec.default_value + "' is not " +
-                (spec.type == ArgSpec::Type::Int ? "an " : "a ") + arg_type_name(spec.type);
-        return out;
-      }
-      spec.default_value = canonical;
-      if (spec.required)
-        ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
-    }
-    if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Boolean) {
-        error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
-        return out;
-      }
-      const bool optional = !spec.required || spec.has_default;
-      if (!optional && optional_positional) {
-        error = "ari: args." + spec.name + ": a required positional cannot follow an optional one";
-        return out;
-      }
-      optional_positional = optional_positional || optional;
+    std::string note;
+    const std::string why = check_arg_rules(spec, out, note);
+    if (!note.empty())
+      ctx.warn("ari: args." + spec.name + ": " + note);
+    if (!why.empty()) {
+      error = "ari: args." + spec.name + ": " + why;
+      return out;
     }
     out.push_back(std::move(spec));
   }

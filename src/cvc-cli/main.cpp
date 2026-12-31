@@ -43,6 +43,7 @@
 #include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/pose_stream.h>
 #include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/script_args.h> // cvc exec: the script's argv and parse-args
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -3337,6 +3338,45 @@ static int cmd_serve(cvc::app &app, int argc, char **argv) {
 // State exec — run scripts locally or submit to cluster
 // ---------------------------------------------------------------------------
 
+// The option of `desc` a token names ("--file", "--file=x", "-f", "-fx", and with `approx` "--fi"
+// as boost guesses it), and whether the token holds its value too. Null for anything else, an
+// ambiguous guess included: boost reports those when it parses.
+static const po::option_description *exec_option(const po::options_description &desc,
+                                                 const std::string &tok, bool approx,
+                                                 bool &value_in_token) {
+  value_in_token = false;
+  try {
+    if (tok.size() > 2 && tok.rfind("--", 0) == 0) {
+      const std::size_t eq = tok.find('=');
+      value_in_token = eq != std::string::npos;
+      return desc.find_nothrow(tok.substr(2, eq == std::string::npos ? eq : eq - 2), approx);
+    }
+    if (tok.size() >= 2 && tok[0] == '-' && tok[1] != '-') {
+      value_in_token = tok.size() > 2;
+      return desc.find_nothrow(tok.substr(0, 2), false);
+    }
+  } catch (const po::error &) {
+  }
+  return nullptr;
+}
+
+// Where the script's own arguments start: after the -f FILE or -e TEXT that names the script.
+// Everything after it is the script's, as with `python script.py args` and a document's argv
+// (`ari run doc.ari args`), an option of cvc exec's own included. argc when nothing names one.
+static int exec_script_args_at(const po::options_description &desc, int argc, char **argv) {
+  for (int i = 1; i < argc; ++i) {
+    bool value_in_token = false;
+    const po::option_description *opt = exec_option(desc, argv[i], true, value_in_token);
+    if (!opt)
+      continue;
+    if (opt->semantic()->max_tokens() > 0 && !value_in_token)
+      ++i; // its value is the next token
+    if (opt->long_name() == "file" || opt->long_name() == "expression")
+      return std::min(i + 1, argc);
+  }
+  return argc;
+}
+
 static int cmd_exec(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc exec - run state_exec scripts\n\n"
@@ -3350,7 +3390,12 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
       "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
-      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n");
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n"
+      "  cvc exec -f greet.clew Ada --times 2   (the script's own arguments)\n\n"
+      "Everything after -f FILE or -e TEXT is the script's: (state-data-get \"argv\") lists it,\n"
+      "and (parse-args ...) checks it against the arguments the script declares, with --help\n"
+      "and a usage (exit status 0) and an error for a bad one (exit status 2). This command's\n"
+      "own options go before -f or -e.\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3376,8 +3421,13 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
   desc.add(proc);
 
+  // The script's own arguments follow it, and go to it, not to this command.
+  const int script_args_at = exec_script_args_at(desc, argc, argv);
+  cvc::ariadne::ScriptArgs script_args;
+  script_args.argv.assign(argv + script_args_at, argv + argc);
+
   po::variables_map vm;
-  po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
+  po::store(po::command_line_parser(script_args_at, argv).options(desc).run(), vm);
   if (vm.count("help")) {
     std::cout << desc << "\n" << cvc::ariadne::proc_flags_help();
     return 0;
@@ -3386,6 +3436,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
 
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
+  script_args.invocation = vm.count("file") ? "cvc exec -f " + vm["file"].as<std::string>()
+                                            : std::string("cvc exec -e <expression>");
 
   cvc::ariadne::ProcHostConfig proc_config;
   proc_config.allow_any = vm[cvc::ariadne::kProcAllowAnyFlag + 2].as<bool>();
@@ -3477,6 +3529,9 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.dialect = dialect;
   opts.env = cvc::state_exec::builtins::make_default_environment();
   cvc::state_exec::register_intrinsics(opts.env, &ictx);
+  // The script's command line (script_args.h): argv on the tree before it runs, and parse-args.
+  cvc::ariadne::publish_script_argv(app, script_args);
+  cvc::ariadne::bind_parse_args(app, opts.env, sched, script_args);
 
   // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
   // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
@@ -3504,6 +3559,34 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // (scheduler.h). An unbounded one would wait for a post or a stop() from another thread, which
   // this command never makes, so a msg-recv that nothing sends to would wait forever.
   sched.run_steps(std::numeric_limits<uint64_t>::max());
+  // parse-args ended the run (script_args.h): --help, its usage on stdout and exit status 0; or
+  // arguments that don't match, the errors and the usage on stderr and status 2, as ari says a
+  // document's. The processes it killed are not reported below.
+  std::optional<int> args_status;
+  if (const std::optional<cvc::ariadne::ScriptArgs::Exit> &exit = script_args.exit) {
+    if (exit->help) {
+      std::cout << exit->usage << std::flush;
+      args_status = 0;
+    } else {
+      const std::string script_name =
+          vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
+      std::cerr << "cvc exec: " << script_name << ": " << exit->what << "\n";
+      // An option of this command's own after the script went to the script.
+      for (const std::string &a : script_args.argv) {
+        if (a == "--")
+          break;
+        bool value_in_token = false;
+        if (a.rfind("--", 0) == 0 && exec_option(desc, a, false, value_in_token)) {
+          std::cerr << "cvc exec: note: '" << a.substr(0, a.find('='))
+                    << "' comes after the script, so the script gets it, not cvc exec; put cvc "
+                       "exec's own options before -f or -e\n";
+          break;
+        }
+      }
+      std::cerr << "\n" << exit->usage;
+      args_status = 2;
+    }
+  }
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);
@@ -3525,6 +3608,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
       std::cerr << "cvc exec: coverage: " << error << "\n";
   }
+  if (args_status)
+    return *args_status;
   // The script's other processes (its forks): an error one didn't catch, or a limit that killed
   // it, is said on stderr as the script's own is, but leaves the exit status alone. A kill that a
   // program asked for ((kill pid)) is not reported, nor the end of a process snapshot moved.

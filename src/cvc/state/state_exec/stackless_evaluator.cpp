@@ -883,7 +883,8 @@ enum await_slot_index : std::size_t {
   await_function,
   await_retry,
   await_item,
-  await_project
+  await_project,
+  await_line
 };
 
 void begin_await(eval_frame &frame, detail::await_request r) {
@@ -895,8 +896,11 @@ void begin_await(eval_frame &frame, detail::await_request r) {
   frame.extra_strs = {std::move(r.channel), std::move(r.function),
                       r.retry ? std::string("retry") : std::string(),
                       r.slot ? std::to_string(*r.slot) : std::string()};
-  if (!r.project.empty()) // IO-2 (read-line): only a call that projects pays for the slot
+  if (!r.project.empty()) { // IO-2 (read-line): only a call that projects pays for the slots
     frame.extra_strs.push_back(std::move(r.project));
+    if (r.line)
+      frame.extra_strs.push_back("line");
+  }
   frame.extra_env = nullptr;
   if (r.ready) {
     frame.results.assign(1, std::move(*r.ready));
@@ -1017,6 +1021,15 @@ value_t detail::make_awaitable_handle(std::shared_ptr<awaitable> a) {
 }
 
 value_t detail::awaited_value(value_t v) { return make_dict({{"__awaited__", std::move(v)}}); }
+
+void detail::strip_line_end(value_t &v) {
+  std::string *s = std::get_if<std::string>(&v.v);
+  if (!s || s->empty() || s->back() != '\n')
+    return;
+  s->pop_back();
+  if (!s->empty() && s->back() == '\r')
+    s->pop_back();
+}
 
 const value_t *detail::awaited_of(const value_t &v) {
   const auto *d = std::get_if<dict_ptr>(&v.v);
@@ -2859,6 +2872,8 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
           }
       value = std::move(field);
     }
+  if (frame.extra_strs.size() > await_line && frame.extra_strs[await_line] == "line")
+    detail::strip_line_end(value);
   pop_frame(state, std::move(value));
 }
 
