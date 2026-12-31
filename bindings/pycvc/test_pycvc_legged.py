@@ -172,6 +172,30 @@ check(plant.energy_step(0) > 0.0 and len(plant.feet(0)) == 4, "its energy and fe
 print(f"  nav on a Go2: {east:.2f} m east in 6 s, command {plant.robot_command(0)}")
 pycvc.nav_sim_world_set_plant(sim, None)
 
+# 8b. ... in a Jolt world with a wall 1.5 m ahead of it (its face at x -1.5) that nav's grid does
+# not have: the Go2 meets the wall's face through its contact slots and stops short of it.
+if "jolt" in pycvc.physics_backends() and pycvc.physics_backend_info("jolt")["available"]:
+    w = pycvc.physics_world()  # jolt, 0.01 s: six steps a 0.06 s tick
+    w.add_box((40.0, 40.0, 0.5), (0.0, 0.0, -0.5), motion="static")
+    w.add_box((0.2, 1.5, 0.75), (-1.3, 0.0, 0.75), motion="static")
+    sim = pycvc.nav_sim_world_create(
+        occ, occ, "", np.array([[-3 * S, 0.0]], np.float32), np.array([[6 * S, 0.0]], np.float32),
+        np.ones((1, 3), np.float32), 81, 81, -40.0, -40.0, 40.0, 40.0, 0.0, 0.0, S,
+        60.0, 240, 6.283185307179586, 0.15, 0.35, 0.06, 0.4, 0.165, 0.6, 0.12, 0.12, 0.8, 6, 1,
+        0.2, 4, 1, 2.2, -1.4, 8.0, 1, 0.5, 0.15, 4.0)
+    walled = pycvc.legged_plant(model, world=w)
+    pycvc.nav_sim_world_set_plant(sim, walled)
+    began = 0
+    for _ in range(100):
+        pycvc.nav_sim_world_step(sim)
+        began += walled.static_contacts_step(0)
+    x = walled.state(0)["position"][0]
+    check(began > 0 and x < -1.6, f"the wall stops the Go2 ({x:.2f} m, {began} touches begun)")
+    touched = walled.touches(0)
+    check(all(t["static"] and t["robot"] is None for t in touched), "touches name the wall")
+    print(f"  a Go2 at a wall: its base at x {x:.2f}, the face at -1.50")
+    pycvc.nav_sim_world_set_plant(sim, None)
+
 # 9. Bad input.
 expect_raises(lambda: pycvc.legged_robot(model, gait={"speed": 1.0}), "an unknown gait option")
 expect_raises(lambda: pycvc.legged_robot(model, policy=os.path.join(DATA, "mlp.json"), gait={"kp": 90.0}),

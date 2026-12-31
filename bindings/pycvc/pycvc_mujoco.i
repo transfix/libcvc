@@ -441,6 +441,29 @@ PyObject *feet_list(const std::vector<ph::legged_foot> &feet) {
   return l;
 }
 
+// legged_plant.touches(i): a dict each, the world's body (its id, None for another robot),
+// whether it is a static surface, the other robot (its agent, None for the world's), the impulse
+// on it, its moment about the origin, where, the largest force and the contact steps.
+PyObject *touch_list(const std::vector<ph::mujoco_world_touch> &touches) {
+  PyObject *l = PyList_New(static_cast<Py_ssize_t>(touches.size()));
+  for (std::size_t i = 0; i < touches.size(); ++i) {
+    const ph::mujoco_world_touch &t = touches[i];
+    const bool robot = !t.body.valid() && t.tag >= 0;
+    PyObject *d = PyDict_New();
+    pycvc_physics::put(d, "body", t.body.valid() ? PyLong_FromUnsignedLong(t.body.value)
+                                                 : (Py_INCREF(Py_None), Py_None));
+    pycvc_physics::put(d, "static", PyBool_FromLong(t.face ? 1 : 0));
+    pycvc_physics::put(d, "robot", robot ? PyLong_FromLong(t.tag) : (Py_INCREF(Py_None), Py_None));
+    pycvc_physics::put(d, "impulse", pycvc_physics::tuple3(t.impulse));
+    pycvc_physics::put(d, "moment", pycvc_physics::tuple3(t.moment));
+    pycvc_physics::put(d, "point", pycvc_physics::tuple3(t.point));
+    pycvc_physics::put(d, "peak_force", PyFloat_FromDouble(t.peak_force));
+    pycvc_physics::put(d, "contacts", PyLong_FromLong(t.contacts));
+    PyList_SET_ITEM(l, static_cast<Py_ssize_t>(i), d);
+  }
+  return l;
+}
+
 PyObject *legged_state(const ph::legged_robot &r) {
   PyObject *d = PyDict_New();
   pycvc_physics::put(d, "time", PyFloat_FromDouble(r.time()));
@@ -685,6 +708,9 @@ public:
 
 %rename(legged_plant) cvc::physics::legged_plant;
 %feature("kwargs") cvc::physics::legged_plant::legged_plant;
+%pythonappend cvc::physics::legged_plant::legged_plant %{
+  self._world = world
+%}
 
 namespace cvc {
 namespace physics {
@@ -700,12 +726,20 @@ public:
   // A sim_world's agents as legged robots (pycvc.nav_sim_world_set_plant): each one the `model`
   // (empty: the Go2 under CVC_MUJOCO_MENAGERIE) under `policy` or the stand-in, on `terrain` (in
   // metres; None: flat at ground_z). The bicycle nav plans with: `wheelbase` (m) and `max_steer`
-  // (rad). A robot fallen for right_after s is stood up where it lies (0: never).
+  // (rad). A robot fallen for right_after s is stood up where it lies (0: never). With `world`
+  // (a physics_world, kept alive by the plant, which steps it: nav's tick a whole number of its
+  // fixed_dt) the robots meet its moving bodies both ways and its static ones as walls; with
+  // robots_meet, each other; each through its `contact_slots` (0: only its ground).
   legged_plant(const std::string &model = "", const std::string &policy = "",
                PyObject *gait = nullptr, const cvc::height_field *terrain = nullptr,
                double ground_z = 0.0, double metres_per_world_unit = 1.0,
-               double wheelbase = 0.387, double max_steer = 0.6, double right_after = 2.0) {
+               double wheelbase = 0.387, double max_steer = 0.6, double right_after = 2.0,
+               cvc::physics::world *world = nullptr, int contact_slots = 8,
+               bool robots_meet = true) {
     cvc::physics::legged_plant_options o;
+    o.physics = world;
+    o.contact_slots = contact_slots;
+    o.robots_meet = robots_meet;
     o.robot.model = model;
     o.robot.controller = pycvc_mujoco::controller_of(policy, gait);
     if (terrain)
@@ -743,5 +777,15 @@ public:
   int righted(int i) const {
     pycvc_physics::need_agent(i, $self->size(), "legged_plant.righted");
     return $self->righted(i);
+  }
+  // What agent i's robot touched over the last tick (touch dicts, each world step's in order),
+  // and the static surfaces it came to touch.
+  PyObject *touches(int i) const {
+    pycvc_physics::need_agent(i, $self->size(), "legged_plant.touches");
+    return pycvc_mujoco::touch_list($self->touches(i));
+  }
+  int static_contacts_step(int i) const {
+    pycvc_physics::need_agent(i, $self->size(), "legged_plant.static_contacts_step");
+    return $self->static_contacts_step(i);
   }
 }

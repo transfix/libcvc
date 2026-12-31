@@ -100,6 +100,10 @@ struct legged_robot_options {
   legged_power_model power = go2_power_model();
   std::string base = "base";                                // the floating base's body
   std::vector<std::string> feet = {"FL", "FR", "RL", "RR"}; // the foot geoms
+  // Contact slots (mujoco_robot_options::contact_slots): bodies from outside its MuJoCo model it
+  // can meet at once, a Jolt world's (mujoco_world_contact) or another robot's links. 0: none,
+  // the robot meets only its ground.
+  int contact_slots = 0;
 };
 
 class legged_robot {
@@ -186,7 +190,8 @@ public:
   const std::vector<double> &joint_commands() const { return _u; }
   // The feet after the last step (options.feet's order).
   std::vector<legged_foot> feet() const;
-  // Contacts between the ground and a part that is not a foot over the last step.
+  // Contacts between the ground and a part that is not a foot over the last step (a contact
+  // slot's body on the ground is not a part).
   int body_contacts() const;
   // Those of them on the trunk: the base, or a body hung from it directly (the Go2's hips). A
   // thigh or a shin down while it catches itself is a stumble, not a fall.

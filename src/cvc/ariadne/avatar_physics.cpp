@@ -97,23 +97,6 @@ double length(const ph::vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z 
 ph::vec3 cross(const ph::vec3 &a, const ph::vec3 &b) {
   return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
-ph::quat qmul(const ph::quat &a, const ph::quat &b) {
-  return {
-      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
-}
-ph::quat qconj(const ph::quat &q) { return {q.w, -q.x, -q.y, -q.z}; }
-ph::vec3 qrot(const ph::quat &q, const ph::vec3 &v) {
-  const ph::quat p = qmul(qmul(q, {0.0, v.x, v.y, v.z}), qconj(q));
-  return {p.x, p.y, p.z};
-}
-// How far point p is from the box [lo, hi] (0 inside).
-double box_distance(const ph::vec3 &lo, const ph::vec3 &hi, const ph::vec3 &p) {
-  const double dx = std::max({lo.x - p.x, 0.0, p.x - hi.x});
-  const double dy = std::max({lo.y - p.y, 0.0, p.y - hi.y});
-  const double dz = std::max({lo.z - p.z, 0.0, p.z - hi.z});
-  return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
 bool boxes_meet(const ph::vec3 &alo, const ph::vec3 &ahi, const ph::vec3 &blo,
                 const ph::vec3 &bhi) {
   return !(ahi.x < blo.x || ahi.y < blo.y || ahi.z < blo.z || alo.x > bhi.x || alo.y > bhi.y ||
@@ -1462,45 +1445,15 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
   // Robot RB's links (its avatar OWNER's, null for a client's stand-in for a peer's robot), each
   // with its own geoms (SAME: of this robot's model), its apparent mass and inertia, held up by
   // the robot's joints (weightless here).
+  // Its push goes to its robot's next drive (give_back), if it has one here.
   const auto links = [&](ph::mujoco_robot &rb, bool same, avatar *owner, const std::string &pid) {
-    for (int body = 1; body < rb.bodies() - rb.contact_slots(); ++body) {
-      ph::mujoco_link l = rb.link(body);
-      if (l.geoms.empty() || !(l.mass > 0.0))
-        continue;
-      const double gap = box_distance(lo, hi, l.position) - l.reach - length(l.velocity - v) * T;
-      if (gap > kSlotSkin)
-        continue;
-      ph::mujoco_slot_candidate k;
-      k.gap = gap;
-      ph::mujoco_slot &s = k.slot;
-      s.position = l.position;
-      s.rotation = l.rotation;
-      if (same) { // its own geoms, the largest first when there are more than a slot holds
-        std::stable_sort(l.geoms.begin(), l.geoms.end(),
-                         [](const ph::mujoco_slot_geom &x, const ph::mujoco_slot_geom &y) {
-                           return length(x.position) > length(y.position);
-                         });
-        for (std::size_t i = 0; i < l.geoms.size() && i < ph::mujoco_slot_geoms; ++i)
-          s.geoms[i] = l.geoms[i];
-      } else { // another model's: a sphere as far as its geoms reach
-        s.geoms[0].shape = ph::mujoco_slot_shape::sphere;
-        s.geoms[0].size = {l.reach, 0.0, 0.0};
-      }
-      s.mass = l.mass;
-      const double I = l.inertia > 0.0 ? l.inertia : 0.4 * l.mass * l.reach * l.reach;
-      s.inertia = {I, I, I};
-      s.com = qrot(qconj(l.rotation), l.com - l.position);
-      s.velocity = l.velocity;
-      s.spin = l.spin;
-      s.weightless = true; // held up by its own robot's joints, on its own robot's ground
-      s.ground = false;
-      k.mass = l.mass;
-      k.com = l.com;
-      k.give = false; // its push goes to its robot's next drive (give_back), if it has one here
-      k.tag = static_cast<int>(_links.size());
-      _links.push_back({owner, pid, body});
-      found.push_back(k);
-    }
+    ph::mujoco_link_candidates(
+        r, rb, same, steps, kSlotSkin,
+        [&](int body) {
+          _links.push_back({owner, pid, body});
+          return static_cast<int>(_links.size()) - 1;
+        },
+        found);
   };
   const auto close_by = [&](ph::mujoco_robot &rb, ph::vec3 &blo, ph::vec3 &bhi) {
     rb.bounds(blo, bhi);

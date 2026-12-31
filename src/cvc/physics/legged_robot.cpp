@@ -77,6 +77,7 @@ mujoco_robot_options robot_options(const legged_robot_options &o, const legged_c
   r.rest_on_terrain = true;   // feet on the ground, not dropped onto it
   r.mode = s.mode;
   r.clamp_targets = s.clamp_targets;
+  r.contact_slots = o.contact_slots;
   for (std::size_t i = 0; i < n; ++i) {
     mujoco_joint_setting j;
     j.joint = c.joints()[i];
@@ -482,9 +483,11 @@ std::vector<legged_foot> legged_robot::feet() const {
 
 int legged_robot::body_contacts() const {
   int n = 0;
+  // The contact slots' bodies come after the robot's own: one of them on the ground is not a part.
+  const int slots = _robot.bodies() - _robot.contact_slots();
   for (const mujoco_contact &c : _robot.contacts()) {
     const bool g0 = c.body[0] == 0, g1 = c.body[1] == 0;
-    if (g0 == g1)
+    if (g0 == g1 || (g0 ? c.body[1] : c.body[0]) >= slots)
       continue;
     const int other = g0 ? c.geom[1] : c.geom[0];
     if (std::find(_feet.begin(), _feet.end(), other) == _feet.end())

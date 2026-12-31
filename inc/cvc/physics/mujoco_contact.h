@@ -19,8 +19,9 @@
 //   c.give_back(); // what the robot did to each body, as world::add_outside_contact
 //   world.step();  // the world, over the same time
 //
-// avatar_world (avatar_physics.h) does this for its G1s, with candidates of its own besides
-// (other robots' links); any robot can do it alone (a Go2: physics_mujoco_contact_test).
+// avatar_world (avatar_physics.h) does this for its G1s, and legged_plant (legged_plant.h) for
+// its Go2s, with candidates of their own besides (other robots' links, mujoco_link_candidates);
+// any robot can do it alone (a Go2: physics_mujoco_contact_test).
 //
 // Without MuJoCo a mujoco_robot cannot be made, so neither can this.
 
@@ -87,6 +88,9 @@ struct mujoco_world_touch {
 class mujoco_world_contact {
 public:
   mujoco_world_contact(world &w, mujoco_robot &r, const mujoco_contact_options &o = {});
+  // Without a world: the host's own candidates alone (other robots' links), gather finding none
+  // and give_back giving nothing to a world.
+  explicit mujoco_world_contact(mujoco_robot &r, const mujoco_contact_options &o = {});
 
   // The world's body the robot is in it as (its proxy; invalid for none): never a candidate, and
   // the `by` of the touches given back (world::add_outside_contact).
@@ -111,7 +115,7 @@ public:
   std::vector<mujoco_world_touch> give_back();
 
 private:
-  world &_w;
+  world *_w = nullptr;
   mujoco_robot &_r;
   mujoco_contact_options _o;
   struct seated {
@@ -120,6 +124,18 @@ private:
   };
   std::vector<seated> _seated;
 };
+
+// Robot OTHER's links that robot R may meet over R's next `steps` steps (within `skin` of R's
+// bounding box once both have moved at their velocities), appended to `out` as candidates for
+// R's slots: each link with its own geoms when OTHER is of R's model (SAME; the furthest from
+// the link's origin first when there are more than a slot holds), else a sphere as far as its
+// geoms reach; of its apparent mass and inertia (mujoco_robot::link), weightless (OTHER's joints
+// hold it up) and off the ground (OTHER's ground is its own); not given (give false: the host
+// pushes OTHER's link with what R did to it, mujoco_world_touch::impulse and moment), and tagged
+// tag(body) to find it by. OTHER's contact slots are not links.
+void mujoco_link_candidates(const mujoco_robot &r, const mujoco_robot &other, bool same, int steps,
+                            double skin, const std::function<int(int body)> &tag,
+                            std::vector<mujoco_slot_candidate> &out);
 
 } // namespace physics
 } // namespace cvc
