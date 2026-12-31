@@ -67,6 +67,15 @@ void validate(const mujoco_robot_options &o) {
                                "': a setting must be NaN (keep) or finite, and all but the angle "
                                ">= 0");
   }
+  for (const mujoco_payload &p : o.payloads) {
+    if (p.body.empty() || p.name.empty())
+      throw cvc::physics_error("mujoco_robot: a payload needs the body it rides on and a name");
+    if (!std::isfinite(p.mass) || p.mass <= 0.0 || !finite(p.pos) || !finite(p.half) ||
+        p.half.x < 0.0 || p.half.y < 0.0 || p.half.z < 0.0)
+      throw cvc::physics_error("mujoco_robot: payload '" + p.name +
+                               "': its mass must be finite and > 0, its centre finite and its "
+                               "half extents finite and >= 0");
+  }
 }
 
 #ifdef CVC_WITH_MUJOCO
@@ -168,6 +177,7 @@ int mujoco_robot::geoms() const { return _e->geoms(); }
 int mujoco_robot::actuator(const std::string &name) const { return _e->actuator(name); }
 int mujoco_robot::body(const std::string &name) const { return _e->body(name); }
 int mujoco_robot::geom(const std::string &name) const { return _e->geom(name); }
+int mujoco_robot::joint(const std::string &name) const { return _e->joint(name); }
 std::string mujoco_robot::actuator_name(int i) const {
   check_index(i, actuators(), "actuator");
   return _e->actuator_name(i);
@@ -183,6 +193,10 @@ std::string mujoco_robot::geom_name(int g) const {
 int mujoco_robot::geom_body(int g) const {
   check_index(g, geoms(), "geom");
   return _e->geom_body(g);
+}
+int mujoco_robot::body_parent(int b) const {
+  check_index(b, bodies(), "body");
+  return _e->body_parent(b);
 }
 int mujoco_robot::terrain_geom() const { return _e->terrain_geom(); }
 int mujoco_robot::actuator_joint(int i) const {
@@ -362,6 +376,14 @@ vec3 mujoco_robot::body_position(int b) const {
 quat mujoco_robot::body_rotation(int b) const {
   check_index(b, bodies(), "body");
   return _e->body_rotation(b);
+}
+vec3 mujoco_robot::body_com(int b) const {
+  check_index(b, bodies(), "body");
+  return _e->body_com(b);
+}
+vec3 mujoco_robot::geom_position(int g) const {
+  check_index(g, geoms(), "geom");
+  return _e->geom_position(g);
 }
 
 void mujoco_robot::set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) {

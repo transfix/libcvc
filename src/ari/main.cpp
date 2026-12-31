@@ -92,6 +92,7 @@
 #include <cvc/ariadne/host_test.h> // ari test: DocumentTest
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/loader.h> // ari validate, ari schema
+#include <cvc/ariadne/proc_host.h> // --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/stream/stream_view.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/uri.h>          // ari validate: the cvc:// component library
@@ -160,13 +161,28 @@ constexpr const char *kRuntimeName = "ari";
 
 // The relay the document joins (relay_session.h, ARIADNE_SCRIPTING_HOSTS.md §6.5.7): --relay, or
 // its relay: block, at its load, before its init: runs. Null with `error` set when the flags are
-// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing.
+// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing. ari
+// draws no 3D view: for a block that asks for the room's entities (entities: true) it says once,
+// at the first frame once the join is made or begun, that it draws none (the session never
+// watches them). The frame hook is copied before each call (AppRuntime::drain), so a shared flag
+// holds that it said.
 std::shared_ptr<cvc::ariadne::conference::relay_session>
 join_relay(cvc::app &app, cvc::ariadne::AppRuntime &rt, const cvc::ariadne::HostOptions &o,
            bool join, std::string &error) {
-  return cvc::ariadne::conference::attach_host_relay(
+  auto relay = cvc::ariadne::conference::attach_host_relay(
       app, rt, o, kRuntimeName, join, error,
       [](const std::string &n) { std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str()); });
+  if (relay && join)
+    rt.add_frame_hook([weak = std::weak_ptr<cvc::ariadne::conference::relay_session>(relay),
+                       said = std::make_shared<bool>(false)] {
+      if (*said)
+        return;
+      if (const auto s = weak.lock(); s && s->entities_asked()) {
+        *said = true;
+        std::fprintf(stderr, "relay: entities: this host draws no entities\n");
+      }
+    });
+  return relay;
 }
 
 // The scripting engines main() makes before any app or runtime, so they outlive every runtime
@@ -377,6 +393,10 @@ int print_info(const cvc::ariadne::HostOptions &o) {
     std::fprintf(stderr, "ari: %s\n", error.c_str());
     return 2;
   }
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
+    std::fprintf(stderr, "ari: %s\n", error.c_str());
+    return 2;
+  }
   rt.register_quit(); // every document gets (quit [code])
   ari::HostInfo term;
   ari::describe_terminal(term);
@@ -428,6 +448,12 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
+    test.fail(error);
+    return test.finish();
+  }
+  // Without a --proc-* flag that allows a program, proc-run is unbound here as anywhere: a test
+  // stubs it (cvc://testing/stubs.ari).
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
     test.fail(error);
     return test.finish();
   }
@@ -961,6 +987,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: %s\n", error.c_str());
     return 2;
   }
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
+    std::fprintf(stderr, "ari: %s\n", error.c_str());
+    return 2;
+  }
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
   rt.register_quit(); // on: quit and (quit [code]), e.g. from an on_signal: program
@@ -970,6 +1000,8 @@ int main(int argc, char **argv) {
   // localStorage in the browser.
   if (cmd == "run" && o.saved_settings)
     rt.set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.set_appearance(o.appearance);
   std::string relayError;
   const auto relay = join_relay(app, rt, o, /*join=*/cmd != "check", relayError);
   if (!relay) {
@@ -992,10 +1024,29 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: %s\n", live.error().c_str());
     return 2;
   }
+  // ARIADNE_STDIO.md 5.10 --proc-allow-any and each `*` line: said now, before any screen, and at
+  // exit with how many programs ran. Each start and exit goes to the log, without its arguments.
+  const std::vector<std::string> proc_warned =
+      ari::proc_warnings(ari::proc_host_status(app), "ari", o.doc);
+  for (const std::string &w : proc_warned) {
+    std::fprintf(stderr, "%s\n", w.c_str());
+    live.log(w);
+  }
+  const bool proc_any = ari::proc_allows_any(app);
+  const std::shared_ptr<void> proc_log =
+      ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
+  const auto proc_summary = [&] {
+    const ari::ProcHostStatus st = ari::proc_host_status(app);
+    if (!st.enabled || cmd == "check")
+      return;
+    for (const std::string &w : proc_warned)
+      std::fprintf(stderr, "%s\n", w.c_str());
+    std::fprintf(stderr, "ari: %s: %s\n", o.doc.c_str(), ari::proc_starts_line(st).c_str());
+  };
 
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
   // program's host.run() runs it too.
-  const auto after_load = [&]() -> int {
+  const auto after_load_body = [&]() -> int {
     if (cmd == "check") {
       // An init: that failed fails the check, as `arisrvx check --doc` does: the document does not
       // start as written (its error is the load's warning above; ACV-9: 4.0.19 exited 0 on it).
@@ -1170,7 +1221,12 @@ int main(int argc, char **argv) {
     run.on_start = [&] { signalRoute.emplace(app, ari::signal_route::mode::trap); };
     run.on_stop = [&] { signalRoute.reset(); };
     run.take_signal = [&] { return ari::signals_of(app).take_trapped(); };
-    run.notice = [&live] { return live.notice(); }; // the latest warning, for a few seconds
+    run.notice = [&live, proc_any] {
+      std::string n = live.notice(); // the latest warning, for a few seconds
+      if (proc_any)                  // ARIADNE_STDIO.md 5.10: as long as the document runs
+        n = n.empty() ? std::string("(runs any program)") : n + "  (runs any program)";
+      return n;
+    };
     // The screen is the document's: a URL the host cannot open in a browser (open-url, a sign-in)
     // is the document's to show, not printed over the frame.
     cvc::net::set_url_notice(app, [](const std::string &) {});
@@ -1191,6 +1247,11 @@ int main(int argc, char **argv) {
       return 128 + ari::signal_number(how.signal);
     }
     return rt.exit_code();
+  };
+  const auto after_load = [&]() -> int {
+    const int status = after_load_body();
+    proc_summary(); // the exit summary's programs (ARIADNE_STDIO.md 5.10)
+    return status;
   };
 
   ari::apply_state_sets(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix, o.sets); // --set

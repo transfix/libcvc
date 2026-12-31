@@ -35,7 +35,7 @@ class app;
 namespace ariadne {
 
 struct ArgSpec {
-  enum class Type { String, Bool, Int, Float };
+  enum class Type { String, Boolean, Int, Float };
   std::string name; // `--name` (or the positional's name in usage); the state key args.<name>
   Type type = Type::String;
   std::string help;

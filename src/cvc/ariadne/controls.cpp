@@ -23,6 +23,7 @@ namespace ariadne {
 namespace {
 constexpr double kInteractHold = 0.4; // s
 constexpr double kSteerRamp = 0.25;   // s from straight to the lock
+constexpr double kPaddleRamp = 0.1;   // s to the paddle's full speed: a tap nudges
 constexpr double kStickDead = 0.15;   // of a stick's travel: a resting stick drifts
 constexpr double kTriggerDead = 0.05; // of a trigger's
 
@@ -103,10 +104,27 @@ std::vector<control_scheme> default_control_schemes() {
   return {walk, drive_scheme("car", true), drive_scheme("boat", false)};
 }
 
+std::vector<control_scheme> game_control_schemes() {
+  control_scheme paddle;
+  paddle.id = "paddle";
+  paddle.kind = control_kind::paddle;
+  control_action left =
+      dead(act("left", "Move left", {"A", "Left"}, {"LeftX-", "DPadLeft"}), kStickDead);
+  control_action right =
+      dead(act("right", "Move right", {"D", "Right"}, {"LeftX+", "DPadRight"}), kStickDead);
+  left.binding.ramp = right.binding.ramp = kPaddleRamp;
+  paddle.actions.push_back(left);
+  paddle.actions.push_back(right);
+  paddle.actions.push_back(act("launch", "Launch", {"Space", "W", "Up"}, {"A"}));
+  paddle.actions.push_back(act("pause", "Pause", {"P"}, {"Start"}));
+  return {paddle};
+}
+
 control_scheme default_control_scheme(const std::string &id) {
-  for (control_scheme &s : default_control_schemes())
-    if (s.id == id)
-      return std::move(s);
+  for (const auto &list : {default_control_schemes(), game_control_schemes()})
+    for (const control_scheme &s : list)
+      if (s.id == id)
+        return s;
   return control_scheme{"", control_kind::walk, {}};
 }
 
@@ -248,6 +266,8 @@ void control_resolver::look_axes(double &right, double &up) const {
   right = value("look_right") - value("look_left");
   up = value("look_up") - value("look_down");
 }
+
+double control_resolver::paddle_axis() const { return value("left") - value("right"); }
 
 } // namespace ariadne
 } // namespace cvc

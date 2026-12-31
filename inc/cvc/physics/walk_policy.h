@@ -16,10 +16,17 @@
 //   c.set_command(0.5, 0.0, 0.3);
 //   every 20 ms: robot.command(c.control(observation));  // 29 targets, then 10 steps of 2 ms
 //
-// The policy is unitreerobotics/unitree_rl_gym's G1 (deploy/pre_train/g1/motion.pt @ 276801e4,
-// BSD-3-Clause; its notice is beside its weights in src/cvc/physics/g1_rlgym_weights.cpp): an LSTM
-// of 64 units over 47 inputs, then a 32-unit ELU layer, driving the 12 leg joints. The waist and
-// the arms are held at their stand pose. The controller around it is mujoco-characters' (mjchar
+// The policy is a network of unitreerobotics/unitree_rl_gym's G1 shape (an LSTM of 64 units over
+// 47 inputs, then a 32-unit ELU layer, driving the 12 leg joints; the waist and the arms are held
+// at their stand pose), with one of two sets of weights (g1_network):
+// - g1_network_rlgym(), the default: unitree_rl_gym's own (deploy/pre_train/g1/motion.pt @
+//   276801e4, BSD-3-Clause; its notice is beside its weights in src/cvc/physics/
+//   g1_rlgym_weights.cpp), trained on flat ground in Isaac Gym;
+// - g1_network_rough(): those weights trained on in MuJoCo, on this G1 at 35 kg, over rough and
+//   sloped ground (cy-pca/mujoco-characters training/; docs/MUJOCO.md, "Rough ground");
+// - g1_network_arms(): the rough-ground one trained on to swing its arms as it walks, each arm
+//   against its own leg (65 inputs, 18 outputs: the legs and each arm's shoulder pitch and roll
+//   and elbow; docs/MUJOCO.md, "Arm swing"). The controller around it is mujoco-characters' (mjchar
 // 0.2.0, `mjchar.locomotion.Walker`): commands are clipped to what the policy tracks and ramped,
 // and an integral term on the low-passed tracking error is added, so the walk tracks to a few cm/s.
 // The same arithmetic as mjchar's numpy, checked step by step against a trace of it
@@ -115,6 +122,30 @@ struct walk_servo {
   bool clamp_targets = false; // whether targets are held to the joints' ranges
 };
 
+// A walking network's weights: an LSTM (`inputs` in, `units` units, gates i, f, g, o as PyTorch
+// orders them, its bias the sum of PyTorch's two), then Linear(units, hidden), ELU,
+// Linear(hidden, outputs). Each array is float32, flat, row-major, (in, out). The networks are
+// constants compiled into libcvc with CVC_WITH_MUJOCO; without it their arrays are null.
+struct g1_network {
+  const char *name = "";   // "g1-rlgym", "g1-rough"
+  const char *source = ""; // where its weights came from
+  int inputs = 0, units = 0, hidden = 0, outputs = 0;
+  const float *lstm_wi = nullptr, *lstm_wh = nullptr, *lstm_b = nullptr;
+  const float *mlp0_w = nullptr, *mlp0_b = nullptr, *mlp1_w = nullptr, *mlp1_b = nullptr;
+};
+// unitree_rl_gym's G1 walking network, trained on flat ground (the default).
+const g1_network &g1_network_rlgym();
+// The same network trained on from it in MuJoCo over rough and sloped ground: bumps, waves, blocks
+// and steps up to 10 cm, slopes up to 17 degrees, ground friction 0.3 to 1.25, pushes, on the G1 at
+// 35 kg with the servos and torque limits g1_walker gives it (docs/MUJOCO.md, "Rough ground").
+const g1_network &g1_network_rough();
+// The rough-ground network trained on to swing its arms: 18 more inputs (each arm's shoulder pitch
+// and roll and elbow: angles less g1_walk_policy::arm_pose(), speeds x 0.05, its last action)
+// after the 47, and 6 more outputs (x 0.25 plus arm_pose()) after the legs' 12.
+const g1_network &g1_network_arms();
+// The network named NAME ("g1-rlgym", "g1-rough", "g1-arms"), or null.
+const g1_network *g1_network_named(const char *name);
+
 // unitree_rl_gym's G1 policy. Each control period it observes (47 numbers) the pelvis's spin x
 // 0.25, gravity in pelvis axes, the command x (2, 2, 0.25), the leg angles less their stand pose,
 // the leg speeds x 0.05, its own last action, and the sine and cosine of a 0.8 s gait clock; its
@@ -128,6 +159,14 @@ public:
   static constexpr double physics_step = 0.002;  // s, the step it was trained at
   static constexpr double action_scale = 0.25;
   static constexpr double gait_period = 0.8; // s
+  // A network that swings the arms (g1_network_arms()) takes arm_count more inputs x 3 and gives
+  // arm_count more outputs.
+  static constexpr int arm_count = 6;
+  // The arm joints it drives (g1 order): left shoulder pitch, roll, elbow, then the right's; and
+  // their pose its actions are about while walking: hanging a little out from the body, the elbow
+  // 25 degrees from straight (the stand pose's 0 holds the forearms forward).
+  static const std::array<int, arm_count> &arm_joints();
+  static const std::array<double, arm_count> &arm_pose();
 
   // Whether this build has the weights (CVC_WITH_MUJOCO).
   static bool available();
@@ -140,8 +179,11 @@ public:
   static vec3 command_min();
   static vec3 command_max();
 
-  // Throws cvc::unsupported_exception without the weights.
-  g1_walk_policy();
+  // Throws cvc::unsupported_exception without the weights, cvc::physics_error for a network not
+  // of this shape (47 inputs, 64 units, 32 hidden, 12 outputs; or 65 inputs and 18 outputs with
+  // the arms). The network is held by reference: the compiled-in networks last as long as the
+  // program.
+  explicit g1_walk_policy(const g1_network &network = g1_network_rlgym());
   // Its memory back to zero: the LSTM's state and the last action.
   void reset();
   // One control period: the 12 leg joints' targets (rad, g1 order) for the robot observed in `o`,
@@ -150,13 +192,22 @@ public:
   g1_legs act(const walk_observation &o, const vec3 &command, double t);
   // The last action (before scaling), as it observes it next period.
   const g1_legs &last_action() const { return _last; }
-  // A 64-bit FNV-1a digest of its memory (the LSTM's state and the last action, their bits),
-  // continuing from `seed`: equal for equal memories.
+  // Whether its network swings the arms, and if so their targets from the last act() (rad, in
+  // arm_joints() order; arm_pose() before the first) and its last action for them.
+  bool swings_arms() const { return _net->outputs == g1_leg_joint_count + arm_count; }
+  const std::array<double, arm_count> &arm_targets() const { return _arm_targets; }
+  const std::array<double, arm_count> &last_arm_action() const { return _last_arms; }
+  // Its weights.
+  const g1_network &network() const { return *_net; }
+  // A 64-bit FNV-1a digest of its memory (the LSTM's state and the last action, their bits) and
+  // its network's name, continuing from `seed`: equal for equal memories in the same network.
   std::uint64_t digest(std::uint64_t seed = 14695981039346656037ull) const;
 
 private:
+  const g1_network *_net;
   std::array<double, units> _h{}, _c{};
   g1_legs _last{};
+  std::array<double, arm_count> _last_arms{}, _arm_targets{};
 };
 
 // How fast the tracked command may follow the one asked for, per second (vx, vy, wz): a step in
@@ -184,11 +235,17 @@ struct walk_correction {
 // both within `command` and `turn`, the robot's low-passed speed under `speed`, for `after`
 // seconds), it stops at the next calm moment in double support: both feet down, and the pelvis's
 // speed and spin over the last two control periods (the policy's steps chatter at 25 Hz, which the
-// pair cancels) under `calm_speed` and `calm_spin`. Then the controller stops running the policy
-// and eases the legs from its last targets to the stance they stopped in, each foot turned flat by
-// its ankle, over `ease` seconds, its gait clock paused, and the servos hold that stance. (The
-// stance, not the stand pose: a march leaves the feet a few cm off the pose, and servos aiming the
-// legs at it with the feet planted push the body over.) A command past `wake_command` or
+// pair cancels) under `calm_speed` and `calm_spin`. Then the controller stops running the policy,
+// its gait clock paused, and over `ease` seconds the legs go from the policy's push to the servos
+// holding the stance they stopped in, each foot turned flat by its ankle. (The stance, not the
+// stand pose: a march leaves the feet a few cm off the pose, and servos aiming the legs at it with
+// the feet planted push the body over.) The ease keeps each leg's torque continuous: its target is
+// the stance plus the policy's lead at the stop (its last target less the leg's angle) times
+// (1 - s) kp_policy / kp(s), with s the blend and kp(s) the gains easing from the policy's to
+// `kp`, so kp(s) times the leg's offset goes from the policy's torque to the stance's. (Blending
+// the targets themselves met the stand's gains, 15 times the policy's at the ankles, with most of
+// the policy's lead mid-ease: a jolt that pitched the body some 5 degrees, and at 35 kg the stance
+// it stopped in toppled in 3 of 8 stops.) A command past `wake_command` or
 // `wake_turn` (wider than the quiet band: hysteresis) wakes it, and so does a push that moves the
 // pelvis faster than `wake_speed` or turns it faster than `wake_spin` once it has stood `settle`
 // past the ease (the march's own sway, 2 to 3 rad/s of pelvis pitch, dies out first). Awake, the
@@ -223,11 +280,17 @@ struct walk_stand {
 class g1_walk_controller {
 public:
   // Throws cvc::unsupported_exception without the weights, cvc::physics_error for a stand mode's
-  // times or thresholds that are negative or not finite.
+  // times or thresholds that are negative or not finite (and as g1_walk_policy for its network).
   explicit g1_walk_controller(const walk_limits &limits = {},
-                              const walk_correction &correction = {}, const walk_stand &stand = {});
+                              const walk_correction &correction = {}, const walk_stand &stand = {},
+                              const g1_network &network = g1_network_rlgym());
   // Back to the start: the policy's memory, the commands, the integral term and the clock.
   void reset();
+  // Back to the start, but (in the stand mode) standing in the stance the robot is in, as a stop
+  // takes it: the legs' angles in `o`, each foot turned flat, eased into from LEGS (the leg targets
+  // the robot had until now) over the stand mode's ease. g1_walker takes a robot that got up back
+  // this way, so the legs do not snap to the stand pose.
+  void reset_standing(const walk_observation &o, const g1_legs &legs);
   // Ask for a velocity (heading frame), clipped to the policy's range; returns what was kept.
   vec3 set_command(double vx, double vy, double wz);
   // One control period, before its physics: every joint's target (rad), the legs' from the policy
@@ -273,8 +336,11 @@ private:
   std::int64_t _gait = 0;
   bool _standing = false;
   double _quiet = 0.0, _stood = 0.0;
-  g1_legs _from{}, _hold{}, _legs{};
+  g1_legs _lead{}, _hold{}, _legs{};
   vec3 _last_v, _last_w; // the pelvis's velocity (heading frame) and spin a period ago
+
+  // Stand in the stance observed in `o`, eased into from _legs.
+  void take_stance(const walk_observation &o);
 };
 
 } // namespace physics

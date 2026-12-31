@@ -133,6 +133,12 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   if(CVC_ENABLE_WS)
     list(APPEND _srv_schemes ws)
   endif()
+  # The wss:// ctests (transfix/libcvc#2093) skip on a host that refuses wss:// for want of TLS
+  # under its WebSocket; with CVC_REQUIRE_WSS (CI's lanes, whose libcurl has it) that fails them.
+  set(_wss_skip ";no TLS for a relay's WebSocket")
+  if(CVC_REQUIRE_WSS)
+    set(_wss_skip "")
+  endif()
   add_test(NAME arisrv_doc_echo
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@${_srv_listen}" -DSTATUS=0
@@ -153,6 +159,63 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@--bind-writes@@off@@${_srv_listen}"
                    -DSTATUS=2 "-DEXPECT1=publishes namespaces, which needs bound writes"
                    -P "${_srv_tests}/run_arisrv.cmake")
+  # The server document's network (--net-allow, --net-policy): off unless given, the allowlist's
+  # origins only when given, and an error without a --doc or with an origin that does not parse.
+  add_test(NAME arisrv_net_allow_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@--net-allow@@https://cvcpkg.org@@${_srv_listen}"
+                   -DSTATUS=5 "-DEXPECT1=asked to stop \\(quit 5\\)"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_off_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@${_srv_listen}" -DSTATUS=6
+                   "-DEXPECT1=asked to stop \\(quit 6\\)" -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_allow_needs_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--net-allow@@https://cvcpkg.org@@${_srv_listen}" -DSTATUS=2
+                   "-DEXPECT1=--net-allow and --net-policy are the --doc's network"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_net_allow_bad_origin
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/net_doc.ari@@--net-allow@@ftp://cvcpkg.org@@${_srv_listen}"
+                   -DSTATUS=2 "-DEXPECT1=arisrv: --net-allow: " -P "${_srv_tests}/run_arisrv.cmake")
+  # proc-run on a relay (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the server document runs
+  # proc_echo through a bounded line and a `*` line and is refused a third call; arisrv warns of
+  # the `*` line before it listens and again at shutdown, says programs= in its relay up line, and
+  # logs each start (an unbounded one with its arguments), exit and refusal. --proc-allow-any is
+  # one more warning and programs=any; a --proc-* flag without --doc stops arisrv.
+  if(TARGET proc_echo)
+    set(_echo "$<TARGET_FILE:proc_echo>")
+    add_test(NAME arisrv_doc_proc_run
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                     "-DARGS=--doc@@${_srv_tests}/proc_server.ari@@--set@@ui.docs.arisrv.proc_echo=${_echo}@@--proc-allow@@${_echo} print {word}@@--proc-allow@@${_echo} *@@${_srv_listen}"
+                     -DSTATUS=0
+                     "-DEXPECT1=\\[arisrv\\] WARNING: --proc-allow '[^'\n]*proc_echo[^'\n]* \\*': the server document [^\n]*proc_server\\.ari may run [^\n]* with any arguments; text that clients send can reach them unchecked"
+                     "-DEXPECT2=relay up [^\n]*\\| programs=2 lines, 1 unbounded"
+                     "-DEXPECT3=\\[arisrv\\] proc:1 start [^\n]*proc_echo[^\n]* \\(2 args\\) by ui\\.docs\\.arisrv pid [0-9]+ via [^\n]*print \\{word\\}\n"
+                     "-DEXPECT4=\\[arisrv\\] proc:2 start [^\n]*\\(2 args\\)[^\n]* via [^\n]*proc_echo[^\n]* \\* args: \"print\" \"two words\""
+                     "-DEXPECT5=\\[arisrv\\] proc:1 exit 0 after [0-9]+ ms"
+                     "-DEXPECT6=\\[arisrv\\] proc refused: no-such-tool \\(0 args\\) by ui\\.docs\\.arisrv: "
+                     "-DEXPECT7=proc_server: bounded.*proc_server: two words.*proc_server: refused"
+                     "-DEXPECT8=shutting down \\([^\n]*2 programs run, 1 through unbounded lines\\)"
+                     "-DEXPECT9=WARNING: --proc-allow '[^\n]*\\*'.*WARNING: --proc-allow '[^\n]*\\*'"
+                     -P "${_srv_tests}/run_arisrv.cmake")
+    add_dependencies(arisrv proc_echo)
+  endif()
+  add_test(NAME arisrv_doc_proc_allow_any
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/quit_code.ari@@--proc-allow-any@@${_srv_listen}"
+                   -DSTATUS=3
+                   "-DEXPECT1=\\[arisrv\\] WARNING: --proc-allow-any: the server document [^\n]*quit_code\\.ari may run any program on this host, with any arguments; text that clients send can reach them unchecked"
+                   "-DEXPECT2=relay up [^\n]*\\| programs=any"
+                   "-DEXPECT3=shutting down \\([^\n]*0 programs run, 0 through unbounded lines\\)"
+                   "-DEXPECT4=WARNING: --proc-allow-any.*WARNING: --proc-allow-any"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_proc_needs_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--proc-allow@@git status@@${_srv_listen}" -DSTATUS=2
+                   "-DEXPECT1=arisrv: --proc-allow: programs run only from a server document \\(--doc\\)"
+                   "-DREJECT=relay up" -P "${_srv_tests}/run_arisrv.cmake")
   # Clients' guests (client_guests:, G4) need the WebAssembly engine, which only arisrvx carries.
   add_test(NAME arisrv_doc_client_guests_need_arisrvx
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
@@ -214,7 +277,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set_tests_properties(arisrv_doc_echo arisrv_doc_quit_code arisrv_doc_publish_conf
                        arisrv_doc_needs_bound_writes arisrv_world_from_doc arisrv_world_doc_and_scene
                        arisrv_set_after_world arisrv_rules_from_doc arisrv_rules_flags_override
-                       arisrv_rules_unknown_kernel PROPERTIES
+                       arisrv_rules_unknown_kernel arisrv_net_allow_doc arisrv_net_off_doc
+                       arisrv_net_allow_needs_doc arisrv_net_allow_bad_origin PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 90)
   # A host that is not the relay ignores a server: block, and says so; a document that requires
   # the relay does not run there, and the error says where it does.
@@ -447,6 +511,20 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs arisrvx_room_call_link
            arisrvx_room_call_tls_needs_its_ca arisrv_room_call_unavailable
            arisrv_room_call_program)
+      # The same calls over wss:// (transfix/libcvc#2093): tests/relay_pair.py --scheme wss puts a
+      # TLS proxy with the test certificate in front of the relay's WebSocket port, upgrading
+      # /relay-ws, as a site publishes a relay behind its 443. The client checks it against
+      # --relay-ca.
+      if(CVC_ENABLE_WS)
+        add_test(NAME arisrvx_room_call_wss
+                 COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                         --scheme wss --host localhost "--wss-cert=${_srv_tests}/tls/localhost.pem"
+                         "--wss-key=${_srv_tests}/tls/localhost.key" ${_call_relay} ${_call_expect}
+                         --client-arg=--relay-room --client-arg=ctest --client-arg=--relay-ca
+                         "--client-arg=${_srv_tests}/tls/ca.pem"
+                         "--client-arg=${_srv_tests}/call_client.ari")
+        list(APPEND _call_tests arisrvx_room_call_wss)
+      endif()
       # Mounted applications' relays (transfix/libcvc#1683, ARIADNE.md §9.8.3): two catalog
       # applications in tests/mounted_apps.ari, one sharing the host's connection and one with its
       # own (a token of its own), each mirroring its own namespace from
@@ -612,9 +690,13 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _call_tests arisrvx_room_call_ws_arix)
     endif()
     cvc_ariadne_python_test_properties(${_x_tests} ${_call_tests})
+    set(_call_skip "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert")
     set_tests_properties(${_x_tests} ${_call_tests} PROPERTIES
-                         SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
-                         TIMEOUT 120)
+                         SKIP_REGULAR_EXPRESSION "${_call_skip}" TIMEOUT 120)
+    if(TEST arisrvx_room_call_wss)
+      set_tests_properties(arisrvx_room_call_wss PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "${_call_skip}${_wss_skip}")
+    endif()
   endif()
 
   # Client identity (docs/roadmap/ARISRV_IDENTITY.md, ID1): stock arisrv keeps a record of each
@@ -644,6 +726,62 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                            ENVIRONMENT "PYTHONIOENCODING=utf-8"
                            SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 120)
     endforeach()
+    # wss:// natively (transfix/libcvc#2093). tests/relay_pair.py --scheme wss ends TLS in front of
+    # the relay's WebSocket port with the test certificate (tests/tls), upgrading /relay-ws alone,
+    # as a site's reverse proxy publishes a relay behind its 443.
+    # - arisrv_identity_wss: with the relay's CA (--relay-ca) the client joins at the path and its
+    #   calls and their answers cross as over ws://.
+    # - arisrv_relay_wss_needs_its_ca: without it the system's roots refuse the certificate, and
+    #   the join fails the load saying why.
+    # - arisrv_relay_wss_optional_untrusted: an optional block (tests/relay_wss_untrusted.ari) runs
+    #   on, its relay.status saying why the relay is unreachable.
+    # - arisrv_relay_wss_block_ca: a relay: block's own url: and ca: join, with no --relay
+    #   (tests/relay_wss_block.ari.in, written with the relay's port).
+    # - arisrv_relay_ca_empty: an empty --relay-ca is refused, as a block's empty ca: is (for
+    #   wss:// it would be the system's roots).
+    if(CVC_ENABLE_WS)
+      set(_id_wss --scheme wss --host localhost "--wss-cert=${_srv_tests}/tls/localhost.pem"
+                  "--wss-key=${_srv_tests}/tls/localhost.key")
+      set(_untrusted "could not reach wss://localhost:[0-9]+/relay-ws: the relay's certificate failed verification: SSL certificate problem")
+      add_test(NAME arisrv_identity_wss
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only --client-arg=--relay-room
+                       --client-arg=ctest --client-arg=--relay-ca
+                       "--client-arg=${_srv_tests}/tls/ca.pem"
+                       "--client-arg=${_srv_tests}/identity_client.ari")
+      add_test(NAME arisrv_relay_wss_needs_its_ca
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only --client-status 1
+                       "--client-expect=relay: ${_untrusted}" --client-arg=--relay-room
+                       --client-arg=ctest "--client-arg=${_srv_tests}/identity_client.ari")
+      add_test(NAME arisrv_relay_wss_optional_untrusted
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only
+                       "--client-expect=relay: ${_untrusted}.*: running without a relay; dialing again"
+                       "--client-expect=relay_wss_untrusted: at init relay.status unreachable: ${_untrusted}"
+                       "--client-expect=relay_wss_untrusted: room-call is unavailable"
+                       "--client-arg=${_srv_tests}/relay_wss_untrusted.ari")
+      add_test(NAME arisrv_relay_wss_block_ca
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only
+                       "--client-doc=${_srv_tests}/relay_wss_block.ari.in"
+                       "--client-expect=relay_wss_block: at init relay.status joined"
+                       "--client-expect=relay_wss_block: joined, relay.joins 1, and the relay answered the call")
+      set_tests_properties(arisrv_identity_wss arisrv_relay_wss_needs_its_ca
+                           arisrv_relay_wss_optional_untrusted arisrv_relay_wss_block_ca PROPERTIES
+                           ENVIRONMENT "PYTHONIOENCODING=utf-8"
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp${_wss_skip}"
+                           TIMEOUT 120)
+      file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/empty_ca.pem" "")
+      add_test(NAME arisrv_relay_ca_empty
+               COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:ari>
+                       "-DARGS=test@@--relay@@wss://127.0.0.1:9/relay-ws@@--relay-ca@@${CMAKE_CURRENT_BINARY_DIR}/empty_ca.pem@@${_srv_tests}/relay_required.ari"
+                       -DSTATUS=1 "-DEXPECT1=--relay-ca: cannot read '[^']*empty_ca\\.pem'"
+                       "-DREJECT=relay_required: at init" -P "${_srv_tests}/run_arisrv.cmake")
+      set_tests_properties(arisrv_relay_ca_empty PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp"
+                           TIMEOUT 90)
+    endif()
     # The guest password (ID2): a relay with --guest-password-file admits a client that sends the
     # password's hash (CVC_ARIADNE_GUEST_PASSWORD, here with spaces in it) and refuses one that
     # doesn't, before it is sent anything.

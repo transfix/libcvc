@@ -50,9 +50,14 @@ std::string sub(const std::string &base, std::initializer_list<const char *> seg
 // valued leaf is already observed (its first value was set after the touch that attached it, or it
 // arrived through replication, and applying a remote node attaches it too), so it takes the value
 // alone. FORCE re-sends an unchanged value (one touch) rather than writing nothing.
+//
+// The nodes here are pinned: a client reads the room, and writes its own subtree, while its
+// connection's thread may be applying the relay's deletes. A write takes the whole chain, as it
+// signals each ancestor.
 void set_changed_once(cvc::app &app, const std::string &path, const std::string &val,
                       bool force = false) {
-  cvc::state *n = app.root().findDescendant(path);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
   const std::string cur = n ? n->value() : std::string();
   if (n && cur == val) {
     if (force && !cur.empty())
@@ -63,13 +68,13 @@ void set_changed_once(cvc::app &app, const std::string &path, const std::string 
     n->value(val);
     return;
   }
-  cvc::state &m = app.root()(path);
-  m.touch();
-  m.value(val);
+  const cvc::state::state_ptr m = app.root().sharedChild(path, &chain);
+  m->touch();
+  m->value(val);
 }
 
 double read_double(cvc::app &app, const std::string &path, double def) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n && !n->value().empty() ? std::strtod(n->value().c_str(), nullptr) : def;
 }
 
@@ -94,7 +99,9 @@ constexpr double kMeterBand = 0.1;
 constexpr double kRateFloorKbps = 2.0; // a couple of state messages a second
 constexpr double kRttFloorMs = 5.0;
 void set_reading(cvc::app &app, const std::string &path, double v, double floor, bool force) {
-  if (cvc::state *n = app.root().findDescendant(path); n && !n->value().empty()) {
+  cvc::pin_vector chain;
+  if (const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
+      n && !n->value().empty()) {
     const double cur = std::strtod(n->value().c_str(), nullptr);
     if ((cur < 0.0) == (v < 0.0) &&
         (v < 0.0 || std::fabs(v - cur) < std::max(floor, kMeterBand * cur))) {
@@ -113,7 +120,7 @@ void write_sample(cvc::app &app, const std::string &base, const net_sample &s, b
 }
 
 bool read_sample(cvc::app &app, const std::string &base, net_sample &out) {
-  if (!app.root().findDescendant(sub(base, {"rtt_ms"})))
+  if (!app.root().findDescendantShared(sub(base, {"rtt_ms"})))
     return false;
   out.rtt_ms = read_double(app, sub(base, {"rtt_ms"}), -1.0);
   out.in_kbps = read_double(app, sub(base, {"in_kbps"}), -1.0);
@@ -172,7 +179,7 @@ void write_server_net(cvc::app &app, const std::string &room, const server_net &
 
 bool read_server_net(cvc::app &app, const std::string &room, server_net &out) {
   const std::string base = server_net_path(room);
-  if (!app.root().findDescendant(sub(base, {"links"})))
+  if (!app.root().findDescendantShared(sub(base, {"links"})))
     return false;
   out.in_kbps = read_double(app, sub(base, {"in_kbps"}), 0.0);
   out.out_kbps = read_double(app, sub(base, {"out_kbps"}), 0.0);
@@ -187,7 +194,7 @@ void write_participant_voice(cvc::app &app, const std::string &room, const std::
 
 bool read_participant_voice(cvc::app &app, const std::string &room, const std::string &pid,
                             bool &talking) {
-  cvc::state *n = app.root().findDescendant(participant_talking(room, pid));
+  const cvc::state::state_ptr n = app.root().findDescendantShared(participant_talking(room, pid));
   const std::string v = n ? n->value() : std::string();
   if (v.empty())
     return false;
@@ -202,7 +209,7 @@ void write_participant_video_off(cvc::app &app, const std::string &room, const s
 
 bool read_participant_video_off(cvc::app &app, const std::string &room, const std::string &pid,
                                 bool &off) {
-  cvc::state *n = app.root().findDescendant(participant_video_off(room, pid));
+  const cvc::state::state_ptr n = app.root().findDescendantShared(participant_video_off(room, pid));
   const std::string v = n ? n->value() : std::string();
   if (v.empty())
     return false;
@@ -216,7 +223,7 @@ void write_relay_video_rung(cvc::app &app, const std::string &room, const std::s
 }
 
 std::string read_relay_video_rung(cvc::app &app, const std::string &room, const std::string &pid) {
-  cvc::state *n = app.root().findDescendant(relay_video_rung(room, pid));
+  const cvc::state::state_ptr n = app.root().findDescendantShared(relay_video_rung(room, pid));
   return n ? n->value() : std::string();
 }
 
@@ -240,14 +247,16 @@ void write_participant_device(cvc::app &app, const std::string &room, const std:
     set_changed_once(app, path, tag);
     return;
   }
-  cvc::state *n = app.root().findDescendant(path);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
   if (n && !n->value().empty())
     n->value(std::string()); // cleared, and only when there is a tag to clear
 }
 
 std::string read_participant_device(cvc::app &app, const std::string &room,
                                     const std::string &pid) {
-  cvc::state *n = app.root().findDescendant(sub(room_participant_path(room, pid), {"device"}));
+  const cvc::state::state_ptr n =
+      app.root().findDescendantShared(sub(room_participant_path(room, pid), {"device"}));
   return n ? n->value() : std::string();
 }
 
@@ -262,7 +271,8 @@ void write_participant_device_key(cvc::app &app, const std::string &room, const 
     set_changed_once(app, path, b64);
     return;
   }
-  cvc::state *n = app.root().findDescendant(path);
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path, &chain);
   if (n && !n->value().empty())
     n->value(std::string());
 }

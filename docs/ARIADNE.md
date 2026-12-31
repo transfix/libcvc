@@ -161,7 +161,10 @@ parent's lock default, so an action's child gives up after `ariadne.exec.lock_ti
 context is made from its parent's (`Runtime::Impl::spawn_child`), not looked up again by path: it
 runs on its parent's scheduler (an isolated document's group, §2.5), and a child of a chroot that
 was deleted meanwhile writes into the detached node its parent still holds, never a new node at the
-old path. It keeps the document's owner, so it is reaped with the document. A
+old path. It keeps the document's owner, so it is reaped with the document. It keeps its parent's
+caps too, each as its own (developer guide §7, "A child's caps"): an action's child has 5000 steps,
+0.1 s and 4 MiB of its own (§2.2), a resident's has no total budget and the resident's step time
+cap (§2.3), and so a program can't leave its bounds by spawning. A
 `(spawn-isolated ...)` child is made the same way, with its own copy of its arguments and no value
 of its parent's, and for a spawn group when the document has them (§2.5, "Spawn groups"), where
 it has no document resources (no streams). A child an `init:` script spawns runs under the
@@ -255,9 +258,17 @@ per-activation caps (`action_max_steps`, `action_max_time` and `action_max_memor
 | time cap | tree setting `ariadne.limits.action_max_time` | `0.1 s` by default; `0` = no limit |
 | memory budget | tree setting `ariadne.limits.action_max_memory` | `4 MiB` by default; `0` = no limit |
 
-The settings are read on every submission, from the app's tree: they are the host's, outside any
-document's prefix, so a document can't raise its own. A missing or unparsable value keeps the
-default.
+The settings are read on every submission. At the app's root they are the outermost document's
+caps: the host's, or that document's own `state:` (`/ariadne.limits.action_max_steps: 0`). A
+mounted document runs under its outer document's caps (`Runtime::Impl::action_caps`): the outer
+document gives it others with its entry's leaves `limits.action_max_steps`, `limits.action_max_time`
+and `limits.action_max_memory`, and lets it set its own, up to a most, with
+`limits.own_max.<cap>`: the mounted document's own `ariadne.limits.<cap>` (in its `state:`, or
+written by its programs) then counts, held to that most (§6.8). No cap is ever more than the outer
+document's, so a document cannot give a mount of its own, or itself mounted again, more than it
+has. A fragment's or a mounted document's `/ariadne.limits.action_max_*` seed is written in its own
+scope, never at the root, and a `load:` fragment's actions run under its document's caps. A missing
+or unparsable value keeps the default.
 
 The step and time caps cover the action's async calls (§10.1; developer guide, "Async
 Functions"): a call's run time and CPU time count against the time cap, and its CPU time as steps
@@ -336,6 +347,27 @@ on_tick: |
 `(json-parse (state-get "ariadne.input.keys"))` reads, so a tick can steer by what is held
 without an `on_key:` of its own. It is emptied when the host says its window lost the focus, so a
 key let go elsewhere does not stay held.
+
+`ariadne.input.pad` is the same for the gamepad, where the host reads one (arigl): a JSON object
+of what is pushed now, `{"A":1,"LeftX":-0.5}`, a button 1, a trigger 0 to 1 and a stick -1 to 1,
+left and up below zero. An input that reads zero is not in it, where `(get-attr)` raises a
+`KeyError`, and a document no gamepad was read for has no leaf at all: give each a default. The
+sticks are as the gamepad reports them, with no dead zone, and a stick at rest may read a few
+hundredths, so take a small push as none:
+
+```yaml
+on_tick: |
+  (let ((pad (state-get "ariadne.input.pad")))
+    (let ((x (if (is-null pad)
+                 0.0
+                 (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+      (state-set "ship.x" (+ (float (state-get "ship.x"))
+                             (* 120.0 (float (state-get "ariadne.frame.dt"))
+                                (if (< (math.abs x) 0.15) 0.0 x))))))
+```
+
+It goes to the document while no application has the focus, or to the application that has it (when
+it holds `delegate.keys`), so a stick moves one game at a time.
 
 A `load:`ed module's own `on_tick:` is a tick resident too, one per mount (§6.3): chrooted to the
 mount's sub-prefix, with the mount's functions (§6.6), on the channel
@@ -656,9 +688,11 @@ A `plot:` widget is read-only too: a line graph of the comma-separated numbers a
 path or a computed expression), oldest first, between `lo` and `hi`. Leave them out (or give
 `lo` >= `hi`) and the range is fitted to the numbers. The text at `overlay` is its caption, and
 `height` its height in pixels (default 60). The host keeps the series (the conference's Avatar
-window plots the history `avatar_panel` publishes). ImGui draws a line plot that reads out the
-value under the mouse; a backend with none gets a text sparkline of the last 32 numbers with the
-newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+window plots the history `avatar_panel` publishes). The core draws it on the canvas's primitives,
+so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
+with its label after it, a terminal with colour a picture under its label. The value nearest the
+pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -717,14 +751,18 @@ cursor: Dec 08 14:45 UTC
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
-- **ImGui** draws the axes and their ticks, the bands under the lines, the markers and the cursor,
-  and a legend for two or more series: clicking an entry hides or shows its series (the backend
-  keeps which, per chart). Hovering shows a crosshair and each shown series at its point nearest
-  the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
-  to it.
-- **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
-  no finite value), its newest value and its range, then a line for each marker and the cursor:
+- **Every backend that draws a canvas** draws the chart the core lays out on the canvas's
+  primitives: the axes and their ticks, the bands under the lines, the markers and the cursor, and
+  a legend for two or more series (on top, a line of its own; `legend: right`, a column beside the
+  plot). Clicking an entry hides or shows its series (the Runtime keeps which, per chart). Hovering
+  shows a crosshair and each shown series at its point nearest the pointer, with its band. ImGui
+  and the browser draw it natively; a terminal with colour (FTXUI, tvision, xterm.js) as a
+  picture with its texts as cells, where a click on a legend name and `pick:` work too. The canvas
+  is the widget's item, so `tooltip:` and `on_click:` attach to it.
+- **A terminal without colour** (and any backend that draws no picture) prints a heading with the
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared
+  axes (a space where a column has no finite value), its newest value and its range, then a line
+  for each marker and the cursor:
 
 ```text
 Loss (log y; step 0..4000)
@@ -1146,7 +1184,8 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks and its widgets',
+menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -2246,11 +2285,16 @@ it drifts with as `sky.drift_az` (degrees) and `sky.drift_speed` (m/s).
 
 The sun is the light rig's key once the scene has one (`lighting.key_azimuth` /
 `key_elevation`, the Stage lighting panel), followed live: a new sun relights the cloud maps and
-re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. A
-`water` node listed in `receivers:` takes the shade too: its sunlight and glints dim under a cloud.
+re-composites the shade and the far clouds. `sun_az` / `sun_el` are used only without a rig. On a
+turned deck or a tangent plane the sun is the scene's light instead (below, "The sea and the
+clouds in another frame"). A `water` node listed in `receivers:` takes the shade too: its sunlight
+and glints dim under a cloud. A receiver need not share the deck's frame: it reads the shade, the
+rain and the fog at its own fragments' places on the deck's plane, the fog over the metres from
+the eye.
 
 Storms (OCEAN-AND-WEATHER-ROADMAP.md §9 F2, O18). `sky.storms` holds storm discs, `"x y r
-intensity"` entries split by `;` in world metres, as a `weather` node writes them. Each cell takes
+intensity"` entries split by `;` in metres on the deck's plane (the world's, on an untransformed
+deck: "The sea and the clouds in another frame", below), as a `weather` node writes them. Each cell takes
 the discs' field over it: a stormy cell gathers cloud, is held besides the `coverage` (which is the
 fair weather's), and its shade and far opacity deepen (up to 2.5 and 1.8 times). Its near volume
 thickens and darkens with it. The far clouds and the receivers read up to four discs as uniforms:
@@ -2400,7 +2444,8 @@ turns it off, and `weather.wetness` publishes the wetness it last applied.
 
 **Water.** `water` draws everything below `level` on a ground (`ground:` a `generated_world` or
 any height-field node; `world:` is the scene world the water is in, as on any node, not its
-ground) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
+ground), or with no `ground:` the open sea (below, "The sea and the clouds in another frame"), as
+the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
 three wave cascades for the wind (`wind_speed`, `wind_dir`, `fetch`), and a swell
 (`swell_height` m, 0 for none; `swell_period`, `swell_dir`) carried by the shore layer, which
 refracts it over the bottom, shoals it, and breaks it on the beaches that face it; a quarter of it
@@ -2497,6 +2542,101 @@ receivers. Each wave's front runs up to the shore layer's runup and drains back,
 with a lace of foam under it, the sand dark and glossy behind it until it dries. The physics sea
 carries the same swash, so a body on the sand is lifted by the film drawn there. `swash: 0` leaves
 it out of both.
+
+**The sea and the clouds in another frame.** `water` and `cloud_sky` work in metres on a flat
+plane, z up: the waves' tiles, the clouds' cells, the wind, the fog and every distance they read
+are metres. Where that plane is in the scene is the node's ([`node_frame.h`](../src/cvcGL/ariadne/node_frame.h)),
+so a scene whose frame and units are not theirs can still have them: a globe in units of its
+radius, a map in kilometres, a deck of a ship that rolls.
+
+```yaml
+- node: earth                      # a WGS 84 globe at the origin, z up the pole, its unit the
+  type: group                      #   equatorial radius (turned by the date, as its parents say)
+  children:
+    - node: sea
+      type: water                  # no ground: the open sea
+      metres_per_unit: 6378137
+      anchor: tangent              # the plane tangent to the globe under the camera
+      radii: [1, 1, 0.99664718933525]
+    - node: sky
+      type: cloud_sky
+      metres_per_unit: 6378137
+      anchor: tangent
+      radii: [1, 1, 0.99664718933525]
+      area: 6000                   # m of deck round the camera's sub-point
+      base: 2500
+      top: 3100
+      receivers: [sea]
+```
+
+- **The node's frame.** Each draws under its group, which takes the node's `transform:` (and its
+  parents') as any node does: moved, turned so that its z is not the world's, scaled. Its meshes,
+  volumes and slices are under the group's `frame` child, in the plane's metres. Every frame the
+  camera's eye and focal point, the view (the receivers' view-to-plane matrix, the swash's), the
+  sun, the wake's window and the spray's grid are taken into those metres. The group carries the
+  node's id, so a `visible:` or a live transform reaches all of it (a cloud_sky's near volumes are
+  `<id>_near0` ... under it, its far slices `<id>_far`).
+- **`metres_per_unit`** (1): the metres in one of the node's units. The plane's metres are drawn at
+  1 / `metres_per_unit` of them, so a scene in kilometres says 1000 and a globe whose unit is its
+  radius says 6378137. The props stay in metres (`level`, `near`, `outer`, `depth`, `base`, `top`,
+  `area`, `extent`, `far_reach`), as do the live keys, so a `metres_per_unit` scales every one of
+  them and no clamp is in the node's units. A near cloud's volume keeps its opacity a metre at any
+  scale (VolumeNode's `setOpacityUnitScale`).
+- **`anchor`** says where the plane's origin is:
+  - `none` (the default): at the node's origin, the plane its z = 0.
+  - `camera`: on that plane, following the camera's foot on it. It moves once the foot is
+    `anchor_step` metres (500) from it, so the patch stays under the camera and its coordinates
+    stay small enough for the GPU's float precision anywhere on a large plane.
+  - `tangent`: the node's origin is a body's centre and `radii` its ellipsoid, in the node's units
+    (one number is a sphere; a WGS 84 globe in units of its equatorial radius is
+    `[1, 1, 0.99664718933525]`). The sea and the deck are laid on that ellipsoid round the camera's
+    sub-point (its nearest point, so the normal there points at the camera). Their coordinates are
+    metres east (x) and north (y) of that point on the plane tangent there, which moves as
+    `camera` does. The surface lies `bend(x, y)` below the plane: the ellipsoid's second fundamental
+    form there (half its curvature east, 1 / 2N on a spheroid, half its curvature north, 1 / 2M, and
+    its twist), so the surface and its normal are the ellipsoid's to second order in the distance.
+    On the earth that is within a millimetre out to 40 km and a few centimetres at 100 km. It keeps
+    float precision where the ellipsoid's own equation, 6378 km out, cannot.
+    - The sea: the still level is `level` metres over the ellipsoid. Each wave's height is along
+      the ellipsoid's normal there and its sideways move along the surface, so the waves wrap the
+      globe and its horizon is the globe's. The shading's normal is the ellipsoid's, tilted by the
+      waves.
+    - The deck: `base` and `top` are heights over the ellipsoid, so the deck is two curved shells.
+      Each near volume sits on them where its cloud is, turned to the normal there; a cloud's few
+      hundred metres are flat to a millimetre. The far slices and the receivers' shade measure
+      every height over the ellipsoid, and a ray's run through the shells is a parabola's. Far
+      clouds sink toward the horizon as on a globe.
+    - The FFT tiles a plane, and no tiling of a plane wraps an ellipsoid without seams, so the
+      waves are only ever drawn round the camera, in that chart. Its east and north turn by under
+      a hundredth of a degree from one anchor to the next, and the anchor moves every
+      `anchor_step` metres.
+- **The pattern stays on the plane.** The waves' tiles, their noise, the foam and the clouds' cells
+  are drawn at the plane's own coordinate, which the anchor carries: on `camera` it is the node's
+  plane itself; on `tangent` the camera's ground track, east and north carried from each anchor to
+  the next. So nothing swims as the anchor moves. The cascades' offsets are wrapped into their tiles
+  and the noise's every 65 km (in double precision, so the GPU keeps 4 mm at worst); the noise is
+  the unanchored sea's within 32 km of the plane's origin and changes once in each 65 km past it.
+- **The sun.** The water's is the scene's first directional light, taken into the plane. The deck's
+  is the rig's key (`lighting.key_azimuth` / `key_elevation`), else `sun_az` / `sun_el`, while the
+  node's axes are the world's; on a turned node or a tangent plane it is the scene's first
+  directional light (else that world sun) in the plane, and its maps are lit again once it has
+  moved half a degree there, as the camera crosses a globe or the day goes by.
+- **The open sea.** A `water` with no `ground:` is still water `depth` metres deep everywhere (1000:
+  deep, the waves unfaded), its far grid `outer` metres (6000) each way round the camera, moving
+  with it. There is no coast: no shore layer, swash or lee, and the spray's weights are the deep
+  sea's. `anchor:` is for the open sea: a water on a ground keeps its coast where the ground is (so
+  give the ground and the water the same transform), and an anchor there warns and is dropped.
+- **What stays in the world's metres.** `body:` (the physics sea, the wake and the hulls) wants a
+  water in the world's metres: on a ground, untransformed, unanchored and `metres_per_unit: 1`; on
+  any other it warns and the sea is drawn without them. A deck's `sky.storms`, `sky.rain` and
+  `sky.flash` are metres on its plane (with `anchor: tangent`, along the ground track from the first
+  anchor). An anchored deck covers `area` round the camera's foot, not its `ground:`'s extent, and
+  does not read the ground's relief (`orographic`); the ground still takes its shade.
+- `sea_frame.ari` is a tilted plane in kilometres with an open sea and a deck, both `anchor:
+  camera`. `cvcgl_ariadne_node_frame` checks the anchors by their numbers, then draws each case
+  against its twin in its own frame (turned, moved and in kilometres; anchored and not; a WGS 84
+  tangent plane against a flat one) under both poly-data mappers, VTK's and WebGL2's low-memory
+  one, and requires the pictures to match.
 
 **Boats.** `type: boat` is a boat on the water: a hull, a propeller and a rudder or an outboard in
 the scene's physics world, afloat on a `water` node's sea (OCEAN-AND-WEATHER-ROADMAP.md D6;
@@ -2887,8 +3027,25 @@ scene:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
 - **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
-  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
-  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
+  contacts never change them, and it pushes the dynamic bodies it meets. A document poses one by
+  writing its node's pose under the physics key: `physics.bodies.<node>.pose.x`, `.y` and `.z`
+  (m, all three), `.heading`, `.pitch` and `.roll` (rad, R = Rz Ry Rx, 0 when not given), or
+  `.matrix` (16 numbers, row-major, its scale divided out) in their place, and `.t` (s) to time
+  it. The world reads them before each step (`SceneWorld::impl::pose_nodes`,
+  [`scene_world.cpp`](../src/cvc/ariadne/scene_world.cpp)) and moves the body as a pose entity's
+  chassis moves (below): to an untimed pose by the end of the next step, pushing what it passes;
+  to a timed one along the way, over the span since the last timed pose; at once past 20 m; and
+  then holds it still. Only a node whose id is a key segment can be posed, and a pose stops its
+  start velocity. The keys are inputs (`kPhysicsInputs`), so an application in a process of its
+  own may write them while its world runs.
+
+  ```yaml
+  - button: Lift
+    on: |
+      (state-set "physics.bodies.lift.pose.x" 0)
+      (state-set "physics.bodies.lift.pose.y" 0)
+      (state-set "physics.bodies.lift.pose.z" 3)
+  ```
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -2903,7 +3060,8 @@ scene:
   `AppRuntime` with no `SceneAdapter` (`ari`, `ari test`, pycvc's headless `AriApp`, `arix`)
   builds the world from the scene alone and steps it on the clock in `drain()`, on real time; a
   paused clock with step requests, or lockstep, makes that deterministic. Nothing is drawn, and a
-  scene with no world still loads with "scene ignored". The same document reaches the same world
+  scene with no world still loads with "scene ignored" (unless `requires:` lists `gl.scene` as
+  optional, §5.7). The same document reaches the same world
   state drawn or not, bit for bit (`cvcgl_ariadne_physics`). A geometry node's body, a
   `generated_world` node's and a data node's run headless; another custom node's needs a
   renderer. `AppRuntime::scene_world()` is the world it runs.
@@ -4042,7 +4200,7 @@ data:                                    # the app loads the data
     automatic: none
     opacity: 0.6                         # cvc::volume_grid_segment_view_params' fields
     mesh: { smoothing: 8 }               # cvc::class_surface_params' fields
-  request: segment                       # one request, run once the volume is there
+  request: segment                       # one request, run once its volume, points, session are in
   objects:                               # the contour objects it starts with
     - { name: axon, color: [0.2, 0.8, 0.3], interpolation: spline, samples: 5 }
   contours: { data: traced }             # contours the app holds (item: contours), or { state }
@@ -4065,7 +4223,7 @@ seeds its key only while the key is empty:
 | `classes`, `classes.<i>.{name,color,radius,variable,timestep,points}`, `classes.current` | the point classes as rows a `list:` binds (`color` is `r,g,b`; `points` is written). Editing, adding or removing a row edits the classes; `current` is the class a click marks |
 | `pick.*`, `pointer.*` | written by slice views (a viewport's `pick:` and `pointer:`, §5.18): each new pick is a step of a gesture under `tool`, the pointer fills the probe |
 | `cursor.{i,j,k,x,y,z,value,inside}`, `selection.count`, `status`, `info.*` | published: the probe, the selection's size, what the last request or gesture did (or that it waits for a volume), the volume's dims, range, spacing and `source` (the key it is at) |
-| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane), `segment` (the Segmentation tab's run, below), `stop` (ends what runs: a segmentation, keeping the last result, and a tile); the contours': `tile`, `stop_tile`, `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours |
+| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane), `segment` (the Segmentation tab's run, below), `stop` (ends what runs: a segmentation, keeping the last result, and a tile); the contours': `tile`, `stop_tile`, `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours. A request waits, kept as written (`status` says what for), for the volume, then (all but `stop`) for the points and the session the node names: until data come in at their keys (taken or refused), or a `data:` entry's load ends without them (failed, or ready with no such output). So a document's `request: segment` runs with the seeds it names, however late their dataset lands |
 | `busy`, `stoppable`, `progress`, `phase`, `status`, `stats.work_ms`, `pid` | the job keys ([`job_keys.h`](../inc/cvc/core/job_keys.h); [VOLROVER-LIBRARY-PORTS-ROADMAP.md](roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md) §1.9), while a `segment` runs (a tile's are under `tile.*`) |
 | `segment.*`, `segment.mesh.*` | the Segmentation tab's parameters: `cvc::seeded_segmentation_params` (`t_low`, `t_high`, `gamma`, `automatic`, ...; `variable` and `timestep` written as `source.var` and `time` when a run starts), `cvc::volume_grid_segment_view_params` (`show`, `opacity`, `show_surfaces`, `surface_opacity`, `make_surfaces`, `live`) and `cvc::class_surface_params` under `mesh` (`smoothing`, `close`, ...); every field in [PORT_PARAMETERS.md](PORT_PARAMETERS.md). `t_low`'s and `t_high`'s `min` and `max` properties are the volume's range, or 0 and 255 with `normalized_thresholds` |
 | `segment.rows`, `segment.rows.<i>.{name,color,visible,voxels,triangles}`, `segment.info.*`, `segment.warnings` | the last result's classes as rows (editing `color` or `visible` recolours or hides that class's labels and surface), and what it labelled |
@@ -4615,6 +4773,7 @@ entry's warning already says so. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `relay.wss` | the host joins a relay at a `wss://` URL (`--relay`, a `relay:` block's `url:`, `relay-open`), its certificate verified as an `https://` request's: a browser page's own WebSocket, or natively libcurl's TLS (§9.8.3). A fact of the build, so a launcher can read it from `ari host-info --json` and pick `wss://` or another URL before it starts the host |
   | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
@@ -4647,6 +4806,7 @@ entry's warning already says so. An entry is one of:
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
+  | `proc.run` | runs the programs it names, `{name: proc.run, programs: [git, "convert {path} -resize {int}x{int} {path}"]}`, of the host's `--proc-*` lines (§10.11); an entry is a program (every line the host has for it) or one line as the host writes it; `{proc.run: [git]}` in `grants:` limits which |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
   on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
@@ -4654,8 +4814,9 @@ entry's warning already says so. An entry is one of:
   `mounts:` entry, naming it ("it requires what it is not granted: delegate.keys"); an optional
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
-  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token,
+  `net.origin` (the launcher's allowlist decides) and `proc.run` (the host's `--proc-*` lines
+  decide), and no `access.*` or `request.*` token. It
   still grants those to its own mounts: it is the document that answers them (its main view, what
   it opens, the settings it shares). Below it, a mount grants only what it holds.
 
@@ -5303,7 +5464,9 @@ has loaded, or when it failed, nothing is drawn behind the content.
     40%, and the text is drawn in the terminal's own foreground unless the document coloured it.
     So text stays readable on any picture. Pixel protocols can't put text over pixels (Kitty's
     pictures are themselves cells, and Sixel and iTerm draw over the cells), so `behind` is
-    half-blocks whatever `--graphics` says.
+    half-blocks whatever `--graphics` says. A canvas's `background:` is not a container's: it is
+    the bottom of the canvas's own picture (§5.33), in pixels where the terminal has them, and its
+    texts' cells are left out of the picture.
   - **`banner`** draws the picture as a row `banner_rows` tall above the content instead, at full
     strength, and in Kitty, Sixel or iTerm pixels where the terminal has them (from the second
     frame, once the row's width is known).
@@ -5745,8 +5908,9 @@ own command line's argument (§5.6, *A mounted document's own command line*): a 
 mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
-`AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
-`net` in `requires:`.
+`AriRuntime.enable_net_allow([...])` in Python). A relay's server document is no different:
+`arisrv --doc server.ari --net-allow https://cvcpkg.org` (arisrvx too) turns it on for that
+document only. A document that loads from the network lists `net` in `requires:`.
 
 **cvcpkg packages.** For a `cvcpkg://` source the host:
 1. asks the registry (`CVCPKG_URL`, else `https://cvcpkg.org`) for the package's newest
@@ -6047,7 +6211,7 @@ windows:
 | `show` | Tags, as a list or one string (`show: "sim debug"`). The view draws the untagged nodes and the nodes that carry one of these tags. When unset, it draws every tag. |
 | `hide` | Tags the view leaves out, whatever `show` says. |
 | `bind` | A state key whose value is the tag list to show (space- or comma-separated), read every frame. Use it for a layers menu: a widget writes the key, and the view follows. |
-| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) |
+| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) `track:` also takes `entity:<name>`, a vehicle a `relay:` block's `entities: true` draws, by its name (§9.8.3): it follows that vehicle whatever id the relay gives it. |
 | `axis` | With `mode: slice`, the axis it looks down: `x`, `y` or `z`, or a view's name, `xy` (z), `xz` (y) or `zy` (x). `axis: { bind: <key> }` reads it from a state key every frame, so one view follows a switch. Defaults to `z`. |
 | `camera` | Draw from a named camera instead of its own: one the scene declares (`scene: cameras:`, below), or `main`, the main view's. |
 | `scene` | The scene it shows: a `scenes:` entry's name (below). Unset (or `""`): the document's `scene:`. |
@@ -6173,10 +6337,14 @@ untagged mesh_lab's skeleton without its surface, and `hide: [surface]` drops ev
 surface and keeps its skeleton. A view with a `show:` list that names neither leaves a mesh_lab
 out, as it would any tagged node. A view that names tags to show is framed on the nodes it lets
 in, so it waits until one of them has bounds: `show: [skeleton]` is framed on the skeleton once
-the run has made one, not on what else the view held before.
+the run has made one, not on what else the view held before. Nodes the host draws into the scene
+itself carry tags too, and the views treat them as the scene's own: the vehicles a `relay:`
+block's `entities: true` draws are tagged `entities` and `team<N>` (§9.8.3).
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
-`"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
+`"*"` (everything); a relay's vehicles (§9.8.3) by their node ids (`entity_<id>`) or tags
+(`entities`, `team<N>`), not by `entity:<name>`, which only a camera's `track:` takes. It sets
+any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
 `color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
 on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
@@ -6195,6 +6363,11 @@ to the ones before it field by field:
 
 An entry with `mode: replace` starts over from the node's own look: the entries before it no longer
 apply to the nodes it covers (`"*"`'s included), and the ones after it add to it as usual.
+
+Each frame the view counts the nodes its entries reach, one for each entry and node it names
+(`"*"` is not counted), and writes the count to `viewers.<view>.override_nodes`, beside its
+camera, when it changes: a document or a test sees an entry reach nodes that arrive later, such
+as a relay's vehicles.
 
 An entry's `transform: { position, rotation, scale }` moves, turns and scales what it covers in
 that view, spelled and composed as a node's `transform:` is (§5.4, Transforms: rotation in
@@ -7718,7 +7891,7 @@ main_window:
 
 | Leaf | Values | Default |
 |---|---|---|
-| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `show` | `scene`, `image`, `video`, `color`, `gradient`, `canvas` | `scene` |
 | `image.src` (`image:` alone in the block) | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
 | `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
@@ -7728,7 +7901,11 @@ main_window:
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `canvas.bind` | the state key of a display list (§10.3 `canvas:`), relative to the document's prefix | none: the colour shows |
+| `canvas.view` | the canvas units the main window shows, `x,y,w,h` | the main window's px |
+| `canvas.fit`, `canvas.y_up` | as a `canvas:`'s `fit:` and `y_up:` | `contain`, `0` |
 | `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+| `fps` | `1` / `0`: the main view's frame rate in the main window's top-right corner (below); the user's, never a literal field of the block | `0` |
 
 - **`scene`** leaves the main view to show, as a document without the block has it. A document with
   a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
@@ -7738,7 +7915,8 @@ main_window:
   `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
   (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
   host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
-  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  (`scene`, `image`, `video`, `color`, `gradient`, `canvas`, `none`, or empty without a block, and
+  `front`
   while an application's scene is in the main view, below), so a settings page can say when the
   host shows the colour in place of what was chosen.
 - **A source is read as a user pastes it** (`main_window_source`): the spaces and line breaks
@@ -7773,6 +7951,33 @@ main_window:
   picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
 - **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
   newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **A canvas** draws the display list at `canvas.bind` (§10.3 `canvas:`) over the colour, across
+  the whole main window, its units mapped as a `canvas:` maps them into its box. The block's
+  literal `canvas:` takes the leaves (`bind`, `view` as `[x, y, w, h]`, `fit`, `y_up`) and, being
+  the document's own programs and never the user's settings, a `canvas:`'s `pick:`, `pointer:`,
+  `on:`, `tooltip:` and pointer handlers, and a `view:` that is a key or an expression (a
+  `canvas.view` leaf wins over it). They run in the document's scope with a canvas's `event`, for
+  the pointer over no window: a press a window takes never reaches them, and the document's
+  `on_pointer:` still gets what they get. The main view's right-click menu's `event` (§5.30, `on:
+  main`) has the canvas's `shape`, `cx` and `cy` where it opened. Every host draws a canvas (a
+  terminal as a picture, its texts as cells), so it falls back to the colour only without
+  `canvas.bind`, and on a mono terminal, where the colour draws nothing either. Its pictures' load
+  state is mirrored to `ariadne.main_window.status` as a picture's is. The list is the document's
+  own state, never a setting: only `canvas.bind` is a leaf.
+
+  ```yaml
+  main_window:
+    bind: desktop.settings.main_window
+    show: canvas
+    canvas:
+      bind: desktop.icons             # desktop.icons.shapes.<id>: an icon and its name
+      view: [0, 0, 1920, 1080]
+      fit: cover
+      on_click: |
+        (if (!= (get-attr event "shape") "")
+          (app-open (state-get (str-concat "desktop.icons.shapes." (get-attr event "shape")
+                                           ".uri"))))
+  ```
 - **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
   backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
   [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
@@ -7784,14 +7989,29 @@ main_window:
   composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
   FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
-  are ignored with a warning: it changes what the main window shows only by taking it over.
+  are ignored with a warning: it changes what the main window shows only by taking it over. The
+  one exception is a `main_window:` that says `show: canvas`: it is what the main view shows while
+  that application is in front, in place of its scene (its `bind:` and its canvas's keys its own,
+  its handlers run in its scope, with no `delegate.pointer` needed: they are its own canvas's;
+  its `on_pointer:` still needs the token). While it is in front, its pictures' load state goes to
+  its own `ariadne.main_window.status` and `.error`, never to the document's.
+- **The frame rate.** While `fps` is on, the backend draws the main view's frame rate
+  (` 60.0 fps`) at the main window's top right, below the menu bar, in a monospace face: over the
+  main window and the main view, under every window and menu, taking no input
+  (`Backend::draw_frame_rate`). It is measured on the host's frame clock (`Runtime::frame_clock`,
+  one tick a drawn frame, or the time the host pinned), counted over a quarter of a second and
+  smoothed (`FrameRateMeter`, [`frame_rate.h`](../inc/cvc/ariadne/frame_rate.h)), never on a
+  document's ticks. A terminal's frame is a repaint. `ariadne.main_window.fps` holds the number
+  (one decimal, as text) while it is shown, and is empty otherwise; it is read-only: the Runtime
+  puts back any other write at the next frame. A LOOK (`app-set-main-window`) cannot name `fps`.
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
 application takes the main window over: the main view then draws that application's scene, in
 place of the document's and of the default main window (§6.8, *The main view*). Only an open
 application whose scene this host draws can be named: any other `front:` names is emptied at the
-next frame, with the reason posted, and the verbs below refuse it by name.
+next frame, with the reason posted, and the verbs below refuse it by name. An application with a
+main canvas (above) can be named on any host with colour, a terminal too.
 
 - **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
   `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
@@ -7825,7 +8045,9 @@ token gives nothing of the other.
   `PermissionError`: those write the leaves themselves.
 - **Refused, with nothing posted** and the reason warned once in the application's scope: it does
   not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
-  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  it; LOOK names `override`, `show: canvas` or a `canvas.*` leaf (a canvas's list is the
+  application's state, which a look outlives: it shows one by taking the main view over), a key
+  that is not a leaf, or a value that does not parse; a source is
   one the application could not read itself (a `file:` URI outside a sandboxed document's
   directory, an origin its principal may not reach, a link with the network off), or a published
   image's name or a `state://` URI, which go with the application while the change outlives it. A
@@ -7954,7 +8176,7 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
   ```yaml
   saved: [favorites]
   init: |
-    (if (has? "saved.mounted") #f
+    (if (has? "saved.mounted") nil
         (state-set "note" "Favorites last until you close the app."))
   ```
 
@@ -8158,8 +8380,13 @@ to `at`. An application in a sandbox gets at most 2000 writes a frame through th
 
 **Speed.** The canvas reads again only the shapes that were written since the last frame, and
 builds again only those whose drawing changed: a shape whose `translate` alone changed is moved,
-not built again. Without a canvas of its own a backend draws the text form: the label, its size
-and count, and a line for each shape with a `tip` or a text, which picks that shape.
+not built again. A terminal (FTXUI, tvision's windows, `ari.html`) draws it as a picture,
+rasterized again only when what it shows changed: half-blocks, two pixels a cell, or the
+terminal's own pixels with kitty, Sixel or iTerm. Its texts are cells, in their styles, each line
+on the row it is hit on; a column is 8 canvas px and a row as many as keep a px square (16 on a
+cell twice as tall as wide). A press is hit at its cell's middle. Without colour, or with
+`terminal: text`, a backend draws the text form: the label, its size and count, and a line for
+each shape with a `tip` or a text, which picks that shape.
 
 ## 6. Composition: include / import / load
 
@@ -8293,8 +8520,8 @@ root:
     argv: [--preset, bone]                                           # its command line (§5.6)
 ```
 
-- `grants:` lists tokens, or `{delegate.signals: [...]}` and `{net.origin: [...]}` to grant only
-  those signals or origins. With none, the module is granted `extend.tray` and `extend.settings`,
+- `grants:` lists tokens, or `{delegate.signals: [...]}`, `{net.origin: [...]}` and
+  `{proc.run: [...]}` to grant only those signals, origins or programs. With none, the module is granted `extend.tray` and `extend.settings`,
   as every loaded application has had; `grants: []` gives nothing; `deny:` takes tokens away.
   A module grants its own loads only what it holds, so a grant never widens down the tree. An
   unknown token warns.
@@ -8397,7 +8624,8 @@ shares:
   stay out of reach.
 - A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
   an expression). An entry at or above the key `main_window:` reads `override` from is refused:
-  whether applications may take over the main window is the user's answer.
+  whether applications may take over the main window is the user's answer. So is one at or above
+  its `canvas.bind`, which decides what the document's own canvas handlers act on.
 - A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
 
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
@@ -8415,7 +8643,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
   then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
-  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  drawn (its world still runs), but for a module that lists `gl.scene` as optional on a host
+  with no scene at all, whose optional entry's warning says so already. A `load:` under
+  `repeat:` has a scene per instance, each at its
   instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
   instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
@@ -8550,7 +8780,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`: it starts each entry, which so has `on_tick`'s bounds and not the Run action's (§2.3), and `(exec-console-run ID SOURCE)` returns the entry's number. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -8848,6 +9078,10 @@ shell.apps.<id>.catalog           1: one of the document's catalog, run as `loca
 shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
 shell.apps.<id>.budget.time
 shell.apps.<id>.budget.memory
+shell.apps.<id>.limits.action_max_steps   its actions' caps, when not the slot's document's
+shell.apps.<id>.limits.action_max_time      own (§2.2; never more than those)
+shell.apps.<id>.limits.action_max_memory
+shell.apps.<id>.limits.own_max.<cap>      the most it may set that cap to itself (§2.2)
 shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
 shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
 shell.apps.<id>.argv              its command line (§5.6)
@@ -8939,11 +9173,21 @@ value split at spaces (and, for
     `delegate.keys` (its `on_key:`, and its `keys:` bindings at its own `keys.<id>`; the release
     goes where the press went). None goes to an application while a text field outside it has the
     keyboard (`Backend::item_has_keyboard`), nor while the Keys window waits for a key;
-  - the focus is the application whose window has it (`Backend::window_focused`: in ImGui the
-    focused window; in FTXUI the window holding the focused widget, else the one last clicked or
-    raised; in tvision the desktop's current window): it moves off every application when the
-    focus goes to the document's own window or to none. A program of the document's sets it with `(app-focus AS)`, until the focused window
-    changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
+  - the focus moves as in a click-to-focus window manager (spec §6.1, ARIADNE_SHELL.md 4.6 *The
+    focus*): (1) what the user puts in front takes the focus on the main view, and what the user
+    raises (*Bring to front*, the Windows menu, *Show in a window*, `(app-view AS ...)`,
+    `(app-focus AS)`) takes it in its windows; (2) an application's own request, raise or new
+    window takes it only right after its own input or when the user has done nothing since it
+    opened, and otherwise asks for attention (`ariadne.apps.<key>.attention`, its menu marked);
+    (3) a click focuses the window it lands on (`Backend::window_focused`: in ImGui the focused
+    window; in FTXUI the window holding the focused widget, else the one last clicked or raised;
+    in tvision the desktop's current window), a press on the main view over no window focuses the
+    main view, and a press the host's UI took (a menu, a notice) moves nothing; (4) what goes, a
+    window closed or an application quit, passes the focus to what had it before; (5) a modal
+    prompt holds the focus and gives it back as it closes; (6) the host's window losing the
+    system's focus lets every key go. The document reads it at `ariadne.focus` (`includes.<id>`,
+    "" for the document), `ariadne.focus_on` (`main`, `window` or `none`), and each document at
+    its own `ariadne.focused` (`1` while it is the focused application);
   - the pointer over an application's window (`Backend::window_hovered`) goes to its
     `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
     down. Over the main view it goes to the front application's (*The main view*, below), and a
@@ -8956,7 +9200,8 @@ value split at spaces (and, for
 
   A host whose UI takes an event (arigl, where ImGui wants it; `ari`, where FTXUI or tvision
   used it) posts it with `InputEvent::ui`: never the document's own, it can still reach the
-  application that has the focus or the window.
+  application that has the focus or the window. A key the host's UI took reaches an application
+  only while one of that application's windows has the focus.
   A static `load:` granted the tokens takes input the same way, focused by `(app-focus <its as>)`.
 
 **The verbs.** A document's own programs open and close entries in its first `mounts:` slot:
@@ -9054,14 +9299,31 @@ literal fields are the defaults for the leaves its `bind:` subtree does not hold
 opens:
 
 ```
-processes.own    1: such a document runs with a process of its own (off by default)
-processes.max    the most such processes at once (16); past it, a document is refused, naming it
+processes.own                1: such a document runs with a process of its own; 0: in the
+                             shell's; confined (the default): 1 where the platform confines the
+                             processes the shell starts, 0 elsewhere
+processes.refuse_unconfined  1: such a document that would run not isolated is refused (off by
+                             default)
+processes.max                the most such processes at once (16); past it, a document is
+                             refused, naming it
 ```
+
+The shell's Settings window shows them under *Sandboxed documents*: *Run each in a process of its
+own* (*Where this computer can isolate it*, *Always*, *Never*), *Refuse documents that would run not
+isolated*, and the limit. `confined` is a value of its own, not the platform's answer written down,
+so a platform whose confinement arrives turns it on. The earlier Settings had a checkbox here,
+which wrote its default, `0`, the first time it was drawn, so a kept `0` was nobody's choice: the
+first load with kept settings reads a kept `0` as `confined`, once, and keeps the mark
+`processes.own_migrated` beside it, so a `0` chosen after that (*Never*) stays. That only ever
+moves toward isolation. A value the host sets before the load (`--set`) is the host's.
 
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
   it answers, stops the entry (`stopped`, its `error` the reason): it is never opened in the
-  shell's process instead.
+  shell's process instead. The applications' windows stack in the order they were asked for,
+  whichever process answers first, as they do in the shell's process: one that answers after an
+  application asked for later opens behind that one's windows, without the keyboard. Entries that
+  are there together count in the slot's order, that of their ids.
 - **Running.** The application runs only while its process does. If the process crashes or exits,
   the application stops as Quit stops it: its programs, windows, menus and tray icons go and its
   state stays. Its entry is `stopped`, with the reason (`it crashed (signal 11, SIGSEGV)`,
@@ -9078,7 +9340,13 @@ processes.max    the most such processes at once (16); past it, a document is re
   each write the shell makes there. What the process writes comes back through the shell's write
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
-  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`), on an action cap it asks for itself
+  (`ariadne.limits.action_max_steps`, `action_max_time` and `action_max_memory`, held to what the
+  shell allows it: §2.2) and, while its world runs, on one of the
+  world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
+  `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
+  delegation, a flag or a comment, a value
   of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
   hole only when `access.settings` grants the setting read-write. A refused write is counted and
   posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
@@ -9170,16 +9438,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
   each process it starts ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.7, SH17e): a
   token that opens no file, socket or other process, a job that holds one process and no
-  clipboard, and no code made at run time; an application whose process plays media
-  (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
-  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
-  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
-  Landlock refuses it every file. The shell checks that before the application's first byte
-  reaches the process, so entries there have no badge; a process that fails the check stops the
-  application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
-  application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  clipboard, no code made at run time and no win32k system calls, for a process that plays media
+  (`ari-sandbox-media`) as for any other. On Linux (x86-64 and aarch64) a seccomp filter lets it
+  read and write what it was given, allocate memory it cannot run, make threads and signal itself,
+  and nothing more; it starts in namespaces of its own with an empty root where the kernel makes
+  them, and otherwise Landlock refuses it every file. The shell checks that before the application's
+  first byte reaches the process, so entries there have no badge; a process that fails the check
+  stops the application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use
+  the application's memory cap beyond what it used as it started; past that it stops, *killed: out
+  of memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
@@ -9188,9 +9455,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   memory limit of its own, so the shell reads the process's memory four times a second and stops
   it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
   running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
-  Elsewhere no platform confines the process yet, so every entry with a process of its own
-  says so: from its first process, from each one it gets when opened again,
-  and, for one moved out, from its move. `own` stays off by default until then.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own says
+  so: from its first process, from each one it gets when opened again, and, for one moved out,
+  from its move. `own`'s default, `confined`, follows that: on where the platform confines the
+  process as above, off elsewhere ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
+  SH17-Q10, SH17e-6).
+- **Refused instead.** With `refuse_unconfined` on, a document that would run not isolated is
+  refused, in its entry's `error` and the feed's *Not opened* notice, saying why and naming the
+  setting (*... and the shell refuses documents that would run not isolated (its Refuse documents
+  that would run not isolated setting)*). It is refused before its process starts where this shell
+  starts none (*this shell starts no process of its own for it*) or the platform confines none
+  (*this platform does not confine the processes the shell starts*), and at its process's `Hello`
+  where that process is not confined (*its process is not confined (ari-sandbox)*): either
+  way before any of it runs. It is read when a document opens; one already running keeps running.
+  With `own` 0 a document runs in the shell's process unbadged, as chosen, and is not refused.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -9211,16 +9489,19 @@ time; another put there sends the one before back to its window.
   entry's `view` (when written): the user's choices, which the `override` setting never sends
   back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
   sends the front application back to its window, whatever anything binds.
-- **What can be in front.** Only an open application whose scene this host draws: on a host
-  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
-  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
-  colour; an application without a scene is refused the same way, naming why. A `front:` written
-  to any other is emptied at the next frame, the reason posted.
-- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
-  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
-  Settings: shadows, grid, axes, box): after a press on the main view the front application's
-  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
-  while its scene is drawn. Opening a menu moves neither.
+- **What can be in front.** An open application whose scene this host draws, or one whose
+  `main_window:` shows a canvas (§5.31), which every host with colour draws. On a host without
+  `gl.scene` (`ari` on FTXUI or tvision) only the latter, so for any other `app-view` throws
+  naming `gl.scene`, a request is refused, a `load:`'s `view: main` is warned about, and the main
+  window keeps its colour; an application with neither is refused the same way, naming why. A
+  `front:` written to any other is emptied at the next frame, the reason posted. Escape held,
+  *Show in a window* and the `override` setting work for a canvas as they do for a scene.
+- **Focus.** The user putting an application in front gives it the keyboard focus, and so does a
+  press on the main view that no window takes; a request granted without the user takes it only as
+  spec §6.1 rule 2 allows, and otherwise asks for attention. `ariadne.scene_focus` names the scene a
+  host's scene settings act on (arigl's Settings: shadows, grid, axes, box): after a press on the
+  main view the front application's (`includes.<id>`; "" the document's own), and an application's
+  whose window takes the focus while its scene is drawn. Opening a menu moves neither.
 
 **Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
 for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
@@ -9471,6 +9752,9 @@ planted link's writability, which `wire_holes` set from the mode.
 channels:
   - telemetry                      # bare name — private to this document
   - { channel: alerts, global: true }   # reachable app-root as /alerts
+  - { channel: jobs, capacity: 256, full: wait }    # a writer waits for room (§8.3)
+  - { channel: frames, capacity: 4MiB, full: drop } # bytes; the oldest stay, the newest drop
+  - { channel: stdout, tee: [telemetry] }           # each message it takes is copied (§8.4)
 lint:
   channels: strict                 # strict | warn | off  (default: strict when a channels: block is present)
   quiet: false
@@ -9496,6 +9780,131 @@ Both key off `lint.channels`:
 > not its `shared` flag (`shared` is documentation/intent for what a mount *may* be
 > granted; `global` is what actually lives at app-root). The reference host and
 > `AriRuntime` both key on `global`.
+
+### 8.3 Capacity, full policy and end
+
+A channel holds what is sent to it until a receiver takes it. Without a policy it holds 1024
+messages and drops a message past that, as it always has, and keeps no other state. A
+`channels:` entry with `capacity:` or `full:` gives it a policy
+([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
+
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`): a string's or bytes'
+  length, any other value's CBOR length. An empty channel takes any one message, so a large one
+  still passes, alone.
+- `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
+  `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
+  until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
+- `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
+  drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
+  code and reason after any other code. A close wakes every program waiting on the channel, in
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload or an
+  unload of the document opens its channels again.
+- `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
+  the end.
+
+A document's policies are declared when it loads, to the scheduler that keeps its channels, the
+one of the document's group (a `global:` channel's, the app root's). So a channel its programs
+only receive on, or that only the host posts to, holds its policy from the load. Only a program's
+send is refused or made to wait. A host's
+post, or a send from another execution group, can't wait, so on a full channel it is dropped and
+counted. A document whose channels have a policy or an end can't be moved to another process
+yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
+
+### 8.4 Tee
+
+`tee:` names the channels that each get a copy of every message a channel takes, at most 8
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.5.1). A log, a monitor or a second reader sees a
+stream without the writer sending it twice:
+
+```yaml
+channels:
+  - { channel: stdout, tee: [stdout_log, /bus] }
+  - { channel: stdout_log, capacity: 256KiB, full: drop } # a log that never holds the writer
+  - { channel: bus, global: true }
+```
+
+- A copy is made when the channel takes the message: when a send queues it or hands it to a
+  receiver, and when a sender that waited for room goes on. A message the channel drops or
+  refuses, and a send to a closed channel, make no copy.
+- Each copy is a message of its own, and goes one hop: a copy target's own `tee:` copies what is
+  sent to it, not the copies it gets.
+- A target's own policy settles its copy. A full `drop` or `refuse` target drops the copy and
+  counts it in its `dropped`, and the send goes on. A full `wait` target paces the channel: the
+  sender waits, as on a full `wait` channel (§8.3), until the channel and each such target have
+  room, and a receive on either makes it. A send that can't wait (in a generator's body) raises a
+  `RuntimeError` that names the full target. Senders waiting on a channel or on its targets go on
+  in the order they began to wait. A full `drop` or `refuse` channel answers at once, as it would
+  with no `tee:`, and makes no copy.
+- A host's post, or a send from another execution group, can't wait: the channel takes it as
+  §8.3 says, and a full `wait` target drops its copy and counts it. A target whose home is another
+  execution group gets its copy there and never makes a sender wait.
+- Each target is checked as a program's send to it would be, whatever `lint.channels` says: a
+  declared channel, or `/x` for a declared global. A target that fails is left out, and a warning
+  names it. More than 8 targets, a `#` channel or the channel itself warn, and the whole `tee:` is
+  ignored. The targets are checked once, in the document's own scope, when it loads: a sandboxed
+  document's `/x` target is left out with a warning, as its programs may not send there. A
+  program that sends on the channel gets its copies, a sandboxed module sending through a
+  `channels:` grant included, and its send is never refused because of a target.
+- Closing a channel closes none of its targets. Closing a `wait` target stops it pacing: the
+  senders it held go on.
+- `(msg-stats ch)` gives `copies`, how many targets the channel copies to.
+
+Each copy is a send of its own, and costs one ([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 10;
+`state_exec_bench msg.tee`). A document mounted or loaded with `load:` has its `channels:` block
+unread, as its `capacity:` and `full:` are, so its `tee:` does nothing yet; and a channel a mount
+grants (§7.3) is not a target yet.
+
+### 8.5 stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.1, 5.2;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). A strict channel policy and the
+load-time lint take them without a `channels:` entry.
+
+Each process may carry a **binding** for the three names. A process with none keeps today's path:
+`print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
+stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
+root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
+program binds a child with **`(spawn-opts opts script)`** or
+**`(spawn-isolated-opts opts script)`**, `opts` a dict:
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out") "name" "worker") "(print 42)")
+(get-attr (msg-recv "out") "payload")   ; "42\n"
+```
+
+- `"stdio"` maps each name to `"inherit"` (the default, also nil), `"null"`, a stdio name of the
+  caller's of the same direction (`"stderr" "stdout"`), a key `(stdio)` gave, or a channel the
+  caller could use that way, checked as `msg-send` (for `stdout`, `stderr`) or `msg-recv` (for
+  `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
+  read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
+  the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
+  does, and so does a grandchild's that takes it on as its `stdin`.
+- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
+  option raises `ValueError`.
+- `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `(stdio)` gives it as
+  a dict: each name's key, `"null"`, or nil for a name that keeps today's path.
+
+Through a bound name:
+
+- `print` sends its line, with its newline, as one `text/plain` message; `eprint` to `stderr`.
+  On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
+  generator's body) the line goes past the capacity. On a closed channel `print` raises
+  `RuntimeError` with the close's code and reason.
+- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
+  close and raises after any other.
+- `msg-send` on `stdout` sends what it sends on a channel, any data, on the scheduler only (no
+  state node); a string goes as it is, without the quotes and newline `print` adds. `stdout` and
+  `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
+  `msg-close` and `msg-stats` take all three.
+- A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
+
+A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
+refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet:
+`snapshot` of one is a `RuntimeError` (`reason` `"channel flow"`).
 
 ---
 
@@ -10934,12 +11343,14 @@ server's state, its scene included, is then a document and a stock host:
 
 ```yaml
 relay:
-  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), or ws:// (plain)
+  url: grpcs://ops.example.com:7700   # grpc://, grpcs:// (TLS), ws:// (plain) or wss:// (TLS)
   room: ops                           # the relay's --room (default standup)
   token: env:OPS_ROOM_TOKEN           # env:NAME, file:PATH, or credential:NAME / oidc:NAME
-  ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
+  ca: certs/ops-ca.pem                # grpcs://, wss://: the CA (default: gRPC's roots for
+                                      # grpcs://, the system's for wss://)
   subscribe: [cyprov]                 # the published namespaces to mirror
   optional: true                      # runs without the relay too (default false)
+  entities: true                      # draws the room's vehicles (default false)
 ```
 
 - **With a token** (`env:NAME`, `file:PATH`), the host joins at the document's load, before its
@@ -10950,8 +11361,8 @@ relay:
   `(oidc-sign-in ...)` keeps, §10.5; `--relay-credential NAME` on the command line), the token is
   read from the host's credential store at every join.
   - The credential must be bound to the relay's origin by a policy line, and that origin allowed:
-    `https://host:port` for `grpcs://`, `http://host:port` for `grpc://` and `ws://`, as in
-    `credential ops-sso https://ops.example.com:7700`.
+    `https://host:port` for `grpcs://` and `wss://`, `http://host:port` for `grpc://` and
+    `ws://`, as in `credential ops-sso https://ops.example.com:7700`.
   - The join waits until the credential holds a token (a sign-in the document starts), and
     happens from the host's frames. Until then `room-call` answers `unavailable`.
 - **Reconnects.** Once joined, a connection the relay closes (a restart, `host.disconnect`, a
@@ -10988,6 +11399,67 @@ relay:
   means).
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **The room's entities** (`entities: true`). A host that draws a 3D view (`arigl` in a window,
+  its offscreen `snapshot` and `test`, and `arigl-web`) draws the vehicles the relay's own
+  document runs (`arisrv --doc` with a `world:`, ARIADNE_WORLDS.md section 18.4), moving as the
+  relay drives them, without joining the room: the host is in no one's roster and has no avatar.
+  - The session marks itself a watcher of the room (its participant's `watch.entities` leaf), and
+    the relay sends it every entity's pose on the pose stream, the same stream a conference
+    client gets. It writes the leaf again on every join, so a reconnect or a relay that restarted
+    sends them again; while the link is down the vehicles are not drawn.
+  - Each is drawn as a conference client draws it: the model its look names, from this host's
+    own copy, or a box in its colour when the host has no copy. A vehicle is the node
+    `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
+    `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
+    main view only.
+  - Their names, teams and looks are tree state, the room's `conf.rooms.<room>.entities`
+    section; their poses are not. A server program with a read scope (`host.read_scope`, §9.8.5)
+    must let its watchers read that section, or they draw the vehicles unnamed (`~e<id>`), as
+    `team0`, in one colour, and `track: "entity:<name>"` finds none.
+  - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
+    the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
+    not). There is no area of interest for a watcher yet.
+  - Nothing is drawn beside `arigl`'s conference mode (the block is not joined there; the
+    conference draws the room), nor while a world link (`relay-open ... world: #t`) is up, which
+    draws the same vehicles in its own view; the block's view comes back when the link closes.
+    A link to the block's own room shares its replica of the room, which goes as the link closes:
+    the block's session then dials its relay again for the room (`relay: dialing again for room
+    <room>'s tree ...`), and the vehicles return after the new join.
+  - A host that draws no 3D view (`ari`, `arix`, `arigl` in a terminal) says once
+    `relay: entities: this host draws no entities` and joins as before. Only the document's own
+    block draws them: a mounted application's block with `entities:` joins and says
+    `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
+    `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
+  - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
+  - A document addresses them as it does its own nodes:
+    - **By name.** Each vehicle's `entity_<id>` node is also `entity:<name>` (its callsign, as the
+      relay's world names it: `ALPHA 1`), so a viewport follows one with
+      `track: "entity:ALPHA 1"` (or the main camera, `viewers.main.camera.track.target`). The
+      name holds across the relay's rebuilds of its world, which give the vehicle another id.
+      It is an alias of the node, not a node: it finds nothing while that vehicle is not drawn
+      as a node of its own (it has left, or is one of the batch past 32), and the camera waits
+      there until it is. Of two vehicles with one name the lower id has it. Past 32, the one the
+      main camera follows by name is drawn as a node of its own, as `entity_<id>` would be.
+    - **By tag.** Each vehicle's node carries the view tags `entities` and `team<N>`, its team
+      (`team0` when its world sets none), so a viewport's `show:` and `hide:`, its `override:`,
+      and the scene's `main_view:` reach them as they do tagged nodes of the document's scene
+      (§5.18). A map draws them larger with
+      `override: { entities: { transform: { scale: 14 } } }`, and `hide: [team2]` leaves one
+      side out. As for any tagged node, a viewport that names tags to `show:` draws the vehicles
+      only when it names `entities` (or their team) among them. The batch drawn at scale past 32
+      vehicles (`room_entities`) is not tagged: a `transform:` override on it would scale the
+      whole batch, the positions in it too. So past 32, tags reach only the vehicles drawn as
+      nodes of their own (the nearest few, and one a camera follows); every view draws the batch,
+      whatever its `show:` and `hide:`, and no `override:` but `"*"` restyles it (a `"*"`
+      `transform:` scales the positions in it too).
+    - A viewport whose `show:` names only the vehicles' tags is framed once, as any view is: if
+      it is framed before the first vehicle arrives, it is framed on the rest of what it shows.
+      Give a map its framing (`range:`, or a `track:`) when the vehicles may come late.
+    - Their callsigns float over them in the main view, whatever its `main_view:` hides.
+    - `arigl`'s conference mode gives the vehicles it draws their `entity:<name>` names but no
+      tags, so a conference document's `show:` lists draw them as before. A world link (§9.8.10)
+      tags the vehicles it draws only for a document whose `relay:` block asked for
+      `entities: true`.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -11016,9 +11488,35 @@ relay:
     `conf.rooms.<room>` in the app's tree.
   - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
     relay): the load warns.
-- **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
-  TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
-  TLS for browsers, and the native client has no `wss://` yet.
+- **TLS for native clients.** A native host reaches a relay over TLS two ways, and checks its
+  certificate the same way on both: against `ca:` / `--relay-ca` alone when it is given, else
+  against default roots, and with the URL's host (or address) named by the certificate.
+  - `grpcs://host:port`: `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over TLS.
+    The default roots are gRPC's.
+  - `wss://host[:port]/path` (transfix/libcvc#2093): the WebSocket listener stays plain, and a
+    reverse proxy in front of it ends TLS, as a site publishes a relay beside its web pages on 443
+    (`wss://example.com/relay-ws`). Browsers and native hosts dial the same URL, the path
+    included. Natively, libcurl makes the TLS connection and verifies it as it does for the host's
+    `https://` requests: the default roots are the system's (on Windows its certificate store), a
+    proxy the environment names (`https_proxy`) is tunnelled through, and ALPN offers `http/1.1`
+    alone, so a site that also speaks HTTP/2 takes the upgrade. The same WebSocket then runs over
+    it as over `ws://`.
+  - A certificate that fails says why, where an unreachable relay is said: `relay: could not reach
+    wss://example.com/relay-ws: the relay's certificate failed verification: SSL certificate
+    problem: unable to get local issuer certificate`, or, for a certificate that names another
+    host, `... SSL: no alternative certificate subject name matches target hostname
+    'example.com'` (libcurl's words). A required block fails the load with it; an optional block runs on, its
+    `relay.status` `unreachable: could not reach wss://...: the relay's certificate failed
+    verification: ...`, and is dialed again as any unreachable relay is.
+  - The CA is the CA alone. A `--relay-ca` or `ca:` file that can't be read or is empty is an
+    error (it would mean the default roots). A libcurl whose TLS can't take a CA from memory
+    (GnuTLS, and others, in some builds) fails the dial rather than fall back to the system's
+    roots: `could not reach wss://...: this build's libcurl (GnuTLS/3.8.3) can't verify against a
+    relay's own CA; dial grpcs://`.
+  - A build without libcurl 7.77 or later, or with a libcurl without TLS, refuses `wss://` before
+    it dials: `relay: wss://...: this build has no TLS for a relay's WebSocket (...)`. The
+    capability `relay.wss` (§5.7) says whether a host dials it, so a document can ask
+    `(has? "relay.wss")` and a launcher can read `ari host-info --json` before it picks a URL.
 - **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
   `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
   to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the
@@ -11113,9 +11611,12 @@ def scope(principal):                 # sync and quick
   - a delete of each subtree it could read and no longer can (a node above a path it can still
     read stays);
   - then one snapshot of what it can newly read.
-- **Not scoped.** Conference media and avatar poses are link-level, not tree state, so they are not
-  scoped. A blob a client fetches by its digest is not checked either; a client learns a digest
-  only from an entry it may read.
+- **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
+  they are not scoped. The room's entities' names, teams and looks are tree state
+  (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  client fetches by its digest is not checked either; a client learns a digest only from an entry
+  it may read.
 - **Rules.**
   - It needs `host.authenticate`. Without it, a program fails to start, and `arisrvx check` reports
     it.
@@ -11429,8 +11930,11 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
     has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
     One link holds the user at a time, and never a call's link.
-  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
-    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+  - **Joining.** arigl first asks the relay's port off the frame's thread, while the user walks
+    locally and the link's `state` is `connecting`; a relay that does not answer within 8 s ends
+    the link, with why, and no frame waits for it. Then the user leaves the local holon, and
+    arigl joins the room as them (`name`, else `CVC_ARIADNE_NAME`, else `guest`), as its
+    conference mode would. The relay places them at one
     of its spawns, or where they stood when the relay runs the same document (the room's
     `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
     link's `state` is `joined` once the relay has placed them.
@@ -11439,7 +11943,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
-    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
   - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
     under the room's (paused, so they hold still).
@@ -11596,6 +12100,20 @@ In an Ariadne document's action lane, the network verbs are (from
   `url-decode` core builtins if you need them directly. `auth`, `capture_auth` and credential
   values (`(dict "credential" NAME)` in a form or headers dict) use the host's credentials
   (§10.3).
+- **`max_bytes`** (an int of 1 or more) caps the reply's body, for a document that wants a small
+  file from a server it doesn't know (a `.well-known` JSON):
+  - A body longer than it fails the reply: `ok` is `#f`, `error` says the body is longer than
+    `max_bytes`, `status` and the headers are as they came, and `body` is empty.
+  - The host stops reading there and drops the connection. A `Content-Length` past it is
+    refused before any of the body is read.
+  - The count is of the body as the document gets it. Natively the host asks for gzip and
+    deflate and decodes them, as a browser does, where its libcurl has zlib (one without asks
+    for no encoding and passes a body through as it came), so a small compressed reply that
+    inflates past the cap is refused too.
+  - In the browser the host stops reading the fetch's stream at the cap; what had come in stays
+    the browser's.
+  - It is never above the host's own cap of 64 MiB, which holds without it. `http-upload` takes
+    it for its reply.
 - The reply is a dict with every key present:
 
   | key | what |
@@ -11677,7 +12195,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 | flag | what |
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
-| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
+| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`); `https://*` allows any https origin at public addresses only (below); a socket's is `tcp://host:port` or `tcps://host:port`, or the wildcard `tcp://*` or `tcps://*` (§10.10) |
 | `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
@@ -11813,7 +12331,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
   be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
   in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
-  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false. So are
+  `(spawn-isolated-opts)` and its `has?`.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
@@ -11866,7 +12385,32 @@ user-links allowlist                                 # the links a user types ke
 media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
-Every origin a `credential` line names must also be allowed. A link the user types for the
+Every origin a `credential` line names must also be allowed.
+
+**Any public https server: `allow https://*`.** A document that reads a well-known file from any
+server of a kind (`https://<host>/.well-known/<name>`, the host from a public list or from the
+user) can't name each origin in advance. `allow https://*` (or `--net-allow 'https://*'`, or a
+grant) lets the http verbs and `fetch` request any https URL, but only from **public**
+addresses:
+- **The check is on each address** the URL's host resolves to, made as the host connects there,
+  for the first request and for each redirect hop. A public name that resolves to a loopback,
+  private, link-local, shared (CGNAT) or cloud-metadata address is refused (`ok` `#f`), and the
+  `error` names the line that would reach it.
+- **A line naming an origin keeps its own reach:** `allow https://hub.lan` reaches whatever
+  hub.lan resolves to, as before. A private address is reached through the wildcard never, but
+  through a line naming it, as `allow https://192.168.1.5:8443`.
+- **Not for credentials:** a `credential` line can't name `https://*`, and a request with `auth`
+  or `capture_auth` needs its origin's own line, so a host's token never goes where only the
+  wildcard reaches.
+- **Not for everything else:** WebSockets, `open-url`, the shell's links and a relay need their
+  origins' own lines.
+- **Only for https:** there is no `http://*`.
+- **The transport checks it,** as libcurl does natively, going direct, past any proxy. A
+  transport that can't check addresses gets no such request.
+- **In a browser,** whose page can't see the addresses, `https://*` admits nothing, and the host
+  says so on the page's console.
+
+A link the user types for the
 shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
@@ -12576,6 +13120,217 @@ last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs 
 the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
+### 10.10 TCP and TLS sockets: the `net-*` verbs
+
+The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
+(`tcps://host:port`), to a server that speaks a line or binary protocol with no HTTP in front of
+it: an NMDC hub, IRC, a mail server for a test. They run on a connection engine of the host's own
+(ARIADNE_NET_ENGINE.md N4), made the first time a program connects, with one I/O thread of its
+own, so a program only queues and takes. Native hosts have them; a browser has no sockets, so
+`(has? "net-connect")` is false there.
+
+| verb | what |
+|---|---|
+| `(net-connect URL [OPTS])` | a handle (`"tcp:3"`) at once; it connects in the background, and its first event says how |
+| `(net-poll H [MAX])` | a list of the events in, at most `MAX` (all by default); never waits |
+| `(net-recv H [SECONDS])`, `net-recv-async` | the events in, waiting up to `SECONDS` (30) for one; an empty list when none came |
+| `(net-send H DATA)` | queue `DATA`, bytes or a string (as UTF-8), to go out; `#t`. Sends before `connected` go out once it is. An error once `H` is closed |
+| `(net-set-framing H FRAMING)` | `H`'s framing from the next byte not yet split; `#t` |
+| `(net-close H [FLUSH])` | close `H` (what is queued goes out first unless `FLUSH` is `#f`) and forget it; `#t` if it was open, never an error |
+| `(net-status H)` | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or `nil` for a handle not there; `state` is `connecting`, `open` or `closed` |
+| `(net-open? H)` | whether `H` is connected and not closed |
+
+- An event is a dict:
+  - `{type "connected" info}`, where `info` is `{peer local tls_version tls_cipher tls_sni
+    tls_peer_sha256 tls_peer_keyprint}`;
+  - `{type "frames" data}`, `data` a list of bytes, one a frame;
+  - `{type "closed" reason message}`, the last. `reason` is one of the engine's:
+    `peer_closed`, `program`, `error`, `frame_too_long`, `resolve_failed`, `connect_failed`,
+    `connect_timeout`, `tls_handshake`, `tls_verify`, `pin_mismatch`, `address_refused`, ... and
+    `unread` when more than 16 MiB came that the program did not take.
+- `OPTS`:
+  - `framing`: `"raw"` (each read as it comes, the default), `(dict "delimiter" "|")` (frames
+    end at that byte, which they keep; NMDC's), or `(dict "length" 2)` (a 1-, 2- or 4-byte
+    big-endian length before each frame). The host splits the frames, so a program never joins
+    reads;
+  - `max_frame`: a longer frame closes the socket (`frame_too_long`); 65536 by default, at most
+    16 MiB;
+  - `timeout`: seconds to resolve and connect (10);
+  - `tls`, for `tcps://` only: `(dict "sni" NAME "pin" KEYPRINT "verify" V "ca" PATH)`.
+    `verify` is `"system"` (the default: the system's roots, and the host's name),
+    `"ca_file"` (the roots in `ca`, a file the document may read; `ca` alone means it) or
+    `"none"`. `pin` is a keyprint, `SHA256/` and 52 base32 digits (ADC's KEYP): the server's
+    certificate must have it, as well as passing `verify`. So `(dict "verify" "none" "pin" KP)`
+    trusts a self-signed server by its keyprint. Another key in `tls` is an error.
+- `H` is a handle string, so a program can keep it in state. An app has at most 64 open; a
+  socket's handle stays until `net-close`, even once it has closed.
+- **The policy.** A socket's origin needs its own `allow` line, or its scheme's wildcard
+  (`allow tcp://*`, `allow tcps://*`), and then each address its host resolves to is checked
+  before the host connects there:
+  - a wildcard, or a line naming a host, reaches public addresses only;
+  - a loopback, private, link-local, shared (CGNAT) or cloud-metadata address is reached only by
+    a line naming that very address and port: `allow tcp://192.168.1.5:411`, `allow
+    tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
+    private.
+
+  A line that names a host never reaches a private address, whatever the name resolves to, so a
+  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
+  So a name can't lead a socket somewhere its line didn't say. A refused address closes the
+  socket with `address_refused`, and its message names the line that would allow it.
+- Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
+  `verbs:`), and its principal's network allowing the origin.
+
+### 10.11 Running programs: `proc-run`
+
+A document runs an OS program only when its host says which, the way it reaches the network only
+where its host says (§10.3). The design is
+[ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.10; the code is
+[`proc_host.h`](../inc/cvc/ariadne/proc_host.h) and, below it,
+[`cvc/core/proc_policy.h`](../inc/cvc/core/proc_policy.h) and
+[`cvc/core/process.h`](../inc/cvc/core/process.h).
+
+**The host's lines.** `ari`, `arigl`, `cvc exec` and `arisrv --doc` take the flags. Each `--proc-allow` line is a
+program and the arguments it may take:
+
+```sh
+ari run --proc-allow 'git status --short' --proc-allow 'git log --oneline -n {int}' doc.ari
+ari run --proc-policy tools.policy doc.ari
+```
+
+```
+# tools.policy
+allow git status --short
+allow git log --oneline -n {int}
+allow convert {path} -resize {int}x{int} {path}
+env LANG
+max-live 4
+```
+
+- The program is found on `PATH` when the host starts, or is an absolute path, and is fixed to
+  its absolute path then. A document names it as the line writes it.
+- Each later word is a literal, or holds placeholders:
+  - `{int}`: 1-18 digits, with a `-` only after a literal (`--level={int}`);
+  - `{word}`: letters, digits, `.`, `_` and `-`;
+  - `{path}`: a relative path under the working folder, with no `..`; checked again once
+    resolved;
+  - `{text}`: any text without control characters;
+  - `{text}...` as the last word takes any number of further arguments.
+- No word that starts with a placeholder takes an argument starting with `-`, so a document
+  can't slip in an option the line didn't write.
+- `PROGRAM *` takes any arguments, and a bare name takes none.
+- A call is allowed when one line matches it, word for word. The matcher walks each argument
+  once, in linear time, and is fuzzed (`fuzz_proc_pattern`).
+
+| Flag | Policy line | Default | What it does |
+|---|---|---|---|
+| `--proc-allow LINE` | `allow LINE` | none | a program and its arguments (repeatable) |
+| `--proc-policy FILE` | | none | FILE's lines (repeatable) |
+| `--proc-env NAME[=VALUE]` | `env NAME[=VALUE]` | none | programs also get NAME, from the host's environment or set to VALUE |
+| `--proc-allow-any` | (never a line) | off | the outermost document may run any program, with any arguments |
+| `--proc-max-live N` | `max-live N` | 8 | its programs at once |
+| `--proc-timeout S` | `timeout S` | 30 | a run's longest; a call may ask for less |
+| `--proc-max-output B` | `max-output B` | 1MiB | each captured stream; `truncated` says when one was cut |
+| `--proc-channel-capacity B` | `channel-capacity B` | 64KiB | each streaming channel (IO-9b) |
+| `--proc-kill-grace S` | `kill-grace S` | 2 | from SIGTERM to SIGKILL on POSIX |
+| `--proc-rate N` | `rate N` | 60 | starts a minute |
+
+A flag overrides a policy line. Without `--proc-allow`, `--proc-policy` or `--proc-allow-any`,
+there is no `proc-run` and `(has? "proc-run")` is false.
+
+**The verb.** The outermost local document's programs get it, with every line the host allows.
+A document it loads gets it only by asking and being granted:
+
+```yaml
+# tool.ari, the mounted document
+requires:
+  - {name: proc.run, programs: ["git status --short", convert]}
+# the document that loads it
+root:
+  - load: tool.ari
+    grants: [{proc.run: [git, "convert {path} -resize {int}x{int} {path}"]}]
+```
+
+- The mount runs only the host's lines that both its ask and its grant cover. An entry is a
+  program, which covers every line the host has for it, or one line as the host writes it.
+  Here it runs `git status --short` and the `convert` line, and nothing else.
+- A grant never widens down the tree: a mount passes on only the lines it may run itself.
+- `--proc-allow-any` stays the outermost document's: a mount never runs a program no line
+  allows, and its `(has? "proc.any")` is false.
+- A required `proc.run` that is not granted refuses the mount, naming the entries
+  (`proc.run git status --short`).
+- A sandboxed document never gets the verb (IO-9c), and neither do a relay's client programs.
+
+```lisp
+(proc-run "git" (list "log" "--oneline" "-n" "5") (dict "timeout" 10))
+;; => {code 0 stdout "..." stderr "" truncated #f signal nil timed_out #f ms 41}
+```
+
+- It is async: the program parks until the run ends, and the loop goes on meanwhile. It runs
+  in actions, not in `init:`.
+- OPTS:
+  - `stdin`: a string or bytes, written and then closed;
+  - `timeout`: seconds, at most the host's;
+  - `env`: a list of the host's names, which the program gets alone;
+  - `cwd`: a relative folder under the host's working folder;
+  - `binary`: `#t` for bytes; otherwise strings, with what is not UTF-8 replaced.
+- `code` is nil when a signal ended it, and `signal` names it. On Windows a program the host
+  stopped reads `SIGKILL`.
+- Refusals are exceptions the document can catch:
+  - a bad call (`TypeError`, `ValueError`): ARGS not a list of strings, more than 256 arguments
+    or 32 KiB, a NUL, an unknown option;
+  - a call no line allows, a `cwd` or `{path}` outside the working folder (`PermissionError`);
+  - past `--proc-max-live` or `--proc-rate` (`RuntimeError`).
+- What a program gets:
+  - no shell, and on Windows no batch file;
+  - its stdin, stdout and stderr, and no other descriptor;
+  - a process group (a job on Windows) that is stopped with it, when the run ends, the timeout
+    passes or its caller is killed;
+  - a clean environment: `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ` on POSIX (`PATH`,
+    `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `TEMP`, `TMP`, `USERPROFILE` and `LANG`
+    on Windows), where the host has them, and the `--proc-env` names. A document never sets a
+    value.
+
+**What the host says.** `--proc-allow-any` and each `*` line are warnings at start, before any
+screen opens. At exit the host repeats them and says how many programs ran (not for `check`):
+
+```
+ari: --proc-allow-any: doc.ari may run any program on this computer, with any arguments
+ari: --proc-allow 'tool *': doc.ari may run tool with any arguments
+ari: doc.ari: 3 programs run, 1 through unbounded lines
+```
+
+- While the document runs, `ari`'s notice line and arigl's window title end with
+  `(runs any program)`, and `(has? "proc.any")` is true.
+- `--log FILE` gets one line for each start and each exit: the program's path, the line it
+  matched and its argument count, never the arguments themselves.
+- A test stubs the verb with `cvc://testing/stubs.ari` (§13):
+  `(defun proc-run (&rest a) (stub-call "proc-run" a))`.
+
+**On a relay.** `arisrv --doc` takes the same flags, for its server document alone. Anything
+that document holds may have come from a client, so:
+
+- A client's own program (`client_programs:`, `client_guests:`) never has `proc-*`: its
+  environment's builder drops them, by name, through `apply` or as a string.
+- Every argument is checked against the operator's lines at the call, so a client's text
+  reaches a program only through a placeholder the operator wrote.
+- `--proc-allow-any` and each `*` line let it through unchecked, so arisrv says so on stderr
+  before its `relay up` line, and again at shutdown:
+
+  ```
+  [arisrv] WARNING: --proc-allow-any: the server document doc.ari may run any program on this host, with any arguments; text that clients send can reach them unchecked
+  ```
+
+- The `relay up` line ends `programs=off`, `programs=<N> lines`, `programs=<N> lines, <M>
+  unbounded` or `programs=any`.
+- The shutdown line adds `<K> programs run, <U> through unbounded lines`.
+- Each start, exit and refusal is a `[arisrv] proc:...` line on stderr. An unbounded start's
+  line carries its arguments, escaped and cut, as the only record of unchecked text that reached
+  a program. At most 10 refusal lines a second are written; the rest are counted.
+
+`ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
+`ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
+document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
+
 ---
 
 ## 11. Caveats — what is not yet wired
@@ -12761,9 +13516,16 @@ Measured in CI (2026-10-20):
   finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
   have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
   The 20 helices and 2 sheets are the same.
+- canvas (CV4, 2026-12-25) had 76 pixels beyond 40, all four macOS jobs the same to the byte.
+  They are edges: of the translucent fills (which have no outline), of the antialiased outlines,
+  lines and dashes, and of the turned text. The shapes' insides are within 2.
+- canvas_main_window (CV5, 2026-12-25) had 14, all four macOS jobs the same to the byte: 4 edges,
+  and 10 of a nearest-sampled sprite's texel edges. 8 texels drawn into 20 px put two of them on
+  pixel centres, where the two renderers take a different texel.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
-  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters`, `protein_features`, `canvas`
+  and `canvas_main_window` have `<name>.macos.png` goldens, and macOS compares them against its
+  own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
@@ -12889,9 +13651,9 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
 allows, and `0` lifts it.
 
-The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
-document cannot raise for its actions. A test that needs more (a long computation checked in one
-go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §2.2). A test that
+needs more (a long computation checked in one go, where an app would spread it over its ticks)
+says so itself, with the map form of its entry:
 its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
 
 ```yaml
@@ -13095,7 +13857,7 @@ tests:
   segments: |
     (set g "graphics.root.children.grid.grid.")
     (while (!= (state-get "data.ball.status") "ready") (sleep 0.02))
-    (state-set (str-concat g "request") "segment")      ; held until the volume is there
+    (state-set (str-concat g "request") "segment")      ; held until the volume and seeds are in
     (while (or (!= (state-get (str-concat g "request")) "")
                (!= (state-get (str-concat g "busy")) "0"))
       (sleep 0.02))

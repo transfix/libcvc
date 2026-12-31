@@ -58,6 +58,7 @@
 #include <cstdint>
 #include <cvc/utility/archive.h>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -342,6 +343,11 @@ public:
   // path is neither.
   std::string resolve(const std::string &path) const;
 
+  // SH17d-9 the entries this store linked under `scope` (a mount's absolute sub-prefix), as bind,
+  // put, make and data-open linked them and close has not forgotten, each with the store node it
+  // links to (data.<key>), by entry. As the store remembers them: a caller checks the tree.
+  std::map<std::string, std::string> entries_under(const std::string &scope) const;
+
   // Put `payload` as the output `item` of the dataset `path` names (a store path or a document's
   // link to one), as a decoder writes its outputs, and raise its rev, so every node viewing the
   // dataset follows it: a filter's volume put back where the scene shows it. A write to
@@ -404,6 +410,10 @@ private:
 DataBytes data_file(cvc::app &app, const std::string &path, const std::string &file_path);
 std::vector<std::string> data_files(cvc::app &app, const std::string &path);
 std::string data_status(cvc::app &app, const std::string &path);
+
+// Whether `name` is one of a store node's own keys (status, error, progress, bytes, sha256, uri,
+// canonical, as, size, rev, files), not an output a decoder or data-put wrote beside them.
+bool data_store_key(const std::string &name);
 
 } // namespace ariadne
 } // namespace cvc

@@ -261,6 +261,10 @@ struct await_request {
   /// Delivered already (a pending message the native took): the frame waits for nothing, and the
   /// next step completes it (or, with retry, applies the call again).
   std::optional<value_t> ready;
+  /// IO-2 (read-line): when not empty, the call completes with this field of what was delivered
+  /// on the channel (a msg-send envelope's "payload"): nil stays nil, a dict gives the field (nil
+  /// when it has none), anything else is given as it is.
+  std::string project;
 };
 
 /// {"__awaited__": v}: what a retried call's `slot` became (await_request::slot).
@@ -308,6 +312,13 @@ bool deliver_await(evaluator_state &st, value_t msg);
 /// For the schedulers: time out the await_call frame on top of `st`'s stack; its call raises
 /// TimeoutError. False when the top frame doesn't wait.
 bool expire_await(evaluator_state &st);
+
+/// For the schedulers (IO-1, a channel closed with a code other than done): make the process
+/// parked on top of `st`'s stack raise `exc`, an exception value, at its next step instead of
+/// resuming. An await_call frame raises it at its call; a plain park (msg-recv's nil placeholder
+/// in the frame that called it) raises it from a frame pushed above that one. False when `st` has
+/// no frame.
+bool raise_at_park(evaluator_state &st, value_t exc);
 
 /// Synchronous stackless evaluator (Tier 2 — local contexts only).
 ///

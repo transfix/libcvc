@@ -502,8 +502,12 @@ int post_with_rehome(const exec_router *router, group_ref home, detail::route_en
   return -1;
 }
 
+} // namespace
+
+namespace detail {
 // A copy of a message's lists and dicts, keeping their sharing and cycles; everything else shared
-// (td B9, B12): each group a message reaches gets its own envelope. No native recursion.
+// (td B9, B12): each group a message reaches gets its own envelope, and each copy a tee makes
+// (IO-1b, channel_flow.h). No native recursion.
 value_t copy_envelope(const value_t &v) {
   if (!std::holds_alternative<list_ptr>(v.v) && !std::holds_alternative<dict_ptr>(v.v))
     return v;
@@ -548,6 +552,9 @@ value_t copy_envelope(const value_t &v) {
   }
   return root;
 }
+} // namespace detail
+
+namespace {
 
 bool never_routed(const std::string &key) { return key.find('#') != std::string::npos; }
 
@@ -614,7 +621,8 @@ void async_scheduler::send_routed_copy(group_ref home, const std::string &key, c
   detail::route_entry e;
   e.what = detail::route_entry::kind::send;
   e.key = key;
-  e.value = copy_envelope(msg);
+  e.value = detail::copy_envelope(msg);
+  e.copy = true; // IO-1b: copied when it was first taken
   post_routed(std::move(home), std::move(e));
 }
 
@@ -707,7 +715,7 @@ void async_scheduler::apply_route(detail::route_entry &e) {
   using kind = detail::route_entry::kind;
   switch (e.what) {
   case kind::send: // a msg-send (or a host's post) for a key homed here; uncapped: rehomed
-    deliver_home(e.key, e.value, e.uncapped);
+    deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
     break;
   case kind::subscribe:
     home_subscribe(e);
@@ -763,7 +771,7 @@ std::size_t async_scheduler::deliver_remote(const std::string &key, const value_
     while (c < copies.size() && copies[c].first != r->from)
       ++c;
     if (c == copies.size())
-      copies.emplace_back(r->from, copy_envelope(msg));
+      copies.emplace_back(r->from, detail::copy_envelope(msg));
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
     d.value = copies[c].second;
     d.from = route_self_;
@@ -832,7 +840,7 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
           continue; // skipped: its process times out, or did
       }
       detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
-      d.value = copy_envelope(msg);
+      d.value = detail::copy_envelope(msg);
       d.from = route_self_;
       d.pid = r.pid;
       d.seq = r.seq;
@@ -845,6 +853,9 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
       return;
   }
   std::deque<value_t> &q = pending_messages_[key];
+  if (!channels_.empty())
+    if (detail::channel_table::entry *f = channels_.find(key))
+      f->bytes += detail::message_bytes(msg); // IO-1: queued again, so counted again
   q.push_front(std::move(msg)); // past the cap
   if (routing_on())
     pending_changed_.note(key, q.size()); // MS-11
@@ -893,8 +904,11 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
         pit->second.push_front(std::move(msg)); // it waits no more: the message stays first
         if (noted)
           pending_changed_.note(e.key, pit->second.size());
-      } else if (pit->second.empty()) {
-        pending_messages_.erase(pit);
+      } else {
+        if (pit->second.empty())
+          pending_messages_.erase(pit);
+        if (!channels_.empty())
+          channel_popped(e.key, detail::message_bytes(msg)); // IO-1: room for a parked sender
       }
     }
     return;
@@ -912,8 +926,12 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
       pending_changed_.note(e.key, pit->second.size()); // MS-11
     if (pit->second.empty())
       pending_messages_.erase(pit);
+    // IO-1: the pop makes room, whether the deliver is taken or comes back as a requeue (which
+    // counts it again).
+    if (!channels_.empty())
+      channel_popped(e.key, detail::message_bytes(msg));
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, e.key);
-    d.value = copy_envelope(msg);
+    d.value = detail::copy_envelope(msg);
     d.from = route_self_;
     d.pid = e.pid;
     d.seq = e.seq;
@@ -922,9 +940,40 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
       apply_requeue(e.key, std::move(msg), 0);
     return;
   }
+  // IO-1: a closed key, drained, answers at once with its end.
+  if (!channels_.empty())
+    if (const detail::channel_table::entry *f = channels_.find(e.key); f && f->closed) {
+      post_end(e.key, e.from, e.pid, e.seq, end_answer(*f));
+      return;
+    }
   remote_waiters_[e.key].push_back(remote_waiter{e.from, e.pid, e.seq, e.deadline});
   if (router_)
     router_->note_remote_waiters(1);
+}
+
+void async_scheduler::end_remote_waiters(const std::string &key, const value_t &answer) {
+  const auto it = remote_waiters_.find(key);
+  if (it == remote_waiters_.end())
+    return;
+  const std::deque<remote_waiter> records = std::move(it->second);
+  remote_waiters_.erase(it);
+  if (router_)
+    router_->note_remote_waiters(-static_cast<int>(records.size()));
+  for (const remote_waiter &r : records)
+    post_end(key, r.from, r.pid, r.seq, answer); // one past its deadline is stale there: dropped
+}
+
+void async_scheduler::post_end(const std::string &key, const group_ref &to, int pid,
+                               std::uint64_t seq, const value_t &answer) {
+  detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
+  d.value = detail::copy_envelope(answer); // a dict of its own in the receiving group, as a message
+  d.ended = true;
+  d.from = route_self_;
+  d.pid = pid;
+  d.seq = seq;
+  d.requeue_if_stale = false;
+  detail::lock_fuzz_point(ingress_fuzz_.get(), detail::lock_fuzz_at::post_enter);
+  to.post(std::move(d));
 }
 
 void async_scheduler::home_unsubscribe(const detail::route_entry &e) {
@@ -965,6 +1014,13 @@ void async_scheduler::home_adopt(detail::route_entry &e) {
 
 void async_scheduler::receiver_deliver(detail::route_entry &e) {
   deliver_patched_ = false; // the throw rule: a deliver that throws before patching is stale
+  if (e.ended) { // IO-1: its home closed the key: nil after done, else the close's error, raised
+    const bool taken = e.value.is_nil() ? deliver_to(e.pid, e.seq, e.key, e.value)
+                                        : raise_to(e.pid, e.seq, e.key, e.value);
+    if (!taken)
+      ingress_counts_.stale_dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   if (deliver_to(e.pid, e.seq, e.key, e.value)) {
     if (e.broadcast != 0) { // a tracked copy reached its waiter
       detail::route_entry t = make_entry(detail::route_entry::kind::taken, e.key);

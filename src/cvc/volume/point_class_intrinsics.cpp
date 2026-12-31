@@ -193,6 +193,10 @@ void register_point_class_intrinsics(se::environment_ptr env, se::intrinsics_con
         expect_args(args, 1, 1, "point-classes.info", "point classes");
         return info(classes_arg(*a, *c, args, 0, "point-classes.info", false));
       });
+  // The point classes may be a state path: @a.b is the path (path_native).
+  for (const char *name :
+       {"point-classes.add", "point-classes.remove", "point-classes.points", "point-classes.info"})
+    se::builtins::mark_path_args(env, name, 1);
 }
 
 void install_point_class_intrinsics(cvc::app &app) {

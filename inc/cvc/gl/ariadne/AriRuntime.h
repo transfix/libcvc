@@ -16,6 +16,7 @@
 
 #include <cvc/ariadne/app_runtime.h>     // cvc::ariadne::AppRuntime, SceneAdapter
 #include <cvc/gl/ariadne/ImGuiBackend.h> // cvc::gl::ImGuiBackend
+#include <cvc/gl/ariadne/scene_tagged.h> // set_scene_extras
 #include <cvc/image/image.h>             // publish_image
 #include <cvc/state/state_key.h>         // the keys a frame reads, kept resolved
 #include <functional>
@@ -158,8 +159,13 @@ public:
   // The hand-over back from a relay (ARIADNE_WORLDS.md section 18.11): the next user made stands
   // at START (their feet), where the relay last had them. Once.
   void set_local_walk_start(const cvc::physics::body_state &start);
-  // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
-  // walking user's too.
+  // The hand-over back from another document's room: the next user made stands at one of the
+  // document's spawns, not where they left the local holon. Once.
+  void set_local_walk_respawn();
+  // The first gamepad plugged in (null: none, the Controls window waits for a button, or the
+  // host's window has not the system's focus): the walking user's, and the document's, at
+  // ariadne.input.pad (Runtime::post_pad's slot 0). Called every frame, before frame()'s drain
+  // (the input pump), after the gamepad's update().
   void set_gamepad(SdlGamepad *pad);
 
   // --- the parts a host composes with ---
@@ -182,6 +188,12 @@ public:
   cvc::gl::SceneGraph *focused_scene();
   // The document's `viewport` widgets' views of the scene (scene_views.h).
   SceneViews &views();
+  // Tagged nodes the host draws into the main scene itself, outside the document's scene: (a
+  // relay's entities: room_view::entity_tagged). The viewports' show: / hide: and override:, and
+  // the scene's main_view:, reach them by their tags and ids as they do the scene's own nodes
+  // (SceneSlot::extra). Held weakly: they lapse when their owner lets the list go. One list: a
+  // later call replaces it; an empty pointer clears it. It stays across load()s.
+  void set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras);
 
   // --- diagnostics / capabilities ---
   std::vector<std::string> take_warnings();
@@ -195,6 +207,7 @@ private:
   cvc::app &app_;
   cvc::gl::ImGuiBackend backend_; // DECLARED BEFORE app_rt_ => the Runtime it points at dies first
   std::unique_ptr<SceneViews> views_; // the viewport widgets' views (they draw in backend_)
+  std::weak_ptr<const std::vector<SceneTaggedNode>> sceneExtras_; // set_scene_extras
   std::unique_ptr<cvc::ariadne::SceneAdapter> scene_; // the GL scene seam; before app_rt_
   cvc::ariadne::AppRuntime app_rt_; // owns the neutral bundling; holds scene_.get()
   std::function<void()> inputPump_;
@@ -216,6 +229,8 @@ private:
   bool qualityHeld_ = true; // quality.adaptive was 0 (or nothing has run yet)
   cvc::state_key qualityAdaptive_, qualityFps_; // the keys it reads each frame, kept resolved
   void tickQuality(double frame_s);
+  // The system's dark or light, told to the runtime each frame it is known (ARIADNE_THEMES.md 5.2).
+  void pollSystemAppearance();
 };
 
 } // namespace ariadne
