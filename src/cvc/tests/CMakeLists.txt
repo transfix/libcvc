@@ -251,6 +251,7 @@ add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
                                           state_exec_snapshot_verbs_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
+add_executable(stdio_edge_test stdio_edge_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -970,6 +971,7 @@ list(APPEND TEST_TARGETS
   state_exec_intrinsics_test
   state_exec_channel_flow_test
   state_exec_stdio_test
+  stdio_edge_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -2995,6 +2997,12 @@ target_link_libraries(state_exec_stdio_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(stdio_edge_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
@@ -3845,6 +3853,7 @@ target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_stdio_test PRIVATE cxx_std_20)
+target_compile_features(stdio_edge_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -4627,6 +4636,7 @@ cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
 cvc_discover_tests(state_exec_channel_flow_test)
 cvc_discover_tests(state_exec_stdio_test)
+cvc_discover_tests(stdio_edge_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)
