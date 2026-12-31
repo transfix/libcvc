@@ -287,10 +287,11 @@ std::string heatmap_tooltip_tokens(const std::string &tmpl, const HeatmapCellEve
   return s;
 }
 
-// The text heatmap (the default for every backend without one of its own).
-HeatmapEvent Backend::heatmap(const char *label, const HeatmapSpec &spec) {
+// The text heatmap: the canvas's text form where no picture is drawn (Backend::heatmap,
+// heatmap_draw.cpp).
+void heatmap_text_form(Backend &b, const char *label, const HeatmapSpec &spec) {
   if (label && *label)
-    text_line(label);
+    b.text_line(label);
   const auto cell_text = [](const HeatmapCell &c) {
     std::string t = !c.text.empty() ? c.text : c.has_value ? short_number(c.v, 4) : ".";
     return c.mark ? t + "*" : t;
@@ -306,10 +307,10 @@ HeatmapEvent Backend::heatmap(const char *label, const HeatmapSpec &spec) {
     for (int r = 0; r < spec.rows; ++r)
       cw[c] = std::max(cw[c], text_width(cell_text(spec.cells[r * spec.cols + c])));
   }
-  const auto finish = [this](std::string line) {
+  const auto finish = [&b](std::string line) {
     while (!line.empty() && line.back() == ' ')
       line.pop_back();
-    text_line(line.c_str());
+    b.text_line(line.c_str());
   };
   if (!spec.col_labels.empty()) {
     std::string line = std::string(lw, ' ');
@@ -336,9 +337,8 @@ HeatmapEvent Backend::heatmap(const char *label, const HeatmapSpec &spec) {
                     static_cast<int>(std::lround(std::clamp(s.rgb[2], 0.0f, 1.0f) * 255.0f)));
       stops += (stops.empty() ? "" : ", ") + short_number(s.at, 6) + " " + hex;
     }
-    text_value("legend", stops);
+    b.text_value("legend", stops);
   }
-  return {};
 }
 
 bool emit_heatmap(HeatmapContext &ctx, const Widget &w) {
@@ -375,6 +375,8 @@ bool emit_heatmap(HeatmapContext &ctx, const Widget &w) {
   spec.gap = w.heatmap.gap;
   std::copy(w.heatmap.mark_rgb, w.heatmap.mark_rgb + 3, spec.mark_rgb);
   spec.interactive = !w.pick.empty() || !w.on_click.empty();
+  cache.draw.id = base;
+  spec.draw = &cache.draw;
   spec.sel_row = spec.sel_col = -1;
   const std::string pick = w.pick.empty() ? std::string() : ctx.resolve(w.pick);
   if (!pick.empty()) {
@@ -387,6 +389,8 @@ bool emit_heatmap(HeatmapContext &ctx, const Widget &w) {
   }
 
   const HeatmapEvent e = ctx.backend.heatmap(w.label.c_str(), spec);
+  if (!e.warning.empty())
+    ctx.warn_once("ari: heatmap '" + w.label + "': " + e.warning);
   const auto valid = [&](int r, int c) {
     return r >= 0 && r < spec.rows && c >= 0 && c < spec.cols;
   };

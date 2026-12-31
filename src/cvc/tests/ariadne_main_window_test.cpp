@@ -626,7 +626,11 @@ struct MainCanvasBackend : RecordingBackend {
   int canvases = 0;      // draw_main_window calls with a canvas, this frame
   std::size_t prims = 0; // its primitives
   float w = 0.0f, h = 0.0f;
+  std::vector<std::pair<std::string, TooltipOptions>> tips; // the styled ones it was asked for
   std::array<float, 4> main_window_area() const override { return {800.0f, 600.0f, 1.0f, 1.0f}; }
+  void set_tooltip_styled(const char *t, const TooltipOptions &o) override {
+    tips.emplace_back(t ? t : "", o);
+  }
   void begin_frame() override {
     RecordingBackend::begin_frame();
     canvases = 0;
@@ -746,6 +750,31 @@ TEST(MainWindowCanvas, TheBackendDrawsItAndAPressOverNoWindowNamesTheShape) {
   rt.render();
   EXPECT_EQ(be.canvases, 1);
   EXPECT_EQ(be.prims, 1u);
+  fs::remove_all(dir);
+}
+
+// Its tooltip: takes a canvas's options too (§10.2): a document with them is valid, and they reach
+// the backend with the text for the shape under the pointer.
+TEST(MainWindowCanvas, ItsTooltipTakesTheOptions) {
+  std::string text = kCanvasDoc;
+  const std::string at = "    pick: desk.picked\n";
+  ASSERT_NE(text.find(at), std::string::npos);
+  text.insert(text.find(at), "    tooltip: { text: \"about {shape}\", max_width: 200 }\n");
+  const TempPath dir("ariadne_main_window_canvas_tip");
+  const fs::path doc = write_doc(dir, "desk.ari", text);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  rt.render();
+  EXPECT_TRUE(be.tips.empty()) << "the pointer is nowhere yet";
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, false)); // home
+  ASSERT_TRUE(pump_until(rt, [&] { return !be.tips.empty(); }));
+  EXPECT_EQ(be.tips.back().first, "about home");
+  EXPECT_FLOAT_EQ(be.tips.back().second.max_width.value, 200.0f);
   fs::remove_all(dir);
 }
 

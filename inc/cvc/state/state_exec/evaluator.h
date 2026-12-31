@@ -265,6 +265,9 @@ private:
   value_t do_root();
   value_t do_try(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_raise(const std::vector<value_t> &args, const environment_ptr &env);
+  // ++x, --x, x++ and x--: `delta` 1 or -1, the old value when `post` (assign_forms.h, plan_step)
+  value_t do_step(const std::vector<value_t> &args, const environment_ptr &env, int64_t delta,
+                  bool post);
   // (<- place value), (<<- name value) and (ref seg ...) (assign_forms.h)
   value_t do_assign(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_assign_outer(const std::vector<value_t> &args, const environment_ptr &env);
