@@ -954,7 +954,8 @@ capacity, full, tee}`.
   use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`. A use is a
   channel written out (`"jobs"` or `@jobs`) as a `msg-*` verb's first argument, or as an
   argument of a defun's `@name` parameter that the defun uses as a channel (§11.2):
-  `(relay @p.in @p.up string.upper)` uses `p.in` and `p.up`.
+  `(relay @p.in @p.up string.upper)` uses `p.in` and `p.up`. Every top-level form of a program
+  is read, in either dialect; a quoted form (`'(msg-send "x" 1)`) is data, not a use.
 - At run time, a program's `msg-send`, `msg-recv`, `msg-pending`, `msg-close` and `msg-stats` on
   an undeclared channel fail. Channels starting with `#` (the runtime's own), declared globals and
   channels a mount grants are always allowed.

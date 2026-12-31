@@ -8647,6 +8647,32 @@ TEST(AriadneChannelLint, AChannelPassedToAnAtParameterIsLinted) {
   EXPECT_NE(bad.error.find("'pup'"), std::string::npos) << bad.error;
 }
 
+// The lint reads every form of a program, not only its first: a call on the second line is
+// checked, in s-expressions and in clew, and a quoted call is data, not a use.
+TEST(AriadneChannelLint, EveryFormOfAProgramIsLinted) {
+  SKIP_WITHOUT_YAML();
+  const std::string functions = "functions: |\n"
+                                "  (defun relay (@in @out f) (msg-send out (f (msg-recv in))))\n";
+  LoadResult sexp = fresh_load("channels:\n  - pin\n" + functions +
+                               "init: |\n  (set x 1)\n  (relay @pin @pup string.upper)\n"
+                               "windows: []\n");
+  EXPECT_FALSE(sexp.ok);
+  EXPECT_NE(sexp.error.find("'pup'"), std::string::npos) << sexp.error;
+  LoadResult direct = fresh_load("channels:\n  - pin\n"
+                                 "init: |\n  (set x 1)\n  (msg-send \"pup\" 1)\n"
+                                 "windows: []\n");
+  EXPECT_FALSE(direct.ok) << "a msg-send in the second form";
+  LoadResult clew = fresh_load("dsl: clew\nchannels:\n  - pin\n" + functions +
+                               "init: |\n  x <- 1\n  relay @pin @pup string.upper\n"
+                               "windows: []\n");
+  EXPECT_FALSE(clew.ok);
+  EXPECT_NE(clew.error.find("'pup'"), std::string::npos) << clew.error;
+  LoadResult quoted = fresh_load("channels:\n  - pin\n"
+                                 "init: |\n  (set y '(msg-send \"pup\" 1))\n  (set x 1)\n"
+                                 "windows: []\n");
+  EXPECT_TRUE(quoted.ok) << quoted.error << ": quoted data is not a use";
+}
+
 // A function that writes its own @ parameter as @name in its body is warned about, with or
 // without a channels: block; the document still loads.
 TEST(AriadneChannelLint, AnAtParameterWrittenInItsBodyWarns) {

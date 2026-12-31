@@ -17643,7 +17643,7 @@ std::string Runtime::Impl::isolation_verdict(bool &host_affinity) const {
     if (!is_expr(*p))
       continue;
     try {
-      parsed.push_back(se::parse(*p));
+      parsed.push_back(se::parse_program(*p)); // every form, one value per text
     } catch (const std::exception &) {
       continue; // its parse error shows when it runs
     }

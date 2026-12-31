@@ -1644,6 +1644,10 @@ template <class Visit> void each_list(const value_t &v, Visit &&visit) {
     const auto *lp = std::get_if<list_ptr>(&e.v);
     if (!lp || !*lp)
       return;
+    // Quoted data is not code: '(msg-send "x" 1) sends nothing and defines nothing.
+    const auto *head = (*lp)->empty() ? nullptr : std::get_if<symbol>(&(**lp)[0].v);
+    if (head && head->name == "quote")
+      return;
     visit(**lp);
     stack.emplace_back(lp->get(), 0);
   };
@@ -1658,6 +1662,8 @@ template <class Visit> void each_list(const value_t &v, Visit &&visit) {
   }
 }
 } // namespace
+
+value_t parse_program(const std::string &text) { return make_list(parse_all(text)); }
 
 std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_t> programs) {
   // The defuns with @name parameters, by name (a later one replaces an earlier one).
@@ -1807,6 +1813,9 @@ std::vector<std::string> path_param_warnings(std::span<const value_t> programs) 
           }
           continue;
         }
+        if (const auto *q = l.empty() ? nullptr : std::get_if<symbol>(&l[0].v);
+            q && q->name == "quote")
+          continue; // data, not code
         const value_t *inner = params_of(l);
         stack.emplace_back(&l, inner ? static_cast<std::size_t>(inner - l.data()) + 1 : 0);
       }

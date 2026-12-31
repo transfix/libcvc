@@ -74,6 +74,11 @@ void check_path_params(const closure &cls, std::span<const value_t> args);
 /// such parameter), when literal_state_path reads it. A defun in any of `programs` counts.
 std::vector<std::vector<std::string>> static_channel_refs(std::span<const value_t> programs);
 
+/// Every top-level form of the s-expression program `text`, as one list of them: the value a
+/// static walk takes for a program (static_channel_refs, path_param_warnings), so a call in its
+/// second form counts as one in its first does. Throws as parse_all does.
+value_t parse_program(const std::string &text);
+
 /// Warnings for a likely slip with `@name` parameters (docs/ARIADNE_SPEC.md 11.2): a defun's or
 /// lambda's body that writes `@in` or `@in.x`, where `in` is one of its own `@` parameters, names
 /// the node "in" or "in.x", not the path the caller passed. Each warning names the function and

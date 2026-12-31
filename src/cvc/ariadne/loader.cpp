@@ -8007,15 +8007,17 @@ std::vector<CustomRequirement> parse_customs(Ctx &ctx, const YAML::Node &c) {
 // visible here; a dynamic `(msg-recv (expr))` name is the runtime policy's job (a follow-up).
 // The references are static_channel_refs': each msg-* verb's literal first argument, and each
 // literal argument of a defun's @name parameter that the defun uses as a channel (relay @p.in).
-// One script string parsed onto `out`. Only an s-expr (a program, first non-space '(') can hold a
-// msg-* call; a bare event name or empty script has none. A syntactically-invalid script is
-// skipped here — its parse error surfaces at run time (run_init / drain), not the lint.
+// One script string parsed onto `out`, every top-level form of it as one value (parse_program).
+// Only an s-expr (a program, first non-space '(') can hold a msg-* call; a bare event name or
+// empty script has none. A clew field is s-expressions by now (read_clew_field). A
+// syntactically-invalid script is skipped here — its parse error surfaces at run time (run_init /
+// drain), not the lint.
 void program_of_script(const std::string &script, std::vector<cvc::state_exec::value_t> &out) {
   const std::size_t i = script.find_first_not_of(" \t\r\n");
   if (i == std::string::npos || script[i] != '(')
     return;
   try {
-    out.push_back(cvc::state_exec::parse(script));
+    out.push_back(cvc::state_exec::parse_program(script));
   } catch (...) {
   }
 }
