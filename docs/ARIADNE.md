@@ -348,6 +348,27 @@ on_tick: |
 without an `on_key:` of its own. It is emptied when the host says its window lost the focus, so a
 key let go elsewhere does not stay held.
 
+`ariadne.input.pad` is the same for the gamepad, where the host reads one (arigl): a JSON object
+of what is pushed now, `{"A":1,"LeftX":-0.5}`, a button 1, a trigger 0 to 1 and a stick -1 to 1,
+left and up below zero. An input that reads zero is not in it, where `(get-attr)` raises a
+`KeyError`, and a document no gamepad was read for has no leaf at all: give each a default. The
+sticks are as the gamepad reports them, with no dead zone, and a stick at rest may read a few
+hundredths, so take a small push as none:
+
+```yaml
+on_tick: |
+  (let ((pad (state-get "ariadne.input.pad")))
+    (let ((x (if (is-null pad)
+                 0.0
+                 (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+      (state-set "ship.x" (+ (float (state-get "ship.x"))
+                             (* 120.0 (float (state-get "ariadne.frame.dt"))
+                                (if (< (math.abs x) 0.15) 0.0 x))))))
+```
+
+It goes to the document while no application has the focus, or to the application that has it (when
+it holds `delegate.keys`), so a stick moves one game at a time.
+
 A `load:`ed module's own `on_tick:` is a tick resident too, one per mount (§6.3): chrooted to the
 mount's sub-prefix, with the mount's functions (§6.6), on the channel
 `<owner>#tick@<sub-prefix>`, and woken with the document's each drain. It starts the first frame

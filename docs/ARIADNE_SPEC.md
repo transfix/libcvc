@@ -667,7 +667,8 @@ The focus moves as in a click-to-focus window manager:
    granted without the user (the `override` is `always`, or the user allowed an earlier request in
    the run) puts the application in front. It takes the focus as well only if it has the focus
    already, the user's own input to it came within the last second, the user has given no input
-   to anything since it opened, or the main view had the focus with nothing in front. Otherwise
+   (a key, a press or a gamepad's button) to anything since it opened, or the main view had the
+   focus with nothing in front. Otherwise
    the focus stays where it was, and the application asks for attention: the reader writes
    `ariadne.apps.<key>.attention` as `1` (`<key>` is the application's key in the reader's
    application mirror, guide §5.25) and marks its menu, until it gets the focus, leaves the front
@@ -1144,6 +1145,18 @@ the token it warns and is ignored.
   (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
   `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
   When the host says its window lost the focus, every key is let go (§6.1, rule 6).
+- `ariadne.input.pads.<slot>` holds what the gamepad the host has in that slot (0 to 3) reads now:
+  a JSON object of its inputs that are not zero, to a thousandth (`{"A":1,"LeftX":-0.5}`, `{}` for
+  none). A button is 1: `A`, `B`, `X` and `Y` (by position, as an Xbox controller has them), `LB`,
+  `RB`, `Back`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`, `DPadDown`, `DPadLeft`,
+  `DPadRight`. A trigger is 0 to 1: `LT`, `RT`. A stick's axis is -1 to 1, left and up below zero:
+  `LeftX`, `LeftY`, `RightX`, `RightY`. They are as the gamepad reports them: no dead zone is
+  applied, so a stick at rest may read a few hundredths. `ariadne.input.pad` is slot 0's. Each is
+  written when it changes, whether or not there is an `on_key:`, only in the one scope that has the
+  focus (§6.1): the document's while no application has it and no application's modal prompt shows,
+  or a ticking mount's while it gets `ariadne.input.keys`. It is written `{}` once as that stops,
+  as it is when the host says its window lost the focus. A scope no gamepad was held in has
+  neither leaf. arigl reads the first gamepad plugged in, as slot 0; a terminal has none.
 
 **Guide:** §2.3, §6.3.
 
