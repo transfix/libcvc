@@ -246,9 +246,11 @@ add_executable(state_exec_priority_test state_exec_priority_test.cpp)
 # (state_exec_locks_model_test.cpp), one executable with two authors (locks plan L1.2, L1.3).
 add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
                                            state_exec_lock_table_test.cpp)
-# The intrinsics, and the snapshot verbs (state_exec_snapshot_verbs_test.cpp).
+# The intrinsics, the snapshot verbs (state_exec_snapshot_verbs_test.cpp), and the spawn verbs
+# with a function (state_exec_function_spawn_test.cpp).
 add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
-                                          state_exec_snapshot_verbs_test.cpp)
+                                          state_exec_snapshot_verbs_test.cpp
+                                          state_exec_function_spawn_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)

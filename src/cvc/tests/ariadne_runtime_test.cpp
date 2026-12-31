@@ -14165,6 +14165,88 @@ TEST(SpawnContext, IS01b_InAnIsolatedDocument) {
   EXPECT_EQ(se::detail::live_groups(app), 0u);
 }
 
+// FS-1 (ARIADNE_SPEC.md "Processes"): a child spawned from a function in a document. The white
+// paper's filter is an ordinary defun in the document's functions: block, written in clew, spawned
+// with its stdin and stdout on the document's channels: the child calls square, the document's
+// other defun, by name. A child spawned from text still lacks the document's functions. In group 0,
+// and in an isolated document's group pumped by workers (IS-1b's document).
+namespace {
+
+const char kFs01Doc[] = R"(dsl: clew
+channels:
+  - fin
+  - fout
+functions: |
+  defun square (x)
+    x * x
+  defun squares ()
+    l <- (read-line)
+    while l
+      print (square (int l))
+      l <- (read-line)
+  defun through-squares (lines)
+    spawn-opts (dict "stdio" (dict "stdin" "fin" "stdout" "fout")) squares
+    for l lines
+      msg-send "fin" l
+    msg-close "fin"
+    got <- (list)
+    for l lines
+      m <- msg-recv "fout"
+      got <- append got (int (string.trim m["payload"]))
+    got
+root:
+  - text: fs01
+)";
+
+void run_fs01(cvc::app &app, bool isolated) {
+  TempDocs docs;
+  const std::string path =
+      docs.write(isolated ? "fs01b" : "fs01", kS1bMeta + std::string(kFs01Doc));
+  MockBackend mb;
+  AppRuntime art(app, "doc");
+  art.set_backend(mb);
+  art.load(path);
+  if (isolated)
+    ASSERT_NE(art.runtime().isolated_group(), nullptr)
+        << "the document stayed in group 0: " << art.runtime().isolation_reason();
+  const auto frame = [&] {
+    art.runtime().render();
+    art.drain();
+  };
+  frame();
+  std::string outcome = "pending";
+  art.run_program(R"S((begin (state-set "got" (str (through-squares (list "2" "3" "4"))))
+      (spawn "(try (square 2) (catch (NameError e) (state-set \"text\" \"NameError\")))")))S",
+                  [&](const std::string &why) { outcome = why; });
+  frames_until(frame,
+               [&] { return outcome != "pending" && !found_value(app, "doc.text").empty(); });
+  EXPECT_EQ(outcome, "") << "the action did not finish";
+  EXPECT_EQ(found_value(app, "doc.got"), "(4 9 16)");
+  EXPECT_EQ(found_value(app, "doc.text"), "NameError");
+  const std::vector<std::string> warns = art.take_warnings();
+  EXPECT_TRUE(warns.empty()) << ::testing::PrintToString(warns);
+}
+
+} // namespace
+
+TEST(SpawnContext, FS01_AFunctionsChildInADocument) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  run_fs01(app, false);
+}
+
+TEST(SpawnContext, FS01b_AFunctionsChildInAnIsolatedDocument) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1");
+  cvc::app app;
+  use_workers(app, 2, "FS-1b");
+  cvc::state::instance(app)("ariadne.exec.isolate_documents").value(std::string("1"));
+  run_fs01(app, true);
+  EXPECT_EQ(cvc::state_exec::detail::live_groups(app), 0u);
+}
+
 // AR-1 (td 8.6): at threads auto with no document opted in, nothing runs on a worker. Three
 // documents in group 0 run an init script, tick residents, actions, a spawned child and an await
 // through drain_begin, exec_pump_frame, drain_end; an `any` native records the thread of each lane.

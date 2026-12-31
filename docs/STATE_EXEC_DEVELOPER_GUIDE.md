@@ -1820,7 +1820,9 @@ of `<cvc/core/spawn_set.h>`). `(spawn-isolated script [name] [priority] [args])`
 at any depth raises before anything starts) bound as `args` in its env; its frame account is its
 own; and when the caller's owner has a **spawn set**, the child runs in one of the set's groups,
 on another thread when the pool has workers. Without a set it runs in the caller's own scheduler,
-with the same results and steps, and the first such spawn of each scheduler is logged.
+with the same results and steps, and the first such spawn of each scheduler is logged. With a
+function in place of `script`, `args` are its arguments, copied with it ([A child from a
+function](#4-process-management)).
 
 A host makes the set for an owner, with all its groups at once, and owns it. In C++:
 
@@ -2175,6 +2177,69 @@ forwarder. Without an `after_register`, over its own base, the callback's childr
 movable when a spawn set places them ([Isolated spawns](#isolated-spawns-spawn-isolated));
 `make_spawn_context(base, after_register, spawn_flags{true})` makes them movable whatever the base
 and hook, as the host's promise that its bindings capture no scheduler, host or group.
+
+**A child from a function.** `spawn`, `spawn-opts`, `spawn-isolated` and `spawn-isolated-opts`
+take a function (a closure, which `defun` or `lambda` makes) where they take program text, and
+the child runs `(f a...)`. It calls `f` with no arguments, or with `args`, a list of them:
+`spawn-opts`' and `spawn-isolated-opts`' option, or `spawn-isolated`'s fourth argument. With
+program text, `args` keeps its meaning (`spawn-isolated`'s binding), and `spawn-opts` refuses it.
+A text child doesn't see its parent's `defun`s; a function's child calls them by name:
+
+```clew
+defun square (x)
+  x * x
+
+defun squares ()
+  ; a filter: it prints the square of each number it reads
+  l <- (read-line)
+  while l
+    print (square (int l))
+    l <- (read-line)
+
+io <- dict "stdio" (dict "stdin" "f.in" "stdout" "f.out")
+spawn-opts io squares
+```
+
+What the child gets is a copy, made in the parent's step by the verb
+(`src/cvc/state/state_exec/function_spawn.cpp`):
+
+- **One walk of the snapshot codec.** `encode_function_call` writes the list `(f args)` with
+  `encode_value` into a scratch node at the app's root and takes its bytes
+  (`encode_state_entries`). The child's scheduler decodes them (`decode_function_call`) in its own
+  evaluation context, whose registry tracks the closures. The copy is the function's code, every
+  scope it captured, out to the program's top level, and the arguments, as `snapshot` would carry
+  them. What they share stays shared in the copy, and nothing in it is the parent's, so a later
+  `set` or `set-nth` on either side is unseen by the other.
+- **Names.** Native functions are never copied. The codec skips a native bound in a scope, as it
+  does for a snapshot, and `rebind_natives` binds the child's own environment (its spawn
+  context's, or the builtins a child without one runs over) under the copy's outermost scope, as
+  a restore binds its restorer's. So a `defun` the function calls by name resolves wherever the
+  function captured it (the program's top level included). A verb is the child's own, and one the
+  child lacks is unbound, exactly as in a restored process.
+- **Refusals.** Before anything is written, `copy_check` walks what the codec would write, and the
+  verb raises a `RuntimeError`, with no process started, whose `reason` is:
+  - `"unwritable"`, for every spawn verb: a generator other than a range, a host object (a data
+    object a snapshot can't hold, a volume or a mesh among them), or a value the codec refuses.
+    The walk covers every scope the function captured, so such a value anywhere in the program's
+    top level refuses the spawn, as it refuses a `snapshot` of the program;
+  - `"authority"`, for `spawn-isolated` and `spawn-isolated-opts`: a native function held as a
+    value (in a list, a dict or an argument), a future, or a lock form. A plain spawn's copy has
+    nil there, and a future it can't await, as a restored process has;
+  - `"too big"`: a copy past the caller's `limits.max_alloc_bytes`.
+
+  The message names where the value is (`bound to 'g'`, `in the arguments`).
+- **Isolated children.** A spawn set places a function's `spawn-isolated` child as it places a
+  text child. The request carries the bytes (`spawn_request::call`, then `posted_process::call`),
+  and the group that runs the child decodes them in `apply_spawn`, on its own thread, so the
+  closures are tracked in its own registry. The copy takes closures and user classes, which `args`
+  with program text refuses, since a copy holds none of the parent's authority: natives come from
+  the child's own context.
+- **Cost.** The copy is made in one step, not a slice at a time, and every closure captures the
+  program's top level, so a program whose top level holds much data copies all of it with each
+  function spawn. Keep big data out of the top level of such a program, or send it to the child
+  by message.
+- **Snapshots.** The child's root expression holds the decoded closure, which a snapshot writes
+  as any value. `snapshot`, `restore` and the pool's moves treat the child as any process.
 
 ### Priorities
 
@@ -2899,7 +2964,7 @@ slot `print` sends its line, newline included, as one `text/plain` envelope; `ep
 resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
 receive-only through a bound name. `spawn`, `spawn-isolated`, `fork` and `restore` copy the
 caller's binding;
-`(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
+`(spawn-opts opts source)` and `(spawn-isolated-opts opts source)` override it per name; `(stdio)`
 gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
 
 ```lisp

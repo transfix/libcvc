@@ -905,6 +905,14 @@ value_t decode_value(cvc::state &root, exec_context *ctx) {
   return value_reader(ctx).read(root, root);
 }
 
+value_t decode_value(cvc::state &root, exec_context *ctx, std::vector<decoded_scope> *scopes) {
+  value_reader r(ctx);
+  value_t out = r.read(root, root);
+  if (scopes)
+    *scopes = r.scopes();
+  return out;
+}
+
 namespace {
 
 void encode_leaf(cvc::state &node, const value_t &val) {

@@ -3631,6 +3631,60 @@ TEST(Groups, IS03_SpawnIsolated) {
   }
 }
 
+// IS-3 with a function (docs/ARIADNE_SPEC.md "Processes"; function_spawn.h): the set places a
+// function's child as it places a text child, in one of its groups on another thread, which
+// decodes the copy itself; the child's (where) is the verb its own context gives it, and the
+// parent's defun, its captured list and the call's argument come along as copies (the parent's
+// later append and set-nth are unseen).
+TEST(Groups, IS03_SpawnIsolatedFunction) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  is_app w(2);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, "is03f", "is03f", make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "is03f", {.groups = 2, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  const int pid = p.submit(R"((begin
+      (defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+      (set a (list 1 2))
+      (defun child (l) (begin (where "child")
+        (set got (get-attr (msg-recv "is03f.go") "payload"))
+        (msg-send "is03f.out" (str-concat (str (fib 15)) " " (str (length l)) " "
+                                          (str (nth a 1)) " " got))
+        "child done"))
+      (note-child (spawn-isolated child "fib" 0 (list a)))
+      (append a 3) (set-nth a 1 99) (msg-send "is03f.go" "go")
+      (get-attr (msg-recv "is03f.out") "payload")))");
+  const auto host = std::this_thread::get_id();
+  const auto drive = [&] {
+    p.group->pump(steps_only(200));
+    set->service();
+    w.pool.wait_for_work(0.0005);
+  };
+  ASSERT_TRUE(is_until(drive, [&] { return finished(p.sched(), pid); }))
+      << "the parent never ended: " << outcome_of(p.sched(), pid);
+  EXPECT_EQ(outcome_of(p.sched(), pid), "610 2 2 go");
+  const std::vector<int> kids = p.children();
+  ASSERT_EQ(kids.size(), 1u);
+  const std::vector<is_where::call> calls = where->get();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].pid, kids[0]);
+  EXPECT_NE(calls[0].thread, host) << "the child ran on its parent's thread";
+  EXPECT_GE(is_index_of(gs, calls[0].group), 0) << "the child ran outside the set's groups";
+  EXPECT_TRUE(is_until(drive, [&] { return set->ended(kids[0]).has_value(); }))
+      << "the child's row never reached the set's ring";
+  if (const std::optional<published_process> row = set->ended(kids[0])) {
+    EXPECT_EQ(row->status, process_status::terminated);
+    EXPECT_EQ(row->name, "fib");
+    EXPECT_EQ(row->parent_pid, pid);
+  }
+}
+
 // IO-2 (review): a spawn-isolated-opts child whose stdio is bound to a channel runs in its caller's
 // group, never in its owner's spawn set: its prints are sends to a key of that group, which from
 // another group would be cross-group sends that drop when full (IO-1 D1). An unbound child of the

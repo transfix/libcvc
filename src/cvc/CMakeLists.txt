@@ -532,6 +532,8 @@ set(SOURCE_FILES
   state/state_exec/lock_home.cpp
   state/state_exec/lock_intrinsics.cpp
   state/state_exec/process_snapshot.cpp
+  state/state_exec/function_spawn.cpp
+  state/state_exec/function_spawn.h
   state/state_exec/snapshot_intrinsics.cpp
   state/state_exec/snapshot_intrinsics.h
   state/state_exec/priority.cpp

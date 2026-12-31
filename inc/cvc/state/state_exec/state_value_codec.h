@@ -154,6 +154,11 @@ struct decoded_scope {
 /// to bind natives again for every closure decoded, not only the frames'.
 process_ptr decode_process(cvc::state &node, exec_context *ctx, std::vector<decoded_scope> *scopes);
 
+/// decode_value, and every scope its walk made (`scopes`, when given, each with member 0): what
+/// rebind_natives needs to bind natives again for the closures it decoded (a function spawn's copy,
+/// function_spawn.cpp).
+value_t decode_value(cvc::state &node, exec_context *ctx, std::vector<decoded_scope> *scopes);
+
 /// The messages waiting on one channel key, oldest first (a family's snapshot, MC.6).
 struct family_messages {
   std::string key;

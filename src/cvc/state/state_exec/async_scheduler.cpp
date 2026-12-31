@@ -1,3 +1,5 @@
+#include "function_spawn.h" // a spawn verb's child from a function, posted by a spawn set
+
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -4626,7 +4628,16 @@ void async_scheduler::apply_spawn(posted_process &pp) {
   process_ptr child;
   try {
     child = make_submitted(pp.pid, pp.opts, set);
-    child->state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
+    if (pp.call.empty()) {
+      child->state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
+    } else { // a function's child: its copy decoded here, its closures in this group's registry
+      if (!router_ || !router_->app())
+        throw std::runtime_error("a function's child needs its app");
+      child->state =
+          evaluator_.create_state(detail::decode_function_call(*router_->app(), pp.call,
+                                                               pp.opts.env, &evaluator_.context()),
+                                  pp.opts.env);
+    }
   } catch (const std::bad_alloc &) {
     throw;
   } catch (const std::exception &e) {
@@ -4650,6 +4661,7 @@ void async_scheduler::apply_spawn(posted_process &pp) {
     kept.on_end = std::move(pp.opts.on_end);
     pp.opts = std::move(kept);
     std::string().swap(pp.script);
+    std::string().swap(pp.call);
   }
   // CVC_EXEC_VERIFY (S3-Q15): a movable child is isolated as it is made.
   if (proc.rebind && verifies_pump_owner()) {
