@@ -1284,6 +1284,15 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
 endif()
+# Applications in processes of their own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): the one asked for
+# first, whose process answers last, opens behind the others, its scene's window too, and leaves
+# them the keyboard. No window, no GL; ari-sandbox-test holds that process for it.
+if(TARGET ari-sandbox-test)
+  add_executable(cvcgl_imgui_own_process_order test/cvcgl_imgui_own_process_order.cpp)
+  target_link_libraries(cvcgl_imgui_own_process_order PRIVATE cvcGL)
+  add_dependencies(cvcgl_imgui_own_process_order ari-sandbox-test)
+  add_test(NAME cvcgl_imgui_own_process_order COMMAND cvcgl_imgui_own_process_order)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a

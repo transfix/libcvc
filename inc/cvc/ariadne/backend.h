@@ -915,6 +915,12 @@ public:
   // The NEXT window begun does not take the focus as it appears (F2: a window an application
   // opens without the focus). Default no-op: a backend whose new windows take no focus.
   virtual void next_window_unfocused() {}
+  // The NEXT window begun opens behind the windows named (their begin_window ids): directly behind
+  // the one of them drawn furthest back. The core calls it, with next_window_unfocused, for a
+  // window of an application that opens after applications asked for later than it, as one whose
+  // process was slow to start does, so the windows stack in the order the applications were asked
+  // for (ARIADNE_SHELL_SH17.md 4.2). Default no-op: a backend with no window z-order.
+  virtual void next_window_behind(const std::vector<std::string> & /*ids*/) {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;
