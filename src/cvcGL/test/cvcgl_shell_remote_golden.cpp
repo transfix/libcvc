@@ -14,6 +14,10 @@
 // window's place is seeded (<sub-prefix>.tree.ariadne_scene.geometry) as a user's last placement
 // would be.
 //
+// With SH17 on (docs/roadmap/ARIADNE_SHELL_SH17.md SH17g), as the shell's settings ship: where
+// this platform confines the processes the shell starts, the application runs in one of its own,
+// confined, and its scene window is compared with the same golden.
+//
 //   CVC_UPDATE_GOLDEN=1    write the golden instead of comparing (the reference one only under
 //                          llvmpipe: GALLIUM_DRIVER=llvmpipe, Mesa's opengl32 beside the test)
 //   CVC_GOLDEN_VARIANT=v   compare with (or write) shell_remote.v.png where one exists
@@ -31,6 +35,7 @@
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
@@ -212,9 +217,6 @@ int run(const fs::path &goldenDir, const fs::path &outDir) {
   tree(p + "includes.feed.tree.Feed.geometry").value("16,40,420,300");
   tree(p + "includes.orrery.tree.ariadne_scene.geometry").value("460,40,480,360");
   tree(p + "includes.orrery.tree.Orrery.geometry").value("16,440,420,200");
-  // ARIADNE_SHELL_SH17.md SH17e-6: each application in the shell's process, as SH15 checks it;
-  // SH17g runs this golden with each in a process of its own.
-  tree(p + "shell.settings.processes.own").value("0");
   const std::vector<std::string> warnings =
       rt.load((src / "cvc" / "ariadne" / "components" / "shell.ari").string());
   for (const std::string &w : warnings)
@@ -271,6 +273,12 @@ int run(const fs::path &goldenDir, const fs::path &outDir) {
         name + ": as its origin's principal", peek(app, orrery + "principal"));
   check(peek(app, orrery + "badge").find("pinned, signed by alice") != std::string::npos,
         name + ": its badge says pinned, signed", peek(app, orrery + "badge"));
+  // SH17g: where the platform confines the processes the shell starts, in one of its own.
+  if (cvc::ariadne::sandbox_processes_confined()) {
+    const auto proc = rt.app_runtime().runtime().sandbox_process(p + "includes.orrery");
+    check(proc && proc->confined(), name + ": it runs in a process of its own, confined",
+          proc ? proc->reason() : std::string("no process"));
+  }
 
   // Its scene realized and its dataset drawn: the mounted scene's work done, then frames for the
   // window to show it (cvcgl_ari_golden's wait).

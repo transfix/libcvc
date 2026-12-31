@@ -1,7 +1,31 @@
 # DSL Geometry & Volume Processing Roadmap
 
-**Status:** Active — planned, committed workstream (intended for implementation)  
+**Status:** Replaced (2026-12-26): volumes and meshes become values of the language, below  
 **Date:** 2026-05-27 (committed to the repo 2026-10-10)
+
+> **2026-12-26 — replaced.** This roadmap's strategy ("Opaque Data Objects + Intrinsics":
+> intrinsics over state paths, with no voxel or vertex access) gives way to volumes and meshes
+> as values, so that geometry algorithms and volume filters can be written in the language
+> itself. In phases:
+>
+> - **V0, kinds.** A volume or a mesh is a value: `type-of` gives `"volume"` or `"mesh"`, and it
+>   prints as `#<volume 64x64x64 float>` or `#<mesh 8 points 12 tris>`. `state-data-get` hands
+>   one out sharing the node's, named `cvc::volume` or `cvc::geometry`.
+> - **V1, volumes.** `volume.new`, `dims`, `type`, `box`, `spacing`, `min`, `max`, `copy`,
+>   `fill`, `sample`, `sub`, `to-list` and `from-list`, and `v[x, y, z]` read and written in
+>   place: a volume read from state shares its buffer and copies it on the first write, and the
+>   stored one changes only when the program stores it back (`state-data-set`, `data-put`).
+>   `(volume.copy v)` makes an independent one.
+> - **V2, meshes.** Index views: `m["points"][i]` is `(x y z)`, `m["colors"][i] <- (list r g b)`
+>   writes one, `m["tris"][j]` is `(a b c)`, and `mesh.add` appends.
+> - **V3, bulk natives** that take DSL functions: `volume.map`, neighborhoods and convolution, and
+>   whole-volume arithmetic, each split across scheduler steps so one call never stalls other
+>   processes.
+> - **V4, interop** with pycvc's volumes and geometries, WASM handles and `data-put`.
+>
+> Making, copying or detaching a volume or a mesh (V1 on) is checked against the program's
+> allocation limit and charged to its memory limit; one read from state and only shared is not.
+> The sections below are kept as the history of the earlier plan.
 
 > **2026-10-10 — retained.** This roadmap predates the Ariadne backend pivot and had
 > drifted to an untracked local file with no implementation; it is deliberately **kept**

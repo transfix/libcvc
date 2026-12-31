@@ -629,7 +629,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "append",  "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",  "del-attr",
       "send",    "apply",      "is-null",     "is-list", "type-of",    "print",     "not",
       "and",     "or",         "generator",   "next",    "generator?", "gen-done?", "range",
-      "collect", "json-parse", "json-encode", "parse",   "unparse",
+      "collect", "json-parse", "json-encode", "parse",   "unparse",    "eprint",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -1274,6 +1274,21 @@ TEST(BoolBuiltin, FalseIsNotNilAndBoolConvertsAsC) {
   EXPECT_THROW(run("(bool 1 2)"), std::exception);
   // JSON keeps them apart too: #f is false, nil null.
   EXPECT_EQ(std::get<std::string>(run("(json-encode (list #f nil #t))").v), "[false,null,true]");
+}
+
+// ─── incr-at and fetch-incr-at: ++x[i] and x[i]++ ──
+
+TEST(IncrAtBuiltin, AddsAtTheElementAndGivesTheNewOrOldNumber) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto text = [&](const std::string &program) {
+    return to_string(ev.evaluate_script(program));
+  };
+  EXPECT_EQ(text("(begin (set xs (list 1 2)) (list (incr-at xs 0 1) (fetch-incr-at xs 1 -1) xs))"),
+            "(2 2 (2 1))");
+  EXPECT_EQ(text("(begin (set d (dict \"w\" 1.5)) (list (incr-at d \"w\" 1) (get-attr d \"w\")))"),
+            "(2.5 2.5)");
+  EXPECT_THROW(ev.evaluate_script("(incr-at (list \"a\") 0 1)"), std::exception);
+  EXPECT_THROW(ev.evaluate_script("(incr-at (list 1) 1)"), std::exception);
 }
 
 // ─── parse: DSL text as code (SDK-9, the exec console's "evaluate this string") ──

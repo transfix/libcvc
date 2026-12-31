@@ -68,13 +68,14 @@ template <typename List> bool clamp_between(const List &nodes, std::size_t i, do
 }
 
 // A vertical bar at screen x over [top, bottom] (inclusive pixel rows): grabbable within kBarGrab
-// along its whole height, or on its 10x10 handle sitting on the bottom row.
-bool bar_hit(float bx, float top, float bottom, float x, float y) {
+// along its whole height, or on its 10x10 handle sitting on the bottom row; each the layout's grab
+// farther.
+bool bar_hit(const layout &l, float bx, float top, float bottom, float x, float y) {
   const float dx = std::fabs(x - bx);
-  if (dx <= kBarGrab && y >= top && y <= bottom + 1.f)
+  if (dx <= kBarGrab + l.grab_x && y >= top && y <= bottom + 1.f)
     return true;
   const float cy = bottom - kHandleHalf;
-  return dx <= kHandleHalf && std::fabs(y - cy) <= kHandleHalf;
+  return dx <= kHandleHalf + l.grab_x && std::fabs(y - cy) <= kHandleHalf + l.grab_y;
 }
 
 // The node of an n-long colour / alpha list that hit(i) accepts: the topmost (highest index),
@@ -251,11 +252,12 @@ double strip_t_of(const layout &l, float x) {
 
 handle hit_test(const model &m, const view &v, const layout &l, float x, float y) {
   handle h;
+  const float gx = kHandleHalf + l.grab_x, gy = kHandleHalf + l.grab_y;
   if (l.strip_h > 0.f && l.strip_w > 0.f && y >= l.strip_y && y <= l.strip_y + l.strip_h &&
-      x >= l.strip_x - kHandleHalf && x <= l.strip_x + l.strip_w + kHandleHalf) {
+      x >= l.strip_x - gx && x <= l.strip_x + l.strip_w + gx) {
     const float top = l.strip_y, bottom = l.strip_y + l.strip_h - 1.f;
     const float xl = strip_x_of(l, v.zoom_lo), xh = strip_x_of(l, v.zoom_hi);
-    const bool on_lo = bar_hit(xl, top, bottom, x, y), on_hi = bar_hit(xh, top, bottom, x, y);
+    const bool on_lo = bar_hit(l, xl, top, bottom, x, y), on_hi = bar_hit(l, xh, top, bottom, x, y);
     // The bars can sit a few px apart: take the nearer; on a tie, the one with room to move.
     const float dl = std::fabs(x - xl), dh = std::fabs(x - xh);
     if (on_lo && (!on_hi || dl < dh || (dl == dh && v.zoom_hi >= 1.0)))
@@ -264,8 +266,8 @@ handle hit_test(const model &m, const view &v, const layout &l, float x, float y
       h.kind = part::zoom_hi;
     return h;
   }
-  if (x < l.canvas_x - kHandleHalf || x > l.canvas_x + l.canvas_w + kHandleHalf ||
-      y < l.canvas_y - kHandleHalf || y > l.canvas_y + l.canvas_h + kHandleHalf)
+  if (x < l.canvas_x - gx || x > l.canvas_x + l.canvas_w + gx || y < l.canvas_y - gy ||
+      y > l.canvas_y + l.canvas_h + gy)
     return h;
   const float top = l.canvas_y, bottom = l.canvas_y + l.canvas_h - 1.f;
   // Nearest layer first (ColorTable2's depth order); within a layer the last drawn is on top, but
@@ -273,7 +275,7 @@ handle hit_test(const model &m, const view &v, const layout &l, float x, float y
   if (v.show_opacity) {
     const int i = pick_node(m.alpha.size(), [&](std::size_t k) {
       const float nx = x_of(l, v, m.alpha[k].at), ny = y_of(l, m.alpha[k].a);
-      return std::fabs(x - nx) <= kHandleHalf && std::fabs(y - ny) <= kHandleHalf;
+      return std::fabs(x - nx) <= gx && std::fabs(y - ny) <= gy;
     });
     if (i >= 0) {
       h.kind = part::alpha;
@@ -283,7 +285,7 @@ handle hit_test(const model &m, const view &v, const layout &l, float x, float y
   }
   if (v.show_isocontours)
     for (std::size_t i = m.isocontours.size(); i-- > 0;)
-      if (bar_hit(x_of(l, v, m.isocontours[i].at), top, bottom, x, y)) {
+      if (bar_hit(l, x_of(l, v, m.isocontours[i].at), top, bottom, x, y)) {
         h.kind = part::isocontour;
         h.index = static_cast<int>(i);
         h.id = m.isocontours[i].id;
@@ -291,7 +293,7 @@ handle hit_test(const model &m, const view &v, const layout &l, float x, float y
       }
   if (v.show_color) {
     const int i = pick_node(m.color.size(), [&](std::size_t k) {
-      return bar_hit(x_of(l, v, m.color[k].at), top, bottom, x, y);
+      return bar_hit(l, x_of(l, v, m.color[k].at), top, bottom, x, y);
     });
     if (i >= 0) {
       h.kind = part::color;

@@ -1,0 +1,81 @@
+# channel_tee.ari — a channel's tee: in a document (IO-1b, docs/roadmap/ARIADNE_STDIO.md 5.5.1), as
+# ari_channel_tee: each message the channel takes is copied to each channel its tee: names, one
+# hop, and (msg-stats ...) counts its copies. Each test is one action, on its own channels, which
+# never waits here: a sender parked on a full `wait` copy needs a second program to make room, and
+# state_exec_channel_flow_test and ariadne_runtime_test's AriadneChannelTee cases cover it.
+
+meta:
+  name: Channel tee
+  author: cvc
+  min_libcvc: 4.0.23
+
+channels:
+  - channel: out
+    tee: [out_log, /bus]
+  - channel: out_log
+  - channel: bus
+    global: true
+  - channel: hop
+    tee: [hop_log]
+  - channel: hop_log
+    tee: [hop_audit]
+  - channel: hop_audit
+  - channel: lossy
+    tee: [lossy_log]
+  - channel: lossy_log
+    capacity: 1
+    full: drop
+  - channel: jobs
+    capacity: 1
+    full: refuse
+    tee: [jobs_log]
+  - channel: jobs_log
+  - channel: done
+    tee: [done_log]
+  - channel: done_log
+  - channel: counted
+    tee: [counted_a, counted_b]
+  - channel: counted_a
+  - channel: counted_b
+
+functions: |
+  (defun why (r) (try (get-attr r "reason") (catch (KeyError e) "ok")))
+
+windows:
+  - window: Channels
+    children:
+      - text: Channel tee
+
+tests:
+  copies_land_in_each_target: |
+    (assert (= (why (msg-send "out" "hello")) "ok"))
+    (assert (= (get-attr (msg-recv "out") "payload") "hello"))
+    (assert (= (get-attr (msg-recv "out_log") "payload") "hello"))
+    (assert (= (get-attr (msg-recv "/bus") "payload") "hello"))
+  a_copy_is_one_hop: |
+    (msg-send "hop" "a")
+    (assert (= (msg-pending "hop_log") 1) "hop's copy")
+    (assert (= (msg-pending "hop_audit") 0) "a copy is not copied again")
+    (msg-send "hop_log" "b")
+    (assert (= (msg-pending "hop_audit") 1) "hop_log's own send is copied")
+  a_full_drop_copy_is_counted_and_the_send_is_ok: |
+    (assert (= (why (msg-send "lossy" "a")) "ok"))
+    (assert (= (why (msg-send "lossy" "b")) "ok") "a full drop copy doesn't stop the send")
+    (assert (= (msg-pending "lossy") 2) "the channel took both")
+    (set s (msg-stats "lossy_log"))
+    (assert (= (get-attr s "queued") 1) (str s))
+    (assert (= (get-attr s "dropped") 1) (str s))
+  a_refused_send_makes_no_copy: |
+    (msg-send "jobs" "a")
+    (set r (msg-send "jobs" "b"))
+    (assert (= (get-attr r "reason") "full") (str r))
+    (assert (= (msg-pending "jobs_log") 1) "only the message jobs took is copied")
+  closing_the_channel_leaves_its_copies_open: |
+    (msg-send "done" "last")
+    (assert (msg-close "done") "it was open")
+    (assert (not (get-attr (msg-stats "done_log") "closed")) "its copy is still open")
+    (assert (= (why (msg-send "done_log" "more")) "ok"))
+    (assert (= (msg-pending "done_log") 2))
+  msg_stats_counts_copies: |
+    (assert (= (get-attr (msg-stats "counted") "copies") 2))
+    (assert (= (get-attr (msg-stats "counted_a") "copies") 0))

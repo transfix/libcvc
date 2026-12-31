@@ -1,0 +1,26 @@
+# A relay: block that names a wss:// relay and its CA (transfix/libcvc#2093). A template:
+# tests/relay_pair.py --client-doc writes it with {url} the relay's wss:// URL and {dir} this
+# directory, and runs `ari test` on that with no --relay or --relay-ca, so the block's url: and ca:
+# are what join (ctest arisrv_relay_wss_block_ca, src/arisrv/CMakeLists.txt). The join is made at
+# the load, so relay.status is "joined" before init:; the relay (stock arisrv, which runs no
+# functions) then answers a call itself.
+meta: { name: a relay block's wss URL and CA, min_libcvc: 4.0.21 }
+relay: { url: '{url}', room: ctest, ca: '{dir}/tls/ca.pem' }
+init: |
+  (let ((s (state-get "relay.status")))
+    (print (str-concat "relay_wss_block: at init relay.status " s))
+    (assert (= s "joined") s))
+on_tick: |
+  (if (not (= (state-get "t.called") "1"))
+      (begin
+        (state-set "t.called" "1")
+        (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
+                      (catch (RuntimeError e) (list (get-attr e "code") (get-attr e "message"))))))
+          (assert (= (nth m 0) "unavailable") m)
+          (assert (string.contains (nth m 1) "arisrvx --python") m)
+          (print (str-concat "relay_wss_block: joined, relay.joins " (state-get "relay.joins")
+                             ", and the relay answered the call"))
+          (quit 0)))
+      #f)
+root:
+  - text: '(str (state-get "relay.status"))'

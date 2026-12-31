@@ -1284,6 +1284,15 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
 endif()
+# Applications in processes of their own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): the one asked for
+# first, whose process answers last, opens behind the others, its scene's window too, and leaves
+# them the keyboard. No window, no GL; ari-sandbox-test holds that process for it.
+if(TARGET ari-sandbox-test)
+  add_executable(cvcgl_imgui_own_process_order test/cvcgl_imgui_own_process_order.cpp)
+  target_link_libraries(cvcgl_imgui_own_process_order PRIVATE cvcGL)
+  add_dependencies(cvcgl_imgui_own_process_order ari-sandbox-test)
+  add_test(NAME cvcgl_imgui_own_process_order COMMAND cvcgl_imgui_own_process_order)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a
@@ -1372,8 +1381,9 @@ add_test(NAME cvcgl_imgui_spinner COMMAND cvcgl_imgui_spinner)
 add_executable(cvcgl_imgui_chart test/cvcgl_imgui_chart.cpp)
 target_link_libraries(cvcgl_imgui_chart PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
-# ImGuiBackend's heatmap, by its pixels (its draw data rasterized in the test): the ramp's colours,
-# a mark's corner, the hover tooltip and the picked cell's outline (a bare ImGui context, no GL).
+# The heatmap on ImGuiBackend's canvas (the core's, CV8b), by its pixels (its draw data rasterized
+# in the test): the ramp's colours, a mark's corner, the hover tooltip and the picked cell's
+# outline (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
@@ -1436,8 +1446,9 @@ add_executable(cvcgl_imgui_overlay_keys test/cvcgl_imgui_overlay_keys.cpp)
 target_link_libraries(cvcgl_imgui_overlay_keys PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_overlay_keys COMMAND cvcgl_imgui_overlay_keys)
 
-# The tf_editor transfer-function widget (ImGuiBackend::tf_editor) on a bare ImGui context, driven
-# by synthesized mouse input: drags, adds, deletes, the zoom strip, the context menu, commits.
+# The tf_editor transfer-function widget (the core's, drawn on ImGuiBackend::canvas, CV8c) on a bare
+# ImGui context, driven by synthesized mouse input: drags, adds, deletes, the zoom strip, the
+# context menu, commits.
 add_executable(cvcgl_tf_editor test/cvcgl_tf_editor.cpp)
 target_link_libraries(cvcgl_tf_editor PRIVATE cvcGL)
 add_test(NAME cvcgl_tf_editor COMMAND cvcgl_tf_editor)
@@ -1574,6 +1585,10 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_shell_remote_golden
            COMMAND cvcgl_shell_remote_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
                    ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
+  # Its application runs in ari-sandbox where the platform confines it (SH17g).
+  if(TARGET ari-sandbox)
+    add_dependencies(cvcgl_shell_remote_golden ari-sandbox)
+  endif()
 endif()
 
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the
@@ -1648,6 +1663,13 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_main_view test/cvcgl_ariadne_main_view.cpp)
   target_link_libraries(cvcgl_ariadne_main_view PRIVATE cvcGL)
   add_test(NAME cvcgl_ariadne_main_view COMMAND cvcgl_ariadne_main_view)
+  # A gamepad as state (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): SDL's virtual gamepad through
+  # SdlGamepad and AriRuntime::set_gamepad to ariadne.input.pad. Exits 77 (skipped) without SDL,
+  # or with a gamepad plugged in.
+  add_executable(cvcgl_ariadne_gamepad test/cvcgl_ariadne_gamepad.cpp)
+  target_link_libraries(cvcgl_ariadne_gamepad PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_gamepad COMMAND cvcgl_ariadne_gamepad)
+  set_tests_properties(cvcgl_ariadne_gamepad PROPERTIES SKIP_RETURN_CODE 77)
   # Not a test: what a frame of a document costs offscreen, CPU and GPU, run by hand
   # (cvcgl_ari_frame_bench doc.ari ...).
   add_executable(cvcgl_ari_frame_bench test/cvcgl_ari_frame_bench.cpp)
@@ -2277,6 +2299,7 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps
                         cvcgl_ariadne_main_window cvcgl_ariadne_main_view
+                        cvcgl_ariadne_gamepad
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record

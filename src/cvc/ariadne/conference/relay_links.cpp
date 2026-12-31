@@ -123,11 +123,12 @@ struct link_table {
     } else if (s.joined()) {
       // A call's link is in its room once the relay has written it there (it joins the member as it
       // admits it, after its device proof): till then it may still be refused.
-      cvc::state *joined =
-          e.call ? app.root().findDescendant(room_participant_path(s.room(), s.pid()) +
-                                             cvc::state::SEPARATOR + "presence" +
-                                             cvc::state::SEPARATOR + "joined")
-                 : nullptr;
+      // Pinned: the link's own thread may be applying the relay's deletes.
+      const cvc::state::state_ptr joined =
+          e.call ? app.root().findDescendantShared(room_participant_path(s.room(), s.pid()) +
+                                                   cvc::state::SEPARATOR + "presence" +
+                                                   cvc::state::SEPARATOR + "joined")
+                 : cvc::state::state_ptr();
       state = !e.call || (joined && joined->value() == "1") ? "joined" : "connecting";
     } else if (s.status() != "dialing") {
       error = s.status(); // waiting for a credential, or lost and dialing again

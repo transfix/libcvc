@@ -16,6 +16,7 @@
 
 #include "temp_path.h"
 
+#include <array>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -129,6 +130,59 @@ const char *const kShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
 root:
   - mounts: apps
     processes: { bind: settings.processes }
+)";
+
+// ARIADNE_CANVAS.md 5.2 a main window 200 x 200, the pointer in the same units, and the shapes of
+// the canvas draw_main_window was last given.
+struct MainPlanBackend : PlanBackend {
+  std::vector<std::string> main_names;
+  std::size_t main_canvases = 0;
+  ca::Capabilities capabilities() const override {
+    ca::Capabilities c = PlanBackend::capabilities();
+    c.color = true; // a canvas is drawn where there is colour
+    return c;
+  }
+  std::array<float, 4> main_window_area() const override { return {200.0f, 200.0f, 1.0f, 1.0f}; }
+  void draw_main_window(const ca::MainWindowDraw &mw) override {
+    if (!mw.canvas)
+      return;
+    ++main_canvases;
+    main_names.clear();
+    if (mw.canvas->geo)
+      for (int i : mw.canvas->geo->order)
+        main_names.push_back(mw.canvas->geo->shapes[i].name);
+  }
+};
+
+// A shell with a front: key whose apps: slot runs the desk in a process of its own.
+const char *const kFrontShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+front: front
+main_window: { show: color }
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+// The desk: its list written by its program in its process, shown by its main_window: while it is
+// in front, view [0, 0, 100, 100] in 200 x 200 px. A click writes what the event named.
+const char *const kDesk = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+init: |
+  (begin
+    (state-set "desk.shapes.a.kind" "rect") (state-set "desk.shapes.a.x" "10")
+    (state-set "desk.shapes.a.y" "10") (state-set "desk.shapes.a.w" "20")
+    (state-set "desk.shapes.a.h" "20")
+    (state-set "ran" 1))
+main_window:
+  show: canvas
+  canvas:
+    bind: desk
+    view: [0, 0, 100, 100]
+    fit: fill
+    pick: desk.selected
+    on_click: |
+      (state-set "clicked" (str-concat (get-attr event "shape") ":" (str (get-attr event "cx"))))
+root:
+  - text: desk
 )";
 
 // Its list: a room's floor `a` and a group `g` holding `b`, which its tick slides by the group's
@@ -335,4 +389,117 @@ TEST_F(SandboxCanvas, TheGateAndTheCapsHoldAndItRunsOn) {
   EXPECT_TRUE(has(s.be.names, "a"));
   EXPECT_TRUE(has(s.be.names, "p"));
   EXPECT_EQ(s.status(), "open");
+}
+
+// A shell with a front: key (kFrontShell) whose desk runs in a process of its own.
+struct FrontDesk {
+  cvc::app app;
+  MainPlanBackend be;
+  ca::AppRuntime art{app, "ui.shell"};
+  const std::string sub = "ui.shell.includes.desk";
+  FrontDesk() {
+    art.set_backend(be);
+    ca::SandboxOptions o;
+    o.binary = test_binary();
+    art.runtime().set_sandbox_options(o);
+    cvc::state &t = cvc::state::instance(app);
+    t("ui.shell.settings.processes.own").value("1");
+    t("ariadne.limits.action_max_time").value(30.0);
+  }
+  template <class Pred> bool pump_until(Pred pred) {
+    const auto end = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < end) {
+      art.runtime().render();
+      art.drain();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+  }
+  // The shell and `doc` as its desk: "" once the desk is open with its init run, else its slot's
+  // status and error.
+  std::string open(const fs::path &dir, const std::string &doc) {
+    art.load(write_doc(dir, "shell.ari", kFrontShell).string());
+    cvc::state::instance(app)("ui.shell.apps.desk.uri")
+        .value(write_doc(dir, "apps/desk.ari", doc).generic_string());
+    if (pump_until([&] {
+          return val(app, "ui.shell.apps.desk.status") == "open" && val(app, sub + ".ran") == "1";
+        }))
+      return std::string();
+    return val(app, "ui.shell.apps.desk.status") + ": " + val(app, "ui.shell.apps.desk.error");
+  }
+};
+
+// ARIADNE_CANVAS.md 5.2 the same with a main canvas: the application in a process of its own goes
+// in front (the shell's front: names it), its canvas is drawn from the shell's copy of its list,
+// and a click over no window is hit tested here and runs its on_click: there.
+TEST_F(SandboxCanvas, ItsMainCanvasInFrontIsDrawnHereAndItsClickRunsThere) {
+  FrontDesk f;
+  cvc::app &app = f.app;
+  MainPlanBackend &be = f.be;
+  ca::AppRuntime &art = f.art;
+  const std::string &sub = f.sub;
+  const auto pump_until = [&](auto pred) { return f.pump_until(pred); };
+  ASSERT_EQ(f.open(dir, kDesk), "");
+  ASSERT_TRUE(art.runtime().sandbox_process(sub));
+
+  cvc::state::instance(app)("ui.shell.front").value("desk"); // the shell puts it in front
+  ASSERT_TRUE(pump_until([&] { return be.main_names.size() == 1 && be.main_names[0] == "a"; }))
+      << be.main_canvases << " main canvases drawn";
+  EXPECT_EQ(val(app, "ui.shell.front"), "desk") << "a canvas can be in front without gl.scene";
+  EXPECT_EQ(val(app, "ui.shell.ariadne.main_window.shows"), "front");
+
+  ca::InputEvent e;
+  e.x = e.y = 40.0f; // (20, 20) in its units: inside a
+  e.button = 1;
+  e.clicks = 1;
+  for (const ca::InputEvent::Kind k :
+       {ca::InputEvent::Kind::MouseMove, ca::InputEvent::Kind::MouseButtonDown,
+        ca::InputEvent::Kind::MouseButtonUp}) {
+    e.kind = k;
+    art.runtime().post_input(e);
+  }
+  ASSERT_TRUE(pump_until([&] { return !val(app, sub + ".clicked").empty(); }))
+      << "its on_click ran";
+  EXPECT_EQ(val(app, sub + ".clicked").substr(0, 2), "a:");
+  EXPECT_DOUBLE_EQ(std::stod(val(app, sub + ".clicked").substr(2)), 20.0);
+  EXPECT_EQ(val(app, sub + ".desk.selected"), "a") << "pick: is the shell's write";
+  const ca::SandboxReplica *r = art.runtime().sandbox_replica(sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+}
+
+// Its pictures' load state is its own, as in process: the shell fetches them and writes the state
+// under its scope, where its process reads it.
+TEST_F(SandboxCanvas, ItsMainCanvasPicturesLoadStateReachesItsProcess) {
+  std::string doc = kDesk;
+  const std::size_t at = doc.find("(state-set \"ran\" 1)");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(at,
+             "(state-set \"desk.shapes.p.kind\" \"image\") (state-set \"desk.shapes.p.w\" \"9\")\n"
+             "    (state-set \"desk.shapes.p.h\" \"9\")\n"
+             "    (state-set \"desk.shapes.p.src\" \"file://no_such.png\")\n    ");
+  FrontDesk f;
+  ASSERT_EQ(f.open(dir, doc), "");
+  ASSERT_TRUE(f.art.runtime().sandbox_process(f.sub));
+  cvc::state::instance(f.app)("ui.shell.front").value("desk");
+  const std::string own = f.sub + ".ariadne.main_window.";
+  EXPECT_TRUE(f.pump_until([&] { return val(f.app, own + "status") == "failed"; }))
+      << "its status: " << val(f.app, own + "status");
+  EXPECT_FALSE(val(f.app, own + "error").empty()) << "why it failed";
+  EXPECT_NE(val(f.app, "ui.shell.ariadne.main_window.status"), "failed") << "not the shell's";
+
+  bool ended = false;
+  std::string how = "unset";
+  ASSERT_TRUE(f.art.runtime().run_program_in_mount(
+      "desk", "(state-set \"seen\" (state-get \"ariadne.main_window.status\"))",
+      [&](const std::string &h) {
+        ended = true;
+        how = h;
+      }));
+  ASSERT_TRUE(f.pump_until([&] { return ended; }));
+  EXPECT_EQ(how, "");
+  EXPECT_TRUE(f.pump_until([&] { return val(f.app, f.sub + ".seen") == "failed"; }))
+      << "its process read: " << val(f.app, f.sub + ".seen");
 }
