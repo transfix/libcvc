@@ -19,6 +19,9 @@
 #include <cvc/net/net_policy.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h> // state_exec.policy (--exec-policy)
+#ifdef CVC_ENABLE_WS
+#include <cvc/state/state_transport_ws.h> // dials_wss: --relay's help names wss:// where it holds
+#endif
 
 namespace cvc {
 namespace ariadne {
@@ -427,6 +430,22 @@ HostOptions parse_host_args(int argc, const char *const *argv,
 }
 
 std::string host_flags_help() {
+#ifdef CVC_ENABLE_WS
+  const bool wss = cvc::state_transport_ws::dials_wss();
+#else
+  const bool wss = false;
+#endif
+  const char *relay =
+      wss ? "  --relay URL            join the relay at URL (grpc://, grpcs://, ws:// or wss://),\n"
+            "                         as a relay: block does; the room token is\n"
+            "                         CVC_ARIADNE_ROOM_TOKEN\n"
+          : "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"
+            "                         relay: block does; the room token is "
+            "CVC_ARIADNE_ROOM_TOKEN\n";
+  const char *relay_ca =
+      wss ? "  --relay-ca FILE        a grpcs:// or wss:// relay's CA certificate (default:\n"
+            "                         gRPC's roots for grpcs://, the system's for wss://)\n"
+          : "  --relay-ca FILE        a grpcs:// relay's CA certificate (default: gRPC's roots)\n";
   return "  --prefix P             the document's state root\n"
          "  --component-path DIR   a cvc:// component search dir (repeatable)\n"
          "  --backend NAME         the terminal backend: ftxui or tvision\n"
@@ -495,11 +514,10 @@ std::string host_flags_help() {
          "                         open-url shows the URL instead\n" +
          proc_flags_help() +
          "  --python-path DIR      a scripting host (arix, ariglx): put DIR on the embedded\n"
-         "                         Python's sys.path (repeatable)\n"
-         "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"
-         "                         relay: block does; the room token is CVC_ARIADNE_ROOM_TOKEN\n"
-         "  --relay-room NAME      the relay's room (default: the block's, else standup)\n"
-         "  --relay-ca FILE        a grpcs:// relay's CA certificate (default: gRPC's roots)\n"
+         "                         Python's sys.path (repeatable)\n" +
+         std::string(relay) +
+         "  --relay-room NAME      the relay's room (default: the block's, else standup)\n" +
+         relay_ca +
          "  --relay-credential N   present the host's credential N (an OIDC sign-in's) to the\n"
          "                         relay instead of CVC_ARIADNE_ROOM_TOKEN\n";
 }
