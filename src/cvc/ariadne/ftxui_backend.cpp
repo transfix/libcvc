@@ -1333,6 +1333,7 @@ struct FtxuiBackend::Impl {
   std::chrono::steady_clock::time_point paste_until, hint_until;
   std::string hint;
   std::string last_item;                // the leaf emitted last (item_* queries, set_tooltip)
+  std::vector<std::string> trailers;    // begin_trailer's last items, innermost last (CV8c)
   int last_picture_cols = 0;            // that leaf's width in columns, when it is a picture
   // §5.22 the tray this walk: drawn at all (not when even its overflow icon has no room beside the
   // menus), the next icon's index (its id), and whether a hosted tray menu's items are being
@@ -4902,6 +4903,18 @@ void FtxuiBackend::item_badge(const char *text) {
   *last = fx::vbox({*last, label}); // the picture keeps its reflected box: still the item
 }
 
+// CV8c: what a fixed widget draws after its main item leaves that item the last one (tf_editor's
+// axis and table after its canvas), so a tooltip, a click or a hover asked of it after the widget
+// is its main item's.
+void FtxuiBackend::begin_trailer() { m_->trailers.push_back(m_->last_item); }
+void FtxuiBackend::end_trailer() {
+  Impl &m = *m_;
+  if (m.trailers.empty())
+    return;
+  m.last_item = m.trailers.back();
+  m.trailers.pop_back();
+}
+
 void FtxuiBackend::set_tooltip(const char *text) {
   Impl &m = *m_;
   if (text && item_shows_tooltip()) {
@@ -4910,11 +4923,13 @@ void FtxuiBackend::set_tooltip(const char *text) {
   }
 }
 
-// §10.2 a terminal shows the focused item's tooltip, and the hovered one's.
+// §10.2 a terminal shows the focused item's tooltip, and the hovered one's. An open context menu's
+// rows are no items: a tip of theirs, with options or not, has none to attach to.
 bool FtxuiBackend::item_shows_tooltip() {
   const Impl &m = *m_;
-  return !m.last_item.empty() && (m.last_item == m.focused || m.last_item == m.hovered ||
-                                  m.hover_groups.count(m.last_item));
+  return !m.ctx_collect && !m.last_item.empty() &&
+         (m.last_item == m.focused || m.last_item == m.hovered ||
+          m.hover_groups.count(m.last_item));
 }
 
 void FtxuiBackend::set_tooltip_styled(const char *text, const TooltipOptions &o) {
@@ -6152,6 +6167,27 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
       }
     focused = m.has_focus(id);
   }
+  // CV8c: a fixed widget's Delete or Backspace with the pointer over its cells (tf_editor removes
+  // the node it selected), unless a text field has the keyboard, or the focus is not in its window:
+  // a key typed for the application in front is that application's. Its leaf may be wider than its
+  // cells (its container's width): a key there is not the canvas's, as a press there is not.
+  const auto over_cells = [&] {
+    const fx::Box &shown = m.boxes["cvp|" + id], &origin = m.boxes["cvo|" + id];
+    const int cx = m.ptr_x - origin.x_min, cy = m.ptr_y - origin.y_min;
+    return cx >= 0 && cy >= 0 && cx < cols && cy < rows && inside(shown, m.ptr_x, m.ptr_y);
+  };
+  if (spec.hover_keys && key.empty() && m.ev_live && m.ev.kind == TermEvent::Kind::Key &&
+      m.hovered == id && !m.is_disabled() && (m.ev.key == "Delete" || m.ev.key == "Backspace") &&
+      m.focus_win == (m.wins.empty() ? std::string() : m.wins.back()) && over_cells()) {
+    bool field = false;
+    for (const Impl::Item &it : m.shown.items)
+      field = field || (it.id == m.focused && it.ctx == Impl::Menu::Field);
+    if (!field) {
+      key = m.ev.key;
+      m.ev_live = false;
+      m.consumed = true;
+    }
+  }
 
   // A fixed widget's prims (CV8a), for this box and the pointer over its cells now (as the event
   // below reports it, but for a text cell's snap): drawn from a copy of the spec that holds them.
@@ -6227,6 +6263,11 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
       cv.gesture = in_cells;
       ev.clicked = cv.gesture;
       ev.drag_started = cv.gesture;
+      // CV8c: the second press on the same cell within half a second is a double-click.
+      if (cv.gesture) {
+        const std::string cell = id + "@" + std::to_string(cx) + "," + std::to_string(cy);
+        ev.clicks = m.double_press(cell) ? 2 : 1;
+      }
     }
     if ((m.active == id || m.press_id == id || m.release_id == id) && cv.gesture) {
       ev.button = 1;
@@ -6234,6 +6275,7 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
       ev.dy = static_cast<float>(m.ptr_y - m.press_y) * rpx;
       ev.dragging = m.moved && m.active == id;
       ev.drag_ended = m.release_id == id;
+      ev.held = cv.gesture && m.active == id;
     }
   }
 
@@ -7559,6 +7601,8 @@ int FtxuiBackend::grid_fit_rows() const { return -1; }
 void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
+void FtxuiBackend::begin_trailer() {}
+void FtxuiBackend::end_trailer() {}
 void FtxuiBackend::set_tooltip_styled(const char *, const TooltipOptions &) {}
 bool FtxuiBackend::item_shows_tooltip() { return false; }
 bool FtxuiBackend::tooltip_styled() const { return false; }

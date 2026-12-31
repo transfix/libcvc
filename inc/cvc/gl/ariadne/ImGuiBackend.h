@@ -296,11 +296,23 @@ public:
                                         const cvc::ariadne::TextViewOptions &opts) override;
   cvc::ariadne::ColorEdit color(const char *label, const float rgb[3]) override; // §G7 RGB picker
   cvc::ariadne::ColorEdit color_hex(const char *label, const float rgb[3]) override; // #rrggbb
-  // §10 transfer-function editor: the ColorTable2 port drawn with the ImGui draw list (zoom strip,
-  // colour ramp, opacity curve, isocontour bars, histogram / contour spectrum / contour tree
-  // layers, context menu, colour picker, isocontour info). src/cvcGL/ariadne/tf_editor_imgui.cpp.
-  cvc::ariadne::TfEdit tf_editor(const char *label, const char *key,
-                                 const cvc::ariadne::TfEditorInput &in) override;
+  // CV8c: what the core's own tf_editor (drawn on canvas()) asks of ImGui: a picker in a popup of
+  // its own (ColorPicker4, `ref` beside the colour picked), its file dialog's popup, its tooltips
+  // with a colour swatch, its axis and table drawn after the canvas with the canvas kept the last
+  // item, and ImGui's clock and hover delays.
+  bool begin_popup(const char *id, bool open) override;
+  void end_popup() override;
+  void close_popup() override;
+  void same_line() override;
+  cvc::ariadne::ColorEdit color_picker(const char *label, const float rgb[3],
+                                       const float ref[3]) override;
+  bool begin_tooltip(bool always) override;
+  void end_tooltip() override;
+  void swatch(const float rgb[3]) override;
+  void begin_trailer() override;
+  void end_trailer() override;
+  double ui_seconds() const override;
+  float hover_delay(bool brief) const override;
 
   // Novel-primitive custom widgets (§16.1b): a host registers a raw-ImGui draw fn for
   // a custom_type; custom_widget() dispatches to it. The draw fn gets the bound value
@@ -429,11 +441,9 @@ private:
   struct SaveDialog;
   std::shared_ptr<SaveDialog> m_saveDialog;
 
-  // Per-instance tf_editor state (the drag gesture, the working model while a delayed-update drag
-  // is in flight, popups), keyed by the editor's `key`. Defined in tf_editor_imgui.cpp; shared_ptr
-  // so this header needs only the declaration.
-  struct TfEditorSession;
-  std::unordered_map<std::string, std::shared_ptr<TfEditorSession>> m_tfSessions;
+  // begin_trailer's: the last item before each open trailer, restored by end_trailer (CV8c).
+  struct Trailers;
+  std::shared_ptr<Trailers> m_trailers;
 
   // ImGui style vars pushed per open window (WindowBorderSize, §3.0.3b), popped
   // in end_window. A stack so window nesting is correct.

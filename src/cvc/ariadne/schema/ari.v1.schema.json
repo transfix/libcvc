@@ -1917,7 +1917,7 @@
             "pick": {"$ref": "#/$defs/string", "description": "As a canvas:'s pick:."},
             "pointer": {"$ref": "#/$defs/string", "description": "As a canvas:'s pointer:."},
             "on": {"$ref": "#/$defs/program", "description": "Run after a pick's writes."},
-            "tooltip": {"$ref": "#/$defs/scalar"},
+            "tooltip": {"$ref": "#/$defs/tooltip"},
             "on_click": {"$ref": "#/$defs/program"},
             "on_hover": {"$ref": "#/$defs/program"},
             "on_hover_end": {"$ref": "#/$defs/program"},

@@ -358,6 +358,10 @@ struct CanvasSprites {
 struct CanvasPrim {
   int shape = -1; // index into the geometry's shapes
   std::variant<CanvasFill, CanvasStroke, CanvasText, CanvasImage, CanvasSprites> what;
+  // CV8c: cut at the canvas's box even where the canvas may draw past it (CanvasSpec::bleed): a
+  // fixed widget's curves, whose width and antialiasing would reach past the edge their line is
+  // cut at, beside handles that overhang it.
+  bool clip_to_box = false;
 };
 
 // The picture's quad and texture coordinates once the picture's size (img_w x img_h px) is known:

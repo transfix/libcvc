@@ -7369,7 +7369,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         [this](const std::string &bind) { return resolve(bind); },
                         [this](const std::string &event) { enqueue(event); },
                         [this](const std::string &msg) { warn_once(msg); },
-                        tf_caches};
+                        tf_caches,
+                        chart_frame};
+    ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
     emit_tf_editor(ctx, w);
     break;
   }
@@ -8920,6 +8922,8 @@ void Runtime::Impl::render() {
       sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
+    if (!tf_caches.empty())
+      sweep_tf_editor_caches(tf_caches, chart_frame);
   }
 }
 
@@ -14771,6 +14775,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
       canvas_caches,
       chart_frame};
   ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
