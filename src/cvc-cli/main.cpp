@@ -5183,10 +5183,12 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
                            : std::string("recovers"))
                 << "; forecast: joints " << r.forecast_rmse << " rad ("
                 << r.forecast_rmse_to_failure << " over the " << r.compared
-                << " steps to MuJoCo's failure; replay " << r.replay_rmse << "), base "
-                << 1e3 * r.height_error << " mm; failure in the horizon " << r.truth_failure
-                << " / forecast " << r.forecast_failure << "; energy " << r.truth.energy << " / "
-                << r.forecast.energy << " J\n";
+                << (r.truth_failure < 0 ? " steps of the whole horizon"
+                                        : " steps to MuJoCo's failure")
+                << "; replay " << r.replay_rmse << "), base " << 1e3 * r.height_error
+                << " mm; failure in the horizon " << r.truth_failure << " / forecast "
+                << r.forecast_failure << "; energy " << r.truth.energy << " / " << r.forecast.energy
+                << " J\n";
     }
     return 0;
   }

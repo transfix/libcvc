@@ -252,8 +252,9 @@ int attach_contact(composite &s, int block, int port, double stiffness, double d
 
 // A soft contact as MuJoCo's behaves (MuJoCo's documentation, "Solver parameters"): one coordinate
 // s, the compression, with the force f(s) = k r d(r)^2 / (1 - d(r)) for r = s - offset > 0 (0
-// below), d MuJoCo's impedance of r (solimp: dmin, dmax, width, midpoint, power; held to [1e-4,
-// 0.9999] as MuJoCo holds it) and H = the integral of f.
+// below), d MuJoCo's impedance of r (solimp: dmin, dmax, width, midpoint, power; MuJoCo clips dmin
+// and dmax to [1e-4, 0.9999] before drawing the curve, and so does this law) and H = the integral
+// of f.
 //
 // Why that law: a MuJoCo constraint row asks for the acceleration a_ref = -B v - K d r and is
 // regularized by R = (1 - d) / d A, with A the contact's inverse apparent mass (MuJoCo takes it
@@ -298,11 +299,14 @@ public:
 
 private:
   soft_contact_spec s_;
+  double lo_ = 0.0, hi_ = 0.0; // dmin and dmax, clipped
 };
 
 // A contact on flat ground through ports x, y and z (first_port, + 1, + 2: world axes, a floating
 // base's foot or body point): a soft contact on z with its damper there, and friction on x and y in
-// the cone |f_t| <= mu f_n (composite::connect_friction), all gated by the contact. Returns the
+// the cone |f_t| <= mu f_n (composite::connect_friction), all gated by the contact. The damper is
+// unilateral (composite::connect_damper): leaving the floor, it never pulls harder than the
+// contact pushes, so the normal force stays >= 0 as MuJoCo's does. Returns the
 // contact block; its state (the compression: the ground's height less the port's) is the caller's
 // to set at the start. A point that does not touch carries no force.
 struct foot_contact_options {
@@ -318,9 +322,9 @@ int attach_foot(composite &s, int block, int first_port, const foot_contact_opti
 // (timeconst, dampratio), solimp, margin (the two geoms' summed), the scene's impratio and the
 // pair's sliding friction, and A, the contact's inverse apparent mass (the sum of the two bodies'
 // invweight0; the floor's is 0). k = K / A and damping = B / A, with K = 1 / (dmax^2 timeconst^2
-// dampratio^2) and B = 2 / (dmax timeconst) (dmax held to 0.9999), offset = -margin (the force
-// starts within the margin), friction = impratio x damping, mu = friction. timeconst is the
-// caller's to hold above twice MuJoCo's step (MuJoCo's refsafe).
+// dampratio^2) and B = 2 / (dmax timeconst) (dmax clipped as MuJoCo clips it), offset = -margin
+// (the force starts within the margin), friction = impratio x damping, mu = friction. timeconst
+// is the caller's to hold above twice MuJoCo's step (MuJoCo's refsafe).
 struct mujoco_contact_params {
   double timeconst = 0.02, dampratio = 1.0;
   double dmin = 0.9, dmax = 0.95, width = 0.001, midpoint = 0.5, power = 2.0;

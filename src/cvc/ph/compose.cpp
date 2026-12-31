@@ -20,6 +20,8 @@
 #include <cvc/ph/rng.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <map>
 #include <ostream>
 #include <sstream>
@@ -943,7 +945,7 @@ void composite::connect_skew(const std::vector<int> &blk, int port, const vecd &
     }
 }
 
-void composite::connect_damper(int i, int a, double c, int gate) {
+void composite::connect_damper(int i, int a, double c, int gate, bool unilateral) {
   if (i < 0 || i >= blocks())
     bad("connect_damper: block index out of range");
   if (a < 0 || a >= laws_[i]->port_dim())
@@ -952,7 +954,9 @@ void composite::connect_damper(int i, int a, double c, int gate) {
     bad("connect_damper needs a finite c >= 0");
   if (gate >= blocks() || (gate >= 0 && laws_[gate]->state_dim() < 1))
     bad("connect_damper: the gate names no block with a state");
-  dampers_.push_back(port_damper{yoff_[i] + a, c, gate < 0 ? -1 : gate});
+  if (unilateral && gate < 0)
+    bad("connect_damper: a unilateral damper needs the contact that gates it");
+  dampers_.push_back(port_damper{yoff_[i] + a, c, gate < 0 ? -1 : gate, unilateral});
 }
 
 void composite::connect_friction(int i, int a, int b, double c, double mu, int gate) {
@@ -963,7 +967,7 @@ void composite::connect_friction(int i, int a, int b, double c, double mu, int g
   if (!(c >= 0) || !std::isfinite(c))
     bad("connect_friction needs a finite c >= 0");
   if (!(mu > 0))
-    bad("connect_friction needs mu > 0");
+    bad("connect_friction needs mu > 0 (+inf: no cone)");
   if (gate < 0 || gate >= blocks() || laws_[gate]->state_dim() < 1)
     bad("connect_friction: the gate names no block with a state");
   frictions_.push_back(port_friction{yoff_[i] + a, yoff_[i] + b, c, mu, gate});
@@ -1031,15 +1035,19 @@ void coupling_inputs(const composite &s, const double *x, vecd &e, vecd &y, vecd
   double loss = 0;
   for (const port_damper &d : s.dampers()) {
     const double c = damper_c(s, d, x);
-    uh[d.port] -= c * y[d.port];
-    loss += c * y[d.port] * y[d.port];
+    double force = -c * y[d.port];
+    if (d.unilateral) // its pull held to the gate's normal force
+      force = std::max(force, -std::max(e[s.state_offset(d.gate)], 0.0));
+    uh[d.port] += force;
+    loss -= force * y[d.port];
   }
   for (const port_friction &f : s.frictions()) {
     const double ce = f.c * s.law(f.gate).gate(x + s.state_offset(f.gate));
     if (!(ce > 0))
       continue;
     const double vx = y[f.px], vy = y[f.py], speed = std::hypot(vx, vy);
-    const double limit = f.mu * std::max(e[s.state_offset(f.gate)], 0.0);
+    const double fn = e[s.state_offset(f.gate)];
+    const double limit = fn > 0 ? f.mu * fn : 0.0; // (mu may be +inf)
     const double k = ce * speed > limit ? (speed > 0 ? limit / speed : 0.0) : ce;
     uh[f.px] -= k * vx;
     uh[f.py] -= k * vy;
@@ -1159,25 +1167,103 @@ void subflow(const composite &s, const double *x, const double *u, double *f) {
 // explicit-Euler prediction with a central-difference Jacobian of f. A subflow linear in the
 // state (momentum ports at frozen q, linear components) has an exact difference Jacobian up to
 // rounding, so one update solves it and a second confirms it.
-void coupling_cayley(const composite &s, double tau, double *x, const double *u) {
+// The implicit midpoint of a coupling half-step, g(z) = z - x - t f((x + z) / 2) = 0 on n
+// unknowns. eval(t, z, g, A) gives g at z and, when A is non-null, the Newton matrix
+// I - t/2 df/dz at the midpoint.
+using cayley_eval = std::function<void(double t, const vecd &z, vecd &g, vecd *A)>;
+
+// NaN counts as infinite, so a residual that is not a number never passes for converged.
+double max_abs(const vecd &v) {
+  double m = 0;
+  for (double a : v) {
+    const double f = std::fabs(a);
+    if (!(f <= m))
+      m = std::isnan(f) ? std::numeric_limits<double>::infinity() : f;
+  }
+  return m;
+}
+
+// Newton from z with a backtracking line search on max |g|: a stiff friction's cone (a stick
+// region of millimetres a second) makes the full step overshoot across its kink. It iterates to
+// 1e-15 of scale and reports convergence at 1e-10 of it; a step that no halving makes descend
+// ends the iteration there.
+bool cayley_newton(int n, const cayley_eval &eval, double t, double scale, vecd &z) {
+  if (!std::isfinite(scale))
+    return false; // the state is not a number
+  vecd g(n), A(size_t(n) * n), d(n), trial(n), gt(n);
+  const double done = 1e-15 * scale, ok = 1e-10 * scale;
+  for (int it = 0; it < 50; ++it) {
+    eval(t, z, g, &A);
+    const double gmax = max_abs(g);
+    if (gmax <= done)
+      return true;
+    d = g;
+    try {
+      solve_in_place(n, A.data(), d.data());
+    } catch (const std::runtime_error &) {
+      return gmax <= ok; // a singular Newton matrix: no step from here (continuation may find one)
+    }
+    double alpha = 1.0, tmax = gmax;
+    for (int k = 0; k < 30; ++k, alpha *= 0.5) {
+      for (int i = 0; i < n; ++i)
+        trial[i] = z[i] - alpha * d[i];
+      eval(t, trial, gt, nullptr);
+      tmax = max_abs(gt);
+      if (tmax < gmax)
+        break;
+    }
+    if (!(tmax < gmax))
+      return gmax <= ok;
+    z.swap(trial);
+    if (alpha * max_abs(d) <= done)
+      return tmax <= ok;
+  }
+  eval(t, z, g, nullptr);
+  return max_abs(g) <= ok;
+}
+
+// Newton from z (the explicit Euler prediction) and, when that stalls, continuation in the
+// stage's length: the same equation for t = tau / 2^k, from k = K down to 0, each start
+// extrapolated from the last root (z(2t) - x = 2 (z(t) - x)). That finds the stage's own root
+// where Newton from Euler cannot (many stiff frictions on their cones at once). False when no
+// continuation reached it either; z then holds the first attempt's end.
+bool cayley_solve(int n, const cayley_eval &eval, double tau, double scale, const vecd &x0,
+                  vecd &z) {
+  if (cayley_newton(n, eval, tau, scale, z))
+    return true;
+  for (int K : {4, 8, 12}) {
+    vecd w = x0;
+    bool good = true;
+    for (int k = K; k >= 0 && good; --k) {
+      if (k < K)
+        for (int i = 0; i < n; ++i)
+          w[i] = x0[i] + 2 * (w[i] - x0[i]);
+      good = cayley_newton(n, eval, tau / double(1 << k), scale, w);
+    }
+    if (good) {
+      z = w;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool coupling_cayley(const composite &s, double tau, double *x, const double *u) {
   const int N = s.state_dim();
-  vecd f(N), x1(N), mid(N), fp(N), fm(N), A(size_t(N) * N), g(N);
+  const vecd x0(x, x + N);
+  vecd f(N), mid(N), fp(N), fm(N), z(N);
   subflow(s, x, u, f.data());
   for (int i = 0; i < N; ++i)
-    x1[i] = x[i] + tau * f[i];
-  for (int it = 0; it < 50; ++it) {
+    z[i] = x[i] + tau * f[i];
+  // g = z - x - t f(mid), and dg/dz = I - t/2 df/dx(mid) by central differences.
+  const cayley_eval eval = [&](double t, const vecd &at, vecd &g, vecd *A) {
     for (int i = 0; i < N; ++i)
-      mid[i] = 0.5 * (x[i] + x1[i]);
+      mid[i] = 0.5 * (x0[i] + at[i]);
     subflow(s, mid.data(), u, f.data());
-    // g(x1) = x1 - x - tau f(mid); dg/dx1 = I - tau/2 df/dx(mid).
-    double gmax = 0, xmax = 0;
-    for (int i = 0; i < N; ++i) {
-      g[i] = x1[i] - x[i] - tau * f[i];
-      gmax = std::max(gmax, std::fabs(g[i]));
-      xmax = std::max(xmax, std::fabs(x1[i]));
-    }
-    if (gmax <= 1e-15 * (1 + xmax))
-      break;
+    for (int i = 0; i < N; ++i)
+      g[i] = at[i] - x0[i] - t * f[i];
+    if (!A)
+      return;
     for (int j = 0; j < N; ++j) {
       const double h = 1e-6 * (1 + std::fabs(mid[j])), m0 = mid[j];
       mid[j] = m0 + h;
@@ -1186,31 +1272,12 @@ void coupling_cayley(const composite &s, double tau, double *x, const double *u)
       subflow(s, mid.data(), u, fm.data());
       mid[j] = m0;
       for (int i = 0; i < N; ++i)
-        A[size_t(i) * N + j] = (i == j ? 1.0 : 0.0) - 0.25 * tau * (fp[i] - fm[i]) / h;
+        (*A)[size_t(i) * N + j] = (i == j ? 1.0 : 0.0) - 0.25 * t * (fp[i] - fm[i]) / h;
     }
-    solve_in_place(N, A.data(), g.data());
-    // The same backtracking line search as the frozen path's: the full step unless it fails to
-    // lower max |x1 - x - tau f(mid)|.
-    double dmax = 0, alpha = 1.0;
-    for (int i = 0; i < N; ++i)
-      dmax = std::max(dmax, std::fabs(g[i]));
-    for (int k = 0; k < 30; ++k, alpha *= 0.5) {
-      for (int i = 0; i < N; ++i) {
-        fp[i] = x1[i] - alpha * g[i];
-        mid[i] = 0.5 * (x[i] + fp[i]);
-      }
-      subflow(s, mid.data(), u, fm.data());
-      double m = 0;
-      for (int i = 0; i < N; ++i)
-        m = std::max(m, std::fabs(fp[i] - x[i] - tau * fm[i]));
-      if (m < gmax)
-        break;
-    }
-    x1.swap(fp);
-    if (alpha * dmax <= 1e-15 * (1 + xmax))
-      break;
-  }
-  std::copy(x1.begin(), x1.end(), x);
+  };
+  const bool ok = cayley_solve(N, eval, tau, 1 + max_abs(x0), x0, z);
+  std::copy(z.begin(), z.end(), x);
+  return ok;
 }
 
 // ── the coupling step on frozen blocks ──────────────────────────────────────────────────────────
@@ -1258,6 +1325,18 @@ bool freeze_all(const composite &s, const double *x, const double *u, frozen_sys
       F.owner.push_back(i);
     F.blocks.push_back(std::move(fb));
   }
+  // A friction or a unilateral damper reads its gate's first effort (the normal force) and its
+  // derivative: the frozen view must carry that coordinate, or the reference solves.
+  auto normal_active = [&](int g) {
+    const std::vector<int> &a = F.blocks[g]->active;
+    return !a.empty() && a[0] == 0;
+  };
+  for (const port_friction &f : s.frictions())
+    if (!normal_active(f.gate))
+      return false;
+  for (const port_damper &d : s.dampers())
+    if (d.unilateral && !normal_active(d.gate))
+      return false;
   const int ny = s.port_dim(), na = static_cast<int>(F.active.size());
   const vecd &C = s.pairing();
   for (int a = 0; a < ny; ++a)
@@ -1365,6 +1444,18 @@ void frozen_subflow(const composite &s, const frozen_system &F, const double *z,
   for (const port_damper &d : s.dampers()) {
     const int p = d.port;
     const double gv = d.gate < 0 ? 1.0 : gate_of(d.gate);
+    if (d.unilateral) { // its pull held to the gate's normal force
+      const double fn = std::max(e[s.state_offset(d.gate)], 0.0);
+      if (-d.c * gv * y[p] < -fn) {
+        uh[p] -= fn;
+        if (J && fn > 0) {
+          const frozen_block &fb = *F.blocks[d.gate];
+          for (size_t b = 0; b < fb.active.size(); ++b)
+            duh[size_t(p) * na + F.first[d.gate] + b] -= F.de[d.gate][b];
+        }
+        continue;
+      }
+    }
     uh[p] -= d.c * gv * y[p];
     if (!J)
       continue;
@@ -1377,7 +1468,8 @@ void frozen_subflow(const composite &s, const frozen_system &F, const double *z,
     const double gv = gate_of(fr.gate), ce = fr.c * gv;
     const int g = fr.gate, px = fr.px, py = fr.py, fg = F.first[g];
     const double vx = y[px], vy = y[py], speed = std::hypot(vx, vy);
-    const double fn = e[s.state_offset(g)], limit = fr.mu * std::max(fn, 0.0);
+    const double fn = e[s.state_offset(g)];
+    const double limit = fn > 0 ? fr.mu * fn : 0.0; // (mu may be +inf)
     if (ce * speed <= limit) { // within the cone: -c g v
       uh[px] -= ce * vx;
       uh[py] -= ce * vy;
@@ -1439,65 +1531,38 @@ void frozen_subflow(const composite &s, const frozen_system &F, const double *z,
 
 // coupling_cayley on frozen blocks: the same Newton iteration and stopping rule, on the active
 // coordinates, with the analytic Jacobian. False (x untouched) when some law gives no view.
-bool coupling_cayley_frozen(const composite &s, double tau, double *x, const double *u) {
+bool coupling_cayley_frozen(const composite &s, double tau, double *x, const double *u,
+                            bool &converged) {
   frozen_system F;
+  converged = true;
   if (!freeze_all(s, x, u, F))
     return false;
   const int N = s.state_dim(), na = static_cast<int>(F.active.size());
   if (na == 0)
     return true;
-  vecd z(x, x + N), mid(x, x + N), f(na), J(size_t(na) * na), A(J.size()), g(na), d(na), trial(N);
+  vecd xa(na), z(na), mid(x, x + N), f(na), J(size_t(na) * na);
+  for (int a = 0; a < na; ++a)
+    xa[a] = x[F.active[a]];
   frozen_subflow(s, F, x, f.data(), nullptr);
   for (int a = 0; a < na; ++a)
-    z[F.active[a]] = x[F.active[a]] + tau * f[a];
-  // max |g| at a candidate z (g = z - x - tau f((x + z) / 2)), into g.
-  auto residual = [&](const vecd &at) {
+    z[a] = xa[a] + tau * f[a];
+  const cayley_eval eval = [&](double t, const vecd &at, vecd &g, vecd *A) {
     for (int a = 0; a < na; ++a)
-      mid[F.active[a]] = 0.5 * (x[F.active[a]] + at[F.active[a]]);
-    frozen_subflow(s, F, mid.data(), f.data(), nullptr);
-    double m = 0;
-    for (int a = 0; a < na; ++a) {
-      g[a] = at[F.active[a]] - x[F.active[a]] - tau * f[a];
-      m = std::max(m, std::fabs(g[a]));
-    }
-    return m;
-  };
-  // Newton with a backtracking line search on max |g|: a stiff friction's cone (a stick region
-  // of millimetres a second) makes the full step overshoot across its kink, where plain Newton
-  // cycles; halving the step until the residual falls restores convergence.
-  for (int it = 0; it < 50; ++it) {
+      mid[F.active[a]] = 0.5 * (xa[a] + at[a]);
+    frozen_subflow(s, F, mid.data(), f.data(), A ? J.data() : nullptr);
     for (int a = 0; a < na; ++a)
-      mid[F.active[a]] = 0.5 * (x[F.active[a]] + z[F.active[a]]);
-    frozen_subflow(s, F, mid.data(), f.data(), J.data());
-    double gmax = 0, xmax = 0;
-    for (int a = 0; a < na; ++a) {
-      g[a] = z[F.active[a]] - x[F.active[a]] - tau * f[a];
-      gmax = std::max(gmax, std::fabs(g[a]));
-    }
-    for (int i = 0; i < N; ++i)
-      xmax = std::max(xmax, std::fabs(z[i]));
-    if (gmax <= 1e-15 * (1 + xmax))
-      break;
-    for (int a = 0; a < na; ++a)
-      for (int b = 0; b < na; ++b)
-        A[size_t(a) * na + b] = (a == b ? 1.0 : 0.0) - 0.5 * tau * J[size_t(a) * na + b];
-    d = g;
-    solve_in_place(na, A.data(), d.data());
-    double alpha = 1.0, dmax = 0;
-    for (int a = 0; a < na; ++a)
-      dmax = std::max(dmax, std::fabs(d[a]));
-    for (int k = 0; k < 30; ++k, alpha *= 0.5) {
-      trial = z;
+      g[a] = at[a] - xa[a] - t * f[a];
+    if (A)
       for (int a = 0; a < na; ++a)
-        trial[F.active[a]] -= alpha * d[a];
-      if (residual(trial) < gmax)
-        break;
-    }
-    z.swap(trial);
-    if (alpha * dmax <= 1e-15 * (1 + xmax))
-      break;
-  }
-  std::copy(z.begin(), z.end(), x);
+        for (int b = 0; b < na; ++b)
+          (*A)[size_t(a) * na + b] = (a == b ? 1.0 : 0.0) - 0.5 * t * J[size_t(a) * na + b];
+  };
+  double scale = 1;
+  for (int i = 0; i < N; ++i)
+    scale = std::max(scale, 1 + std::fabs(x[i]));
+  converged = cayley_solve(na, eval, tau, scale, xa, z);
+  for (int a = 0; a < na; ++a)
+    x[F.active[a]] = z[a];
   return true;
 }
 
@@ -1532,12 +1597,21 @@ power_split split_powers(const composite &s, const double *x, const double *u) {
 
 } // namespace
 
-void coupling_step(const composite &s, coupling_scheme c, double tau, double *x, const double *u,
+bool coupling_step(const composite &s, coupling_scheme c, double tau, double *x, const double *u,
                    bool frozen) {
   if (c == coupling_scheme::cayley) {
-    if (!frozen || !coupling_cayley_frozen(s, tau, x, u))
-      coupling_cayley(s, tau, x, u);
-    return;
+    if (frozen) {
+      const vecd x0(x, x + s.state_dim());
+      bool converged = true;
+      if (coupling_cayley_frozen(s, tau, x, u, converged)) {
+        if (converged)
+          return true;
+        // Stuck on a kink (a friction's cone, a unilateral damper's clamp) that the analytic,
+        // one-sided Jacobian cannot step across: the reference's central differences can.
+        std::copy(x0.begin(), x0.end(), x);
+      }
+    }
+    return coupling_cayley(s, tau, x, u);
   }
   const int N = s.state_dim();
   vecd f(N);
@@ -1545,7 +1619,7 @@ void coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
   if (c == coupling_scheme::euler) {
     for (int i = 0; i < N; ++i)
       x[i] += tau * f[i];
-    return;
+    return true;
   }
   vecd xm(N);
   for (int i = 0; i < N; ++i)
@@ -1553,6 +1627,7 @@ void coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
   subflow(s, xm.data(), u, f.data());
   for (int i = 0; i < N; ++i)
     x[i] += tau * f[i];
+  return true;
 }
 
 void step_rk4(const composite &s, double dt, const double *u, double *x) {
@@ -1667,7 +1742,8 @@ step_stats step(const composite &s, const transition_opts &o, const double *u, d
   auto coupling = [&]() {
     if (ledger)
       xb.assign(x, x + N);
-    coupling_step(s, o.coupling, 0.5 * d, x, port_u, o.frozen_coupling);
+    if (!coupling_step(s, o.coupling, 0.5 * d, x, port_u, o.frozen_coupling))
+      st.converged = false;
     if (!ledger)
       return;
     mid.resize(N);
@@ -1929,6 +2005,8 @@ std::string describe(const composite &s) {
     o << "  damper " << port_name(d.port) << ": " << d.c;
     if (d.gate >= 0)
       o << " x gate(" << block_label(s, d.gate) << ")";
+    if (d.unilateral)
+      o << ", unilateral";
     o << "\n";
   }
   for (const port_friction &f : s.frictions())
@@ -2367,12 +2445,15 @@ composite read_system(const pt::ptree &root, const std::filesystem::path &dir,
         } else if (type == "damper") {
           const std::string gate = c.get<std::string>("gate", "");
           s.connect_damper(block_of(s, c.get<std::string>("block"), w), integer(c, "port", 0, w),
-                           c.get<double>("c"), gate.empty() ? -1 : block_of(s, gate, w));
+                           c.get<double>("c"), gate.empty() ? -1 : block_of(s, gate, w),
+                           c.get<bool>("unilateral", false));
         } else if (type == "friction") {
-          s.connect_friction(block_of(s, c.get<std::string>("block"), w),
-                             integer(c, "port_a", 0, w), integer(c, "port_b", 1, w),
-                             c.get<double>("c"), c.get<double>("mu"),
-                             block_of(s, c.get<std::string>("gate"), w));
+          const std::string mu = c.get<std::string>("mu", "");
+          s.connect_friction(
+              block_of(s, c.get<std::string>("block"), w), integer(c, "port_a", 0, w),
+              integer(c, "port_b", 1, w), c.get<double>("c"),
+              mu == "inf" ? std::numeric_limits<double>::infinity() : c.get<double>("mu"),
+              block_of(s, c.get<std::string>("gate"), w));
         } else {
           file_error(w + ": unknown coupling type (pair, incidence, skew, damper, friction)");
         }
@@ -2591,6 +2672,8 @@ std::string system_json(const composite &s) {
       << ", \"port\": " << pa.second << ", \"c\": " << num(d.c);
     if (d.gate >= 0)
       o << ", \"gate\": " << quoted(block_name(d.gate));
+    if (d.unilateral)
+      o << ", \"unilateral\": true";
     o << "}";
     first = false;
   }
@@ -2599,7 +2682,8 @@ std::string system_json(const composite &s) {
     o << (first ? "" : ", ")
       << "{\"type\": \"friction\", \"block\": " << quoted(block_name(pa.first))
       << ", \"port_a\": " << pa.second << ", \"port_b\": " << pb.second << ", \"c\": " << num(f.c)
-      << ", \"mu\": " << num(f.mu) << ", \"gate\": " << quoted(block_name(f.gate)) << "}";
+      << ", \"mu\": " << (std::isinf(f.mu) ? std::string("\"inf\"") : num(f.mu))
+      << ", \"gate\": " << quoted(block_name(f.gate)) << "}";
     first = false;
   }
   o << "]}";

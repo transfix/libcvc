@@ -719,8 +719,12 @@ void floating_law::damp(double tau, double *x) const {
     return;
   if (dry_) {
     // The implicit midpoint with q frozen: for the midpoint rate w,
-    //   (2 / tau) M (w - v) + D w + phi(w) = 0,   v+ = 2 w - v,   mu+ = M v+,
-    // phi the joints' dry friction (monotone and piecewise linear), by semismooth Newton.
+    //   r(w) = (2 / tau) M (w - v) + D w + phi(w) = 0,   v+ = 2 w - v,   mu+ = M v+,
+    // phi the joints' dry friction, clamp(c w, -f, f). r is the gradient of the strictly convex
+    //   P(w) = 1/tau (w - v) . M (w - v) + 1/2 w . D w + sum_j Huber_j(w_j)
+    // (Huber_j(w) = c w^2 / 2 inside the bound, f |w| - f^2 / (2 c) past it), so Newton with an
+    // Armijo line search on P converges from anywhere; without it, Newton flips joints across their
+    // bounds and cycles once tau passes a few milliseconds.
     const floating_eval ev =
         evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
     const int nv = dofs();
@@ -735,16 +739,34 @@ void floating_law::damp(double tau, double *x) const {
       }
     }
     const double k = 2.0 / tau;
-    vecd w = ev.v, r(nv), A(size_t(nv) * nv);
-    for (int it = 0; it < 50; ++it) {
-      double rmax = 0, scale = 0;
+    auto huber = [&](int i, double w) {
+      if (!(C[i] > 0) || !(F[i] > 0))
+        return 0.0;
+      return std::fabs(C[i] * w) <= F[i] ? 0.5 * C[i] * w * w
+                                         : F[i] * std::fabs(w) - 0.5 * F[i] * F[i] / C[i];
+    };
+    auto objective = [&](const vecd &w) {
+      double p = 0;
+      for (int i = 0; i < nv; ++i) {
+        double t = 0;
+        for (int j = 0; j < nv; ++j)
+          t += ev.M[size_t(i) * nv + j] * (w[j] - ev.v[j]);
+        p += 0.5 * k * (w[i] - ev.v[i]) * t + 0.5 * D[i] * w[i] * w[i] + huber(i, w[i]);
+      }
+      return p;
+    };
+    double scale = 0;
+    for (int i = 0; i < nv; ++i)
+      scale = std::max(scale, std::fabs(k * x[momenta() + i]));
+    vecd w = ev.v, r(nv), d(nv), trial(nv), A(size_t(nv) * nv);
+    for (int it = 0; it < 100; ++it) {
+      double rmax = 0;
       for (int i = 0; i < nv; ++i) {
         double v = 0;
         for (int j = 0; j < nv; ++j)
           v += ev.M[size_t(i) * nv + j] * (w[j] - ev.v[j]);
         r[i] = k * v + D[i] * w[i] + dry_torque(C[i], F[i], w[i]);
         rmax = std::max(rmax, std::fabs(r[i]));
-        scale = std::max(scale, std::fabs(k * x[momenta() + i]));
       }
       if (rmax <= 1e-15 * (1 + scale))
         break;
@@ -753,15 +775,26 @@ void floating_law::damp(double tau, double *x) const {
           A[size_t(i) * nv + j] =
               k * ev.M[size_t(i) * nv + j] +
               (i == j ? D[i] + (std::fabs(C[i] * w[i]) < F[i] ? C[i] : 0.0) : 0.0);
+      d = r;
       cholesky(nv, A);
-      cholesky_solve(nv, A, r.data());
-      double dmax = 0, wmax = 0;
+      cholesky_solve(nv, A, d.data());
+      const double p0 = objective(w);
+      double slope = 0, dmax = 0, wmax = 0;
       for (int i = 0; i < nv; ++i) {
-        w[i] -= r[i];
-        dmax = std::max(dmax, std::fabs(r[i]));
-        wmax = std::max(wmax, std::fabs(w[i]));
+        slope += r[i] * d[i];
+        dmax = std::max(dmax, std::fabs(d[i]));
       }
-      if (dmax <= 1e-15 * (1 + wmax))
+      double alpha = 1.0;
+      for (int ls = 0; ls < 40; ++ls, alpha *= 0.5) {
+        for (int i = 0; i < nv; ++i)
+          trial[i] = w[i] - alpha * d[i];
+        if (objective(trial) <= p0 - 1e-4 * alpha * slope)
+          break;
+      }
+      w.swap(trial);
+      for (int i = 0; i < nv; ++i)
+        wmax = std::max(wmax, std::fabs(w[i]));
+      if (alpha * dmax <= 1e-15 * (1 + wmax))
         break;
     }
     double *mu = x + momenta();

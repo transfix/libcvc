@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -109,7 +110,7 @@ go2_body_options with_body_points() {
 TEST(PhSoftContact, MujocosLawAndItsEnergy) {
   // The impedance runs from dmin at no compression to dmax at the width (MuJoCo's solimp curve,
   // continuous at the midpoint); the force is the energy's derivative and derivatives() its own,
-  // for a foot (its impedance capped at 0.9999 inside the width) and a body point (not).
+  // for a foot (its dmax 1, clipped to 0.9999) and a body point.
   const soft_contact_law foot(go2_foot_contact(go2_leg::front_left).contact);
   const auto L = go2_body_law(with_body_points());
   const soft_contact_law box(go2_body_contact(*L, 0).contact);
@@ -143,6 +144,94 @@ TEST(PhSoftContact, MujocosLawAndItsEnergy) {
   std::cout << "foot law at 12.56 mm: " << f << " N (MuJoCo: 33.40 N)\n";
   EXPECT_NEAR(f, 33.40, 0.4);
   EXPECT_THROW(soft_contact_law(soft_contact_spec{}), std::invalid_argument);
+}
+
+TEST(PhSoftContact, TheEnergyHoldsOnEveryCurve) {
+  // Curves at solimp's edges: flat once clipped (dmin = dmax past 0.9999, or both at 1), linear
+  // (power 1: 1 / (1 - d) rises to 1e4 over the last 1e-4 of the width), a midpoint near either
+  // end, a power below 2. The energy is the force's integral (against the trapezoid on a fine
+  // grid) and rises with the compression.
+  struct curve {
+    double dmin, dmax, midpoint, power;
+  };
+  for (const curve &v :
+       {curve{0.99995, 1.0, 0.5, 2.0}, curve{1.0, 1.0, 0.5, 2.0}, curve{0.5, 1.0, 0.5, 1.0},
+        curve{0.015, 1.0, 0.02, 2.0}, curve{0.015, 1.0, 0.98, 3.0}, curve{0.2, 0.9999, 0.3, 1.5},
+        curve{0.9, 0.95, 0.5, 6.0}}) {
+    soft_contact_spec p;
+    p.stiffness = 4000;
+    p.offset = -0.001;
+    p.width = 0.02;
+    p.dmin = v.dmin;
+    p.dmax = v.dmax;
+    p.midpoint = v.midpoint;
+    p.power = v.power;
+    const soft_contact_law c(p);
+    EXPECT_LE(c.impedance(p.width), 0.9999);
+    EXPECT_GE(c.impedance(0.0), 1e-4);
+    const int n = 400000;
+    const double top = 1.5 * p.width + p.offset; // past the width
+    double trap = 0, prev = 0, worst = 0, last = 0;
+    for (int i = 1; i <= n; ++i) {
+      const double s = p.offset + (top - p.offset) * i / n;
+      const double f = c.force(s);
+      trap += 0.5 * (prev + f) * (top - p.offset) / n;
+      prev = f;
+      if (i % 4000 == 0) {
+        const double H = c.energy(&s);
+        ASSERT_TRUE(std::isfinite(H));
+        EXPECT_GE(H, last);
+        last = H;
+        worst = std::max(worst, std::fabs(H - trap) / trap);
+      }
+    }
+    std::cout << "soft contact (" << v.dmin << ", " << v.dmax << ", midpoint " << v.midpoint
+              << ", power " << v.power << "): energy against the trapezoid " << sci(worst) << "\n";
+    EXPECT_LT(worst, 1e-6);
+  }
+}
+
+TEST(PhSoftContact, APuckOnMujocosContactSteps) {
+  // A 2 kg point on a MuJoCo contact (impratio 100, friction 0.8) under gravity and a sideways
+  // push, from a state where plain Newton on the coupling stalled, sliding into the cone's stick
+  // region (a kink the frozen path's one-sided Jacobian cannot cross; the reference solves those
+  // stages): every step converges, the two paths agree, and the books close to the midpoint
+  // rule's error on the contact's non-quadratic energy (an unsolved stage left 1e-3 J).
+  const double m = 2.0;
+  linear_spec l;
+  l.n = 3;
+  l.ports = 3;
+  l.inputs = 3;
+  l.Q = {1 / m, 0, 0, 0, 1 / m, 0, 0, 0, 1 / m};
+  l.B = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  l.G = l.B;
+  mujoco_contact_params mp;
+  mp.impratio = 100;
+  mp.friction = 0.8;
+  composite s;
+  const int body = s.add_block(std::make_shared<linear_law>(l), "puck");
+  attach_foot(s, body, 0, mujoco_contact(mp, 1.0 / m), "floor");
+  const vecd x = {-0.00178779418, 0.000142648616, 0.222708654, 0.00440271843};
+  const vecd u = {1.0, 0.5, -9.81 * m};
+  transition_opts t;
+  t.dt = 2e-3;
+  t.substeps = 1;
+  t.coupling = coupling_scheme::cayley;
+  t.order = split_order::coupling_outside;
+  vecd a = x, b = x;
+  for (int k = 0; k < 50; ++k) {
+    step_ledger la, lb;
+    t.frozen_coupling = true;
+    EXPECT_TRUE(step(s, t, u.data(), a.data(), &la).converged) << "step " << k;
+    t.frozen_coupling = false;
+    EXPECT_TRUE(step(s, t, u.data(), b.data(), &lb).converged) << "step " << k;
+    EXPECT_LT(std::fabs(la.residual()), 1e-6) << "step " << k;
+  }
+  double worst = 0;
+  for (size_t i = 0; i < a.size(); ++i)
+    worst = std::max(worst, std::fabs(a[i] - b[i]));
+  std::cout << "puck on MuJoCo's contact: frozen against the reference " << sci(worst) << "\n";
+  EXPECT_LT(worst, 1e-12);
 }
 
 TEST(PhSoftContact, MujocosInverseWeightsFromTheModel) {
@@ -261,9 +350,14 @@ void report(const go2_push_result &r) {
 
 TEST(PhGo2Push, NeedsMujoco) {
   // Without MuJoCo the study refuses; with it (no skip here, as the MuJoCo lane fails on one) the
-  // tests below run it.
-  if (!mujoco_robot::available())
+  // tests below run it, and it refuses a horizon shorter than half of MuJoCo's step.
+  if (!mujoco_robot::available()) {
     EXPECT_THROW(go2_push_study(study(1.0)), cvc::unsupported_exception);
+    return;
+  }
+  go2_push_options o = study(1.0);
+  o.horizon = 1e-4;
+  EXPECT_THROW(go2_push_study(o), std::invalid_argument);
 }
 
 TEST(PhGo2Push, ForecastsARecoverablePush) {
@@ -276,6 +370,7 @@ TEST(PhGo2Push, ForecastsARecoverablePush) {
   const go2_push_result r = go2_push_study(study(1.0));
   report(r);
   EXPECT_FALSE(r.fell);
+  EXPECT_EQ(r.unsolved, 0);
   EXPECT_EQ(r.truth_failure, -1);
   EXPECT_EQ(r.forecast_failure, -1);
   EXPECT_EQ(r.compared, 24);
@@ -299,6 +394,7 @@ TEST(PhGo2Push, ForecastsAFall) {
   const go2_push_result r = go2_push_study(study(2.25));
   report(r);
   EXPECT_TRUE(r.fell);
+  EXPECT_EQ(r.unsolved, 0);
   ASSERT_GT(r.truth_failure, 0);
   ASSERT_GT(r.forecast_failure, 0);
   EXPECT_LE(r.forecast_failure, r.truth_failure);

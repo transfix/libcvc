@@ -32,6 +32,7 @@
 #include <cvc/ph/rng.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -752,6 +753,152 @@ TEST(PhCompose, FrozenCouplingIsTheReferenceOnRandomSystems) {
         worst = std::max(worst, std::fabs(a[i] - b[i]) / (1 + std::fabs(b[i])));
       EXPECT_LT(worst, 1e-9) << "seed " << seed << ", " << to_string(o);
     }
+  }
+}
+
+TEST(PhCompose, AnUnboundedConeOnAnOpenContactCarriesNoForce) {
+  // mu = inf is a friction with no cone; with the contact open its normal force is 0 and so is
+  // the friction (inf x 0 is not), on the frozen path and the reference alike.
+  const double m = 2.0, F = 4.0;
+  vecd a, b;
+  for (bool frozen : {true, false}) {
+    puck p = make_puck(m, 2e4, 4e5, std::numeric_limits<double>::infinity());
+    vecd x(p.s.state_dim(), 0.0), u = {F, 0.0};
+    x[p.s.state_offset(p.contact)] = -1e-3;
+    transition_opts t = puck_step(1e-3);
+    t.frozen_coupling = frozen;
+    for (int i = 0; i < 1000; ++i)
+      EXPECT_TRUE(step(p.s, t, u.data(), x.data()).converged);
+    (frozen ? a : b) = x;
+  }
+  for (double v : a)
+    EXPECT_TRUE(std::isfinite(v));
+  EXPECT_NEAR(a[0] / m, F / m, 1e-12); // 1 s of a free push
+  EXPECT_LT(max_diff(a, b), 1e-12);
+}
+
+TEST(PhCompose, AGateWithoutItsNormalCoordinateFallsBack) {
+  // A friction reads its gate's first effort; a gate whose frozen view does not carry that
+  // coordinate (here a linear block with no ports or inputs, so nothing active) sends the
+  // coupling step to the reference, which steps it the same.
+  const double m = 2.0, k = 2e4, s0 = 1e-3, c = 4e5, mu = 0.5, F = 4.0;
+  linear_spec l;
+  l.n = 2;
+  l.ports = 2;
+  l.inputs = 2;
+  l.Q = {1 / m, 0, 0, 1 / m};
+  l.B = {1, 0, 0, 1};
+  l.G = {1, 0, 0, 1};
+  linear_spec g;
+  g.n = 1;
+  g.Q = {k};
+  vecd a, b;
+  for (bool frozen : {true, false}) {
+    composite s;
+    const int body = s.add_block(std::make_shared<linear_law>(l), "puck");
+    const int gate = s.add_block(std::make_shared<linear_law>(g), "load");
+    s.connect_friction(body, 0, 1, c, mu, gate);
+    vecd x(s.state_dim(), 0.0), u = {F, 0.0};
+    x[s.state_offset(gate)] = s0;
+    transition_opts t = puck_step(1e-3);
+    t.frozen_coupling = frozen;
+    for (int i = 0; i < 1000; ++i)
+      step(s, t, u.data(), x.data());
+    (frozen ? a : b) = x;
+  }
+  EXPECT_EQ(a, b);
+  EXPECT_NEAR(a[0] / m, F / (c * s0), 1e-9); // it creeps, as on a contact
+}
+
+// A mass m on a contact of stiffness k with a damper c [s]_+ on its port, the damper unilateral
+// or not; the mass's momentum is x[0], its compression x[1].
+composite bounce(double m, double k, double c, bool unilateral) {
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1 / m};
+  l.B = {1};
+  composite s;
+  const int body = s.add_block(std::make_shared<linear_law>(l), "mass");
+  const int floor = s.add_block(std::make_shared<contact_law>(k), "floor");
+  s.connect(body, 0, floor, 0, -1.0);
+  s.connect_damper(body, 0, c, floor, unilateral);
+  return s;
+}
+
+TEST(PhCompose, AUnilateralDamperNeverPulls) {
+  // Leaving the floor at 1 m/s, 10 mm in: the plain damper (c s y = 1000 N against the spring's
+  // 100 N) pulls the mass back, sticking it to the floor; the unilateral one pulls no harder than
+  // the spring pushes, so the momentum never falls while they touch, and the balance holds.
+  const double m = 1.0, k = 1e4, c = 1e5;
+  for (bool unilateral : {false, true}) {
+    for (bool frozen : {true, false}) {
+      const composite s = bounce(m, k, c, unilateral);
+      vecd x = {m * 1.0, 1e-2};
+      transition_opts t;
+      t.dt = 1e-4;
+      t.coupling = coupling_scheme::cayley;
+      t.frozen_coupling = frozen;
+      double fall = 0; // the momentum's largest drop over a step
+      for (int i = 0; i < 2000; ++i) {
+        const double p = x[0];
+        EXPECT_TRUE(step(s, t, nullptr, x.data()).converged);
+        fall = std::max(fall, p - x[0]);
+      }
+      if (frozen)
+        std::cout << (unilateral ? "unilateral" : "plain")
+                  << " damper: the momentum falls by up to " << sci(fall)
+                  << " N s in a step, leaves at " << x[0] / m << " m/s\n";
+      if (unilateral)
+        EXPECT_LT(fall, 1e-12);
+      else
+        EXPECT_GT(fall, 1e-3);
+    }
+    EXPECT_LT(check_balance_random(bounce(m, k, c, unilateral), 50, 7).worst.rate_error, 1e-12);
+  }
+  const composite back = parse_system(system_json(bounce(m, k, c, true)));
+  ASSERT_EQ(back.dampers().size(), 1u);
+  EXPECT_TRUE(back.dampers()[0].unilateral);
+  EXPECT_NE(describe(back).find("unilateral"), std::string::npos);
+}
+
+// A block that cannot be stepped: its effort is NaN.
+class broken_law final : public block_law {
+public:
+  std::string kind() const override { return "broken"; }
+  int state_dim() const override { return 1; }
+  int port_dim() const override { return 1; }
+  int input_dim() const override { return 0; }
+  double energy(const double *) const override { return 0.0; }
+  void effort(const double *, double *e) const override {
+    e[0] = std::numeric_limits<double>::quiet_NaN();
+  }
+  void structure(const double *, double *J, double *R) const override { J[0] = R[0] = 0.0; }
+  void port_map(const double *, double *B) const override { B[0] = 1.0; }
+  void input_map(const double *, double *) const override {}
+  void damp(double, double *) const override {}
+  int conserve(double, double *, const solve_opts &) const override { return 0; }
+};
+
+TEST(PhCompose, AStepSaysWhenItsCouplingIsUnsolved) {
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1.0};
+  l.B = {1};
+  for (bool frozen : {true, false}) {
+    composite s;
+    const int a = s.add_block(std::make_shared<linear_law>(l), "a");
+    const int b = s.add_block(std::make_shared<broken_law>(), "b");
+    s.connect(a, 0, b, 0, 1.0);
+    vecd x = {0.1, 0.2};
+    transition_opts t;
+    t.dt = 1e-3;
+    t.coupling = coupling_scheme::cayley;
+    t.frozen_coupling = frozen;
+    EXPECT_FALSE(step(s, t, nullptr, x.data()).converged) << (frozen ? "frozen" : "reference");
   }
 }
 

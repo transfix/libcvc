@@ -345,6 +345,7 @@ struct port_damper {
   int port = 0;  // the composite's port index
   double c = 0;  // >= 0
   int gate = -1; // a block that gates it (c times the block's gate(): c [s]_+ for a contact), or -1
+  bool unilateral = false; // its pull held to the gate's normal force (connect_damper)
 };
 
 // Friction on a pair of ports in a cone (composite::connect_friction).
@@ -375,14 +376,18 @@ public:
   // dissipates c(x) y_hat_i[a]^2. c(x) = c, or c times the gate's block_law::gate() when `gate`
   // names a block: c [s]_+ for a contact_law of compression s (Hunt-Crossley damping, zero at
   // touchdown).
-  void connect_damper(int i, int a, double c, int gate = -1);
+  // unilateral (with a gate that is a contact pushing on the port, as attach_contact and
+  // attach_foot pair it): the damper's pull, -c(x) y_hat when the port separates, is held to the
+  // gate's normal force (its first effort), so the spring and the damper together never pull the
+  // port back, as MuJoCo's contact normal force (>= 0) never does.
+  void connect_damper(int i, int a, double c, int gate = -1, bool unilateral = false);
   const std::vector<port_damper> &dampers() const { return dampers_; }
   // Friction on ports a and b of block i (two tangential velocities v at a contact), gated by the
   // contact block `gate`: the force on the ports is -c g v while that lies within the cone
   // |force| <= mu f_n, and -mu f_n v / |v| (sliding) once it would not, with g the contact's
   // gate() and f_n its normal force (its first effort). It dissipates the force times the speed.
   // MuJoCo's contact friction behaves this way: a soft velocity constraint (no position term, so
-  // a sustained load creeps) bounded by its elliptic cone.
+  // a sustained load creeps) bounded by its elliptic cone. mu may be +inf (no cone).
   void connect_friction(int i, int a, int b, double c, double mu, int gate);
   const std::vector<port_friction> &frictions() const { return frictions_; }
 
@@ -463,8 +468,11 @@ struct transition_opts {
 // endpoints (step_books). supplied is each kick's energy change and, in a port subflow with the
 // inputs, the inputs' power at the stage's midpoint; block_loss each damping stage's energy loss;
 // port_loss the port dampers' and frictions' loss at each coupling stage's midpoint (Cayley's own
-// midpoint). For quadratic storage these are exactly what the stages did, so the residual is the
-// conservative stages' error and the coupling's on non-quadratic storage (a soft contact).
+// midpoint; the start for Euler coupling, the endpoints' mean for explicit midpoint). With Cayley
+// coupling and quadratic storage these are exactly what the stages did, so the residual is the
+// conservative stages' error and the coupling's on non-quadratic storage (a soft contact). With
+// Euler or explicit-midpoint coupling the coupling stages' books are those schemes' quadrature, and
+// the residual carries their error too.
 struct step_ledger {
   double dH = 0.0, supplied = 0.0, block_loss = 0.0, port_loss = 0.0;
   double residual() const { return dH - supplied + block_loss + port_loss; }
@@ -473,7 +481,8 @@ struct step_ledger {
 
 struct step_stats {
   int iterations = 0;    // the largest Picard count of the step
-  bool converged = true; // false when some solve stopped at max_iter
+  bool converged = true; // false when some solve stopped at max_iter, or a Cayley coupling
+                         // stage was not solved
 };
 
 // Advances x (state_dim) by one step of opts.dt with u (input_dim) held. With a ledger, also its
@@ -481,8 +490,11 @@ struct step_stats {
 step_stats step(const composite &s, const transition_opts &opts, const double *u, double *x,
                 step_ledger *ledger = nullptr);
 // The coupling half-step E_tau alone; with u (input_dim), the port subflow f_c + G u. frozen: as
-// transition_opts::frozen_coupling.
-void coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
+// transition_opts::frozen_coupling, and a stage the frozen solve leaves unsolved is solved again
+// by the reference. False when cayley's implicit midpoint was not solved (Newton with a line
+// search, then continuation in the stage's length, both short of 1e-10 of the state's scale); x
+// then holds the best iterate. step() reports that in step_stats::converged.
+bool coupling_step(const composite &s, coupling_scheme c, double tau, double *x,
                    const double *u = nullptr, bool frozen = true);
 // Whole-field references.
 void step_rk4(const composite &s, double dt, const double *u, double *x);

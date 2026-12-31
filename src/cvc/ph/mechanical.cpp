@@ -843,6 +843,9 @@ soft_contact_law::soft_contact_law(soft_contact_spec s) : s_(s) {
   if (!(s_.dmin > 0) || !(s_.dmax >= s_.dmin) || !(s_.dmax <= 1) || !(s_.width > 0) ||
       !(s_.midpoint > 0) || !(s_.midpoint < 1) || !(s_.power >= 1))
     bad("a soft contact needs 0 < dmin <= dmax <= 1, width > 0, 0 < midpoint < 1, power >= 1");
+  // MuJoCo clips solimp's dmin and dmax (getsolparam), then draws the curve between them.
+  lo_ = std::min(std::max(s_.dmin, 1e-4), 0.9999);
+  hi_ = std::min(std::max(s_.dmax, 1e-4), 0.9999);
 }
 
 namespace {
@@ -853,12 +856,14 @@ double power_of(double v, double p) { return p == 2.0 ? v * v : (p == 1.0 ? v : 
 } // namespace
 
 double soft_contact_law::impedance(double r) const {
-  // MuJoCo's mju_impedance-like curve: x = |r| / width, y rising from 0 to 1 by two power pieces
-  // meeting at the midpoint, d = dmin + y (dmax - dmin).
+  // MuJoCo's getimpedance: x = |r| / width, y rising from 0 to 1 by two power pieces meeting at
+  // the midpoint, d = dmin + y (dmax - dmin); flat when dmin = dmax.
+  if (lo_ == hi_)
+    return lo_;
   const double x = std::min(std::fabs(r) / s_.width, 1.0), m = s_.midpoint, p = s_.power;
   const double y = x <= m ? power_of(x, p) / power_of(m, p - 1)
                           : 1 - power_of(1 - x, p) / power_of(1 - m, p - 1);
-  return std::min(std::max(s_.dmin + y * (s_.dmax - s_.dmin), 1e-4), 0.9999);
+  return lo_ + y * (hi_ - lo_);
 }
 
 double soft_contact_law::gate(const double *x) const {
@@ -883,16 +888,12 @@ void soft_contact_law::derivatives(double s, double &df, double &g, double &dg) 
   if (!(r > 0))
     return;
   const double x = r / s_.width, m = s_.midpoint, p = s_.power;
-  double dy = 0.0; // dy/dx, zero past the width
-  if (x < 1)
-    dy = x <= m ? p * power_of(x, p - 1) / power_of(m, p - 1)
-                : p * power_of(1 - x, p - 1) / power_of(1 - m, p - 1);
-  const double raw = s_.dmin + (x < 1 ? (x <= m ? power_of(x, p) / power_of(m, p - 1)
-                                                : 1 - power_of(1 - x, p) / power_of(1 - m, p - 1))
-                                      : 1.0) *
-                                   (s_.dmax - s_.dmin);
+  double dd = 0.0; // d'(r): zero past the width and on a flat curve
+  if (x < 1 && lo_ != hi_)
+    dd = (x <= m ? p * power_of(x, p - 1) / power_of(m, p - 1)
+                 : p * power_of(1 - x, p - 1) / power_of(1 - m, p - 1)) *
+         (hi_ - lo_) / s_.width;
   const double d = impedance(r);
-  const double dd = (raw < 1e-4 || raw > 0.9999) ? 0.0 : dy * (s_.dmax - s_.dmin) / s_.width;
   g = d / (1 - d);
   dg = dd / ((1 - d) * (1 - d));
   // f = k r d g:  f' = k (d g + r (dd g + d dg)).
@@ -934,51 +935,60 @@ std::unique_ptr<frozen_block> soft_contact_law::freeze(const double *) const {
   return std::make_unique<soft_frozen>(*this);
 }
 
-double soft_contact_law::energy(const double *x) const {
-  // The integral of f from the offset, piece by piece, by 8-point Gauss-Legendre: below the
-  // midpoint in r, then above it in r, or in u = 1 / (1 - r / width) when d reaches MuJoCo's
-  // 0.9999 inside the width (f ~ 1 / (1 - r / width)^power there, smooth in u), then exactly where
-  // d is held constant (past the cap, or past the width).
-  const double r = x[0] - s_.offset;
-  if (!(r > 0))
-    return 0.0;
+namespace {
+
+// The integral of g over [a, b] by 8-point Gauss-Legendre.
+template <class G> double gauss8(double a, double b, const G &g) {
   static constexpr double t[4] = {0.1834346424956498, 0.5255324099163290, 0.7966664774136267,
                                   0.9602898564975363};
   static constexpr double w[4] = {0.3626837833783620, 0.3137066458778873, 0.2223810344533745,
                                   0.1012285362903763};
-  // The integral of g over [a, b] in n equal parts.
-  auto gauss = [&](double a, double b, int n, const auto &g) {
-    double sum = 0;
-    const double hw = 0.5 * (b - a) / n;
-    for (int k = 0; k < n; ++k) {
-      const double c = a + (2 * k + 1) * hw;
-      for (int i = 0; i < 4; ++i)
-        sum += w[i] * (g(c - hw * t[i]) + g(c + hw * t[i]));
-    }
-    return hw * sum;
+  const double c = 0.5 * (a + b), hw = 0.5 * (b - a);
+  double sum = 0;
+  for (int i = 0; i < 4; ++i)
+    sum += w[i] * (g(c - hw * t[i]) + g(c + hw * t[i]));
+  return hw * sum;
+}
+
+// The same, halving [a, b] until each part's halves agree with it to tol (absolute; the rule's
+// error falls as the part's length to the 16th, so the parts' own errors are far below tol).
+template <class G>
+double adaptive_gauss(double a, double b, double whole, double tol, int depth, const G &g) {
+  const double c = 0.5 * (a + b), left = gauss8(a, c, g), right = gauss8(c, b, g);
+  if (depth == 0 || std::fabs(left + right - whole) <= tol)
+    return left + right;
+  return adaptive_gauss(a, c, left, tol, depth - 1, g) +
+         adaptive_gauss(c, b, right, tol, depth - 1, g);
+}
+
+template <class G> double integral(double a, double b, const G &g) {
+  if (!(b > a))
+    return 0.0;
+  const double whole = gauss8(a, b, g);
+  // f is smooth on each piece but can be steep: with dmax at MuJoCo's 0.9999, 1 / (1 - d) rises
+  // to 1e4 over the last (1e-4)^(1 / power) of the width.
+  return adaptive_gauss(a, b, whole, 1e-14 * std::fabs(whole), 30, g);
+}
+
+} // namespace
+
+double soft_contact_law::energy(const double *x) const {
+  // The integral of f from the offset: in closed form where d is constant (a flat curve, or past
+  // the width), adaptively below and above the midpoint (where the curve's pieces meet).
+  const double r = x[0] - s_.offset;
+  if (!(r > 0))
+    return 0.0;
+  const double k = s_.stiffness, W = s_.width;
+  auto held = [&](double d, double a, double b) {
+    return 0.5 * k * d * d / (1 - d) * (b * b - a * a);
   };
-  const double W = s_.width, m = s_.midpoint * W;
+  if (lo_ == hi_)
+    return held(lo_, 0.0, r);
+  const double m = s_.midpoint * W;
   auto f = [&](double rr) { return force(rr + s_.offset); };
-  // Where d stops rising: at the width, or sooner where it reaches MuJoCo's 0.9999.
-  double held = W;
-  if (s_.dmin + (s_.dmax - s_.dmin) > 0.9999) {
-    const double yc = (0.9999 - s_.dmin) / (s_.dmax - s_.dmin);
-    held = W * (1 - std::pow((1 - yc) * std::pow(1 - s_.midpoint, s_.power - 1), 1 / s_.power));
-  }
-  double H = gauss(0.0, std::min(r, m), 4, f);
-  if (r > m) {
-    const double top = std::min(r, held);
-    if (held < W) // d reaches its cap inside the width: steep there, smooth in u
-      H += gauss(1 / (1 - m / W), 1 / (1 - top / W), 8, [&](double u) {
-        return f(W * (1 - 1 / u)) * W / (u * u); // dr = W du / u^2
-      });
-    else // d stays below the cap: f is bounded on [m, W]
-      H += gauss(m, top, 8, f);
-  }
-  if (r > held) { // f = k r d^2 / (1 - d), d constant
-    const double d = impedance(r);
-    H += 0.5 * s_.stiffness * d * d / (1 - d) * (r * r - held * held);
-  }
+  double H = integral(0.0, std::min(r, m), f) + integral(m, std::min(r, W), f);
+  if (r > W)
+    H += held(hi_, W, r);
   return H;
 }
 
@@ -986,7 +996,7 @@ int attach_foot(composite &s, int block, int first_port, const foot_contact_opti
                 std::string name) {
   const int c = s.add_block(std::make_shared<soft_contact_law>(o.contact), std::move(name));
   s.connect(block, first_port + 2, c, 0, -1.0);
-  s.connect_damper(block, first_port + 2, o.damping, c);
+  s.connect_damper(block, first_port + 2, o.damping, c, true);
   s.connect_friction(block, first_port, first_port + 1, o.friction, o.mu, c);
   return c;
 }
@@ -996,7 +1006,7 @@ foot_contact_options mujoco_contact(const mujoco_contact_params &p, double inver
       !(p.friction > 0))
     bad("mujoco_contact needs a positive inverse mass, timeconst, dampratio, impratio and "
         "friction");
-  const double dmax = std::min(p.dmax, 0.9999);
+  const double dmax = std::min(std::max(p.dmax, 1e-4), 0.9999); // MuJoCo's clip
   const double K = 1 / (dmax * dmax * p.timeconst * p.timeconst * p.dampratio * p.dampratio);
   const double B = 2 / (dmax * p.timeconst);
   foot_contact_options o;

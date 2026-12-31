@@ -316,6 +316,37 @@ TEST(PhFloating, DryFrictionIsClampedAndBalances) {
   EXPECT_LT(check_balance_random(s, 50, 19, 0.3).worst.rate_error, 1e-12);
 }
 
+TEST(PhFloating, DampingWithDryFrictionNeverGainsEnergy) {
+  // The damp map with dry friction (a convex minimization per step) at the push study's step and
+  // ten times it, from slow states (the joints inside the friction's slope) and fast ones: the
+  // kinetic energy never rises, the configuration and the body's momenta do not change (to the
+  // solve's tolerance), and a robot at rest stays at rest.
+  go2_body_options o;
+  o.dry_friction = true;
+  const auto D = go2_body_law(o);
+  rng g(23);
+  for (double tau : {0.005, 0.05})
+    for (int k = 0; k < 20; ++k) {
+      const vecd x0 = random_state(*D, g, k < 10 ? 0.002 : 3.0);
+      vecd x = x0;
+      D->damp(tau, x.data());
+      for (double v : x)
+        ASSERT_TRUE(std::isfinite(v));
+      EXPECT_LE(D->kinetic(x.data()), D->kinetic(x0.data()) * (1 + 1e-12) + 1e-15)
+          << "tau " << tau << ", state " << k;
+      for (int i = 0; i < D->momenta(); ++i)
+        EXPECT_EQ(x[i], x0[i]);
+      for (int i = D->momenta(); i < D->momenta() + 6; ++i) // only the joints are damped
+        EXPECT_NEAR(x[i], x0[i], 1e-9 * (1 + std::fabs(x0[i])));
+    }
+  vecd x = random_state(*D, g, 0.0);
+  vecd v(D->dofs(), 0.0);
+  D->set_velocity(x.data(), v.data());
+  const vecd x0 = x;
+  D->damp(0.005, x.data());
+  EXPECT_EQ(x, x0);
+}
+
 TEST(PhFloating, TheFrozenViewIsTheLaw) {
   // freeze(): the momenta active, B and G the law's maps, the effort the law's on them and its
   // Jacobian M^-1.

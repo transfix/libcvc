@@ -99,6 +99,9 @@ struct go2_push_result {
   double replay_height_error = 0.0;
   // The books over the horizon.
   go2_push_books truth, forecast;
+  // The forecast's steps left with an unsolved coupling stage (step_stats::converged), after
+  // retaking each such step as two of half its length, down to an eighth.
+  int unsolved = 0;
   double seconds = 0.0; // the forecast's wall time
 };
 

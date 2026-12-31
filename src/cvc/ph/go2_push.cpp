@@ -17,6 +17,7 @@
 #include <cvc/core/exception.h>
 #include <cvc/ph/go2_push.h>
 #include <cvc/physics/mujoco_robot.h>
+#include <functional>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -129,6 +130,9 @@ go2_push_result go2_push_study(const go2_push_options &o) {
 
   // MuJoCo's continuation over the horizon, and the forces it applied.
   const int H = steps_of(o.horizon);
+  if (H < 1)
+    throw std::invalid_argument("cvc::ph: go2_push_study's horizon is shorter than half of "
+                                "MuJoCo's step");
   std::vector<std::vector<double>> truth(H), forces(H), constraint(H);
   int compared = H;
   for (int k = 0; k < H; ++k) {
@@ -206,6 +210,34 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   double sum_f = 0, sum_r = 0, sum_h = 0, sum_t = 0, sum_hr = 0, sum_failure = 0;
   const double contact_energy0 = contact_energy(x), robot_energy0 = L->energy(x.data());
   double supplied = 0, joint_loss = 0, port_loss = 0, dry_loss = 0;
+  // One step of the forecast and its books. A step in which a coupling stage went unsolved (a
+  // hard impact) is taken again as two of half the length, down to an eighth; r.unsolved counts
+  // the steps unsolved even then.
+  std::function<void(double, int)> advance = [&](double dt, int halvings) {
+    const vecd start = x;
+    transition_opts th = t;
+    th.dt = dt;
+    step_ledger g;
+    const bool solved = step(s, th, u.data(), x.data(), &g).converged;
+    if (!solved && halvings > 0) {
+      x = start;
+      advance(0.5 * dt, halvings - 1);
+      advance(0.5 * dt, halvings - 1);
+      return;
+    }
+    if (!solved)
+      ++r.unsolved;
+    supplied += g.supplied;
+    joint_loss += g.block_loss;
+    port_loss += g.port_loss;
+    // The dry friction's share of the joints' loss, at the step's mean rate.
+    L->velocity(start.data(), v0.data());
+    L->velocity(x.data(), v1.data());
+    for (int a = 0; a < nj; ++a) {
+      const double w = 0.5 * (v0[6 + a] + v1[6 + a]);
+      dry_loss += dt * std::min(C[a] * std::fabs(w), F[a]) * std::fabs(w);
+    }
+  };
   const auto t0 = std::chrono::steady_clock::now();
   for (int k = 0; k < H; ++k) {
     // The stance servo on the predicted state, held over the step (MuJoCo's position actuators).
@@ -213,21 +245,8 @@ go2_push_result go2_push_study(const go2_push_options &o) {
     for (int a = 0; a < nj; ++a)
       u[a] = std::max(fmin[a], std::min(fmax[a], o.kp * (target[a] - x[floating_law::angles + a]) -
                                                      o.kd * v0[6 + a]));
-    for (int sub = 0; sub < o.substeps; ++sub) {
-      if (sub > 0)
-        L->velocity(x.data(), v0.data());
-      step_ledger g;
-      step(s, t, u.data(), x.data(), &g);
-      supplied += g.supplied;
-      joint_loss += g.block_loss;
-      port_loss += g.port_loss;
-      // The dry friction's share of the joints' loss, at the step's mean rate.
-      L->velocity(x.data(), v1.data());
-      for (int a = 0; a < nj; ++a) {
-        const double w = 0.5 * (v0[6 + a] + v1[6 + a]);
-        dry_loss += t.dt * std::min(C[a] * std::fabs(w), F[a]) * std::fabs(w);
-      }
-    }
+    for (int sub = 0; sub < o.substeps; ++sub)
+      advance(t.dt, 3);
     // The replay: MuJoCo's actuator and constraint forces over the same step.
     for (int a = 0; a < nj; ++a)
       ur[a] = forces[k][a];
@@ -317,7 +336,7 @@ std::string to_json(const go2_push_result &r) {
   books(r.truth);
   o << ", \"forecast\": ";
   books(r.forecast);
-  o << "}, \"seconds\": " << r.seconds << "}";
+  o << "}, \"unsolved\": " << r.unsolved << ", \"seconds\": " << r.seconds << "}";
   return o.str();
 }
 

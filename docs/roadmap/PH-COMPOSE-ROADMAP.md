@@ -251,14 +251,15 @@ which lines up with the paper's Go2 push-recovery study.
   go2.xml, MuJoCo's documented solver parameters and the model's own invweight0, which matches
   MuJoCo's to 3e-10.
 - The coupling step on frozen blocks (`block_law::freeze`): the same solve on the active
-  coordinates with an analytic Jacobian, 80 to 150 times faster on the Go2; a line search for
-  stiff friction's cone. The step's own books (`step_ledger`) close where the endpoints'
-  trapezoid misses stiff dampers' work.
+  coordinates with an analytic Jacobian, 100 to 240 times faster on the Go2. Newton backtracks
+  and continues in the stage's length; a stage the frozen solve cannot finish at a kink goes to
+  the reference. The step's own books (`step_ledger`) close where the endpoints' trapezoid misses
+  stiff dampers' work.
 - `cvc/ph/go2_push.h`, `cvc ph go2-push`: the paper's push study natively, MuJoCo the truth. The
-  forecast from the measured state follows MuJoCo to 4 to 7 mrad RMSE over the joints on every
-  push that recovers, and lands the falls (within 8.4 mrad and 25 mm over the horizon). It reaches
-  the failure predicate within two control steps of MuJoCo's. With MuJoCo's forces replayed, the
-  floating base follows to 0.03 to 0.39 mrad.
+  forecast from the measured state follows MuJoCo to 4 to 6 mrad RMSE over the joints on every
+  push that recovers, and lands the falls (within 9.8 mrad and 20 mm over the horizon). It reaches
+  the failure predicate within two control steps of MuJoCo's, and its books close to 0.005 J.
+  With MuJoCo's forces replayed, the floating base follows to 0.03 to 0.39 mrad.
 - `mujoco_robot`: `set_state`, `accelerations`, `mass_matrix`, `constraint_forces`, an integrator
   option.
 - The `⊗ I_d` lift was optional here and is not done: the floating base couples its legs inside

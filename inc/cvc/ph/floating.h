@@ -40,7 +40,9 @@
 //   dP/dt = P x w_b + F,  dL/dt = L x w_b + P x v_b + T,  dp_j/dt = dT/dq_j - dV/dq_j - D_j qdot_j
 //
 // (P, L the body part of mu; F, T the forces and torques on it in body axes). It is skew, so the
-// power balance of compose.h holds as for any block; R is the joints' viscous damping. This is
+// power balance of compose.h holds as for any block; R is the joints' viscous damping and, with
+// it, their dry friction (limb_spec), a state-dependent damping (the friction torque over the
+// rate), so dp_j/dt also loses clamp(c_j qdot_j, -f_j, f_j). This is
 // the same motion as MuJoCo's free joint (ph_floating_test checks M(q), the accelerations and
 // rollouts against MuJoCo's own for the Go2).
 //
@@ -57,10 +59,10 @@
 // axes, then the joints), e.g. MuJoCo's own constraint forces played back.
 //
 // The local split maps: kick (the inputs at the start state), damp (the joints' damping and dry
-// friction by the implicit midpoint with q frozen: the Cayley step without dry friction, a
-// semismooth Newton solve with it), conserve (the implicit midpoint of the lossless field by
-// Picard iteration; it keeps |quat| to the solve's tolerance). Its frozen view (freeze) holds
-// M(q)'s factor for the coupling step: the momenta are active, the effort M^-1 mu.
+// friction by the implicit midpoint with q frozen: the Cayley step without dry friction, with it a
+// convex minimization by Newton with a line search), conserve (the implicit midpoint of the
+// lossless field by Picard iteration; it keeps |quat| to the solve's tolerance). Its frozen view
+// (freeze) holds M(q)'s factor for the coupling step: the momenta are active, the effort M^-1 mu.
 
 #ifndef __CVC_PH_FLOATING_H__
 #define __CVC_PH_FLOATING_H__
@@ -177,7 +179,8 @@ public:
   // qpos0 and a body's centre of mass this is MuJoCo's body_invweight0, the inverse apparent mass
   // its contacts are regularized with.
   double mobility(const double *x, int joint, const std::array<double, 3> &point) const;
-  // M^-1's diagonal (dofs()): at qpos0, MuJoCo's dof_invweight0.
+  // M^-1's diagonal (dofs()): at qpos0, the joints' entries are MuJoCo's dof_invweight0 (MuJoCo
+  // averages a free joint's three translational and three rotational entries instead).
   vecd inverse_inertia(const double *x) const;
   std::array<double, 3> centre_of_mass(const double *x) const;
   // The joint origins (world), one per joint: for drawing.
