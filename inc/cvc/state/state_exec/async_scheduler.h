@@ -634,6 +634,8 @@ public:
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
   std::size_t release_channels(const std::string &prefix) override;
+  bool release_channel(const std::string &key) override;
+  int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
@@ -1107,16 +1109,18 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   // Whether `p` waits as the sender parked on `key`.
   bool parked_sender(const process &p, const std::string &key) const;
-  // Why `p`'s channel wait can't be snapshotted (a parked sender, or a receiver waiting on a key
-  // with a policy or an end), or empty: snapshot and can_snapshot share it.
+  // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
+  // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
+  // share it, so the two refuse alike.
   std::string channel_wait_refusal(const process &p) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
   // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).
   void raise_with(process &p, const value_t &error);
-  // Wake the senders parked on `key` with the closed reply; their messages are dropped.
+  // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
+  // (IO-2); their messages are dropped.
   void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                           const std::string &key);
+                           const std::string &key, const channel_end &end);
   // The remote waiters this home recorded on `key`, answered with its end (end_answer).
   void end_remote_waiters(const std::string &key, const value_t &answer);
   // A deliver of `key`'s end to the wait (pid, seq) of group `to`: nil after done, else the
@@ -1125,6 +1129,30 @@ private:
                 const value_t &answer);
   // What a receive of a closed `e` gives once it is drained: nil after done, else the error.
   static value_t end_answer(const detail::channel_table::entry &e);
+  // IO-1b, a tee (channel_flow.h). `key`'s entry, made when it has none: its queued bytes
+  // counted, and the keys whose policies copy into it as its pacing.
+  detail::channel_table::entry &flow_entry(const std::string &key);
+  // Whether a receiver waits on `key`, here or (recorded at this home) in another group.
+  bool taker_waits(const std::string &key) const;
+  // Whether a copy of `bytes` into `key` may go now: always, unless `key` is homed here, open,
+  // declared `wait`, with no receiver waiting and no room (its own parked senders hold none).
+  bool copy_room(const std::string &key, std::size_t bytes) const;
+  // A copy of `msg` (its own envelope) to each of `policy`'s copies: delivered here without their
+  // own copies (one hop), or sent to their home marked `copy`. A full or closed target drops it,
+  // and counts it.
+  void tee_out(const channel_flow_policy &policy, const value_t &msg);
+  // check_send for a key whose policy copies: the primary's own answer, then its `wait` copies'.
+  send_gate check_tee_send(detail::channel_table::entry &e, const std::string &key,
+                           std::size_t bytes);
+  // Settle the oldest live sender parked on `key`, if it can be: admitted (delivered, and copied),
+  // or, its copies having room and a `drop` or `refuse` primary none, dropped or refused. True
+  // when one was settled.
+  bool admit_head(const std::string &key);
+  // After a pop or a close on `key`: the senders parked on it and on the keys it paces, oldest
+  // first, while one can be settled.
+  void admit_tee(const std::string &key);
+  // Every key with tee senders parked, after a release took some keys' state away.
+  void admit_all_tees();
 
   /// The ordered ingress (S2b.1; exec_router.h): post_message's messages, post_control's commands
   /// and router entries in one queue, applied in post order by a drain, after the lock port's posts
@@ -1451,8 +1479,10 @@ private:
                   bool teardown = false) const;
   /// A message sent at its home (a local msg-send, a host message, a send entry): every waiter,
   /// local at once and remote by a deliver, else the back of the pending FIFO (past
-  /// max_pending_messages when `uncapped`: a rehomed message). The waiters reached.
-  int deliver_home(const std::string &key, const value_t &msg, bool uncapped);
+  /// max_pending_messages when `uncapped`: a rehomed message). The waiters reached. With `tee`,
+  /// a message the key takes is copied as its policy says (IO-1b): its first delivery, never a
+  /// rehomed, restored or copied one.
+  int deliver_home(const std::string &key, const value_t &msg, bool uncapped, bool tee);
   /// The remote waiters of `key` at this home get `msg` (deliver entries; broadcast tracking);
   /// nonzero when the message was handed on.
   std::size_t deliver_remote(const std::string &key, const value_t &msg, bool local_took);

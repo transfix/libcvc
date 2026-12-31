@@ -221,10 +221,11 @@ public:
 
 private:
   /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`), a
-  /// state reference (`@` before a string, a list, a quote or another `@`) or a `~`. Or an open
-  /// `[` (index), `{` (brace) or @path whose `{` segment is being read (path).
+  /// state reference (`@` before a string, a list, a quote or another `@`), a `~`, or a ++ or --
+  /// (incr, decr). Or an open `[` (index), `{` (brace) or @path whose `{` segment is being read
+  /// (path).
   struct frame {
-    enum kind_t : std::uint8_t { list, quote, ref, tilde, index, brace, path };
+    enum kind_t : std::uint8_t { list, quote, ref, tilde, index, brace, path, incr, decr };
     kind_t kind = list;
     // A list's elements so far. An index: what it indexes and its parts read, then the items of
     // the part being read (from part_begin). A brace: its items. A path: its segments.
@@ -429,6 +430,17 @@ std::optional<value_t> read_number_text(std::string_view token);
 /// integer with a leading zero (017) is refused. Either pointer may be null.
 enum class token_reading { symbol, number, refused };
 token_reading read_token(std::string_view token, value_t *number, std::string *why);
+/// ++x and x++ (docs/STATE_EXEC_GRAMMAR.md, "Increment and decrement"): whether `c`, right after a
+/// ++ or -- at a datum's start, makes it a prefix on the datum that follows (++x is (++ x)): a
+/// name's first character (a letter, `_`, `*` or a byte >= 0x80), `@` or `(`.
+bool step_prefix_start(char c);
+/// Whether `text`, a token or a path's text, ends in a ++ or -- that the reader reads as x++ after
+/// what comes before it: something does, and it doesn't end in `+`, `-` or `.`.
+bool step_suffix(std::string_view text);
+/// Whether the token `token` is a name with ++ or -- joined after it, x++, read as (post++ x):
+/// step_suffix, and the name starts as step_prefix_start says (not `@` or `(`) and reads as a
+/// symbol other than post (post++ is the form's own name), nil or a boolean.
+bool step_postfix_name(std::string_view token);
 /// Whether the reader takes `c` as part of a token (a symbol or number) after its first character:
 /// an ASCII letter or digit, one of `_-+*/%<>=!?.&|@#$^~:`, or any byte of 0x80 and up. The
 /// printer (printer.h) asks it whether a symbol's name reads back as that symbol.

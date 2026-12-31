@@ -26,6 +26,7 @@
 #include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
+#include <set>
 #include <string>
 #include <string_view> // for_each_drawable
 #include <vector>
@@ -1257,6 +1258,7 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.context_menu = true;
   c.menu_icon = true;
   c.raise_behind = true; // to the display front with no SetNextWindowFocus
+  c.popups = true;       // begin_popup: tf_editor's colour and file dialogs (CV8c)
   return c;
 }
 
@@ -1738,6 +1740,24 @@ void ImGuiBackend::raise_next_window() { m_lift = true; }
 void ImGuiBackend::focus_main_view() { m_focusMain = true; }
 void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
 
+void ImGuiBackend::next_window_behind(const std::vector<std::string> &ids) { m_behind = ids; }
+
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// Of the windows drawn as `ids` (begin_window's), the one furthest back in ImGui's display order,
+// this frame or the last; null when none is drawn.
+ImGuiWindow *furthest_back(const std::vector<std::string> &ids) {
+  std::set<ImGuiID> wanted;
+  for (const std::string &id : ids) // as begin_window names it: its id hashes from the "###"
+    wanted.insert(ImHashStr(("###" + id).c_str()));
+  for (ImGuiWindow *w : GImGui->Windows)
+    if (wanted.count(w->ID) && (w->Active || w->WasActive))
+      return w;
+  return nullptr;
+}
+} // namespace
+#endif
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1753,6 +1773,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_lift = false;
   const bool unfocused = m_unfocused; // SH20 next_window_unfocused
   m_unfocused = false;
+  const std::vector<std::string> behind = std::move(m_behind); // next_window_behind
+  m_behind.clear();
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2141,6 +2163,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     ui::DragWindowAnywhere();
   if (modal || lift) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  else if (ImGuiWindow *const over = behind.empty() ? nullptr : furthest_back(behind))
+    ImGui::BringWindowToDisplayBehind(ImGui::GetCurrentWindow(), over);
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
     // or a corner: one that leaves it elsewhere is no longer maximized, at the size it was given.
@@ -2827,6 +2851,114 @@ void ImGuiBackend::set_tooltip(const char *text) {
   (void)text;
 #endif
 }
+// CV8c: the core's own tf_editor (tf_editor_draw.cpp), on canvas() and these.
+struct ImGuiBackend::Trailers {
+#ifdef CVC_ENABLE_IMGUI
+  std::vector<ImGuiLastItemData> items;
+#endif
+};
+
+bool ImGuiBackend::begin_tooltip(bool always) {
+#ifdef CVC_ENABLE_IMGUI
+  // As set_tooltip, over a disabled item too; `always`, while a drag goes on off the item.
+  if (!always && !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    return false;
+  return fit_tip::begin(); // its text wraps to fit the viewport, and it stays inside it
+#else
+  (void)always;
+  return false;
+#endif
+}
+void ImGuiBackend::end_tooltip() {
+#ifdef CVC_ENABLE_IMGUI
+  fit_tip::end();
+#endif
+}
+void ImGuiBackend::swatch(const float rgb[3]) {
+#ifdef CVC_ENABLE_IMGUI
+  const float sz = ImGui::GetTextLineHeight();
+  ImGui::ColorButton("##swatch", ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                     ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                     ImVec2(sz, sz));
+  ImGui::SameLine();
+#else
+  (void)rgb;
+#endif
+}
+void ImGuiBackend::begin_trailer() {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_trailers)
+    m_trailers = std::make_shared<Trailers>();
+  m_trailers->items.push_back(ImGui::GetCurrentContext()->LastItemData);
+#endif
+}
+void ImGuiBackend::end_trailer() {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_trailers || m_trailers->items.empty())
+    return;
+  ImGui::GetCurrentContext()->LastItemData = m_trailers->items.back();
+  m_trailers->items.pop_back();
+#endif
+}
+bool ImGuiBackend::begin_popup(const char *id, bool open) {
+#ifdef CVC_ENABLE_IMGUI
+  if (open)
+    ImGui::OpenPopup(id);
+  return ImGui::BeginPopup(id);
+#else
+  (void)id;
+  (void)open;
+  return false;
+#endif
+}
+void ImGuiBackend::end_popup() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::EndPopup();
+#endif
+}
+void ImGuiBackend::close_popup() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::CloseCurrentPopup();
+#endif
+}
+void ImGuiBackend::same_line() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::SameLine();
+#endif
+}
+ariadne::ColorEdit ImGuiBackend::color_picker(const char *label, const float rgb[3],
+                                              const float ref[3]) {
+  ariadne::ColorEdit e;
+#ifdef CVC_ENABLE_IMGUI
+  float c[4] = {rgb[0], rgb[1], rgb[2], 1.0f};
+  const float r[4] = {ref[0], ref[1], ref[2], 1.0f};
+  e.drawn = true;
+  e.changed = e.committed = ImGui::ColorPicker4(label, c, ImGuiColorEditFlags_NoAlpha, r);
+  for (int k = 0; k < 3; ++k)
+    e.rgb[k] = e.changed ? c[k] : rgb[k];
+#else
+  (void)label;
+  (void)ref;
+  for (int k = 0; k < 3; ++k)
+    e.rgb[k] = rgb[k];
+#endif
+  return e;
+}
+double ImGuiBackend::ui_seconds() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext())
+    return ImGui::GetTime();
+#endif
+  return ariadne::Backend::ui_seconds();
+}
+float ImGuiBackend::hover_delay(bool brief) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext())
+    return brief ? ImGui::GetStyle().HoverDelayShort : ImGui::GetStyle().HoverDelayNormal;
+#endif
+  return ariadne::Backend::hover_delay(brief);
+}
+
 // §10.2 a tooltip with a document's options. Sizes and padding are document px at the UI's size
 // (ui_px), a percent one of the viewport's; the colours replace the style's PopupBg, Text and
 // Border for it alone. The font's size draws now; its family and weight once fonts load at run
