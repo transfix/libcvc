@@ -275,6 +275,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/nav/vehicle_plant.h
   ../../inc/cvc/ph/ad.h
   ../../inc/cvc/ph/compose.h
+  ../../inc/cvc/ph/floating.h
+  ../../inc/cvc/ph/go2_push.h
   ../../inc/cvc/ph/mat3.h
   ../../inc/cvc/ph/mechanical.h
   ../../inc/cvc/ph/microgrid.h
@@ -712,6 +714,8 @@ set(SOURCE_FILES
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
+  ph/floating.cpp
+  ph/go2_push.cpp
   ph/mechanical.cpp
   ph/microgrid.cpp
   ph/microgrid_lab.cpp

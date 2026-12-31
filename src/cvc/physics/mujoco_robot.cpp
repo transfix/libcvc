@@ -386,8 +386,29 @@ vec3 mujoco_robot::geom_position(int g) const {
   return _e->geom_position(g);
 }
 
+void mujoco_robot::set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) {
+  if (qpos.size() != static_cast<std::size_t>(nq()) ||
+      qvel.size() != static_cast<std::size_t>(nv()))
+    throw cvc::physics_error("mujoco_robot: set_state needs " + std::to_string(nq()) +
+                             " qpos and " + std::to_string(nv()) + " qvel values");
+  for (double v : qpos)
+    if (!std::isfinite(v))
+      throw cvc::physics_error("mujoco_robot: set_state's qpos must be finite");
+  for (double v : qvel)
+    if (!std::isfinite(v))
+      throw cvc::physics_error("mujoco_robot: set_state's qvel must be finite");
+  guarded([&] { _e->set_state(qpos, qvel); });
+}
+std::vector<double> mujoco_robot::accelerations(bool constraints) const {
+  return guarded([&] { return _e->accelerations(constraints); });
+}
+std::vector<double> mujoco_robot::mass_matrix() const {
+  return guarded([&] { return _e->mass_matrix(); });
+}
+
 std::vector<double> mujoco_robot::actuator_forces() const { return _e->actuator_forces(); }
 std::vector<mujoco_contact> mujoco_robot::contacts() const { return _e->contacts(); }
+std::vector<double> mujoco_robot::constraint_forces() const { return _e->constraint_forces(); }
 
 mujoco_energy mujoco_robot::energy() const {
   if (!_e->energy_on())
