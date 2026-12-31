@@ -11,12 +11,17 @@
 
 #include "temp_path.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/canvas.h>
+#include <cvc/ariadne/controls.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/input.h>
+#include <cvc/ariadne/keys.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/widget.h>
@@ -25,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
@@ -889,6 +895,244 @@ TEST(AriadneGameClock, TheKeysWithoutATick) {
   rt.drain();
   EXPECT_EQ(get(app, "doc.ariadne.input.keys"), R"(["Up"])");
   EXPECT_EQ(cvc::state::instance(app).findDescendant("doc.ariadne.frame.index"), nullptr);
+}
+
+// CV10 5.4 ariadne.input.pads.<slot> is what the gamepad in that slot reads now, by its inputs'
+// names, leaving out what is zero; ariadne.input.pad is slot 0's. A tick reads it as a dict.
+TEST(AriadneGameClock, TheGamepadsReadings) {
+  cvc::app app;
+  CanvasBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_tick_program(
+      R"((state-set "x" (get-attr (json-parse (state-get "ariadne.input.pad")) "LeftX")))");
+  rt.post_pad(0, {{"LeftX", -0.5}, {"A", 1.0}, {"RT", 0.0}, {"LeftY", 0.0004}});
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), R"({"A":1,"LeftX":-0.5})");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.0"), R"({"A":1,"LeftX":-0.5})");
+  EXPECT_DOUBLE_EQ(std::stod(get(app, "doc.x")), -0.5) << "the tick read this frame's";
+  // To a thousandth, inside [-1, 1]; a reading that is no number, or has no name, is none.
+  rt.post_pad(0, {{"LT", 0.0625},
+                  {"LeftX", -1.5},
+                  {"LeftY", 0.9996},
+                  {"RightX", 0.02},
+                  {"RightY", std::nan("")},
+                  {"", 1.0}});
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"),
+            R"({"LT":0.063,"LeftX":-1,"LeftY":1,"RightX":0.02})");
+  // Another slot's leaf is its own; a slot out of range is nobody's.
+  rt.post_pad(1, {{"B", 1.0}});
+  rt.post_pad(Runtime::kPadSlots, {{"Y", 1.0}});
+  rt.post_pad(-1, {{"Y", 1.0}});
+  rt.post_pad(0, {});
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.1"), R"({"B":1})");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.0"), "{}");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), "{}") << "slot 0's, not slot 1's";
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root.findDescendant("doc.ariadne.input.pads.4"), nullptr);
+  EXPECT_EQ(root.findDescendant("doc.ariadne.input.pads.-1"), nullptr);
+}
+
+// The guide's program (docs/ARIADNE.md 2.3): a ship steered by the stick, at rest with no gamepad's
+// leaf, an empty one, and one that says nothing of the stick.
+TEST(AriadneGameClock, TheGuidesProgramSteersByTheStick) {
+  cvc::app app;
+  CanvasBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  put(app, "doc.ship.x", "0");
+  rt.set_tick_program(R"((begin
+(let ((pad (state-get "ariadne.input.pad")))
+  (let ((x (if (is-null pad)
+               0.0
+               (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+    (state-set "ship.x" (+ (float (state-get "ship.x"))
+                           (* 120.0 (float (state-get "ariadne.frame.dt"))
+                              (if (< (math.abs x) 0.15) 0.0 x))))))
+(state-set "ticks" (state-get "ariadne.frame.index"))))");
+  const auto frame = [&](const std::map<std::string, double> &inputs) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5)); // so frame.dt is not 0
+    rt.post_pad(0, inputs);
+    rt.drain();
+    return std::stod(get(app, "doc.ship.x"));
+  };
+  EXPECT_DOUBLE_EQ(frame({}), 0.0);
+  EXPECT_DOUBLE_EQ(frame({}), 0.0) << "no gamepad";
+  EXPECT_DOUBLE_EQ(frame({{"A", 1.0}}), 0.0) << "a button only";
+  EXPECT_DOUBLE_EQ(frame({{"LeftX", 0.031}}), 0.0) << "a stick that rests off its centre";
+  const double right = frame({{"LeftX", 1.0}});
+  EXPECT_GT(right, 0.0);
+  const double left = frame({{"LeftX", -1.0}});
+  EXPECT_LT(left, right);
+  EXPECT_DOUBLE_EQ(frame({}), left) << "let go";
+  EXPECT_EQ(get(app, "doc.ticks"), "7") << "every tick ran to its end";
+  // A tick that raises is given up after a few seconds of frames: this one goes on.
+  for (int i = 0; i < 200; ++i) {
+    rt.post_pad(0, {});
+    rt.drain();
+  }
+  EXPECT_EQ(get(app, "doc.ticks"), "207");
+  EXPECT_GT(frame({{"LeftX", 1.0}}), left);
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+// A gamepad's leaf is written when it changes, not each frame the host posts it, and never for a
+// document no gamepad was held in; one without an on_tick: has it too.
+TEST(AriadneGameClock, TheGamepadIsWrittenOnlyWhenItChanges) {
+  cvc::app app;
+  CanvasBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  put(app, "doc.ready", "1");
+  for (int i = 0; i < 3; ++i) {
+    rt.post_pad(0, {});
+    rt.drain();
+  }
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root.findDescendant("doc.ariadne.input.pad"), nullptr) << "no gamepad: never written";
+  int writes = 0;
+  const auto watch = root("doc.ariadne.input.pad").valueChanged.connect([&] { ++writes; });
+  const auto frame = [&](const std::map<std::string, double> &inputs) {
+    rt.post_pad(0, inputs);
+    rt.drain();
+  };
+  frame({{"LeftX", 0.25}});
+  EXPECT_EQ(writes, 1);
+  frame({{"LeftX", 0.25}});
+  frame({{"LeftX", 0.2502}}); // a resting stick's noise, under a thousandth
+  EXPECT_EQ(writes, 1);
+  frame({{"LeftX", 0.75}});
+  EXPECT_EQ(writes, 2);
+  frame({});
+  EXPECT_EQ(writes, 3);
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), "{}");
+  frame({});
+  EXPECT_EQ(writes, 3) << "{} once";
+  watch.disconnect();
+}
+
+// The host's window losing the focus empties the gamepads' leaves with the held keys; the readings
+// come back when the host posts them again, as it does once it has the focus.
+TEST(AriadneGameClock, FocusLostEmptiesTheKeysAndTheGamepads) {
+  cvc::app app;
+  CanvasBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  put(app, "doc.ready", "1");
+  rt.post_input(key(InputEvent::Kind::KeyDown, "A"));
+  rt.post_pad(0, {{"LeftX", 1.0}});
+  rt.post_pad(2, {{"DPadLeft", 1.0}});
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.keys"), R"(["A"])");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), R"({"LeftX":1})");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.2"), R"({"DPadLeft":1})");
+  rt.post_focus_lost();
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.keys"), "[]");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), "{}");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.0"), "{}");
+  EXPECT_EQ(get(app, "doc.ariadne.input.pads.2"), "{}");
+  rt.post_pad(0, {{"LeftX", 1.0}});
+  rt.drain();
+  EXPECT_EQ(get(app, "doc.ariadne.input.pad"), R"({"LeftX":1})");
+}
+
+// A game's paddle reads both leaves: the held keys match the scheme's bindings whichever way a
+// host names a key (canonical_key), and the gamepad's inputs are the names a binding uses.
+TEST(AriadneGameClock, ThePaddleSchemeReadsTheLeaves) {
+  cvc::app app;
+  CanvasBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  put(app, "doc.ready", "1");
+  const auto step = [&](control_resolver &r) {
+    rt.drain();
+    std::vector<std::string> keys;
+    std::map<std::string, double> pad;
+    // The names between the quotes, and in the gamepad's the number after each: these hold none
+    // that JSON escapes.
+    const std::string held = get(app, "doc.ariadne.input.keys");
+    for (std::size_t i = held.find('"'); i != std::string::npos;) {
+      const std::size_t end = held.find('"', i + 1);
+      keys.push_back(held.substr(i + 1, end - i - 1));
+      i = held.find('"', end + 1);
+    }
+    const std::string readings = get(app, "doc.ariadne.input.pad");
+    for (std::size_t i = readings.find('"'); i != std::string::npos;) {
+      const std::size_t end = readings.find('"', i + 1);
+      pad[readings.substr(i + 1, end - i - 1)] = std::stod(readings.substr(end + 2));
+      i = readings.find('"', end + 1);
+    }
+    r.update(
+        [&](const std::string &bound) {
+          return std::any_of(keys.begin(), keys.end(),
+                             [&](const std::string &k) { return key_matches(bound, k); });
+        },
+        1.0,
+        [&](const std::string &n) {
+          const auto it = pad.find(n);
+          return it == pad.end() ? 0.0 : it->second;
+        });
+  };
+  using K = InputEvent::Kind;
+  // SDL's names and VTK's X11 keysyms, for the same keys.
+  for (const auto &[left, right, launch] :
+       std::vector<std::array<const char *, 3>>{{"A", "D", "Space"}, {"a", "d", "space"}}) {
+    control_resolver r(default_control_scheme("paddle"));
+    rt.post_input(key(K::KeyDown, left));
+    rt.post_input(key(K::KeyDown, launch));
+    step(r);
+    EXPECT_DOUBLE_EQ(r.paddle_axis(), 1.0) << left;
+    EXPECT_TRUE(r.held("launch")) << launch;
+    rt.post_input(key(K::KeyUp, left));
+    rt.post_input(key(K::KeyUp, launch));
+    rt.post_input(key(K::KeyDown, right));
+    step(r);
+    EXPECT_DOUBLE_EQ(r.paddle_axis(), -1.0) << right;
+    EXPECT_FALSE(r.held("launch"));
+    rt.post_input(key(K::KeyUp, right));
+    step(r);
+    EXPECT_DOUBLE_EQ(r.paddle_axis(), 0.0);
+  }
+  control_resolver r(default_control_scheme("paddle"));
+  rt.post_pad(0, {{"LeftX", -0.575}, {"A", 1.0}});
+  step(r);
+  EXPECT_NEAR(r.paddle_axis(), 0.5, 1e-9);
+  EXPECT_TRUE(r.held("launch"));
+}
+
+// Two apps, each with its Runtime on a thread of its own, in both orders: each keeps its own
+// gamepad's leaves.
+TEST(AriadneGameClock, TwoAppsKeepTheirOwnGamepads) {
+  for (const bool a_first : {true, false}) {
+    const auto play = [](double x, std::string *now, std::string *after) {
+      cvc::app app;
+      CanvasBackend be;
+      Runtime rt(app, "doc");
+      rt.set_backend(&be);
+      put(app, "doc.ready", "1");
+      for (int i = 1; i <= 50; ++i) {
+        rt.post_pad(0, {{"LeftX", x * i / 50.0}});
+        rt.drain();
+      }
+      *now = get(app, "doc.ariadne.input.pad");
+      rt.post_focus_lost();
+      rt.drain();
+      *after = get(app, "doc.ariadne.input.pad");
+    };
+    std::string a, a_after, b, b_after;
+    std::thread first(play, a_first ? 1.0 : -0.5, a_first ? &a : &b, a_first ? &a_after : &b_after);
+    std::thread second(play, a_first ? -0.5 : 1.0, a_first ? &b : &a,
+                       a_first ? &b_after : &a_after);
+    first.join();
+    second.join();
+    EXPECT_EQ(a, R"({"LeftX":1})") << a_first;
+    EXPECT_EQ(b, R"({"LeftX":-0.5})") << a_first;
+    EXPECT_EQ(a_after, "{}");
+    EXPECT_EQ(b_after, "{}");
+  }
 }
 
 // ── the core: what a backend drew is what is hit ───────────────────────────────────────────────
