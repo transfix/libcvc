@@ -378,6 +378,8 @@ const char *plant_name(const vehicle_plant *p) {
     return "jolt";
   case plant_kind::dynamic:
     return "dynamic";
+  case plant_kind::legged:
+    return "legged";
   default:
     return "kinematic";
   }

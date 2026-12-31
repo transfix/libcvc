@@ -55,14 +55,15 @@ using steady = std::chrono::steady_clock;
 constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
 
 // What a guest may not call where its calls run in a program's own process (an exported call, a
-// read lane's call_now): a proc-* verb; spawn and spawn-isolated, whose child would get that
-// process's verbs; and fork, whose child would be a copy of that process, going on with the
+// read lane's call_now): a proc-* verb; any spawn verb (spawn_verbs(): spawn, spawn-opts, restore,
+// spawn-isolated and spawn-isolated-opts), whose child would get that process's verbs; and fork,
+// also one of spawn_verbs(), whose child would be a copy of that process, going on with the
 // program's own code and verbs. (A sliced call's call() of fork finds the call's data work in
 // flight and makes no child, but its call_now() runs fork inside that work, where the scheduler
 // doesn't see it.) An activation's own process (ScriptLane::start) is marked instead
 // (LaneProcess::no_programs), so its children have none.
 bool starts_programs(const std::string &name) {
-  return is_proc_verb(name) || name == "spawn" || name == "spawn-isolated" || name == "fork";
+  return is_proc_verb(name) || cvc::state_exec::is_spawn_verb(name);
 }
 
 // ── settings ────────────────────────────────────────────────────────────────────────────────────

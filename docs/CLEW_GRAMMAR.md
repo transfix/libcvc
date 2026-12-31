@@ -377,6 +377,10 @@ nothing inside parentheses changes. Each part of `[ ]` and `{ }` is read the sam
   line, so it doesn't help.
 - **No chains of comparisons.** `a < b < c` is an error, not `(< (< a b) c)`. Write
   `a < b && b < c`, or the variadic call `(< a b c)`.
+- **A chain of `..` is one call.** `a .. b .. c` is `(.. a b c)`, not `(.. (.. a b) c)`: joining
+  is associative, and one call joins once. A group or a parenthesized call stays a call of its
+  own, so `{a .. b} .. c` is `(.. (.. a b) c)`, and the printer groups a `..` operand of `..` on
+  either side.
 - **`=` is not an operator.** `x = 1` is an error, since it would otherwise be the call
   `(x = 1)`. `<-` assigns and `==` compares; `= a b` is still the prefix call.
 - **Blocks.** An infix line has no block, and neither has a `<-` line whose value is one. A block
@@ -432,6 +436,18 @@ f {a + b} c
 + a b c
 (reduce + 0 xs)
 ```
+
+## `++` and `--`
+
+- **Joined or not at all.** `x++` and `++x` are steps only joined to their place. `x ++` is two
+  items, a call of `x`, and a line `++ x` is the call `(++ x)`, which is the prefix step after all.
+- **A token decides.** The reader looks at a token's own characters: `a+++b` is one symbol,
+  `x+++` too (the text before the `++` ends in `+`), and `--5` is a symbol, since a digit doesn't
+  start a name. `post++` is the form's name, never a step on `post`.
+- **Paths.** `@a.b++` gives up the `++` of its last text, `@t.{i}++` and `@t.{i}.n--` likewise;
+  a node named `c++` is `@"c++"`.
+- **Values.** They are expressions: `y <- x++ * 2` reads `x`, adds 1 to it, and doubles the old
+  value.
 
 ## What the printer keeps in parentheses
 

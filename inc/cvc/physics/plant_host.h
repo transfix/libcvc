@@ -38,6 +38,13 @@
 // flat ground: with geometry they collide with its terrain and buildings (a shore, a pier). Boats
 // need Jolt; without it "dynamicboat" falls back to the kinematic bicycle, as the presets do.
 //
+// "legged" or "legged:go2" puts them on legged robots in MuJoCo instead (legged_plant: the
+// Unitree Go2 under options::legged's controller, the stand-in trot unless it names a trained
+// policy). Each robot is its own MuJoCo model on the geometry's terrain (a cvc::world's first
+// height field; it must be in metres), else the flat ground_z: it touches nothing else. The model
+// is options::legged.robot.model, else unitree_go2/scene.xml under CVC_MUJOCO_MENAGERIE. Without
+// MuJoCo in the build "legged" falls back to the kinematic bicycle.
+//
 // The world is rebuilt on every switch. It holds a flat ground at options::ground_z, or, after
 // set_geometry, a cvc::world's static collide items (add_world_geometry). The navigator's
 // occupancy grid is not added: nav keeps its agents off what it sees, and the vehicles collide
@@ -67,6 +74,7 @@
 #include <cvc/physics/dyn_4w_plant.h>
 #include <cvc/physics/dyn_bike_plant.h>
 #include <cvc/physics/dyn_boat_plant.h>
+#include <cvc/physics/legged_plant.h>
 #include <cvc/physics/nav_plant.h>
 #include <cvc/physics/world.h>
 #include <functional>
@@ -94,6 +102,9 @@ struct plant_host_options {
   double ground_mu = 0.9;
   double ground_rolling_resistance = 0.015;
   double ground_half_size = 2000.0;
+  // The legged robots ("legged"): their model, controller and power model, the bicycle they
+  // stand in for. Its plant options are the host's (plant, ground_z).
+  legged_plant_options legged;
 };
 
 class plant_host {
@@ -113,6 +124,8 @@ public:
   static bool is_dynamic4w(const std::string &vehicle);
   // Whether a name asks for the boat plant ("dynamicboat" or "dynamicboat:...").
   static bool is_dynamic_boat(const std::string &vehicle);
+  // Whether a name asks for the legged plant ("legged" or "legged:go2").
+  static bool is_legged(const std::string &vehicle);
   // A preset by name (as in use()); unknown names throw cvc::physics_error.
   static vehicle_desc preset(const std::string &name);
   // Throws cvc::physics_error unless use() accepts `vehicle`: for checking a name up front.
@@ -170,6 +183,7 @@ public:
   dyn_bike_plant *dynamic() { return _dyn.get(); }  // null unless the agents drive "dynamic"
   dyn_4w_plant *dynamic4w() { return _dyn4.get(); } // null unless they drive "dynamic4w"
   dyn_boat_plant *dynamic_boat() { return _boat.get(); } // null unless they drive "dynamicboat"
+  legged_plant *legged() { return _legged.get(); }       // null unless they drive "legged"
   // Whichever plant the agents drive on (null on the bicycle).
   cvc::nav::vehicle_plant *active();
   const plant_host_options &options() const { return _o; }
@@ -209,6 +223,7 @@ private:
   std::unique_ptr<dyn_bike_plant> _dyn;
   std::unique_ptr<dyn_4w_plant> _dyn4;
   std::unique_ptr<dyn_boat_plant> _boat;
+  std::unique_ptr<legged_plant> _legged;
   std::shared_ptr<const field> _water;
   std::string _asked = "kinematic", _driving = "kinematic";
   std::set<std::string> _described;

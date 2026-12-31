@@ -563,10 +563,10 @@ so the proposal, the client's log and the relay's input are the same bits (7.8).
   for attention (`ariadne.apps.<key>.attention`) until it gets the focus, which a press on the field
   gives it (SH20 F3). Sent back by Escape held, it keeps the focus in its windows (SH20 F4; 5.2).
   When the gate closes, the host proposes a zero intent at once (5.7).
-- **Stuck keys.** No host calls `Runtime::post_focus_lost()` (section 2), so a key released in
-  another window stays held. BK2 makes arigl call it when SDL reports focus lost, and arigl-web
-  when the page becomes hidden; the arena host then proposes a zero intent (5.7). SH20 makes that
-  call also let go of each application's held keys, each receiving its key-up (SH20 F6).
+- **Stuck keys.** Before BK2 no host called `Runtime::post_focus_lost()` (section 2), so a key
+  released in another window stayed held. BK2 makes arigl call it when SDL reports focus lost, and
+  arigl-web when the page becomes hidden; the arena host then proposes a zero intent (5.7). SH20
+  makes that call also let go of each application's held keys, each receiving its key-up (SH20 F6).
 - **Taps shorter than a frame** never show in the held list (it is written once a frame). At
   60 fps that is a tap under 17 ms, rare on a keyboard; terminals, which post a press and a
   release at once (`src/cvc/ariadne/ftxui_backend.cpp:6495-6511`), are the case it matters for
@@ -1821,10 +1821,10 @@ ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorde
 `paddle` enumerator. A `Runtime` entry that takes held pad readings by slot and writes
 `ariadne.input.pads.<slot>` and `ariadne.input.pad` (near `write_frame_clock`,
 `ariadne.cpp:17811-17854`) with 5.4's gating: for a mount the rule SH20 gives its held keys (SH20
-F7; until SH20 merges, BK2 applies the same test to master's focus), the leaves emptied once as it
-stops passing. arigl feeds slot 0 from `SdlGamepad` (`src/arigl/main.cpp:2666-2678`) through
-`AriRuntime::set_gamepad`; arigl calls `post_focus_lost` when SDL reports focus lost, and arigl-web
-when the page becomes hidden. The browser pad checked by hand and recorded. Tests:
+F7), the leaves emptied once as it stops passing. arigl feeds slot 0 from `SdlGamepad`
+(`src/arigl/main.cpp:2666-2678`) through `AriRuntime::set_gamepad`; arigl calls `post_focus_lost`
+when SDL reports focus lost, and arigl-web when the page becomes hidden. The browser pad checked by
+hand and recorded. Tests:
 
 1. `ControlSchemes.PaddleSchemeHasItsBindings`, beside `EachSchemeHasItsOwnBindings`
    (`src/cvc/tests/holon_sync_test.cpp:1339`); `default_control_schemes()` still returns walk,
@@ -1839,6 +1839,40 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
 5. Focus loss in arigl, and a hidden page in arigl-web, empty the held keys and the pad leaves.
 6. arigl's Controls rows for a 3D world are unchanged (no paddle rows).
 7. Two apps each keep their own pad leaves.
+
+*As built, BK2:*
+
+- *The entry* is `Runtime::post_pad(slot, inputs)`: the host posts a slot's readings every frame,
+  `{}` for no gamepad, and they stand until it posts again. Four slots (`Runtime::kPadSlots`), of
+  which arigl feeds slot 0. A reading is kept to a thousandth, so a resting stick's noise makes
+  fewer writes. No dead zone is applied: a scheme has its own (`kStickDead`, 0.15), and a program
+  that reads the leaf applies one itself.
+- *The gate for the outermost document* is that no application has the focus and none has a modal
+  prompt up. `ariadne.input.keys` still reaches it always (SH20 F7), so a game there reads
+  `ariadne.focused` for its keys (5.4).
+- *A slot's leaf is written only where a gamepad was held.* A scope that never had one has no pad
+  leaf, not `{}`, so a reader takes a missing leaf as at rest.
+- *A quit application's leaves are emptied:* a quit keeps its state, and its next run must not start
+  with a stick pushed.
+- *`SdlInput` reports the window's focus* (`InputEvent::Kind::FocusLost`, `FocusGained`), in order
+  with the keys. SDL's emscripten backend turns the page's blur and `visibilitychange` into the same
+  events, so arigl-web needs no script of its own. One it cannot see: SDL takes its browser window
+  to have the focus as it makes it, so for a page loaded behind another, `SdlInput::attach` reports
+  the loss, and `poll` watches for the page's first focus and takes SDL's word for none before it. A
+  window VTK made (`$CVCGL_SDL_WINDOW=0`) reports neither.
+- *A drag outlives the window's focus:* `post_focus_lost` no longer forgets which application a
+  button went down over (SH20 5.3 had it do so), so the button's release still reaches it. Still to
+  do: SDL's browser backend hears nothing of a button let go over another tab, and holds it down
+  for SDL, ImGui, the camera and the drag alike until the next click.
+- *An unfocused window reads no gamepad at all:* arigl hands `set_gamepad` none, so the walking
+  user's stick stops too. SDL drops a gamepad's new presses in the background but keeps one already
+  held as it was, which left a held stick walking behind another window.
+- *A gamepad's button is the user's input to SH20's focus rule* (F2), as a key and a press are, while
+  the host's window has the focus: `Runtime::post_pad_press` counts it, and `post_focus_gained`, new,
+  says the window has the focus again.
+- *Tests beyond the list:* `cvcgl_ariadne_gamepad` (SDL's virtual gamepad through `SdlGamepad` and
+  `AriRuntime` to the leaves) and `arigl_web_gamepad.mjs` (test 5's browser half, with the page's
+  `navigator.getGamepads` answered by the test).
 
 **BK3a, the arena under the holon** (core; no document). `holon.h` and `holon.cpp`:
 `attach_arena` and the arena branch at the top of `on_step`; `holon_sync.cpp`: server_pump's
@@ -2039,8 +2073,8 @@ Tests:
    catches it only for paths the scripts reach.
 6. **Browser gamepads** rest on SDL3's Emscripten backend, outside libcvc, or on BK7's
    `navigator.getGamepads`.
-7. **Stuck keys and short taps:** no host calls `post_focus_lost` yet (BK2 fixes arigl and
-   arigl-web); taps under a frame are lost; terminals have no key-ups.
+7. **Stuck keys and short taps:** a terminal does not call `post_focus_lost` (arigl and arigl-web
+   do since BK2); taps under a frame are lost; terminals have no key-ups.
 8. **CV4, CV5 and CV6 are open, and SH20 is designed, not built;** BK5 waits for them, BK4 falls
    back to a window canvas, and until SH20 lands a copy put in front plays only after a press on the
    field (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).

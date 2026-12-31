@@ -53,6 +53,7 @@ struct CanvasCache {
   CanvasGeometry geo;
   double px_per_unit = 0.0; // what the geometry was flattened for
   float text_size = 0.0f;
+  float text_probe = -1.0f; // canvas_text_probe when it was built: another font measures another
   float text_rgb[3] = {-1.0f, -1.0f, -1.0f};
   bool y_up = false;
   std::size_t shapes_read = 0;       // shapes read since the cache was made (a test's counter)
@@ -106,10 +107,17 @@ struct CanvasContext {
   std::function<void(const std::string &)> warn_once; // a de-duplicated diagnostic
   std::unordered_map<std::string, CanvasCache> &caches;
   std::uint64_t frame = 0;
+  // §10.2 shows a tooltip with the widget's options (`tooltip:` as a map); empty: set_tooltip.
+  std::function<void(const std::string &)> show_tooltip;
   std::string instance;  // this instance's place in the tree (its id:, or the walk's key)
   bool disabled = false; // fires nothing
   bool has_background = false;
   Backdrop background; // spec §10.2's background:, behind the shapes
+  // The main window's canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1): `draw` draws it in place of
+  // Backend::canvas and gives what the pointer did over no window, and the box is the main
+  // window, `box_w` x `box_h` px.
+  std::function<CanvasEvent(const CanvasSpec &)> draw;
+  float box_w = 0.0f, box_h = 0.0f;
 };
 
 // What a frame of a canvas did: whether a click on it was its own (a handler or a pick took it,
@@ -120,10 +128,18 @@ struct CanvasEmitted {
   bool over = false; // the pointer is over the box
   std::string shape; // the shape under it ("" for none)
   double cx = 0.0, cy = 0.0;
+  // Its pictures this frame: ready, loading or failed, and why the first that failed did (what
+  // `status:` is written, and the main window's ariadne.main_window.status).
+  std::string status = "ready", error;
 };
 
 // Emit one Kind::Canvas widget.
 CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w);
+
+// The font a backend measures text of `size_px` in, as one number: a sample's width in every style.
+// What keeps a drawing with texts compares it, so a new `font:`, theme or UI size lays it out
+// again.
+float canvas_text_probe(const Backend &backend, float size_px);
 
 // Forget the caches of canvases no frame drew for `max_age` frames.
 void sweep_canvas_caches(std::unordered_map<std::string, CanvasCache> &caches, std::uint64_t frame,

@@ -14,16 +14,19 @@
 #include <cfloat>
 #include <cmath> // fmod: the arc's turn
 #include <cstring>
+#include <cvc/ariadne/appearance.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/rich_text.h> // §5.20 layout_rich_text
 #include <cvc/core/text.h>         // §5.20 the characters a face lacks
-#include <cvc/gl/Clipboard.h>    // set_clipboard
-#include <cvc/gl/ImGuiBinding.h> // cvc::gl::ui::*
+#include <cvc/gl/Clipboard.h>      // set_clipboard
+#include <cvc/gl/ImGuiBinding.h>   // cvc::gl::ui::*
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/TouchScroll.h> // keepTouchDrag: a widget with on_drag: keeps its drag
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
+#include <set>
 #include <string>
 #include <string_view> // for_each_drawable
 #include <vector>
@@ -1255,6 +1258,7 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.context_menu = true;
   c.menu_icon = true;
   c.raise_behind = true; // to the display front with no SetNextWindowFocus
+  c.popups = true;       // begin_popup: tf_editor's colour and file dialogs (CV8c)
   return c;
 }
 
@@ -1380,8 +1384,19 @@ float tray_icon_width(const ariadne::Backend::TrayIcon &t) {
   return w;
 }
 
-// The badge over the icon that starts at x in the bar `win`: just past the glyph, at the top.
-void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t) {
+// A colour that was fixed before themes (docs/roadmap/ARIADNE_THEMES.md 5.2), as the look has it:
+// the role's, unless there is no look or the look is `default` (native) and leaves the role as it
+// was, where today's stands.
+ImU32 look_color(const ariadne::UiLook *look, ariadne::UiRole role, ImU32 today) {
+  if (!look || (look->native && !look->overridden.test(static_cast<std::size_t>(role))))
+    return today;
+  return ui_color_u32(look->role(role));
+}
+
+// The badge over the icon that starts at x in the bar `win`: just past the glyph, at the top. Its
+// tone is the look's info, warning or error, its text the tone's on_ role.
+void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t,
+                const ariadne::UiLook *look) {
   if (t.badge.empty())
     return;
   const ImGuiStyle &st = ImGui::GetStyle();
@@ -1391,14 +1406,18 @@ void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t) 
   const ImRect bar = win->MenuBarRect();
   const ImVec2 p0(glyph_end - ImGui::GetFontSize() * 0.15f, bar.Min.y + 1.0f);
   const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+  using R = ariadne::UiRole;
   const ImU32 kTone[] = {IM_COL32(64, 140, 240, 255), IM_COL32(235, 160, 40, 255),
                          IM_COL32(225, 64, 64, 255)};
-  const ImU32 bg = kTone[t.tone < 0 ? 0 : (t.tone > 2 ? 2 : t.tone)];
+  const R kRole[] = {R::info, R::warning, R::error};
+  const R kOn[] = {R::on_info, R::on_warning, R::on_error};
+  const int i = t.tone < 0 ? 0 : (t.tone > 2 ? 2 : t.tone);
+  const ImU32 bg = look_color(look, kRole[i], kTone[i]);
   win->DrawList->AddRectFilled(p0, p1, bg, sz.y * 0.5f);
   const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.badge.c_str());
   win->DrawList->AddText(ImGui::GetFont(), fs,
                          ImVec2(p0.x + (sz.x - ts.x) * 0.5f, p0.y + (sz.y - ts.y) * 0.5f),
-                         IM_COL32(255, 255, 255, 255), t.badge.c_str());
+                         look_color(look, kOn[i], IM_COL32(255, 255, 255, 255)), t.badge.c_str());
 }
 } // namespace
 #endif
@@ -1472,7 +1491,7 @@ bool ImGuiBackend::tray_button(const TrayIcon &icon) {
     int W = 0, H = 0;
     draw_tray_picture(win, x, icon, image_texture(icon.picture.c_str(), W, H));
   }
-  draw_badge(win, x, icon);
+  draw_badge(win, x, icon, m_look.get());
   return clicked;
 #else
   (void)icon;
@@ -1499,7 +1518,7 @@ bool ImGuiBackend::begin_tray_menu(const TrayIcon &icon) {
     int W = 0, H = 0;
     draw_tray_picture(win, x, icon, image_texture(icon.picture.c_str(), W, H));
   }
-  draw_badge(win, x, icon);
+  draw_badge(win, x, icon, m_look.get());
   return open;
 #else
   (void)icon;
@@ -1566,7 +1585,9 @@ void ImGuiBackend::next_window_modal() {
   const ImGuiViewport *vp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(vp->Pos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(vp->Size, ImGuiCond_Always);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.35f));
+  // The shade is the look's scrim (5.2); `default`'s is today's.
+  ImGui::PushStyleColor(ImGuiCol_WindowBg,
+                        look_color(m_look.get(), ariadne::UiRole::scrim, IM_COL32(0, 0, 0, 89)));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::Begin(kModalShade, nullptr,
@@ -1713,6 +1734,30 @@ void ImGuiBackend::focus_next_window() {
 // the active field) stays with the window that had it.
 void ImGuiBackend::raise_next_window() { m_lift = true; }
 
+// ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: ImGui's focused window is cleared at the
+// next begin_frame, inside ImGui's frame and before any Begin, so no Ariadne window reports it
+// until a click (or focus_next_window) gives it to one.
+void ImGuiBackend::focus_main_view() { m_focusMain = true; }
+void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
+
+void ImGuiBackend::next_window_behind(const std::vector<std::string> &ids) { m_behind = ids; }
+
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// Of the windows drawn as `ids` (begin_window's), the one furthest back in ImGui's display order,
+// this frame or the last; null when none is drawn.
+ImGuiWindow *furthest_back(const std::vector<std::string> &ids) {
+  std::set<ImGuiID> wanted;
+  for (const std::string &id : ids) // as begin_window names it: its id hashes from the "###"
+    wanted.insert(ImHashStr(("###" + id).c_str()));
+  for (ImGuiWindow *w : GImGui->Windows)
+    if (wanted.count(w->ID) && (w->Active || w->WasActive))
+      return w;
+  return nullptr;
+}
+} // namespace
+#endif
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1726,6 +1771,10 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_modal = false;
   const bool lift = m_lift; // raise_next_window
   m_lift = false;
+  const bool unfocused = m_unfocused; // SH20 next_window_unfocused
+  m_unfocused = false;
+  const std::vector<std::string> behind = std::move(m_behind); // next_window_behind
+  m_behind.clear();
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2067,7 +2116,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // maximized state (above, and after Begin).
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
-                                 (resizable ? 0 : ImGuiWindowFlags_NoResize);
+                                 (resizable ? 0 : ImGuiWindowFlags_NoResize) |
+                                 (unfocused ? ImGuiWindowFlags_NoFocusOnAppearing : 0);
   // §5.8 a drag of a fitting window's edge or corner (fit_grips), going on: the size the pointer
   // gives it. Begun on a frame the window still fitted, it is the user's size from the next.
   if (m_fitDrag.grip != 0 && m_fitDrag.window == id) {
@@ -2113,6 +2163,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     ui::DragWindowAnywhere();
   if (modal || lift) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  else if (ImGuiWindow *const over = behind.empty() ? nullptr : furthest_back(behind))
+    ImGui::BringWindowToDisplayBehind(ImGui::GetCurrentWindow(), over);
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
     // or a corner: one that leaves it elsewhere is no longer maximized, at the size it was given.
@@ -2694,6 +2746,99 @@ void ImGuiBackend::end_disabled() {
   ImGui::EndDisabled();
 #endif
 }
+
+ImFont *ImGuiBackend::family_face(const std::string &family, unsigned style) const {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  if (family == "ui" || family.empty()) {
+    if (style == 0)
+      return io.FontDefault ? io.FontDefault
+                            : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+    return ImGuiOverlay::uiFontFace(io, style);
+  }
+  if (family == "mono")
+    return ImGuiOverlay::monoFont(io, style);
+  if (m_missingFamilies.count(family) != 0)
+    return nullptr;
+  ImFont *f = ImGuiOverlay::familyFont(io, family, style);
+  if (f == nullptr && style == 0 && !io.Fonts->Locked) {
+    m_missingFamilies.insert(family);
+    std::fprintf(stderr,
+                 "ari: font: no font directory has the family '%s' (fonts/README.md) — drawn in "
+                 "the surrounding font\n",
+                 family.c_str());
+  }
+  return f;
+#else
+  (void)family;
+  (void)style;
+  return nullptr;
+#endif
+}
+
+// The font's faces where it is its family's regular face (the UI font, or a `font:` scope's
+// family); a face a widget pushed for its weight or style has none here.
+void ImGuiBackend::text_faces(ImFont *own[4], ImFont *mono[4]) const {
+  for (unsigned st = 0; st < 4; ++st)
+    own[st] = mono[st] = nullptr;
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  own[0] = ImGui::GetFont();
+  const std::string family = m_fontScopes.empty() ? "ui" : m_fontScopes.back().family;
+  if (family_face(family, 0) == own[0])
+    for (unsigned st = 1; st < 4; ++st)
+      own[st] = family_face(family, st);
+  for (unsigned st = 0; st < 4; ++st)
+    mono[st] = ImGuiOverlay::monoFont(io, st);
+#endif
+}
+
+// ARIADNE_SPEC.md 10.2: the scope's family and style are the widget's where it sets them, else the
+// surrounding scope's. Its face is the family's own for that style, else the nearest it has (bold
+// for bold italic, then upright), else its regular face: a widget is not synthesized, as a rich
+// text's runs are. A family with no face at all keeps the surrounding font, at the new size.
+void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
+#ifdef CVC_ENABLE_IMGUI
+  constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
+  FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
+  s.pushed = false;
+  if (!f.family.empty() && family_face(f.family, 0)) // else the surrounding family, with its faces
+    s.family = f.family;
+  if (f.weight != 0)
+    s.style = (s.style & ~kBold) | (f.weight >= 600 ? kBold : 0u);
+  if (f.italic >= 0)
+    s.style = (s.style & ~kItalic) | (f.italic ? kItalic : 0u);
+  ImFont *font = family_face(s.family, s.style);
+  if (!font && s.style == (kBold | kItalic))
+    font = family_face(s.family, kBold);
+  if (!font && s.style != 0)
+    font = family_face(s.family, s.style & kItalic);
+  if (!font && s.style != 0)
+    font = family_face(s.family, 0);
+  float size = 0.0f; // 0: the surrounding size
+  if (f.size.unit == ariadne::Unit::Px)
+    size = f.size.value;
+  else if (f.size.unit == ariadne::Unit::Percent)
+    size = ImGui::GetCurrentContext()->FontSizeBase * f.size.value / 100.0f;
+  if (font || size > 0.0f) {
+    ImGui::PushFont(font, size);
+    s.pushed = true;
+  }
+  m_fontScopes.push_back(std::move(s));
+#else
+  (void)f;
+#endif
+}
+
+void ImGuiBackend::end_font() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_fontScopes.empty())
+    return;
+  if (m_fontScopes.back().pushed)
+    ImGui::PopFont();
+  m_fontScopes.pop_back();
+#endif
+}
 void ImGuiBackend::set_tooltip(const char *text) {
 #ifdef CVC_ENABLE_IMGUI
   // AllowWhenDisabled: the core emits the tooltip while still inside a begin_disabled() scope
@@ -2706,6 +2851,183 @@ void ImGuiBackend::set_tooltip(const char *text) {
   (void)text;
 #endif
 }
+// CV8c: the core's own tf_editor (tf_editor_draw.cpp), on canvas() and these.
+struct ImGuiBackend::Trailers {
+#ifdef CVC_ENABLE_IMGUI
+  std::vector<ImGuiLastItemData> items;
+#endif
+};
+
+bool ImGuiBackend::begin_tooltip(bool always) {
+#ifdef CVC_ENABLE_IMGUI
+  // As set_tooltip, over a disabled item too; `always`, while a drag goes on off the item.
+  if (!always && !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    return false;
+  return fit_tip::begin(); // its text wraps to fit the viewport, and it stays inside it
+#else
+  (void)always;
+  return false;
+#endif
+}
+void ImGuiBackend::end_tooltip() {
+#ifdef CVC_ENABLE_IMGUI
+  fit_tip::end();
+#endif
+}
+void ImGuiBackend::swatch(const float rgb[3]) {
+#ifdef CVC_ENABLE_IMGUI
+  const float sz = ImGui::GetTextLineHeight();
+  ImGui::ColorButton("##swatch", ImVec4(rgb[0], rgb[1], rgb[2], 1.0f),
+                     ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                     ImVec2(sz, sz));
+  ImGui::SameLine();
+#else
+  (void)rgb;
+#endif
+}
+void ImGuiBackend::begin_trailer() {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_trailers)
+    m_trailers = std::make_shared<Trailers>();
+  m_trailers->items.push_back(ImGui::GetCurrentContext()->LastItemData);
+#endif
+}
+void ImGuiBackend::end_trailer() {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_trailers || m_trailers->items.empty())
+    return;
+  ImGui::GetCurrentContext()->LastItemData = m_trailers->items.back();
+  m_trailers->items.pop_back();
+#endif
+}
+bool ImGuiBackend::begin_popup(const char *id, bool open) {
+#ifdef CVC_ENABLE_IMGUI
+  if (open)
+    ImGui::OpenPopup(id);
+  return ImGui::BeginPopup(id);
+#else
+  (void)id;
+  (void)open;
+  return false;
+#endif
+}
+void ImGuiBackend::end_popup() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::EndPopup();
+#endif
+}
+void ImGuiBackend::close_popup() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::CloseCurrentPopup();
+#endif
+}
+void ImGuiBackend::same_line() {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::SameLine();
+#endif
+}
+ariadne::ColorEdit ImGuiBackend::color_picker(const char *label, const float rgb[3],
+                                              const float ref[3]) {
+  ariadne::ColorEdit e;
+#ifdef CVC_ENABLE_IMGUI
+  float c[4] = {rgb[0], rgb[1], rgb[2], 1.0f};
+  const float r[4] = {ref[0], ref[1], ref[2], 1.0f};
+  e.drawn = true;
+  e.changed = e.committed = ImGui::ColorPicker4(label, c, ImGuiColorEditFlags_NoAlpha, r);
+  for (int k = 0; k < 3; ++k)
+    e.rgb[k] = e.changed ? c[k] : rgb[k];
+#else
+  (void)label;
+  (void)ref;
+  for (int k = 0; k < 3; ++k)
+    e.rgb[k] = rgb[k];
+#endif
+  return e;
+}
+double ImGuiBackend::ui_seconds() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext())
+    return ImGui::GetTime();
+#endif
+  return ariadne::Backend::ui_seconds();
+}
+float ImGuiBackend::hover_delay(bool brief) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext())
+    return brief ? ImGui::GetStyle().HoverDelayShort : ImGui::GetStyle().HoverDelayNormal;
+#endif
+  return ariadne::Backend::hover_delay(brief);
+}
+
+// §10.2 a tooltip with a document's options. Sizes and padding are document px at the UI's size
+// (ui_px), a percent one of the viewport's; the colours replace the style's PopupBg, Text and
+// Border for it alone. The font's size draws now; its family and weight once fonts load at run
+// time (TH7). The picture is the published image's texture, never drawn larger than its own
+// pixels at its scale.
+void ImGuiBackend::set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    return;
+  const ImVec2 screen = ImGui::GetMainViewport()->Size;
+  const auto extent = [](const ariadne::TooltipExtent &e, float across) {
+    if (!e.set())
+      return 0.0f;
+    return e.percent ? e.px(across) : ui_px(e.value);
+  };
+  const auto colour = [](const ariadne::ItemColor &c) {
+    return ImVec4(c.rgb[0], c.rgb[1], c.rgb[2], 1.0f);
+  };
+  fit_tip::Style st;
+  st.width = extent(o.width, screen.x);
+  st.height = extent(o.height, screen.y);
+  st.max_width = extent(o.max_width, screen.x);
+  st.max_height = extent(o.max_height, screen.y);
+  st.font_size = o.font_size > 0.0f ? ui_px(o.font_size) : 0.0f;
+  st.has_text = o.color.set;
+  st.text = colour(o.color);
+  st.has_fill = o.background.set;
+  st.fill = colour(o.background);
+  st.has_border = o.border.set;
+  st.border = colour(o.border);
+  st.no_border = o.no_border;
+  if (o.pad_x >= 0.0f || o.pad_y >= 0.0f) {
+    const ImVec2 theme = ImGui::GetStyle().WindowPadding;
+    st.has_padding = true;
+    st.padding = ImVec2(o.pad_x >= 0.0f ? ui_px(o.pad_x) : theme.x,
+                        o.pad_y >= 0.0f ? ui_px(o.pad_y) : theme.y);
+  }
+  if (const auto it = o.image.empty() ? m_images.end() : m_images.find(o.image);
+      it != m_images.end() && it->second.img.width() > 0 && it->second.img.height() > 0) {
+    // Its room from the picture's own size; its texture once GL is loaded (a context with none,
+    // as a test's, keeps the room and draws nothing in it).
+    const float k = ui_px(1.0f) / static_cast<float>(o.image_scale > 0.0 ? o.image_scale : 1.0);
+    st.image_size = ImVec2(static_cast<float>(it->second.img.width()) * k,
+                           static_cast<float>(it->second.img.height()) * k);
+    int W = 0, H = 0;
+#ifdef __EMSCRIPTEN__
+    const bool gl_loaded = true; // WebGL's entry points are functions, in every context
+#else
+    const bool gl_loaded = glad_glGenTextures != nullptr; // glad fills them in with a context
+#endif
+    if (gl_loaded)
+      st.image = static_cast<ImTextureID>(
+          static_cast<std::intptr_t>(image_texture(o.image.c_str(), W, H)));
+  }
+  fit_tip::show_styled(text, st);
+#else
+  (void)text;
+  (void)o;
+#endif
+}
+
+bool ImGuiBackend::item_shows_tooltip() {
+#ifdef CVC_ENABLE_IMGUI
+  return ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled); // as set_tooltip's
+#else
+  return false;
+#endif
+}
+
 void ImGuiBackend::item_badge(const char *text) {
 #ifdef CVC_ENABLE_IMGUI
   // Over the item just drawn (a picture), on the window's draw list, so the picture stays the item:
@@ -3007,9 +3329,11 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
 // paragraph is one group, so it is the last item afterwards. Each piece of a link is an item of
 // its own, submitted before the group closes, so it takes the pointer before the paragraph or a
 // clickable card around it; the first piece of each is a stop for keyboard navigation. Bold,
-// italic and both are the UI font's own faces where it has them (ImGuiOverlay::uiFontFace), else
-// synthesized: bold twice, a pixel apart; italic slanted (its glyphs' vertices sheared). Code is
-// on a FrameBg box; a link in TextLink's colour, underlined. A character the face has no glyph for
+// italic and both are the font's own faces where it has them (the UI font's, ImGuiOverlay::
+// uiFontFace, or those of the family a `font:` around it names), else synthesized: bold twice, a
+// pixel apart; italic slanted (its glyphs' vertices sheared). Code is in the monospace font
+// (ImGuiOverlay::monoFont) where there is one, on its baseline, on a FrameBg box; a link in
+// TextLink's colour, underlined. A character the face has no glyph for
 // is a box (for_each_drawable), and the event names the first.
 cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::TextRun> &runs,
                                                     const ariadne::RichTextOptions &o) {
@@ -3037,29 +3361,25 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   if (o.max_width > 0.0f)
     width = std::min(width, ui_px(o.max_width));
   width = std::max(width, fs); // a line holds at least a glyph or two
-  // Each style's face: the UI font's own file for it, else the nearest, what is left synthesized.
-  // Only for the UI font itself: a font a widget pushed has no faces here.
+  // Each style's face: the font's own file for it, else the nearest, what is left synthesized.
+  // Code's: the monospace font's.
   struct Face {
     ImFont *font;
     bool bold, italic; // drawn as the face's synthesized
   };
-  ImGuiIO &io = ImGui::GetIO();
-  const ImFont *ui_font =
-      io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
   constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
-  ImFont *own[4] = {font, nullptr, nullptr, nullptr}; // by bold | italic
-  if (font == ui_font)
-    for (unsigned st = 1; st < 4; ++st)
-      own[st] = ImGuiOverlay::uiFontFace(io, st);
+  ImFont *own[4], *mono[4]; // by bold | italic
+  text_faces(own, mono);
   const auto face_of = [&](unsigned style) {
     const unsigned st = style & (kBold | kItalic);
-    if (own[st])
-      return Face{own[st], false, false};
-    if (st == (kBold | kItalic) && own[kBold])
-      return Face{own[kBold], false, true};
-    if (st == (kBold | kItalic) && own[kItalic])
-      return Face{own[kItalic], true, false};
-    return Face{font, (st & kBold) != 0, (st & kItalic) != 0};
+    ImFont *const *faces = (style & ariadne::text_style::code) && mono[0] ? mono : own;
+    if (faces[st])
+      return Face{faces[st], false, false};
+    if (st == (kBold | kItalic) && faces[kBold])
+      return Face{faces[kBold], false, true};
+    if (st == (kBold | kItalic) && faces[kItalic])
+      return Face{faces[kItalic], true, false};
+    return Face{faces[0], (st & kBold) != 0, (st & kItalic) != 0};
   };
   const auto width_in = [&](ImFont *f, const char *b, const char *e) {
     return f->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
@@ -3179,18 +3499,20 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
       const int vtx0 = dl->VtxBuffer.Size;
       const ImFontBaked *baked = f.font == font ? nullptr : f.font->GetFontBaked(fs);
       const float f_ascent = baked ? baked->Ascent : ascent; // the face's own baseline
+      // Its baseline on the line's: another family's face (code's) has another ascent.
+      const float top = at.y + std::round(ascent - f_ascent);
       float x = at.x;
       for_each_drawable(f.font, p.text, [&](std::string_view s, char32_t missing) {
         const char *b = s.data(), *e = s.data() + s.size();
         const float w = width_in(f.font, b, e);
         if (missing == 0) {
-          dl->AddText(f.font, fs, ImVec2(x, at.y), col, b, e);
+          dl->AddText(f.font, fs, ImVec2(x, top), col, b, e);
           if (f.bold)
-            dl->AddText(f.font, fs, ImVec2(x + bold_dx, at.y), col, b, e);
+            dl->AddText(f.font, fs, ImVec2(x + bold_dx, top), col, b, e);
         } else { // a box from the x-height's top to the baseline, on whole pixels
           const float in = std::max(1.0f, std::floor(w * 0.15f));
-          dl->AddRect(ImVec2(std::round(x + in), std::round(at.y + f_ascent * 0.3f)),
-                      ImVec2(std::round(x + w - in), std::round(at.y + f_ascent)), col, 0.0f, 0,
+          dl->AddRect(ImVec2(std::round(x + in), std::round(top + f_ascent * 0.3f)),
+                      ImVec2(std::round(x + w - in), std::round(top + f_ascent)), col, 0.0f, 0,
                       box_line);
           if (ev.missing_glyph == 0)
             ev.missing_glyph = static_cast<std::uint32_t>(missing);
@@ -3198,7 +3520,7 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
         x += w;
       });
       if (f.italic) { // lean the glyphs right about the baseline
-        const float base_y = at.y + f_ascent;
+        const float base_y = top + f_ascent;
         for (int v = vtx0; v < dl->VtxBuffer.Size; ++v)
           dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
       }
@@ -3277,31 +3599,6 @@ void ImGuiBackend::progress_bar(const char *label, float fraction, const std::st
   }
 #else
   Backend::progress_bar(label, fraction, overlay);
-#endif
-}
-void ImGuiBackend::plot_lines(const char *label, const std::vector<float> &values, double lo,
-                              double hi, const std::string &overlay, double height) {
-#ifdef CVC_ENABLE_IMGUI
-  // Laid out as the progress bar is: the graph fills the line but leaves the label's width. ImGui
-  // shows the value under the mouse; FLT_MAX for a range fits it to the values.
-  const char *end = label ? ImGui::FindRenderedTextEnd(label) : label;
-  const bool labelled = label && end != label;
-  if (labelled)
-    reserve_label_width(label, in_flow_row());
-  const float width = labelled ? ImGui::CalcItemWidth() : -FLT_MIN;
-  const float a = lo < hi ? static_cast<float>(lo) : FLT_MAX;
-  const float z = lo < hi ? static_cast<float>(hi) : FLT_MAX;
-  ImGui::PushID(label ? label : "plot");
-  ImGui::PlotLines("##plot", values.empty() ? nullptr : values.data(),
-                   static_cast<int>(values.size()), 0, overlay.empty() ? nullptr : overlay.c_str(),
-                   a, z, ImVec2(width, ui_px(static_cast<float>(height))));
-  ImGui::PopID();
-  if (labelled) {
-    ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-    ImGui::TextUnformatted(label, end);
-  }
-#else
-  Backend::plot_lines(label, values, lo, hi, overlay, height);
 #endif
 }
 void ImGuiBackend::spinner(const char *label, double seconds, bool ascii) {
@@ -3671,20 +3968,31 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
 #endif
 }
 
-// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column; and
+// (ARIADNE_SHELL_SH20.md F2) the attention mark, a dot after its label, outside the label.
 bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+  const bool drawn = (tex != 0 && W > 0 && H > 0) || !look.letter.empty();
+  if (!drawn && !look.attention)
     return begin_menu(label);
   // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
   // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImDrawList *dl = ImGui::GetWindowDrawList();
-  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  const bool in_bar = ImGui::GetCurrentWindow()->DC.LayoutType == ImGuiLayoutType_Horizontal;
+  const bool open = ImGui::BeginMenuEx(label, drawn ? menu_icon_room().c_str() : nullptr);
   probe_menu_item(label);
-  draw_menu_look(dl, at, tex, W, H, look.letter);
+  const ImRect row(GImGui->LastItemData.Rect);
+  if (drawn)
+    draw_menu_look(dl, at, tex, W, H, look.letter);
+  if (look.attention) { // in the bar, in the gap after its title; in a menu, before its arrow
+    const float r = std::max(2.0f, ImGui::GetFontSize() * 0.17f);
+    const float x = in_bar ? row.Max.x + r + 1.0f : row.Max.x - ImGui::GetFontSize() * 1.25f - r;
+    dl->AddCircleFilled(ImVec2(x, row.Min.y + r + 2.0f), r,
+                        ImGui::GetColorU32(ImGuiCol_PlotHistogram));
+  }
   return open;
 #else
   (void)look;
@@ -4836,7 +5144,15 @@ bool ImGuiBackend::ask_save_path(const cvc::ariadne::SavePathRequest &req,
 void ImGuiBackend::begin_frame() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().begin_frame(); // §5.28 a long press
+  if (m_focusMain) { // SH20 focus_main_view, unless a modal prompt's shade holds the focus
+    m_focusMain = false;
+    const ImGuiWindow *shade =
+        ImGui::GetCurrentContext() ? ImGui::FindWindowByName(kModalShade) : nullptr;
+    if (ImGui::GetCurrentContext() != nullptr && !(shade && shade->WasActive))
+      ImGui::FocusWindow(nullptr);
+  }
 #endif
+  m_fontScopes.clear(); // ARIADNE_SPEC.md 10.2 the walk balances them; a frame starts with none
   if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
     const std::shared_ptr<SaveDialog> d = m_saveDialog;
     std::string path, error;
@@ -4896,7 +5212,17 @@ cvc::ariadne::FullscreenView ImGuiBackend::begin_fullscreen_view() {
   ImGui::SetNextWindowFocus(); // over everything, and the keys are its
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 255));
+  // A picture shown alone, over the look's scrim made opaque on its background (5.2); `default`'s
+  // is today's black.
+  ImU32 backdrop = IM_COL32(0, 0, 0, 255);
+  if (const ariadne::UiLook *look = m_look.get();
+      look &&
+      (!look->native || look->overridden.test(static_cast<std::size_t>(ariadne::UiRole::scrim)))) {
+    ariadne::UiColor bg = look->role(ariadne::UiRole::background);
+    bg.a = 255;
+    backdrop = ui_color_u32(ariadne::ui_over(look->role(ariadne::UiRole::scrim), bg));
+  }
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, backdrop);
   ImGui::Begin("##ari_fullscreen", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse);
@@ -5118,8 +5444,14 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
     }
     return;
   }
-  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads;
+  // under a canvas (ARIADNE_CANVAS.md 5.1), drawn over all of it.
   dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Canvas) {
+    if (mw.canvas)
+      draw_main_canvas(*mw.canvas);
+    return;
+  }
   if (look.show == ari::MainWindowShow::Color || mw.image.empty())
     return;
   int W = 0, H = 0;
@@ -5140,6 +5472,53 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
                  ImVec2(q.u1, q.v1));
 #else
   (void)mw;
+#endif
+}
+
+// ARIADNE_SHELL.md 4.14 the main view's frame rate. On the background draw list, so under every
+// window and the menu bar, and in no window, so it takes no input (a click there reaches the main
+// view). At the top right of the work area (below the main menu bar), on a plate of the window
+// colour so it reads over any scene, in the monospace font's regular face (ImGuiOverlay::monoFont)
+// at the UI's size; where the context has none (a host's own context that loadUiFonts did not
+// fill), in the current font, each character centred in a cell as wide as its widest digit, so the
+// digits stay put there too.
+void ImGuiBackend::draw_frame_rate(const std::string &text) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  if (text.empty() || io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
+    return;
+  ImFont *mono = ImGuiOverlay::monoFont(io, 0);
+  ImFont *font = mono ? mono : ImGui::GetFont();
+  const float size = ImGui::GetFontSize();
+  const auto advance = [&](char c) {
+    const char one[2] = {c, '\0'};
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, one).x;
+  };
+  float cell = 0.0f;
+  for (char c = '0'; c <= '9'; ++c)
+    cell = std::max(cell, advance(c));
+  const ImGuiStyle &style = ImGui::GetStyle();
+  const ImGuiViewport *vp = ImGui::GetMainViewport();
+  const ImVec2 pad = style.FramePadding;
+  const float margin = std::floor(style.ItemSpacing.x);
+  const float right = std::floor(vp->WorkPos.x + vp->WorkSize.x - margin);
+  const float top = std::floor(vp->WorkPos.y + margin);
+  const ImVec2 p0(std::floor(right - cell * static_cast<float>(text.size()) - 2.0f * pad.x), top);
+  const ImVec2 p1(right, std::floor(top + size + 2.0f * pad.y));
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  dl->AddRectFilled(p0, p1, ImGui::GetColorU32(ImGuiCol_WindowBg, 0.7f), style.FrameRounding);
+  const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+  float x = p0.x + pad.x;
+  for (char c : text) {
+    if (c != ' ') {
+      const char one[2] = {c, '\0'};
+      dl->AddText(font, size, ImVec2(std::floor(x + 0.5f * (cell - advance(c))), p0.y + pad.y), ink,
+                  one);
+    }
+    x += cell;
+  }
+#else
+  (void)text;
 #endif
 }
 
@@ -5301,6 +5680,59 @@ ariadne::CustomEdit ImGuiBackend::custom_widget(const char *type, const std::str
 void ImGuiBackend::install(cvc::ariadne::Runtime &rt, ImGuiOverlay &overlay) {
   cvc::ariadne::Runtime *r = &rt;
   overlay.setDrawCallback([r] { r->render(); });
+  m_overlay = &overlay;
+}
+
+#ifdef CVC_ENABLE_IMGUI
+struct ImGuiBackend::HostStyle {
+  ImGuiStyle style;
+};
+#else
+struct ImGuiBackend::HostStyle {};
+#endif
+
+// docs/roadmap/ARIADNE_THEMES.md 5.2. The runtime calls it once a change, before the frame.
+void ImGuiBackend::apply_ui_look(const cvc::ariadne::UiLook &look) {
+  m_look = std::make_shared<const cvc::ariadne::UiLook>(look);
+#ifdef CVC_ENABLE_IMGUI
+  if (m_overlay) {
+    // The overlay's own style, built on the one it captured: its next frame derives the live
+    // style from it, colours and scaled sizes together. Nothing here touches the current context,
+    // which may be another app's overlay's.
+    if (const ImGuiStyle *host = m_overlay->hostStyle())
+      m_overlay->setBaseStyle(imgui_style_for_look(look, *host));
+  } else if (ImGui::GetCurrentContext() != nullptr) {
+    // No overlay (setImGuiContext): the context's style as the host left it, taken at the first
+    // look. The host's scale is its own business: the style is the look's at that size.
+    if (!m_hostStyle)
+      m_hostStyle = std::make_shared<HostStyle>(HostStyle{ImGui::GetStyle()});
+    ImGui::GetStyle() = imgui_style_for_look(look, m_hostStyle->style);
+  }
+#endif
+  // The UI's size (Q1): a `scale` leaf sets it; when the leaf goes, the host's own size again.
+  if (m_overlay) {
+    if (look.scale_chosen) {
+      if (m_hostUiScale < 0.0f)
+        m_hostUiScale = m_overlay->uiScale();
+      if (m_overlay->uiScale() != look.scale)
+        m_overlay->setUiScale(look.scale);
+    } else if (m_hostUiScale >= 0.0f) {
+      m_overlay->setUiScale(m_hostUiScale);
+      m_hostUiScale = -1.0f;
+    }
+  }
+  if (m_lookHandler)
+    m_lookHandler(look);
+}
+
+cvc::ariadne::UiLookSupport ImGuiBackend::ui_look_support() const {
+  cvc::ariadne::UiLookSupport s;
+#ifdef CVC_ENABLE_IMGUI
+  s.colors = cvc::ariadne::UiLookSupport::Colors::all;
+  s.metrics = cvc::ariadne::UiLookSupport::Metrics::all;
+#endif
+  s.system_mode = m_tellsSystemMode;
+  return s;
 }
 
 void ImGuiBackend::setImGuiContext(ImGuiContext *ctx) {

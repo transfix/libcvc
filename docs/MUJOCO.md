@@ -439,6 +439,378 @@ and `robot_mass` is the model's mass, not the rules' body mass.
 
   Its power plot follows the robot, not the box.
 
+### Rough ground: a trained network (`g1_network_rough()`)
+
+unitree_rl_gym's network was trained on flat ground, and on rough ground it trips: of 90 tries
+over eleven courses (below) it crosses 42, and none over 6 cm bumps, a 15 degree hill or 8 cm
+steps. `g1_network_rough()` is that network trained on, on
+this G1, over rough and sloped ground. Same shape, same inputs and outputs, same servos and
+controller, so it is a drop-in: `g1_walker_options::network = &g1_network_rough()`, or
+`walk_policy: 1` on an Ariadne `humanoid@1` controller (`walk_policy: 0`, the default, keeps
+unitree_rl_gym's).
+
+**How it was trained.** cy-pca/mujoco-characters `training/g1train` (cy-pca/mujoco-characters#5):
+recurrent PPO on MuJoCo Warp 4.0.0, 4096 worlds on one 8 GB laptop GPU (RTX 4070 Laptop), 1500
+iterations in 6.0 h (restarted once from its iteration-600 checkpoint, after the machine rebooted).
+The weights here are iteration 1200's (4.7 h in), the best of every 50th iteration from 600 on in a
+90-try evaluation (below). The robot is this one: the Menagerie's G1 with its battery (35 kg), the
+policy's servos, each motor's torque limited to the Menagerie's force range, a 2 ms step, the policy
+at 50 Hz. The actor starts from unitree_rl_gym's weights; the critic sees more (the true velocity,
+the ground's heights around the robot, contact forces, the randomized friction, mass and gains).
+
+- **Ground.** 8 m tiles in ten levels of twelve kinds, as height fields of 0.25 m cells: flat,
+  slopes up and down (to 17 degrees), rough slopes, bumps (to 5 cm), waves (to 12 cm), blocks (to
+  10 cm) and stairs up and down (to 10 cm steps). A world that walks out its 20 s episode
+  tracking within 0.25 m/s goes up a level; one that falls or tracks worse than 0.5 m/s goes down.
+- **Randomized.** The feet's friction (0.3 to 1.25), 1 kg less to 2 kg more on the torso, the
+  servos' kp and kd (±10 %), shoves to 1 m/s every 4 to 8 s, noise on what the actor sees.
+- **Rewarded** as unitree_rl_gym's G1 is (tracking, a level and upright body, a 0.8 s gait with
+  8 cm swings, smooth joints), plus three terms for rough ground and its battery: the motors'
+  squared torque and positive power, and stumbling (a foot's force mostly sideways).
+- **Its weights** are in `src/cvc/physics/g1_rough_weights.cpp`, written by
+  `tools/walk_policies/gen_g1_trained_weights.py` from `g1_rough.npz` (checked by its sha256;
+  the file is in mujoco-characters' `src/mjchar/policies/`). They carry unitree_rl_gym's licence
+  notice, since they were trained on from its weights.
+- **Training curves and settings.** In mujoco-characters `training/runs/rough-v1/`:
+  `config.json` (every setting), `log.csv` (each iteration), `curves.png`, and `picks.csv`
+  (each checkpoint's evaluation).
+
+**Crossing rough ground** (`G1Walker.CrossesRoughGroundWithTheRoughNetwork`). Each course is a
+height field of 0.25 m cells, 8 m wide: 3 m of flat run-up from the start, 10 m of the feature,
+then flat; the robot has crossed once its pelvis is 1 m past the feature. It is told 0.6 m/s
+forward and must cross without falling, within 4 s plus 1.6 times the time it should take. The
+courses are drawn from a seed by the same steps as mujoco-characters' `g1train.evaluate`, so the
+two agree on the ground. Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0, the 35 kg robot:
+
+| Course | `g1-rough` | W | CoT | `g1-rlgym` | W | CoT |
+|---|---|---|---|---|---|---|
+| flat | crossed, 23.7 s | 213 | 1.05 | crossed, 23.3 s | 326 | 1.58 |
+| bumps 4 cm | crossed, 23.6 s | 234 | 1.15 | crossed, 23.9 s | 370 | 1.84 |
+| waves 10 cm | crossed, 23.7 s | 213 | 1.05 | crossed, 22.6 s | 344 | 1.62 |
+| hill 10° | crossed, 23.9 s | 225 | 1.12 | crossed, 26.9 s | 323 | 1.80 |
+| valley 10° | crossed, 23.6 s | 226 | 1.11 | fell at 7.3 m | 407 | |
+| steps 5 cm | crossed, 23.8 s | 218 | 1.08 | fell at 12.6 m | 348 | |
+| blocks 6 cm | crossed, 23.7 s | 220 | 1.08 | fell at 9.6 m | 380 | |
+
+W is the mean draw over the crossing from the walker's books (motors, copper and the 107.2 W
+idle), CoT its cost of transport. The rough-ground network draws about a third less at the same
+speed: its training charged for squared torque and positive power.
+
+The same courses and harder ones in `g1train.evaluate` (CPU MuJoCo 4.0.0, Python), 90 tries
+each: bumps and blocks from 4 seeds, the others from 2 starting offsets, each at 0.6, 0.8 and
+1.0 m/s:
+
+| Course | `g1-rough` crossed | its CoT | `g1-rlgym` crossed | its CoT |
+|---|---|---|---|---|
+| flat | 6 of 6 | 0.88 | 5 of 6 | 1.27 |
+| bumps 2 cm | 12 of 12 | 0.90 | 10 of 12 | 1.31 |
+| bumps 4 cm | 12 of 12 | 0.95 | 1 of 12 | 1.12 |
+| bumps 6 cm | 8 of 12 | 1.14 | 0 of 12 | |
+| waves 10 cm | 6 of 6 | 0.89 | 5 of 6 | 1.29 |
+| hill 10° | 6 of 6 | 0.98 | 4 of 6 | 1.29 |
+| valley 10° | 6 of 6 | 0.96 | 3 of 6 | 1.52 |
+| hill 15° | 6 of 6 | 1.08 | 0 of 6 | |
+| steps 5 cm | 6 of 6 | 0.96 | 4 of 6 | 1.41 |
+| steps 8 cm | 5 of 6 | 1.03 | 0 of 6 | |
+| blocks 6 cm | 12 of 12 | 0.90 | 10 of 12 | 1.25 |
+| all | 85 of 90 | | 42 of 90 | |
+
+CoT is the mean over the crossings, at all three speeds (it falls as the speed rises, the idle
+draw being spread over more metres).
+
+At 0.6 m/s on the libcvc test's courses the two evaluators agree to about 0.01 in cost of
+transport but on the 10 degree hill (1.12 here, 1.22 in Python). They are not bit for bit the same
+(Python's runner is not the walker), so a marginal crossing can go either way between them.
+
+### Getting up after a fall (`g1_getup_policy`)
+
+A walking network cannot get up: on its back or face it flails. `g1_getup_policy`
+(`cvc/physics/getup_policy.h`) is a network trained for that alone, and `g1_walker` hands over to
+it when the robot falls (`g1_walker_options::getup = &g1_network_getup()`):
+
+- **When.** The walker is fallen (`fallen()`: the pelvis under 0.5 m over the ground, or the
+  torso tilted past 60 degrees).
+  It resets the get-up policy from the joints' angles where they lie and drives all 29 joints
+  with the policy's servos (the stand mode's gains are dropped).
+- **What it drives.** 23 joints: the legs, the waist, and each arm's shoulder (pitch, roll, yaw)
+  and elbow. The wrists stay at the stand pose. Its inputs (75): the pelvis's spin, gravity in
+  pelvis axes, those joints' angles less the stand pose, their speeds, and its last action. It
+  has no command and no clock. An LSTM of 128 units, then 64 ELU units; actions x 0.5 plus the
+  stand pose, at 50 Hz.
+- **Back to walking.** Once the pelvis has been over 0.70 m and upright (its z axis's z over
+  0.9), moving under 0.3 m/s, for `getup_settle` seconds (0.5 by default), the walking controller
+  takes the robot back from its start, standing (`g1_walk_controller::reset_standing`): it holds
+  the stance the robot got up into, each foot turned flat, and eases the legs from the get-up
+  policy's targets and gains to the stand mode's, as it does when a walk stops. Not the stand pose:
+  servos snapping the legs to it with the feet planted would push the body over. Then it walks
+  on its command.
+- **As an avatar.** `get_up` on a `humanoid@1` controller (seconds, 0 to 600; 0 by default)
+  gives the robot that long to get up before it is stood up again where it fell, as a fallen
+  robot is at once without it.
+
+**How it was trained** (`g1train`'s `--task getup`, cy-pca/mujoco-characters#5): on a plane, 512
+worlds for the first 250 iterations and 1024 after, each episode starting from a bank of falls made
+in simulation (dropped from 1.1 m in random poses and orientations, or knocked over standing, set
+moving at 1.5 to 3.5 m/s), 10 s per episode, 2000 iterations in 4.3 h. The weights here are
+iteration 1700's (3.8 h in), the best of every 50th from 1700 on (`picks.csv`). The friction of
+every contact with the robot is drawn from 0.1 to 1.25 (ice to rubber). While it learns, a crane
+lifts at the torso: a share of the robot's weight while the pelvis is under 0.45 m, fading to
+nothing at the standing height, the share rising while few of them get up and falling as more do
+(from 50 %, up to its 60 % cap, then down to none from iteration 1300 on). Rewarded for height and
+uprightness; with the torso upright, for the legs nearing their stand pose; standing, for the stand
+pose, standing still and feet down. Charged for each of the pelvis, torso, knees and hips on the
+ground, the pelvis's speed, torque, power, joint speed and acceleration, action changes and joint
+limits. The legs' term, the ground contacts and the pelvis's speed were each added when a run
+settled short of standing: bouncing on the crane, kneeling upright, squatting and shuffling about
+(mujoco-characters `training/runs/getup-v1/changes.jsonl`). Curves and settings: mujoco-characters
+`training/runs/getup-v1/`.
+
+**Getting up** (`G1Walker.GetsUpAfterAFall`): standing, shoved over by 60 N s on the torso from
+each of 8 directions, it is up again (the walking controller back) after all 8, and walks off
+at 0.5 m/s each time. Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0, on the floor:
+
+| Shove from | Up after the fall | Energy getting up | Mean draw |
+|---|---|---|---|
+| 0° | 2.48 s | 4736 J | 1910 W |
+| 45° | 2.66 s | 3718 J | 1398 W |
+| 90° | 3.30 s | 7392 J | 2240 W |
+| 135° | 2.38 s | 3639 J | 1529 W |
+| 180° | 2.64 s | 4252 J | 1611 W |
+| 225° | 2.62 s | 4958 J | 1892 W |
+| 270° | 2.78 s | 3978 J | 1431 W |
+| 315° | 4.20 s | 8308 J | 1978 W |
+
+The energy is the walker's books (motors, copper and idle) from the fall to standing; getting up
+draws six to ten times what walking does.
+
+Over friction (`g1train.getup_eval`, the same shove and the same test of standing, on CPU
+MuJoCo, every robot collision geom's friction set): 24 directions each, up after 24 of 24 at
+friction 1.0 (4.3 s on average), 24 of 24 at 0.6 (3.8 s), 24 of 24 at 0.3 (5.0 s) and 20 of 24 at
+0.1, ice (6.9 s). On ice it takes longer and sometimes does not manage within 15 s.
+
+### Arm swing (`g1_network_arms()`)
+
+unitree_rl_gym's network and the rough-ground one hold the arms still at the stand pose, the
+forearms out in front. `g1_network_arms()` is the rough-ground network trained on to swing them:
+each arm against its own leg, as people walk. Select it with `g1_walker_options::network =
+&g1_network_arms()` or `walk_policy: 2` on a `humanoid@1` controller.
+
+- **What it drives.** The 12 leg joints and 6 arm joints: each arm's shoulder pitch and roll and
+  its elbow (`g1_walk_policy::arm_joints()`). Its inputs are the 47 of the others and 18 more:
+  those arm joints' angles less their walking pose, their speeds and its last action for them.
+  Their walking pose (`arm_pose()`) hangs the arms a little out from the body with the elbows 25
+  degrees from straight. The waist, the shoulders' yaw and the wrists stay at the stand pose.
+- **Standing.** In the stand mode the arms ease over the same 0.3 s from where they swung to
+  their walking pose and are held there.
+- **How it was trained** (`g1train`'s `--arms`, cy-pca/mujoco-characters#5): from the rough-ground
+  network, its new inputs' and outputs' weights starting at zero (so it starts walking as that one
+  does, its arms held), over the same ground, 4096 worlds, 400 iterations in 1.8 h; the weights here
+  are iteration 350's, the best of 300, 350 and 400 in the 90-try evaluation. Two terms are added to
+  the rough-ground rewards: each shoulder's pitch following 0.8 times its own hip's pitch, reversed,
+  about the hip's running mean over 0.8 s (a leg back, its arm forward), and the elbows and
+  shoulders' roll near their walking pose. The motors' torque and power are charged for the arms as
+  for the legs.
+
+**Swinging** (`G1Walker.SwingsItsArmsWithTheArmsNetwork`): walking at 0.8 m/s on the floor, each
+shoulder's pitch swings against its own hip's (correlation below −0.5) by at least 0.05 rad, and
+the walk tracks as the rough-ground network's does. Windows x86_64, MSVC 19.44 Release, MuJoCo
+4.0.0:
+
+| Network | Speed | Draw | CoT | Shoulder swing (left / right) | Against the hip |
+|---|---|---|---|---|---|
+| `g1-arms` | 0.804 m/s | 225.7 W | 0.82 | 0.115 / 0.131 rad | −0.99 / −0.96 |
+| `g1-rough` | 0.806 m/s | 230.0 W | 0.83 | 0.008 / 0.008 rad | +0.61 / +0.28 |
+
+Swinging its arms costs it nothing: it draws a little less than the rough-ground network at the same
+speed, whose arms, held, only shake (0.008 rad). On the 90 tries of the rough-ground table it
+crosses 86 (the rough-ground network 85), its arms swinging 0.125 rad on average, against the hip at
+−0.94.
+
+## The Go2 lab (`cvc::physics::legged_robot`, `legged_plant`)
+
+The C-PHAST lab's plant (Phase 6 of `docs/roadmap/PH-COMPOSE-ROADMAP.md`): the Unitree Go2 from
+the Menagerie under a locomotion controller, with velocity commands, direct joint commands,
+pushes, and state, contact and energy readouts. The controller is a stand-in until trained Go2
+checkpoints come; a converted checkpoint replaces it without other changes (docs/LEGGED_POLICY.md).
+
+Headers: `cvc/physics/legged_robot.h` (the robot), `cvc/physics/go2_gait.h` (the stand-in),
+`cvc/physics/legged_policy.h` (checkpoints), `cvc/physics/legged_plant.h` (nav). Test:
+`physics_legged_test`. Python: `pycvc.legged_robot`, `pycvc.legged_plant`
+(`test_pycvc_legged.py`). Example: `examples/legged/go2_lab.py`.
+
+```cpp
+cvc::physics::legged_robot_options o;
+o.model = menagerie + "/unitree_go2/scene.xml";
+o.terrain = field;                          // or the model's floor
+cvc::physics::legged_robot go2(o);          // the stand-in, standing
+go2.set_command(0.4, 0.0, 0.3);             // forward m/s, left m/s, yaw rate rad/s
+go2.step(50);                               // 50 control periods of 20 ms
+go2.push(go2.base(), {0, 150, 0}, {}, 0.1); // 150 N on the base for 100 ms
+go2.feet();                                 // each foot: down, the ground's force on it
+go2.energy().total();                       // J drawn from the battery
+```
+
+**Inputs.**
+
+- `set_command(vx, vy, wz)`: the controller's velocity command in the heading frame, clipped to
+  its range.
+- `set_joint_targets(q)` / `set_joint_torques(tau)`: the joints directly, in the controller's
+  joint order, past the controller until `use_controller()`. Targets go to MuJoCo's position
+  servos with the controller's gains (or `set_joint_gains`'); torques go to the motors, clamped
+  to their ranges.
+- `push(body, force, torque, duration)` and `push_at(body, force, point, duration)`: external
+  wrenches on any body, for whole MuJoCo steps (at least one), or held until `clear_pushes()`.
+  `push_at`'s point is fixed in the body, and its moment is taken about the body's centre of mass
+  at every step.
+
+**Outputs.** The base: pose, velocities (world and heading frame), height over the ground under
+it, `up_z`. The joints: angles, speeds, the torques the last step applied, the last commands. The
+feet: down, the ground's force on each (summed over its contacts with the ground), its centre.
+`body_contacts()`: the ground touching anything but a foot. `trunk_contacts()`: those on the trunk,
+the base or a body hung from it directly (the Go2's hips). `fallen()`: the base under 0.12 m,
+tilted past 60°, or the trunk on the ground. A thigh or shin brushing the ground while the Go2
+catches itself is a stumble, not a fall. Energy (below). `save()` / `restore()` / `digest()` replay
+a run to the bit, pushes and controller included (`Go2Lab.SnapshotsReplay`).
+
+### The stand-in controller (`go2_gait_controller`)
+
+A hand-written trot, not a trained policy. It runs at 50 Hz, like the policies it stands in for,
+over 10 MuJoCo steps of 2 ms, and its servos hold kp 100, kd 3 (N m/rad, N m s/rad).
+
+- **Stand.** The feet under the hips at 0.27 m (the base settles at 0.259 m), placed with
+  the leg's inverse kinematics (`go2_leg_ik`, which matches MuJoCo's model to 1e-16 m), plus
+  gravity feed-forward: each stance foot's share of m g through the leg's Jacobian, as a target
+  offset of J^T f / kp.
+- **Trot.** Diagonal pairs (FL with RR, FR with RL), 0.36 s period, 7 cm swing height. A landing
+  point from Raibert's rule (half the stance's travel at the measured velocity, plus 0.17 s times
+  the velocity error), held within 15 cm of the stand place. Stance feet sweep back at the
+  commanded velocity. An integral term on the low-passed velocity error corrects the speed, and
+  the command ramps at 1 m/s² (2 rad/s² in yaw).
+- **When to step.** It stands still at a zero command. It starts trotting when commanded, or when
+  a push moves the base faster than 0.4 m/s (or turns it faster than 1 rad/s), so it catches
+  itself by stepping. It goes back to standing once it has been calm (within 0.15 m/s and
+  0.3 rad/s of the command) for 0.3 s, with every foot within 4 cm of its stand place.
+- **Range.** vx −0.4 to 0.5 m/s, vy ±0.3 m/s, yaw rate ±1.2 rad/s.
+- **The joints.** The Menagerie gives every Go2 joint 2 N m s/rad of viscous damping. Unitree's
+  URDF gives none, and it lists the hips and thighs at up to 30.1 rad/s (the knees 15.7), where
+  2 N m s/rad would hold a hip near 12 rad/s at full torque. legged_gym and IsaacLab train their
+  Go2s with none. So the stand-in sets it to 0 (`go2_gait_options::joint_damping`; NaN keeps the
+  model's) and keeps the Menagerie's armature (0.01 kg m²) and dry friction (0.2 N m). With the
+  Menagerie's damping, the trot asked for 0.5 m/s made 0.34 m/s, and its motors drew 324 W
+  (in the Python prototype, 190 W of the joints' 225 W went into the damping).
+
+It was tuned in a Python prototype on the same MuJoCo and model, and ported line for line. Tracking
+(`Go2Lab.TracksVelocity`, the mean over 2 s after 3.5 s of ramp and settling):
+
+| Command (forward m/s, left m/s, yaw rad/s) | Mean (forward, left, yaw) | Lowest up_z |
+|---|---|---|
+| (0.4, 0, 0) | (0.399, 0.005, −0.001) | 1.000 |
+| (−0.3, 0, 0) | (−0.299, 0.004, −0.004) | 1.000 |
+| (0, 0, 1.0) | (−0.000, 0.004, 0.997) | 1.000 |
+| (0.3, 0, 0.5) | (0.299, 0.005, 0.497) | 1.000 |
+| (0, 0.2, 0) | (−0.000, 0.204, −0.003) | 1.000 |
+
+### Push recovery
+
+`Go2Lab.RecoversFromPushes`: the Go2 stands 1 s and is pushed on its base for T ms. It has
+recovered when, after 3 s, it has not fallen and stands upright (up_z > 0.9) at its height
+(base > 0.2 m). It steps to catch itself. A thigh or shin touching down on the way is a stumble,
+not a fall (`fallen()` counts only the trunk).
+
+| Push on the base | Recovered | Lowest up_z | Drift |
+|---|---|---|---|
+| 150 N left, 100 ms | yes | 0.951 | 0.08 m |
+| 150 N right, 100 ms | yes | 0.926 | 0.05 m |
+| 175 N forward, 100 ms | yes | 0.962 | 0.05 m |
+| 250 N backward, 100 ms | yes, stumbling: a thigh or shin touched down | 0.887 | 0.09 m |
+| 60 N left, 500 ms | yes | 0.888 | 0.09 m |
+| 600 N left, 100 ms | no: it falls | | |
+
+The largest push it recovers from (`CVC_LEGGED_MEASURE=1 physics_legged_test
+--gtest_filter=Go2Lab.MeasurePushLimits`, or `examples/legged/go2_lab.py table`; 25 N steps):
+
+Stepping (the stand-in as it is), newtons:
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 450 | 225 | 125 | 75 |
+| Forward | 750 | 200 | 100 | 75 |
+| Backward | 750 | 400 | 200 | 100 |
+
+Standing only (`go2_gait_options::stepping = false`):
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 300 | 150 | 75 | 50 |
+| Forward | 425 | 225 | 125 | 75 |
+| Backward | ≥ 800 | 475 | 250 | 125 |
+
+Each cell is the last push before the first one that fails, counting up from 25 N in 25 N steps
+(to 800 N). Past it a push is not sure to fell the robot: forward for 100 ms, 225 and 275 N fell
+it while 250 N and 300–400 N did not, because whether the catch step lands depends on where the
+feet are in the trot when the push wakes it. Stepping widens the margins sideways (225 N against
+150 N for 100 ms) and for short shoves. Backward, and forward for 100 ms or longer, standing
+braced does as well or better: the stand-in's catch step is a crude one, and a trained policy
+should beat both rows.
+
+### Energy: what the Go2 draws (`legged_power_model`)
+
+Booked each MuJoCo step as the G1's are (above): the joints' positive mechanical power (no
+regeneration), the windings' copper loss b τ², and an idle draw. `energy()` holds the books since
+the start (or the last `reset`), `power()` the last step's draw, `distance()` the base's horizontal
+path, and `cost_of_transport()` the energy over m g distance.
+
+`go2_power_model()`:
+
+| Part | Value | Where from |
+|---|---|---|
+| Copper, hips and thighs | 0.117 W/(N m)² | The Go2's joint motor as torn down and measured by Simplexity (phase resistance 0.44 Ω line to line, delta, so 0.22 Ω per star phase; back-EMF 0.22 V s/rad line to line, taken as RMS, so Kt = 1.5 × 0.22 × √(2/3) = 0.269 N m/A at the rotor), behind its 6.22:1 planetary gear (1 + 47/9): b = (3/2) R / Kt² / G² at the joint |
+| Copper, knees | 0.032 W/(N m)² | The same motor behind the knee's further 1.92:1 linkage (the Menagerie's knee range, 45.43 N m against 23.7) |
+| Idle | 122 W | Fitted, not measured: Unitree gives "about 1-2 h" on the Go2's standard battery (8000 mAh at 29.6 V, 236.8 Wh). The idle is what makes an hour split between standing and trotting at 0.5 m/s under the stand-in last 1.5 h. A real Go2's motors may draw more under its own controller, which would leave less for the idle |
+
+What it draws (`Go2Lab.Energy`; the model's mass is 15.2 kg):
+
+| | Draw | Motors (mechanical + copper) | Idle | Cost of transport |
+|---|---|---|---|---|
+| Standing | 129.2 W | 7.2 W, holding its weight | 122 W | |
+| Trotting at 0.5 m/s (2.55 m in 5 s) | 185.8 W | 63.8 W (41.9 + 21.9) | 122 W | 2.44 (0.84 for the motors alone) |
+
+An hour half standing, half trotting draws 157.5 Wh: the 236.8 Wh battery lasts 1.50 h
+(`Go2Lab.Energy` holds the fit to 1.5 ± 0.1 h).
+
+### Nav on Go2s (`legged_plant`, `plant_host` "legged:go2")
+
+`plant_host::use(sim, "legged:go2")` (or "legged", or the state tree's `nav_plant.vehicle`) puts a
+`sim_world`'s agents on Go2s: `plant_kind::legged`, "legged" in the binding's `plant` and
+`nav_sim_world_plant_kind`. nav's bicycle command becomes the controller's: the speed is the last
+command plus accel × dt, clamped to the controller's range, and the yaw rate is that speed times
+tan(steer) over a 0.387 m wheelbase (the hips, front to rear). The drive plans with the robot's
+envelope: 1 m/s² either way, its top speed, 0.5 m/s² sideways, a 0.6 rad lock, and its outline
+(0.31 m wide, 0.35 m ahead and behind). nav reads the base's centre back.
+
+- **Each robot is its own MuJoCo model.** It stands on the geometry's first height field (which
+  must be in metres) or a flat ground at `ground_z`, and touches nothing else: not the buildings,
+  not the other robots.
+- **A fallen robot gets up.** After `right_after` seconds fallen (2 s), it is stood up where it
+  lies, its heading kept (`righted(i)` counts these).
+- **What it reports.** `energy_step(i)` is what the robot drew over the tick. `sample(i)` gives its
+  attitude, roll rate, its four feet as wheels (down: in contact), and the feet's lateral load
+  transfer.
+- **The model.** `plant_host_options::legged.robot.model`, else `unitree_go2/scene.xml` under
+  `CVC_MUJOCO_MENAGERIE`. Without MuJoCo in the build, "legged" falls back to the bicycle.
+
+`LeggedPlant.DrivesNavAgents`: an agent sent from 3 m west of the centre to 6 m east walks
+2.73 m east in 6 s (100 nav ticks of 60 ms, 30 MuJoCo steps each), drawing 1106 J, and nav's
+snapshot puts it where the robot's base is.
+
+### Timing
+
+On one core of an Intel Core Ultra 9 185H (MSVC 19.44, Release), trotting at 0.5 m/s: 788 µs a
+control period (10 MuJoCo steps of 2 ms, the stand-in, the energy books), 25× real time
+(`CVC_LEGGED_MEASURE=1`, `Go2Lab.MeasurePushLimits`). The push table above took 55 s.
+`examples/legged/go2_lab.py walk` runs at 30× real time from Python; under a converted
+five-layer MLP policy, 22×.
+
 ## Python (`pycvc.mujoco_robot`)
 
 `bindings/pycvc/pycvc_mujoco.i` puts the robot in every pycvc. Without `CVC_WITH_MUJOCO`,
@@ -490,16 +862,58 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   The result has the settled and final height, tilt and speed, the worst tilt and the largest
   displacement, fell or recovered, and the energy books.
 
+
+### `cvc mujoco walk`: the G1's pose stream, for another engine
+
+```bash
+# serve it, as a relay would, to a viewer whose Hello is "unreal" (Ctrl-C ends it)
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --listen 127.0.0.1:7465 --loop
+# or record it, with MuJoCo's own pose of every body to check a reader against
+cvc mujoco walk deps/share/mujoco-menagerie/unitree_g1/scene.xml --record g1_tour.cvcpose \
+    --bodies g1_tour_bodies.csv --bodies-every 4
+```
+
+`walk` runs `g1_walker` on a script of velocity commands. It drives the walker as a room drives a
+humanoid@1 avatar (`avatar_world::drive_humanoid`): each holon tick advances MuJoCo by the steps
+that tick reaches, and a fall stands the G1 up again where it fell. Its pose goes out as a relay
+sends a viewer's. The stream is a `pose_stream_encoder`'s snapshots every `--send-every` ticks
+(default 2, so 60 a second at the default `--rate` of 120). Each snapshot carries the avatar's
+feet (`walker_feet`) as its pose and the humanoid@1 joint block about 30 times a second. A
+keyframe comes every 2 s, and the stream restarts whenever a viewer connects or leaves.
+
+- `--script` takes either `tour`, the built-in 28 s script, or a file of lines `t vx vy wz`. Each
+  line's command holds until the next line's time, and the last line's `t` ends the script. The
+  tour stands, walks at 0.5 m/s, walks while turning, runs at 1 m/s, turns the other way, steps
+  aside, then stops. `--seconds` cuts the run short, and `--loop` repeats the script.
+- `--listen HOST:PORT` serves the stream on a WebSocket (`state_transport_ws`, so it needs
+  `CVC_ENABLE_WS`), paced to the wall clock. It writes only to connections whose Hello carries
+  the node id `--viewer` (default `unreal`). Each binary message is one transport `Frame`
+  (`proto/state_transport.proto`) with its `pose_snapshot` set, exactly as a relay's WebSocket
+  sends it.
+- `--record FILE` writes a `.cvcpose` recording. Its layout:
+  1. `CVCPOSE1`;
+  2. a little-endian uint32 giving the length of a JSON header, then the header itself, e.g.
+     `{"format":"cvcpose","version":1,"tick_hz":120,"pid":"g1","skeleton":"g1",...}`;
+  3. the frames, each a little-endian uint32 length followed by one `Frame` holding a pose
+     snapshot (`encode_pose_snapshot_frame`, `pose_snapshot.h`), in the order sent.
+
+  Read it with `pose_stream_decoder`, after `decode_pose_snapshot_frame` on each frame.
+- `--bodies FILE` writes a CSV with columns `tick,body,x,y,z,qw,qx,qy,qz`. Each row is MuJoCo's
+  world pose of one of the G1's 30 bodies (`g1_body_name`), taken at a tick whose snapshot
+  carries a joint block (or at every Nth such tick, with `--bodies-every N`). The block's
+  kinematics (`g1_body_poses`), run on the stream's feet plus the block's pelvis, give the same
+  poses to within the stream's quantization: 1 mm, 1/32767, and 2^-16 of each joint's range. A
+  reader in another engine checks its decoder and skeleton against these rows.
+
+The command prints `{"ticks", "tick_hz", "snapshots", "joint_blocks", "falls", "walked_m"}`.
+CVC-DBG/unreal_simulator's `CvcPose` module reads this stream: live, from `--listen`, or from a
+recording. Its G1 pawn poses the Menagerie's meshes from it.
+
 ## Not here yet
 
-- **A `legged` plant kind (`legged:go2` in `plant_host`).** Left for later. A `nav` plant takes
-  `command(steer, accel)` for a bicycle, and turning that into leg motion needs a locomotion
-  policy, which libcvc does not have yet. Without one, a `legged:go2` agent would stand still
-  while nav plans as if it were driving, and the drift that `sim_world` measures would be all
-  error. It fits once there is a policy that maps (vx, yaw rate) to joint targets: trained Go2
-  checkpoints from the C-PHAST authors, or one trained on MuJoCo. Then `plant_kind::legged`
-  follows the dynamic plants' pattern. The G1 has such a policy now (Walking, above); the Go2
-  does not.
+- **Trained Go2 policies.** The Go2 lab runs a hand-written stand-in (The Go2 lab, above). A trained
+  checkpoint drops in through docs/LEGGED_POLICY.md's format. None has been run yet: the fixtures
+  that test the converter are random networks.
 - **Coupling to the Jolt world, for the Go2.** The G1 avatar is coupled both ways through its
   proxy (Walking, above: "As an avatar"). The Go2 is not coupled to a Jolt world yet.
 - **The gym itself.** The binding gives a gym's `reset` / `step` and readouts. A scenario
@@ -509,5 +923,5 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   and tests Linux x86_64; Windows x86_64 has been built and tested locally. wasm waits on a
   `mujoco` bundle whose miniz does not clash with assimp's (In a browser, above); macOS is not
   built yet.
-- **Walking beyond flat ground.** The G1's policy was trained on flat ground and does not get up
-  after a fall; rough terrain, getting up and arms that swing need other policies or training.
+- **A G1 that runs, or walks on ice.** The trained networks (Rough ground, Getting up, Arm swing,
+  above) walk at up to 1 m/s on friction from 0.3; on ice (0.1) they need training of their own.
