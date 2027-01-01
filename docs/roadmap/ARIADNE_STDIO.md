@@ -889,6 +889,13 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     - A send after the program exited gives `{status "error" reason "closed"}`: EPIPE (5.3).
     - The exit status arrives once, on the `exit` channel, after both output channels have
       ended. So a reader that drains stdout and then reads `exit` has seen all the output.
+  - **The host's ends of a channel** are `scheduler_base::host_send` and `host_receive`, on both
+    schedulers ([STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), "A Host's Ends
+    of a Channel").
+    - A host send on a full `wait` channel parks in the same FIFO as the programs' sends. It is
+      known by a ticket of its own, never by a pid, so no prune of dead senders drops it.
+    - It is told once, when the channel took the message or closed. So the host closes an output
+      channel only after its last chunk was taken, and no chunk is lost to the close.
   - **Back-pressure, end to end.** The output channels are `wait`, 64 KiB, by default.
     - Output: when a channel is full, the host's reader stops reading the pipe. The OS pipe
       fills, and the program blocks in its own write.
