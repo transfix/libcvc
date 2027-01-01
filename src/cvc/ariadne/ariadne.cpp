@@ -2640,14 +2640,17 @@ struct Runtime::Impl {
   // go, keeping the stdin that no program has read: before the channels are released (a load, an
   // unload) or their home changes (a move).
   void reset_stdio();
-  // The scopes with a pump, whose programs may be bound.
+  // The scopes with a pump or a mount's binding, whose programs may be bound.
   std::vector<std::string> stdio_scopes() const;
   // Whether a program of `scope`, or of one inside it, runs in any of the document's groups.
   bool runs_in(const std::string &scope);
   // A load: its reset_stdio() left what it keeps running (a module's on_tick:, an application, an
   // action in flight) bound to keys nothing moves. Pumps again for those of `scopes`; and once the
-  // new tree is in, and what it dropped has stopped, none for the rest.
-  void resume_stdio(const std::vector<std::string> &scopes);
+  // new tree is in, and what it dropped has stopped, none for the rest. `bound` is what those
+  // programs were given (mount_bindings_ before the load), which refresh_mount_stdio() compares
+  // with what the new tree gives.
+  void resume_stdio(const std::vector<std::string> &scopes,
+                    std::map<std::string, cvc::state_exec::stdio_ptr> bound);
   void forget_idle_stdio();
   std::vector<std::string> stdio_resumed_; // until forget_idle_stdio()
   // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
@@ -20513,6 +20516,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   // prefix, and every key is its own. Its stdout and stderr are written first, and the stdin none
   // of its programs has read is kept for the next (IO-3).
   const std::vector<std::string> scopes = m_->stdio_scopes();
+  auto bound = m_->mount_bindings_;
   m_->reset_stdio();
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
@@ -20564,7 +20568,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
-  m_->resume_stdio(scopes);
+  m_->resume_stdio(scopes, std::move(bound));
   return warnings;
 }
 
@@ -21535,6 +21539,9 @@ std::vector<std::string> Runtime::Impl::stdio_scopes() const {
   std::vector<std::string> scopes;
   for (const auto &[scope, s] : stdio_)
     scopes.push_back(scope);
+  for (const auto &[scope, b] : mount_bindings_)
+    if (!stdio_.count(scope))
+      scopes.push_back(scope);
   return scopes;
 }
 
@@ -21564,18 +21571,24 @@ bool Runtime::Impl::runs_in(const std::string &scope) {
   return false;
 }
 
-void Runtime::Impl::resume_stdio(const std::vector<std::string> &scopes) {
+void Runtime::Impl::resume_stdio(const std::vector<std::string> &scopes,
+                                 std::map<std::string, cvc::state_exec::stdio_ptr> bound) {
   for (const std::string &scope : scopes)
     if (runs_in(scope)) {
-      stdio_for(scope);
+      own_stdio_for(scope);
+      if (auto had = bound.extract(scope))
+        mount_bindings_.insert(std::move(had));
       stdio_resumed_.push_back(scope);
     }
 }
 
 void Runtime::Impl::forget_idle_stdio() {
   for (const std::string &scope : std::exchange(stdio_resumed_, {})) {
+    if (runs_in(scope))
+      continue;
+    std::erase_if(mount_bindings_, [&](const auto &b) { return path_under(b.first, scope); });
     const auto it = stdio_.find(scope);
-    if (it == stdio_.end() || runs_in(scope))
+    if (it == stdio_.end())
       continue;
     std::optional<cvc::state_exec::async_scheduler::pump_owner_scope> token;
     try {
