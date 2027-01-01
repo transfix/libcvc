@@ -1466,11 +1466,15 @@ int scheduler::deliver_to_receivers(const std::string &path, const value_t &msg)
 
 int scheduler::deliver_local(const std::string &path, const value_t &msg, bool tee) {
   // IO-1: a host's post to a closed channel is dropped (a program's msg-send never gets here).
-  if (!channels_.empty())
-    if (detail::channel_table::entry *e = channels_.find(path); e && e->closed) {
+  if (!channels_.empty()) {
+    detail::channel_table::entry *const e = channels_.find(path);
+    if (e && e->closed) {
       ++e->dropped;
       return 0;
     }
+    if (!e && channels_.reserved(path))
+      return 0; // IO-9b: it has ended
+  }
   // The processes waiting on `path`, from the receiver index (no scan).
   std::vector<process *> woken_list;
   woken_list.swap(woken_);
@@ -1602,6 +1606,10 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
   if (!e)
     return;
   e->bytes = e->bytes > bytes ? e->bytes - bytes : 0;
+  if (e->closed && e->pacing.empty() && pending_message_count(key) == 0) {
+    channels_.settle(key); // IO-9b
+    return;                // no sender is parked on a closed key
+  }
   // IO-1b: a key that copies, or that a key copies into, admits by park order across them.
   if (!e->pacing.empty() || (e->policy && !e->policy->copies.empty())) {
     admit_tee(key);
@@ -1654,7 +1662,7 @@ send_gate scheduler::check_send(const std::string &key, std::size_t bytes) {
     return send_gate::open;
   detail::channel_table::entry *e = channels_.find(key);
   if (!e)
-    return send_gate::open;
+    return channels_.reserved(key) ? send_gate::closed : send_gate::open;
   if (e->closed)
     return send_gate::closed;
   if (!e->policy)
@@ -1699,7 +1707,7 @@ bool scheduler::park_sender(int pid, const std::string &key, value_t msg, value_
 int scheduler::close_channel(const std::string &key, const std::string &code,
                              const std::string &reason) {
   detail::channel_table::entry *found = channels_.find(key);
-  if (found && found->closed)
+  if (found ? found->closed : channels_.reserved(key))
     return 0;
   if (!found)
     found = &flow_entry(key);
@@ -1718,6 +1726,8 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   // IO-1b: a closed copy paces no more (a copy into it is dropped), so the senders it held go on.
   if (!found->pacing.empty())
     admit_tee(key);
+  if (pending_message_count(key) == 0)
+    channels_.settle(key); // IO-9b: a reserved key keeps nothing once it is drained
   return 1;
 }
 
@@ -2032,10 +2042,7 @@ bool scheduler::post_call(std::function<void(scheduler_base &)> fn) {
 }
 
 const channel_end *scheduler::channel_closed(const std::string &key) const {
-  if (channels_.empty())
-    return nullptr;
-  const detail::channel_table::entry *e = channels_.find(key);
-  return e && e->closed ? &e->end : nullptr;
+  return channels_.empty() ? nullptr : channels_.end_of(key);
 }
 
 bool scheduler::channel_declared(const std::string &key) const {
@@ -2053,6 +2060,10 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
   const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
   if (!e) {
     s.bytes = queued_bytes(key);
+    if (const channel_end *const end = channel_closed(key)) { // IO-9b: a reserved key that ended
+      s.closed = true;
+      s.end = *end;
+    }
     return s;
   }
   s.state = true;
@@ -2100,6 +2111,30 @@ bool host_edge_key(const stdio_binding *b, const std::string &key) {
 }
 } // namespace
 
+bool scheduler::reserve_channels(const std::string &prefix) {
+  verify_pump_owner(*this, "scheduler::reserve_channels");
+  channels_.reserve(prefix);
+  return true;
+}
+
+bool scheduler::channel_reserved(const std::string &key) const {
+  return !channels_.empty() && channels_.reserved(key);
+}
+
+bool scheduler::channel_host_sends(const std::string &key) const {
+  return !channels_.empty() && channels_.host_sends(key);
+}
+
+bool scheduler::hold_handle(host_handle h) {
+  verify_pump_owner(*this, "scheduler::hold_handle");
+  return handles_.hold(std::move(h));
+}
+
+bool scheduler::drop_handle(const std::string &name) {
+  verify_pump_owner(*this, "scheduler::drop_handle");
+  return handles_.drop(name);
+}
+
 std::string scheduler::channel_move_refusal(int pid, bool by_verb) const {
   const process *p = procs_.find(pid);
   if (!p)
@@ -2117,6 +2152,13 @@ std::string scheduler::channel_move_refusal(int pid, bool by_verb) const {
         host_edge_key(p->stdio.get(), *p->recv_path))
       return "pid " + std::to_string(pid) + " waits on its host's " + *p->recv_path +
              " (a move can't carry a wait on the edge yet)";
+  }
+  // IO-9b: a program it started, or one with a channel under its chroot, stays with this host.
+  if (!handles_.empty()) {
+    const host_handle *h = handles_.started_by(pid);
+    if (h || (h = handles_.under(p->root_path)))
+      return "pid " + std::to_string(pid) + " has a live program (" + h->name +
+             "), which stays with its host";
   }
   if (channels_.empty())
     return {};
@@ -2704,6 +2746,8 @@ process_info scheduler::make_info(const process &proc) const {
     else if (proc.awaiting_frame)
       info.waiting_on = std::string("frame");
   }
+  if (!handles_.empty())
+    info.os = handles_.of(proc.pid);
   return info;
 }
 

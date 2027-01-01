@@ -715,7 +715,8 @@ void async_scheduler::apply_route(detail::route_entry &e) {
   using kind = detail::route_entry::kind;
   switch (e.what) {
   case kind::send: // a msg-send (or a host's post) for a key homed here; uncapped: rehomed
-    deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
+    if (e.uncapped || !drop_forged(e.key))
+      deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
     break;
   case kind::subscribe:
     home_subscribe(e);
@@ -856,7 +857,7 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
   if (!channels_.empty())
     if (detail::channel_table::entry *f = channels_.find(key))
       f->bytes += detail::message_bytes(msg); // IO-1: queued again, so counted again
-  q.push_front(std::move(msg)); // past the cap
+  q.push_front(std::move(msg));               // past the cap
   if (routing_on())
     pending_changed_.note(key, q.size()); // MS-11
 }

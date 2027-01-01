@@ -180,6 +180,8 @@ struct family_check {
   /// the message says where).
   /// channel_flow: a member parked as a sender, or waiting on a key with IO-1 state, or a key
   /// under key_roots has such state (channel_flow.h): the codec carries none of it yet.
+  /// os_process: a member started a program that is still live, or one of a live program's channels
+  /// is under key_roots, whoever started it (host_handles.h). The message names it.
   move_refusal what = move_refusal::none;
   int pid = -1;        ///< the member refused (current: the process being stepped)
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
@@ -654,6 +656,11 @@ public:
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
+  bool reserve_channels(const std::string &prefix) override;
+  bool channel_reserved(const std::string &key) const override;
+  bool channel_host_sends(const std::string &key) const override;
+  bool hold_handle(host_handle h) override;
+  bool drop_handle(const std::string &name) override;
 
   /// THREAD-SAFE ingress: post a message from ANY thread (e.g. an app.computePool()
   /// worker that finished the async work a `(msg-recv "path")` action is parked on).
@@ -1125,6 +1132,7 @@ private:
   /// message path takes
   /// today's way after one check.
   detail::channel_table channels_;
+  detail::handle_table handles_; ///< IO-9b: the host's live resources (host_handles.h)
   // After a message of `bytes` payload bytes left `key`'s queue: admit the senders parked on it
   // that fit now, in the order they parked.
   void channel_popped(const std::string &key, std::size_t bytes);
@@ -1509,6 +1517,9 @@ private:
   /// a message the key takes is copied as its policy says (IO-1b): its first delivery, never a
   /// rehomed, restored or copied one.
   int deliver_home(const std::string &key, const value_t &msg, bool uncapped, bool tee);
+  /// IO-9b: whether a post, or another group's send, to `key` is dropped, and counted, as only its
+  /// host sends there (channel_flow_policy::host_sends).
+  bool drop_forged(const std::string &key);
   /// The remote waiters of `key` at this home get `msg` (deliver entries; broadcast tracking);
   /// nonzero when the message was handed on.
   std::size_t deliver_remote(const std::string &key, const value_t &msg, bool local_took);

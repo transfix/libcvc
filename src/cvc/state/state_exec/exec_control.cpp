@@ -470,6 +470,8 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
   r.max_time = p.max_time;
   r.message_count = p.message_count;
   r.max_messages = p.max_messages;
+  if (!handles_.empty())
+    r.os = handles_.of(p.pid);
   return r;
 }
 

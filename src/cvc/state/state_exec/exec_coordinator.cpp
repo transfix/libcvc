@@ -265,6 +265,7 @@ process_info info_of(const published_process &r) {
   pi.locks_held = r.locks_held.size();
   if (!r.waits_on.empty())
     pi.waiting_on = r.waits_on;
+  pi.os = r.os;
   return pi;
 }
 

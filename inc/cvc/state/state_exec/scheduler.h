@@ -294,11 +294,18 @@ public:
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
+  bool reserve_channels(const std::string &prefix) override;
+  bool channel_reserved(const std::string &key) const override;
+  bool channel_host_sends(const std::string &key) const override;
+  bool hold_handle(host_handle h) override;
+  bool drop_handle(const std::string &name) override;
 
   /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
   /// "": it has a stdio binding (IO-2's own working default, its Q6 (b): a snapshot carries
   /// none), it is parked as a sender, or it waits on a key with state, or a key under its chroot
-  /// has state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
+  /// has state (any key, unchrooted), or it started a live resource of the host's, or such a
+  /// resource has a channel under its chroot (IO-9b, host_handles.h). The coordinator's migrate and
+  /// snapshot(pid) refuse it.
   /// `by_verb`, for the snapshot verb, whose restore gives the process its restorer's binding: a
   /// binding to its host's own edge keys alone is no refusal, and those keys' state is the
   /// host's, not the process's. A slot rebound to another channel or to null still is.
@@ -564,6 +571,7 @@ private:
   /// message path takes
   /// today's way after one check.
   detail::channel_table channels_;
+  detail::handle_table handles_; ///< IO-9b: the host's live resources (host_handles.h)
   // As async_scheduler's (IO-1).
   void channel_popped(const std::string &key, std::size_t bytes);
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
