@@ -654,6 +654,11 @@ private:
   // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
   // its own file for exactly that style, or null where it has none (or no such family is loaded).
   ImFont *family_face(const std::string &family, unsigned style) const;
+  // ARIADNE_SPEC.md 10.2 the face and size `f` asks for inside the scope `s`, which takes its
+  // family and style: a widget's `font:` (begin_font) or a tooltip's (set_tooltip_styled). The
+  // face is null where the family has none (the current font stands), and `size` 0 where `f`
+  // keeps the current size; else px before the UI's scale, as ImGui::PushFont takes it.
+  ImFont *scope_face(const cvc::ariadne::WidgetFont &f, FontScope &s, float &size) const;
   // What a rich text's and a canvas's runs draw in, by text_style bits (bold 1, italic 2), null
   // where a style has no file of its own: `own` the current font and its family's other faces,
   // `mono` the monospace font's, for code.

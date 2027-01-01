@@ -2797,11 +2797,11 @@ void ImGuiBackend::text_faces(ImFont *own[4], ImFont *mono[4]) const {
 // surrounding scope's. Its face is the family's own for that style, else the nearest it has (bold
 // for bold italic, then upright), else its regular face: a widget is not synthesized, as a rich
 // text's runs are. A family with no face at all keeps the surrounding font, at the new size.
-void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
+ImFont *ImGuiBackend::scope_face(const cvc::ariadne::WidgetFont &f, FontScope &s,
+                                 float &size) const {
+  size = 0.0f;
 #ifdef CVC_ENABLE_IMGUI
   constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
-  FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
-  s.pushed = false;
   if (!f.family.empty() && family_face(f.family, 0)) // else the surrounding family, with its faces
     s.family = f.family;
   if (f.weight != 0)
@@ -2815,11 +2815,24 @@ void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
     font = family_face(s.family, s.style & kItalic);
   if (!font && s.style != 0)
     font = family_face(s.family, 0);
-  float size = 0.0f; // 0: the surrounding size
   if (f.size.unit == ariadne::Unit::Px)
     size = f.size.value;
   else if (f.size.unit == ariadne::Unit::Percent)
     size = ImGui::GetCurrentContext()->FontSizeBase * f.size.value / 100.0f;
+  return font;
+#else
+  (void)f;
+  (void)s;
+  return nullptr;
+#endif
+}
+
+void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
+#ifdef CVC_ENABLE_IMGUI
+  FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
+  s.pushed = false;
+  float size = 0.0f; // 0: the surrounding size
+  ImFont *font = scope_face(f, s, size);
   if (font || size > 0.0f) {
     ImGui::PushFont(font, size);
     s.pushed = true;
@@ -2961,9 +2974,10 @@ float ImGuiBackend::hover_delay(bool brief) const {
 
 // §10.2 a tooltip with a document's options. Sizes and padding are document px at the UI's size
 // (ui_px), a percent one of the viewport's; the colours replace the style's PopupBg, Text and
-// Border for it alone. The font's size draws now; its family and weight once fonts load at run
-// time (TH7). The picture is the published image's texture, never drawn larger than its own
-// pixels at its scale.
+// Border for it alone. Its font is a `font:` scope's face and size (scope_face) inside the
+// widget's own scope: each part it leaves out the widget's font's, a percent of that font's size.
+// The picture is the published image's texture, never drawn larger than its own pixels at its
+// scale.
 void ImGuiBackend::set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) {
 #ifdef CVC_ENABLE_IMGUI
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -3009,7 +3023,10 @@ void ImGuiBackend::show_styled_tooltip(const char *text, const ariadne::TooltipO
   st.height = extent(o.height, screen.y);
   st.max_width = extent(o.max_width, screen.x);
   st.max_height = extent(o.max_height, screen.y);
-  st.font_size = o.font_size > 0.0f ? ui_px(o.font_size) : 0.0f;
+  if (o.font.any()) {
+    FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
+    st.font = scope_face(o.font, s, st.font_size);
+  }
   st.has_text = o.color.set;
   st.text = colour(o.color);
   st.has_fill = o.background.set;
