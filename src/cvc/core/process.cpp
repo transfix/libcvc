@@ -1321,5 +1321,22 @@ bool spawn_detached(const std::vector<std::string> &argv) {
 
 #endif
 
+// ---- a program with its streams open (not built yet) -------------------------------------------
+
+struct Stream::Impl {};
+Stream::Stream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Stream::~Stream() = default;
+std::unique_ptr<Stream> Stream::start(const StreamRequest &, StreamHandlers, std::string &error) {
+  error = "not built yet";
+  return nullptr;
+}
+long long Stream::pid() const { return 0; }
+void Stream::grant(int, std::size_t) {}
+void Stream::close_output(int) {}
+Stream::Write Stream::write(std::string) { return Write::closed; }
+void Stream::close_input() {}
+void Stream::stop() {}
+bool Stream::ended() const { return true; }
+
 } // namespace process
 } // namespace cvc
