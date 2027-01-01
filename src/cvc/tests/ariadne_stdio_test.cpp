@@ -603,6 +603,31 @@ TEST(ModuleStdio, AReloadThatChangesItRebindsTheModule) {
   EXPECT_TRUE(d.until([&] { return !ears.text().empty(); })) << d.warnings();
 }
 
+// The same with no stdio of the host's. What is compared is what the module had: a channel that the
+// new document no longer declares isn't asked for again, so nothing is said of it.
+TEST(ModuleStdio, AReloadRebindsItWithNoStdioOfTheHostsToo) {
+  REQUIRE_HOST();
+  Doc d("rebind_bare");
+  const std::string kid = "on_tick: (print \"tick\")\n";
+  load_kid(d, kid, "{stdout: {to: log}}", "", hears("log"));
+  ASSERT_TRUE(d.until([&] { return !d.val("heard").empty(); })) << d.warnings();
+  // The document's listener runs once: each reload starts it again, with nothing heard yet.
+  const auto reload = [&](const std::string &given) {
+    cvc::state::instance(d.app)("ui.docs.io").removeChild("once");
+    load_kid(d, kid, given, "", hears("other"));
+    d.frame();
+    d.frame();
+    cvc::state::instance(d.app)("ui.docs.io.heard").value(std::string());
+  };
+  reload("{stdout: {to: other}}");
+  EXPECT_TRUE(d.until([&] { return !d.val("heard").empty(); })) << d.warnings();
+  EXPECT_EQ(d.warnings().find("stdio:"), std::string::npos) << d.warnings();
+  reload("{stdout: null}");
+  for (int i = 0; i < 20; ++i)
+    d.frame();
+  EXPECT_EQ(d.val("heard"), "") << "it still writes to the channel it lost";
+}
+
 // The name is resolved as the document's own programs' is: a channel granted to it one way goes
 // that way, and one it may not use leaves the stream the module's own, which is said.
 TEST(ModuleStdio, AChannelIsCheckedAsTheDocumentsOwnUseOfIt) {
