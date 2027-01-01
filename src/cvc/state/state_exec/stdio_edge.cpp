@@ -1204,16 +1204,18 @@ bool stdio_edge::reader_detached() const {
 
 stdio_sink stdio_edge_sink(stdio_edge &edge, stdio_edge_sink_options options) {
   stdio_sink sink;
+  const auto end = [to_err = options.to_err](stdio_name n) { return to_err ? stdio_name::err : n; };
   if (options.drop_when_gone) {
     // Any amount once it has gone, which write() drops: its senders never wait, nor hear of it.
-    sink.room = [&edge](stdio_name n) {
-      return edge.gone(n) ? std::numeric_limits<std::size_t>::max() : edge.room(n);
+    sink.room = [&edge, end](stdio_name n) {
+      return edge.gone(end(n)) ? std::numeric_limits<std::size_t>::max() : edge.room(end(n));
     };
   } else {
-    sink.room = [&edge](stdio_name n) { return edge.room(n); };
-    sink.gone = [&edge](stdio_name n) { return edge.gone(n); };
+    sink.room = [&edge, end](stdio_name n) { return edge.room(end(n)); };
+    sink.gone = [&edge, end](stdio_name n) { return edge.gone(end(n)); };
   }
-  sink.write = [&edge, o = std::move(options)](stdio_name n, const value_t &msg) {
+  sink.write = [&edge, end, o = std::move(options)](stdio_name n, const value_t &msg) {
+    n = end(n);
     if (o.own_scope || o.mounted) {
       const std::optional<std::string> from = stdio_scope(msg);
       if (o.mounted || !from || *from != *o.own_scope) {

@@ -2566,6 +2566,18 @@ struct Runtime::Impl {
   bool mount_streams_changed_ = false; // planned again since refresh_mount_stdio looked
   void note_mount_stdio(const std::string &sub, const std::string &parent, const Widget &w,
                         bool repeated);
+  // What each application here printed to streams of its own, by its sub-prefix (app_log).
+  struct AppLogRing {
+    std::deque<std::string> lines;
+    std::uint64_t dropped = 0;
+    std::chrono::steady_clock::time_point second{}; // the one `taken` counts
+    int taken = 0;
+  };
+  std::map<std::string, AppLogRing> app_logs_;
+  void keep_app_lines(const std::string &scope, const cvc::state_exec::value_t &msg);
+  // Where a mounted module's own stdout and stderr go, its init:'s and its programs': the host's
+  // log, and an application's kept lines; with no stdio, where its print goes.
+  cvc::state_exec::stdio_sink mount_own_sink(const std::string &scope);
   // The pump's binding over `scope`'s own channels; null with no stdio.
   cvc::state_exec::stdio_ptr own_stdio_for(const std::string &scope);
   cvc::state_exec::stdio_ptr make_mount_stdio(const std::string &scope, const MountStreams &m);
@@ -5883,8 +5895,7 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
   const auto streams = mount_streams_.find(sub_prefix);
   const bool given = streams != mount_streams_.end() && streams->second.spec;
   if (stdio_on_ || given) {
-    init_sink = stdio_on_ ? stdio_host_.sink(sub_prefix, mount_of(sub_prefix))
-                          : console_stdio().sink(sub_prefix, mount_of(sub_prefix));
+    init_sink = mount_own_sink(sub_prefix);
     init_sink->write = [&past, &dropped, room = std::exchange(init_sink->room, nullptr),
                         write = std::move(init_sink->write)](cvc::state_exec::stdio_name n,
                                                              const cvc::state_exec::value_t &msg) {
@@ -11103,6 +11114,7 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   clear_settings_holes(sub); // 4.8 what it reached of the shared settings
   for (auto e = badges_.begin(); e != badges_.end();) // 4.12 (SH14) its badge
     e = path_under(e->first, sub) ? badges_.erase(e) : std::next(e);
+  std::erase_if(app_logs_, [&](const auto &l) { return path_under(l.first, sub); });
   for (auto e = withdrawn_.begin(); e != withdrawn_.end();)
     e = path_under(e->first, sub) ? withdrawn_.erase(e) : std::next(e);
   for (auto q = quit_apps.begin(); q != quit_apps.end();)
@@ -21349,7 +21361,7 @@ cvc::state_exec::stdio_ptr Runtime::Impl::own_stdio_for(const std::string &scope
         se::stdio_pump::keys_t{reads ? se::resolve_channel_key(scope, "stdin") : std::string(),
                                se::resolve_channel_key(scope, "stdout"),
                                se::resolve_channel_key(scope, "stderr")});
-    s.sink = stdio_host_.sink(scope, mount_of(scope));
+    s.sink = own ? stdio_host_.sink(scope, mount_of(scope)) : mount_own_sink(scope);
     s.driver =
         std::make_unique<se::stdio_driver>(home, *s.pump, s.sink, reads ? stdio_host_.in : nullptr);
     // Declared now, at the keys' home: a program in another group of the document (an action
@@ -21364,6 +21376,62 @@ cvc::state_exec::stdio_ptr Runtime::Impl::own_stdio_for(const std::string &scope
     }
   }
   return s.pump->binding();
+}
+
+cvc::state_exec::stdio_sink Runtime::Impl::mount_own_sink(const std::string &scope) {
+  namespace se = cvc::state_exec;
+  const std::string mount = mount_of(scope);
+  if (!stdio_on_)
+    return console_stdio().sink(scope, mount);
+  se::stdio_sink sink = (stdio_host_.log ? stdio_host_.log : stdio_host_.sink)(scope, mount);
+  sink.write = [this, scope, write = std::move(sink.write)](se::stdio_name n,
+                                                            const se::value_t &msg) {
+    keep_app_lines(scope, msg);
+    write(n, msg);
+  };
+  return sink;
+}
+
+void Runtime::Impl::keep_app_lines(const std::string &scope, const cvc::state_exec::value_t &msg) {
+  namespace se = cvc::state_exec;
+  // The innermost application it is in: a mounts: entry, where app_of() would name a load: too.
+  std::string sub;
+  for (const auto &[at, slot] : mount_slots_)
+    if (slot.wrapper && at.size() > sub.size() && path_under(scope, at))
+      sub = at;
+  if (sub.empty())
+    return; // a module of the document's that is in no application
+  const std::string from = se::stdio_scope(msg).value_or(scope);
+  const std::string &at = path_under(from, sub) ? from : scope;
+  const std::string label =
+      at == sub ? std::string() : "[" + se::stdio_label(at.substr(sub.size() + 1)) + "] ";
+  // As an application's in a process of its own is kept (SandboxOptions::log_lines, log_rate).
+  const SandboxOptions limits;
+  AppLogRing &log = app_logs_[sub];
+  const auto now = std::chrono::steady_clock::now();
+  if (now - log.second >= std::chrono::seconds(1)) {
+    log.second = now;
+    log.taken = 0;
+  }
+  se::each_stdio_line(se::stdio_payload(msg), [&](std::string_view line) {
+    if (log.taken >= limits.log_rate) {
+      ++log.dropped;
+      return;
+    }
+    ++log.taken;
+    log.lines.push_back(label + std::string(line));
+    if (log.lines.size() > limits.log_lines)
+      log.lines.pop_front();
+  });
+}
+
+Runtime::AppLog Runtime::app_log(const std::string &sub) const {
+  if (const std::shared_ptr<SandboxProcess> p = sandbox_process(sub))
+    return {p->log(), p->log_dropped()};
+  const auto l = m_->app_logs_.find(sub);
+  if (l == m_->app_logs_.end())
+    return {};
+  return {{l->second.lines.begin(), l->second.lines.end()}, l->second.dropped};
 }
 
 bool Runtime::Impl::has_runnable() {

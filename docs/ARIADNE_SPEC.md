@@ -5201,7 +5201,8 @@ The built-in classes:
 - While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
   instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 - Under `ari run --headless` a mounted module's line is escaped and labelled with its mount, to a
-  pipe or a file too, and `--stdio-raw` lets the outermost document's control characters reach a
+  pipe or a file too, and goes to standard error unless its `stdio:` gives it the document's
+  `stdout` (§4.4), and `--stdio-raw` lets the outermost document's control characters reach a
   terminal, never a module's.
 - `(eprint x…)` is `print` to standard error: the same line, escaped when standard error is a
   terminal, and to the host's log under a full-screen UI.
@@ -5581,7 +5582,8 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
   `init:` on. A step's lines are capped, and what is past the cap is dropped and counted. `stdin` is
   at its end.
 - A mounted module's `stdin` is at its end and its output is its own, unless its `stdio:` gives it
-  others (§4.4). What it writes to the host is always escaped and labelled with its mount, a line at
+  others (§4.4). Its own goes to the host's log: standard error under `ari run --headless` and in
+  `arigl`'s window. What it writes to the host is always escaped and labelled with its mount, a line at
   a time.
 - `init:`'s `stdin` is at its end. What it writes goes out as it runs, in order with what follows.
   Its caps are as with no host's stdio: a sleep is its own time, waiting for the host to take its

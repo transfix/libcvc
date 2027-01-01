@@ -38,6 +38,10 @@ struct DocumentStdio {
   /// the scope's init: runs, and as the first of its programs starts.
   std::function<cvc::state_exec::stdio_sink(const std::string &scope, const std::string &mount)>
       sink;
+  /// Where a mounted module's stdout and stderr go while they are its own (`stdio: own`, which is
+  /// the default; mount_stdio.h), called as `sink` is. Unset: where `sink` puts them.
+  std::function<cvc::state_exec::stdio_sink(const std::string &scope, const std::string &mount)>
+      log;
   /// The edge the outermost document's stdin is read from, which outlives the Runtime's use of
   /// it (Runtime::clear_stdio). Null: stdin is at its end, so read-line gives nil at once. A
   /// mounted module's is too, unless the document passes it its own (mount_stdio.h).
@@ -51,9 +55,11 @@ struct DocumentStdio {
   explicit operator bool() const noexcept { return static_cast<bool>(sink); }
 };
 
-/// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone. `drop_when_gone` is
-/// for a host that goes on once the reader of stdout or stderr has left (a window): what the
-/// programs write there is dropped from then on, where print would raise.
+/// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone. What a module writes
+/// to streams of its own is a log beside the document's output: both go to fd 2, a line at a time,
+/// labelled and escaped, and fd 1 has what the document itself puts there. `drop_when_gone` is for
+/// a host that goes on once the reader of stdout or stderr has left (a window): what the programs
+/// write there is dropped from then on, where print would raise.
 DocumentStdio edge_stdio(cvc::state_exec::stdio_edge &edge, bool read_stdin = true,
                          bool drop_when_gone = false);
 

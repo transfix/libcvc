@@ -643,7 +643,8 @@ Only the outermost document's (or `cvc exec`'s script's) three channels touch OS
     `Module.ariadneStderr`). A page has no stdin to give and refuses `--headless`; its edge would
     run inline, as every Emscripten and WASI build's does.
 - **Mounted modules until IO-4** are drained by the same edge, labelled with the mount and escaped:
-  to the log under a UI, to fds 1 and 2 under `--headless`. IO-4's `stdio:` replaces that default.
+  to the log under a UI, to fds 1 and 2 under `--headless`. Since IO-4 (5.5) a module's own two are
+  a log: both to fd 2.
 - **`on_stdin:`** is not built. A spawned `(read-line)` loop does the same.
 
 ### 5.5 Components and sub-apps

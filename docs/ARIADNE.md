@@ -441,7 +441,7 @@ escaped when that is a terminal. `snapshot`, `check` and `test` print to stdout 
 
 arigl's window leaves the terminal alone, so there the document's `stdin`, `stdout` and `stderr`
 are arigl's own, as under `ari run --headless` (§9.9): bytes to a pipe or a file, escaped on a
-terminal, a mounted module's lines labelled. The rest differs in three ways: its `stdin` is at its
+terminal, a mounted module's lines labelled and on `stderr`. The rest differs in three ways: its `stdin` is at its
 end when arigl's is a terminal, whose keys are the shell's; there is no `--stdio-raw`; and when
 `stdout`'s reader leaves the window stays open, and what the document writes from then on is
 dropped, with no error in the program that wrote it. `arigl snapshot` prints as `ari snapshot` does.
@@ -10761,8 +10761,8 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   `requires:`, and no feature of it may need the block.
 - **What Python prints.** While a host has the document's `stdout` and `stderr` (`arix run`, with a
   screen or `--headless`, and `ariglx`'s window and `--terminal`), `sys.stdout` and `sys.stderr`
-  go where a mounted module's lines go (§9.9), under the name `python`, so they never land on a
-  drawn screen or in the middle of the document's own bytes: `[python] line`, or
+  go to them a line at a time, under the name `python`, so they never land on a drawn screen or in
+  the middle of a line of the document's: `[python] line`, each on its own descriptor (§9.9), or
   `ari: print [python]: line` in the log. The interpreter is one per process, so its lines name no
   document. That holds for a Python program from its first line, before its `host.run()` or without
   one, and for the traceback of one that raises. A line with no newline waits for the rest of it,
@@ -12158,7 +12158,8 @@ without it, on a terminal or in a file:
 
 - a mounted module's lines (`load:`, `mounts:`, a sandboxed application), which are split at each
   newline, escaped, cut at 4 KiB (the rest follows as another line) and labelled with the mount:
-  `[includes.kid] line`;
+  `[includes.kid] line`. They go to `stderr`, whichever of the two the module wrote to, unless the
+  document gives the module its `stdout` (`stdio: {stdout: inherit}`, below);
 - ari's own warnings, which go to stderr as `ari: warning: ...`, a label on each line;
 - anything another document sent to this one's `stdout`, which is labelled with where it came from.
 
@@ -12189,11 +12190,16 @@ root:
 
 | Value | `stdout`, `stderr` | `stdin` |
 |---|---|---|
-| `own` (the default) | the module's own, which the host writes beside the document's, labelled | at its end |
+| `own` (the default) | the module's own, a log beside the document's output (below) | at its end |
 | `inherit` | the loading document's own stream | the same, with `delegate.stdin` (below) |
 | `null` | thrown away | at its end |
 | `{to: ch}` | the loading document's channel `ch`, which it reads as any other | what the document sends on `ch` |
 
+- **`own` is a log.** The host writes each line of it, `stdout`'s and `stderr`'s, labelled and
+  escaped: to `stderr` under `ari run --headless` and in arigl's window, so `stdout` carries the
+  document's own output and what it lets a module put there; to the host's log under a full-screen
+  UI; to the relay's log for a server document. Each application's newest 200 lines are kept too
+  (`Runtime::app_log`), as those of one in a process of its own are, until it is closed.
 - **One direction.** The module may send on the `stdout` and `stderr` it is given and receive on
   the `stdin`, and nothing else. It can't read what the document writes there, and it can't close
   the stream. What it prints carries its scope (`(get-attr m "scope")`), and a line of a module

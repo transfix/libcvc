@@ -263,6 +263,8 @@ struct stdio_edge_sink_options {
   /// For a host that goes on without its output's consumer: once one has left, what the programs
   /// write there is taken and dropped, with no error, rather than its channel closed `gone`.
   bool drop_when_gone = false;
+  /// Both outputs go to fd 2, with its room: a program's log, not its output.
+  bool to_err = false;
 };
 
 /// A sink that writes to `edge`, which outlives it.

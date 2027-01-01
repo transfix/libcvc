@@ -537,6 +537,16 @@ public:
   void clear_stdio();
   // The sink a scope's stdout and stderr go to now, for a run_init there; none without stdio.
   std::optional<cvc::state_exec::stdio_sink> stdio_sink_for(const std::string &scope) const;
+  // What an application printed to streams of its own (`stdio: own`, the default; docs/ARIADNE.md
+  // 9.9), its stdout and its stderr as they came: the newest 200 lines, escaped, at most 100 of a
+  // second; `dropped` counts the rest. A module inside it is named: "[includes.panel] line". One in
+  // a process of its own has that process's (SandboxProcess::log). By its sub-prefix, until it is
+  // closed; empty for no application, and with no stdio set. Host thread.
+  struct AppLog {
+    std::vector<std::string> lines;
+    std::uint64_t dropped = 0;
+  };
+  AppLog app_log(const std::string &sub) const;
   // Move what stdin, stdout and stderr can move now, as each drain does: true when anything did.
   bool pump_stdio();
   // Whether stdout or stderr, the document's or a mounted module's, holds something its sink has

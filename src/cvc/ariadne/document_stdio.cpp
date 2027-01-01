@@ -32,15 +32,23 @@ std::string line_source(const std::string &own, const std::string &mount, const 
 DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin, bool drop_when_gone) {
   DocumentStdio io;
   io.in = read_stdin ? &edge : nullptr;
-  io.sink = [&edge, drop_when_gone](const std::string &own, const std::string &mount) {
+  const auto ends = [&edge, drop_when_gone](bool log, const std::string &own,
+                                            const std::string &mount) {
     se::stdio_edge_sink_options o;
     o.drop_when_gone = drop_when_gone;
     o.own_scope = own;
     o.mounted = !mount.empty();
+    o.to_err = log;
     // On the document's own keys a message from elsewhere (a module's that inherits them, a host's)
     // is labelled with where it came from.
     o.label = [own, mount](const std::string &from) { return line_source(own, mount, from); };
     return se::stdio_edge_sink(edge, std::move(o));
+  };
+  io.sink = [ends](const std::string &own, const std::string &mount) {
+    return ends(false, own, mount);
+  };
+  io.log = [ends](const std::string &own, const std::string &mount) {
+    return ends(true, own, mount);
   };
   return io;
 }
