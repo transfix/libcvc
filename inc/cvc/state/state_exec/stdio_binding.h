@@ -68,16 +68,23 @@ struct stdio_slot {
   /// The key came through a read-only grant (mode: ro): it may be received on, never closed,
   /// as the grantee itself may not close it (IO-1). Only a stdin slot can be one.
   bool read_only = false;
+  /// The key is its giver's, handed on for use alone (IO-4): a channel granted send-only
+  /// (mode: send), or what a document passes a module it loads (`stdio:`). It may not be closed
+  /// through this slot, which would end the giver's own stream.
+  bool granted = false;
 
   static stdio_slot host() { return {}; }
-  static stdio_slot null(bool host_owned = false) { return {kind::null, {}, host_owned, false}; }
-  static stdio_slot channel(std::string key, bool host_owned = false, bool read_only = false) {
-    return {kind::channel, std::move(key), host_owned, read_only};
+  static stdio_slot null(bool host_owned = false) {
+    return {kind::null, {}, host_owned, false, false};
+  }
+  static stdio_slot channel(std::string key, bool host_owned = false, bool read_only = false,
+                            bool granted = false) {
+    return {kind::channel, std::move(key), host_owned, read_only, granted};
   }
   bool bound() const noexcept { return k != kind::host; }
   friend bool operator==(const stdio_slot &a, const stdio_slot &b) {
     return a.k == b.k && a.key == b.key && a.host_owned == b.host_owned &&
-           a.read_only == b.read_only;
+           a.read_only == b.read_only && a.granted == b.granted;
   }
 };
 
@@ -99,9 +106,10 @@ struct stdio_binding {
   bool any_bound() const noexcept { return in.bound() || out.bound() || err.bound(); }
   /// Whether every bound slot is the host's own: a key it made for its edge, or a stdin at its end
   /// (null), whoever left it so. Not one a program gave (spawn-opts), nor an output it threw away.
+  /// Nor one handed on from another chroot (granted): a process that leaves this one loses it.
   bool host_edge() const noexcept {
     const auto hosts = [](const stdio_slot &s) {
-      return !s.bound() || (s.k == stdio_slot::kind::channel && s.host_owned);
+      return !s.bound() || (s.k == stdio_slot::kind::channel && s.host_owned && !s.granted);
     };
     return (in.k == stdio_slot::kind::null || hosts(in)) && hosts(out) && hosts(err);
   }

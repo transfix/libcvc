@@ -321,6 +321,35 @@ TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
   d.art.clear_stdio();
 }
 
+// IO-4: a channels: grant has a direction. A module granted one to send on hands its parent what it
+// sends, and can't take back what waits there, the parent's own messages included.
+TEST(ChannelGrant, ASendGrantOnlySends) {
+  REQUIRE_HOST();
+  Doc d("send_grant");
+  const auto tried = [](const std::string &call) {
+    return " (try (begin " + call + " \"allowed\") (catch (PermissionError e) \"refused\"))";
+  };
+  // It starts once the document's own message waits on `a`.
+  d.write("kid.ari",
+          once("(begin (set first (get-attr (msg-recv \"down\") \"payload\"))"
+               " (msg-send \"up\" \"from the kid\") (state-set \"got\" (json-encode (list first" +
+               tried("(msg-pending \"up\")") + tried("(msg-recv \"up\")") +
+               tried("(msg-close \"up\")") + tried("(msg-send \"down\" 1)") + "))))") +
+              kRoot);
+  d.load("channels: [a, b, up, down]\n" +
+         once("(begin (msg-send \"a\" \"the document's\") (msg-send \"b\" \"for the kid\"))") +
+         "root:\n  - load: kid.ari\n    as: kid\n    channels:\n"
+         "      up: {to: a, mode: send}\n      down: {to: b, mode: recv}\n");
+  ASSERT_TRUE(d.until([&] { return !d.val("includes.kid.got").empty(); })) << d.warnings();
+  EXPECT_EQ(d.val("includes.kid.got"),
+            R"(["for the kid","refused","refused","refused","refused"])");
+  d.art.run_program(
+      "(state-set \"heard\" (json-encode (list (get-attr (msg-recv \"a\") \"payload\")"
+      " (get-attr (msg-recv \"a\") \"payload\"))))");
+  EXPECT_TRUE(d.until([&] { return !d.val("heard").empty(); })) << d.warnings();
+  EXPECT_EQ(d.val("heard"), R"(["the document's","from the kid"])");
+}
+
 // The host's ends change under a running program: what it wrote before goes to the old ones, what
 // it writes next to the new, and with none it prints to stdout again.
 TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {

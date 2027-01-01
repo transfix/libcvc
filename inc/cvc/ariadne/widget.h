@@ -333,6 +333,9 @@ struct LinkHole {
   std::string
       target; // granted path (parent-scope-relative, or /-absolute), resolved by the Runtime
   bool writable = true; // false -> read-only (setLinkWritable(false))
+  // A channels: grant with `mode: send` (IO-4): the module may send on the channel and nothing
+  // else. `writable` is then false: no state write goes through it, and no read.
+  bool send_only = false;
 };
 
 // A function a document declares in its `functions:` block (docs/ARIADNE.md §6.6): its name and

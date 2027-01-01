@@ -976,6 +976,26 @@ TYPED_TEST(StdioBinding, SpawnOptsReadOnlyGrantAsStdinCannotBeClosed) {
   EXPECT_EQ(this->sched.channel_closed(key), nullptr) << key << " is still open";
 }
 
+// IO-4: a channel granted send-only (an opaque link marked writable, wire_holes) may be a child's
+// stdout or stderr, never its stdin; and the child, which has no more than its parent, can't
+// close it.
+TYPED_TEST(StdioBinding, SpawnOptsTakesASendOnlyGrantForOutputOnly) {
+  cvc::state &grant = this->tree("doc.channels.g");
+  grant.linkTo("shared.g", cvc::state::link_mode::opaque);
+  grant.setLinkWritable(true);
+  const int pid = this->start(R"S((begin
+    (defun refused (o) (try (begin (spawn-opts (dict "stdio" o)
+        "(begin (print 1) (try (begin (msg-close \"stdout\") (print 2)) (catch (PermissionError e) 1)))")
+                                   "spawned")
+                            (catch (PermissionError e) "refused")))
+    (json-encode (list (refused (dict "stdin" "g")) (refused (dict "stdout" "g"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["refused","spawned"])");
+  this->run();
+  EXPECT_EQ(this->take("shared.g"), (std::vector<std::string>{"1\n"}));
+  EXPECT_EQ(this->sched.channel_closed("shared.g"), nullptr);
+}
+
 TYPED_TEST(StdioBinding, AHostOwnedStdinCanBeClosed) {
   // A host's own stdin key is no grant: a program may close it (the edge then reads no more).
   const int pid = this->start(R"S((msg-close "stdin"))S", edge_binding());
