@@ -5,6 +5,7 @@
 // left, signals, the exit rules, the frame rate, and an idle document's CPU. The ari binary's own
 // tests are src/ari/ari_stdio_test.cpp.
 
+#include "cpu_time.h"
 #include "os_pipe.h"
 #include "temp_path.h"
 
@@ -42,12 +43,9 @@
 #include <vector>
 
 #if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include <io.h> // _dup2
 #else
-#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 using namespace cvc::ariadne;
@@ -237,6 +235,27 @@ TEST(DocumentStdio, AnInitThatPrintsMoreThanItsChannelHoldsLosesNothing) {
   EXPECT_EQ(ears.text(), rows(0, 2000));
 }
 
+// Nothing sends to init:, so one that waits for a message ends at once and says why, as it does
+// with no ends set, rather than holding its host up to the lane's time limit.
+TEST(DocumentStdio, AnInitThatWaitsForAMessageEndsAtOnce) {
+  REQUIRE_HOST();
+  const std::pair<const char *, bool> inits[] = {
+      {"(begin (set m (msg-recv \"nobody\")) 1)", true},
+      {"(begin (spawn \"(begin (set m (msg-recv \\\"jobs\\\")) 1)\") 1)",
+       false}, // it ended; its child
+  };
+  for (const auto &[init, fails] : inits) {
+    SCOPED_TRACE(init);
+    Doc d("init_waits");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    const auto from = std::chrono::steady_clock::now();
+    d.load("init: |\n  " + std::string(init) + "\n" + kRoot);
+    EXPECT_LT(std::chrono::steady_clock::now() - from, under_sanitizer() ? 4s : 2s);
+    EXPECT_EQ(d.art.init_failed(), fails) << d.warnings();
+  }
+}
+
 // The critic's first blocking issue: a mounted module that prints more than the 64 KiB its
 // stdout holds. Its scope is emptied as the document's is, so it goes on; its init:'s output too.
 TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
@@ -367,6 +386,62 @@ TEST(DocumentStdio, AReloadKeepsTheEnds) {
   ASSERT_TRUE(d.until([&] { return d.val("redone") == "1"; })) << d.warnings();
   d.frame();
   EXPECT_EQ(ears.text(), "\"old\"\n\"new init\"\n\"new\"\n");
+}
+
+// Lines read ahead of a reload are the next document's, whichever program starts first there: a
+// mounted module's here, whose stdin is at its end.
+TEST(DocumentStdio, AReloadKeepsTheLinesReadAheadForTheDocument) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  put(in.w, "one\ntwo\nthree\n");
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("reload_stdin");
+  d.art.set_stdio(edge_stdio(edge));
+  d.load(once("(state-set \"got\" (read-line))") + kRoot);
+  ASSERT_TRUE(d.until([&] { return d.val("got") == "one\n"; })) << d.warnings();
+  d.write("kid.ari", once("(begin (print \"kid\") (state-set \"done\" 1))") + kRoot);
+  d.load("root:\n  - load: kid.ari\n    as: kid\n");
+  ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; })) << d.warnings();
+  d.art.run_program("(state-set \"next\" (read-line))");
+  EXPECT_TRUE(eventually(
+      [&] {
+        d.frame();
+        return d.val("next") == "two\n";
+      },
+      10s))
+      << "'" << d.val("next") << "' " << d.warnings();
+  in.close_w();
+  d.art.clear_stdio();
+}
+
+// A program closed stdin, so nothing more is read; the document loaded next finds it at its end,
+// not a stdin whose lines never come.
+TEST(DocumentStdio, AfterAProgramClosedStdinTheNextDocumentsIsAtItsEnd) {
+  REQUIRE_HOST();
+  for (const bool read : {true, false}) { // the reader had started, or not yet
+    SCOPED_TRACE(read ? "a line was read" : "nothing was read");
+    os_pipe in, out, err;
+    put(in.w, "one\ntwo\n");
+    se::stdio_edge edge(pipes(in.r, out.w, err.w));
+    Doc d("closed_stdin");
+    d.art.set_stdio(edge_stdio(edge));
+    d.load(once(std::string("(begin ") + (read ? "(read-line) " : "") +
+                "(msg-close \"stdin\") (state-set \"closed\" 1))") +
+           kRoot);
+    ASSERT_TRUE(d.until([&] { return d.val("closed") == "1"; })) << d.warnings();
+    d.frame();
+    d.load("on_tick: |\n  (if (not (state-exists \"again\"))\n    (begin (state-set \"again\" 1)"
+           " (state-set \"got\" (if (is-null (read-line)) \"nil\" \"a line\"))))\n" +
+           std::string(kRoot));
+    EXPECT_TRUE(eventually(
+        [&] {
+          d.frame();
+          return d.val("got") == "nil";
+        },
+        10s))
+        << "'" << d.val("got") << "' " << d.warnings();
+    d.art.clear_stdio();
+  }
 }
 
 // A pump between two frames runs what can run and moves what was printed, and starts no frame: a
@@ -536,6 +611,57 @@ TEST(LiveWarningsStdio, AStderrFloodToAFullPipeNeverStallsTheFrame) {
   EXPECT_FALSE(edge.finish(100ms));
 }
 
+namespace {
+
+// fd 2 is `to` while this lives.
+struct StderrTo {
+  int saved;
+#if defined(_WIN32)
+  explicit StderrTo(int to) : saved(_dup(2)) { EXPECT_EQ(_dup2(to, 2), 0); }
+  ~StderrTo() {
+    (void)_dup2(saved, 2);
+    _close(saved);
+  }
+#else
+  explicit StderrTo(int to) : saved(::dup(2)) { EXPECT_EQ(::dup2(to, 2), 2); }
+  ~StderrTo() {
+    (void)::dup2(saved, 2);
+    ::close(saved);
+  }
+#endif
+};
+
+} // namespace
+
+// The same where the edge is LiveWarnings' own, on fd 2 (a full-screen host's): it goes with 2 s
+// for its reader and no more, so the host's exit isn't held up.
+TEST(LiveWarningsStdio, AStuckStderrDoesNotHoldItsEnd) {
+  os_pipe err;
+  std::atomic<bool> ended{false};
+  std::thread frees([&] { // so a wait with no end fails here, rather than hangs
+    const auto until = std::chrono::steady_clock::now() + 20s;
+    while (!ended && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(10ms);
+    if (!ended)
+      (void)slurp(err.r);
+  });
+  double seconds = 0;
+  {
+    const StderrTo to(err.w);
+    std::optional<LiveWarnings> live(std::in_place, "ari", "", LiveWarnings::Live::always);
+    const std::string line(1000, 'z');
+    for (int i = 0; i < 300; ++i)
+      (*live)(line);
+    const auto from = std::chrono::steady_clock::now();
+    live.reset();
+    seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+  }
+  err.close_w();
+  ended = true;
+  frees.join();
+  EXPECT_LT(seconds, 15);
+}
+
 // ── `ari run --headless` (run_headless) ─────────────────────────────────────────────────────────
 
 namespace {
@@ -607,23 +733,6 @@ const std::string kCat = "on_tick: |\n"
                          "      (begin (msg-send \"stdout\" m) (set m (read-line))))\n"
                          "    (quit))\n" +
                          std::string(kRoot);
-
-// This process's CPU time so far, in seconds.
-double cpu_seconds() {
-#if defined(_WIN32)
-  FILETIME made, ended, kernel, user;
-  GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user);
-  const auto s = [](const FILETIME &t) {
-    return ((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7;
-  };
-  return s(kernel) + s(user);
-#else
-  rusage u{};
-  getrusage(RUSAGE_SELF, &u);
-  const auto s = [](const timeval &t) { return t.tv_sec + t.tv_usec / 1e6; };
-  return s(u.ru_utime) + s(u.ru_stime);
-#endif
-}
 
 } // namespace
 
@@ -754,6 +863,34 @@ TEST(Headless, AProgramNothingCanWakeDoesNotHoldTheRun) {
   }
 }
 
+// Nor does one that waits for a lock whose holder can't go on: the holder waits for that message.
+TEST(Headless, ALockNobodyWillReleaseDoesNotHoldTheRun) {
+  REQUIRE_HOST();
+  Headless h("lock");
+  h.doc->load(kRoot);
+  h.doc->art.run_program(
+      "(begin (spawn \"(with-lock \\\"k\\\" (begin (print 1) (msg-recv \\\"never\\\")))\")"
+      " (spawn \"(begin (sleep 0.2) (with-lock \\\"k\\\" :timeout nil (print 2)))\"))");
+  h.read_all();
+  end_after(h, 4);
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_EQ(h.got, "1\n");
+}
+
+// One whose holder will go on does.
+TEST(Headless, ALockItsHolderReleasesHoldsTheRun) {
+  REQUIRE_HOST();
+  Headless h("lock_freed");
+  h.doc->load(kRoot);
+  h.doc->art.run_program(
+      "(begin (spawn \"(with-lock \\\"k\\\" (begin (print 1) (sleep 0.7)))\")"
+      " (spawn \"(begin (sleep 0.2) (with-lock \\\"k\\\" :timeout nil (print 2)))\"))");
+  h.read_all();
+  end_after(h, 20);
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_EQ(h.got, "1\n2\n");
+}
+
 // What may still be woken holds it: by another program that sleeps, by a line of stdin, by room in
 // stdout, by the reply of work on the app's pool, which no program sends.
 TEST(Headless, AProgramSomethingWillWakeHoldsTheRun) {
@@ -875,6 +1012,22 @@ TEST(Headless, AReaderThatLeftEndsTheRun) {
   EXPECT_EQ(h.got, "1\n");
 }
 
+// The reader left, and only the exit's last write finds it out: the lines it had are as lost, so
+// the status says so too, unless the document gave one of its own.
+TEST(Headless, AReaderThatLeftBeforeTheLastLineIsNoSuccess) {
+  REQUIRE_HOST();
+  for (const int code : {0, 3}) {
+    SCOPED_TRACE(code);
+    Headless h("left_at_the_end");
+    h.out.close_r();
+    h.doc->load(once("(begin (print 1) (quit " + std::to_string(code) + "))") + kRoot);
+    h.hears = std::thread([&h] { h.said = slurp(h.err.r); });
+    const HeadlessExit &how = h.run();
+    EXPECT_EQ(how.status, code == 0 ? 141 : code) << h.doc->warnings();
+    EXPECT_EQ(how.signal, code == 0 ? "SIGPIPE" : "");
+  }
+}
+
 TEST(Headless, OnSignalMayTakeTheSigpipe) {
   REQUIRE_HOST();
   Headless h("sigpipe");
@@ -916,6 +1069,25 @@ TEST(Headless, ASignalNoProgramTakesEndsTheRunAndOneItTakesDoesNot) {
     EXPECT_EQ(how.signal, "");
     EXPECT_EQ(h.got, "\"SIGINT\"\n");
   }
+}
+
+// A signal that ends the run ends on_tick: too: the frames the exit runs, for what the signal
+// reached, start no tick.
+TEST(Headless, NoTickRunsOnceASignalEndedTheRun) {
+  REQUIRE_HOST();
+  Headless h("ticks_end");
+  h.doc->load("state: {n: 0}\non_tick: (state-set \"n\" (+ 1 (int (state-get \"n\"))))\n" +
+              std::string(kRoot));
+  std::string at;
+  h.options.take_signal = [&] {
+    if (!at.empty() || std::stoi("0" + h.doc->val("n")) < 5)
+      return std::string();
+    at = h.doc->val("n");
+    return std::string("SIGTERM");
+  };
+  h.read_all();
+  EXPECT_EQ(h.run().status, 143) << h.doc->warnings();
+  EXPECT_EQ(h.doc->val("n"), at);
 }
 
 // IO-Q5: a reader that stopped reading, without leaving, holds the exit for finish_seconds and no
@@ -1171,6 +1343,48 @@ TEST(StdioWriter, ItsTextGoesToTheHostsEndsUnderItsName) {
     EXPECT_TRUE(write(se::stdio_name::out, "again\n"));
   }
   EXPECT_FALSE(write(se::stdio_name::out, "too late\n")) << "the document has gone";
+}
+
+// A Python program may print, and end, before its host's loop has run once: what it wrote on the
+// host's own thread goes out as it comes, and what a thread of its wrote, at the document's end.
+TEST(StdioWriter, NothingItTookIsLostWhenTheLoopNeverRuns) {
+  REQUIRE_HOST();
+  Ears ears;
+  {
+    Doc d("writer_no_loop");
+    d.art.set_stdio(ears.stdio());
+    const auto write = d.art.runtime().stdio_writer("python");
+    EXPECT_TRUE(write(se::stdio_name::out, "now\n"));
+    EXPECT_EQ(ears.text(se::stdio_name::out, "python"), "now\n");
+    std::thread([&] { EXPECT_TRUE(write(se::stdio_name::err, "a traceback\n")); }).join();
+  }
+  EXPECT_EQ(ears.text(se::stdio_name::out, "python"), "now\n");
+  EXPECT_EQ(ears.text(se::stdio_name::err, "python"), "a traceback\n");
+}
+
+// A thread that writes faster than the host takes it doesn't keep the host: a pass moves what was
+// there as it began, and the frame goes on.
+TEST(StdioWriter, AFloodIsTakenAPassAtATime) {
+  REQUIRE_HOST();
+  Doc d("writer_flood");
+  Runtime::StdioWriter write;
+  int taken = 0;
+  DocumentStdio io;
+  io.sink = [&](const std::string &, const std::string &) {
+    se::stdio_sink sink;
+    sink.write = [&](se::stdio_name n, const se::value_t &) {
+      if (++taken < 1000) // the thread's next line is there before the host looks again
+        std::thread([&, n] { write(n, "more\n"); }).join();
+    };
+    return sink;
+  };
+  d.art.set_stdio(std::move(io));
+  d.load(kRoot);
+  write = d.art.runtime().stdio_writer("python");
+  std::thread([&] { write(se::stdio_name::err, "first\n"); }).join();
+  d.art.runtime().pump_stdio();
+  EXPECT_LE(taken, 2);
+  taken = 1000; // it stops
 }
 
 // Toward a pipe, its lines are labelled as a mounted module's are.

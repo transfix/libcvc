@@ -1,0 +1,4 @@
+# The document python_frames.py loads: it has no program, so only the Python keeps its run going.
+meta: { name: python frames, min_libcvc: "4.0.24" }
+root:
+  - text: python frames

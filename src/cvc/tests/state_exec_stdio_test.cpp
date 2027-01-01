@@ -807,6 +807,19 @@ TYPED_TEST(StdioBinding, TheSnapshotVerbStillRefusesARebindingOrAWaitOnTheEdge) 
        R"S((spawn-opts (dict "stdio" (dict "stdout" "mine")) "(set m (msg-recv \"go\"))"))S"},
       {"null",
        R"S((spawn-opts (dict "stdio" (dict "stderr" "null")) "(set m (msg-recv \"go\"))"))S"},
+      // One of the host's keys, for the other output: the restorer's binding would undo it.
+      {"stdout to stderr",
+       R"S((spawn-opts (dict "stdio" (dict "stdout" "stderr")) "(set m (msg-recv \"go\"))"))S"},
+      {"stderr to stdout",
+       R"S((spawn-opts (dict "stdio" (dict "stderr" "stdout")) "(set m (msg-recv \"go\"))"))S"},
+      {"stdout to stderr's key",
+       R"S((spawn-opts (dict "stdio" (dict "stdout" (get-attr (stdio) "stderr")))
+                       "(set m (msg-recv \"go\"))"))S"},
+      {"a swapped one's child",
+       R"S((begin (spawn-opts (dict "stdio" (dict "stdout" "stderr"))
+                    "(begin (set k (spawn \"(set m (msg-recv \\\"go\\\"))\"))
+                            (msg-send \"kid\" (str k)))")
+                  (int (get-attr (msg-recv "kid") "payload"))))S"},
       {"stdin reader", R"S((spawn "(set l (read-line))"))S"},
       {"parked printer",
        R"S((spawn "(begin (print 1) (print 2) (print 3) (set m (msg-recv \"go\")))"))S"},
@@ -821,6 +834,39 @@ TYPED_TEST(StdioBinding, TheSnapshotVerbStillRefusesARebindingOrAWaitOnTheEdge) 
         edge_binding());
     this->run_until_done(pid, 10.0);
     EXPECT_EQ(this->text(pid), "channel flow") << c.name;
+    for (const process_info &p : this->sched.list_processes())
+      if (!is_finished(p.status))
+        this->sched.kill(p.pid);
+    this->run();
+    this->take(kOut);
+  }
+}
+
+// Its own names, whichever way a program wrote them, are no rebinding: the verb takes it. So is a
+// swap that was swapped back.
+TYPED_TEST(StdioBinding, TheSnapshotVerbTakesAProcessGivenItsHostsOwnNames) {
+  const std::pair<const char *, const char *> cases[] = {
+      {"by name",
+       R"S((spawn-opts (dict "stdio" (dict "stdout" "stdout")) "(set m (msg-recv \"go\"))"))S"},
+      {"by key", R"S((spawn-opts (dict "stdio" (dict "stderr" (get-attr (stdio) "stderr")))
+                                 "(set m (msg-recv \"go\"))"))S"},
+      {"swapped back", R"S((begin
+        (spawn-opts (dict "stdio" (dict "stdout" "stderr" "stderr" "stdout"))
+          "(begin (set k (spawn-opts (dict \"stdio\" (dict \"stdout\" \"stderr\"
+                                                           \"stderr\" \"stdout\"))
+                                     \"(set m (msg-recv \\\"go\\\"))\"))
+                  (msg-send \"kid\" (str k)))")
+        (int (get-attr (msg-recv "kid") "payload"))))S"},
+  };
+  for (const auto &[name, child] : cases) {
+    SCOPED_TRACE(name);
+    const int pid = this->start_unchrooted(
+        std::string("(begin (set c ") + child +
+            ") (sleep 0.2) (try (begin (snapshot c #t) \"taken\") (catch (RuntimeError e) "
+            "(get-attr e \"reason\"))))",
+        edge_binding());
+    this->run_until_done(pid, 10.0);
+    EXPECT_EQ(this->text(pid), "taken");
     for (const process_info &p : this->sched.list_processes())
       if (!is_finished(p.status))
         this->sched.kill(p.pid);

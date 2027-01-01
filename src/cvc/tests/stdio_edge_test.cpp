@@ -5,6 +5,7 @@
 // outermost document's told from the rest, an end that doesn't wait for the consumer for ever,
 // and a real console on Windows.
 
+#include "cpu_time.h"
 #include "os_pipe.h"
 
 #include <atomic>
@@ -1238,6 +1239,144 @@ TEST_F(InitRun, OutputGoesOutAsItRunsAndTheBoundsHold) {
   const auto from = std::chrono::steady_clock::now();
   run_bounded_with_stdio(sched, io, 10'000'000, 0.3);
   EXPECT_LT(std::chrono::steady_clock::now() - from, 20s);
+}
+
+#if !defined(_WIN32)
+// A process started with stdin closed: the edge's own pipe doesn't take its place, where the reader
+// would wait on it for good, or take the edge's own wake for input.
+TEST(StdioEdge, AClosedStdinIsAtItsEndAndStaysClosed) {
+  const int kept = ::fcntl(0, F_DUPFD_CLOEXEC, 3); // -1: it is closed already
+  ::close(0);
+  {
+    os_pipe out, err;
+    // The test's own pipes may have taken 0: they are moved, and it is closed again.
+    for (int *fd : {&out.r, &out.w, &err.r, &err.w})
+      if (*fd == 0) {
+        *fd = ::fcntl(0, F_DUPFD_CLOEXEC, 3);
+        ::close(0);
+      }
+    stdio_edge_options o;
+    o.in_fd = 0;
+    o.out_fd = out.w;
+    o.err_fd = err.w;
+    stdio_edge edge(o);
+    EXPECT_EQ(::fcntl(0, F_GETFD), -1) << "the edge took 0 for itself";
+    edge.start_reader();
+    EXPECT_TRUE(eventually([&] { return edge.input_ended(); }, std::chrono::seconds(10)));
+    EXPECT_TRUE(edge.write(stdio_name::out, "out\n"));
+    EXPECT_TRUE(edge.finish(std::chrono::seconds(10)));
+    out.close_w();
+    EXPECT_EQ(slurp(out.r), "out\n");
+  }
+  if (kept >= 0) {
+    ::dup2(kept, 0);
+    ::close(kept);
+  }
+}
+#endif
+
+// ... and as scheduler::run's do for one that waits, a script alone in its scheduler: a sleep is
+// the run's own time, and a message nothing here sends isn't waited for, by spinning least of all.
+struct InitRunThatWaits : InitRun {
+  struct ran {
+    double seconds = 0, cpu = 0;
+    std::uint64_t steps = 0;
+    std::string how; // the script's process: "waiting", "terminated", ...
+    std::string out;
+  };
+  // `script` in a scheduler of its own, by run_bounded_with_stdio or, `plain`, scheduler::run.
+  static ran bounded(const std::string &script, double max_seconds, bool plain,
+                     std::uint64_t max_steps = 10'000'000) {
+    ran r;
+    cvc::app app;
+    cvc::state &tree = cvc::state::instance(app);
+    scheduler sched;
+    sched.set_watch_root(&tree);
+    memory_tracker tracker;
+    intrinsics_context ictx;
+    ictx.sched = &sched;
+    ictx.tracker = &tracker;
+    ictx.proc = make_process();
+    apply_chroot(ictx, tree, "doc");
+    ictx.spawn_context = make_spawn_context();
+    const environment_ptr env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    stdio_pump pump(sched, stdio_pump::keys_t{std::string(), "doc.#out", "doc.#err"});
+    stdio_sink sink;
+    sink.write = [&](stdio_name, const value_t &m) { r.out += stdio_payload(m); };
+    stdio_driver io(sched, pump, sink);
+    execute_options opts;
+    opts.env = env;
+    opts.root_path = ictx.root_path;
+    if (!plain)
+      opts.stdio = pump.binding();
+    const int pid = sched.execute(script, opts);
+    const auto from = std::chrono::steady_clock::now();
+    const double cpu = cpu_seconds();
+    if (plain)
+      sched.run(max_steps, max_seconds);
+    else
+      r.steps = run_bounded_with_stdio(sched, io, max_steps, max_seconds);
+    r.cpu = cpu_seconds() - cpu;
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    const std::optional<process_info> i = sched.get_process_info(pid);
+    r.how = !i                                        ? "gone"
+            : i->status == process_status::waiting    ? "waiting"
+            : i->status == process_status::terminated ? "terminated"
+            : i->status == process_status::ready      ? "ready"
+                                                      : "other";
+    return r;
+  }
+};
+
+TEST_F(InitRunThatWaits, ASleepIsTheRunsOwnTime) {
+  const char *const scripts[] = {
+      "(begin (sleep 6) 1)",
+      "(begin (set i 0) (while (< i 600) (begin (sleep 0.01) (set i (+ i 1)))))",
+      "(begin (spawn \"(begin (sleep 6) 1)\") (set m (msg-recv \"nobody\")) 1)",
+  };
+  for (const char *script : scripts)
+    for (const bool plain : {true, false}) {
+      SCOPED_TRACE(std::string(script) + (plain ? ", scheduler::run" : ", with stdio"));
+      const ran r = bounded(script, 0.3, plain);
+      EXPECT_LT(r.seconds, 3.0);
+      EXPECT_LT(r.cpu, 1.5);
+      EXPECT_NE(r.how, "terminated");
+    }
+}
+
+TEST_F(InitRunThatWaits, AMessageNobodySendsIsNotWaitedFor) {
+  const std::pair<const char *, const char *> scripts[] = {
+      {"(begin (set m (msg-recv \"nobody\")) 1)", "waiting"},
+      {"(begin (spawn \"(begin (set m (msg-recv \\\"jobs\\\")) 1)\") 1)", "terminated"},
+      {"(begin (spawn \"(while #t (msg-recv \\\"jobs\\\"))\") (msg-send \"jobs\" 1))",
+       "terminated"},
+  };
+  for (const auto &[script, how] : scripts)
+    for (const bool plain : {true, false}) {
+      SCOPED_TRACE(std::string(script) + (plain ? ", scheduler::run" : ", with stdio"));
+      const ran r = bounded(script, 3.0, plain);
+      EXPECT_LT(r.seconds, 2.0);
+      EXPECT_LT(r.cpu, 1.5);
+      EXPECT_EQ(r.how, how);
+    }
+}
+
+// A sleep that fits is waited for, at no cost in CPU, and what follows it runs and goes out. One
+// the step bound's idle allowance (100 ns a step) doesn't cover isn't, as in scheduler::run.
+TEST_F(InitRunThatWaits, ASleepThatFitsIsWaitedFor) {
+  const ran r = bounded("(begin (print 1) (sleep 0.4) (print 2))", 5.0, false);
+  EXPECT_EQ(r.how, "terminated");
+  EXPECT_EQ(r.out, "1\n2\n");
+  EXPECT_GE(r.seconds, 0.4);
+  EXPECT_LT(r.cpu, 0.3);
+  EXPECT_LT(r.steps, 1000u) << "the wait isn't steps its program took";
+  for (const bool plain : {true, false}) {
+    SCOPED_TRACE(plain ? "scheduler::run" : "with stdio");
+    const ran few = bounded("(begin (sleep 1) 1)", 5.0, plain, 100'000); // 10 ms' worth
+    EXPECT_LT(few.seconds, 0.7);
+    EXPECT_EQ(few.how, "waiting");
+  }
 }
 
 TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {
