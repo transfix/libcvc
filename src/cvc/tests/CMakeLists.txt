@@ -251,6 +251,7 @@ add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
                                           state_exec_snapshot_verbs_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
+add_executable(stdio_edge_test stdio_edge_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -990,6 +991,7 @@ list(APPEND TEST_TARGETS
   state_exec_intrinsics_test
   state_exec_channel_flow_test
   state_exec_stdio_test
+  stdio_edge_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -1535,8 +1537,11 @@ if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
   target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
-  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it. A copy of it
+  # runs from a prefix whose lib/ links libcvc's directory.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_compile_definitions(ariadne_sandbox_process_test PRIVATE
+                             CVC_TEST_LIBCVC_DIR="$<TARGET_FILE_DIR:cvc>")
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
@@ -3012,6 +3017,12 @@ target_link_libraries(state_exec_stdio_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(stdio_edge_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
@@ -3913,6 +3924,7 @@ target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_stdio_test PRIVATE cxx_std_20)
+target_compile_features(stdio_edge_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -4702,6 +4714,7 @@ cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
 cvc_discover_tests(state_exec_channel_flow_test)
 cvc_discover_tests(state_exec_stdio_test)
+cvc_discover_tests(stdio_edge_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)

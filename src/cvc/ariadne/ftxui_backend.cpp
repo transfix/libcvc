@@ -1287,6 +1287,13 @@ struct FtxuiBackend::Impl {
   fx::Element menubar;
   fx::Element root = fx::text("");
   std::string tooltip;
+  // §8.4 the main window's canvas gave this frame's tooltip: the pointer rests on it. An item's
+  // replaces it only under the pointer, not for having the focus (tooltip_for_item).
+  bool tooltip_main = false;
+  bool tooltip_for_item() const {
+    return !tooltip_main ||
+           (!last_item.empty() && (last_item == hovered || hover_groups.count(last_item) != 0));
+  }
   // §10.2 this frame's tooltip's options (`tooltip:` as a map), with tooltip_has_opts set.
   TooltipOptions tooltip_opts;
   bool tooltip_has_opts = false;
@@ -1745,6 +1752,7 @@ struct FtxuiBackend::Impl {
   bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
   bool moved = false;
+  bool doc_press = false; // the last press was none of the UI's: the document's until its release
   int ptr_x = 0, ptr_y = 0, press_x = 0, press_y = 0;
 
   explicit Impl(const Options &o) : opt(o) {
@@ -2731,6 +2739,30 @@ struct FtxuiBackend::Impl {
     return best;
   }
 
+  // The pointer at (x, y) is over the UI, as ImGui's WantCaptureMouse says: a window (hosted, the
+  // window whose body this is; the desktop's is none), the menu bar, an open menu, or anywhere
+  // while a combo's list is open (it takes every press and the wheel). A move or a press there is
+  // the UI's when no widget takes it, so the main window's canvas (§8.4), the document's
+  // on_pointer: and a scene behind the windows do not get it.
+  bool over_ui(int x, int y) const {
+    if (opt.hosted)
+      return !host_window.empty();
+    if (!open_combo.empty() || y < top_row() || !window_at(x, y).empty())
+      return true;
+    if (open_menu.empty())
+      return false;
+    const auto over = [&](const std::string &menu) {
+      const auto b = boxes.find("menud|" + menu);
+      return b != boxes.end() && inside(b->second, x, y);
+    };
+    if (over(open_menu))
+      return true;
+    for (const std::string &sub : open_subs)
+      if (over(sub))
+        return true;
+    return false;
+  }
+
   // The item groups `it` is inside, in the frame last drawn, innermost first.
   std::vector<const Item *> groups_around(const Item *it) const {
     std::vector<const Item *> out;
@@ -3233,6 +3265,9 @@ struct FtxuiBackend::Impl {
       } else {
         set_hovered(link_at(item_at(e.x, e.y, opt.hosted ? host_window : window_at(e.x, e.y), ""),
                             e.x, e.y));
+        // While a press the UI did not take is held, the gesture is the document's wherever the
+        // pointer goes (a scene's camera drag, the canvas's on_drag:), as ImGui keeps one.
+        consumed = !doc_press && over_ui(e.x, e.y);
       }
       return;
     case TermEvent::Mouse::Release:
@@ -3270,8 +3305,11 @@ struct FtxuiBackend::Impl {
     case TermEvent::Mouse::Press:
       break;
     }
-    if (e.button != 1)
-      return; // only the left button drives widgets; the rest go to the document's on_pointer
+    // Only the left button drives widgets. The others are the UI's over it, else the document's.
+    if (e.button != 1) {
+      consumed = over_ui(e.x, e.y);
+      return;
+    }
     consumed = true;
     const int x = e.x, y = e.y;
     auto on_title = [&](const std::string &t) {
@@ -3674,6 +3712,7 @@ void FtxuiBackend::begin_frame() {
   m.menubar = nullptr;
   m.tooltip.clear();
   m.tooltip_has_opts = false;
+  m.tooltip_main = false;
   m.last_item.clear();
   m.item_groups.clear();
   m.ctx_areas.clear();
@@ -4917,7 +4956,7 @@ void FtxuiBackend::end_trailer() {
 
 void FtxuiBackend::set_tooltip(const char *text) {
   Impl &m = *m_;
-  if (text && item_shows_tooltip()) {
+  if (text && item_shows_tooltip() && m.tooltip_for_item()) {
     m.tooltip = text;
     m.tooltip_has_opts = false;
   }
@@ -4934,11 +4973,22 @@ bool FtxuiBackend::item_shows_tooltip() {
 
 void FtxuiBackend::set_tooltip_styled(const char *text, const TooltipOptions &o) {
   Impl &m = *m_;
-  if (!item_shows_tooltip())
+  if (!item_shows_tooltip() || !m.tooltip_for_item())
     return;
   m.tooltip = text ? text : "";
   m.tooltip_opts = o;
   m.tooltip_has_opts = true;
+}
+
+// §8.4 the main window's canvas's: no item is under the pointer, which the core has found over
+// the canvas and no window, so there is nothing to ask item_shows_tooltip about.
+void FtxuiBackend::set_main_window_tooltip(const char *text, const TooltipOptions *o) {
+  Impl &m = *m_;
+  m.tooltip = text ? text : "";
+  m.tooltip_has_opts = o != nullptr;
+  m.tooltip_main = !m.tooltip.empty() || o != nullptr;
+  if (o)
+    m.tooltip_opts = *o;
 }
 
 bool FtxuiBackend::tooltip_styled() const { return m_->tooltip_has_opts; }
@@ -5238,7 +5288,8 @@ RichTextEvent FtxuiBackend::rich_text(const std::vector<TextRun> &runs, const Ri
       focused = true;
     }
     const std::size_t ki = static_cast<std::size_t>(k);
-    if (st != 0 && ki < o.link_tips.size() && !o.link_tips[ki].empty())
+    if (st != 0 && ki < o.link_tips.size() && !o.link_tips[ki].empty() &&
+        (st == 1 || !m.tooltip_main)) // the canvas's, which a link replaces only under the pointer
       m.tooltip = o.link_tips[ki];
   }
   auto hits = std::make_shared<RichHits>();
@@ -6853,6 +6904,14 @@ bool FtxuiBackend::feed(Runtime &rt, const TermEvent &ev) {
     m.use();
   }
   const bool used = m.consumed;
+  // A press the UI did not take is the document's (the main window's canvas's, a scene's camera's):
+  // its moves are too, over the UI or not, until its release (route_mouse's Move).
+  if (ev.kind == TermEvent::Kind::Mouse) {
+    if (ev.mouse == TermEvent::Mouse::Press)
+      m.doc_press = !used;
+    else if (ev.mouse == TermEvent::Mouse::Release)
+      m.doc_press = false;
+  }
   m.end_event();
   return used;
 }
@@ -7604,6 +7663,7 @@ void FtxuiBackend::set_tooltip(const char *) {}
 void FtxuiBackend::begin_trailer() {}
 void FtxuiBackend::end_trailer() {}
 void FtxuiBackend::set_tooltip_styled(const char *, const TooltipOptions &) {}
+void FtxuiBackend::set_main_window_tooltip(const char *, const TooltipOptions *) {}
 bool FtxuiBackend::item_shows_tooltip() { return false; }
 bool FtxuiBackend::tooltip_styled() const { return false; }
 TermRows FtxuiBackend::render_tooltip(int, int) { return {}; }

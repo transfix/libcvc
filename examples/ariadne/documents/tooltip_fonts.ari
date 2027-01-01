@@ -1,0 +1,52 @@
+# tooltip_fonts.ari — a tooltip's font: (ARIADNE_SPEC.md §10.2 `tooltip:`), in each of a widget
+# font:'s forms. Rest the pointer on a button to see its tooltip:
+#   arigl tooltip_fonts.ari
+#
+# A tooltip's font is the font around its widget, as one with no font: is, and each part its
+# font: sets replaces that part: the family, the weight (bold from 600), the style, the size in px
+# at UI size 100 % or a percent of the widget's own size. A family no font directory has keeps the
+# font around it. A terminal draws in its own font.
+
+meta:
+  name: Tooltip fonts
+  author: cvc
+  min_libcvc: 4.0.24
+
+requires:
+  - input.mouse                    # a tooltip shows while the pointer rests on its widget
+
+windows:
+  - window: Tooltip fonts
+    id: tooltip_fonts
+    size: [320, auto]
+    children:
+      - text: Rest the pointer on a button.
+      - button: Monospace
+        tooltip:
+          text: Drawn in the monospace font, as a rich text's code is.
+          font: mono
+      - button: Bold
+        tooltip:
+          text: The same family as the button, in its bold face.
+          font: {weight: bold}
+      - button: Bold italic in Liberation Sans
+        tooltip:
+          text: An installed family, its bold face for bold italic where it has no bold italic.
+          font: {family: Liberation Sans, weight: 700, style: italic}
+      - button: Larger
+        tooltip:
+          text: 150 % of the button's own font.
+          font: {size: "150%"}
+      - text: Inside a monospace font
+      - type: group
+        font: {family: mono, size: 15}
+        children:
+          - button: Its tooltip is bold
+            tooltip:
+              text: The group's monospace font at its 15 px, in the bold face.
+              font: {weight: bold}
+          - button: Its tooltip is in the UI font
+            tooltip:
+              text: The UI font, 13 px, upright.
+              max_width: 240
+              font: {family: ui, size: 13, style: normal}
