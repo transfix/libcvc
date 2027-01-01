@@ -47,6 +47,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -141,6 +142,20 @@ std::vector<cvc::job_op> test_ops(cvc::sliced_threading mode,
     return js;
   };
   ops.push_back(count);
+  // (test.show n): the counter with something to show while it runs (job_start::live): how often it
+  // was asked, every second time.
+  cvc::job_op show = count;
+  show.name = "test.show";
+  show.make = [make = count.make](const cvc::job_call &c) {
+    cvc::job_start js = make(c);
+    js.live = [asked = 0]() mutable -> std::optional<se::value_t> {
+      if (++asked % 2 == 0)
+        return std::nullopt;
+      return se::value_t(std::int64_t(asked));
+    };
+    return js;
+  };
+  ops.push_back(show);
   return ops;
 }
 
@@ -278,6 +293,34 @@ TEST_P(JobIntrinsics, TheStartFormPublishesTheKeysAndTheResult) {
       run("(state-set \"r.read\" (get-attr (state-data-get \"job.result\") \"arcs\"))");
   ASSERT_TRUE(pump_until([&] { return finished(reader); }));
   EXPECT_EQ(key("r.read"), std::to_string(expected.arcs.size()));
+}
+
+// A job with something to show so far puts it at target.live while it runs: its data, then a count
+// of the times it did, for a program to follow; the next run starts from none.
+TEST_P(JobIntrinsics, TheStartFormPublishesWhatTheJobHasSoFar) {
+  run("(state-set \"r.pid\" (test.show-start -1 \"job\"))");
+  ASSERT_TRUE(pump_until([&] { return key("job.live") == "3"; })) << key("job.live");
+  const auto shown = [&]() -> std::int64_t {
+    const boost::any d = app.root()("job.live").data();
+    const se::value_t *v = boost::any_cast<se::value_t>(&d);
+    return v ? std::get<std::int64_t>(v->v) : -1;
+  };
+  EXPECT_EQ(shown(), 5) << "the third it gave: asked 5 times, it had nothing new twice";
+  const int reader = run("(state-set \"r.read\" (state-data-get \"job.live\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(reader); }));
+  EXPECT_GE(std::stoi(key("r.read")), 5);
+  run("(job.cancel (int (state-get \"r.pid\")))");
+  ASSERT_TRUE(pump_until([&] { return key("job.busy") == "0"; }));
+  EXPECT_EQ(key("job.status"), "cancelled");
+  EXPECT_GE(shown(), 5) << "what it showed last stays";
+  const int again = run("(test.show-start 1 \"job\")");
+  ASSERT_TRUE(pump_until([&] { return finished(again); }));
+  EXPECT_LE(std::stoi(key("job.live")), 1) << "the count starts again";
+  ASSERT_TRUE(pump_until([&] { return key("job.busy") == "0"; }));
+  // An op without it writes no such key.
+  run("(test.count-start 1 \"plain\")");
+  ASSERT_TRUE(pump_until([&] { return key("plain.status") == "done"; }));
+  EXPECT_TRUE(key("plain.live").empty());
 }
 
 // @path in every state-path argument (Joe, 2026-12-27): an input or -start's target written
