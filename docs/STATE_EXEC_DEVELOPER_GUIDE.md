@@ -2907,12 +2907,14 @@ host_receive_result m = sched.host_receive(key, [](const value_t *msg, const cha
   one FIFO with the processes that wait, and nothing that looks for a sender's process (a kill, a
   prune of dead senders) touches it. Any number may wait, on one key or on several.
 - **Its `done` is told once:** `true` when the channel took the message, `false` when the channel
-  closed or was released first. `done` may send again. A host that must keep the order of what it
-  sends sends one message at a time.
+  closed or was released first. It runs in the middle of a delivery, so it only notes the answer or
+  posts a call (`post_call`). A host that must keep the order of what it sends sends one message at
+  a time.
 - **A close drops what is parked**, a host's message as a program's. A host that ends a channel
   closes it after its last send is over, never before.
 - **A waiting host receive counts as a receiver**, so a send finds one and no capacity holds it
-  back. It is given one message, or the end, and then is over.
+  back. It is given one message, or the end, and then is over. A message that comes back from a
+  receiver in another group that ended meanwhile reaches it too.
 - `cancel_host_send(key, ticket)` and `cancel_host_receive(key, ticket)` take either back.
 - While either waits, the key's state can't be released, and a process with that channel can't move.
 - On a key homed in another exec group both answer `remote`, and nothing waits: a host serves a

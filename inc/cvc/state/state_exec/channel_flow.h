@@ -309,6 +309,9 @@ public:
   bool cancel_taker(const std::string &key, std::uint64_t ticket);
   /// Give every host waiting on `e` `msg`, or `end` (the other null): how many there were.
   static std::size_t give(entry &e, const value_t *msg, const channel_end *end);
+  /// Give `msg` to the host that has waited longest on `key`, and to no other (a requeue's rule):
+  /// false when none waits. Its bare entry goes too.
+  bool give_one(const std::string &key, const value_t &msg);
   /// Forget `key`'s entry when nothing is left that made it: no policy, end, sender, waiting host
   /// or primary that copies into it. An undeclared key a host received on is undeclared again.
   void drop_bare(const std::string &key);

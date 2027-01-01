@@ -45,7 +45,8 @@
  *   with a new recv_seq and posts `subscribe`; H answers from its pending FIFO with a `deliver`,
  *   or records a remote waiter. R applies a `deliver` by pid and seq (async_scheduler::deliver_to);
  *   a stale one (the process no longer waits with that seq) goes back to H as a `requeue`, which H
- *   gives to the next waiter (the earliest local waiter, else the earliest record), else puts at
+ *   gives to the next waiter (the earliest local waiter, else the earliest host that waits there,
+ *   else the earliest record), else puts at
  *   the front of the FIFO, past its cap. A deliver that the receiving group's done handle refuses
  *   is stale at once: H applies it as that requeue (or drops it when requeue_if_stale is false);
  *   one its closed handle takes into its late queue goes back as a stale one at its teardown. A

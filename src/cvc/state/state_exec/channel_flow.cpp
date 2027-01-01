@@ -230,6 +230,18 @@ std::size_t channel_table::give(entry &e, const value_t *msg, const channel_end 
   return takers.size();
 }
 
+bool channel_table::give_one(const std::string &key, const value_t &msg) {
+  entry *const e = find(key);
+  if (!e || e->takers.empty())
+    return false;
+  const taker first = std::move(e->takers.front());
+  e->takers.erase(e->takers.begin());
+  if (first.take)
+    first.take(&msg, nullptr);
+  drop_bare(key);
+  return true;
+}
+
 void channel_table::drop_bare(const std::string &key) {
   const entry *const e = find(key);
   if (e && !e->policy && !e->closed && e->senders.empty() && e->takers.empty() && e->pacing.empty())
