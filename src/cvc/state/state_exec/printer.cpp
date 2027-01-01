@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h> // text_remap, coverage_registry
+#include <cvc/state/state_exec/data_kind.h> // "a volume", "a mesh"
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/printer.h>
 #include <limits>
@@ -291,8 +292,17 @@ const char *no_text_kind(const value_t &v) {
     return "a dict";
   if (std::holds_alternative<native_fn>(v.v))
     return "a native function";
-  if (std::holds_alternative<data_object_ptr>(v.v))
+  if (const auto *d = std::get_if<data_object_ptr>(&v.v)) {
+    switch (*d ? kind_of(**d) : data_kind::other) {
+    case data_kind::volume:
+      return "a volume";
+    case data_kind::mesh:
+      return "a mesh";
+    case data_kind::other:
+      break;
+    }
     return "a data object";
+  }
   if (std::holds_alternative<generator_ptr>(v.v))
     return "a generator";
   return nullptr;

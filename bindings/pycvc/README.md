@@ -12,10 +12,11 @@ Python package that imports `pycvc`.
 
 ## Status
 
-pycvc covers geometry and volumes (with numpy views), the state tree (`State`),
-images, models, world units and clocks, LOD, state_exec (below), and, in the
-`pycvc_gl` module, cvcGL scenes, Ariadne and Dear ImGui HUDs. Each area has a
-contract test (`test_pycvc_*.py`).
+pycvc covers geometry and volumes (with numpy views), the state tree (`State`) and
+its replication between apps and processes (`distributed_state_session`), images,
+models, world units and clocks, LOD, state_exec (below), and, in the `pycvc_gl` module,
+cvcGL scenes, Ariadne and Dear ImGui HUDs. Each area has a contract test
+(`test_pycvc_*.py`).
 
 ## Design
 
@@ -808,3 +809,102 @@ only a scheduler's first lock home: it raises `RuntimeError` when the scheduler 
 home in use is never replaced. A scheduler given no manager keeps a private one, as in C++.
 
 Contract test: `test_pycvc_state_exec_locks.py`.
+
+## Replicating the state tree (`distributed_state_session`)
+
+`pycvc.distributed_state_session` is `cvc::distributed_state_session`
+(`inc/cvc/state/distributed_state_session.h`): it replicates an app's state tree, or a subtree of
+it, with other apps in the same cluster. The binding is `pycvc_distributed_state.i`.
+
+```python
+import pycvc
+
+app = pycvc.make_app()
+cfg = pycvc.distributed_state_config(
+    cluster_id="kti", node_id="collector",
+    transport=pycvc.transport_kind.grpc, listen_address="0.0.0.0:7443",
+    mounts=[pycvc.distributed_state_mount(path="cluster", mode=pycvc.sync_mode.authoritative)],
+    enforce_write_policy=True,
+    tls_server_cert_pem=open("server.pem").read(), tls_server_key_pem=open("server.key").read(),
+    auth_expected_token=token)
+with pycvc.distributed_state_session.join(app, cfg) as session:
+    pycvc.state_set(app, "cluster.sw1.status", "up")   # replicates
+    session.status()     # replica_status(running=True, peer_count=1, local_sequence=..., ...)
+    session.shard().recent_conflicts()
+# An operator's workstation, in another process. It listens too (a transport dials only once it
+# listens), here on loopback, and takes the same token there.
+cfg = pycvc.distributed_state_config(
+    cluster_id="kti", node_id="op-1", transport=pycvc.transport_kind.grpc,
+    listen_address="127.0.0.1:0", seeds=["collector.example:7443"], snapshot_on_join=True,
+    tls_root_ca_pem=open("ca.pem").read(), auth_outbound_token=token, auth_expected_token=token)
+```
+
+- **The config.** `distributed_state_config`, `distributed_state_mount` and `delegation_target` take
+  their members as keywords, with C++'s defaults (`pump_interval_ms` 10, inproc). `seeds` and
+  `mounts` read as tuples of copies: set the whole list. `sync_mode`, `transport_kind` and
+  `hydration_status` are `enum.IntEnum`s with the C++ names, and a member must be one of them.
+- **The session.** `distributed_state_session.join(app, cfg)` starts the transport, dials the seeds,
+  takes a snapshot from the first one when `snapshot_on_join` is set (join waits for it: up to 10 s
+  over ipc, 30 s over gRPC), attaches the shard and starts the pump thread. `stop()` detaches the
+  shard, stops the transport and joins the threads; C++ has no separate leave or close, and dropping
+  the session stops it too, as does leaving a `with` block. `status()` is a `replica_status`
+  (`running`, `peer_count`: live connections, `local_sequence`, `pump_cycles`,
+  `pending_hydrations`); `is_running()`, `pump_cycles()`, `cluster_id()`, `node_id()`,
+  `sync_path(path, mode)`, `delegate(path, target)`, `undelegate(path)`, `wait_for_data(path,
+  timeout_ms)` (a `hydration_status`) and `transport().pump_all()` (for `pump_interval_ms=0`) are
+  the C++ calls.
+- **The transports.** `inproc` is a transport of the session's own, so a session over it replicates
+  with nothing: two trees in one process use two `state_cluster_shard`s on one
+  `state_transport_inproc`, as libcvc's C++ tests do (below). `ipc` is a Unix domain socket
+  (`listen_address` and `seeds` are paths): not on Windows. `grpc` is `host:port`. Over either, a
+  node with `seeds` needs a `listen_address` of its own, since a transport dials only once it
+  listens: `join` raises `RuntimeError` without one. gRPC takes TLS from PEM text
+  (`tls_server_cert_pem`/`_key_pem` to serve, `tls_root_ca_pem` to dial,
+  `tls_require_client_auth`, `require_tls`) and a bearer token (`auth_expected_token` to serve,
+  `auth_outbound_token` to dial). It is there when libcvc was built with `CVC_ENABLE_GRPC`, as
+  cvcpkg's libcvc is everywhere but Haiku; otherwise `join` raises `RuntimeError`.
+- **Who may write.** A mount whose mode is `authoritative` (or `sync_path(path,
+  sync_mode.authoritative)`) lets only this node write under the path, enforced on this node's
+  side when `enforce_write_policy` is set: a peer's write there is refused, counted in
+  `shard().total_remote_rejected()`, and not applied. `shard().write_policy()` is the table itself
+  (`allow(prefix, [node_ids])`, `revoke`, `authorize(path, node_id)`, a
+  `state_write_policy.decision`). `shard().authority()` is the delegation map (`resolve(path)`, a
+  `state_authority_map.authority`; `snapshot()`).
+- **Conflicts.** With `resolve_conflicts` set, a write that loses to the last one applied at its
+  path (a later hybrid-clock time, then the greater node id) is skipped and kept in
+  `shard().recent_conflicts(max_entries=64)`: `state_cluster_shard.conflict_entry`s, newest first
+  (`path`, `winner_node_id`, `winner_sequence`, `loser_node_id`, `loser_sequence`).
+- **The GIL.** Every call of a session, shard, transport, write policy and authority map releases
+  it, and so does dropping one. A peer's write lands on a transport thread, and a
+  `pycvc.state_observer`'s slot takes the GIL there, so `join`, `stop` and `status` never wait for
+  those threads holding it. At interpreter exit pycvc stops every session still running.
+- **Lifetimes.** A session and a `state_cluster_shard` keep their app alive; `shard()` and
+  `transport()` keep the session alive, `write_policy()` and `authority()` their shard, and a
+  `state_transport_inproc` each shard registered on it until `unregister_shard`.
+
+Two trees in one process:
+
+```python
+a1, a2 = pycvc.make_app(), pycvc.make_app()
+t = pycvc.state_transport_inproc()
+s1 = pycvc.state_cluster_shard(a1, "kti", "collector")
+s2 = pycvc.state_cluster_shard(a2, "kti", "operator")
+for s in (s1, s2):
+    s.attach()
+    t.register_shard(s)
+pycvc.state_set(a1, "cluster.sw1.model", "7060X")
+t.pump_all()                                  # on this thread; a2's observers run here
+pycvc.state_get(a2, "cluster.sw1.model")      # '7060X'
+```
+
+What does not replicate yet (docs/roadmap/DISTRIBUTED_STATE_ROADMAP.md):
+
+- links: `state_sync_adapter` connects nothing to `linkChanged`, so a `linkTo` is not sent;
+- the journal is in memory, so a restarted node's peers backfill from it only while it runs;
+- `sync_mode.read_only` does not refuse local writes, and a write the peer refused stays on the
+  writer's tree;
+- nothing dials again: a seed that is not listening at `join`, or a connection that drops, stays
+  down until the session is joined again (watch `status().peer_count`);
+- `listen_address="host:0"` binds a port the session does not report.
+
+Contract test: `test_pycvc_distributed_state.py`.

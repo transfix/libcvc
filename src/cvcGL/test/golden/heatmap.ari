@@ -1,0 +1,71 @@
+# heatmap.ari — golden: heatmap: drawn by ImGui on the canvas's primitives
+# (docs/roadmap/ARIADNE_CANVAS.md 13.2, CV8b):
+#   - link quality between four nodes: row and column labels (the long ones cut to a cell), the
+#     diagonal with no value, a text on two cells, two marks, the picked cell outlined, the legend
+#     under the grid; cvcgl_ari_golden rests the pointer on a cell, so the capture shows its
+#     fainter outline and its tooltip;
+#   - a week's shifts: smaller cells with no gap, a text and a mark in its own colour, the legend
+#     at the right.
+
+meta:
+  name: golden heatmap
+  min_libcvc: 4.0.21
+
+requires:
+  - heatmap
+
+state:
+  links:
+    rows: "4"
+    cols: "4"
+    row_labels: alpha,bravo,charlie,delta
+    col_labels: alpha,bravo,charlie,delta
+    cells:
+      "0":
+        "1": "22.5"
+        "2": { v: "9.1", text: "!" }
+        "3": "17"
+      "1":
+        "0": "21"
+        "2": { v: "4.2", mark: "1", tip: jammed }
+        "3": "14.8"
+      "2":
+        "0": "8.7"
+        "1": { v: "5.5", mark: "1" }
+        "3": "24.9"
+      "3":
+        "0": "16.1"
+        "1": "13.3"
+        "2": { v: "25", text: ok }
+  sel:
+    row: "1"
+    col: "2"
+  shifts:
+    rows: "3"
+    cols: "6"
+    row_labels: early,day,late
+    col_labels: Mon,Tue,Wed,Thu,Fri,Sat
+    cells:
+      "0": { "0": "2", "1": "4", "2": "0", "3": "6", "4": "8", "5": "1" }
+      "1": { "0": "8", "1": "7.5", "2": "8", "3": { v: "3", text: 3h }, "4": "5", "5": "0" }
+      "2": { "0": "0", "1": "1", "2": "4", "3": "8", "4": "2", "5": { v: "6", mark: "1" } }
+
+windows:
+  - window: Heatmaps
+    id: heatmaps
+    pos: [24, 24]
+    size: [460, 520]
+    children:
+      - heatmap: Link quality
+        bind: links
+        ramp: [[0, "#c0392b"], [12.5, "#e6a23c"], [25, "#27ae60"]]
+        legend: bottom
+        pick: sel
+        tooltip: "{row_label} to {col_label}: {v} dB"
+      - heatmap: Shifts
+        bind: shifts
+        ramp: [[0, "#1d2b53"], [4, "#29adff"], [8, "#fff1e8"]]
+        cell_size: 22
+        gap: 0
+        legend: right
+        mark_color: "#ff004d"

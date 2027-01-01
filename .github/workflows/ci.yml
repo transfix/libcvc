@@ -1898,7 +1898,8 @@ jobs:
   # clicks through Apps › Counter › Add one and the Windows menu (the smoke); on a Mac's platform Cmd
   # must be the shortcut key (arigl_web_mac_keys.mjs); the page's CSS variables must follow the
   # document's look, and its variant the system's dark or light (arigl_web_appearance.mjs, TH3); a
-  # picture's Save image...
+  # gamepad and the keys held must be the document's until the page loses the focus or is hidden
+  # (arigl_web_gamepad.mjs); a picture's Save image...
   # and (save-url) must download the file (arigl_web_save.mjs); still pictures must be decoded by
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
   # (arigl_web_pictures.mjs); a canvas must draw its shapes in WebGL2 and a click on one name it,
@@ -1970,6 +1971,7 @@ jobs:
                    examples/ariadne/documents/apps/counter.ari \
                    examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
+                   src/cvcGL/SdlInput.cpp src/cvcGL/SdlGamepad.cpp \
                    src/cvcGL/Viewport.cpp inc/cvc/gl/Viewport.h src/cvcGL/ariadne/scene_views.cpp \
                    src/cvcGL/ariadne/AriRuntime.cpp src/cvcGL/ariadne/ui_theme_imgui.cpp \
                    inc/cvc/gl/ariadne/ui_theme_imgui.h src/cvc/ariadne/themes \
@@ -2068,6 +2070,14 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_mac_keys.mjs --web stage-arigl-web/share/arigl-web \
+            --chrome "$chrome"
+
+      - name: A gamepad and held keys as state, and a hidden page, in headless Chrome
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_gamepad.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
 
       # docs/roadmap/ARIADNE_THEMES.md 5.3: the page's CSS variables and color-scheme are the
@@ -2534,6 +2544,7 @@ jobs:
             -DCVC_ENABLE_MESHER=ON \
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_WS=$grpc \
+            -DCVC_REQUIRE_WSS=$grpc \
             -DCVC_ENABLE_GRPC=$grpc \
             | tee configure.log
 
@@ -3065,6 +3076,7 @@ jobs:
             -DCVC_PYCVCGL_VTK_BRIDGE=OFF \
             -DCVC_ENABLE_GRPC=ON \
             -DCVC_ENABLE_WS=ON \
+            -DCVC_REQUIRE_WSS=ON \
             -DPython3_EXECUTABLE="$PY_PREFIX/bin/python3.12" \
             -DSWIG_EXECUTABLE="$PY_PREFIX/bin/swig"
 
@@ -3454,6 +3466,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
+              stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
           # Jolt is built without RTTI, as are the two libcvc files that subclass its classes
           # (src/cvc/CMakeLists.txt), so that typeinfo exists nowhere and libcvc.so fails to
@@ -3551,6 +3565,7 @@ jobs:
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
               state_exec_channel_flow_test
+              stdio_edge_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3577,6 +3592,7 @@ jobs:
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
         state_exec_channel_flow_test
+        stdio_edge_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
@@ -4517,6 +4533,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             | tee configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the
@@ -4859,6 +4876,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON `
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             | Tee-Object -FilePath configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the

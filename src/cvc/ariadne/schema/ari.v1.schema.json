@@ -381,11 +381,11 @@
           "type": ["object", "string"],
           "description": "For a host that joins a relay: the relay's URL alone, or a map with url: (or none, for the host's --relay). With optional: true the document runs without its relay too: relay.status is none, or unreachable: ... while the host dials it again.",
           "properties": {
-            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs:// or ws://: the relay to join; the host's --relay is used over it."},
+            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs://, ws:// or wss://: the relay to join; the host's --relay is used over it."},
             "room": {"$ref": "#/$defs/scalar", "description": "The relay's --room (default standup)."},
             "token": {"$ref": "#/$defs/string", "description": "env:NAME, file:PATH, credential:NAME or oidc:NAME; never the token itself."},
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
-            "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
+            "ca": {"$ref": "#/$defs/string", "description": "grpcs:// or wss://: the CA file the relay's certificate chains to (default: gRPC's roots for grpcs://, the system's for wss://)."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
             "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
             "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
@@ -835,16 +835,7 @@
             "height": {"$ref": "#/$defs/tooltip_extent"},
             "max_width": {"$ref": "#/$defs/tooltip_extent"},
             "max_height": {"$ref": "#/$defs/tooltip_extent"},
-            "font": {
-              "type": "object",
-              "properties": {
-                "family": {"$ref": "#/$defs/string"},
-                "size": {"type": "number", "minimum": 6, "maximum": 96},
-                "weight": {"type": "number", "minimum": 100, "maximum": 900}
-              },
-              "patternProperties": {"^x-": true},
-              "additionalProperties": false
-            },
+            "font": {"$ref": "#/$defs/font"},
             "color": {"$ref": "#/$defs/color"},
             "background": {"$ref": "#/$defs/color"},
             "border": {"$ref": "#/$defs/color"},
@@ -912,7 +903,7 @@
       ]
     },
     "font": {
-      "description": "The font the widget and its subtree are drawn in (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
+      "description": "The font the widget and its subtree are drawn in, or a tooltip's (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
       "anyOf": [
         {"$ref": "#/$defs/string"},
         {
@@ -1917,7 +1908,7 @@
             "pick": {"$ref": "#/$defs/string", "description": "As a canvas:'s pick:."},
             "pointer": {"$ref": "#/$defs/string", "description": "As a canvas:'s pointer:."},
             "on": {"$ref": "#/$defs/program", "description": "Run after a pick's writes."},
-            "tooltip": {"$ref": "#/$defs/scalar"},
+            "tooltip": {"$ref": "#/$defs/tooltip"},
             "on_click": {"$ref": "#/$defs/program"},
             "on_hover": {"$ref": "#/$defs/program"},
             "on_hover_end": {"$ref": "#/$defs/program"},
