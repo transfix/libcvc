@@ -863,11 +863,12 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
   ```lisp
   (set p (proc-spawn "tool" (list "--watch")
                      (dict "stdio" (dict "stdout" "own" "stderr" (dict "to" "tool_errors")))))
-  ;; p => {handle "proc:3", stdin "proc.3.stdin", stdout "proc.3.stdout", exit "proc.3.exit"}
+  ;; p => {handle "proc:3", stdin "proc.3.stdin", stdout "proc.3.stdout", stderr nil,
+  ;;       exit "proc.3.exit"}
   (msg-send (get-attr p "stdin") "input line\n")
   (msg-close (get-attr p "stdin"))      ; the program reads EOF
   (msg-recv (get-attr p "stdout"))      ; a chunk; nil after its done
-  (msg-recv (get-attr p "exit"))        ; {code 0} or {signal "SIGKILL"}, once
+  (msg-recv (get-attr p "exit"))        ; {code 0 signal nil ms 812 stopped #f}, once
   (proc-kill (get-attr p "handle"))     ; SIGTERM, then SIGKILL after 2 s (IO-P6)
   ```
 
@@ -896,7 +897,10 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       known by a ticket of its own, never by a pid, so no prune of dead senders drops it.
     - It is told once, when the channel took the message or closed. So the host closes an output
       channel only after its last chunk was taken, and no chunk is lost to the close.
-  - **Back-pressure, end to end.** The output channels are `wait`, 64 KiB, by default.
+  - **Back-pressure, end to end.** stdin and stdout are `wait`, 64 KiB, by default. stderr is
+    `drop`, 64 KiB, and counts what it dropped in `(msg-stats)` (Joe, 2026-12-31): with `wait`, a
+    document that waits for `exit` and never reads stderr would hang. One that wants every byte of
+    it gives `{to: channel}`, with a channel it declared `wait`.
     - Output: when a channel is full, the host's reader stops reading the pipe. The OS pipe
       fills, and the program blocks in its own write.
     - stdin works the other way: the writer thread blocks on a full pipe, the channel fills,

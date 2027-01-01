@@ -5910,12 +5910,31 @@ action, not `init:`.
 **Registered:** `bind_proc_verbs` (`proc_host.cpp`), where the host's `--proc-*` flags allow a
 program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document, with every
 line; a local mount that holds `proc.run`, with the lines its grant covers (§4.4, *Grants*).
-**Lanes:** action, not `init:`.
+`cvc exec` has `proc-run` alone. **Lanes:** action, not `init:`.
 
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
 | `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it (in a mount, none its grant covers), a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
 
+| `proc-spawn` (async) | program [args [`{stdio env cwd binary}`]] | `{handle stdin stdout stderr exit}`, once it has started | `proc-run`'s, and `RuntimeError` outside the document's own execution group |
+| `proc-kill` | handle | true when it was stopped; false for one that has ended, or another scope's | `TypeError` |
+
+- `proc-spawn`'s `stdin`, `stdout`, `stderr` and `exit` are the names of channels (§11.6) in the
+  caller's scope, `proc.<N>.<name>`, and nil for a stream that `stdio` sends elsewhere. `N` is given
+  once in an app.
+  - stdin and stdout hold `--proc-channel-capacity` bytes (64 KiB) and are `wait`; stderr holds as
+    much and is `drop`. A program's `msg-send` on `stdout`, `stderr` or `exit` is a
+    `PermissionError`.
+  - An output channel is closed `done` once every byte the program wrote there is in it. After both,
+    `exit` gets one message, `{code signal ms stopped}`, and is closed.
+  - Each is forgotten once it is closed and read out; a receive on it still gives nil, and a send
+    still answers `closed`.
+  - `msg-close` on `stdin` is the program's end of input, and on an output closes its pipe.
+- `stdio` is a dict of `stdin`, `stdout` and `stderr`, each `"own"` (the default), `"inherit"`,
+  `"null"` or `{to: channel}`. `to` names a channel the caller may send on (receive on, for
+  `stdin`); it is never closed by the program's end, and its own policy holds.
+- A program is its scope's: it outlives the process that started it, and stops when the scope's
+  application quits, is unmounted or reloads, and when the document ends.
 - `(has? "proc-run")` is whether the host allows programs, and in a mount whether it holds
   `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
 - `code` is nil when a signal ended the program; `signal` names it.
