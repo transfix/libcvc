@@ -17263,7 +17263,8 @@ root:
 }
 
 // The requires: check at mount time: what a static load would fail or warn on refuses the mount,
-// named; an optional entry the host lacks does not.
+// named; an optional entry the host lacks does not, nor does the console of an optional python:
+// block.
 TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
   const TempPath dir("ariadne_mounts_requires");
   write_doc(dir, "needs_scene.ari",
@@ -17276,6 +17277,13 @@ TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
   write_doc(dir, "scene.ari",
             "meta: { name: Sc, min_libcvc: \"0.0.0\" }\n"
             "scene:\n  nodes:\n    - { id: box, type: box }\n");
+  const std::string console = "  console: true\n  source: x = 1\n"
+                              "on_tick: (if (has? \"python-console\") (python-console \"c\" "
+                              "\"x\") nil)\n";
+  write_doc(dir, "console.ari",
+            "meta: { name: P, min_libcvc: \"0.0.0\" }\npython:\n  optional: true\n" + console);
+  write_doc(dir, "needs_console.ari",
+            "meta: { name: Q, min_libcvc: \"0.0.0\" }\npython:\n" + console);
   const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
   cvc::app app;
   AppRuntime art(app, "ui.shell"); // no scene adapter: no gl.scene
@@ -17284,16 +17292,21 @@ TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
   art.load(shell.string());
   Runtime &rt = art.runtime();
   cvc::state &tree = cvc::state::instance(app);
-  for (const char *n : {"needs_scene", "calls", "optional", "scene"})
+  for (const char *n : {"needs_scene", "calls", "optional", "scene", "console", "needs_console"})
     tree(std::string("ui.shell.apps.") + n + ".uri")
         .value((dir / (std::string(n) + ".ari")).generic_string());
-  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().size() == 4; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().size() == 6; }));
   const std::vector<Runtime::MountState> all = rt.mounts();
   const Runtime::MountState *s = mount_named(all, "needs_scene");
   const Runtime::MountState *c = mount_named(all, "calls");
   const Runtime::MountState *o = mount_named(all, "optional");
   const Runtime::MountState *sc = mount_named(all, "scene");
-  ASSERT_TRUE(s && c && o && sc);
+  const Runtime::MountState *py = mount_named(all, "console");
+  const Runtime::MountState *npy = mount_named(all, "needs_console");
+  ASSERT_TRUE(s && c && o && sc && py && npy);
+  EXPECT_TRUE(py->mounted) << py->refused;
+  EXPECT_FALSE(npy->mounted);
+  EXPECT_NE(npy->refused.find("python-console"), std::string::npos) << npy->refused;
   EXPECT_FALSE(s->mounted);
   EXPECT_NE(s->refused.find("gl.scene"), std::string::npos) << s->refused;
   EXPECT_FALSE(c->mounted);

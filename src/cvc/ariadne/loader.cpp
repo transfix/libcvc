@@ -1283,7 +1283,20 @@ struct LoadOutcome {
   bool has_scene = false;
   std::vector<TestSpec> tests;                    // the fragment's tests:
   std::map<std::string, InputScript> test_inputs; // ... and their scripts (§13)
+  std::vector<std::string> optional_functions;    // its skipped optional python: block's
 };
+// Whether a document's python: block says `optional: true`, and the functions its console
+// (`console: true`) would give the document's programs: what a host that skips the block lacks.
+bool python_flag(const YAML::Node &block, const char *key) {
+  return block && block.IsMap() && block[key] && block[key].IsScalar() &&
+         block[key].Scalar() == "true";
+}
+bool python_optional(const YAML::Node &block) { return python_flag(block, "optional"); }
+std::vector<std::string> python_console_functions(const YAML::Node &block) {
+  return python_flag(block, "console")
+             ? std::vector<std::string>{"python-console", "python-console-clear"}
+             : std::vector<std::string>();
+}
 void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w,
                  LoadOutcome *outcome = nullptr);            // §12 load: an isolated fragment
 void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w); // ARIADNE_SHELL.md 4.2 mounts:
@@ -5729,8 +5742,11 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
       w.children.back().children.push_back(scene_window(w.app_name));
     w.mount_scene = std::move(ms);
   }
-  if (outcome && frag.IsMap()) // `ari test --mounted` runs them in the mount's scope
+  if (outcome && frag.IsMap()) { // `ari test --mounted` runs them in the mount's scope
     parse_tests(ctx, frag["tests"], outcome->tests, outcome->test_inputs);
+    if (python_optional(frag["python"]))
+      outcome->optional_functions = python_console_functions(frag["python"]);
+  }
 }
 
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
@@ -8574,16 +8590,11 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
         // `optional: true`: the document runs without its Python too (an app's console, rule 5 of
         // docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §1), so a host without Python skips the
         // block without a word.
-        const bool optional = kv.second.IsMap() && kv.second["optional"] &&
-                              kv.second["optional"].IsScalar() &&
-                              kv.second["optional"].Scalar() == "true";
-        if (!optional)
+        if (!python_optional(kv.second))
           r.warnings.push_back("ari: this document's python: block needs a scripting host (arix "
                                "or ariglx); this host has no Python, so it was ignored");
-        else if (kv.second["console"] && kv.second["console"].IsScalar() &&
-                 kv.second["console"].Scalar() == "true")
-          r.optional_functions.insert(r.optional_functions.end(),
-                                      {"python-console", "python-console-clear"});
+        else
+          r.optional_functions = python_console_functions(kv.second);
       } else if (key == "wasm")
         r.warnings.push_back("ari: this document's wasm: block needs a scripting host (arix or "
                              "ariglx); this host runs no WebAssembly, so it was ignored");
@@ -8666,6 +8677,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     r.has_scene = outcome.has_scene;
     r.tests = std::move(outcome.tests);
     r.test_inputs = std::move(outcome.test_inputs);
+    r.optional_functions = std::move(outcome.optional_functions);
     r.warnings = std::move(ctx.warnings);
     if (ctx.schema_issues)
       r.schema_issues = *ctx.schema_issues;
