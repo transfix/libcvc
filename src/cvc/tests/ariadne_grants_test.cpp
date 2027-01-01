@@ -267,8 +267,8 @@ TEST(AriadneGrants, TheTokensAndWhatADocumentAloneHolds) {
   EXPECT_FALSE(is_grant_token("gl.scene")) << "a host's capability, not a grant";
   EXPECT_FALSE(is_grant_token("delegate.nothing"));
   for (const char *t :
-       {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar", "extend.tray",
-        "extend.context_menu", "extend.settings", "net.origin", "proc.run"})
+       {"delegate.keys", "delegate.pointer", "delegate.signals", "delegate.stdin", "extend.menubar",
+        "extend.tray", "extend.context_menu", "extend.settings", "net.origin", "proc.run"})
     EXPECT_TRUE(held_alone(t)) << t;
   for (const char *t : {"access.settings", "access.settings.read", "request.main_view",
                         "request.main_window", "request.open"})

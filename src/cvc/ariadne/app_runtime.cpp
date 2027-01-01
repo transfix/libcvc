@@ -16,6 +16,7 @@
 #include <cvc/ariadne/holon.h>       // kMujocoMenagerieProperty: the world worker's robot model
 #include <cvc/ariadne/loader.h>      // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
+#include <cvc/ariadne/mount_stdio.h>
 #include <cvc/ariadne/oidc_host.h>
 #include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
@@ -1364,6 +1365,8 @@ struct RequirementScan {
   const Runtime &rt;
   std::vector<std::string> missing;         // required and not on this host: the load fails
   std::vector<std::string> ungranted;       // required grant tokens not granted: ... fails too
+  std::vector<std::string> unpassed;        // modules given stdin: inherit without delegate.stdin
+  const Widget *app = nullptr;              // a mounts: entry's own wrapper, whose slot gives it
   std::vector<std::string> warnings;        // optional and not on this host, or not granted
   std::deque<std::set<std::string>> scopes; // each scope's declared names (stable addresses)
 
@@ -1408,6 +1411,11 @@ void collect_programs(const Widget &w, const FunctionScope *functions,
                       std::vector<ScannedProgram> &out) {
   if (!w.requirements.empty())
     declared = reqs.add(w.requirements, declared, w.scope, &w);
+  // IO-4 what is typed belongs to the outermost document: a load: passes its stdin on only with
+  // the grant that says so. (A mounts: slot's goes to the applications that hold it.)
+  if (w.stdio && w.stdio->passes_stdin() && &w != reqs.app &&
+      !(w.grants && w.grants->granted.has("delegate.stdin")))
+    reqs.unpassed.push_back("'" + w.scope + "'");
   if (w.functions) {
     functions = w.functions.get();
     if (!functions->prelude.empty())
@@ -1440,6 +1448,17 @@ void collect_shaded_nodes(const std::vector<SceneNode> &nodes, std::vector<std::
       out.push_back(n.id);
     collect_shaded_nodes(n.children, out);
   }
+}
+
+// What a load: that passes its stdin on without the grant is refused with ("" when none does).
+std::string unpassed_stdin(const RequirementScan &reqs) {
+  std::string all;
+  for (const std::string &m : reqs.unpassed)
+    all += (all.empty() ? "" : ", ") + m;
+  return all.empty()
+             ? all
+             : "stdio: stdin: inherit needs delegate.stdin, which is not granted to module " + all +
+                   " (grant it where it is loaded: grants: [delegate.stdin])";
 }
 
 // The load-time preflight. requires: entries the host lacks, the document's or a module's, fail
@@ -1478,7 +1497,7 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
-  if (!reqs.missing.empty() || !reqs.ungranted.empty()) {
+  if (!reqs.missing.empty() || !reqs.ungranted.empty() || !reqs.unpassed.empty()) {
     std::string list, hints, ungranted;
     for (const std::string &m : reqs.missing) {
       list += (list.empty() ? "" : ", ") + m;
@@ -1499,6 +1518,8 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       what += (what.empty() ? std::string() : "; and ") +
               "it requires what it is not granted: " + ungranted +
               " (grant it where it is loaded: grants: [...])";
+    if (const std::string unpassed = unpassed_stdin(reqs); !unpassed.empty())
+      what += (what.empty() ? std::string() : "; and ") + unpassed;
     throw std::runtime_error(what);
   }
 
@@ -1556,6 +1577,7 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
 std::string mount_needs(const Runtime &rt, const Widget &wrapper,
                         std::vector<std::string> &warnings) {
   RequirementScan reqs{rt};
+  reqs.app = &wrapper;
   const std::set<std::string> *declared = reqs.add({}, nullptr, "");
   std::vector<ScannedProgram> programs;
   collect_programs(wrapper, nullptr, declared, reqs, programs);
@@ -1580,6 +1602,8 @@ std::string mount_needs(const Runtime &rt, const Widget &wrapper,
   if (!ungranted.empty())
     out += (out.empty() ? std::string() : "; and ") +
            "it requires what it is not granted: " + ungranted;
+  if (const std::string unpassed = unpassed_stdin(reqs); !unpassed.empty())
+    out += (out.empty() ? std::string() : "; and ") + unpassed;
   return out;
 }
 

@@ -731,6 +731,36 @@ TEST_F(Move, AnApplicationWhoseOutputItsHostTakesStillMoves) {
   EXPECT_FALSE(s.rt().stdio_waits());
 }
 
+// IO-4: one whose stdio: gives it a stream of the shell's stays where that stream is, and says why;
+// opened in a process of its own it runs there, with that process's streams, and that is said too.
+TEST_F(Move, AnApplicationOnTheShellsStreamsIsNotMoved) {
+  for (const bool moved : {true, false}) {
+    SCOPED_TRACE(moved ? "moved" : "opened there");
+    Shell s(dir);
+    std::string warned;
+    const std::string shell =
+        std::string("channels: [heard]\n") + kShell + "    stdio: {stdout: {to: heard}}\n";
+    cvc::state::instance(s.app)("ui.shell.settings.processes.own").value(moved ? "0" : "1");
+    s.load(shell.c_str());
+    ASSERT_TRUE(s.open(kTicking)) << s.status();
+    if (moved) {
+      ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > 3; }));
+      cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+      ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+      EXPECT_NE(posted(s.app, "was not moved").find("stdio:"), std::string::npos)
+          << posted(s.app, "was not moved");
+      EXPECT_EQ(s.process(), nullptr);
+      const int ticks = std::atoi(s.get("ticks").c_str());
+      EXPECT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > ticks + 3; }));
+    } else {
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000));
+      for (const std::string &w : s.art->take_warnings())
+        warned += w + "\n";
+      EXPECT_NE(warned.find("which its stdio: does not reach yet"), std::string::npos) << warned;
+    }
+  }
+}
+
 // ... and when the move fails, its output still comes here.
 TEST_F(Move, AMoveThatFailsLeavesItsOutputHere) {
   Shell s(dir, {}, {"--test-refuse-adopt"});

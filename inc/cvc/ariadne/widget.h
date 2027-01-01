@@ -327,6 +327,7 @@ struct HostRequirement {
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
 struct MountCommandLine; // doc_args.h: a mount's args: block and the argv it was given
+struct MountStdio;       // mount_stdio.h: where a mount's stdin, stdout and stderr go
 
 struct LinkHole {
   std::string name; // segment the module sees inside its chroot
@@ -865,6 +866,9 @@ struct WidgetNode {
   // its args: block and argv (doc_args.h). Out of line, so every other widget stays its size.
   std::shared_ptr<const MountGrants> grants;
   std::shared_ptr<const MountCommandLine> command_line;
+  // IO-4 (docs/roadmap/ARIADNE_STDIO.md 5.5), only on a mount wrapper: its `stdio:`
+  // (mount_stdio.h), where the module's stdin, stdout and stderr go. Null: all three are its own.
+  std::shared_ptr<const MountStdio> stdio;
 
   // §12 load: the mounted fragment's own init: script (a state_exec program), run ONCE at the
   // mount's sub-prefix when it first appears — after its holes are wired, so init may seed through
@@ -1088,6 +1092,9 @@ struct MountsSpec {
   std::shared_ptr<const OpeningSpec> opening;
   // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its `processes:`; null: none (every document in this one).
   std::shared_ptr<const ProcessesSpec> processes;
+  // IO-4 its `stdio:` (mount_stdio.h): every entry's, a name an entry gives itself excepted
+  // (<entry>.stdio.<name>). Null: all three are an application's own.
+  std::shared_ptr<const MountStdio> stdio;
 };
 
 // docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the

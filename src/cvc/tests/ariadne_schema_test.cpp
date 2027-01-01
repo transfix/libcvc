@@ -426,6 +426,10 @@ struct Mistake {
 const Mistake kMistakes[] = {
     {"a tee of more than 8", "channels:\n  - {channel: out, tee: [a, b, c, d, e, f, g, h, i]}\n",
      "/channels/0/tee", "too many items", 0, 0},
+    {"a stdio: value not in the list", "root:\n  - load: kid.ari\n    stdio: {stdout: mine}\n",
+     "/root/0/stdio/stdout", "", 0, 0},
+    {"a stdio: name that is none of the three",
+     "root:\n  - mounts: apps\n    stdio: {stdoot: own}\n", "/root/0/stdio", "stdoot", 0, 0},
     {"a channel grant's mode not in the list",
      "root:\n  - load: kid.ari\n    channels:\n      up: {to: a, mode: write}\n",
      "/root/0/channels/up/mode", "'write'", 0, 0},
@@ -538,6 +542,11 @@ const Mistake kMistakes[] = {
 };
 
 const char *const kValid[] = {
+    // IO-4: where a module's three streams go
+    "channels: [log]\nroot:\n  - load: kid.ari\n    grants: [delegate.stdin]\n"
+    "    stdio: {stdin: inherit, stdout: {to: log}, stderr: null, x-why: kept}\n"
+    "  - load: two.ari\n    stdio: {stdin: 'null', stdout: own}\n"
+    "  - mounts: apps\n    stdio: {stdout: inherit, stderr: {to: log}}\n",
     // IO-4: a channel grant's direction
     "root:\n  - load: kid.ari\n    channels:\n      a: x\n      b: {to: x, mode: ro}\n      c: "
     "{to: x, "

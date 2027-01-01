@@ -64,6 +64,10 @@ std::optional<std::string_view> stdio_key_root(std::string_view key) noexcept;
 /// with no policy), which an edge treats as another document's, never the outermost's.
 std::optional<std::string> stdio_scope(const value_t &msg);
 
+/// `msg`, a stdio message, as if it had been sent on `key`: its sender, type and payload as they
+/// are.
+value_t stdio_sent_on(const value_t &msg, const std::string &key);
+
 /// A stdin message as an edge posts it: the envelope a msg-send makes ({status "delivered" path
 /// content_type payload}), text/plain for a string, application/octet-stream for bytes.
 value_t stdin_envelope(const std::string &key, value_t payload);

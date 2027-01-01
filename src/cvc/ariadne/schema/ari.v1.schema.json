@@ -3214,6 +3214,7 @@
             }
           }
         },
+        "stdio": {"$ref": "#/$defs/stdio", "description": "Where the module's stdin, stdout and stderr go (docs/ARIADNE.md 9.9). stdin: inherit needs grants: [delegate.stdin]."},
         "background": {"$ref": "#/$defs/background"},
         "view": {
           "enum": ["window", "main"],
@@ -3231,11 +3232,35 @@
       "additionalProperties": false,
       "required": ["load"]
     },
+    "stdio": {
+      "type": "object",
+      "properties": {
+        "stdin": {"$ref": "#/$defs/stdio_target"},
+        "stdout": {"$ref": "#/$defs/stdio_target"},
+        "stderr": {"$ref": "#/$defs/stdio_target"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "stdio_target": {
+      "anyOf": [
+        {"enum": ["inherit", "own", "null", null]},
+        {
+          "type": "object",
+          "properties": {"to": {"$ref": "#/$defs/string"}},
+          "required": ["to"],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ],
+      "description": "inherit: the loading document's own stream. own: the module's own (the default). null: thrown away, and a stdin at its end. { to: <channel> }: a channel of the loading document, sent to (stdout, stderr) or received from (stdin)."
+    },
     "grant_token": {
       "enum": [
         "delegate.keys",
         "delegate.pointer",
         "delegate.signals",
+        "delegate.stdin",
         "extend.menubar",
         "extend.tray",
         "extend.context_menu",
@@ -3328,6 +3353,7 @@
         "catalog": {"$ref": "#/$defs/uri_list", "description": "The catalog's documents, which run as the local principal; the rest run as file: or remote: ones."},
         "grants": {"$ref": "#/$defs/slot_grants", "description": "The most any of the slot's applications may get, and what it asks the user for; an entry's own <key>.<as>.grants picks from it (docs/roadmap/ARIADNE_SHELL.md 4.5)."},
         "deny": {"$ref": "#/$defs/grant_tokens", "description": "Tokens taken away from what the slot grants (the defaults when there is no grants:)."},
+        "stdio": {"$ref": "#/$defs/stdio", "description": "Where its applications' stdin, stdout and stderr go (docs/ARIADNE.md 9.9); an entry's own <key>.<as>.stdio.<name> (a word, or .to) goes over it. stdin: inherit reaches the applications that hold delegate.stdin."},
         "in_background": {
           "description": "Whether its applications' worlds keep stepping while their scenes are drawn nowhere, where an entry's own background says nothing: run (the default), hold, or { bind: <key> } naming a state key that holds hold (or a true value) or run.",
           "anyOf": [

@@ -407,6 +407,14 @@ value_t stdio_dict(const stdio_ptr &b);
 stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
                             const char *who);
 
+/// The slot for `n` on the channel `name` of `ctx`'s scope, checked as a program of it is that
+/// sends on it (stdout, stderr) or receives (stdin): its grants, the sandbox and a strict channel
+/// policy; no '#' name. `where` starts the message of a refusal, `who` names the verb or the key
+/// that asked. Raises ValueError or PermissionError. parse_spawn_stdio's, and what a document's
+/// `stdio: {stdout: {to: ch}}` binds (IO-4).
+stdio_slot stdio_channel_slot(intrinsics_context *ctx, const std::string &name, stdio_name n,
+                              const std::string &where, const char *who);
+
 /// A `print` (stdio_name::out) or `eprint` (err) native for a host that binds its own print by
 /// name over register_intrinsics' (Ariadne's capture): for a process whose slot is bound it sends
 /// the line there, as register_intrinsics' does; for one whose slot keeps today's path it hands

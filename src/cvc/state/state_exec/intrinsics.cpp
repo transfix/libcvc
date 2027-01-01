@@ -2853,6 +2853,29 @@ value_t stdio_dict(const stdio_ptr &b) {
                     {"stderr", one(stdio_name::err)}});
 }
 
+stdio_slot stdio_channel_slot(intrinsics_context *ctx, const std::string &name, stdio_name n,
+                              const std::string &where, const char *who) {
+  // A channel the caller could use that way, checked as msg-send and msg-recv check it.
+  if (name.find('#') != std::string::npos)
+    throw dsl_error("ValueError", where + " can't be '" + name +
+                                      "': a runtime channel (it has a '#') is the "
+                                      "runtime's, never a child's stdio");
+  enforce_channel_policy(ctx, name, who);
+  channel_ref on = resolve_channel(ctx, name, who);
+  const bool receives = on.use == channel_use::receive_only;
+  const bool sends = on.use == channel_use::send_only;
+  if (n == stdio_name::in ? sends : receives)
+    throw dsl_error("PermissionError",
+                    where + " can't be '" + name + "': it was granted " +
+                        (sends ? "send-only (mode: send), so the caller may send on it, never "
+                                 "receive on it"
+                               : "read-only (mode: ro), so the caller may receive on it, never "
+                                 "send on it"));
+  // A grant in one direction may be the name that goes that way, and the child, as its caller,
+  // can't close it.
+  return stdio_slot::channel(std::move(on.key), /*host_owned=*/false, receives, sends);
+}
+
 stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
                             const char *who) {
   const dict_ptr *d = std::get_if<dict_ptr>(&opt.v);
@@ -2924,25 +2947,7 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
         }
       if (own)
         continue;
-      // A channel the caller could use that way, checked as msg-send and msg-recv check it.
-      if (name->find('#') != std::string::npos)
-        throw dsl_error("ValueError", where + " can't be '" + *name +
-                                          "': a runtime channel (it has a '#') is the "
-                                          "runtime's, never a child's stdio");
-      enforce_channel_policy(ctx, *name, who);
-      channel_ref on = resolve_channel(ctx, *name, who);
-      const bool receives = on.use == channel_use::receive_only;
-      const bool sends = on.use == channel_use::send_only;
-      if (writes(n) ? receives : sends)
-        throw dsl_error("PermissionError",
-                        where + " can't be '" + *name + "': it was granted " +
-                            (sends ? "send-only (mode: send), so the caller may send on it, never "
-                                     "receive on it"
-                                   : "read-only (mode: ro), so the caller may receive on it, never "
-                                     "send on it"));
-      // A grant in one direction may be the name that goes that way, and the child, as its caller,
-      // can't close it.
-      slot = stdio_slot::channel(std::move(on.key), /*host_owned=*/false, receives, sends);
+      slot = stdio_channel_slot(ctx, *name, n, where, who);
     }
   if (!changed)
     return parent; // the same binding: its slots' first uses are recorded once

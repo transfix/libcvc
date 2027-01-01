@@ -667,9 +667,12 @@ per name:
   - `own`: the module's private channels;
   - `null`: discarded, and stdin at its end;
   - `{to: channel}`: a channel in the parent's scope.
-- **How it lowers.** Each value lowers to the existing `channels:` grant: a transparent link at
-  `channels.stdout` in the module's scope, with the direction of 5.3. The loader, the lint and
-  `resolve_channel` stay as they are.
+- **How it lowers.** Each value is a slot of the binding (5.2) that the module's processes start
+  with: a copy of the loading scope's slot, a null slot, or the key a program of the loading scope
+  gets for the channel. (As first designed it was a link hole at `channels.stdout`. The binding is
+  looked at before any grant, so a hole does nothing in a host that binds stdio, and the binding
+  has the direction, the sender's scope and the parking already.) A `channels:` grant of one of
+  the three names is skipped with a warning.
 - **The default is `own`** (IO-Q8), for `load:` and `mounts:`:
   - the module's output goes to its application's log in the shell, as an SH17 child's already
     does;
