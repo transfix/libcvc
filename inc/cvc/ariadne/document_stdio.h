@@ -40,7 +40,7 @@ struct DocumentStdio {
       sink;
   /// The edge the outermost document's stdin is read from, which outlives the Runtime's use of
   /// it (Runtime::clear_stdio). Null: stdin is at its end, so read-line gives nil at once. A
-  /// mounted module's always is.
+  /// mounted module's is too, unless the document passes it its own (mount_stdio.h).
   cvc::state_exec::stdio_edge *in = nullptr;
   /// The sink is the process's own stdout and stderr (console_stdio): what else writes there
   /// (Runtime::stdio_writer) keeps doing it itself.
@@ -54,8 +54,9 @@ struct DocumentStdio {
 /// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone.
 DocumentStdio edge_stdio(cvc::state_exec::stdio_edge &edge, bool read_stdin = true);
 
-/// Each line a program writes: `mount` as DocumentStdio::sink's (already fit for a label), `line`
-/// as each_stdio_line gives it: no newline, escaped, at most kStdioLineBytes long.
+/// Each line a program writes: `mount` the module that wrote it, as DocumentStdio::sink's (already
+/// fit for a label; "" for the document), `line` as each_stdio_line gives it: no newline, escaped,
+/// at most kStdioLineBytes long.
 using StdioLineFn = std::function<void(cvc::state_exec::stdio_name name, const std::string &mount,
                                        std::string_view line)>;
 /// Lines to `line`, on the host thread. A message is at least one line of its own unless it is

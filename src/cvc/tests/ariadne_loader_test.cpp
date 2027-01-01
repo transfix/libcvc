@@ -16,6 +16,7 @@
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/mount_stdio.h>
 #include <cvc/ariadne/net_intrinsics.h> // the network verbs mol/rcsb.ari calls
 #include <cvc/ariadne/state_io.h>  // §13.10 save_state / restore_state
 #include <cvc/ariadne/uri.h>       // §13 resolver (import routes through it)
@@ -8464,6 +8465,103 @@ windows:
     EXPECT_TRUE(has_warning(r, std::string("channel grant '") + name + "'")) << name;
   EXPECT_TRUE(has_warning(r, "stdio:"));
   EXPECT_FALSE(has_warning(r, "channel grant 'fine'"));
+}
+
+// IO-4: `stdio:` on a load: and on a mounts:, a value a name. A name it leaves out, and one whose
+// value is none it takes, is the module's own; the second is said.
+TEST(AriadneStdioKey, IsReadOnALoadAndOnAMounts) {
+  SKIP_WITHOUT_YAML();
+  using cvc::state_exec::to_string;
+  write_temp_ari("sk_kid.ari", "root: [ { text: hi } ]\n");
+  const std::string main = write_temp_ari("main_sk.ari", R"(
+channels: [log]
+windows:
+  - window: W
+    children:
+      - load: sk_kid.ari
+        as: a
+        stdio: { stdin: null, stdout: { to: log }, stderr: inherit, x-why: kept }
+      - load: sk_kid.ari
+        as: b
+        stdio: { stdout: mine, stderr: 'null', stdoot: own, stdin: { to: stdin } }
+      - load: sk_kid.ari
+        as: c
+      - mounts: apps
+        stdio: { stdout: { to: log } }
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto said = [](const std::shared_ptr<const MountStdio> &s) {
+    std::string t;
+    for (const auto n : {cvc::state_exec::stdio_name::in, cvc::state_exec::stdio_name::out,
+                         cvc::state_exec::stdio_name::err})
+      t += (t.empty() ? "" : " ") + (s && s->at(n) ? to_string(s->at(n)->primary) : "-");
+    return t;
+  };
+  const Widget *a = find_scope(r.root, "includes.a");
+  const Widget *b = find_scope(r.root, "includes.b");
+  const Widget *c = find_scope(r.root, "includes.c");
+  ASSERT_TRUE(a && b && c);
+  EXPECT_EQ(said(a->stdio), "null {to: log} inherit");
+  EXPECT_EQ(said(b->stdio), "- - null");
+  EXPECT_EQ(c->stdio, nullptr);
+  const Widget *slot = nullptr;
+  const auto look = [&](const auto &self, const Widget &w) -> void {
+    if (w.mounts)
+      slot = &w;
+    for (const Widget &k : w.children)
+      self(self, k);
+  };
+  look(look, r.root);
+  ASSERT_NE(slot, nullptr);
+  EXPECT_EQ(said(slot->mounts->stdio), "- {to: log} -");
+  EXPECT_TRUE(has_warning(r, "load 'sk_kid.ari': stdio: stdout takes"));
+  EXPECT_TRUE(has_warning(r, "stdio: 'stdoot' is not stdin, stdout or stderr"));
+  EXPECT_TRUE(has_warning(r, "stdio: stdin"));
+  EXPECT_FALSE(has_warning(r, "x-why"));
+}
+
+// A strict document's `{to: ch}` names a channel it uses, so ch is declared.
+TEST(AriadneChannelLint, AStdioChannelMustBeDeclared) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("sl_kid.ari", "root: [ { text: hi } ]\n");
+  for (const char *site : {"load: sl_kid.ari", "mounts: apps"}) {
+    const std::string doc = std::string("channels: [log]\nwindows:\n  - window: W\n    children:\n"
+                                        "      - ") +
+                            site + "\n        stdio: { stderr: { to: ";
+    LoadResult bad = fresh_load_file(write_temp_ari("main_sl_bad.ari", doc + "lgo } }\n"));
+    EXPECT_FALSE(bad.ok) << site;
+    EXPECT_NE(bad.error.find("lgo"), std::string::npos) << bad.error;
+    LoadResult good = fresh_load_file(write_temp_ari("main_sl_ok.ari", doc + "log } }\n"));
+    EXPECT_TRUE(good.ok) << site << ": " << good.error;
+  }
+}
+
+// What stdin: inherit asks of the grants: a slot that grants nothing, and a module that doesn't
+// ask.
+TEST(AriadneStdioKey, StdinThatReachesNoOneIsSaid) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("sn_kid.ari", "root: [ { text: hi } ]\n");
+  const std::string main = write_temp_ari("main_sn.ari", R"(
+windows:
+  - window: W
+    children:
+      - load: sn_kid.ari
+        grants: [delegate.stdin]
+        stdio: { stdin: inherit }
+      - mounts: apps
+        stdio: { stdin: inherit }
+      - mounts: more
+        grants: { ask: [delegate.stdin] }
+        stdio: { stdin: inherit }
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "reaches a module that does not ask for it"));
+  std::size_t slots = 0;
+  for (const std::string &w : r.warnings)
+    slots += w.find("reaches no application without grants") != std::string::npos;
+  EXPECT_EQ(slots, 1u) << "the one that neither grants nor asks";
 }
 
 // ===========================================================================

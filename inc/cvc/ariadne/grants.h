@@ -11,6 +11,8 @@
 //   delegate.pointer    its on_pointer: runs for the pointer over its own windows
 //   delegate.signals    its on_signal: runs for the signals passed on to it; a list
 //                       ({delegate.signals: [SIGTERM, SIGHUP]} in grants:) limits which
+//   delegate.stdin      it reads the stdin of the document that loads it, where that passes it on
+//                       (stdio: {stdin: inherit}, mount_stdio.h; ARIADNE_STDIO.md 5.5)
 //   extend.menubar      it may add items to the parent's menus (contributes: menus:)
 //   extend.tray         its tray icons join the parent's tray
 //   extend.context_menu it may add items to the parent's right-click menus (contributes:

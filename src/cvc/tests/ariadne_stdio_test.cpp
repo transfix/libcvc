@@ -350,6 +350,391 @@ TEST(ChannelGrant, ASendGrantOnlySends) {
   EXPECT_EQ(d.val("heard"), R"(["the document's","from the kid"])");
 }
 
+// ---- IO-4: what a document gives a module it loads for its stdin, stdout and stderr ----
+
+namespace {
+
+// A module, and the document that loads it with `given` as its `stdio:` (flow form) and whatever
+// else its load: has (`more`, lines at the entry's indent). `top` is the document's own.
+void load_kid(Doc &d, const std::string &kid, const std::string &given,
+              const std::string &more = {}, const std::string &top = {}) {
+  d.write("kid.ari", kid + kRoot);
+  d.load(top + "root:\n  - load: kid.ari\n    as: kid\n    stdio: " + given + "\n" + more);
+}
+
+// `call` as a program tries it: "allowed", or "refused" when it may not.
+std::string tried(const std::string &call) {
+  return " (try (begin " + call + " \"allowed\") (catch (PermissionError e) \"refused\"))";
+}
+
+// A resident of the document's that keeps what its channel `ch` brings: a line for each message,
+// "<the sender's scope>: <payload>", at `heard`. `others`: more that the document declares.
+std::string hears(const std::string &ch, const std::string &others = {}) {
+  return "channels: [" + ch + others + "]\n" +
+         once("(while #t (begin (set m (msg-recv \"" + ch +
+              "\")) (state-set \"heard\" (str-concat (if (state-exists \"heard\") "
+              "(state-get \"heard\") \"\") (get-attr m \"scope\") \": \" "
+              "(str (get-attr m \"payload\"))))))");
+}
+
+// fd 0 of a document that is given one, and what it loads.
+struct Typed {
+  os_pipe in, out, err;
+  se::stdio_edge edge;
+  Typed() : edge(pipes(in.r, out.w, err.w)) {}
+};
+
+const char *const kAsks = "requires: [delegate.stdin]\n";
+const char *const kGrant = "    grants: [delegate.stdin]\n";
+
+} // namespace
+
+// `inherit`: the document's own stream, where the line keeps the module's name; the name that isn't
+// given stays the module's own. What it was handed it may only send on.
+TEST(ModuleStdio, AnInheritedStdoutIsTheDocuments) {
+  REQUIRE_HOST();
+  Doc d("inherit");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  load_kid(d,
+           "init: (print \"init\")\n" +
+               once("(begin (print \"line\") (eprint \"own\") (state-set \"got\" (json-encode "
+                    "(list" +
+                    tried("(msg-recv \"stdout\")") + tried("(msg-close \"stdout\")") +
+                    tried("(msg-pending \"/ui.docs.io.channels.stdout\")") +
+                    tried("(msg-recv (str-concat \"/\" (get-attr (stdio) \"stdout\")))") + "))))"),
+           "{stdout: inherit}");
+  ASSERT_TRUE(d.until([&] { return !d.val("includes.kid.got").empty(); })) << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), "\"init\"\n\"line\"\n") << d.warnings();
+  EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "");
+  EXPECT_EQ(ears.text(se::stdio_name::err, "includes.kid"), "\"own\"\n");
+  EXPECT_EQ(d.val("includes.kid.got"), R"(["refused","refused","refused","refused"])");
+}
+
+TEST(ModuleStdio, AnInheritedLineIsLabelledWithWhoWroteIt) {
+  REQUIRE_HOST();
+  Doc d("inherit_label");
+  std::vector<std::string> lines;
+  d.art.set_stdio(line_stdio([&](se::stdio_name, const std::string &mount, std::string_view line) {
+    lines.push_back("[" + mount + "] " + std::string(line));
+  }));
+  d.write("inner.ari", once("(msg-send \"stdout\" \"two in\\n\")") + kRoot);
+  d.write("kid.ari", once("(msg-send \"stdout\" \"one in\\n\")") +
+                         "root:\n  - load: inner.ari\n    as: inner\n    stdio: {stdout: "
+                         "inherit}\n");
+  d.load("init: (msg-send \"stdout\" \"the document\\n\")\nroot:\n  - load: kid.ari\n    as: kid\n"
+         "    stdio: {stdout: inherit}\n");
+  const auto has = [&](const std::string &line) {
+    return std::find(lines.begin(), lines.end(), line) != lines.end();
+  };
+  EXPECT_TRUE(d.until([&] { return has("[includes.kid.includes.inner] two in"); })) << d.warnings();
+  EXPECT_TRUE(has("[includes.kid] one in"));
+  EXPECT_TRUE(has("[] the document"));
+}
+
+// `{to: ch}`: a channel of the document's, which its own program reads; init: too.
+TEST(ModuleStdio, AChannelTakesWhatAModulePrints) {
+  REQUIRE_HOST();
+  for (const bool host : {true, false}) { // with no stdio of the host's too, as under ari test
+    SCOPED_TRACE(host ? "a host's ends" : "none");
+    Doc d(host ? "to_channel" : "to_channel_bare");
+    Ears ears;
+    if (host)
+      d.art.set_stdio(ears.stdio());
+    load_kid(d, "init: (print 1)\n" + once("(begin (print 2) (eprint 3))"),
+             "{stdout: {to: log}, stderr: {to: log}}", "", hears("log"));
+    const std::string from = "ui.docs.io.includes.kid: ";
+    ASSERT_TRUE(d.until([&] { return d.val("heard").find("3\n") != std::string::npos; }))
+        << d.val("heard") << d.warnings();
+    EXPECT_EQ(d.val("heard"), from + "1\n" + from + "2\n" + from + "3\n");
+    EXPECT_TRUE(ears.said.empty()) << "the host heard it too";
+  }
+}
+
+// `null`: thrown away, and nothing waits for room.
+TEST(ModuleStdio, NullThrowsItAway) {
+  REQUIRE_HOST();
+  Doc d("null");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  load_kid(d,
+           "init: (print 1)\n" + once("(begin " + print_rows(0, 2000) +
+                                      " (eprint \"heard\") (state-set \"done\" 1))"),
+           "{stdout: null}");
+  ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; })) << d.warnings();
+  d.frame();
+  ASSERT_EQ(ears.said.size(), 1u);
+  EXPECT_EQ(ears.text(se::stdio_name::err, "includes.kid"), "\"heard\"\n");
+}
+
+// What is typed is the outermost document's: a load: passes it on only with the grant.
+TEST(ModuleStdio, StdinIsPassedOnWithItsGrantOnly) {
+  REQUIRE_HOST();
+  const std::string reads = once("(state-set \"got\" (str (read-line)))");
+  {
+    Doc d("stdin_ungranted");
+    std::string why;
+    try {
+      load_kid(d, reads, "{stdin: inherit}");
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    EXPECT_NE(why.find("needs delegate.stdin"), std::string::npos) << why << d.warnings();
+    EXPECT_NE(why.find("includes.kid"), std::string::npos) << why;
+  }
+  struct Case {
+    const char *name, *asks, *got;
+  };
+  for (const Case &c : {Case{"asked", kAsks, "typed\n"}, Case{"not asked", "", "nil"}}) {
+    SCOPED_TRACE(c.name);
+    Typed t;
+    put(t.in.w, "typed\n");
+    Doc d("stdin_granted");
+    d.art.set_stdio(edge_stdio(t.edge));
+    load_kid(d, c.asks + reads, "{stdin: inherit}", kGrant);
+    EXPECT_TRUE(eventually(
+        [&] {
+          d.frame();
+          return !d.val("includes.kid.got").empty();
+        },
+        10s))
+        << d.warnings();
+    EXPECT_EQ(d.val("includes.kid.got"), c.got);
+    EXPECT_EQ(d.warnings().find("does not ask for it") != std::string::npos, !*c.asks)
+        << d.warnings();
+    t.in.close_w();
+    d.art.clear_stdio();
+  }
+}
+
+// A module passes on what it holds, and no further: one that reads nothing has nothing to give.
+TEST(ModuleStdio, StdinGoesNoDeeperThanItsGrants) {
+  REQUIRE_HOST();
+  Doc d("stdin_deeper");
+  d.write("inner.ari", kAsks + std::string(kRoot));
+  d.write("kid.ari", std::string("root:\n  - load: inner.ari\n    as: inner\n"
+                                 "    stdio: {stdin: inherit}\n") +
+                         kGrant);
+  std::string why;
+  try {
+    d.load("root:\n  - load: kid.ari\n    as: kid\n");
+  } catch (const std::exception &e) {
+    why = e.what();
+  }
+  EXPECT_NE(why.find("needs delegate.stdin"), std::string::npos) << why << d.warnings();
+}
+
+// The user takes delegate.stdin back: a program that waits for a line stops, and so does one in a
+// module further in that read the same stream; what starts again finds its stdin at its end.
+TEST(ModuleStdio, AWithdrawnStdinIsReadNoMore) {
+  REQUIRE_HOST();
+  Typed t;
+  Doc d("stdin_withdrawn");
+  d.art.set_stdio(edge_stdio(t.edge));
+  const std::string reads =
+      "on_tick: |\n  (begin (state-set \"waits\" 1) (state-set \"got\" (str (read-line))))\n";
+  d.write("inner.ari", kAsks + reads + kRoot);
+  d.write("kid.ari", kAsks + reads + "root:\n  - load: inner.ari\n    as: inner\n" +
+                         "    stdio: {stdin: inherit}\n" + kGrant);
+  d.load(std::string("root:\n  - load: kid.ari\n    as: kid\n    stdio: {stdin: inherit}\n") +
+         kGrant);
+  const std::string inner = "includes.kid.includes.inner.";
+  ASSERT_TRUE(d.until([&] {
+    return d.val("includes.kid.waits") == "1" && d.val(inner + "waits") == "1";
+  })) << d.warnings();
+  cvc::state::instance(d.app)("ui.docs.io.ariadne.grants.kid.denied")
+      .value(std::string("delegate.stdin"));
+  d.frame();
+  put(t.in.w, "typed after\n");
+  EXPECT_TRUE(d.until([&] {
+    return d.val("includes.kid.got") == "nil" && d.val(inner + "got") == "nil";
+  })) << d.val("includes.kid.got")
+      << "; " << d.val(inner + "got") << d.warnings();
+  d.art.run_program("(state-set \"got\" (read-line))");
+  EXPECT_TRUE(eventually(
+      [&] {
+        d.frame();
+        return d.val("got") == "typed after\n";
+      },
+      10s))
+      << "the document's own program reads it: '" << d.val("got") << "'";
+  t.in.close_w();
+  d.art.clear_stdio();
+}
+
+// A reload that changes a module's stdio: stops what it ran, which starts again with the new one;
+// one that leaves it alone stops nothing.
+TEST(ModuleStdio, AReloadThatChangesItRebindsTheModule) {
+  REQUIRE_HOST();
+  Doc d("rebind");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  const std::string kid = "on_tick: (print \"tick\")\n";
+  load_kid(d, kid, "{stdout: inherit}");
+  ASSERT_TRUE(d.until([&] { return !ears.text().empty(); })) << d.warnings();
+  load_kid(d, kid, "{stdout: null}");
+  d.frame();
+  d.frame();
+  ears.said.clear();
+  for (int i = 0; i < 20; ++i)
+    d.frame();
+  EXPECT_EQ(ears.text(), "") << "it still writes to the stream it lost";
+  load_kid(d, kid, "{stdout: inherit}");
+  EXPECT_TRUE(d.until([&] { return !ears.text().empty(); })) << d.warnings();
+}
+
+// The name is resolved as the document's own programs' is: a channel granted to it one way goes
+// that way, and one it may not use leaves the stream the module's own, which is said.
+TEST(ModuleStdio, AChannelIsCheckedAsTheDocumentsOwnUseOfIt) {
+  REQUIRE_HOST();
+  for (const bool sends : {true, false}) {
+    SCOPED_TRACE(sends ? "mode: send" : "mode: recv");
+    Doc d(sends ? "to_granted" : "to_refused");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("inner.ari", once("(print \"deep\")") + kRoot);
+    d.write("kid.ari",
+            "root:\n  - load: inner.ari\n    as: inner\n    stdio: {stdout: {to: up}}\n");
+    d.load(hears("log", ", up") +
+           "root:\n  - load: kid.ari\n    as: kid\n    channels:\n      up: {to: "
+           "log, mode: " +
+           (sends ? "send" : "recv") + "}\n");
+    const std::string from = "includes.kid.includes.inner";
+    EXPECT_TRUE(d.until([&] {
+      return !(sends ? d.val("heard") : ears.text(se::stdio_name::out, from)).empty();
+    })) << d.warnings();
+    EXPECT_EQ(d.val("heard"), sends ? "ui.docs.io." + from + ": \"deep\"\n" : "");
+    EXPECT_EQ(d.warnings().find("it is the module's own") == std::string::npos, sends)
+        << d.warnings();
+  }
+}
+
+// Each instance of a repeat: has the channel its {i} names.
+TEST(ModuleStdio, ARepeatedModulesChannelIsItsOwn) {
+  REQUIRE_HOST();
+  Doc d("repeat");
+  d.write("kid.ari", "on_tick: (print 7)\n" + std::string(kRoot));
+  d.load("channels: [row_0, row_1]\n" +
+         once("(begin (state-set \"a\" (get-attr (msg-recv \"row_0\") \"scope\")) "
+              "(state-set \"b\" (get-attr (msg-recv \"row_1\") \"scope\")))") +
+         "root:\n  - load: kid.ari\n    as: kid{i}\n    repeat: 2\n"
+         "    stdio: {stdout: {to: \"row_{i}\"}}\n");
+  EXPECT_TRUE(d.until([&] { return !d.val("b").empty(); })) << d.warnings();
+  EXPECT_NE(d.val("a"), d.val("b"));
+  EXPECT_NE(d.val("a").find("kid0"), std::string::npos) << d.val("a");
+}
+
+// A mounts: entry: its slot's, each name the entry gives itself over it; a change opens it again.
+TEST(ModuleStdio, AnEntrysStdioGoesOverItsSlots) {
+  REQUIRE_HOST();
+  Doc d("entry");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("app.ari", "on_tick: (begin (print \"out\") (eprint \"err\"))\n" + std::string(kRoot));
+  d.load("init: |\n  (begin (state-set \"apps.one.uri\" \"app.ari\")\n"
+         "    (state-set \"apps.two.uri\" \"app.ari\")\n"
+         "    (state-set \"apps.two.stdio.stdout.to\" \"log\"))\n" +
+         hears("log") + "root:\n  - mounts: apps\n    stdio: {stdout: inherit, stderr: null}\n");
+  ASSERT_TRUE(d.until([&] { return !d.val("heard").empty() && !ears.text().empty(); }))
+      << d.warnings();
+  EXPECT_EQ(d.val("heard").find("includes.one"), std::string::npos);
+  EXPECT_NE(d.val("heard").find("includes.two: \"out\""), std::string::npos);
+  EXPECT_EQ(ears.text(se::stdio_name::err, "includes.one"), "");
+  EXPECT_EQ(ears.text(se::stdio_name::out, "includes.two"), "");
+  // Its own again, for the one name.
+  cvc::state::instance(d.app)("ui.docs.io.apps.one.stdio.stdout").value(std::string("own"));
+  EXPECT_TRUE(d.until([&] { return !ears.text(se::stdio_name::out, "includes.one").empty(); }))
+      << d.warnings();
+}
+
+// A program of a module given the document's stream still moves its child (the snapshot verb): the
+// restored child has the module's ends again.
+TEST(ModuleStdio, AModuleStillMovesItsChild) {
+  REQUIRE_HOST();
+  Doc d("given_move");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  load_kid(d,
+           once("(begin (set c (spawn \"(begin (print 2) (msg-send \\\"ready\\\" 1) "
+                "(msg-recv \\\"go\\\") (print 3) (msg-send \\\"done\\\" 1))\"))"
+                " (msg-recv \"ready\")"
+                " (state-set \"how\" (try (begin (restore (snapshot c #t)) \"moved\")"
+                " (catch (RuntimeError e) (get-attr e \"reason\"))))"
+                " (msg-send \"go\" 1) (msg-recv \"done\") (state-set \"done\" 1))"),
+           "{stdout: inherit, stderr: null}");
+  const bool all = d.until([&] { return d.val("includes.kid.done") == "1"; });
+  EXPECT_EQ(d.val("includes.kid.how"), "moved");
+  ASSERT_TRUE(all) << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), "2\n3\n");
+}
+
+// An application whose output waits for the document's full stdout still quits, and the document's
+// own output is none the worse.
+TEST(ModuleStdio, AnApplicationParkedOnTheDocumentsStdoutQuits) {
+  REQUIRE_HOST();
+  Doc d("parked_quit");
+  Ears ears;
+  ears.room = 0;
+  d.art.set_stdio(ears.stdio());
+  d.write("app.ari", once("(begin (state-set \"started\" 1) " + print_rows(0, 3000) + ")") + kRoot);
+  d.load("init: (state-set \"apps.one.uri\" \"app.ari\")\nroot:\n  - mounts: apps\n"
+         "    stdio: {stdout: inherit}\n");
+  ASSERT_TRUE(d.until([&] { return d.val("includes.one.started") == "1"; })) << d.warnings();
+  for (int i = 0; i < 10; ++i)
+    d.frame();
+  cvc::state::instance(d.app)("ui.docs.io.apps").removeChild("one");
+  d.frame();
+  ears.room = std::numeric_limits<std::size_t>::max();
+  d.art.run_program("(begin (print \"the document\") (state-set \"done\" 1))");
+  ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_NE(ears.text().find("\"the document\"\n"), std::string::npos);
+  EXPECT_LT(ears.text().size(), rows(0, 3000).size()) << "it ran on after it was closed";
+}
+
+// What is no value of a name is said, and the name stays the module's own.
+TEST(ModuleStdio, ABadValueLeavesTheStreamTheModulesOwn) {
+  REQUIRE_HOST();
+  for (const char *given : {"{stdout: loud}", "{stdout: {to: stdin}}", "{stdout: {at: log}}",
+                            "{stdout: {to: \"log#1\"}}", "[stdout]"}) {
+    SCOPED_TRACE(given);
+    Doc d("bad_value");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    load_kid(d, once("(print 1)"), given);
+    EXPECT_TRUE(d.until([&] { return !ears.text(se::stdio_name::out, "includes.kid").empty(); }))
+        << d.warnings();
+    EXPECT_NE(d.warnings().find("stdio: "), std::string::npos) << d.warnings();
+  }
+}
+
+// A module's on_tick: that a reload leaves as it was runs on, and so does an open application's:
+// what they print then is still written.
+TEST(DocumentStdio, AReloadGoesOnWritingWhatItsModulesPrint) {
+  REQUIRE_HOST();
+  for (const bool app : {false, true}) {
+    SCOPED_TRACE(app ? "a mounts: entry" : "a load:");
+    Doc d(app ? "reload_entry" : "reload_module");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("kid.ari", "on_tick: (print \"tick\")\n" + std::string(kRoot));
+    const std::string doc =
+        app ? "init: (state-set \"apps.kid.uri\" \"kid.ari\")\nroot:\n  - mounts: apps\n"
+            : "root:\n  - load: kid.ari\n    as: kid\n";
+    const auto printed = [&] { return ears.text(se::stdio_name::out, "includes.kid").size(); };
+    d.load(doc);
+    ASSERT_TRUE(d.until([&] { return printed() > 0; })) << d.warnings();
+    d.load(doc);
+    d.frame();
+    const std::size_t before = printed();
+    EXPECT_TRUE(d.until([&] { return printed() > before + 20; }))
+        << printed() - before << " bytes since the reload\n"
+        << d.warnings();
+  }
+}
+
 // The host's ends change under a running program: what it wrote before goes to the old ones, what
 // it writes next to the new, and with none it prints to stdout again.
 TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {

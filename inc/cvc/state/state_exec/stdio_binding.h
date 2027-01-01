@@ -92,11 +92,16 @@ struct stdio_slot {
 /// const one), except for the flags that record a host-owned slot's first use.
 struct stdio_binding {
   stdio_slot in, out, err;
+  /// The host gives every process of one chroot this binding (IO-4, a module's as its loader's
+  /// `stdio:` has it): whatever its slots are, a process the restore verb makes there gets it
+  /// again, so the snapshot verb takes one that has it. False for one a program made (spawn-opts).
+  bool host_made = false;
 
   stdio_binding() = default;
-  stdio_binding(stdio_slot i, stdio_slot o, stdio_slot e)
-      : in(std::move(i)), out(std::move(o)), err(std::move(e)) {}
-  stdio_binding(const stdio_binding &o) : in(o.in), out(o.out), err(o.err) {}
+  stdio_binding(stdio_slot i, stdio_slot o, stdio_slot e, bool made_by_host = false)
+      : in(std::move(i)), out(std::move(o)), err(std::move(e)), host_made(made_by_host) {}
+  stdio_binding(const stdio_binding &o)
+      : in(o.in), out(o.out), err(o.err), host_made(o.host_made) {}
   stdio_binding &operator=(const stdio_binding &) = delete;
 
   const stdio_slot &operator[](stdio_name n) const noexcept {

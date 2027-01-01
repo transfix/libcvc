@@ -315,6 +315,9 @@ struct MountRequest {
   // 4.6 the entry's argv, when it has one (has_argv), parsed by the document's args: block.
   bool has_argv = false;
   std::vector<std::string> argv;
+  // IO-4 (mount_stdio.h) where its stdin, stdout and stderr go: its slot's stdio:, each name the
+  // entry gives itself over it. Null: all three are its own.
+  std::shared_ptr<const MountStdio> stdio;
   // 4.12 (SH12, sandbox.h) who the document will run as, worked out before a byte of it is read:
   // "" or "local" trusts it as before. A file:<dir> or remote:<origin> one is sandboxed: every
   // document, import and colour table it reads must be one sandbox_uri_refusal allows, and a
