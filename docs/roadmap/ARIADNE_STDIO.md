@@ -1238,6 +1238,15 @@ a `room-call`'s arguments. So under arisrv:
       grants credit, before that descriptor's `output_end`; and both of those come before `exit`.
     - **`stop()` never waits**, so a scope that ends stops all its programs at once. Only the
       destructor waits.
+    - **A stop's grace is the whole group's (POSIX).** What the program started has it too when the
+      program itself ends sooner, as a shell does, for as long as one of them holds one of its
+      outputs. With none held nothing shows whether they run, so the group gets its SIGKILL at the
+      program's end.
+    - **Something that left the group** (a daemon's `setsid`) may hold an output for ever. An output
+      that is quiet for 2 s after the program's end is given up; after a stop, each ends once what
+      it held is read.
+    - **`gone` says that nothing of the program runs**, however long its output is unread. What
+      counts the live programs listens for it, and not for `exit`.
     - POSIX: one thread for each program, which polls its pipes and is also what forked it (Linux's
       parent-death signal fires when that thread ends). Windows: a blocking thread for each pipe
       that is open and one for the process, since an anonymous pipe has no overlapped I/O.
