@@ -5923,7 +5923,6 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
 | `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it (in a mount, none its grant covers), a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
-
 | `proc-spawn` (async) | program [args [`{stdio env cwd binary}`]] | `{handle stdin stdout stderr exit}`, once it has started | `proc-run`'s, and `RuntimeError` outside the document's own execution group |
 | `proc-kill` | handle | true when it was stopped; false for one that has ended, or another scope's | `TypeError` |
 
@@ -5936,7 +5935,7 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
   - An output channel is closed `done` once every byte the program wrote there is in it. After both,
     `exit` gets one message, `{code signal ms stopped}`, and is closed.
   - Each is forgotten once it is closed and read out; a receive on it still gives nil, and a send
-    still answers `closed`.
+    is still refused, with `reason` `"closed"` in its reply.
   - `msg-close` on `stdin` is the program's end of input, and on an output closes its pipe.
 - `stdio` is a dict of `stdin`, `stdout` and `stderr`, each `"own"` (the default), `"inherit"`,
   `"null"` or `{to: channel}`. `to` names a channel the caller may send on (receive on, for

@@ -13479,7 +13479,8 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
   - stdin and stdout hold 64 KiB (`--proc-channel-capacity`) and **wait**. A document that doesn't
     read stdout stops the program in its own write, as a shell's pipe does, so one that waits for
     `exit` and never reads stdout can wait for ever. Read it, or give it `"null"`. A send to a
-    program that doesn't read waits in turn.
+    program that doesn't read waits in turn. One to a program that has ended is refused: its reply
+    has `reason` `"closed"` (read `reason`; `status` also tells of the state tree).
   - **stderr drops** what doesn't fit, and `(msg-stats (get-attr p "stderr"))` counts it, so a
     document that reads only `exit` never hangs. To keep every byte, send stderr to a `wait` channel
     of your own.
