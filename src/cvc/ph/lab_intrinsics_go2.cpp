@@ -83,18 +83,18 @@ const char *go2_entry_label(const std::string &n) {
   return "";
 }
 
+// (vx m/s, vy m/s, wz rad/s), or the stand pose.
 std::string command_text(const go2_lab_command &c) {
   if (c.stance)
-    return "the stand pose held, no gait";
-  return "vx " + fmt(c.vx, "%.2g") + " m/s, vy " + fmt(c.vy, "%.2g") + " m/s, wz " +
-         fmt(c.wz, "%.2g") + " rad/s";
+    return "stand pose";
+  return "(" + fmt(c.vx, "%.2g") + ", " + fmt(c.vy, "%.2g") + ", " + fmt(c.wz, "%.2g") + ")";
 }
 
 std::string survival_text(int survival, int episode, int failure) {
   if (failure < 0)
     return "recovers (" + std::to_string(episode) + "/" + std::to_string(episode) + " steps)";
   return "falls at step " + std::to_string(failure) + " (" + std::to_string(survival) + "/" +
-         std::to_string(episode) + ")";
+         std::to_string(episode) + " steps)";
 }
 
 // A frame's step: the run-up's up to the decision, then the branch's.
@@ -384,9 +384,9 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
         {"command", text(command_text(c.command))},
         {"feasible", text(to_string(r.predicted.feasible[a]))},
         {"feasible_text", text(feasibility_text(r.predicted.feasible[a]))},
-        {"score", text(fmt(r.predicted.score[a], "%.4f") + " +- " +
-                       fmt(r.predicted.score_bound[a], "%.3g") + " rad")},
-        {"true_score", text(fmt(r.actual.score[a], "%.4f") + " rad")},
+        {"score", text(fmt(r.predicted.score[a], "%.3f") + " +- " +
+                       fmt(r.predicted.score_bound[a], "%.2g"))},
+        {"true_score", text(fmt(r.actual.score[a], "%.3f"))},
         {"truth", text(survival_text(c.branch.survival, s.episode_steps, c.branch.failure_step))},
         {"survival", integer(c.branch.survival)},
         {"recovered", se::value_t(c.branch.recovered)},
@@ -475,8 +475,13 @@ se::value_t go2_lab_pose(const go2_lab_result &r, int candidate, int step) {
   const go2_lab_branch &b = r.candidates[c].branch;
   const go2_lab_frame &t = truth_at(r, b, step);
   std::vector<std::pair<std::string, se::value_t>> out = {
-      {"truth", robot_parts(t, r.base_half_extents)}, {"step", integer(step)},
-      {"time", text(fmt(step * s.control_dt, "%.2f") + " s")}};
+      {"truth", robot_parts(t, r.base_half_extents)},
+      {"step", integer(step)},
+      {"time", text(fmt(step * s.control_dt, "%.2f") + " s")},
+      // Where MuJoCo's base is (m), for a camera that follows it.
+      {"x", text(fmt(t.base_position[0], "%.6g"))},
+      {"y", text(fmt(t.base_position[1], "%.6g"))},
+      {"z", text(fmt(t.base_position[2], "%.6g"))}};
   const int d = s.decision_step;
   const bool hold = step >= d && step <= d + s.hold_steps &&
                     step - d < static_cast<int>(r.candidates[c].forecast.frames.size());

@@ -62,12 +62,23 @@ init: |
     (ph-go2-seed "phlab.go2.job")
     (state-set "phlab.go2.view.pose.forecast_on" "0")
     (state-set "phlab.go2.view.pose.push_on" "0")
+    (state-set "phlab.go2.ghost" "0")
+    (state-set "phlab.go2.body" "0")
+    (state-set "phlab.go2.push" "0")
     (ph-lab-scene (if (= (or (state-get "phlab.scene") "") "") "microgrid" (state-get "phlab.scene"))))
 
 on_tick: |
   (begin
     (ph-mg-step "phlab.mg.job" "phlab.mg.view")
-    (ph-go2-tick "phlab.go2.job" "phlab.go2.view" "go2_"))
+    (ph-go2-tick "phlab.go2.job" "phlab.go2.view" "go2_")
+    (set go2 (= (or (state-get "phlab.go2.shown") "") "1"))
+    ; MuJoCo's Go2 once a run has posed it (its parts are unit shapes until then).
+    (state-set "phlab.go2.body"
+               (if (and go2 (!= (or (state-get "phlab.go2.view.outcome") "") "")) "1" "0"))
+    (state-set "phlab.go2.ghost"
+               (if (and go2 (= (or (state-get "phlab.go2.view.pose.forecast_on") "") "1")) "1" "0"))
+    (state-set "phlab.go2.push"
+               (if (and go2 (= (or (state-get "phlab.go2.view.pose.push_on") "") "1")) "1" "0")))
 
 menubar:
   - menu: Lab
@@ -98,16 +109,16 @@ windows:
     size: [560, 630]
   - include: ph_go2_controls
     pos: [16, 36]
-    size: [440, 520]
+    size: [440, 640]
   - include: ph_go2_playback
-    pos: [16, 570]
-    size: [440, 190]
+    pos: [16, 690]
+    size: [440, 200]
   - include: ph_go2_cards
-    pos: [1040, 36]
-    size: [860, 560]
+    pos: [1220, 36]
+    size: [684, 560]
   - include: ph_go2_charts
-    pos: [1040, 610]
-    size: [860, 440]
+    pos: [1220, 610]
+    size: [684, 450]
 
 scene:
   chrome: false
@@ -116,8 +127,8 @@ scene:
   world: { source: flat }
   cameras:
     - camera: main
-      position: [1.5, -2.1, 0.95]
-      target: [0.0, 0.25, 0.22]
+      position: [1.2, -1.6, 0.75]
+      target: [0.0, 0.0, 0.22]
       fov: 40
       near: 0.05
       far: 400
@@ -143,40 +154,40 @@ scene:
     # feet; the tick poses each by its matrix (ph.lab-go2-pose).
     - node: go2_t_base
       source: { box: 1 }
-      visible: phlab.go2.shown
+      visible: phlab.go2.body
       material: { color: [0.22, 0.24, 0.27] }
     - node: go2_t_rod_{i}
       repeat: 12
       source: { box: 1 }
-      visible: phlab.go2.shown
+      visible: phlab.go2.body
       material: { color: [0.32, 0.34, 0.38] }
     - node: go2_t_foot_{i}
       repeat: 4
       source: { sphere: 1 }
-      visible: phlab.go2.shown
+      visible: phlab.go2.body
       material: { color: [0.12, 0.12, 0.13] }
     # C-PHAST's forecast of the shown candidate, over the hold: the same parts, see-through.
     - node: go2_p_base
       source: { box: 1 }
-      visible: phlab.go2.view.pose.forecast_on
+      visible: phlab.go2.ghost
       casts_shadow: false
       material: { color: [1.0, 0.55, 0.12], opacity: 0.45 }
     - node: go2_p_rod_{i}
       repeat: 12
       source: { box: 1 }
-      visible: phlab.go2.view.pose.forecast_on
+      visible: phlab.go2.ghost
       casts_shadow: false
       material: { color: [1.0, 0.6, 0.2], opacity: 0.45 }
     - node: go2_p_foot_{i}
       repeat: 4
       source: { sphere: 1 }
-      visible: phlab.go2.view.pose.forecast_on
+      visible: phlab.go2.ghost
       casts_shadow: false
       material: { color: [1.0, 0.5, 0.1], opacity: 0.45 }
     # The push, while it acts.
     - node: go2_push
       source: { box: 1 }
-      visible: phlab.go2.view.pose.push_on
+      visible: phlab.go2.push
       casts_shadow: false
       material: { color: [0.85, 0.12, 0.1] }
 

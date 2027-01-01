@@ -30,9 +30,11 @@
 #            (cphast_lab.ari's scene has them).
 #
 # The keys: JOB.preset, JOB.seed, JOB.fast (1: feet-only contacts, fewer draws), JOB.autorun (1: a
-# run at the start; execute: and the choice executed once it lands), JOB.executed,
-# JOB.cand (the candidate whose forecast and branch are shown), JOB.step (the control step shown),
-# JOB.playing, JOB.leg (the joints' chart: FL, FR, RL or RR); the run's keys under JOB (busy, status,
+# run at the start; execute: and the choice executed once it lands; tour: the forecast played,
+# then the choice executed), JOB.executed, JOB.cand (the candidate whose forecast and branch are
+# shown), JOB.step (the control step shown), JOB.playing, JOB.speed (control steps a tick),
+# JOB.follow (1: the main camera follows MuJoCo's Go2), JOB.still_step (with autorun: the step
+# the timeline is parked on once the run lands), JOB.leg (the joints' chart: FL, FR, RL or RR); the run's keys under JOB (busy, status,
 # progress, pid; result and run on the data channel) and its view under VIEW (cvc::ph::go2_lab_view
 # without its charts and data: scenario, estimate, outcome_text, candidates, order, table12), with
 # VIEW.focus the shown candidate's charts and VIEW.sel its card rows and books.
@@ -44,7 +46,8 @@ functions: |
   ; JOB's settings, each seeded when unset.
   (defun ph-go2-seed (job)
     (for kv (list (list "preset" "lateral") (list "seed" "1") (list "fast" "1") (list "executed" "0")
-                  (list "cand" "0") (list "step" "0") (list "playing" "0") (list "leg" "FL"))
+                  (list "cand" "0") (list "step" "0") (list "playing" "0") (list "leg" "FL")
+                  (list "follow" "1") (list "speed" "1"))
       (ph-go2-default job (nth kv 0) (nth kv 1))))
   ; Start a run with JOB's preset, seed and speed: its pid.
   (defun ph-go2-run (job)
@@ -87,12 +90,13 @@ functions: |
         (state-set-tree (str-concat view ".sel") sel))
       nil))
   ; Execute the choice: MuJoCo's branches (the choice's, and every other's for comparison) shown,
-  ; from the decision, with the choice's branch on.
+  ; the choice's played from just before the push.
   (defun ph-go2-execute (job view)
     (state-set (str-concat job ".executed") "1")
     (set e (int (state-get (str-concat view ".executed_index"))))
     (if (>= e 0) (state-set (str-concat job ".cand") (str e)) nil)
-    (state-set (str-concat job ".step") (state-get (str-concat view ".scenario.decision_step")))
+    (state-set (str-concat job ".step")
+               (str (- (int (state-get (str-concat view ".scenario.push_step"))) 10)))
     (state-set (str-concat job ".playing") "1")
     (ph-go2-show job view))
   ; Pick candidate I (a row of the cards' table).
@@ -112,25 +116,33 @@ functions: |
         (set pt (ph.lab-go2-pose d i shown))
         (set pf (if (= shown k) pt (ph.lab-go2-pose d i k)))
         (set n (str-concat "graphics.root.children." prefix))
-        (set t (get-attr pt "truth"))
-        (state-set (str-concat n "t_base.matrix") (get-attr t "base"))
-        (for j (range 12) (state-set (str-concat n "t_rod_" j ".matrix") (nth (get-attr t "rods") j)))
-        (for j (range 4) (state-set (str-concat n "t_foot_" j ".matrix") (nth (get-attr t "feet") j)))
+        (set body (get-attr pt "truth"))
+        (state-set (str-concat n "t_base.matrix") (get-attr body "base"))
+        (for j (range 12) (state-set (str-concat n "t_rod_" j ".matrix") (nth (get-attr body "rods") j)))
+        (for j (range 4) (state-set (str-concat n "t_foot_" j ".matrix") (nth (get-attr body "feet") j)))
         (if (get-attr pf "forecast_on")
           (begin
-            (set f (get-attr pf "forecast"))
-            (state-set (str-concat n "p_base.matrix") (get-attr f "base"))
-            (for j (range 12) (state-set (str-concat n "p_rod_" j ".matrix") (nth (get-attr f "rods") j)))
-            (for j (range 4) (state-set (str-concat n "p_foot_" j ".matrix") (nth (get-attr f "feet") j)))
+            (set ghost (get-attr pf "forecast"))
+            (state-set (str-concat n "p_base.matrix") (get-attr ghost "base"))
+            (for j (range 12) (state-set (str-concat n "p_rod_" j ".matrix") (nth (get-attr ghost "rods") j)))
+            (for j (range 4) (state-set (str-concat n "p_foot_" j ".matrix") (nth (get-attr ghost "feet") j)))
             (state-set (str-concat view ".pose.forecast_on") "1"))
           (state-set (str-concat view ".pose.forecast_on") "0"))
         (state-set (str-concat n "push.matrix") (get-attr pt "push"))
         (state-set (str-concat view ".pose.push_on") (if (get-attr pt "push_on") "1" "0"))
         (state-set (str-concat view ".pose.phase") (get-attr pf "phase"))
-        (state-set (str-concat view ".pose.time") (get-attr pf "time")))
+        (state-set (str-concat view ".pose.time") (get-attr pf "time"))
+        ; JOB.follow: the main camera's orbit centred on MuJoCo's base.
+        (if (= (or (state-get (str-concat job ".follow")) "") "1")
+          (begin
+            (state-set "viewers.main.camera.orbit.center.x" (get-attr pt "x"))
+            (state-set "viewers.main.camera.orbit.center.y" (get-attr pt "y"))
+            (state-set "viewers.main.camera.orbit.center.z" (get-attr pt "z")))
+          nil))
       nil))
   ; JOB.autorun (set it with --set): 1 starts a run on the first tick; execute also executes the
-  ; choice once its view lands. For a first look, stills and recordings.
+  ; choice once its view lands; tour plays the forecast first, then executes. For a first look,
+  ; stills and recordings.
   (defun ph-go2-autorun (job view)
     (set a (or (state-get (str-concat job ".autorun")) ""))
     (set st (or (state-get (str-concat job ".autorun_state")) ""))
@@ -140,9 +152,18 @@ functions: |
         (begin
           (ph-go2-run job)
           (state-set (str-concat job ".autorun_state") "running"))
-        (if (!= (or (state-get (str-concat view ".sel.name")) "") "")
+        (if (and (!= (or (state-get (str-concat view ".sel.name")) "") "")
+                 ; tour: the forecast played first, then the execution
+                 (or (!= a "tour") (= (or (state-get (str-concat job ".playing")) "") "0")))
           (begin
-            (if (= a "execute") (ph-go2-execute job view) nil)
+            (if (or (= a "execute") (= a "tour")) (ph-go2-execute job view) nil)
+            ; JOB.still_step: the timeline parked there, for a still.
+            (set still (or (state-get (str-concat job ".still_step")) ""))
+            (if (!= still "")
+              (begin
+                (state-set (str-concat job ".step") still)
+                (state-set (str-concat job ".playing") "0"))
+              nil)
             (state-set (str-concat job ".autorun_state") "done"))
           nil))))
   ; From on_tick: a finished run's view under VIEW, the playback advanced, the Go2 drawn.
@@ -170,7 +191,12 @@ functions: |
       nil)
     (if (= (or (state-get (str-concat job ".playing")) "") "1")
       (begin
-        (set k (+ (int (state-get (str-concat job ".step"))) 1))
+        ; JOB.speed control steps a tick (0.5: every other tick), through JOB.acc.
+        (set acc (+ (float (or (state-get (str-concat job ".acc")) "0"))
+                    (float (or (state-get (str-concat job ".speed")) "1"))))
+        (set adv (int acc))
+        (state-set (str-concat job ".acc") (str (- acc adv)))
+        (set k (+ (int (state-get (str-concat job ".step"))) adv))
         (set dk (int (state-get (str-concat view ".scenario.decision_step"))))
         (set last (if (= (or (state-get (str-concat job ".executed")) "") "1")
                       (int (state-get (str-concat view ".scenario.episode_steps")))
@@ -282,6 +308,14 @@ units:
           - button: From the push
             on: (begin (state-set "{job}.step" (str (- (int (or (state-get "{view}.scenario.push_step") "")) 15)))
                        (state-set "{job}.playing" "1"))
+      - combo: Speed
+        bind: "{job}.speed"
+        options: [real time / 2, slow motion (1/4), slower (1/8)]
+        values: ["1", "0.5", "0.25"]
+        tooltip: "control steps a frame: a control step is 0.02 s, so at 25 frames a second 1 is half real time"
+      - checkbox: Follow the Go2
+        bind: "{job}.follow"
+        tooltip: "the main view's orbit centred on MuJoCo's Go2 (a drag still turns and zooms it)"
       - text: "Solid grey: MuJoCo's Go2. Orange, see-through: C-PHAST's forecast over the hold. Red: the push."
 
   ph_go2_cards:
@@ -293,7 +327,13 @@ units:
       - text: "The nine candidates (a row picks the one shown). Score: the largest roll or pitch C-PHAST forecasts over the hold, with its bound."
       - table: Candidates
         id: "{id}_list"
-        columns: [command, held, verdict, "score (rad)", "MuJoCo's", "MuJoCo's outcome"]
+        columns:
+          - { label: command, width: 110 }
+          - { label: "(vx, vy, wz)", width: 100 }
+          - { label: verdict, width: 80 }
+          - { label: "score (rad)", width: 130 }
+          - { label: "MuJoCo's", width: 70 }
+          - { label: "MuJoCo's outcome", width: 170 }
         rows: "{view}.candidates"
         select: single
         on_select: (ph-go2-pick "{job}" "{view}" (get-attr event "row"))
@@ -363,16 +403,16 @@ units:
             legend: right
             x_label: time from the decision (s)
             height: 150
-          - chart: Base height (m) and tilt (rad)
-            bind: "{view}.focus.base"
-            legend: right
-            x_label: time from the decision (s)
-            height: 130
           - chart: "Energy books per control step (J): MuJoCo's own energy (mjENBL_ENERGY) and work against C-PHAST's"
             bind: "{view}.focus.books"
             legend: right
             x_label: time from the decision (s)
             height: 150
+          - chart: Base height (m) and tilt (rad)
+            bind: "{view}.focus.base"
+            legend: right
+            x_label: time from the decision (s)
+            height: 130
           - chart: The books' residual per step (J)
             bind: "{view}.focus.residual"
             legend: right

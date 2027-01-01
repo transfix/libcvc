@@ -40,29 +40,30 @@ is counted as wrong, and the scenes show the count.
 
 ## Building it
 
-The lab runs in `arigl`, libcvc's native Ariadne host (VTK and ImGui). It also runs in `ari`, the
-terminal host, without the 3D view. The Go2 scene needs a libcvc built with MuJoCo. Every
-dependency comes from cvcpkg:
+The lab runs in `arigl`, libcvc's native Ariadne host (VTK and ImGui). The microgrid scene also
+runs in `ari`, the terminal host. The Go2 scene needs a libcvc built with MuJoCo, and the MuJoCo
+Menagerie's Go2. Every dependency comes from cvcpkg: `arigl`'s recipe's, then `mujoco` and
+`mujoco-menagerie` beside them.
 
 ```bash
-cvcpkg install boost pegtl yaml-cpp ftxui imgui sdl3 vtk joltphysics mujoco mujoco-menagerie \
-    --prefix deps --config release --link shared
+cvcpkg install-deps cvcpkg/recipes/arigl --prefix deps --config release --link shared
+cvcpkg install mujoco mujoco-menagerie --prefix deps --config release --link shared
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$PWD/deps \
     -DCVC_BUILD_CVCGL=ON -DCVC_BUILD_ARIGL=ON -DCVC_BUILD_ARI=ON -DCVC_WITH_MUJOCO=ON
-ninja -C build arigl ari cvc
+ninja -C build arigl ari cvc-cli
 ```
 
-- Without `CVC_WITH_MUJOCO`, the microgrid lab works as before. The Go2 scene's run reports that
-  it needs MuJoCo.
-- Without cvcGL (`ari` alone), the windows, tables, canvas and charts draw in the terminal. The
-  3D view is left out.
+- Without `CVC_WITH_MUJOCO`, the microgrid scene works as before. The Go2 scene's run fails, and
+  its status says it needs MuJoCo.
+- Without cvcGL, `ari` runs `cphast_microgrid_lab.ari`. Its windows, tables, canvas and charts
+  draw in the terminal.
 
 ## Running it
 
 ```bash
-build/bin/arigl examples/ariadne/documents/cphast_lab.ari      # a window
-build/bin/ari run examples/ariadne/documents/cphast_lab.ari    # a terminal
-build/bin/ari test examples/ariadne/documents/cphast_lab.ari   # the document's own tests
+export CVC_MUJOCO_MENAGERIE=$PWD/deps/share/mujoco-menagerie    # where the Go2 comes from
+build/bin/arigl examples/ariadne/documents/cphast_lab.ari            # both scenes, in a window
+build/bin/ari run examples/ariadne/documents/cphast_microgrid_lab.ari   # the microgrid, in a terminal
 ```
 
 - The **Lab** menu switches between the two scenes.
@@ -71,7 +72,42 @@ build/bin/ari test examples/ariadne/documents/cphast_lab.ari   # the document's 
   - **1. Decide**, which starts a run in the background (the frame keeps drawing): measure,
     estimate, predict, card and rank;
   - **2. Execute**, which runs the choice in the truth and draws it over the prediction.
-- `arigl ... --offscreen --frames N --png out.png` writes a still.
+- The Go2 run takes 4 to 7 s with the fast forecasts on 8 threads, and about 30 s with the full
+  model. The microgrid's takes about a second.
+
+**From the command line.** `--set` runs a scene without a click: for a first look, a still or a
+recording.
+
+- `phlab.scene`: `microgrid` or `go2`.
+- `phlab.mg.job.preset`: `honest` or `certifying`.
+- `phlab.<mg|go2>.job.seed`.
+- `phlab.<mg|go2>.job.autorun`:
+  - `1` starts a run at once;
+  - `execute` executes the choice too;
+  - `tour` (the Go2) plays the forecast first, then executes.
+- `phlab.go2.job.still_step`: the control step the timeline parks on.
+- `phlab.go2.job.speed`: control steps per frame.
+
+```bash
+arigl snapshot --width 1920 --height 1080 --frames 150 --set phlab.scene=go2 \
+    --set phlab.go2.job.autorun=execute --set phlab.go2.job.still_step=88 --png go2.png \
+    examples/ariadne/documents/cphast_lab.ari
+arigl snapshot --width 1920 --height 1080 --fps 25 --seconds 12 --set phlab.scene=go2 \
+    --set phlab.go2.job.autorun=tour --set phlab.go2.job.speed=0.5 --mp4 go2.mp4 \
+    examples/ariadne/documents/cphast_lab.ari
+```
+
+**The tests.**
+
+- `ari test examples/ariadne/documents/cphast_microgrid_lab.ari` runs the microgrid scene's
+  tests.
+- `arigl test examples/ariadne/documents/cphast_lab.ari` runs both scenes' tests. The Go2 test
+  runs where MuJoCo and the Menagerie are; elsewhere it checks that the run says why not.
+- The C++ tests are `ph_lab_test`, `ph_go2_lab_test` and `ph_lab_intrinsics_test`.
+
+**Headless.** The stills here were rendered with Mesa's software GLX
+(`LIBGL_ALWAYS_SOFTWARE=1 __GLX_VENDOR_LIBRARY_NAME=mesa`) on an X display. In an offscreen EGL
+context the windows came out blank on the machine they were made on.
 
 ## The microgrid lab
 
@@ -132,6 +168,18 @@ In both presets, no certificate the truth contradicts has been seen, over these 
   This preset is a better-instrumented network, not the same network measured more kindly.
 - **Seed by seed:** `cvc ph lab microgrid --seed N [--preset certifying]`; see
   [the CLI](#from-c-the-cli-and-other-documents).
+
+![The honest preset, seed 1, executed: both candidates unresolved, so the lab abstains; the futures in their bands](img/cphast-lab/microgrid_honest.jpg)
+
+*The honest preset, seed 1. Both candidates' peak-current bounds straddle the 0.5 A limit (the
+grey, dashed B4s), so the lab abstains. The futures show each prediction in the wide band of its
+posterior draws.*
+
+![The certifying preset, seed 1, executed: bus0 certified better than bus2, the truth agrees](img/cphast-lab/microgrid_certifying.jpg)
+
+*The certifying preset, seed 1. With every current measured, the bounds are a few mA and mJ
+wide: both candidates are admitted and bus0 is certified better (the gold B4). The truth agrees,
+and every card's truth is inside its bound.*
 
 **The windows.**
 
@@ -215,6 +263,48 @@ Each command is (vx m/s, vy m/s, wz rad/s).
    candidate (the forced branches, the paper's Panel B). Each branch's survival is the paper's:
    control steps completed without failure, at most 140. The choice is executed once more on the
    robot that ran the run-up, to check it gives its forced branch's bits.
+
+**The default run** (the lateral preset, seed 1, fast forecasts):
+
+- **What MuJoCo does.** On its own, the nominal trot falls at step 94, inside the hold. So do
+  forward (the same command), right and turn-right. Hold, backward, left and turn-left recover.
+  Default stance falls at step 88.
+- **What the ranking says.**
+  - Left, hold, backward and turn-left are admitted.
+  - Nominal, forward, right and turn-right are unresolved: their tilt bounds straddle the
+    0.85 rad limit.
+  - Default stance is rejected.
+  - The outcome is inconclusive, because left's bound overlaps turn-left's.
+- **What it executes.** Left, which tilts the least; MuJoCo ranks it first too, so the regret is
+  0. Its survival is 140 of 140 steps, against 94 for the nominal continuation and for the fixed
+  command (right), and 140 for the oracle.
+- **The certificates.** All hold against MuJoCo: 8/8 orders and 5/5 feasibility verdicts.
+  Executing the choice again on the run-up's robot gives its forced branch bit for bit.
+- **How close the forecast is.**
+  - Over the hold, its joints are within 27 to 55 mrad RMSE of MuJoCo's on the stepping
+    branches, and 11 mrad on default stance. On the stepping branches the base height is within
+    10 to 13 mm.
+  - After the push the model rolls the robot less than MuJoCo does. Several cards' truths fall
+    outside their bounds, and the card says so ("a bound missed the truth"), because the bounds
+    sample the sensor noise, not the model's own error.
+  - Even so, no certificate was wrong in this run, or in seeds 1 to 8.
+- **The books.** The forecast's close to about 0.0015 J over the hold, MuJoCo's to 0.02 to
+  0.08 J.
+
+[PH_COMPOSE.md](PH_COMPOSE.md), "The Go2 lab: command selection", has the presets (lateral,
+lateral-mild, opposite, frontal and hard) and the sweep the default was chosen from.
+
+![The forecast before the execution: MuJoCo's Go2 waits at the decision, C-PHAST's forecast of left plays as the orange ghost](img/cphast-lab/go2_forecast.jpg)
+
+*Before Execute. MuJoCo's Go2 is held at the decision, the push (red) just given, while C-PHAST's
+forecast of the chosen command, left, plays over the hold (orange). The cards list the nine
+commands' verdicts; the charts show C-PHAST's joints and its books, dashed.*
+
+![After the execution: MuJoCo's Go2 recovering under left, the ghost beside it, the forecast drawn over MuJoCo's](img/cphast-lab/go2_executed.jpg)
+
+*After Execute, at step 88. MuJoCo's Go2 recovering under left, with the forecast beside it. The
+cards now show MuJoCo's scores and outcomes, and the charts MuJoCo's joints and its own energy
+(`mjENBL_ENERGY`, solid) under C-PHAST's (dashed).*
 
 **The windows.**
 
