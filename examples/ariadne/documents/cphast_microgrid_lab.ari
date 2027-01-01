@@ -1,0 +1,100 @@
+# cphast_microgrid_lab.ari — the C-PHAST lab's microgrid scene alone (docs/CPHAST_LAB.md), for every
+# host, a terminal's too: cphast_lab.ari is the whole lab, with the Go2 push lab in the world.
+#
+# One decision on a DC microgrid, end to end, by libcvc's port of C-PHAST (cvc::ph): four DGUs on
+# a chain, measured through noisy bus voltages (or, in the certifying preset, every current too);
+# should a fifth DGU join at bus 0 or at bus 2? The state is estimated from the measured history,
+# both candidates are predicted, carded, bounded and ranked (certified, inconclusive or abstain),
+# the choice is executed in the truth (the network integrated finely), and the predicted future is
+# drawn over the actual one.
+#
+# The runs are libcvc's (ph.lab-microgrid, cvc/ph/lab_intrinsics.h): arigl, ariglx and ari install
+# them.
+#
+#   ari run examples/ariadne/documents/cphast_microgrid_lab.ari
+#   ari test examples/ariadne/documents/cphast_microgrid_lab.ari
+#   arigl examples/ariadne/documents/cphast_microgrid_lab.ari
+
+meta:
+  name: C-PHAST microgrid lab
+  author: cvc
+  min_libcvc: 4.0.24
+
+requires:
+  - canvas                                # the network
+  - ph.lab-microgrid-start                # the microgrid lab's runs (cvc/ph/lab_intrinsics.h)
+  - {name: chart, optional: true}         # the history and the futures
+
+import:
+  - cvc://components/ph/ph_microgrid_lab.ari
+
+init: |
+  (begin
+    (state-set "phlab.mg.job.preset" "honest")
+    (state-set "phlab.mg.job.seed" "1")
+    (state-set "phlab.mg.job.group" "voltage")
+    (state-set "phlab.mg.job.executed" "0"))
+
+on_tick: |
+  (ph-mg-step "phlab.mg.job" "phlab.mg.view")
+
+menubar:
+  - menu: Lab
+    items:
+      - menu_item: Quit
+        on: quit
+
+windows:
+  - include: ph_mg_controls
+    pos: [16, 36]
+    size: [430, 440]
+  - include: ph_mg_network
+    pos: [460, 36]
+    size: [560, 360]
+  - include: ph_mg_history
+    pos: [16, 490]
+    size: [430, 420]
+  - include: ph_mg_cards
+    pos: [1034, 36]
+    size: [760, 560]
+  - include: ph_mg_future
+    pos: [460, 410]
+    size: [560, 600]
+
+tests:
+  # The honest default on seed 1: noisy voltages only, both candidates' peak line current within a
+  # bound of the limit, so the lab abstains and executes nothing; no certificate is wrong.
+  honest_abstains:
+    max_steps: 0
+    run: |
+      (set v (ph.lab-microgrid (dict "preset" "honest" "seed" 1)))
+      (assert (= (get-attr v "outcome") "abstain") (get-attr v "outcome_text"))
+      (assert (= (get-attr v "chosen_index") -1))
+      (assert (= (get-attr v "wrong") 0) (get-attr v "certificates"))
+      (assert (= (length (get-attr v "candidates")) 2))
+      (assert (= (length (get-attr (nth (get-attr v "candidates") 0) "rows")) 5))
+      (assert (= (length (get-attr v "pairs")) 1))
+  # The certifying preset: every current measured, the bounds tight enough to certify.
+  certifying_certifies:
+    max_steps: 0
+    run: |
+      (set v (ph.lab-microgrid (dict "preset" "certifying" "seed" 1)))
+      (assert (!= (get-attr v "outcome") "abstain") (get-attr v "outcome_text"))
+      (assert (>= (get-attr v "chosen_index") 0))
+      (assert (= (get-attr v "wrong") 0) (get-attr v "certificates"))
+  # The windows' path: a run started from the controls lands in the view on a tick, and Execute
+  # puts the truth into the futures.
+  a_run_lands_in_the_view:
+    max_steps: 0
+    run: |
+      (state-set "phlab.mg.job.preset" "certifying")
+      (ph-mg-run "phlab.mg.job")
+      (set n 0)
+      (while (and (= (state-get "phlab.mg.view.outcome") "") (< n 600))
+        (sleep 0.05)
+        (set n (+ n 1)))
+      (assert (!= (state-get "phlab.mg.view.outcome") "") "the run's view never landed")
+      (assert (!= (state-get "phlab.mg.view.graph.shapes.bus0.kind") ""))
+      (assert (= (state-get "phlab.mg.view.focus.0.s.0.label") "v0 truth so far"))
+      (ph-mg-execute "phlab.mg.job" "phlab.mg.view")
+      (assert (= (state-get "phlab.mg.view.focus.0.s.0.label") "v0 actual"))

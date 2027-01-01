@@ -171,7 +171,8 @@ midpoint coupling.
    (efforts) at the start of a window, `prior_mean + prior_scale xi`, to the measured channels.
    - It maps xi to a state through `storage_from_efforts` and runs the window's inputs through
      the transition.
-   - The objective is the misfit weighted by `1 / max(noise, noise_floor)`, plus `|xi|^2`. It is
+   - The objective is the misfit weighted by `1 / max(noise, noise_floor)` (a channel's own
+     `channel_noise` in place of `noise`, when given), plus `|xi|^2`. It is
      minimized by Levenberg-Marquardt from `xi = 0`, with a central-difference Jacobian and at most
      `max_evals` residual evaluations.
    - It reports success, optimality (`|J^T r|_inf`), the data Jacobian's rank, and a Laplace
@@ -226,7 +227,8 @@ A whole query can be one JSON file, format `cvc-ph-query/1` (query_io.h): the ac
 `cvc-ph-system/1` path, relative to the file, or inline), the frozen `step` (`dt`, `substeps`,
 `scheme`), the measured `history` (`inputs` per step, or one `input` held for `steps`; the
 `sample_steps`, the readout `channels` and one row of `samples` per sample step), the `fit`
-(`space`, `prior_mean`, `prior_scale`, `noise`, `noise_floor`, `max_evals`, `max_optimality`), the
+(`space`, `prior_mean`, `prior_scale`, `noise`, optionally `channel_noise`, one standard deviation
+per measured channel in place of `noise`, `noise_floor`, `max_evals`, `max_optimality`), the
 `candidates` (each a `name`, an optional `system`, the `added` blocks' states by name, and its
 `inputs`, one row held or one per step), the horizon `steps`, the `card` entries (`name`, `kind`,
 `channels`), the `limits` (`entry`, `bound`, `upper`), the `objective` (`entries`, `weights`,

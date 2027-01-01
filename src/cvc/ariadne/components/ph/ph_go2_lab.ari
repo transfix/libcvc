@@ -1,0 +1,376 @@
+# ph_go2_lab.ari — a REUSABLE Ariadne component: the C-PHAST Go2 push lab's windows
+# (docs/CPHAST_LAB.md). One recovery decision on MuJoCo's Unitree Go2, end to end, as the paper's
+# single-decision command selection (Table 12):
+#
+#   - the Go2 trots on its nominal command and is pushed sideways; one control step later, from
+#     its measured (noisy) state alone, the lab decides once;
+#   - C-PHAST's floating Go2 forecasts each of nine candidate commands under a clone of the
+#     controller; each forecast is carded (height, tilt, the energy books), bounded over the
+#     estimate's noise and ranked;
+#   - the choice is executed in MuJoCo, and so is every other candidate (what would have happened):
+#     the forecast drawn over MuJoCo's, joint by joint, and C-PHAST's books against MuJoCo's own
+#     energy (mjENBL_ENERGY), step by step.
+#
+# The runs are libcvc's (ph.lab-go2, cvc/ph/lab_intrinsics.h; cvc::ph::run_go2_lab), so it needs a
+# host that installs them (arigl, ariglx, ari) and a libcvc built with MuJoCo (without it the run
+# fails and its status says so).
+#
+# Use it:
+#     import: [cvc://components/ph/ph_go2_lab.ari]
+#     requires: [{name: chart, optional: true}]
+#     on_tick: (ph-go2-tick "phlab.go2.job" "phlab.go2.view" "go2_")
+#     windows:
+#       - include: ph_go2_controls        # each takes args { job, view } (these defaults)
+#       - include: ph_go2_playback
+#       - include: ph_go2_cards
+#       - include: ph_go2_charts
+#     scene: the nodes go2_t_base, go2_t_rod_{0..11}, go2_t_foot_{0..3} (MuJoCo's Go2),
+#            go2_p_* (the forecast, shown while VIEW.pose.forecast_on is 1) and go2_push (the push,
+#            while VIEW.pose.push_on is 1): unit boxes and spheres the tick poses by their matrix
+#            (cphast_lab.ari's scene has them).
+#
+# The keys: JOB.preset, JOB.seed, JOB.fast (1: feet-only contacts, fewer draws), JOB.executed,
+# JOB.cand (the candidate whose forecast and branch are shown), JOB.step (the control step shown),
+# JOB.playing, JOB.leg (the joints' chart: FL, FR, RL or RR); the run's keys under JOB (busy, status,
+# progress, pid; result and run on the data channel) and its view under VIEW (cvc::ph::go2_lab_view
+# without its charts and data: scenario, estimate, outcome_text, candidates, order, table12), with
+# VIEW.focus the shown candidate's charts and VIEW.sel its card rows and books.
+
+functions: |
+  ; JOB's settings, seeded the first time.
+  (defun ph-go2-seed (job)
+    (if (= (state-get (str-concat job ".preset")) "")
+      (begin
+        (state-set (str-concat job ".preset") "lateral")
+        (state-set (str-concat job ".seed") "1")
+        (state-set (str-concat job ".fast") "1")
+        (state-set (str-concat job ".executed") "0")
+        (state-set (str-concat job ".cand") "0")
+        (state-set (str-concat job ".step") "0")
+        (state-set (str-concat job ".playing") "0")
+        (state-set (str-concat job ".leg") "FL"))
+      nil))
+  ; Start a run with JOB's preset, seed and speed: its pid.
+  (defun ph-go2-run (job)
+    (ph-go2-seed job)
+    (set p (dict))
+    (set-attr p "preset" (state-get (str-concat job ".preset")))
+    (set-attr p "seed" (int (state-get (str-concat job ".seed"))))
+    (set-attr p "fast" (= (state-get (str-concat job ".fast")) "1"))
+    (state-set (str-concat job ".executed") "0")
+    (state-set (str-concat job ".playing") "0")
+    (ph.lab-go2-start p job))
+  ; A chart with MuJoCo's series left out (before the execution).
+  (defun ph-go2-model-only (c)
+    (set out (list))
+    (for x (get-attr c "s")
+      (if (!= (get-attr x "who") "mujoco") (append out x) nil))
+    (set d (dict))
+    (set-attr d "s" out)
+    (set-attr d "m" (get-attr c "m"))
+    d)
+  ; The shown candidate (JOB.cand): its charts under VIEW.focus (MuJoCo's once executed), its card
+  ; rows and books under VIEW.sel.
+  (defun ph-go2-show (job view)
+    (set r (state-data-get (str-concat job ".result")))
+    (if r
+      (begin
+        (set i (int (state-get (str-concat job ".cand"))))
+        (set charts (nth (get-attr r "charts") i))
+        (set done (= (state-get (str-concat job ".executed")) "1"))
+        (set focus (dict))
+        (for k (list "joints_FL" "joints_FR" "joints_RL" "joints_RR" "base" "books" "residual" "energy")
+          (set-attr focus k (if done (get-attr charts k) (ph-go2-model-only (get-attr charts k)))))
+        (set-attr focus "joints" (get-attr focus (str-concat "joints_" (state-get (str-concat job ".leg")))))
+        (state-set-tree (str-concat view ".focus") focus)
+        (set c (nth (get-attr r "candidates") i))
+        (set sel (dict))
+        (for k (list "name" "command" "feasible_text" "score" "true_score" "truth" "covered" "errors"
+                     "forecast_failure" "books_forecast" "books_truth" "rows")
+          (set-attr sel k (get-attr c k)))
+        (state-set-tree (str-concat view ".sel") sel))
+      nil))
+  ; Execute the choice: MuJoCo's branches (the choice's, and every other's for comparison) shown,
+  ; from the decision, with the choice's branch on.
+  (defun ph-go2-execute (job view)
+    (state-set (str-concat job ".executed") "1")
+    (set e (int (state-get (str-concat view ".executed_index"))))
+    (if (>= e 0) (state-set (str-concat job ".cand") (str e)) nil)
+    (state-set (str-concat job ".step") (state-get (str-concat view ".scenario.decision_step")))
+    (state-set (str-concat job ".playing") "1")
+    (ph-go2-show job view))
+  ; Pick candidate I (a row of the cards' table).
+  (defun ph-go2-pick (job view i)
+    (state-set (str-concat job ".cand") (str i))
+    (ph-go2-show job view))
+  ; The Go2 drawn at JOB.step: MuJoCo's (held at the decision until executed) and, over the hold,
+  ; C-PHAST's forecast of JOB.cand, on the scene nodes PREFIX t_* and p_*.
+  (defun ph-go2-draw (job view prefix)
+    (set d (state-data-get (str-concat job ".run")))
+    (if d
+      (begin
+        (set i (int (state-get (str-concat job ".cand"))))
+        (set k (int (state-get (str-concat job ".step"))))
+        (set dk (int (state-get (str-concat view ".scenario.decision_step"))))
+        (set shown (if (= (state-get (str-concat job ".executed")) "1") k (if (> k dk) dk k)))
+        (set pt (ph.lab-go2-pose d i shown))
+        (set pf (if (= shown k) pt (ph.lab-go2-pose d i k)))
+        (set n (str-concat "graphics.root.children." prefix))
+        (set t (get-attr pt "truth"))
+        (state-set (str-concat n "t_base.matrix") (get-attr t "base"))
+        (for j (range 12) (state-set (str-concat n "t_rod_" j ".matrix") (nth (get-attr t "rods") j)))
+        (for j (range 4) (state-set (str-concat n "t_foot_" j ".matrix") (nth (get-attr t "feet") j)))
+        (if (get-attr pf "forecast_on")
+          (begin
+            (set f (get-attr pf "forecast"))
+            (state-set (str-concat n "p_base.matrix") (get-attr f "base"))
+            (for j (range 12) (state-set (str-concat n "p_rod_" j ".matrix") (nth (get-attr f "rods") j)))
+            (for j (range 4) (state-set (str-concat n "p_foot_" j ".matrix") (nth (get-attr f "feet") j)))
+            (state-set (str-concat view ".pose.forecast_on") "1"))
+          (state-set (str-concat view ".pose.forecast_on") "0"))
+        (state-set (str-concat n "push.matrix") (get-attr pt "push"))
+        (state-set (str-concat view ".pose.push_on") (if (get-attr pt "push_on") "1" "0"))
+        (state-set (str-concat view ".pose.phase") (get-attr pf "phase"))
+        (state-set (str-concat view ".pose.time") (get-attr pf "time")))
+      nil))
+  ; From on_tick: a finished run's view under VIEW, the playback advanced, the Go2 drawn.
+  (defun ph-go2-tick (job view prefix)
+    (ph-go2-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (state-data-set (str-concat job ".run") (get-attr r "data"))
+            (del-attr r "data")
+            (del-attr r "charts")
+            (state-set-tree view r)
+            (set e (get-attr r "executed_index"))
+            (state-set (str-concat job ".cand") (str (if (>= e 0) e 0)))
+            (state-set (str-concat job ".step") (str (- (get-attr (get-attr r "scenario") "push_step") 15)))
+            (state-set (str-concat job ".playing") "1")
+            (ph-go2-show job view))
+          nil))
+      nil)
+    (if (= (state-get (str-concat job ".playing")) "1")
+      (begin
+        (set k (+ (int (state-get (str-concat job ".step"))) 1))
+        (set dk (int (state-get (str-concat view ".scenario.decision_step"))))
+        (set last (if (= (state-get (str-concat job ".executed")) "1")
+                      (int (state-get (str-concat view ".scenario.episode_steps")))
+                      (+ dk (int (state-get (str-concat view ".scenario.hold_steps"))))))
+        (if (> k last)
+          (state-set (str-concat job ".playing") "0")
+          (state-set (str-concat job ".step") (str k))))
+      nil)
+    (ph-go2-draw job view prefix))
+
+units:
+  ph_go2_controls:
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: the decision", id: ph_go2_controls }
+    window: "{title}"
+    id: "{id}"
+    size: [440, 470]
+    children:
+      - text: "MuJoCo's Go2 trots, and is pushed sideways. Which recovery command should it take?"
+      - combo: Preset
+        bind: "{job}.preset"
+        options: [lateral]
+        tooltip: "the scenario: the push, its direction and the nominal command (cvc::ph::go2_lab_preset)"
+      - slider_int: Seed
+        bind: "{job}.seed"
+        lo: 1
+        hi: 12
+        def: 1
+        tooltip: "the sensor noise on the measured state, and its draws for the bounds"
+      - checkbox: Fast forecasts (feet-only contacts, fewer draws)
+        bind: "{job}.fast"
+        tooltip: "off: the full model (the feet and 42 body points), several times slower"
+      - type: group
+        layout: { kind: grid, col_widths: [200, 200] }
+        children:
+          - button: "1. Push, estimate, forecast, rank"
+            on: (ph-go2-run "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "a run: MuJoCo's run-up and push, the state estimated, the nine candidates forecast, carded and ranked (and every branch run in MuJoCo, shown after Execute)"
+          - button: "2. Execute the choice in MuJoCo"
+            on: (ph-go2-execute "{job}" "{view}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (= (state-get "{view}.outcome") "")
+                               (= (state-get "{job}.executed") "1"))
+            tooltip: "the choice held for the hold, then the nominal command, in MuJoCo; every other candidate's branch too"
+      - progress: run
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: ""
+        bind: "{job}.status"
+      - separator
+      - text: ""
+        bind: "{view}.scenario.text"
+      - text: ""
+        bind: "{view}.scenario.model"
+      - text: ""
+        bind: "{view}.scenario.limit"
+      - text: ""
+        bind: >-
+          (if (= (state-get "{view}.estimate") "") "" (str-concat "Estimate: " (state-get "{view}.estimate")))
+      - separator
+      - text: ""
+        bind: "{view}.outcome_text"
+      - text: ""
+        bind: >-
+          (if (= (state-get "{view}.outcome") "") ""
+          (str-concat "Chosen: " (if (= (state-get "{view}.chosen") "") "none" (state-get "{view}.chosen"))
+          "; executed: " (state-get "{view}.executed")))
+      - type: group
+        visible_when: (= (state-get "{job}.executed") "1")
+        children:
+          - text: ""
+            bind: >-
+              (str-concat "MuJoCo's least tilt: " (state-get "{view}.true_best") "; regret: " (state-get "{view}.regret"))
+          - text: ""
+            bind: "{view}.certificates"
+          - text: ""
+            bind: "{view}.summary"
+          - text: ""
+            bind: "{view}.replayed"
+          - table: Table 12, this scenario
+            id: "{id}_table12"
+            columns: { bind: "{view}.table12_columns" }
+            rows: 4
+            cells: { bind: "{view}.table12" }
+
+  ph_go2_playback:
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: the timeline", id: ph_go2_playback }
+    window: "{title}"
+    id: "{id}"
+    size: [440, 190]
+    children:
+      - text: ""
+        bind: >-
+          (str-concat (state-get "{view}.pose.time") ": " (state-get "{view}.pose.phase"))
+      - slider_int: Control step
+        bind: "{job}.step"
+        lo: 0
+        hi: 140
+        on: (state-set "{job}.playing" "0")
+        tooltip: "the step shown (0.02 s each); MuJoCo's Go2 waits at the decision until the choice is executed"
+      - type: group
+        layout: { kind: grid, col_widths: [130, 130, 130] }
+        children:
+          - button: Play
+            on: (state-set "{job}.playing" "1")
+          - button: Pause
+            on: (state-set "{job}.playing" "0")
+          - button: From the push
+            on: (begin (state-set "{job}.step" (str (- (int (state-get "{view}.scenario.push_step")) 15)))
+                       (state-set "{job}.playing" "1"))
+      - text: "Solid grey: MuJoCo's Go2. Orange, see-through: C-PHAST's forecast over the hold. Red: the push."
+
+  ph_go2_cards:
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: action cards and the certified ranking", id: ph_go2_cards }
+    window: "{title}"
+    id: "{id}"
+    size: [860, 640]
+    children:
+      - text: "The nine candidates (a row picks the one shown). Score: the largest roll or pitch C-PHAST forecasts over the hold, with its bound."
+      - table: Candidates
+        id: "{id}_list"
+        columns: [command, held, verdict, "score (rad)", "MuJoCo's", "MuJoCo's outcome"]
+        rows: (state-get "{view}.candidates")
+        select: single
+        on_select: (ph-go2-pick "{job}" "{view}" (get-attr event "row"))
+        cells:
+          - text: ""
+            bind: (str-concat (state-get "{view}.candidates.{i}.name")
+                              (if (= (state-get "{view}.candidates.{i}.chosen") "true") " (chosen)" ""))
+          - text: ""
+            bind: "{view}.candidates.{i}.command"
+          - text: ""
+            bind: "{view}.candidates.{i}.feasible"
+          - text: ""
+            bind: "{view}.candidates.{i}.score"
+          - text: ""
+            bind: (if (= (state-get "{job}.executed") "1") (state-get "{view}.candidates.{i}.true_score") "(execute)")
+          - text: ""
+            bind: (if (= (state-get "{job}.executed") "1") (state-get "{view}.candidates.{i}.truth") "")
+      - separator
+      - text: ""
+        bind: >-
+          (str-concat "The card of " (state-get "{view}.sel.name") ": " (state-get "{view}.sel.command"))
+      - text: ""
+        bind: >-
+          (str-concat (state-get "{view}.sel.feasible_text") "; forecast failure: " (state-get "{view}.sel.forecast_failure"))
+      - table: Card
+        id: "{id}_card"
+        columns: { bind: "{view}.card_columns" }
+        rows: 7
+        cells: { bind: "{view}.sel.rows" }
+      - type: group
+        visible_when: (= (state-get "{job}.executed") "1")
+        children:
+          - text: ""
+            bind: (str-concat "against MuJoCo, " (state-get "{view}.sel.errors"))
+          - text: ""
+            bind: "{view}.sel.covered"
+      - separator
+      - text: "The ranking pair by pair (row against column): better or worse is certified, ? overlaps."
+      - table: Order
+        id: "{id}_order"
+        columns: { bind: "{view}.order_columns" }
+        rows: (state-get "{view}.order")
+        cells: { bind: "{view}.order" }
+
+  ph_go2_charts:
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: predicted against MuJoCo", id: ph_go2_charts }
+    window: "{title}"
+    id: "{id}"
+    size: [760, 760]
+    children:
+      - combo: Leg
+        bind: "{job}.leg"
+        options: [front left, front right, rear left, rear right]
+        values: [FL, FR, RL, RR]
+        on: (ph-go2-show "{job}" "{view}")
+      - text: ""
+        bind: >-
+          (if (= (state-get "{job}.executed") "1")
+          "Solid: MuJoCo (before and after the decision); dashed: C-PHAST's forecast over the hold."
+          "Dashed: C-PHAST's forecast over the hold. Execute to draw MuJoCo's over it.")
+      - type: group
+        visible_when: (has? "chart")
+        children:
+          - chart: Joint angles (rad)
+            bind: "{view}.focus.joints"
+            legend: right
+            x_label: time from the decision (s)
+            height: 150
+          - chart: Base height (m) and tilt (rad)
+            bind: "{view}.focus.base"
+            legend: right
+            x_label: time from the decision (s)
+            height: 130
+          - chart: "Energy books per control step (J): MuJoCo's own energy (mjENBL_ENERGY) and work against C-PHAST's"
+            bind: "{view}.focus.books"
+            legend: right
+            x_label: time from the decision (s)
+            height: 150
+          - chart: The books' residual per step (J)
+            bind: "{view}.focus.residual"
+            legend: right
+            x_label: time from the decision (s)
+            height: 90
+          - chart: Over the hold (J)
+            bind: "{view}.focus.energy"
+            legend: right
+            x_label: time from the decision (s)
+            height: 110
+      - text: ""
+        bind: "{view}.sel.books_forecast"
+      - text: ""
+        visible_when: (= (state-get "{job}.executed") "1")
+        bind: "{view}.sel.books_truth"

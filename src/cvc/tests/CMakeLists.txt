@@ -359,6 +359,7 @@ add_executable(ph_query_test ph_query_test.cpp)
 add_executable(ph_query_io_test ph_query_io_test.cpp)
 add_executable(ph_bounds_test ph_bounds_test.cpp)
 add_executable(ph_lab_test ph_lab_test.cpp)
+add_executable(ph_lab_intrinsics_test ph_lab_intrinsics_test.cpp)
 add_executable(ph_train_test ph_train_test.cpp)
 # TheTapesDerivativesMatchFiniteDifferences holds the tape's value, rounded once per operation, to
 # the same expression over double here (EXPECT_DOUBLE_EQ, 4 ulps). Under clang's default contraction
@@ -788,6 +789,7 @@ set(TEST_TARGETS
   ph_query_io_test
   ph_bounds_test
   ph_lab_test
+  ph_lab_intrinsics_test
   ph_train_test
   ph_mech_test
   ph_floating_test
@@ -3366,6 +3368,15 @@ target_link_libraries(ph_lab_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(ph_lab_intrinsics_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+# ph_lab_intrinsics_test loads the ph components and the C-PHAST lab document from the source tree.
+target_compile_definitions(ph_lab_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 target_link_libraries(ph_train_test
   PRIVATE
@@ -3960,6 +3971,7 @@ target_compile_features(ph_query_test PRIVATE cxx_std_17)
 target_compile_features(ph_query_io_test PRIVATE cxx_std_17)
 target_compile_features(ph_bounds_test PRIVATE cxx_std_17)
 target_compile_features(ph_lab_test PRIVATE cxx_std_17)
+target_compile_features(ph_lab_intrinsics_test PRIVATE cxx_std_20)
 target_compile_features(ph_train_test PRIVATE cxx_std_17)
 target_compile_features(ph_mech_test PRIVATE cxx_std_17)
 target_compile_features(ph_floating_test PRIVATE cxx_std_17)
@@ -4761,6 +4773,8 @@ cvc_discover_tests(ph_query_io_test PROPERTIES TIMEOUT 600)
 cvc_discover_tests(ph_bounds_test PROPERTIES TIMEOUT 600)
 # The microgrid lab runs every candidate in the truth (RK4 at dt / 16) over several seeds.
 cvc_discover_tests(ph_lab_test PROPERTIES TIMEOUT 1200)
+# A few lab runs through the DSL (about a second each in Release).
+cvc_discover_tests(ph_lab_intrinsics_test PROPERTIES TIMEOUT 1200)
 # A short training run through the tape (a few seconds in Release).
 cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
 cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)

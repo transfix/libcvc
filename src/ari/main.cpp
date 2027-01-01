@@ -110,6 +110,7 @@
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <cvc/net/browser.h>
+#include <cvc/ph/lab_intrinsics.h> // setup_intrinsics: ph.lab-*
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -372,6 +373,10 @@ void setup_media(cvc::app &app, const cvc::ariadne::HostOptions &o) {
   }
 }
 
+// The DSL functions this host gives every document beyond the core's: the C-PHAST lab's runs
+// (ph.lab-*, cvc/ph/lab_intrinsics.h), which need no GL. Each app the host makes gets its own.
+void setup_intrinsics(cvc::app &app) { cvc::ph::install_ph_lab_intrinsics(app); }
+
 int print_info(const cvc::ariadne::HostOptions &o) {
   namespace ari = cvc::ariadne;
   if (!o.doc.empty()) {
@@ -382,6 +387,7 @@ int print_info(const cvc::ariadne::HostOptions &o) {
   const bool tvision = o.backend == "tvision";
   cvc::app app;
   setup_media(app, o);
+  setup_intrinsics(app);
   ari::FtxuiBackend::Options look;
   look.image_color = image_mode(o.graphics);
   std::unique_ptr<ari::FtxuiBackend> backend = tvision ? std::make_unique<ari::TvisionBackend>(look)
@@ -434,6 +440,7 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
+  setup_intrinsics(app);
   test.limit_actions(app);
   ari::FtxuiBackend backend{ari::FtxuiBackend::Options{}};
   for (const auto &[name, file] : o.images) {
@@ -965,6 +972,7 @@ int main(int argc, char **argv) {
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
+  setup_intrinsics(app);
   // Declared before the AppRuntime, so it outlives it. A TvisionBackend is an FtxuiBackend in
   // hosted mode; its run() is its own (see below).
   ari::FtxuiBackend::Options look;

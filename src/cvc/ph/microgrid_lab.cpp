@@ -104,6 +104,17 @@ lab_channel_error channel_error(const microgrid &m, const std::string &name,
   return e;
 }
 
+// Every readout channel at each state of a path.
+std::vector<vecd> readouts(const composite &c, const std::vector<vecd> &xs) {
+  std::vector<vecd> out;
+  vecd e(c.state_dim());
+  for (const vecd &x : xs) {
+    c.readout(x.data(), e.data());
+    out.push_back(e);
+  }
+  return out;
+}
+
 std::string num(double v, const char *fmt = "%.6g") {
   char b[48];
   std::snprintf(b, sizeof b, fmt, v);
@@ -112,18 +123,68 @@ std::string num(double v, const char *fmt = "%.6g") {
 
 std::string json_num(double v) { return std::isfinite(v) ? num(v, "%.9g") : "null"; }
 
+const char *measure_names[] = {"voltages", "dgu_currents", "all_currents"};
+
+void json_rows(std::ostringstream &o, const std::vector<vecd> &rows) {
+  o << "[";
+  for (size_t k = 0; k < rows.size(); ++k) {
+    o << (k ? ",[" : "[");
+    for (size_t j = 0; j < rows[k].size(); ++j)
+      o << (j ? "," : "") << json_num(rows[k][j]);
+    o << "]";
+  }
+  o << "]";
+}
+
 } // namespace
+
+const char *to_string(lab_measure m) { return measure_names[static_cast<int>(m)]; }
+
+lab_measure lab_measure_from_string(const std::string &s) {
+  for (int i = 0; i < 3; ++i)
+    if (s == measure_names[i])
+      return static_cast<lab_measure>(i);
+  throw std::invalid_argument("cvc::ph: unknown measurement '" + s +
+                              "' (voltages, dgu_currents, all_currents)");
+}
+
+std::vector<std::string> microgrid_lab_presets() { return {"honest", "certifying"}; }
+
+microgrid_lab_scenario microgrid_lab_preset(const std::string &name, std::uint64_t seed) {
+  microgrid_lab_scenario s;
+  s.seed = seed;
+  if (name == "honest")
+    return s;
+  if (name == "certifying") {
+    s.measure = lab_measure::all_currents;
+    return s;
+  }
+  throw std::invalid_argument("cvc::ph: unknown microgrid lab preset '" + name +
+                              "' (honest, certifying)");
+}
+
+std::vector<std::string> microgrid_channel_names(int buses, int lines) {
+  std::vector<std::string> n;
+  for (int k = 0; k < buses; ++k) {
+    n.push_back("v" + std::to_string(k));
+    n.push_back("i" + std::to_string(k));
+  }
+  for (int j = 0; j < lines; ++j)
+    n.push_back("line" + std::to_string(j));
+  return n;
+}
 
 microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   if (sc.history_steps < 1 || sc.sample_every < 1 || sc.horizon < 1 || sc.truth_refine < 1 ||
       sc.bound_refine < 1 || !(sc.dt > 0) || !std::isfinite(sc.dt) || sc.buses.empty() ||
       sc.posterior_draws < 0 || !(sc.posterior_sigmas >= 0) ||
       !std::isfinite(sc.posterior_sigmas) || !(sc.noise >= 0) || !std::isfinite(sc.noise) ||
-      !std::isfinite(sc.peak_limit))
+      !(sc.current_noise >= 0) || !std::isfinite(sc.current_noise) || !(sc.noise_floor > 0) ||
+      !std::isfinite(sc.noise_floor) || !std::isfinite(sc.peak_limit))
     throw std::invalid_argument(
         "cvc::ph: a microgrid lab needs positive steps, dt and refinements, "
-        "a finite non-negative noise, posterior draws and sigmas, a finite "
-        "peak limit and at least one candidate bus");
+        "finite non-negative noises, a positive noise floor, posterior draws and sigmas, a "
+        "finite peak limit and at least one candidate bus");
   microgrid_lab_result r;
   r.scenario = sc;
   const law_ptr dgu = reference_dgu();
@@ -131,23 +192,42 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   const microgrid lone = make_microgrid(dgu, 1, {});
   rng g(sc.seed);
 
-  // The truth's start, its inputs, and its measured history (voltages only, noisy).
+  r.buses = 4;
+  r.lines = kChain;
+
+  // The truth's start, its inputs, and its measured history (the bus voltages, and the currents
+  // the scenario measures, noisy). The currents' noise has a stream of its own (gi), so the
+  // voltages' noise and everything drawn after it are the same for a seed whatever is measured.
   const vecd x_true = storage_from_efforts(now.system, sample_physical(g, 4, 3)).x;
   const vecd u_now = sample_inputs(g, 4);
   history h;
   h.inputs.assign(sc.history_steps, u_now);
   h.channels = voltage_channels(now);
+  const size_t voltages = h.channels.size();
+  if (sc.measure != lab_measure::voltages)
+    for (int c : dgu_current_channels(now))
+      h.channels.push_back(c);
+  if (sc.measure == lab_measure::all_currents)
+    for (int c : line_current_channels(now))
+      h.channels.push_back(c);
+  rng gi(sc.seed * 104729 + 7);
   const rollout_result past = truth_rollout(now.system, sc, x_true, u_now, sc.history_steps);
   vecd e(now.system.state_dim());
   for (int k = 0; k <= sc.history_steps; k += sc.sample_every) {
     now.system.readout(past.x[k].data(), e.data());
     vecd row;
-    for (int c : h.channels)
-      row.push_back(e[c] + sc.noise * g.normal());
+    for (size_t j = 0; j < h.channels.size(); ++j)
+      row.push_back(e[h.channels[j]] +
+                    (j < voltages ? sc.noise * g.normal() : sc.current_noise * gi.normal()));
     h.sample_steps.push_back(k);
     h.samples.push_back(row);
   }
   const vecd &x_now_true = past.x.back();
+  r.history_channels = h.channels;
+  for (int k : h.sample_steps)
+    r.history_t.push_back((k - sc.history_steps) * sc.dt);
+  r.history_samples = h.samples;
+  r.past_truth = readouts(now.system, past.x);
 
   // 1. The estimate.
   transition_opts model;
@@ -156,8 +236,17 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   microgrid_prior(now, fo.prior_mean, fo.prior_scale);
   fo.step = model;
   fo.noise = sc.noise;
+  fo.noise_floor = sc.noise_floor;
+  if (h.channels.size() > voltages) {
+    fo.channel_noise.assign(h.channels.size(), sc.current_noise);
+    std::fill(fo.channel_noise.begin(), fo.channel_noise.begin() + voltages, sc.noise);
+  }
   r.fit = fit_history(now.system, h, fo);
   r.fit_admitted = r.fit.admitted(now.system.state_dim());
+  if (!r.fit.x_start.empty()) {
+    const rollout_result fitted = rollout(now.system, model, r.fit.x_start, u_now, sc.history_steps);
+    r.past_fit = readouts(now.system, fitted.x);
+  }
   {
     vecd a(now.system.state_dim()), b(a.size());
     now.system.readout(r.fit.x_now.data(), a.data());
@@ -203,6 +292,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
                                                   {"line" + std::to_string(kChain.size()), {0.0}}};
     lab_candidate c;
     c.name = "bus" + std::to_string(bus);
+    c.bus = bus;
 
     // 2. The prediction, from the estimate, with its sampled bounds.
     const vecd x0 = assign_state(now.system, r.fit.x_now, m.system, supplied);
@@ -213,12 +303,23 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
       starts.push_back(assign_state(now.system, d, m.system, supplied));
     c.bounds =
         sampled_bounds(m.system, model, x0, u, sc.horizon, spec, starts, {}, sc.bound_refine);
+    c.predicted_path = readouts(m.system, pred.x);
+    c.path_lo = c.path_hi = c.predicted_path;
+    for (const vecd &x : starts) {
+      const std::vector<vecd> y = readouts(m.system, rollout(m.system, model, x, u, sc.horizon).x);
+      for (size_t k = 0; k < y.size() && k < c.path_lo.size(); ++k)
+        for (size_t j = 0; j < y[k].size(); ++j) {
+          c.path_lo[k][j] = std::min(c.path_lo[k][j], y[k][j]);
+          c.path_hi[k][j] = std::max(c.path_hi[k][j], y[k][j]);
+        }
+    }
 
     // 3. The truth, from the true state (every candidate, for evaluation; the chosen one is the
     // one executed).
     const vecd x0_true = assign_state(now.system, x_now_true, m.system, supplied);
     const rollout_result act = truth_rollout(m.system, sc, x0_true, u, sc.horizon);
     c.actual = make_card(c.name, consequences(m.system, act, u), spec);
+    c.actual_path = readouts(m.system, act.x);
 
     // 4. Predicted against actual.
     c.errors = {channel_error(m, "voltage", voltage_channels(m), pred.x, act.x),
@@ -244,6 +345,22 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
 
   r.predicted = rank_candidates(cards, bounds, r.limits, r.objective);
   r.actual = rank_candidates(true_cards, zero, r.limits, r.objective);
+  // As run_query: no verdict rests on an estimate the fit does not admit, nor on sampled bounds
+  // that hold no posterior draw; the cards and scores stay, the verdicts go.
+  if (!r.fit_admitted)
+    r.abstained = "the state estimate is not admitted";
+  else if (draws.empty())
+    r.abstained = "no posterior draws, so the bounds leave out the state estimate's error";
+  if (!r.abstained.empty()) {
+    r.predicted.outcome = verdict::abstain;
+    r.predicted.best = -1;
+    r.predicted.suboptimality = 0;
+    for (feasibility &f : r.predicted.feasible)
+      f = feasibility::unresolved;
+    for (std::vector<int> &row : r.predicted.order)
+      for (int &v : row)
+        v = 0;
+  }
   r.chosen = r.predicted.best;
   // Regret only means something when the choice keeps every limit in the truth and the truth has
   // an admitted best; a choice the truth rejects is reported as such, never as a (possibly
@@ -278,8 +395,11 @@ std::string lab_report(const microgrid_lab_result &r) {
   std::ostringstream o;
   const microgrid_lab_scenario &s = r.scenario;
   o << "ph lab microgrid: seed " << s.seed << ", the four-DGU chain, " << s.history_steps * s.dt
-    << " s of bus voltages (noise " << num(1e3 * s.noise) << " mV), horizon " << s.horizon * s.dt
-    << " s\n";
+    << " s of bus voltages (noise " << num(1e3 * s.noise) << " mV)";
+  if (s.measure != lab_measure::voltages)
+    o << " and " << (s.measure == lab_measure::all_currents ? "every current" : "the DGUs' currents")
+      << " (noise " << num(1e3 * s.current_noise) << " mA)";
+  o << ", horizon " << s.horizon * s.dt << " s\n";
   o << "  estimate: " << (r.fit_admitted ? "admitted" : "NOT admitted") << " (rank " << r.fit.rank
     << ", " << r.fit.evals << " evaluations); at the decision max |error| "
     << num(1e3 * r.estimate_voltage_error, "%.3f") << " mV, "
@@ -299,6 +419,8 @@ std::string lab_report(const microgrid_lab_result &r) {
     o << "; " << r.candidates[a].name << " " << to_string(r.predicted.feasible[a]) << " J "
       << num(r.predicted.score[a], "%.5f") << " +- " << num(r.predicted.score_bound[a], "%.2e");
   o << "\n";
+  if (!r.abstained.empty())
+    o << "  abstained: " << r.abstained << "\n";
   o << "  chosen: " << (r.chosen >= 0 ? r.candidates[r.chosen].name : std::string("none (abstain)"))
     << "; the truth's best: "
     << (r.actual.best >= 0 ? r.candidates[r.actual.best].name : std::string("none"));
@@ -326,10 +448,12 @@ std::string lab_report(const microgrid_lab_result &r) {
   return o.str();
 }
 
-std::string lab_json(const microgrid_lab_result &r) {
+std::string lab_json(const microgrid_lab_result &r, bool paths) {
   std::ostringstream o;
   const microgrid_lab_scenario &s = r.scenario;
-  o << "{\"seed\":" << s.seed << ",\"noise\":" << json_num(s.noise)
+  o << "{\"seed\":" << s.seed << ",\"noise\":" << json_num(s.noise) << ",\"measure\":\""
+    << to_string(s.measure) << "\",\"current_noise\":" << json_num(s.current_noise)
+    << ",\"noise_floor\":" << json_num(s.noise_floor) << ",\"peak_limit\":" << json_num(s.peak_limit)
     << ",\"history_s\":" << json_num(s.history_steps * s.dt)
     << ",\"horizon_s\":" << json_num(s.horizon * s.dt)
     << ",\"fit\":{\"admitted\":" << (r.fit_admitted ? "true" : "false")
@@ -356,7 +480,22 @@ std::string lab_json(const microgrid_lab_result &r) {
     o << "},\"books\":{\"loss_step_error\":" << json_num(c.loss_step_error)
       << ",\"work_step_error\":" << json_num(c.work_step_error)
       << ",\"model_residual\":" << json_num(c.model_residual)
-      << ",\"truth_residual\":" << json_num(c.truth_residual) << "}}";
+      << ",\"truth_residual\":" << json_num(c.truth_residual) << "},\"bus\":" << c.bus
+      << ",\"order\":[";
+    for (size_t b = 0; b < r.predicted.order[a].size(); ++b)
+      o << (b ? "," : "") << r.predicted.order[a][b];
+    o << "],\"true_feasible\":\"" << to_string(r.actual.feasible[a]) << "\"";
+    if (paths) {
+      o << ",\"predicted_path\":";
+      json_rows(o, c.predicted_path);
+      o << ",\"path_lo\":";
+      json_rows(o, c.path_lo);
+      o << ",\"path_hi\":";
+      json_rows(o, c.path_hi);
+      o << ",\"actual_path\":";
+      json_rows(o, c.actual_path);
+    }
+    o << "}";
   }
   o << "],\"outcome\":\"" << to_string(r.predicted.outcome) << "\",\"chosen\":"
     << (r.chosen >= 0 ? "\"" + r.candidates[r.chosen].name + "\"" : std::string("null"))
@@ -366,7 +505,32 @@ std::string lab_json(const microgrid_lab_result &r) {
     << ",\"chosen_breaks_limit\":" << (r.chosen_breaks_limit ? "true" : "false")
     << ",\"certified_orders\":" << r.certified_orders << ",\"wrong_orders\":" << r.wrong_orders
     << ",\"certified_feasibility\":" << r.certified_feasibility
-    << ",\"wrong_feasibility\":" << r.wrong_feasibility << "}";
+    << ",\"wrong_feasibility\":" << r.wrong_feasibility << ",\"abstained\":"
+    << (r.abstained.empty() ? std::string("null") : "\"" + r.abstained + "\"")
+    << ",\"suboptimality\":" << json_num(r.predicted.suboptimality);
+  if (paths) {
+    o << ",\"dt\":" << json_num(s.dt) << ",\"buses\":" << r.buses << ",\"lines\":[";
+    for (size_t j = 0; j < r.lines.size(); ++j)
+      o << (j ? "," : "") << "{\"from\":" << r.lines[j].from << ",\"to\":" << r.lines[j].to
+        << ",\"r\":" << json_num(r.lines[j].R) << ",\"l\":" << json_num(r.lines[j].L) << "}";
+    o << "],\"added_line\":{\"r\":" << json_num(s.added_line_r)
+      << ",\"l\":" << json_num(s.added_line_l) << "},\"history\":{\"channels\":[";
+    const std::vector<std::string> names =
+        microgrid_channel_names(r.buses, static_cast<int>(r.lines.size()));
+    for (size_t j = 0; j < r.history_channels.size(); ++j)
+      o << (j ? "," : "") << "\"" << names[r.history_channels[j]] << "\"";
+    o << "],\"t\":[";
+    for (size_t k = 0; k < r.history_t.size(); ++k)
+      o << (k ? "," : "") << json_num(r.history_t[k]);
+    o << "],\"samples\":";
+    json_rows(o, r.history_samples);
+    o << ",\"truth\":";
+    json_rows(o, r.past_truth);
+    o << ",\"fit\":";
+    json_rows(o, r.past_fit);
+    o << "}";
+  }
+  o << "}";
   return o.str();
 }
 

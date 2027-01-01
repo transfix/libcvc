@@ -4933,7 +4933,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "  lab microgrid       the C-PHAST lab loop on the four-DGU chain: estimate its state from\n"
       "                      noisy bus voltages, card and rank adding a DGU at bus 0 or bus 2,\n"
       "                      execute the choice in the truth (RK4 at dt / 16) and compare the\n"
-      "                      predicted future with the actual one (--seed, --noise, --json)\n\n"
+      "                      predicted future with the actual one (--seed, --preset honest|\n"
+      "                      certifying, --noise, --measure, --current-noise, --json, --paths)\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
@@ -4971,8 +4972,15 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("csv", po::value<std::string>(&csv), "simulate: write t, the state, H and the books per step")
     ("samples", po::value<int>(&samples)->default_value(100), "check: random states")
     ("seed", po::value<unsigned>(&seed)->default_value(1), "check: their seed; lab: the scenario's")
-    ("noise", po::value<double>()->default_value(0.005), "lab: the measured voltages' noise (V)")
+    ("preset", po::value<std::string>(), "lab microgrid: a named scenario, honest (the default) or certifying; the flags below override it")
+    ("noise", po::value<double>(), "lab: the measured voltages' noise (V; default 0.005)")
+    ("measure", po::value<std::string>(), "lab microgrid: voltages (the default), dgu_currents or all_currents")
+    ("current-noise", po::value<double>(), "lab microgrid: the measured currents' noise (A; default 0.005)")
+    ("noise-floor", po::value<double>(), "lab microgrid: the fit's weight floor (default 0.002)")
+    ("peak-limit", po::value<double>(), "lab microgrid: the limit on the peak line current (A; default 0.5)")
+    ("sigmas", po::value<double>(), "lab microgrid: the posterior draws' spread (default 2)")
     ("json", po::bool_switch(), "lab: print one JSON object instead of the report")
+    ("paths", po::bool_switch(), "lab microgrid --json: the network, the history and every future too")
     ("scale", po::value<double>(&scale)->default_value(1.0), "check: their standard deviation")
     ("updates", po::value<int>(&updates)->default_value(2000), "train-dgu: combined-loss updates (the paper: 100000, or 75000 after the constraint-first ones)")
     ("constraint-first", po::value<int>(&constraint_first)->default_value(0), "train-dgu: constraint-only updates before them (the paper's staged schedule: 25000)")
@@ -5128,12 +5136,23 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   if (op == "lab") {
     if (file != "microgrid")
       throw std::invalid_argument("lab: '" + file + "' (the lab scene is microgrid)");
-    cvc::ph::microgrid_lab_scenario sc;
-    sc.seed = seed;
-    sc.noise = vm["noise"].as<double>();
+    cvc::ph::microgrid_lab_scenario sc = cvc::ph::microgrid_lab_preset(
+        vm.count("preset") ? vm["preset"].as<std::string>() : "honest", seed);
+    if (vm.count("noise"))
+      sc.noise = vm["noise"].as<double>();
+    if (vm.count("measure"))
+      sc.measure = cvc::ph::lab_measure_from_string(vm["measure"].as<std::string>());
+    if (vm.count("current-noise"))
+      sc.current_noise = vm["current-noise"].as<double>();
+    if (vm.count("noise-floor"))
+      sc.noise_floor = vm["noise-floor"].as<double>();
+    if (vm.count("peak-limit"))
+      sc.peak_limit = vm["peak-limit"].as<double>();
+    if (vm.count("sigmas"))
+      sc.posterior_sigmas = vm["sigmas"].as<double>();
     const cvc::ph::microgrid_lab_result r = cvc::ph::run_microgrid_lab(sc);
     if (vm["json"].as<bool>())
-      std::cout << cvc::ph::lab_json(r) << "\n";
+      std::cout << cvc::ph::lab_json(r, vm["paths"].as<bool>()) << "\n";
     else
       std::cout << cvc::ph::lab_report(r);
     return r.wrong_orders == 0 && r.wrong_feasibility == 0 ? 0 : 1;

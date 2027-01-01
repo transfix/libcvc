@@ -291,8 +291,8 @@ query_spec parse_query(const std::string &json, const std::string &base_dir) {
   {
     const pt::ptree &f = child(root, "fit", "query");
     object_keys(f,
-                {"space", "prior_mean", "prior_scale", "noise", "noise_floor", "max_evals",
-                 "max_optimality"},
+                {"space", "prior_mean", "prior_scale", "noise", "channel_noise", "noise_floor",
+                 "max_evals", "max_optimality"},
                 "fit");
     if (auto v = f.get_child_optional("space")) {
       const std::string s = text(*v, "fit.space");
@@ -309,6 +309,10 @@ query_spec parse_query(const std::string &json, const std::string &base_dir) {
     check_length(q.fit.prior_scale, nx, "fit.prior_scale");
     if (auto v = f.get_child_optional("noise"))
       q.fit.noise = number(*v, "fit.noise");
+    if (auto v = f.get_child_optional("channel_noise")) {
+      q.fit.channel_noise = numbers(*v, "fit.channel_noise");
+      check_length(q.fit.channel_noise, q.h.channels.size(), "fit.channel_noise");
+    }
     if (auto v = f.get_child_optional("noise_floor"))
       q.fit.noise_floor = number(*v, "fit.noise_floor");
     if (auto v = f.get_child_optional("max_evals"))
@@ -520,7 +524,12 @@ std::string query_json(const query_spec &q) {
   write_numbers(o, q.fit.prior_mean);
   o << ", \"prior_scale\": ";
   write_numbers(o, q.fit.prior_scale);
-  o << ", \"noise\": " << q.fit.noise << ", \"noise_floor\": " << q.fit.noise_floor
+  o << ", \"noise\": " << q.fit.noise;
+  if (!q.fit.channel_noise.empty()) {
+    o << ", \"channel_noise\": ";
+    write_numbers(o, q.fit.channel_noise);
+  }
+  o << ", \"noise_floor\": " << q.fit.noise_floor
     << ", \"max_evals\": " << q.fit.max_evals << ", \"max_optimality\": " << q.max_optimality
     << "},\n \"candidates\": [";
   for (size_t i = 0; i < q.candidates.size(); ++i) {
