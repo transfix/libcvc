@@ -484,8 +484,8 @@ public:
     return 0;
   }
   /// IO-2: forget one key entirely, its state and its queue (an edge's per-run keys, pycvc's).
-  /// False, and nothing changes, while a process is parked as a sender on it or waits on it, or
-  /// when its home is another group's.
+  /// False, and nothing changes, while a process, or a host, is parked as a sender on it or waits
+  /// on it, or when its home is another group's.
   virtual bool release_channel(const std::string &key) {
     (void)key;
     return false;
@@ -497,6 +497,54 @@ public:
   virtual int deliver_past_capacity(const std::string &key, const value_t &msg) {
     return deliver_to_receivers(key, msg);
   }
+  // --- A host's ends of a channel (IO-9b; ARIADNE_STDIO.md 5.10) ---
+  // A host that holds one end of a key homed here, as a running OS program's stdin, stdout and
+  // stderr do. On the scheduler's thread, like every call here but post_call. A host whose own
+  // thread has something to send posts a call, which sends it.
+
+  /// Send `msg` on `key` for a host, with a program's msg-send's rules: on a full `wait` channel it
+  /// is parked, behind the senders parked before it, and `done` is told once, when a receive made
+  /// room and the channel took it, or when the channel closed or was released. `done` is told of a
+  /// parked send only; every other answer is the result's. A host that keeps the order of what it
+  /// sends sends one at a time: the next once this one is over.
+  virtual host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) {
+    (void)key;
+    (void)msg;
+    (void)done;
+    return {};
+  }
+  /// Forget a parked send: its message is dropped and its `done` is never told. False when it is
+  /// over already.
+  virtual bool cancel_host_send(const std::string &key, std::uint64_t ticket) {
+    (void)key;
+    (void)ticket;
+    return false;
+  }
+  /// Receive one message from `key` for a host, as msg-recv does: what is queued, or the end of a
+  /// closed and drained channel, at once; else `take` is given the next message sent there, or the
+  /// end, once. While it waits a send finds a receiver, so a capacity doesn't hold it back. A
+  /// message goes to every receiver waiting, the processes' included.
+  virtual host_receive_result host_receive(const std::string &key, host_take_fn take) {
+    (void)key;
+    (void)take;
+    return {};
+  }
+  /// Stop waiting: `take` is never called. False when it was called already.
+  virtual bool cancel_host_receive(const std::string &key, std::uint64_t ticket) {
+    (void)key;
+    (void)ticket;
+    return false;
+  }
+  /// Any thread: run `fn` on this scheduler's thread, given this scheduler, at its next drain, in
+  /// the order posted (post_control's query). An idle run, and a driver waiting for work, wakes for
+  /// it. It must not throw. False when it will not run. The caller keeps the scheduler alive for
+  /// the call; `fn` is destroyed unrun with a scheduler that goes first. Of a group's scheduler,
+  /// and never of a forwarder (resolved()), whose group may change as another thread posts.
+  virtual bool post_call(std::function<void(scheduler_base &)> fn) {
+    (void)fn;
+    return false;
+  }
+
   /// How `key` ended, or null while it is open. Good until the scheduler next changes.
   virtual const channel_end *channel_closed(const std::string &key) const {
     (void)key;

@@ -38,12 +38,21 @@
  * (send_admit_fn), so a bus subscriber never sees a message a close, a kill or the time limit
  * drops.
  *
- * Only a program's msg-send is refused or parked. A host's post (post_message) and a send from
- * another group (Stage 2's routed send) can be answered by no one, so on a full channel they are
- * dropped and counted whatever the policy, and on a closed one dropped. A key homed in another
+ * Only a program's msg-send, and a host's host_send, is refused or parked. A host's post
+ * (post_message) and a send from another group (Stage 2's routed send) can be answered by no one,
+ * so on a full channel they are dropped and counted whatever the policy, and on a closed one
+ * dropped. A key homed in another
  * group keeps its state at its home: there msg-close is refused, and msg-stats gives only the count
  * its home published. A document's policies are declared at its home when it loads, and a key's
  * state lasts until its document's load or unload releases it (scheduler_base::release_channels).
+ *
+ * **A host's ends** (IO-9b, 5.10). A host may hold either end of a key homed on its scheduler, as a
+ * running OS program's stdin, stdout and stderr do: scheduler_base::host_send waits its turn on a
+ * full `wait` channel in the same FIFO as the programs' sends, and scheduler_base::host_receive
+ * takes the next message, or hears the channel's end, as a waiting msg-recv does. A host's end is
+ * no process: it has a ticket of its own, never a pid, and it waits until it is answered or
+ * cancelled, whatever ends the processes around it.
+ *
  * Its own state there is not carried by a snapshot yet (the codec part of IO-1), so a family whose
  * keys have state, or with a member parked as a sender or waiting on such a key, is refused by
  * can_snapshot and snapshot(pid) and by the coordinator's migrate.
@@ -70,6 +79,21 @@ namespace cvc::state_exec {
 /// in the envelope's and the reply's `status` and `path` (the state bus's answer). It runs in the
 /// scheduler that admits it, at the key's home, and never throws. Empty: nothing to do.
 using send_admit_fn = std::function<void(value_t &msg, value_t &reply)>;
+
+struct channel_end; // below
+
+/// Told once that a host's parked send is over (scheduler_base::host_send). `taken`: the channel
+/// took the message, or dropped or refused it by its own policy: the host may send the next.
+/// Else the channel closed, or its state was released, and the message was dropped. It runs on
+/// the scheduler's thread, in the middle of a delivery: it must not call the scheduler, block or
+/// throw, and does nothing but note the answer, or post (scheduler_base::post_call). A scheduler
+/// that is destroyed first calls it never.
+using host_sent_fn = std::function<void(bool taken)>;
+/// Given once what a host's waiting receive came to (scheduler_base::host_receive): the message,
+/// or how the channel ended, the other null. Both are good for the call only, and the message may
+/// be shared with the processes that received it too: read it, and copy what is kept. Its other
+/// rules are host_sent_fn's.
+using host_take_fn = std::function<void(const value_t *msg, const channel_end *end)>;
 
 /// What a channel with a policy does with a send it has no room for.
 enum class channel_full : std::uint8_t { drop, refuse, wait };
@@ -113,6 +137,33 @@ struct channel_end {
   std::string reason;
 };
 
+/// What a host's send came to (scheduler_base::host_send).
+struct host_send_result {
+  enum class kind : std::uint8_t {
+    taken,  ///< the channel took it, or dropped it by its own rule (and counted it)
+    full,   ///< `refuse` and no room: refused, and counted; the message is gone
+    closed, ///< the channel is closed; the message is gone
+    parked, ///< `wait` and no room, or senders before it: it waits, and its host_sent_fn is told
+    remote  ///< nothing was sent: the key's home is another group, or the scheduler has none
+  };
+  kind what = kind::remote;
+  std::uint64_t ticket = 0; ///< a parked send's, for cancel_host_send; never 0 then
+};
+
+/// What a host's receive came to (scheduler_base::host_receive).
+struct host_receive_result {
+  enum class kind : std::uint8_t {
+    message, ///< `msg` was queued, and is taken
+    closed,  ///< the channel is closed and drained: `end`
+    waiting, ///< nothing yet: its host_take_fn is given the next message, or the end
+    remote   ///< nothing was asked: the key's home is another group, or the scheduler has none
+  };
+  kind what = kind::remote;
+  value_t msg;
+  channel_end end;
+  std::uint64_t ticket = 0; ///< a waiting receive's, for cancel_host_receive; never 0 then
+};
+
 /// The exception a receive on a channel closed with a code other than done raises once it has
 /// drained: RuntimeError "<verb>: <code>: <reason>" (or "<verb>: <code>" with no reason), with the
 /// fields `code` and `reason`, the shape room-stream's raise has.
@@ -133,7 +184,8 @@ enum class send_gate : std::uint8_t {
 
 /// (msg-stats ch): scheduler_base::get_channel_stats.
 struct channel_stats {
-  /// The key has state here (a policy, or a close). Without it only `queued` and `bytes` are
+  /// The key has state here (a policy, a close, or a host waiting to receive). Without it only
+  /// `queued` and `bytes` are
   /// read, and `policy` is the undeclared rule (max_pending_messages, drop).
   bool state = false;
   /// Its home is another group's: only `queued` is known, as that home last published it.
@@ -142,9 +194,9 @@ struct channel_stats {
   channel_flow_policy policy;
   std::size_t queued = 0;  ///< messages waiting
   std::size_t bytes = 0;   ///< their payload bytes (detail::message_bytes)
-  std::size_t senders = 0; ///< senders parked now
-  /// Processes waiting to receive on it now (IO-2: an edge reads stdin once one waits). Any
-  /// key, state or not; another group's subscribers at this home included.
+  std::size_t senders = 0; ///< senders parked now, a host's included
+  /// Processes, and hosts (host_receive), waiting to receive on it now (IO-2: an edge reads stdin
+  /// once one waits). Any key, state or not; another group's subscribers at this home included.
   std::size_t receivers = 0;
   std::uint64_t sent = 0;    ///< sends taken (delivered to a waiter, or queued) since it had state
   std::uint64_t dropped = 0; ///< dropped for want of room, or sent to it closed by a host
@@ -180,14 +232,16 @@ std::string send_wait_key(const std::string &key);
 /// Whether `key` is such a key (ends in "#send"): the scheduler's, which no program may name.
 bool is_send_wait_key(std::string_view key) noexcept;
 
-/// A scheduler's IO-1 state, by channel key: only keys with a policy or an end have an entry.
+/// A scheduler's IO-1 state, by channel key: only keys with a policy or an end, or that a host
+/// waits to receive on (IO-9b), have an entry.
 /// Scheduler-thread only, like its scheduler.
 class channel_table {
 public:
   /// A sender parked on a full `wait` channel: the envelope it sends, the dict its msg-send
-  /// returns once it is taken (its status and path), and the envelope's payload bytes.
+  /// returns once it is taken (its status and path), and the envelope's payload bytes. A host's
+  /// (host_send) has a ticket, and no pid: nothing that looks for its process may drop it.
   struct parked {
-    int pid = -1;
+    int pid = -1; ///< -1: a host's
     value_t msg;
     value_t reply;
     std::size_t bytes = 0;
@@ -195,6 +249,13 @@ public:
     /// When it parked, in this table's order (park): IO-1b admits the oldest first across a
     /// key's FIFO and those of the primaries that copy into the key.
     std::uint64_t seq = 0;
+    std::uint64_t host = 0; ///< a host's ticket (park_host), else 0
+    host_sent_fn done;      ///< a host's: told once that its send is over
+  };
+  /// A host waiting to receive (host_receive): given one message, or the end.
+  struct taker {
+    std::uint64_t ticket = 0;
+    host_take_fn take;
   };
   struct entry {
     std::optional<channel_flow_policy> policy;
@@ -206,6 +267,7 @@ public:
     /// IO-1b: the keys whose policies copy into this one. A pop or a close here admits their
     /// parked senders too, which may have waited for room here (a `wait` copy).
     std::vector<std::string> pacing;
+    std::vector<taker> takers; ///< hosts waiting to receive, each given the next message
   };
 
   bool empty() const noexcept { return map_.empty(); }
@@ -234,6 +296,22 @@ public:
   /// Park `p` on `key`, at the tail. A park of the same pid left from before (a wait that timed
   /// out, or that something else ended) is dropped first.
   void park(const std::string &key, parked p);
+  /// Park a host's send on `key`, at the tail: its ticket. Any number may be parked, on one key or
+  /// on many.
+  std::uint64_t park_host(const std::string &key, value_t msg, std::size_t bytes,
+                          host_sent_fn done);
+  /// Take a host's parked send out of `key`'s FIFO: false when it is not there (it was told, or
+  /// cancelled, already).
+  bool cancel_host(const std::string &key, std::uint64_t ticket);
+  /// Record in `e` that a host waits to receive: its ticket.
+  std::uint64_t wait_host(entry &e, host_take_fn take);
+  /// Take that back: false when `ticket` waits on `key` no more. Its bare entry goes too.
+  bool cancel_taker(const std::string &key, std::uint64_t ticket);
+  /// Give every host waiting on `e` `msg`, or `end` (the other null): how many there were.
+  static std::size_t give(entry &e, const value_t *msg, const channel_end *end);
+  /// Forget `key`'s entry when nothing is left that made it: no policy, end, sender, waiting host
+  /// or primary that copies into it. An undeclared key a host received on is undeclared again.
+  void drop_bare(const std::string &key);
   /// Forget that `pid` is parked (its entry's FIFO is the caller's to pop).
   void forget(int pid) { parked_.erase(pid); }
 
@@ -261,6 +339,7 @@ private:
   std::unordered_map<std::string, entry> map_;
   std::unordered_map<int, std::string> parked_; // pid -> key
   std::uint64_t park_seq_ = 0;
+  std::uint64_t host_ticket_ = 0; // the last ticket given, to a send or a receive
   /// IO-1b: copy key -> the primaries whose declared policies copy into it (note_copier).
   std::unordered_map<std::string, std::vector<std::string>> copiers_;
 };
