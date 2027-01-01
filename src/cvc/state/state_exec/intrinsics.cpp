@@ -2885,6 +2885,13 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
                                      "stderr, got " +
                                      opt.type_name());
   const auto writes = [](stdio_name n) { return n != stdio_name::in; };
+  // The caller's slot `from` as the child's `to`: one of the host's remembers whose name it is.
+  const auto taken = [&](stdio_name from, stdio_name to) {
+    stdio_slot s = (*parent)[from];
+    const stdio_name whose = s.taken_from.value_or(from);
+    s.taken_from = s.host_owned && whose != to ? std::optional(whose) : std::nullopt;
+    return s;
+  };
   stdio_slot slots[3];
   if (parent)
     for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
@@ -2919,7 +2926,7 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
         if (writes(from) != writes(n))
           throw dsl_error("PermissionError", where + " can't be the caller's " + *name +
                                                  " (stdin reads; stdout and stderr write)");
-        slot = parent ? (*parent)[from] : stdio_slot::host();
+        slot = parent ? taken(from, n) : stdio_slot::host();
         continue;
       }
       // A key of the caller's own binding, as (stdio) gives it: taken back as that slot, of the
@@ -2934,7 +2941,7 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
             throw dsl_error("PermissionError", where + " can't be '" + *name + "', the caller's " +
                                                    to_string(m) +
                                                    " (stdin reads; stdout and stderr write)");
-          slot = ps;
+          slot = taken(m, n);
           own = true;
           break;
         }

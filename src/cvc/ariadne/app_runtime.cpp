@@ -268,10 +268,11 @@ bool AppRuntime::idle() const {
 }
 
 bool AppRuntime::live() const {
-  // A document's own block (python:) may have threads that send to its programs.
-  const bool blocks =
-      std::any_of(engines_.begin(), engines_.end(), [](const EngineUse &e) { return e.loaded; });
-  if (rt_.programs_live(blocks) || !idle() || running_world() || frameWork_)
+  // A document's own block (python:) may have threads that send to its programs, as a Python
+  // program in place of the document may.
+  const bool others_send = othersSend_ || std::any_of(engines_.begin(), engines_.end(),
+                                                      [](const EngineUse &e) { return e.loaded; });
+  if (rt_.programs_live(others_send) || !idle() || running_world() || frameWork_ || hostWork_)
     return true;
   for (const EngineUse &e : engines_)
     if (e.lane->runs_each_frame())
@@ -695,6 +696,10 @@ void AppRuntime::add_frame_hook(std::function<void()> hook, bool keeps_running) 
   frameHooks_.push_back(std::move(hook));
   frameWork_ = frameWork_ || keeps_running;
 }
+
+void AppRuntime::keep_running(bool on) { hostWork_ = on; }
+
+void AppRuntime::expect_messages() { othersSend_ = true; }
 
 void AppRuntime::add_mount_hook(MountHook hook) {
   if (hook)

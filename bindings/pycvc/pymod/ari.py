@@ -597,6 +597,7 @@ class Host:
         """Call ``fn(dt)`` every frame, after the document's programs ran and before the draw: where
         a simulation steps and pushes what it computed. Usable as a decorator."""
         self._frame_hooks.append(fn)
+        self._keep_running()
         return fn
 
     def watch(self, key: str, fn: Callable | None = None, *, tree: bool = False):
@@ -607,7 +608,15 @@ class Host:
             return lambda f: self.watch(key, f, tree=tree)
         path = self._path(key)
         self._watches.append([key, path, tree, fn, self._snapshot(path, tree)])
+        self._keep_running()
         return fn
+
+    def _keep_running(self):
+        """Tell a scripting host whose run ends when nothing is left to do (``arix run
+        --headless``) that this program has work every frame: it closes the document itself."""
+        keep = getattr(self._host, "keep_running", None) if self.embedded else None
+        if keep is not None:
+            keep(True)
 
     def _guard_function(self, fn):
         @functools.wraps(fn)

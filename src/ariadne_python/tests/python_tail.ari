@@ -1,0 +1,8 @@
+# Python that leaves a line without its newline, under a run whose reader leaves (ctest
+# arix_python_ends): the run ends with 141 and Python has nothing to say about it.
+meta: { name: python tail, min_libcvc: "4.0.24" }
+python: |
+  print("a tail", end="")
+on_tick: (msg-send "stdout" "a line\n")
+root:
+  - text: python tail

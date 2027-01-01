@@ -46,21 +46,46 @@ LiveWarnings::LiveWarnings(std::string runtime, std::string log_path, Live live)
       error_ = "--log " + logPath_ + ": " + std::strerror(errno);
   }
   summary_ = live != Live::always; // its lines are all there, in order: nothing to count
+#ifdef _WIN32
+  crlf_ = summary_; // as the C library's text mode wrote these lines; a pipe's stay LF
+#endif
   toStderr_ =
       live == Live::always || (live == Live::not_a_terminal && !cvc::state_exec::fd_is_terminal(2));
 }
 
 LiveWarnings::~LiveWarnings() {
-  (void)flush();
+  if (own_)
+    use_edge(nullptr); // with its 2 s
+  else
+    (void)flush();
   if (log_)
     std::fclose(log_);
 }
 
 void LiveWarnings::use_edge(cvc::state_exec::stdio_edge *edge) {
-  if (own_)
-    (void)own_->finish(std::chrono::seconds(2));
+  if (own_ && !own_->finish(std::chrono::seconds(2)))
+    own_->drop_stuck();
   own_.reset();
   edge_ = edge;
+}
+
+void LiveWarnings::own_edge() {
+  if (edge_)
+    return;
+  std::fflush(stderr);
+  own_ = std::make_unique<cvc::state_exec::stdio_edge>();
+  edge_ = own_.get();
+}
+
+void LiveWarnings::say(const std::string &lines) {
+  own_edge();
+  std::string text;
+  for (const char c : lines) {
+    if (c == '\n' && own_ && crlf_)
+      text += '\r';
+    text += c;
+  }
+  (void)edge_->write_escaped(cvc::state_exec::stdio_name::err, text);
 }
 
 bool LiveWarnings::flush(double seconds) {
@@ -91,17 +116,11 @@ void LiveWarnings::write_log(const std::string &kind, std::string_view text) {
 }
 
 void LiveWarnings::write_stderr(const std::string &kind, std::string_view text) {
-  if (!edge_) {
-    std::fflush(stderr);
-    own_ = std::make_unique<cvc::state_exec::stdio_edge>();
-    edge_ = own_.get();
-  }
+  own_edge();
   std::string line = runtime_ + ": " + kind + ": ";
   line += text;
-#ifdef _WIN32
-  if (own_)
-    line += '\r'; // as the C library's text mode wrote these lines
-#endif
+  if (own_ && crlf_)
+    line += '\r';
   line += '\n';
   if (edge_->room(cvc::state_exec::stdio_name::err) == 0 ||
       !edge_->write_escaped(cvc::state_exec::stdio_name::err, line))
@@ -181,9 +200,14 @@ void LiveWarnings::summarize(const std::vector<std::string> &rest) {
   const char *const name = runtime_.c_str();
   // What the programs wrote while the screen was the UI's: each line held, then how many there
   // were and where they all are.
-  if (stderrDropped_)
-    std::fprintf(stderr, "%s: %zu lines on stderr dropped: its reader was behind\n", name,
-                 stderrDropped_);
+  if (stderrDropped_) {
+    const std::string dropped = runtime_ + ": " + std::to_string(stderrDropped_) +
+                                " lines on stderr dropped: its reader was behind\n";
+    if (summary_)
+      std::fputs(dropped.c_str(), stderr);
+    else
+      say(dropped);
+  }
   if (!summary_)
     return;
   const std::size_t lines = prints_ + eprints_;
