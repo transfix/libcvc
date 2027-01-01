@@ -68,9 +68,9 @@ build/bin/ari test examples/ariadne/documents/cphast_lab.ari   # the document's 
 - The **Lab** menu switches between the two scenes.
 - Each scene's first window holds the decision:
   - its preset and seed;
-  - **1. Measure, estimate, predict, rank**, which starts a run in the background (the frame keeps
-    drawing);
-  - **2. Execute the choice**, which draws the truth over the prediction.
+  - **1. Decide**, which starts a run in the background (the frame keeps drawing): measure,
+    estimate, predict, card and rank;
+  - **2. Execute**, which runs the choice in the truth and draws it over the prediction.
 - `arigl ... --offscreen --frames N --png out.png` writes a still.
 
 ## The microgrid lab
@@ -105,20 +105,33 @@ bus 0 or at bus 2? Each candidate's card holds:
 5. **Execute.** The choice runs in the truth from the true state. So does every other candidate,
    for comparison only: what would have happened.
 
-**The presets.**
+**The presets.** Both run the same networks, seeds and noise; they differ only in what is
+measured.
 
-| Preset | Measured | Noise | What happens over seeds 1 to 12 |
+| Preset | Measured | Noise | Seeds 1 to 12 |
 |---|---|---|---|
-| **honest** (the default) | bus voltages | 5 mV | TODO |
-| **certifying** | bus voltages and every current | 1 mV, 1 mA | TODO |
+| **honest** (the default) | the bus voltages | 5 mV | 9 abstain, 3 inconclusive (each executing the truth's best); 0 certified orders, 8 certified feasibility verdicts |
+| **certifying** | the bus voltages and every current | 5 mV, 5 mA | 5 certified, 3 inconclusive, 4 abstain; 8 certified orders, all 24 feasibility verdicts certified; the 8 choices are the truth's best |
 
-- The honest preset is the lab's default. From voltages alone, the hidden currents are known to
-  about 50 to 100 mA. Most candidates' peak-current bounds therefore straddle the limit, and the
-  lab abstains: it says it cannot tell, and executes nothing.
-- The certifying preset measures a better-instrumented network, not the same one more kindly.
-  With the currents measured, the estimate's error falls by more than an order of magnitude, the
-  bounds shrink with it, and certified verdicts and orders appear.
-- In both presets, no certificate the truth contradicts has been seen.
+In both presets, no certificate the truth contradicts has been seen, over these 24 runs and
+`ph_lab_test`'s.
+
+- **The honest preset.** This is the lab's default. From voltages alone, the hidden currents are
+  known to 36 to 108 mA at the decision (the estimate's largest error). The candidates' peak line
+  currents are then bounded to only plus or minus 0.09 to 0.39 A, and their scores to plus or
+  minus 0.14 to 0.54 J. Most bounds straddle the 0.5 A limit, so the lab abstains: it says it
+  cannot tell, and executes nothing.
+- **The certifying preset.** Measuring every current, with the same noise, pins the currents to
+  1 to 2 mA. The peak bounds shrink to plus or minus 2 to 6 mA and the score bounds to 2 to 7 mJ.
+  - Every feasibility verdict is then certified.
+  - Seeds 6, 7, 9 and 10 still abstain, and rightly: both candidates are certified to break the
+    limit, and in the truth they do.
+  - Seeds 4, 5 and 12 stay inconclusive: their two candidates' losses differ by about 1 mJ,
+    inside the bounds.
+
+  This preset is a better-instrumented network, not the same network measured more kindly.
+- **Seed by seed:** `cvc ph lab microgrid --seed N [--preset certifying]`; see
+  [the CLI](#from-c-the-cli-and-other-documents).
 
 **The windows.**
 
@@ -236,11 +249,71 @@ Each command is (vx m/s, vy m/s, wz rad/s).
 
 ## What it shows and what it does not
 
-TODO
+- **What it is for.** It is the C-PHAST decision loop run natively and end to end:
+  - the state estimated from what is measured;
+  - typed consequences (action cards) with bounds;
+  - a ranking that certifies only what its bounds support, and abstains otherwise;
+  - the choice executed in a truth the model did not write;
+  - every certificate checked against that truth.
+- **The laws are known, not learned.** The microgrid's DGU and line laws are the reference ones.
+  The Go2's body, legs and contacts are derived from go2.xml and MuJoCo's documented contact
+  parameters ([PH_COMPOSE.md](PH_COMPOSE.md), "The Go2 push study"). So the gaps the lab measures
+  come from estimation (noise, unmeasured states), integration, and, on the Go2, the contact model
+  against MuJoCo's solver. They do not come from a learned law's error. A learned law, such as a
+  trained DGU (`cvc ph train-dgu`) or Shubham's Go2 leg checkpoints once they are exported as
+  `cvc-ph-law/1`, would be scored the same way.
+- **The Go2's controller is a stand-in.** It is a hand-written trot, not the paper's frozen Isaac
+  Lab policy. So the survivals and Table 12's rows are for this controller and this scenario, not
+  a reproduction of the paper's 20-scenario numbers. A trained policy drops in through
+  `"cvc-legged-policy/1"` files ([LEGGED_POLICY.md](LEGGED_POLICY.md)).
+- **The bounds are sampled, not proved.** They are taken over the estimate's posterior (the
+  microgrid) or its noise (the Go2), plus the transition's numerical error. They hold for what was
+  sampled. The analytic bounds of `query_bounds.h` (Prop. F.7 and F.8) need affine laws, and
+  neither scene's laws are affine.
+- **One decision per scene.** Each scene decides once and executes once; neither replans.
+- **Everything is deterministic for a seed**, on any thread count. The Go2's chosen branch, run
+  again on the robot that ran the run-up, reproduces its forced branch bit for bit (the decision
+  window says so).
+- **The run computes everything at once.** A run computes the truth for every candidate when it
+  runs. The windows keep the truth back until Execute, so they show the loop in its order, not the
+  order in which it was computed.
 
 ## From C++, the CLI and other documents
 
-TODO
+**The CLI** prints each run's report, or one JSON object per run:
+
+```bash
+cvc ph lab microgrid --seed 3                          # the honest preset
+cvc ph lab microgrid --seed 3 --preset certifying      # every current measured too
+cvc ph lab microgrid --seed 3 --measure dgu_currents --current-noise 0.002 --json --paths
+cvc ph lab go2 <deps>/share/mujoco-menagerie/unitree_go2/scene.xml --seed 1 [--fast] [--json]
+```
+
+- A certificate the truth contradicts makes the CLI exit 1.
+- `--paths` adds the network, the history and every candidate's futures to the JSON.
+- The microgrid's other knobs are `--noise`, `--current-noise`, `--noise-floor`, `--peak-limit`
+  and `--sigmas` (the posterior draws' spread).
+
+**From C++:**
+
+- `cvc::ph::run_microgrid_lab(microgrid_lab_preset("certifying", seed))` and
+  `cvc::ph::run_go2_lab(go2_lab_preset("lateral", model))` return the whole run: the history,
+  the estimate, each candidate's card, bounds, futures and truth, the ranking and the checks.
+- `lab_json` and `go2_lab_json` write it out, and `lab_report` and `go2_lab_report` summarize it.
+- The headers are [microgrid_lab.h](../inc/cvc/ph/microgrid_lab.h) and
+  [go2_lab.h](../inc/cvc/ph/go2_lab.h).
+
+**From another Ariadne document:** `install_ph_lab_intrinsics(app)` (arigl, ariglx and ari call
+it) gives every document the runs as jobs ([lab_intrinsics.h](../inc/cvc/ph/lab_intrinsics.h)):
+
+- `(ph.lab-microgrid-start {preset, seed} job)` and `(ph.lab-go2-start {preset, seed, fast} job)`
+  publish `job.busy`, `status` and `progress`, and put the run's view on the data channel at
+  `job.result`: texts, card rows, a canvas display list and chart subtrees, ready for
+  `state-set-tree`.
+- `(ph.lab-go2-pose data candidate step)` poses the Go2 at a control step.
+- The windows are components: `cvc://components/ph/ph_microgrid_lab.ari` and `ph_go2_lab.ari`
+  ([ph/INDEX.ari](../src/cvc/ariadne/components/ph/INDEX.ari)). Each document calls the
+  component's step function from its `on_tick:`, as `cphast_lab.ari` does.
 
 ## Licence
 

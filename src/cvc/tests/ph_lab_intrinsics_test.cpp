@@ -119,9 +119,10 @@ TEST_P(PhLabIntrinsics, TheWaitingFormReturnsTheView) {
   EXPECT_EQ(key("v.candidates.0.rows.0.0"), "peak line current (A)");
   EXPECT_EQ(key("v.pairs"), "1");
   EXPECT_FALSE(key("v.pairs.0.verdict").empty());
-  EXPECT_EQ(key("v.graph.shapes.bus0.kind"), "circle");
-  EXPECT_EQ(key("v.graph.shapes.line2.kind"), "line");
-  EXPECT_EQ(key("v.graph.shapes.bus2_line.kind"), "line");
+  EXPECT_EQ(key("v.graph.shapes.b0.kind"), "circle");
+  EXPECT_EQ(key("v.graph.shapes.l2.kind"), "line");
+  EXPECT_EQ(key("v.graph.shapes.c_bus0.kind"), "circle");
+  EXPECT_EQ(key("v.graph.shapes.c_bus2_line.kind"), "line");
   // A future: the truth's second before the decision and its two seconds after, the model's two
   // seconds in their band, and the measured samples; the predicted-only twin leaves the truth's
   // future out.

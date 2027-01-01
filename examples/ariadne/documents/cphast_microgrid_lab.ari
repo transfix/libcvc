@@ -29,11 +29,7 @@ import:
   - cvc://components/ph/ph_microgrid_lab.ari
 
 init: |
-  (begin
-    (state-set "phlab.mg.job.preset" "honest")
-    (state-set "phlab.mg.job.seed" "1")
-    (state-set "phlab.mg.job.group" "voltage")
-    (state-set "phlab.mg.job.executed" "0"))
+  (ph-mg-seed "phlab.mg.job")
 
 on_tick: |
   (ph-mg-step "phlab.mg.job" "phlab.mg.view")
@@ -47,19 +43,19 @@ menubar:
 windows:
   - include: ph_mg_controls
     pos: [16, 36]
-    size: [430, 440]
+    size: [430, 470]
   - include: ph_mg_network
     pos: [460, 36]
-    size: [560, 360]
+    size: [560, 380]
   - include: ph_mg_history
-    pos: [16, 490]
-    size: [430, 420]
+    pos: [16, 520]
+    size: [430, 540]
   - include: ph_mg_cards
     pos: [1034, 36]
-    size: [760, 560]
+    size: [870, 1024]
   - include: ph_mg_future
-    pos: [460, 410]
-    size: [560, 600]
+    pos: [460, 430]
+    size: [560, 630]
 
 tests:
   # The honest default on seed 1: noisy voltages only, both candidates' peak line current within a
@@ -90,11 +86,11 @@ tests:
       (state-set "phlab.mg.job.preset" "certifying")
       (ph-mg-run "phlab.mg.job")
       (set n 0)
-      (while (and (= (state-get "phlab.mg.view.outcome") "") (< n 600))
+      (while (and (= (or (state-get "phlab.mg.view.focus.0.s.0.label") "") "") (< n 600))
         (sleep 0.05)
         (set n (+ n 1)))
-      (assert (!= (state-get "phlab.mg.view.outcome") "") "the run's view never landed")
-      (assert (!= (state-get "phlab.mg.view.graph.shapes.bus0.kind") ""))
+      (assert (!= (or (state-get "phlab.mg.view.outcome") "") "") "the run's view never landed")
+      (assert (= (state-get "phlab.mg.view.graph.shapes.b0.kind") "circle"))
       (assert (= (state-get "phlab.mg.view.focus.0.s.0.label") "v0 truth so far"))
       (ph-mg-execute "phlab.mg.job" "phlab.mg.view")
       (assert (= (state-get "phlab.mg.view.focus.0.s.0.label") "v0 actual"))

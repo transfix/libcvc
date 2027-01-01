@@ -86,9 +86,9 @@ entry_info entry(const std::string &name) {
   return {"", ""};
 }
 
-// The microgrid's canvas: buses in a row, the chain's lines between them, and each candidate's
-// added DGU below its bus on a line of its own (dashed while it is only proposed, solid once
-// chosen). In the canvas's own units, y down: view [0, 0, 10, 5].
+// The microgrid's canvas: buses in a row (shapes b<k>), the chain's lines between them (l<j>), and
+// each candidate's added DGU below its bus on a line of its own (c_<name>: dashed while it is
+// only proposed, solid once chosen). In the canvas's own units, y down: view [0, 0, 10, 5].
 se::value_t microgrid_graph(const microgrid_lab_result &r) {
   std::vector<std::pair<std::string, se::value_t>> shapes;
   const auto bus_x = [](int k) { return 1.4 + 2.4 * k; };
@@ -109,17 +109,17 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
     std::string label = fmt(l.R, "%.2g") + " ohm";
     if (est && 2 * r.buses + j < est->size())
       label += ", " + fmt(1e3 * (*est)[2 * r.buses + j], "%.0f") + " mA";
-    add("line" + std::to_string(j),
+    add("l" + std::to_string(j),
         {{"kind", text("line")}, {"x1", text(fmt(x1))}, {"y1", text(fmt(bus_y))},
          {"x2", text(fmt(x2))}, {"y2", text(fmt(bus_y))}, {"stroke", text("#8a96ad")},
          {"width", text("0.06")}, {"tip", text(tip)}, {"z", text("-5")}});
-    add("line" + std::to_string(j) + "_label",
-        {{"kind", text("text")}, {"x", text(fmt((x1 + x2) / 2 - 0.55))},
-         {"y", text(fmt(bus_y - 0.45))}, {"text", text(label)}, {"size", text("11")},
+    add("l" + std::to_string(j) + "_label",
+        {{"kind", text("text")}, {"x", text(fmt((x1 + x2) / 2 - 0.85))},
+         {"y", text(fmt(bus_y - 0.7))}, {"text", text(label)}, {"size", text("11")},
          {"fill", text("#8a96ad")}, {"hit", text("none")}});
   }
   for (int k = 0; k < r.buses; ++k) {
-    const std::string n = "bus" + std::to_string(k);
+    const std::string n = "b" + std::to_string(k);
     std::string tip = "bus " + std::to_string(k) + ": a DGU (buck converter, source and load)";
     std::string v;
     if (est && 2 * k + 1 < static_cast<int>(est->size())) {
@@ -146,7 +146,7 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
                          : f == feasibility::admitted ? "#6aa86a"
                                                       : "#8a96ad";
     const double x = bus_x(c.bus);
-    const std::string n = c.name;
+    const std::string n = "c_" + c.name;
     const std::string tip = "candidate " + c.name + ": add a DGU on a line (R " +
                             fmt(r.scenario.added_line_r, "%.2g") + " ohm) to bus " +
                             std::to_string(c.bus) + "; " + feasibility_text(f) +

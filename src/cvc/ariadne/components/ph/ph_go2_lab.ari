@@ -29,7 +29,8 @@
 #            while VIEW.pose.push_on is 1): unit boxes and spheres the tick poses by their matrix
 #            (cphast_lab.ari's scene has them).
 #
-# The keys: JOB.preset, JOB.seed, JOB.fast (1: feet-only contacts, fewer draws), JOB.executed,
+# The keys: JOB.preset, JOB.seed, JOB.fast (1: feet-only contacts, fewer draws), JOB.autorun (1: a
+# run at the start; execute: and the choice executed once it lands), JOB.executed,
 # JOB.cand (the candidate whose forecast and branch are shown), JOB.step (the control step shown),
 # JOB.playing, JOB.leg (the joints' chart: FL, FR, RL or RR); the run's keys under JOB (busy, status,
 # progress, pid; result and run on the data channel) and its view under VIEW (cvc::ph::go2_lab_view
@@ -37,26 +38,21 @@
 # VIEW.focus the shown candidate's charts and VIEW.sel its card rows and books.
 
 functions: |
-  ; JOB's settings, seeded the first time.
+  ; KEY under JOB set to VALUE when it holds nothing yet.
+  (defun ph-go2-default (job key value)
+    (if (= (or (state-get (str-concat job "." key)) "") "") (state-set (str-concat job "." key) value) nil))
+  ; JOB's settings, each seeded when unset.
   (defun ph-go2-seed (job)
-    (if (= (state-get (str-concat job ".preset")) "")
-      (begin
-        (state-set (str-concat job ".preset") "lateral")
-        (state-set (str-concat job ".seed") "1")
-        (state-set (str-concat job ".fast") "1")
-        (state-set (str-concat job ".executed") "0")
-        (state-set (str-concat job ".cand") "0")
-        (state-set (str-concat job ".step") "0")
-        (state-set (str-concat job ".playing") "0")
-        (state-set (str-concat job ".leg") "FL"))
-      nil))
+    (for kv (list (list "preset" "lateral") (list "seed" "1") (list "fast" "1") (list "executed" "0")
+                  (list "cand" "0") (list "step" "0") (list "playing" "0") (list "leg" "FL"))
+      (ph-go2-default job (nth kv 0) (nth kv 1))))
   ; Start a run with JOB's preset, seed and speed: its pid.
   (defun ph-go2-run (job)
     (ph-go2-seed job)
     (set p (dict))
     (set-attr p "preset" (state-get (str-concat job ".preset")))
     (set-attr p "seed" (int (state-get (str-concat job ".seed"))))
-    (set-attr p "fast" (= (state-get (str-concat job ".fast")) "1"))
+    (set-attr p "fast" (= (or (state-get (str-concat job ".fast")) "") "1"))
     (state-set (str-concat job ".executed") "0")
     (state-set (str-concat job ".playing") "0")
     (ph.lab-go2-start p job))
@@ -77,7 +73,7 @@ functions: |
       (begin
         (set i (int (state-get (str-concat job ".cand"))))
         (set charts (nth (get-attr r "charts") i))
-        (set done (= (state-get (str-concat job ".executed")) "1"))
+        (set done (= (or (state-get (str-concat job ".executed")) "") "1"))
         (set focus (dict))
         (for k (list "joints_FL" "joints_FR" "joints_RL" "joints_RR" "base" "books" "residual" "energy")
           (set-attr focus k (if done (get-attr charts k) (ph-go2-model-only (get-attr charts k)))))
@@ -112,7 +108,7 @@ functions: |
         (set i (int (state-get (str-concat job ".cand"))))
         (set k (int (state-get (str-concat job ".step"))))
         (set dk (int (state-get (str-concat view ".scenario.decision_step"))))
-        (set shown (if (= (state-get (str-concat job ".executed")) "1") k (if (> k dk) dk k)))
+        (set shown (if (= (or (state-get (str-concat job ".executed")) "") "1") k (if (> k dk) dk k)))
         (set pt (ph.lab-go2-pose d i shown))
         (set pf (if (= shown k) pt (ph.lab-go2-pose d i k)))
         (set n (str-concat "graphics.root.children." prefix))
@@ -133,12 +129,28 @@ functions: |
         (state-set (str-concat view ".pose.phase") (get-attr pf "phase"))
         (state-set (str-concat view ".pose.time") (get-attr pf "time")))
       nil))
+  ; JOB.autorun (set it with --set): 1 starts a run on the first tick; execute also executes the
+  ; choice once its view lands. For a first look, stills and recordings.
+  (defun ph-go2-autorun (job view)
+    (set a (or (state-get (str-concat job ".autorun")) ""))
+    (set st (or (state-get (str-concat job ".autorun_state")) ""))
+    (if (or (= a "") (= a "0") (= st "done"))
+      nil
+      (if (= st "")
+        (begin
+          (ph-go2-run job)
+          (state-set (str-concat job ".autorun_state") "running"))
+        (if (!= (or (state-get (str-concat view ".sel.name")) "") "")
+          (begin
+            (if (= a "execute") (ph-go2-execute job view) nil)
+            (state-set (str-concat job ".autorun_state") "done"))
+          nil))))
   ; From on_tick: a finished run's view under VIEW, the playback advanced, the Go2 drawn.
   (defun ph-go2-tick (job view prefix)
     (ph-go2-seed job)
     (set pid (state-get (str-concat job ".pid")))
     (if (and (not (is-null pid)) (!= pid "")
-             (= (state-get (str-concat job ".busy")) "0")
+             (= (or (state-get (str-concat job ".busy")) "") "0")
              (!= pid (state-get (str-concat job ".stored"))))
       (begin
         (state-set (str-concat job ".stored") pid)
@@ -156,17 +168,18 @@ functions: |
             (ph-go2-show job view))
           nil))
       nil)
-    (if (= (state-get (str-concat job ".playing")) "1")
+    (if (= (or (state-get (str-concat job ".playing")) "") "1")
       (begin
         (set k (+ (int (state-get (str-concat job ".step"))) 1))
         (set dk (int (state-get (str-concat view ".scenario.decision_step"))))
-        (set last (if (= (state-get (str-concat job ".executed")) "1")
+        (set last (if (= (or (state-get (str-concat job ".executed")) "") "1")
                       (int (state-get (str-concat view ".scenario.episode_steps")))
                       (+ dk (int (state-get (str-concat view ".scenario.hold_steps"))))))
         (if (> k last)
           (state-set (str-concat job ".playing") "0")
           (state-set (str-concat job ".step") (str k))))
       nil)
+    (ph-go2-autorun job view)
     (ph-go2-draw job view prefix))
 
 units:
@@ -193,14 +206,14 @@ units:
       - type: group
         layout: { kind: grid, col_widths: [200, 200] }
         children:
-          - button: "1. Push, estimate, forecast, rank"
+          - button: "1. Decide"
             on: (ph-go2-run "{job}")
-            disabled_when: (= (state-get "{job}.busy") "1")
+            disabled_when: (= (or (state-get "{job}.busy") "") "1")
             tooltip: "a run: MuJoCo's run-up and push, the state estimated, the nine candidates forecast, carded and ranked (and every branch run in MuJoCo, shown after Execute)"
-          - button: "2. Execute the choice in MuJoCo"
+          - button: "2. Execute in MuJoCo"
             on: (ph-go2-execute "{job}" "{view}")
-            disabled_when: (or (= (state-get "{job}.busy") "1") (= (state-get "{view}.outcome") "")
-                               (= (state-get "{job}.executed") "1"))
+            disabled_when: (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
+                               (= (or (state-get "{job}.executed") "") "1"))
             tooltip: "the choice held for the hold, then the nominal command, in MuJoCo; every other candidate's branch too"
       - progress: run
         bind: "{job}.progress"
@@ -217,21 +230,21 @@ units:
         bind: "{view}.scenario.limit"
       - text: ""
         bind: >-
-          (if (= (state-get "{view}.estimate") "") "" (str-concat "Estimate: " (state-get "{view}.estimate")))
+          (if (= (or (state-get "{view}.estimate") "") "") "" (string.join (list "Estimate: " (or (state-get "{view}.estimate") "")) ""))
       - separator
       - text: ""
         bind: "{view}.outcome_text"
       - text: ""
         bind: >-
-          (if (= (state-get "{view}.outcome") "") ""
-          (str-concat "Chosen: " (if (= (state-get "{view}.chosen") "") "none" (state-get "{view}.chosen"))
-          "; executed: " (state-get "{view}.executed")))
+          (if (= (or (state-get "{view}.outcome") "") "") ""
+          (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))
+          "; executed: " (or (state-get "{view}.executed") "")) ""))
       - type: group
-        visible_when: (= (state-get "{job}.executed") "1")
+        visible_when: (= (or (state-get "{job}.executed") "") "1")
         children:
           - text: ""
             bind: >-
-              (str-concat "MuJoCo's least tilt: " (state-get "{view}.true_best") "; regret: " (state-get "{view}.regret"))
+              (string.join (list "MuJoCo's least tilt: " (or (state-get "{view}.true_best") "") "; regret: " (or (state-get "{view}.regret") "")) "")
           - text: ""
             bind: "{view}.certificates"
           - text: ""
@@ -252,7 +265,7 @@ units:
     children:
       - text: ""
         bind: >-
-          (str-concat (state-get "{view}.pose.time") ": " (state-get "{view}.pose.phase"))
+          (string.join (list (or (state-get "{view}.pose.time") "") ": " (or (state-get "{view}.pose.phase") "")) "")
       - slider_int: Control step
         bind: "{job}.step"
         lo: 0
@@ -267,7 +280,7 @@ units:
           - button: Pause
             on: (state-set "{job}.playing" "0")
           - button: From the push
-            on: (begin (state-set "{job}.step" (str (- (int (state-get "{view}.scenario.push_step")) 15)))
+            on: (begin (state-set "{job}.step" (str (- (int (or (state-get "{view}.scenario.push_step") "")) 15)))
                        (state-set "{job}.playing" "1"))
       - text: "Solid grey: MuJoCo's Go2. Orange, see-through: C-PHAST's forecast over the hold. Red: the push."
 
@@ -281,13 +294,14 @@ units:
       - table: Candidates
         id: "{id}_list"
         columns: [command, held, verdict, "score (rad)", "MuJoCo's", "MuJoCo's outcome"]
-        rows: (state-get "{view}.candidates")
+        rows: "{view}.candidates"
         select: single
         on_select: (ph-go2-pick "{job}" "{view}" (get-attr event "row"))
         cells:
           - text: ""
-            bind: (str-concat (state-get "{view}.candidates.{i}.name")
-                              (if (= (state-get "{view}.candidates.{i}.chosen") "true") " (chosen)" ""))
+            bind: >-
+              (string.join (list (or (state-get "{view}.candidates.{i}.name") "")
+              (if (= (or (state-get "{view}.candidates.{i}.chosen") "") "true") " (chosen)" "")) "")
           - text: ""
             bind: "{view}.candidates.{i}.command"
           - text: ""
@@ -295,26 +309,26 @@ units:
           - text: ""
             bind: "{view}.candidates.{i}.score"
           - text: ""
-            bind: (if (= (state-get "{job}.executed") "1") (state-get "{view}.candidates.{i}.true_score") "(execute)")
+            bind: (if (= (or (state-get "{job}.executed") "") "1") (or (state-get "{view}.candidates.{i}.true_score") "") "(execute)")
           - text: ""
-            bind: (if (= (state-get "{job}.executed") "1") (state-get "{view}.candidates.{i}.truth") "")
+            bind: (if (= (or (state-get "{job}.executed") "") "1") (or (state-get "{view}.candidates.{i}.truth") "") "")
       - separator
       - text: ""
         bind: >-
-          (str-concat "The card of " (state-get "{view}.sel.name") ": " (state-get "{view}.sel.command"))
+          (string.join (list "The card of " (or (state-get "{view}.sel.name") "") ": " (or (state-get "{view}.sel.command") "")) "")
       - text: ""
         bind: >-
-          (str-concat (state-get "{view}.sel.feasible_text") "; forecast failure: " (state-get "{view}.sel.forecast_failure"))
+          (string.join (list (or (state-get "{view}.sel.feasible_text") "") "; forecast failure: " (or (state-get "{view}.sel.forecast_failure") "")) "")
       - table: Card
         id: "{id}_card"
         columns: { bind: "{view}.card_columns" }
         rows: 7
         cells: { bind: "{view}.sel.rows" }
       - type: group
-        visible_when: (= (state-get "{job}.executed") "1")
+        visible_when: (= (or (state-get "{job}.executed") "") "1")
         children:
           - text: ""
-            bind: (str-concat "against MuJoCo, " (state-get "{view}.sel.errors"))
+            bind: (string.join (list "against MuJoCo, " (or (state-get "{view}.sel.errors") "")) "")
           - text: ""
             bind: "{view}.sel.covered"
       - separator
@@ -322,7 +336,7 @@ units:
       - table: Order
         id: "{id}_order"
         columns: { bind: "{view}.order_columns" }
-        rows: (state-get "{view}.order")
+        rows: "{view}.order"
         cells: { bind: "{view}.order" }
 
   ph_go2_charts:
@@ -338,7 +352,7 @@ units:
         on: (ph-go2-show "{job}" "{view}")
       - text: ""
         bind: >-
-          (if (= (state-get "{job}.executed") "1")
+          (if (= (or (state-get "{job}.executed") "") "1")
           "Solid: MuJoCo (before and after the decision); dashed: C-PHAST's forecast over the hold."
           "Dashed: C-PHAST's forecast over the hold. Execute to draw MuJoCo's over it.")
       - type: group
@@ -372,5 +386,5 @@ units:
       - text: ""
         bind: "{view}.sel.books_forecast"
       - text: ""
-        visible_when: (= (state-get "{job}.executed") "1")
+        visible_when: (= (or (state-get "{job}.executed") "") "1")
         bind: "{view}.sel.books_truth"

@@ -24,7 +24,8 @@
 # model's.
 #
 #   CVC_MUJOCO_MENAGERIE=<deps>/share/mujoco-menagerie arigl examples/ariadne/documents/cphast_lab.ari
-#   arigl examples/ariadne/documents/cphast_lab.ari --offscreen --frames 240 --png lab.png
+#   arigl snapshot --set phlab.scene=go2 --set phlab.go2.job.autorun=execute --frames 600 \
+#       --png lab.png examples/ariadne/documents/cphast_lab.ari
 #   arigl test examples/ariadne/documents/cphast_lab.ari
 
 meta:
@@ -57,14 +58,11 @@ functions: |
 
 init: |
   (begin
-    (state-set "phlab.mg.job.preset" "honest")
-    (state-set "phlab.mg.job.seed" "1")
-    (state-set "phlab.mg.job.group" "voltage")
-    (state-set "phlab.mg.job.executed" "0")
+    (ph-mg-seed "phlab.mg.job")
     (ph-go2-seed "phlab.go2.job")
     (state-set "phlab.go2.view.pose.forecast_on" "0")
     (state-set "phlab.go2.view.pose.push_on" "0")
-    (ph-lab-scene (if (= (state-get "phlab.scene") "") "microgrid" (state-get "phlab.scene"))))
+    (ph-lab-scene (if (= (or (state-get "phlab.scene") "") "") "microgrid" (state-get "phlab.scene"))))
 
 on_tick: |
   (begin
@@ -85,19 +83,19 @@ menubar:
 windows:
   - include: ph_mg_controls
     pos: [16, 36]
-    size: [430, 440]
+    size: [430, 470]
   - include: ph_mg_network
     pos: [460, 36]
-    size: [560, 360]
+    size: [560, 380]
   - include: ph_mg_history
-    pos: [16, 490]
-    size: [430, 420]
+    pos: [16, 520]
+    size: [430, 540]
   - include: ph_mg_cards
     pos: [1034, 36]
-    size: [760, 560]
+    size: [870, 1024]
   - include: ph_mg_future
-    pos: [460, 410]
-    size: [560, 600]
+    pos: [460, 430]
+    size: [560, 630]
   - include: ph_go2_controls
     pos: [16, 36]
     size: [440, 520]
@@ -198,19 +196,22 @@ tests:
       (ph-lab-scene "go2")
       (ph-go2-run "phlab.go2.job")
       (set n 0)
-      (while (and (not (string.starts-with (str-concat "" (state-get "phlab.go2.job.status")) "done"))
-                  (not (string.starts-with (str-concat "" (state-get "phlab.go2.job.status")) "failed"))
+      (while (and (not (string.starts-with (or (state-get "phlab.go2.job.status") "") "done"))
+                  (not (string.starts-with (or (state-get "phlab.go2.job.status") "") "failed"))
                   (< n 6000))
         (sleep 0.05)
         (set n (+ n 1)))
-      (set status (state-get "phlab.go2.job.status"))
-      (if (string.starts-with (str-concat "" status) "done")
+      (set status (or (state-get "phlab.go2.job.status") ""))
+      (if (string.starts-with status "done")
         (begin
-          (sleep 0.2)
-          (assert (!= (state-get "phlab.go2.view.outcome") "") "the run's view never landed")
-          (assert (= (state-get "phlab.go2.view.candidates") "9"))
-          (assert (= (state-get "phlab.go2.view.wrong") "0") (state-get "phlab.go2.view.certificates"))
-          (assert (!= (state-get "graphics.root.children.go2_t_base.matrix") ""))
+          (set n 0)
+          (while (and (= (or (state-get "phlab.go2.view.sel.name") "") "") (< n 200))
+            (sleep 0.05)
+            (set n (+ n 1)))
+          (assert (!= (or (state-get "phlab.go2.view.outcome") "") "") "the run's view never landed")
+          (assert (= (or (state-get "phlab.go2.view.candidates") "") "9"))
+          (assert (= (or (state-get "phlab.go2.view.wrong") "") "0") (state-get "phlab.go2.view.certificates"))
+          (assert (!= (or (state-get "graphics.root.children.go2_t_base.matrix") "") ""))
           (ph-go2-execute "phlab.go2.job" "phlab.go2.view")
-          (assert (= (state-get "phlab.go2.job.executed") "1")))
+          (assert (= (or (state-get "phlab.go2.job.executed") "") "1")))
         (assert (!= status "") "the run left no status"))
