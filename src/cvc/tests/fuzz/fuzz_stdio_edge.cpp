@@ -28,6 +28,7 @@
 
 #include "fuzz_harness.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/state/state_exec/builtins.h>
