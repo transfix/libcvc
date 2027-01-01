@@ -13501,8 +13501,8 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
   ```
 
   A copy into a `wait` channel holds the program up while that channel is full, as the slowest
-  reader paces Unix `tee`. Any other copy drops what doesn't fit, which `(msg-stats)` counts, and
-  holds nothing up. Closing the first place ends that output; closing a copy ends only the copy.
+  reader paces Unix `tee`. Any other copy drops what doesn't fit and holds nothing up;
+  `(msg-stats)` counts that for a channel with a policy. Closing the first place ends that output; closing a copy ends only the copy.
 
   A name other than `own` is nil in the reply.
 - **Closing one of its outputs early** closes the pipe: the program's next write fails, as `head`
