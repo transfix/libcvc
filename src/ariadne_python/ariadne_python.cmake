@@ -62,14 +62,10 @@ endmacro()
 # CVC_ARIADNE_PYTHON_SERVER.
 function(cvc_ariadne_python_host target)
   cmake_parse_arguments(PARSE_ARGV 1 _arg "SERVER" "" "")
-  set(_py "${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python.py")
-  file(READ "${_py}" ARIADNE_PYTHON_SOURCE)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_py}")
   set(_gen "${CMAKE_CURRENT_BINARY_DIR}/ariadne_python/${target}")
-  configure_file("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python_source.h.in"
-                 "${_gen}/ariadne_python_source.h" @ONLY)
-  # The console (_ariadne_console) is a module of its own: ariadne_python.py goes in as a single
-  # literal (configure_file), already half of MSVC's 16 KB cap.
+  _cvc_ariadne_python_embed("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python.py" kAriadnePythonSource
+                            "${_gen}/ariadne_python_source.h")
+  # The console (_ariadne_console) is a module of its own.
   _cvc_ariadne_python_embed("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_console.py" kAriadneConsoleSource
                             "${_gen}/ariadne_console_source.h")
   execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import sys; print(sys.base_prefix)"
@@ -112,12 +108,9 @@ endfunction()
 # Python3_EXECUTABLE runs the manifest and zip steps.
 function(cvc_ariadne_python_wasm_host target)
   cmake_parse_arguments(PARSE_ARGV 1 _arg "VTK_BRIDGE" "ZIP" "")
-  set(_py "${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python.py")
-  file(READ "${_py}" ARIADNE_PYTHON_SOURCE)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_py}")
   set(_gen "${CMAKE_CURRENT_BINARY_DIR}/ariadne_python/${target}")
-  configure_file("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python_source.h.in"
-                 "${_gen}/ariadne_python_source.h" @ONLY)
+  _cvc_ariadne_python_embed("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_python.py" kAriadnePythonSource
+                            "${_gen}/ariadne_python_source.h")
   _cvc_ariadne_python_embed("${_CVC_ARIADNE_PYTHON_DIR}/ariadne_console.py" kAriadneConsoleSource
                             "${_gen}/ariadne_console_source.h")
 

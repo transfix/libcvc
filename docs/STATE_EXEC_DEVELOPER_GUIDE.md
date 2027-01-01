@@ -2980,8 +2980,9 @@ snapshot carries no binding, and nothing would give the process one back. The `s
 takes a process whose three slots are all its host's own edge keys (`stdio_pump::binding`), since
 its `restore` gives the process the restorer's binding, as `spawn` does; those keys' state is the
 host's, so it is no refusal either, though an unchrooted program has them under its root. The verb
-still refuses a slot rebound to another channel or to `"null"`, a sender parked on a full stdout
-or stderr, and a read of stdin under way.
+still refuses a slot rebound to another channel or to `"null"`, one given its host's other output
+(`(dict "stderr" "stdout")`), a sender parked on a full stdout or stderr, and a read of stdin under
+way.
 
 ### Sleeping
 

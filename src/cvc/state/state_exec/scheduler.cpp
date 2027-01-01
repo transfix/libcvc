@@ -2079,12 +2079,13 @@ namespace {
 // The snapshot verb's rule for a stdio binding (IO-2d): every slot a channel key its host made
 // for its own edge, or the stdin it left at its end (stdio_pump::binding). A snapshot carries no
 // binding, and the verb's restore gives the process its restorer's, so a process bound to its
-// host's edge alone loses nothing; a slot rebound to another channel, or to null, would be lost,
-// and so would one left on today's path. Hosts' own snapshots and the coordinator's migrate have
-// no restorer to give one, and keep refusing any binding.
+// host's edge alone loses nothing; a slot rebound to another channel, the host's other output
+// among them, or to null, would be lost, and so would one left on today's path. Hosts' own
+// snapshots and the coordinator's migrate have no restorer to give one, and keep refusing any
+// binding.
 bool only_host_edge(const stdio_binding &b) {
   for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
-    if (!b[n].host_owned)
+    if (!b[n].as_hosts())
       return false;
   return true;
 }
