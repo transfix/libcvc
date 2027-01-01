@@ -77,6 +77,12 @@ std::string prelude() {
          "      (begin (set out (str-concat out (get-attr m \"payload\"))) (set m (msg-recv "
          "ch))))\n"
          "    out))\n"
+         // How much that is, for what a document has no memory to keep.
+         "(defun read-size (ch)\n"
+         "  (let ((n 0) (m (msg-recv ch)))\n"
+         "    (while (not (is-null m))\n"
+         "      (begin (set n (+ n (length (get-attr m \"payload\")))) (set m (msg-recv ch))))\n"
+         "    n))\n"
          // A program's exit, as "code signal stopped".
          "(defun exit-of (p)\n"
          "  (let ((x (msg-recv (get-attr p \"exit\"))))\n"
@@ -513,10 +519,11 @@ TEST(ProcSpawn, ADropCopyNeverStallsTheProgram) {
   Doc d(c);
   EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"out\" \"2048000\") (dict \"stdio\" (dict "
                   "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"log\"))))))))"
-                  " (let ((n (length (read-all (get-attr p \"stdout\")))))"
-                  "  (str-concat (str n) \" \" (exit-of p) (if (<= (stat \"log\" \"queued\") 1024) "
-                  "\" bounded\" \" over\"))))"),
-            "2048000 0 - ended bounded");
+                  " (let ((n (read-size (get-attr p \"stdout\"))))"
+                  "  (str-concat (str n) \" \" (exit-of p)"
+                  "   (if (<= (stat \"log\" \"queued\") 1024) \" bounded\" \" over\")"
+                  "   (if (> (stat \"log\" \"dropped\") 0) \" dropped\" \" all\"))))"),
+            "2048000 0 - ended bounded dropped");
 }
 
 // stderr's own channel drops past its capacity; a copy does not lose what it dropped.
