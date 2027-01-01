@@ -51,8 +51,11 @@ struct DocumentStdio {
   explicit operator bool() const noexcept { return static_cast<bool>(sink); }
 };
 
-/// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone.
-DocumentStdio edge_stdio(cvc::state_exec::stdio_edge &edge, bool read_stdin = true);
+/// The OS's descriptors, through `edge`. `read_stdin` false leaves fd 0 alone. `drop_when_gone` is
+/// for a host that goes on once the reader of stdout or stderr has left (a window): what the
+/// programs write there is dropped from then on, where print would raise.
+DocumentStdio edge_stdio(cvc::state_exec::stdio_edge &edge, bool read_stdin = true,
+                         bool drop_when_gone = false);
 
 /// Each line a program writes: `mount` as DocumentStdio::sink's (already fit for a label), `line`
 /// as each_stdio_line gives it: no newline, escaped, at most kStdioLineBytes long.

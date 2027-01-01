@@ -1014,8 +1014,10 @@ int main(int argc, char **argv) {
   }
   // However ari ends, what its document wrote last has 2 s to go out, and no more (IO-Q5).
   const std::shared_ptr<void> edge_ends(nullptr, [&edge](void *) {
-    if (edge)
-      edge->finish(std::chrono::seconds(2));
+    if (!edge)
+      return;
+    edge->finish(std::chrono::seconds(2));
+    edge->drop_stuck(); // nor does anything after it wait for a reader that stopped reading
   });
 
   cvc::app app;
@@ -1094,7 +1096,6 @@ int main(int argc, char **argv) {
   }
   if (edge)
     live.use_edge(&*edge);
-  bool stderr_stuck = false; // at the end of a --headless run: nothing more is said there
   // ARIADNE_STDIO.md 5.10 --proc-allow-any and each `*` line: said now, before any screen, and at
   // exit with how many programs ran. Each start and exit goes to the log, without its arguments.
   const std::vector<std::string> proc_warned =
@@ -1108,11 +1109,16 @@ int main(int argc, char **argv) {
       ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
   const auto proc_summary = [&] {
     const ari::ProcHostStatus st = ari::proc_host_status(app);
-    if (!st.enabled || cmd == "check" || stderr_stuck)
+    if (!st.enabled || cmd == "check")
       return;
+    std::string lines;
     for (const std::string &w : proc_warned)
-      std::fprintf(stderr, "%s\n", w.c_str());
-    std::fprintf(stderr, "ari: %s: %s\n", o.doc.c_str(), ari::proc_starts_line(st).c_str());
+      lines += w + "\n";
+    lines += "ari: " + o.doc + ": " + ari::proc_starts_line(st) + "\n";
+    if (cmd == "run") // its stderr's reader may have stopped reading
+      live.say(lines);
+    else
+      std::fputs(lines.c_str(), stderr);
   };
 
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
@@ -1289,22 +1295,27 @@ int main(int argc, char **argv) {
       run.edge = &*edge;
       run.take_signal = [&] { return ari::signals_of(app).take_trapped(); };
       run.stays = relay->started(); // what the others there send may start anything
+#ifdef CVC_ARIADNE_PYTHON
+      run.ending = [&python] { python.flush_stdio(); };
+#endif
       run.frame = [&, width = std::max(10, o.width ? o.width : 100)] {
         backend->render_to_string(rt.runtime(), width, o.height, false);
       };
       const ari::HeadlessExit how = ari::run_headless(rt, run);
       signalRoute.reset();
       rt.set_warning_listener(nullptr);
-      live.use_edge(nullptr); // its writer has stopped: what is said now goes to stderr itself
-      // stderr's reader stopped reading: one more line would wait for it for good.
-      stderr_stuck = edge->queued(cvc::state_exec::stdio_name::err) > 0;
-      const unsigned long long lost = edge->lost_bytes();
+      // Its writer has stopped. What ari says now goes out through an edge of its own (say), and
+      // what is written here after that never waits for a reader that stopped reading.
+      live.use_edge(nullptr);
+      edge->drop_stuck();
       rt.clear_stdio(); // what comes after the run (Python's atexit) is no longer the document's
-      if (stderr_stuck)
-        return how.status;
       live.summarize(rt.take_warnings());
-      if (!how.written)
-        std::fprintf(stderr, "ari: %llu bytes of output not written: nothing read them\n", lost);
+      const std::string why = edge->write_error(cvc::state_exec::stdio_name::out);
+      if (!why.empty())
+        live.say("ari: stdout: " + why + "\n");
+      if (!how.written || !why.empty())
+        live.say("ari: " + std::to_string(edge->lost_bytes()) + " bytes of output not written" +
+                 (why.empty() ? ": nothing read them\n" : "\n"));
       return how.status;
     }
     // A program's stdout and stderr while the screen is the UI's: each line to the log, held for
