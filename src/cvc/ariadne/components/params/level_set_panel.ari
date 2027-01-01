@@ -1,0 +1,148 @@
+# level_set_panel.ari — GENERATED from cvc::param_table<cvc::level_set_params> (inc/cvc/volume/level_set_params.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   level_set_panel   a window: args keys, title, id; slots before and after the widgets
+#   level_set_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default level_set.params)
+#   title  the window's title (default Level-set segmentation)
+#   id     the instance id: the window's geometry persists under tree.<id> (default level_set_panel)
+#
+# Use it:
+#     import: cvc://components/params/level_set_panel.ari
+#     windows:
+#       - include: level_set_panel
+#         args: { keys: level_set.params }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  level_set_params:
+    args: { keys: "level_set.params" }
+    type: group
+    children:
+      - combo: "Mode"
+        bind: "{keys}.mode"
+        options: ["Two phase", "Higher order", "Multiphase"]
+        values: ["two_phase", "higher_order", "multiphase"]
+        def: "two_phase"
+        tooltip: "mode: two_phase (VolumeRover2's MSLevelSet), higher_order (its HOLevelSet: the curvature from a cubic spline) or multiphase (several functions at once)"
+      - input_int: "Iterations"
+        bind: "{keys}.iterations"
+        lo: 0
+        hi: 10000
+        def: 15
+        tooltip: "iterations: the steps the boundary moves; 0 keeps the starting balls (0 .. 10000)"
+      - slider_float: "Mu"
+        bind: "{keys}.mu"
+        lo: 0
+        hi: 1000000
+        range: key
+        fmt: "%g"
+        def: 32.5125
+        tooltip: "mu: the curvature's weight: larger gives a smoother boundary and fewer pieces (0 .. 1000000)"
+      - slider_float: "Nu"
+        bind: "{keys}.nu"
+        lo: -65025
+        hi: 65025
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "nu: two_phase and higher_order: a steady shrinking (above 0) or growing (below 0) (-65025 .. 65025)"
+      - slider_float: "Lambda1"
+        bind: "{keys}.lambda1"
+        lo: 0
+        hi: 10000
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "lambda1: two_phase and higher_order: how strongly the inside keeps to its mean (0 .. 10000)"
+      - slider_float: "Lambda2"
+        bind: "{keys}.lambda2"
+        lo: 0
+        hi: 10000
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "lambda2: two_phase and higher_order: how strongly the outside keeps to its mean (0 .. 10000)"
+      - slider_float: "Epsilon"
+        bind: "{keys}.epsilon"
+        lo: 0.01
+        hi: 100
+        log: true
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "epsilon: the width of the band around the boundary that a step moves (voxels; 0.01 .. 100)"
+      - slider_float: "Delta t"
+        bind: "{keys}.delta_t"
+        lo: 1e-06
+        hi: 100
+        log: true
+        range: key
+        fmt: "%g"
+        def: 0.01
+        tooltip: "delta_t: the time step (1e-06 .. 100)"
+      - slider_int: "Functions"
+        bind: "{keys}.functions"
+        lo: 1
+        hi: 6
+        range: key
+        def: 3
+        tooltip: "functions: multiphase: the level-set functions n, for 2^n phases (1 .. 6)"
+      - slider_int: "Reinit iterations"
+        bind: "{keys}.reinit_iterations"
+        lo: 1
+        hi: 999
+        range: key
+        def: 9
+        tooltip: "reinit_iterations: the sweeps that bring a function back to a distance before each step (1 .. 999)"
+      - slider_int: "Init radius"
+        bind: "{keys}.init_radius"
+        lo: 1
+        hi: 512
+        range: key
+        def: 10
+        tooltip: "init_radius: the starting balls' radius (voxels; 1 .. 512)"
+      - slider_int: "Init band"
+        bind: "{keys}.init_band"
+        lo: 1
+        hi: 512
+        range: key
+        def: 5
+        tooltip: "init_band: the band around each starting ball (voxels; 1 .. 512)"
+      - slider_int: "Init gap"
+        bind: "{keys}.init_gap"
+        lo: 1
+        hi: 512
+        range: key
+        def: 5
+        tooltip: "init_gap: the gap between the starting balls' bands (voxels; 1 .. 512)"
+      - input_int: "Seed"
+        bind: "{keys}.seed"
+        lo: 0
+        hi: 1000000000
+        def: 0
+        tooltip: "seed: multiphase: of the starting balls' jitter, different for each function (0 .. 1000000000)"
+      - checkbox: "Volrover quirks"
+        bind: "{keys}.volrover_quirks"
+        def: false
+        tooltip: "volrover_quirks: sum the means, treat the volume's faces and end the run as the legacy libraries did"
+
+  level_set_panel:
+    args: { keys: "level_set.params", title: "Level-set segmentation", id: level_set_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: level_set_params
+        args: { keys: "{keys}" }
+      - slot: after

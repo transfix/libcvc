@@ -72,6 +72,14 @@ names the points and cvc::hls_surface_params' values):
   <case>.json         the case, the volrover sha, the platform and the SHA-256; --check compares
                       the dims and box exactly, the field and the isovalue to within HLS_TOLERANCE
 
+The level-set segmentations (src/MSLevelSet, src/HigherOrderSegmentation and
+src/MultiphaseSegmentation, run on the CPU against shim-levelset), per case
+(inputs/levelset/<case>.json names the volume and cvc::level_set_params' values):
+  <case>.f32          the level-set functions levelset_driver.cpp writes, one after another
+                      (float32 little-endian, x fastest)
+  <case>.json         the case, the volrover sha, the platform, the voxels inside each function and
+                      the SHA-256; --check compares the functions as levelset_problem says
+
     python3 tools/volrover-goldens/make_goldens.py            # write the goldens
     python3 tools/volrover-goldens/make_goldens.py --check    # CI: they must not change
 
@@ -105,13 +113,16 @@ SPARSE = {
     "supersecondary": ["src/SuperSecondaryStructures", "inc/SuperSecondaryStructures", "LICENSE",
                        "COPYING"],
     "hls": ["src/HLevelSet/HLevelSet_Recon2.cpp", "inc/HLevelSet", "LICENSE", "COPYING"],
+    "levelset": ["src/MSLevelSet", "src/HigherOrderSegmentation", "src/MultiphaseSegmentation",
+                 "inc/MSLevelSet", "inc/HigherOrderSegmentation", "inc/MultiphaseSegmentation",
+                 "LICENSE", "COPYING"],
 }
 # The executable each library's legacy build makes (CMakeLists.txt).
 TARGETS = {"genseg": "genseg_legacy", "segmed": "segmed_legacy", "skeleton": "skeleton_legacy",
            "secondary": "secondary_legacy", "tiler": "tiler_legacy",
            "pockettunnel": "pockettunnel_legacy", "tightcocone": "tightcocone_legacy",
            "curation": "curation_legacy", "supersecondary": "supersecondary_legacy",
-           "hls": "hls_legacy"}
+           "hls": "hls_legacy", "levelset": "levelset_legacy"}
 # The largest difference --check allows between a made and a committed SegMed field: the legacy
 # code's exp() is the platform's expf, which may round a last bit differently.
 FIELD_TOLERANCE = 1e-6
@@ -836,6 +847,58 @@ def hls_problems(made, kept):
     return out
 
 
+# What --check allows between a made and a committed level-set function, in voxels: another
+# platform's atanf may round a last bit differently, which moves a side's mean, and so every voxel,
+# a little each step; near a ridge of the re-initialised distance a few may then take the other
+# slope. So all but one voxel in a hundred agree to LEVELSET_TOLERANCE, none is a whole voxel apart,
+# and a voxel changes sides only that close to 0.
+LEVELSET_TOLERANCE = 1e-2
+
+
+def levelset_problem(made, kept):
+    """What is wrong between two .f32 files of level-set functions, or None."""
+    with open(made, "rb") as f:
+        a = f.read()
+    with open(kept, "rb") as f:
+        b = f.read()
+    if len(a) != len(b):
+        return "%d bytes, not the committed golden's %d" % (len(a), len(b))
+    n = len(a) // 4
+    pairs = list(zip(struct.unpack("<%df" % n, a), struct.unpack("<%df" % n, b)))
+    apart = [abs(x - y) for x, y in pairs]
+    far = sum(d > LEVELSET_TOLERANCE for d in apart)
+    sides = sum((x >= 0) != (y >= 0) and abs(y) > LEVELSET_TOLERANCE for x, y in pairs)
+    if far > n // 100 or max(apart) > 1.0 or sides:
+        return ("differs from the committed golden: %d of %d values by more than %g, the worst by "
+                "%g, %d on the other side" % (far, n, LEVELSET_TOLERANCE, max(apart), sides))
+    return None
+
+
+def levelset_case(exe, case, out_dir):
+    """Run a legacy level-set segmentation on inputs/levelset/<case>.json's volume with its
+    parameters (the dialogs' where it names none); write <case>.f32 (levelset_driver.cpp's) and
+    return the case's metadata and the voxels inside each function."""
+    with open(os.path.join(HERE, "inputs", "levelset", case + ".json")) as f:
+        meta = json.load(f)
+    p = {"functions": 1, "mu": 32.5125, "nu": 0.0, "lambda1": 1.0, "lambda2": 1.0, "epsilon": 1.0,
+         "delta_t": 0.01, "seed": 0, **meta["parameters"]}
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.abspath(os.path.join(out_dir, case + ".f32"))
+    n = meta["dims"][0]
+    run([exe, os.path.join(HERE, "inputs", meta["input"]), str(n)] +
+        [str(p[k]) for k in ("mode", "functions", "iterations", "mu", "nu", "lambda1", "lambda2",
+                             "epsilon", "delta_t", "init_radius", "init_band", "init_gap", "seed")] +
+        [out], quiet=True)
+    with open(out, "rb") as f:
+        data = f.read()
+    step = 4 * n ** 3
+    if len(data) != step * p["functions"]:
+        raise SystemExit("%s: %d bytes" % (out, len(data)))
+    inside = [sum(v >= 0.0 for v in struct.unpack("<%df" % n ** 3, data[a:a + step]))
+              for a in range(0, len(data), step)]
+    return meta, inside
+
+
 def describe_platform():
     return "%s %s, %s, Python %s" % (platform.system(), platform.machine(),
                                     platform.platform(terse=True), platform.python_version())
@@ -852,10 +915,10 @@ def main():
                     help="make the goldens in a scratch directory and compare them with --out")
     ap.add_argument("--libs",
                     default="genseg,segmed,skeleton,secondary,tiler,pockettunnel,tightcocone,"
-                            "curation,supersecondary,hls",
+                            "curation,supersecondary,hls,levelset",
                     help="the libraries, comma-separated (genseg, segmed, skeleton, secondary, "
-                         "tiler, pockettunnel, tightcocone, curation, supersecondary, hls; all "
-                         "but genseg, segmed and hls need CGAL)")
+                         "tiler, pockettunnel, tightcocone, curation, supersecondary, hls, "
+                         "levelset; all but genseg, segmed, hls and levelset need CGAL)")
     args = ap.parse_args()
 
     sha = pinned_sha()
@@ -1158,6 +1221,31 @@ def main():
                   (case, meta["parameters"]["scheme"], meta["parameters"]["iterations"],
                    grid["dims"][0], grid["dims"][1], grid["dims"][2]))
 
+    near_levelset = []  # (library dir, file name) pairs --check compares (levelset_problem)
+    if "levelset" in libs:
+        inputs_dir = os.path.join(HERE, "inputs", "levelset")
+        out_dir = os.path.join(target, "levelset")
+        for case in sorted(f[:-5] for f in os.listdir(inputs_dir) if f.endswith(".json")):
+            meta, inside = levelset_case(exes["levelset"], case, out_dir)
+            golden = {
+                "library": meta["library"],
+                "volrover": sha,
+                "case": case,
+                "input": "tools/volrover-goldens/inputs/" + meta["input"],
+                "input_sha256": sha256(os.path.join(HERE, "inputs", meta["input"])),
+                "dims": meta["dims"],
+                "parameters": meta["parameters"],
+                "inside": inside,
+                "fields_sha256": sha256(os.path.join(out_dir, case + ".f32")),
+                "made_by": "tools/volrover-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }
+            with open(os.path.join(out_dir, case + ".json"), "w", newline="\n") as f:
+                json.dump(golden, f, indent=2)
+                f.write("\n")
+            near_levelset.append(("levelset", case + ".f32"))
+            print("%s %s: %s voxels inside" % (meta["library"], case, inside))
+
     if args.check:
         bad = []
         for lib_dir, name in compared:
@@ -1224,13 +1312,23 @@ def main():
                 bad.append("%s/%s: not committed" % (lib_dir, case))
             else:
                 bad += ["%s/%s: %s" % (lib_dir, case, p) for p in hls_problems(made, kept)]
+        for lib_dir, name in near_levelset:
+            made = os.path.join(target, lib_dir, name)
+            kept = os.path.join(args.out, lib_dir, name)
+            if not os.path.exists(kept):
+                bad.append("%s/%s: not committed" % (lib_dir, name))
+            else:
+                problem = levelset_problem(made, kept)
+                if problem:
+                    bad.append("%s/%s: %s" % (lib_dir, name, problem))
         if bad:
             print("\n".join(bad))
             print("The made goldens are in", target)
             return 1
         print("the goldens match (%d files: %s)" % (len(compared) + len(near) + len(near_tiles) +
                                                     len(near_ptv) + len(near_tc) + len(near_cur) +
-                                                    len(near_sss) + 2 * len(near_hls),
+                                                    len(near_sss) + 2 * len(near_hls) +
+                                                    len(near_levelset),
                                                     ", ".join(libs)))
     return 0
 

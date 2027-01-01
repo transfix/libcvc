@@ -46,6 +46,7 @@
 #include <cvc/gl/ariadne/world_nodes.h>
 #include <cvc/mol/molecule_intrinsics.h>            // install_molecule_intrinsics
 #include <cvc/volume/hls_surface_intrinsics.h>      // install_hls_surface_intrinsics
+#include <cvc/volume/level_set_intrinsics.h>        // install_level_set_intrinsics
 #include <cvc/volume/material_classes_intrinsics.h> // install_material_classes_intrinsics
 #include <cvc/volume/segmentation_intrinsics.h> // install_segmentation_intrinsics
 #include <cvc/volume/volume_filter_intrinsics.h> // install_volume_filter_intrinsics
@@ -84,6 +85,7 @@ void register_cvcgl_extensions(cvc::app &app) {
   cvc::install_surface_curation_intrinsics(app);     // (curation.compute g) likewise
   cvc::install_super_secondary_intrinsics(app);      // (super-secondary.compute g) likewise
   cvc::install_hls_surface_intrinsics(app);          // (hls.surface g), (mol.hls m) likewise
+  cvc::install_level_set_intrinsics(app);            // (segment.level-set v) likewise
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"
   register_molecule_node_type(app);     // "molecule" (cvc::mol views: spheres, sticks, cartoon)

@@ -1,0 +1,19 @@
+{
+  "library": "MultiphaseSegmentation",
+  "input": "levelset/phantom.u8",
+  "dims": [
+    30,
+    30,
+    30
+  ],
+  "parameters": {
+    "mode": "multiphase",
+    "functions": 2,
+    "iterations": 12,
+    "seed": 7,
+    "init_radius": 4,
+    "init_band": 2,
+    "init_gap": 3
+  },
+  "made_by": "tools/volrover-goldens/make_inputs.py"
+}

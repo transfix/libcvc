@@ -1,0 +1,31 @@
+{
+  "library": "MSLevelSet",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "two_phase_pulls",
+  "input": "tools/volrover-goldens/inputs/levelset/phantom.u8",
+  "input_sha256": "f1d4d765d0dc1aade8d9c288482330c3d7bef6c8c05492122283d7939c51e7c3",
+  "dims": [
+    30,
+    30,
+    30
+  ],
+  "parameters": {
+    "mode": "two_phase",
+    "iterations": 8,
+    "mu": 100.0,
+    "nu": 40.0,
+    "lambda1": 1.5,
+    "lambda2": 0.75,
+    "epsilon": 1.5,
+    "delta_t": 0.02,
+    "init_radius": 4,
+    "init_band": 2,
+    "init_gap": 3
+  },
+  "inside": [
+    23666
+  ],
+  "fields_sha256": "ff13bd3d0d820723d72268d875069abd1f1e7c613aa75cf338fbb3422db16936",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

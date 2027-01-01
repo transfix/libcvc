@@ -50,6 +50,8 @@ set(CVC_PORT_TESTS
   gradient_vector_diffusion_test
   hls_surface_test
   hls_surface_intrinsics_test
+  level_set_test
+  level_set_intrinsics_test
   critical_points_test
   seed_generators_test
   volume_slice_test
@@ -138,6 +140,12 @@ target_compile_definitions(hls_surface_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 # hls_surface_intrinsics_test reads 1GRL and loads the hls_surface component from the source tree.
 target_compile_definitions(hls_surface_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# level_set_test compares the level-set segmentations with the legacy libraries' goldens
+# (tools/volrover-goldens), and level_set_intrinsics_test loads the level_set component.
+target_compile_definitions(level_set_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(level_set_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # segmentation_test compares the GenSeg port with the legacy library's goldens the same way, and

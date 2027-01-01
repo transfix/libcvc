@@ -113,6 +113,8 @@
 #include <cvc/volume/dicom.h>
 #include <cvc/volume/hls_surface.h>
 #include <cvc/volume/hls_surface_params.h>
+#include <cvc/volume/level_set.h>
+#include <cvc/volume/level_set_params.h>
 #include <cvc/volume/mat_file.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
@@ -964,6 +966,71 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote " << r.surface.num_tris() << " triangles over " << r.surface.num_points()
             << " of " << r.points << " points to " << output << " (" << r.inside_cells << " of "
             << r.cells << " Delaunay cells inside)\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc levelset: cvc::level_set_segmentation (cvc/volume/level_set.h), VolumeRover2's MSLevelSet,
+// HOLevelSet and MultiPhase segmentations
+// ---------------------------------------------------------------------------
+
+static int cmd_levelset(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc levelset - split a volume into regions of like intensity with level sets "
+      "(cvc::level_set_segmentation; VolumeRover2's MSLevelSet, HOLevelSet and MultiPhase "
+      "Segmentation)\n\n"
+      "Writes a label volume of bytes: 0 outside and 1 inside for --mode two_phase and "
+      "higher_order, and 0 .. 2^functions - 1 for --mode multiphase. --phi writes the level-set "
+      "functions too, positive inside: the boundary is their isosurface at 0 (cvc iso).\n\n"
+      "Examples:\n"
+      "  cvc levelset ct.rawiv ct_labels.rawiv --iterations 15\n"
+      "  cvc levelset ct.rawiv phases.rawiv --mode multiphase --functions 2 --phi phi.rawiv\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input volume (its first variable and timestep)")(
+      "output,o", po::value<std::string>()->required(), "output label volume")(
+      "phi", po::value<std::string>()->default_value(""),
+      "also write the level-set function here (several: NAME_0.ext, NAME_1.ext, ...)")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::level_set_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::level_set_params> pr =
+      cvc::params_from_options<cvc::level_set_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc levelset: " + pr.message());
+
+  const std::string output = vm["output"].as<std::string>(), phi = vm["phi"].as<std::string>();
+  cvc::level_set_stepper stepper(app, cvc::volume(app, vm["input"].as<std::string>()), pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc levelset: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  cvc::level_set_result r = stepper.take();
+  r.labels.write(output);
+  std::cout << "Wrote " << r.counts.size() << " phases (" << cvc::to_string(r.mode) << ", "
+            << r.iterations << " steps) to " << output << "\n";
+  for (std::size_t n = 0; n < r.counts.size(); ++n)
+    std::cout << "  " << n << ": " << r.counts[n] << " voxels, mean " << r.means[n] << "\n";
+  for (std::size_t n = 0; !phi.empty() && n < r.fields.size(); ++n) {
+    std::filesystem::path p(phi);
+    if (r.fields.size() > 1)
+      p.replace_filename(p.stem().string() + "_" + std::to_string(n) + p.extension().string());
+    r.fields[n].write(p.string());
+    std::cout << "Wrote its level-set function to " << p.string() << "\n";
+  }
   return 0;
 }
 
@@ -6228,6 +6295,7 @@ static const command_entry commands[] = {
   {"compare",        "Analysis",        "exact voxel comparison (nonzero exit on mismatch)", cmd_compare},
   {"segment",        "Analysis",        "seeded segmentation (GenSeg): labels and class volumes", cmd_segment},
   {"materials",      "Analysis",        "EM material classification: labels, Gaussians and roles", cmd_materials},
+  {"levelset",       "Analysis",        "split a volume into regions or phases with level sets", cmd_levelset},
   {"capsid-seeds",   "Analysis",        "seeds for a virus map: maxima kept for its T-number (VolUtils)", cmd_capsid_seeds},
   {"rotate-seeds",   "Analysis",        "N-fold rotational copies of seeds about an axis (VolUtils)", cmd_rotate_seeds},
 

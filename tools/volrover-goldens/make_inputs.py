@@ -10,7 +10,8 @@ inputs/pockettunnel/<case>.pts and <case>.json; each SecondaryStructures case is
 inputs/secondary/<case>.pts and <case>.json; each TightCocone case is
 inputs/tightcocone/<case>.json, with its own <case>.pts where it does not run on another
 library's; each HLevelSet case is inputs/hls/<case>.json, with its own <case>.pts where it does
-not run on another library's. Pure Python, no numpy.
+not run on another library's; each level-set segmentation case is inputs/levelset/<case>.json, on
+the phantom inputs/levelset/phantom.u8. Pure Python, no numpy.
 
     python3 tools/volrover-goldens/make_inputs.py                  # every library
     python3 tools/volrover-goldens/make_inputs.py --only skeleton  # one library
@@ -21,6 +22,7 @@ not run on another library's. Pure Python, no numpy.
     python3 tools/volrover-goldens/make_inputs.py --only tiler     # ContourTiler's series
     python3 tools/volrover-goldens/make_inputs.py --only secondary # SecondaryStructures' cases
     python3 tools/volrover-goldens/make_inputs.py --only hls       # HLevelSet's cases
+    python3 tools/volrover-goldens/make_inputs.py --only levelset  # the level-set segmentations'
 """
 
 import json
@@ -779,12 +781,70 @@ def write_hls_inputs():
         print("wrote", name, n, "points")
 
 
+# ---- The level-set segmentations (cvc::level_set_segmentation) ----
+# One phantom, inputs/levelset/phantom.u8: LEVELSET_N^3 bytes, x fastest. A bright body with a
+# darker core, a dim body beside it, and noise, so that the two-phase modes and the phases all have
+# something to find. Each case is inputs/levelset/<case>.json: the mode and its parameters
+# (cvc::level_set_params' names). The starting balls are smaller than the legacy's own (radius 10,
+# band 5, gap 5, which need 35 voxels a side and give one ball here), so that several start, and the
+# multiphase ones differ.
+
+LEVELSET_N = 30
+
+
+def levelset_phantom():
+    n, rnd, out = LEVELSET_N, lcg(61), bytearray()
+    for z in range(n):
+        for y in range(n):
+            for x in range(n):
+                v = 40.0
+                d = ((x - 11.0) / 7.5) ** 2 + ((y - 13.0) / 9.0) ** 2 + ((z - 15.0) / 10.0) ** 2
+                if d < 1.0:
+                    v = 120.0 if d < 0.2 else 210.0
+                elif (x - 22.5) ** 2 + (y - 19.0) ** 2 + (z - 13.0) ** 2 < 25.0:
+                    v = 120.0
+                out.append(int(v + 24.0 * (next(rnd) - 0.5)))
+    return bytes(out)
+
+
+LEVELSET_START = {"init_radius": 4, "init_band": 2, "init_gap": 3}
+LEVELSET_CASES = {
+    "two_phase": {"mode": "two_phase", "iterations": 12},
+    # The terms the dialogs' defaults leave equal or 0.
+    "two_phase_pulls": {"mode": "two_phase", "iterations": 8, "mu": 100.0, "nu": 40.0,
+                        "lambda1": 1.5, "lambda2": 0.75, "epsilon": 1.5, "delta_t": 0.02},
+    "higher_order": {"mode": "higher_order", "iterations": 12},
+    "multiphase_2": {"mode": "multiphase", "functions": 2, "iterations": 12, "seed": 7},
+    "multiphase_3": {"mode": "multiphase", "functions": 3, "iterations": 4, "seed": 0},
+}
+
+
+def write_levelset_inputs():
+    out_dir = os.path.join(HERE, "inputs", "levelset")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "phantom.u8"), "wb") as f:
+        f.write(levelset_phantom())
+    for name, p in LEVELSET_CASES.items():
+        meta = {
+            "library": {"two_phase": "MSLevelSet", "higher_order": "HigherOrderSegmentation",
+                        "multiphase": "MultiphaseSegmentation"}[p["mode"]],
+            "input": "levelset/phantom.u8",
+            "dims": [LEVELSET_N] * 3,
+            "parameters": {**p, **LEVELSET_START},
+            "made_by": "tools/volrover-goldens/make_inputs.py",
+        }
+        with open(os.path.join(out_dir, name + ".json"), "w", newline="\n") as f:
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+        print("wrote", name)
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--only",
                     choices=["genseg", "segmed", "skeleton", "secondary", "tiler",
-                             "pockettunnel", "tightcocone", "hls"],
+                             "pockettunnel", "tightcocone", "hls", "levelset"],
                     help="write only one library's inputs (the others stay as committed)")
     ap.add_argument("--case", action="append",
                     help="write only this GenSeg case (repeatable; the others stay as committed)")
@@ -803,8 +863,10 @@ def main():
         write_tightcocone_inputs()
     if args.only in (None, "hls"):
         write_hls_inputs()
+    if args.only in (None, "levelset"):
+        write_levelset_inputs()
     if args.only in ("skeleton", "segmed", "secondary", "tiler", "pockettunnel", "tightcocone",
-                     "hls"):
+                     "hls", "levelset"):
         return
     out_dir = os.path.join(HERE, "inputs", "genseg")
     os.makedirs(out_dir, exist_ok=True)

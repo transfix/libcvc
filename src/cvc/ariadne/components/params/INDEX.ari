@@ -315,6 +315,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::hls_surface_params's widgets with no window: include it in a window"
     args: { keys: "hls_surface.params" }
+  - component: level_set_panel
+    file: level_set_panel.ari
+    unit: level_set_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::level_set_params as a window"
+    args: { keys: "level_set.params", title: "Level-set segmentation", id: level_set_panel }
+  - component: level_set_params
+    file: level_set_panel.ari
+    unit: level_set_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::level_set_params's widgets with no window: include it in a window"
+    args: { keys: "level_set.params" }
   - component: volume_filter_panel
     file: volume_filter_panel.ari
     unit: volume_filter_panel

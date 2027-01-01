@@ -33,6 +33,7 @@
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
 #include <cvc/volume/hls_surface_params.h>
+#include <cvc/volume/level_set_params.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/seed_generators_params.h>
 #include <cvc/volume/segmentation_params.h>
@@ -93,6 +94,7 @@ std::vector<generated_table> generated() {
       table<cvc::surface_curation_params>("surface_curation_params"),
       table<cvc::super_secondary_params>("super_secondary_params"),
       table<cvc::hls_surface_params>("hls_surface_params"),
+      table<cvc::level_set_params>("level_set_params"),
   };
 }
 

@@ -623,6 +623,51 @@ platforms.
 ubuntu-24.04 with GCC makes the same files for the five small cases and, for `1grl`, the second
 marking's 187 segments (transfix/libcvc#1759's run).
 
+## LevelSet
+
+LevelSet is volrover's three level-set segmentations (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
+§2.4, V6): `src/MSLevelSet` (Tools > MSLevelSet, two phases), `src/HigherOrderSegmentation`
+(HOLevelSet) and `src/MultiphaseSegmentation`, all by O. Sharma. It needs no CGAL
+(`--libs levelset` builds it alone), and no CUDA: the legacy runs on a GPU, and each library keeps a
+CPU path beside its kernels.
+
+- **What is built:** the libraries' own sources, from copies patched in the build tree (a patch that
+  does not apply fails the configure): `levelset_legacy`, their CPU paths, which make the goldens;
+  and `levelset_legacy_gpu`, their kernels run one thread after another, for comparing the two by
+  hand. Both without FMA contraction, as the port is.
+- **What is shimmed:** `shim-levelset/`, the parts of CUDA 2's headers the sources use
+  (`cuda_cpu.h`: arrays, textures, vector types, the thread indices) on the CPU.
+- **Inputs:** `inputs/levelset/phantom.u8`, 30 x 30 x 30 bytes: shapes of three intensities in noise;
+  `inputs/levelset/<case>.json`, the parameters. `make_inputs.py --only levelset` wrote them.
+- **Goldens:** for each case, in `src/cvc/tests/data/volrover-goldens/levelset/`:
+  - `<case>.f32`: the level-set functions one after another, float32 little-endian, x fastest;
+  - `<case>.json`: the parameters, each function's voxels inside, the volrover commit, the platform
+    and the SHA-256.
+
+| Case | Parameters | What it covers |
+|---|---|---|
+| `two_phase` | 12 iterations | MSLevelSet with its dialog's pulls |
+| `two_phase_pulls` | 8 iterations, mu 100, nu 40, lambda 1.5 and 0.75, epsilon 1.5, delta_t 0.02 | each of its parameters off its default |
+| `higher_order` | 12 iterations | the cubic-spline curvature |
+| `multiphase_2` | 2 functions, 12 iterations | four phases |
+| `multiphase_3` | 3 functions, 4 iterations | eight phases |
+
+All five start from balls of radius 4 (band 2, gap 3), which fit the small phantom.
+
+`level_set_test` (`LevelSetLegacy.TheFunctionsAreVolumeRovers`) runs the port with
+`volrover_quirks` on every case. Built by the same compiler the two are equal **bit for bit**. The
+one call that another C library rounds differently is `atanf`, in every voxel's side. A last bit
+there moves every function a little each step, within 1e-4 voxel, but for `higher_order`: with a
+quarter to a half of the calls moved by a last bit, about 120 of its 27,000 voxels moved further,
+the worst by 0.16. So the test and `--check` ask that at most one voxel in a hundred is more than
+1e-2 away, none a whole voxel, and that no voxel changes sides unless it is that close to 0.
+
+The kernels give `two_phase`'s functions bit for bit too. `higher_order`'s give other values than
+its own CPU path (4.7 voxels apart at the worst after one step) though the two end with the same
+voxels inside; the port follows the CPU path.
+
+**Platforms:** the goldens were made on Windows with MSVC 2022.
+
 ## HLevelSet
 
 HLevelSet is `src/HLevelSet`, VolumeRover2's Tools > HLS Surface: Xu and Li's higher-order level

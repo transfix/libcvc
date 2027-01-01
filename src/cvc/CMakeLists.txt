@@ -236,6 +236,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/hls_surface.h
   ../../inc/cvc/volume/hls_surface_params.h
   ../../inc/cvc/volume/hls_surface_intrinsics.h
+  ../../inc/cvc/volume/level_set.h
+  ../../inc/cvc/volume/level_set_params.h
+  ../../inc/cvc/volume/level_set_intrinsics.h
   ../../inc/cvc/volume/seed_generators.h
   ../../inc/cvc/volume/seed_generators_params.h
   ../../inc/cvc/volume/segmentation_intrinsics.h
@@ -457,6 +460,8 @@ set(SOURCE_FILES
   volume/hls/points_kernels.cpp
   volume/hls/ses_kernels.cpp
   volume/hls/hls_surface_intrinsics.cpp
+  volume/level_set/level_set.cpp
+  volume/level_set/level_set_intrinsics.cpp
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
@@ -1013,8 +1018,10 @@ endif()
 # float expressions, and its flow tests float thresholds (the narrow band, the shell's distance):
 # a contracted multiply-add would move a voxel across one, so it is built without contraction, as
 # tools/volrover-goldens and tools/texmol-goldens build the legacy code.
+# The level-set segmentation (volume/level_set/, V6) is built the same way for the same reason: its
+# sweeps test the sign of float sums, and tools/volrover-goldens builds the legacy code so.
 set(_cvc_hls_exact_sources volume/hls/hls_surface.cpp volume/hls/points_kernels.cpp
-                           volume/hls/ses_kernels.cpp)
+                           volume/hls/ses_kernels.cpp volume/level_set/level_set.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_hls_exact_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

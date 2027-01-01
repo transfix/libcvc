@@ -1,0 +1,24 @@
+# component.ari — level_set_intrinsics_test's document: the level_set component
+# (cvc://components/volume/level_set.ari) over a volume the app makes (the test's generator, a ball
+# in noise), its job under `ls`. The test clicks Run once the volume is ready; on_tick puts the
+# labels in the app's own dataset `regions` after each step, and the level-set functions there at
+# the end.
+
+meta:
+  name: level set component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/volume/level_set.ari
+
+data:
+  ct:
+    generate: level_set_test_ball
+
+init: (data-new "regions")
+
+on_tick: (level-set-step "ls" "regions")
+
+windows:
+  - include: level_set
+    args: { data: ct, job: ls, title: Regions }
