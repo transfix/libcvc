@@ -231,7 +231,7 @@ TYPED_TEST(HostHandles, OnlyTheHostSendsOnItsOwnChannel) {
   ASSERT_TRUE(this->sched.declare_channel(key, {64, true, channel_full::wait, {}, true}));
   const int p = this->start(
       R"S((try (begin (msg-send "proc.1.exit" "forged") "sent")
-               (catch (PermissionError e) (str "refused: " (get-attr e "message")))))S");
+               (catch (PermissionError e) (str-concat "refused: " (get-attr e "message")))))S");
   this->run();
   const std::string said = this->text(p);
   EXPECT_EQ(said.rfind("refused: msg-send: 'proc.1.exit'", 0), 0u) << said;
