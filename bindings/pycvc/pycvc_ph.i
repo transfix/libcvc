@@ -16,6 +16,8 @@
 %{
 #include <algorithm>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/floating.h>
+#include <cvc/ph/go2_push.h>
 #include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
 #include <cvc/ph/query.h>
@@ -113,6 +115,10 @@ PyObject *ph_list(const double *v, size_t n) {
 %feature("kwargs") pycvc::ph_arm_json;
 %feature("kwargs") pycvc::ph_arm_study;
 %feature("kwargs") pycvc::ph_go2_leg_json;
+%feature("kwargs") pycvc::ph_go2_json;
+%feature("kwargs") pycvc::ph_go2_push_study;
+%feature("kwargs") pycvc::ph_composite::floating_state;
+%feature("kwargs") pycvc::ph_composite::floating_coordinates;
 
 %inline %{
 namespace pycvc {
@@ -171,13 +177,16 @@ public:
 
   // A rollout of `steps` steps from x0 under u (one row held, or one row per step). Returns
   // {"x": (steps + 1, state_dim) array, "H", "dH", "supplied", "dissipated", "residual" (per step),
-  // "iterations", "converged", "report"}.
+  // "iterations", "capped" (a Picard solve at max_iter), "unsolved_stages" (Cayley coupling stages
+  // left unsolved), "converged" (all steps), "report"}. frozen_coupling: the Cayley coupling on
+  // frozen blocks (transition_opts::frozen_coupling).
   PyObject *simulate(PyObject *x0, PyObject *u = nullptr, int steps = 100, double dt = 0.01,
                      const std::string &scheme = "split", const std::string &coupling = "midpoint",
                      int substeps = 2, int local_substeps = 1, int max_iter = 10, double tol = 1e-6,
-                     const std::string &order = "coupling_outside") const {
+                     const std::string &order = "coupling_outside", bool frozen_coupling = true) const {
     cvc::ph::transition_opts o;
     o.dt = dt;
+    o.frozen_coupling = frozen_coupling;
     o.scheme = cvc::ph::step_scheme_of(scheme);
     o.coupling = cvc::ph::coupling_scheme_of(coupling);
     o.order = cvc::ph::split_order_of(order);
@@ -214,6 +223,8 @@ public:
     for (size_t k = 0; k < r.x.size(); ++k)
       H[k] = s_.energy(r.x[k].data());
     PyObject *its = PyList_New(static_cast<Py_ssize_t>(r.stats.size()));
+    PyObject *capped = PyList_New(static_cast<Py_ssize_t>(r.stats.size()));
+    PyObject *unsolved = PyList_New(static_cast<Py_ssize_t>(r.stats.size()));
     bool converged = true;
     for (size_t k = 0; k < r.ledger.size(); ++k) {
       dH.push_back(r.ledger[k].dH);
@@ -221,6 +232,8 @@ public:
       dis.push_back(r.ledger[k].dissipated);
       res.push_back(r.ledger[k].residual);
       PyList_SET_ITEM(its, static_cast<Py_ssize_t>(k), PyLong_FromLong(r.stats[k].iterations));
+      PyList_SET_ITEM(capped, static_cast<Py_ssize_t>(k), PyBool_FromLong(r.stats[k].capped));
+      PyList_SET_ITEM(unsolved, static_cast<Py_ssize_t>(k), PyLong_FromLong(r.stats[k].unsolved_stages));
       converged = converged && r.stats[k].converged;
     }
     PyObject *d = PyDict_New();
@@ -235,6 +248,8 @@ public:
     put("dissipated", ph_list(dis.data(), dis.size()));
     put("residual", ph_list(res.data(), res.size()));
     put("iterations", its);
+    put("capped", capped);
+    put("unsolved_stages", unsolved);
     put("converged", PyBool_FromLong(converged));
     put("report", PyUnicode_FromString(cvc::ph::describe(s_, o, r).c_str()));
     return d;
@@ -350,6 +365,36 @@ public:
   // The system as cvc-ph-system/1 text (system_json).
   std::string system_json() const { return cvc::ph::system_json(s_); }
 
+  // A floating base's state (block `block`, floating.h) from MuJoCo's qpos and qvel: that block's
+  // state alone (floating_state).
+  PyObject *floating_state(PyObject *qpos, PyObject *qvel, int block = 0) const {
+    const std::vector<double> x =
+        cvc::ph::floating_state(floating(block), ph_floats(qpos, "qpos"), ph_floats(qvel, "qvel"));
+    return ph_list(x.data(), x.size());
+  }
+
+  // MuJoCo's qpos and qvel from the composite's state x (its block `block`, a floating base):
+  // {"qpos", "qvel"} (floating_coordinates).
+  PyObject *floating_coordinates(PyObject *x, int block = 0) const {
+    const cvc::ph::floating_law &L = floating(block);
+    const std::vector<double> xs = state(x);
+    std::vector<double> qpos, qvel;
+    cvc::ph::floating_coordinates(L, xs.data() + s_.state_offset(block), qpos, qvel);
+    PyObject *p = ph_list(qpos.data(), qpos.size()), *v = ph_list(qvel.data(), qvel.size());
+    PyObject *d = Py_BuildValue("{s:O,s:O}", "qpos", p, "qvel", v);
+    Py_DECREF(p);
+    Py_DECREF(v);
+    return d;
+  }
+
+  // The whole state of a Go2 on the floor (ph_go2_json) for MuJoCo's qpos and qvel: the floating
+  // base's, then each contact's compression from the floor at z = 0 (go2_on_ground_state).
+  PyObject *go2_state(PyObject *qpos, PyObject *qvel) const {
+    const std::vector<double> x =
+        cvc::ph::go2_on_ground_state(s_, ph_floats(qpos, "qpos"), ph_floats(qvel, "qvel"));
+    return ph_list(x.data(), x.size());
+  }
+
   // The power balance at random states (check_balance_random): the worst relative errors.
   PyObject *check(int samples = 100, unsigned seed = 1, double scale = 1.0) const {
     const cvc::ph::balance_summary b = cvc::ph::check_balance_random(s_, samples, seed, scale);
@@ -359,6 +404,17 @@ public:
 
 private:
   cvc::ph::composite s_;
+
+  const cvc::ph::floating_law &floating(int block) const {
+    if (block < 0 || block >= s_.blocks())
+      throw std::out_of_range("ph_composite: no block " + std::to_string(block));
+    const auto *L = dynamic_cast<const cvc::ph::floating_law *>(&s_.law(block));
+    if (!L)
+      throw std::invalid_argument("ph_composite: block " + std::to_string(block) + " (" +
+                                  s_.name(block) + ") is a " + s_.law(block).kind() +
+                                  " law, not a floating base");
+    return *L;
+  }
 
   std::vector<double> state(PyObject *x) const {
     std::vector<double> v = ph_floats(x, "x");
@@ -674,6 +730,69 @@ std::string ph_go2_leg_json(const std::string &leg = "FL", double stiffness = 2.
   const int b = s.add_block(cvc::ph::go2_leg_law(cvc::ph::go2_leg_of(leg)), leg);
   cvc::ph::attach_contact(s, b, 2, stiffness, damping, "ground");
   return cvc::ph::system_json(s);
+}
+
+// The floating Go2 on MuJoCo's floor (go2_on_ground: block "go2", then the feet's and body points'
+// MuJoCo contacts), as cvc-ph-system/1 text. The defaults are the push study's model: go2.xml's
+// dry friction on, the 42 body points on. Give it its state with ph_composite.go2_state(qpos,
+// qvel), and simulate it with coupling="cayley", order="inputs_with_coupling", substeps=1, dt 5e-4.
+std::string ph_go2_json(bool dry_friction = true, bool body_contacts = true, double frictionloss = 0.2,
+                        double damping = 2.0, double armature = 0.01, double foot_radius = 0.022) {
+  cvc::ph::go2_body_options o;
+  o.dry_friction = dry_friction;
+  o.body_contacts = body_contacts;
+  o.frictionloss = frictionloss;
+  o.damping = damping;
+  o.armature = armature;
+  o.foot_radius = foot_radius;
+  return cvc::ph::system_json(cvc::ph::go2_on_ground(cvc::ph::go2_body_law(o)));
+}
+
+// The Go2 push study (go2_push.h, `cvc ph go2-push`), MuJoCo the truth, on the Menagerie's
+// unitree_go2/scene.xml: the result as a dict (to_json's fields: "fell", "failure_step",
+// "forecast_rmse", "joint_error", "books": {"mujoco", "forecast"}, "retaken", "unsolved", ...).
+// Raises RuntimeError without MuJoCo (CVC_WITH_MUJOCO).
+PyObject *ph_go2_push_study(const std::string &model, double push = 1.0, const std::string &axis = "y",
+                            double horizon = 0.48, double delay = 0.02, double settle = 1.5,
+                            double evaluate = 2.8, int substeps = 4, bool dry_friction = true,
+                            bool body_contacts = true, bool frozen_coupling = true, double kp = 60.0,
+                            double kd = 2.0) {
+  cvc::ph::go2_push_options o;
+  o.model = model;
+  o.push = push;
+  if (axis != "x" && axis != "y")
+    throw std::invalid_argument("ph_go2_push_study: axis is 'x' or 'y'");
+  o.axis = axis == "x" ? 0 : 1;
+  o.horizon = horizon;
+  o.delay = delay;
+  o.settle = settle;
+  o.evaluate = evaluate; // (at least delay + horizon: the study refuses less)
+  o.substeps = substeps;
+  o.dry_friction = dry_friction;
+  o.body_contacts = body_contacts;
+  o.frozen_coupling = frozen_coupling;
+  o.kp = kp;
+  o.kd = kd;
+  std::string json, err;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    json = cvc::ph::to_json(cvc::ph::go2_push_study(o));
+  } catch (const std::exception &e) {
+    err = e.what();
+    if (err.empty())
+      err = "ph_go2_push_study failed";
+  }
+  Py_END_ALLOW_THREADS
+  if (!err.empty())
+    throw std::runtime_error(err);
+  PyObject *mod = PyImport_ImportModule("json");
+  if (!mod)
+    throw std::runtime_error("ph_go2_push_study: no json module");
+  PyObject *out = PyObject_CallMethod(mod, "loads", "s", json.c_str());
+  Py_DECREF(mod);
+  if (!out)
+    throw std::runtime_error("ph_go2_push_study: its result did not parse");
+  return out;
 }
 
 // A Go2 foot in the base frame at the leg's joint angles q: {"r": [x, y, z], "jacobian": 3 rows}.

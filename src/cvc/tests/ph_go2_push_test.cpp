@@ -338,6 +338,101 @@ TEST(PhSoftContact, TheEnergyFollowsASteepCurve) {
     }
 }
 
+TEST(PhSoftContact, TheGo2OnTheGroundRoundTripsThroughFiles) {
+  // go2_on_ground (the study's model) writes to cvc-ph-system/1 and reads back as the same system:
+  // the same text, the same state for MuJoCo's qpos and qvel, and the same steps bit for bit. A
+  // soft contact's every parameter crosses.
+  go2_body_options o;
+  o.dry_friction = true;
+  o.body_contacts = true;
+  const composite s = go2_on_ground(go2_body_law(o));
+  ASSERT_EQ(s.blocks(), 1 + 4 + 42);
+  EXPECT_EQ(s.name(1), "FL");
+  const std::string text = system_json(s);
+  const composite back = parse_system(text);
+  EXPECT_EQ(system_json(back), text);
+  vecd qpos = {0.02, -0.01, 0.27, 1.0, 0.0, 0.0, 0.0};
+  for (int l = 0; l < 4; ++l)
+    qpos.insert(qpos.end(), {0.0, 0.9, -1.8});
+  vecd qvel(18, 0.0);
+  qvel[1] = 0.6; // pushed sideways
+  vecd a = go2_on_ground_state(s, qpos, qvel), b = go2_on_ground_state(back, qpos, qvel);
+  ASSERT_EQ(a, b);
+  for (int l = 0; l < 4; ++l)
+    EXPECT_GT(a[s.state_offset(1 + l)], 0.0) << "foot " << l << " touches";
+  const vecd u(s.input_dim(), 0.0);
+  for (int k = 0; k < 40; ++k) {
+    step(s, forecast_step(true), u.data(), a.data());
+    step(back, forecast_step(true), u.data(), b.data());
+  }
+  EXPECT_EQ(a, b);
+  soft_contact_spec p;
+  p.stiffness = 1234.5;
+  p.offset = -0.003;
+  p.dmin = 0.2;
+  p.dmax = 0.97;
+  p.width = 0.004;
+  p.midpoint = 0.3;
+  p.power = 3.5;
+  const law_ptr c = parse_law(law_json(soft_contact_law(p)));
+  const soft_contact_spec &q = dynamic_cast<const soft_contact_law &>(*c).spec();
+  EXPECT_EQ(q.stiffness, p.stiffness);
+  EXPECT_EQ(q.offset, p.offset);
+  EXPECT_EQ(q.dmin, p.dmin);
+  EXPECT_EQ(q.dmax, p.dmax);
+  EXPECT_EQ(q.width, p.width);
+  EXPECT_EQ(q.midpoint, p.midpoint);
+  EXPECT_EQ(q.power, p.power);
+  // The state follows each contact's pairing, not its block's place: the same system with its
+  // blocks in another order (a file's) gets every contact the same compression, by name.
+  std::string swapped = text;
+  const size_t blocks = swapped.find("\"blocks\": ["); // (the limbs carry these names too)
+  const size_t fl = swapped.find("{\"name\": \"FL\"", blocks),
+               rr = swapped.find("{\"name\": \"RR\"", blocks);
+  ASSERT_TRUE(fl != std::string::npos && rr != std::string::npos);
+  const size_t fl_end = swapped.find('}', fl), rr_end = swapped.find('}', rr);
+  const std::string fl_block = swapped.substr(fl, fl_end - fl + 1),
+                    rr_block = swapped.substr(rr, rr_end - rr + 1);
+  swapped.replace(rr, rr_block.size(), fl_block);
+  swapped.replace(fl, fl_block.size(), rr_block);
+  const composite other = parse_system(swapped);
+  ASSERT_EQ(other.name(1), "RR");
+  qpos[3] = 0.98; // pitched, so the feet's heights differ
+  qpos[5] = 0.2;
+  const vecd mine = go2_on_ground_state(s, qpos, qvel),
+             theirs = go2_on_ground_state(other, qpos, qvel);
+  for (int i = 1; i < s.blocks(); ++i) {
+    const int j = other.find(s.name(i));
+    EXPECT_EQ(mine[s.state_offset(i)], theirs[other.state_offset(j)]) << s.name(i);
+  }
+  EXPECT_NE(mine[s.state_offset(1)], mine[s.state_offset(4)]);
+  // It refuses what is not a floating base on soft contacts at its z ports: a leg, contacts paired
+  // with nothing, a contact on an x port.
+  composite leg;
+  leg.add_block(go2_leg_law(go2_leg::front_left), "FL");
+  EXPECT_THROW(go2_on_ground_state(leg, qpos, qvel), std::invalid_argument);
+  composite loose;
+  const auto go2 = go2_body_law();
+  loose.add_block(go2, "go2");
+  for (int l = 0; l < 4; ++l)
+    loose.add_block(std::make_shared<soft_contact_law>(go2_foot_contact(*go2, go2_leg(l)).contact));
+  EXPECT_THROW(go2_on_ground_state(loose, qpos, qvel), std::invalid_argument);
+  composite sideways;
+  sideways.add_block(go2, "go2");
+  attach_foot(sideways, 0, 0, go2_foot_contact(*go2, go2_leg::front_left), "FL");
+  sideways.connect(0, 2, 1, 0, 1.0);  // cancel the z pairing attach_foot made
+  sideways.connect(0, 0, 1, 0, -1.0); // and pair the contact with the foot's x port
+  EXPECT_THROW(go2_on_ground_state(sideways, qpos, qvel), std::invalid_argument);
+  // The feet's contacts are the given Go2's: its armature changes its calves' invweight0.
+  go2_body_options heavy;
+  heavy.armature = 0.05;
+  const auto H = go2_body_law(heavy);
+  const composite on = go2_on_ground(H);
+  const double k = dynamic_cast<const soft_contact_law &>(on.law(1)).spec().stiffness;
+  EXPECT_EQ(k, go2_foot_contact(*H, go2_leg::front_left).contact.stiffness);
+  EXPECT_GT(k, 1.2 * go2_foot_contact(go2_leg::front_left).contact.stiffness);
+}
+
 TEST(PhSoftContact, APuckOnMujocosContactSteps) {
   // A 2 kg point on a MuJoCo contact (impratio 100, friction 0.8) under gravity and a sideways
   // push, from a state where plain Newton on the coupling stalled, sliding into the cone's stick

@@ -428,6 +428,66 @@ TEST(PhFloating, DampingWithDryFrictionNeverGainsEnergy) {
   EXPECT_EQ(x, x0);
 }
 
+TEST(PhFloating, AFloatingBaseRoundTripsThroughFiles) {
+  // The Go2 with dry friction and its body points, and a spec with every flag the other way (a
+  // turned body, odd gravity, no wrench or point inputs, generalized forces): law_json reads back
+  // as the same law, field for field and at random states, and writes the same text again.
+  go2_body_options o;
+  o.dry_friction = true;
+  o.body_contacts = true;
+  floating_spec odd = go2_body_spec(o);
+  odd.body.quat = {0.9, 0.1, -0.3, 0.2};
+  odd.gravity = 3.72;
+  odd.body_wrench = false;
+  odd.point_forces = false;
+  odd.generalized = true;
+  odd.points[3].components = {2};
+  for (const floating_spec &spec : {go2_body_spec(o), odd}) {
+    const floating_law L(spec);
+    const std::string text = law_json(L);
+    const law_ptr back = parse_law(text);
+    ASSERT_EQ(back->kind(), "floating");
+    EXPECT_EQ(law_json(*back), text);
+    const auto &F = dynamic_cast<const floating_law &>(*back);
+    ASSERT_EQ(F.state_dim(), L.state_dim());
+    ASSERT_EQ(F.port_dim(), L.port_dim());
+    ASSERT_EQ(F.input_dim(), L.input_dim());
+    rng g(31);
+    const int n = L.state_dim(), m = L.port_dim(), k = L.input_dim();
+    for (int t = 0; t < 5; ++t) {
+      const vecd x = random_state(L, g, 1.0);
+      vecd e1(n), e2(n), J1(size_t(n) * n), J2(J1.size()), R1(J1.size()), R2(J1.size());
+      vecd B1(size_t(n) * m), B2(B1.size()), G1(size_t(n) * k), G2(G1.size());
+      EXPECT_EQ(F.energy(x.data()), L.energy(x.data()));
+      L.effort(x.data(), e1.data());
+      F.effort(x.data(), e2.data());
+      L.structure(x.data(), J1.data(), R1.data());
+      F.structure(x.data(), J2.data(), R2.data());
+      L.port_map(x.data(), B1.data());
+      F.port_map(x.data(), B2.data());
+      L.input_map(x.data(), G1.data());
+      F.input_map(x.data(), G2.data());
+      EXPECT_EQ(e1, e2);
+      EXPECT_EQ(J1, J2);
+      EXPECT_EQ(R1, R2);
+      EXPECT_EQ(B1, B2);
+      EXPECT_EQ(G1, G2);
+    }
+  }
+  // What is wrong is said: no body, a flag that is not a boolean, a limb with no chain.
+  EXPECT_THROW(parse_law(R"({"format": "cvc-ph-law/1", "kind": "floating"})"), std::runtime_error);
+  std::string bad = law_json(floating_law(go2_body_spec()));
+  bad.replace(bad.find("\"generalized\": false"), 20, "\"generalized\": \"no\"");
+  EXPECT_THROW(parse_law(bad), std::runtime_error);
+  std::string nochain = law_json(floating_law(go2_body_spec()));
+  nochain.replace(nochain.find("\"chain\""), 7, "\"chains\"");
+  EXPECT_THROW(parse_law(nochain), std::runtime_error);
+  // A port component is a whole number (1.5 was read as 1).
+  std::string half = law_json(floating_law(go2_body_spec()));
+  half.replace(half.find("\"components\": [0, 1, 2]"), 24, "\"components\": [0, 1.5, 2]");
+  EXPECT_THROW(parse_law(half), std::runtime_error);
+}
+
 TEST(PhFloating, TheFrozenViewIsTheLaw) {
   // freeze(): the momenta active, B and G the law's maps, the effort the law's on them and its
   // Jacobian M^-1.

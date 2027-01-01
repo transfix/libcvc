@@ -72,6 +72,8 @@ def plane(slope_deg=0.0, half=3.0, cell=0.05):
 if not pycvc.mujoco_available():
     check(pycvc.mujoco_version() == "", "no version without MuJoCo")
     expect_raises(lambda: pycvc.mujoco_robot("scene.xml", terrain=plane()), "robot without MuJoCo")
+    if hasattr(pycvc, "ph_go2_push_study"):
+        expect_raises(lambda: pycvc.ph_go2_push_study("scene.xml"), "the push study without MuJoCo")
     print(f"pycvc.mujoco_robot: built without MuJoCo, {checks} checks passed")
     raise SystemExit(0)
 check(pycvc.mujoco_version().startswith("MuJoCo 4."), pycvc.mujoco_version())
@@ -239,5 +241,17 @@ expect_raises(lambda: go2.apply_wrench(0, (1.0, 0.0, 0.0)), "pushing the world")
 expect_raises(lambda: pycvc.mujoco_robot(scene, terrain=field, floor="none"), "no such floor")
 quiet = pycvc.mujoco_robot(scene, terrain=field, energy=False)
 expect_raises(quiet.energy, "energy when built without it")
+
+# ── 8. the Go2 push study (cvc::ph, pycvc.ph_go2_push_study): MuJoCo the truth ──
+if hasattr(pycvc, "ph_go2_push_study"):
+    st = pycvc.ph_go2_push_study(scene, push=1.0, horizon=0.16)
+    check(not st["fell"] and st["compared"] == 8 and st["unsolved"] == 0, f"a 1 m/s push: {st['fell']}")
+    check(st["forecast_rmse"] < 0.01 and st["replay_rmse"] < 1e-3,
+          f"the forecast follows MuJoCo: {st['forecast_rmse']}, replay {st['replay_rmse']}")
+    check(abs(st["books"]["forecast"]["residual"]) < 1e-3, "the forecast's books close")
+    expect_raises(lambda: pycvc.ph_go2_push_study(scene, horizon=0.05), "a horizon of 2.5 control steps")
+    expect_raises(lambda: pycvc.ph_go2_push_study(scene, axis="z"), "an axis that is not x or y")
+    expect_raises(lambda: pycvc.ph_go2_push_study(scene, horizon=0.48, evaluate=0.3),
+                  "an evaluation window shorter than the decision and the horizon")
 
 print(f"pycvc.mujoco_robot: {checks} checks passed")

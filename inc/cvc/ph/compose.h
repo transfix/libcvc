@@ -583,15 +583,16 @@ void write_csv(std::ostream &out, const composite &s, const transition_opts &o,
                const rollout_result &r);
 
 // ── files ───────────────────────────────────────────────────────────────────────────────────────
-// "cvc-ph-law/1": {"format", "kind": "linear" | "canonical" | "contact", ...}; "cvc-ph-system/1":
-// {"format", "laws": {name: law}, "blocks": [{"name", "law"}], "couplings": [{"type": "pair" |
-// "incidence" | "skew" | "damper", ...}]}. The fields are in docs/PH_COMPOSE.md. Both throw
-// std::runtime_error on a file they cannot read.
+// "cvc-ph-law/1": {"format", "kind": "linear" | "canonical" | "contact" | "soft_contact" |
+// "floating", ...}; "cvc-ph-system/1": {"format", "laws": {name: law}, "blocks": [{"name",
+// "law"}], "couplings": [{"type": "pair" | "incidence" | "skew" | "damper" | "friction", ...}]}.
+// The fields are in docs/PH_COMPOSE.md. Both throw std::runtime_error on a file they cannot read.
 
 // The same formats written out: every law in full (numbers to 17 digits), each shared law once,
 // the pairing as "pair" couplings (its upper triangle) and the dampers as "damper" couplings, so a
 // file read back gives the same composite. A block without a name is written as "b<index>". Laws
-// other than linear_law, canonical_law and contact_law throw std::invalid_argument.
+// other than linear_law, canonical_law, contact_law, soft_contact_law (mechanical.h) and
+// floating_law (floating.h) throw std::invalid_argument.
 std::string law_json(const block_law &law);
 std::string system_json(const composite &s);
 

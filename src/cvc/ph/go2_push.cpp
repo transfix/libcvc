@@ -172,26 +172,11 @@ go2_push_result go2_push_study(const go2_push_options &o) {
   t.solve.tol = 1e-10;
   t.solve.max_iter = 40;
   t.frozen_coupling = o.frozen_coupling;
-  composite s;
-  const int body = s.add_block(L, "go2");
-  std::vector<int> contacts;
-  for (int l = 0; l < 4; ++l) {
-    const go2_leg leg = static_cast<go2_leg>(l);
-    contacts.push_back(attach_foot(s, body, 3 * l, go2_foot_contact(leg), to_string(leg)));
-  }
-  for (int k = 0; k < L->points(); ++k)
-    contacts.push_back(
-        attach_foot(s, body, L->point_port(k), go2_body_contact(*L, k), L->spec().points[k].name));
-  vecd x(s.state_dim(), 0.0);
-  {
-    const vecd xb = floating_state(*L, qpos0, qvel0);
-    std::copy(xb.begin(), xb.end(), x.begin());
-    // Each contact's compression: the floor (z = 0) less its point's height.
-    for (int l = 0; l < 4; ++l)
-      x[s.state_offset(contacts[l])] = -L->point(xb.data(), l)[2];
-    for (int k = 0; k < L->points(); ++k)
-      x[s.state_offset(contacts[4 + k])] = -L->body_point_position(xb.data(), k)[2];
-  }
+  const composite s = go2_on_ground(L);
+  std::vector<int> contacts; // blocks 1 on: the feet, then the body points
+  for (int i = 1; i < s.blocks(); ++i)
+    contacts.push_back(i);
+  vecd x = go2_on_ground_state(s, qpos0, qvel0);
   composite sr;
   sr.add_block(Lr, "go2");
   vecd xr = floating_state(*Lr, qpos0, qvel0);

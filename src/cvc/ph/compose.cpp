@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/floating.h>
+#include <cvc/ph/mechanical.h>
 #include <cvc/ph/rng.h>
 #include <filesystem>
 #include <fstream>
@@ -2336,6 +2338,35 @@ std::array<double, 3> triple(const pt::ptree &t, const std::string &what) {
 
 // "key": [{"offset": [[x, y, z], ...], "axis": [[x, y, z], ...], "point": [x, y, z],
 //          "components": [0, 1, 2]}, ...]
+std::string num(double v); // %.17g, classic locale (with the writers below)
+
+// Whole numbers at key (port components): a value that is not an integer is an error.
+std::vector<int> integers(const pt::ptree &t, const std::string &key, const std::string &what) {
+  std::vector<int> out;
+  for (double v : numbers(t, key, what)) {
+    if (!(v == std::floor(v)) || std::fabs(v) > 1e9)
+      file_error(what + "." + key + ": '" + num(v) + "' is not an integer");
+    out.push_back(static_cast<int>(v));
+  }
+  return out;
+}
+
+serial_chain read_chain(const pt::ptree &c, const std::string &w) {
+  serial_chain ch;
+  for (const char *f : {"offset", "axis"}) {
+    auto rows = c.get_child_optional(f);
+    if (!rows)
+      file_error(w + " has no " + f);
+    for (const auto &r : *rows)
+      (std::string(f) == "offset" ? ch.offset : ch.axis).push_back(triple(r.second, w + "." + f));
+  }
+  if (auto p = c.get_child_optional("point"))
+    ch.point = triple(*p, w + ".point");
+  if (c.get_child_optional("components"))
+    ch.components = integers(c, "components", w);
+  return ch;
+}
+
 std::vector<serial_chain> read_points(const pt::ptree &t, const std::string &key,
                                       const std::string &what) {
   std::vector<serial_chain> out;
@@ -2343,27 +2374,96 @@ std::vector<serial_chain> read_points(const pt::ptree &t, const std::string &key
   if (!P)
     return out;
   int k = 0;
-  for (const auto &kv : *P) {
-    const std::string w = what + "." + key + "[" + std::to_string(k++) + "]";
-    const pt::ptree &c = kv.second;
-    serial_chain ch;
-    for (const char *f : {"offset", "axis"}) {
-      auto rows = c.get_child_optional(f);
-      if (!rows)
-        file_error(w + " has no " + f);
-      for (const auto &r : *rows)
-        (std::string(f) == "offset" ? ch.offset : ch.axis).push_back(triple(r.second, w + "." + f));
-    }
-    if (auto p = c.get_child_optional("point"))
-      ch.point = triple(*p, w + ".point");
-    if (c.get_child_optional("components")) {
-      ch.components.clear();
-      for (double v : numbers(c, "components", w))
-        ch.components.push_back(static_cast<int>(v));
-    }
-    out.push_back(std::move(ch));
-  }
+  for (const auto &kv : *P)
+    out.push_back(read_chain(kv.second, what + "." + key + "[" + std::to_string(k++) + "]"));
   return out;
+}
+
+// true or false at key, or the fallback when the key is missing.
+bool boolean(const pt::ptree &t, const std::string &key, bool fallback, const std::string &what) {
+  auto v = t.get_child_optional(key);
+  if (!v)
+    return fallback;
+  if (v->data() != "true" && v->data() != "false")
+    file_error(what + "." + key + ": '" + v->data() + "' is not true or false");
+  return v->data() == "true";
+}
+
+// A rigid body's inertial: {"mass", "com" (3), "quat" (4, w x y z), "diag" (3)}; com and quat
+// default to the body's origin and axes.
+rigid_inertial read_inertial(const pt::ptree &t, const std::string &what) {
+  rigid_inertial b;
+  b.mass = number(t, "mass", what);
+  auto fixed = [&](const char *key, size_t n, bool required) {
+    const vecd v = numbers(t, key, what);
+    if ((required || !v.empty()) && v.size() != n)
+      file_error(what + "." + key + " needs " + std::to_string(n) + " numbers");
+    return v;
+  };
+  const vecd com = fixed("com", 3, false), quat = fixed("quat", 4, false),
+             diag = fixed("diag", 3, true);
+  if (!com.empty())
+    b.com = {com[0], com[1], com[2]};
+  if (!quat.empty())
+    b.quat = {quat[0], quat[1], quat[2], quat[3]};
+  b.diag = {diag[0], diag[1], diag[2]};
+  return b;
+}
+
+// A floating base (floating.h): {"body": inertial, "limbs": [{"name", "chain", "links": [inertial,
+// one per joint], "armature", "damping", "radius", "frictionloss", "friction_damping"}], "points":
+// [{"name", "joint", "point", "radius", "components"}], "gravity", "body_wrench", "point_forces",
+// "generalized"}.
+law_ptr read_floating(const pt::ptree &t, const std::string &what) {
+  floating_spec s;
+  auto body = t.get_child_optional("body");
+  if (!body)
+    file_error(what + ": no \"body\"");
+  s.body = read_inertial(*body, what + ".body");
+  int k = 0;
+  if (auto L = t.get_child_optional("limbs"))
+    for (const auto &kv : *L) {
+      const pt::ptree &c = kv.second;
+      const std::string w = what + ".limbs[" + std::to_string(k++) + "]";
+      limb_spec l;
+      l.name = c.get<std::string>("name", "");
+      auto chain = c.get_child_optional("chain");
+      if (!chain)
+        file_error(w + ": no \"chain\"");
+      l.chain = read_chain(*chain, w + ".chain");
+      int j = 0;
+      if (auto links = c.get_child_optional("links"))
+        for (const auto &lk : *links)
+          l.links.push_back(read_inertial(lk.second, w + ".links[" + std::to_string(j++) + "]"));
+      l.armature = numbers(c, "armature", w);
+      l.damping = numbers(c, "damping", w);
+      l.radius = number(c, "radius", 0.0, w);
+      l.frictionloss = numbers(c, "frictionloss", w);
+      l.friction_damping = numbers(c, "friction_damping", w);
+      s.limbs.push_back(std::move(l));
+    }
+  k = 0;
+  if (auto P = t.get_child_optional("points"))
+    for (const auto &kv : *P) {
+      const pt::ptree &c = kv.second;
+      const std::string w = what + ".points[" + std::to_string(k++) + "]";
+      body_point p;
+      p.name = c.get<std::string>("name", "");
+      p.joint = integer(c, "joint", -1, w);
+      auto at = c.get_child_optional("point");
+      if (!at)
+        file_error(w + ": no \"point\"");
+      p.point = triple(*at, w + ".point");
+      p.radius = number(c, "radius", 0.0, w);
+      if (c.get_child_optional("components"))
+        p.components = integers(c, "components", w);
+      s.points.push_back(std::move(p));
+    }
+  s.gravity = number(t, "gravity", 9.81, what);
+  s.body_wrench = boolean(t, "body_wrench", true, what);
+  s.point_forces = boolean(t, "point_forces", true, what);
+  s.generalized = boolean(t, "generalized", false, what);
+  return std::make_shared<floating_law>(std::move(s));
 }
 
 law_ptr read_law(const pt::ptree &t, const std::string &what) {
@@ -2419,12 +2519,26 @@ law_ptr read_law(const pt::ptree &t, const std::string &what) {
     }
     if (kind == "contact")
       return std::make_shared<contact_law>(number(t, "stiffness", what));
+    if (kind == "soft_contact") {
+      soft_contact_spec s;
+      s.stiffness = number(t, "stiffness", what);
+      s.offset = number(t, "offset", s.offset, what);
+      s.dmin = number(t, "dmin", s.dmin, what);
+      s.dmax = number(t, "dmax", s.dmax, what);
+      s.width = number(t, "width", s.width, what);
+      s.midpoint = number(t, "midpoint", s.midpoint, what);
+      s.power = number(t, "power", s.power, what);
+      return std::make_shared<soft_contact_law>(s);
+    }
+    if (kind == "floating")
+      return read_floating(t, what);
   } catch (const std::invalid_argument &e) {
     file_error(what + ": " + e.what());
   } catch (const pt::ptree_error &e) {
     file_error(what + ": " + e.what());
   }
-  file_error(what + ": unknown kind '" + kind + "' (linear, canonical, contact)");
+  file_error(what + ": unknown kind '" + kind +
+             "' (linear, canonical, contact, soft_contact, floating)");
 }
 
 pt::ptree read_tree_file(const std::string &path) {
@@ -2581,30 +2695,86 @@ void put_triple(std::ostringstream &o, const std::array<double, 3> &v) {
   o << "[" << num(v[0]) << ", " << num(v[1]) << ", " << num(v[2]) << "]";
 }
 
+void put_ints(std::ostringstream &o, const std::vector<int> &v) {
+  o << "[";
+  for (size_t i = 0; i < v.size(); ++i)
+    o << (i ? ", " : "") << v[i];
+  o << "]";
+}
+
+void put_chain(std::ostringstream &o, const serial_chain &c) {
+  o << "{\"offset\": [";
+  for (size_t i = 0; i < c.offset.size(); ++i) {
+    o << (i ? ", " : "");
+    put_triple(o, c.offset[i]);
+  }
+  o << "], \"axis\": [";
+  for (size_t i = 0; i < c.axis.size(); ++i) {
+    o << (i ? ", " : "");
+    put_triple(o, c.axis[i]);
+  }
+  o << "], \"point\": ";
+  put_triple(o, c.point);
+  o << ", \"components\": ";
+  put_ints(o, c.components);
+  o << "}";
+}
+
 void put_points(std::ostringstream &o, const char *key, const std::vector<serial_chain> &points) {
   if (points.empty())
     return;
   o << ", " << quoted(key) << ": [";
   for (size_t p = 0; p < points.size(); ++p) {
-    const serial_chain &c = points[p];
-    o << (p ? ", " : "") << "{\"offset\": [";
-    for (size_t i = 0; i < c.offset.size(); ++i) {
-      o << (i ? ", " : "");
-      put_triple(o, c.offset[i]);
-    }
-    o << "], \"axis\": [";
-    for (size_t i = 0; i < c.axis.size(); ++i) {
-      o << (i ? ", " : "");
-      put_triple(o, c.axis[i]);
-    }
-    o << "], \"point\": ";
-    put_triple(o, c.point);
-    o << ", \"components\": [";
-    for (size_t i = 0; i < c.components.size(); ++i)
-      o << (i ? ", " : "") << c.components[i];
-    o << "]}";
+    o << (p ? ", " : "");
+    put_chain(o, points[p]);
   }
   o << "]";
+}
+
+void put_inertial(std::ostringstream &o, const rigid_inertial &b) {
+  o << "{\"mass\": " << num(b.mass);
+  put_numbers(o, "com", vecd(b.com.begin(), b.com.end()));
+  put_numbers(o, "quat", vecd(b.quat.begin(), b.quat.end()));
+  put_numbers(o, "diag", vecd(b.diag.begin(), b.diag.end()));
+  o << "}";
+}
+
+void put_floating(std::ostringstream &o, const floating_spec &s) {
+  auto flag = [](bool b) { return b ? "true" : "false"; };
+  o << "{\"format\": \"cvc-ph-law/1\", \"kind\": \"floating\", \"gravity\": " << num(s.gravity)
+    << ", \"body_wrench\": " << flag(s.body_wrench)
+    << ", \"point_forces\": " << flag(s.point_forces)
+    << ", \"generalized\": " << flag(s.generalized) << ", \"body\": ";
+  put_inertial(o, s.body);
+  o << ", \"limbs\": [";
+  for (size_t k = 0; k < s.limbs.size(); ++k) {
+    const limb_spec &l = s.limbs[k];
+    o << (k ? ", " : "") << "{\"name\": " << quoted(l.name) << ", \"chain\": ";
+    put_chain(o, l.chain);
+    o << ", \"links\": [";
+    for (size_t j = 0; j < l.links.size(); ++j) {
+      o << (j ? ", " : "");
+      put_inertial(o, l.links[j]);
+    }
+    o << "]";
+    put_numbers(o, "armature", l.armature);
+    put_numbers(o, "damping", l.damping);
+    o << ", \"radius\": " << num(l.radius);
+    put_numbers(o, "frictionloss", l.frictionloss);
+    put_numbers(o, "friction_damping", l.friction_damping);
+    o << "}";
+  }
+  o << "], \"points\": [";
+  for (size_t k = 0; k < s.points.size(); ++k) {
+    const body_point &p = s.points[k];
+    o << (k ? ", " : "") << "{\"name\": " << quoted(p.name) << ", \"joint\": " << p.joint
+      << ", \"point\": ";
+    put_triple(o, p.point);
+    o << ", \"radius\": " << num(p.radius) << ", \"components\": ";
+    put_ints(o, p.components);
+    o << "}";
+  }
+  o << "]}";
 }
 
 const char *activation_name(activation a) {
@@ -2705,6 +2875,18 @@ std::string law_json(const block_law &law) {
   if (const auto *c = dynamic_cast<const contact_law *>(&law)) {
     o << "{\"format\": \"cvc-ph-law/1\", \"kind\": \"contact\", \"stiffness\": "
       << num(c->stiffness()) << "}";
+    return o.str();
+  }
+  if (const auto *c = dynamic_cast<const soft_contact_law *>(&law)) {
+    const soft_contact_spec &s = c->spec();
+    o << "{\"format\": \"cvc-ph-law/1\", \"kind\": \"soft_contact\", \"stiffness\": "
+      << num(s.stiffness) << ", \"offset\": " << num(s.offset) << ", \"dmin\": " << num(s.dmin)
+      << ", \"dmax\": " << num(s.dmax) << ", \"width\": " << num(s.width)
+      << ", \"midpoint\": " << num(s.midpoint) << ", \"power\": " << num(s.power) << "}";
+    return o.str();
+  }
+  if (const auto *f = dynamic_cast<const floating_law *>(&law)) {
+    put_floating(o, f->spec());
     return o.str();
   }
   bad("law_json: a " + law.kind() + " law has no file form");

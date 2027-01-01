@@ -339,11 +339,25 @@ foot_contact_options mujoco_contact(const mujoco_contact_params &p, double inver
 // margin 0.001, friction 0.8; the scene's impratio 100), A the calf's invweight0 computed from the
 // floating Go2 at qpos0 (1.7667 front, 1.7732 rear).
 foot_contact_options go2_foot_contact(go2_leg leg);
+// The same for the given Go2 (its calf's invweight0, which its armature changes).
+foot_contact_options go2_foot_contact(const floating_law &go2, go2_leg leg);
 
 // The floor's contact for body point k of a Go2 with body_contacts (MuJoCo's: every non-foot geom
 // against the floor takes the floor's friction 1 and the default solimp and solref, margin 0.001,
 // impratio 100), A that point's body's invweight0 from `go2` at qpos0.
 foot_contact_options go2_body_contact(const floating_law &go2, int k);
+
+// The floating Go2 (go2_body_law) on MuJoCo's floor, as the push study models it: block "go2", then
+// each foot's contact (attach_foot with go2_foot_contact: blocks "FL", "FR", "RL", "RR"), then each
+// body point's (go2_body_contact, named as the points), none without body_contacts. It writes to
+// and reads from cvc-ph-system/1 (system_json) like any composite.
+composite go2_on_ground(std::shared_ptr<const floating_law> go2);
+// Its state for MuJoCo's qpos and qvel: the floating base's (floating_state), then each contact's
+// compression, the floor (z = 0) less the height of the point whose z port it pairs with. Any
+// composite of that shape works, in any block order (a file's): a floating base at block 0 and
+// soft contacts, each paired with exactly one of its z ports as attach_foot pairs them. Anything
+// else throws std::invalid_argument.
+vecd go2_on_ground_state(const composite &s, const vecd &qpos, const vecd &qvel);
 
 } // namespace ph
 } // namespace cvc

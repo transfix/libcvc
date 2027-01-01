@@ -265,6 +265,13 @@ which lines up with the paper's Go2 push-recovery study.
 - The `⊗ I_d` lift was optional here and is not done: the floating base couples its legs inside
   one block, so it does not need it.
 
+**Then: the floating Go2 in files and in Python** (docs/PH_COMPOSE.md, "Files" and "Python")
+
+- `cvc-ph-law/1` kinds `soft_contact` and `floating`, so the study's model (`go2_on_ground`: the
+  floating Go2 on MuJoCo's floor) writes to and reads from `cvc-ph-system/1` like any composite.
+- pycvc: `ph_go2_json`, `ph_composite.go2_state` / `floating_state` / `floating_coordinates`,
+  `ph_go2_push_study`, and `simulate`'s per-step `capped` and `unsolved_stages`.
+
 **Still to do: the lab itself**
 
 - **Scenes in the libcvc world.**

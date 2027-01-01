@@ -1366,7 +1366,7 @@ jobs:
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
                    src/cvc/tests/ph_floating_test.cpp src/cvc/tests/ph_go2_push_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
-                   bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
+                   bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc_ph.i bindings/pycvc/pycvc.i \
                    bindings/pycvc/test_pycvc_mujoco.py bindings/pycvc/CMakeLists.txt \
                    .github/workflows/ci.yml | grep -q .; then
               run=false

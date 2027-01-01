@@ -594,7 +594,6 @@ Not here:
 - a learned body-plus-legs law (Phase 4's training on MuJoCo rollouts, or Shubham's checkpoints);
 - MuJoCo's inerters, the feet's rolling and torsional friction, and contact between the robot's
   own links;
-- pycvc bindings for the floating base and the study;
 - the `⊗ I_d` lift of the dense coupling for multi-DOF blocks. The floating base does not need it:
   it couples its legs exactly inside one block.
 
@@ -643,6 +642,42 @@ A canonical law:
 - `scheme` is `implicit_midpoint` (the default) or `leapfrog` (constant mass only).
 
 A contact law: `{"format": "cvc-ph-law/1", "kind": "contact", "stiffness": 20000}`.
+
+A soft contact law (`soft_contact_law`, MuJoCo's soft contact; here a Go2 front foot's, from
+`go2_foot_contact`); every key but `stiffness` defaults to `soft_contact_spec`'s value:
+
+```json
+{"format": "cvc-ph-law/1", "kind": "soft_contact", "stiffness": 1415.4, "offset": -0.001,
+ "dmin": 0.015, "dmax": 1, "width": 0.022, "midpoint": 0.5, "power": 2}
+```
+
+A floating base (`floating_law`, floating.h):
+
+```json
+{"format": "cvc-ph-law/1", "kind": "floating", "gravity": 9.81,
+ "body_wrench": true, "point_forces": true, "generalized": false,
+ "body": {"mass": ..., "com": [...], "quat": [1, 0, 0, 0], "diag": [...]},
+ "limbs": [{"name": "FL",
+            "chain": {"offset": [[...], ...], "axis": [[...], ...], "point": [0, 0, -0.213],
+                      "components": [0, 1, 2]},
+            "links": [{"mass": ..., "com": [...], "quat": [...], "diag": [...]}, ...],
+            "armature": [...], "damping": [...], "radius": 0.022,
+            "frictionloss": [...], "friction_damping": [...]}, ...],
+ "points": [{"name": "base_box_0", "joint": -1, "point": [...], "radius": 0,
+             "components": [0, 1, 2]}, ...]}
+```
+
+- `body` and each link: `mass` and `diag` are required; `com` and `quat` (w, x, y, z) default to
+  the frame's origin and axes.
+- A limb's `chain` is the same attachment-point chain as a canonical law's `port_points`, one
+  offset and axis per joint, and its `links` one inertial per joint. The joints' `armature`,
+  `damping`, `frictionloss` and `friction_damping` may be empty.
+- A body point's `joint` is -1 for the body, or a joint's index over all limbs.
+- The flags are JSON booleans; `gravity` defaults to 9.81.
+
+`go2_on_ground` (mechanical.h) builds the push study's model, the floating Go2 on MuJoCo's floor,
+and `system_json` writes it with these laws, its pairs, its unilateral dampers and its frictions.
+`go2_on_ground_state(s, qpos, qvel)` gives it its state from MuJoCo's coordinates.
 
 ### `cvc-ph-system/1`
 
@@ -739,6 +774,12 @@ arm.simulate(x0, u, steps=50, dt=0.02, coupling="cayley", order="inputs_outside"
 st = pycvc.ph_arm_study(train_n=4, test_n=[2, 3, 4, 5, 6, 8])  # {"U", "mse", "counts": {n: ...}, "system"}
 leg = pycvc.ph_composite(pycvc.ph_go2_leg_json("FL", stiffness=2e4, damping=2e5))
 pycvc.ph_go2_foot("FL", [0.0, 0.9, -1.8])  # {"r", "jacobian"}
+go2 = pycvc.ph_composite(pycvc.ph_go2_json())   # the study's model: dry friction, 42 body points
+x = go2.go2_state(qpos, qvel)                   # from MuJoCo's qpos (19) and qvel (18)
+r = go2.simulate(x, u, steps=960, dt=5e-4, coupling="cayley", order="inputs_with_coupling",
+                 substeps=1, tol=1e-10, max_iter=40)   # r["unsolved_stages"], r["capped"] per step
+go2.floating_coordinates(r["x"][-1])            # {"qpos", "qvel"} of block 0
+st = pycvc.ph_go2_push_study(scene, push=1.0, axis="y", horizon=0.48)  # to_json's dict; MuJoCo only
 ```
 
 ## Parity with the reference implementation

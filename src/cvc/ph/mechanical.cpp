@@ -1106,7 +1106,12 @@ std::array<double, 3> com_of(const floating_law &go2, int j) {
 } // namespace
 
 foot_contact_options go2_foot_contact(go2_leg leg) {
-  const auto go2 = go2_body_law();
+  return go2_foot_contact(*go2_body_law(), leg);
+}
+
+foot_contact_options go2_foot_contact(const floating_law &go2, go2_leg leg) {
+  if (go2.limbs() != 4 || go2.joints() != 12)
+    bad("go2_foot_contact: not the Go2's floating base");
   const int calf = 3 * static_cast<int>(leg) + 2;
   mujoco_contact_params p;
   p.dmin = 0.015;
@@ -1115,7 +1120,7 @@ foot_contact_options go2_foot_contact(go2_leg leg) {
   p.margin = 0.001;
   p.impratio = 100.0;
   p.friction = 0.8;
-  return mujoco_contact(p, go2->mobility(go2_qpos0(*go2).data(), calf, com_of(*go2, calf)));
+  return mujoco_contact(p, go2.mobility(go2_qpos0(go2).data(), calf, com_of(go2, calf)));
 }
 
 foot_contact_options go2_body_contact(const floating_law &go2, int k) {
@@ -1127,6 +1132,63 @@ foot_contact_options go2_body_contact(const floating_law &go2, int k) {
   p.impratio = 100.0;
   p.friction = 1.0;
   return mujoco_contact(p, go2.mobility(go2_qpos0(go2).data(), j, com_of(go2, j)));
+}
+
+composite go2_on_ground(std::shared_ptr<const floating_law> go2) {
+  if (!go2)
+    bad("go2_on_ground needs the Go2 (go2_body_law)");
+  composite s;
+  const int body = s.add_block(go2, "go2");
+  for (int l = 0; l < 4; ++l) {
+    const go2_leg leg = static_cast<go2_leg>(l);
+    attach_foot(s, body, 3 * l, go2_foot_contact(*go2, leg), to_string(leg));
+  }
+  for (int k = 0; k < go2->points(); ++k)
+    attach_foot(s, body, go2->point_port(k), go2_body_contact(*go2, k), go2->spec().points[k].name);
+  return s;
+}
+
+vecd go2_on_ground_state(const composite &s, const vecd &qpos, const vecd &qvel) {
+  const auto *L = s.blocks() > 0 ? dynamic_cast<const floating_law *>(&s.law(0)) : nullptr;
+  if (!L)
+    bad("go2_on_ground_state: block 0 is not a floating base");
+  // What each of the base's ports is: (limb l, or body point limbs() + k) and its component.
+  std::vector<std::pair<int, int>> what;
+  for (int l = 0; l < L->limbs(); ++l)
+    for (int c : L->spec().limbs[l].chain.components)
+      what.emplace_back(l, c);
+  for (int k = 0; k < L->points(); ++k)
+    for (int c : L->spec().points[k].components)
+      what.emplace_back(L->limbs() + k, c);
+  vecd x(s.state_dim(), 0.0);
+  const vecd xb = floating_state(*L, qpos, qvel);
+  std::copy(xb.begin(), xb.end(), x.begin());
+  const int ny = s.port_dim();
+  const vecd &C = s.pairing();
+  for (int i = 1; i < s.blocks(); ++i) {
+    if (!dynamic_cast<const soft_contact_law *>(&s.law(i)))
+      bad("go2_on_ground_state: block " + std::to_string(i) + " (" + s.name(i) + ") is a " +
+          s.law(i).kind() + " law, not a soft contact");
+    // The base's port this contact pairs with, as attach_foot pairs it: C(port, contact) = -1.
+    int port = -1, pairs = 0;
+    for (int p = 0; p < L->port_dim(); ++p)
+      if (const double c = C[size_t(s.port_offset(0) + p) * ny + s.port_offset(i)]; c != 0) {
+        ++pairs;
+        port = c == -1.0 ? p : -2;
+      }
+    for (int j = 1; j < s.blocks(); ++j) // and with nothing else
+      if (j != i && s.law(j).port_dim() > 0 &&
+          C[size_t(s.port_offset(j)) * ny + s.port_offset(i)] != 0)
+        pairs = 2;
+    if (pairs != 1 || port < 0 || what[port].second != 2)
+      bad("go2_on_ground_state: contact " + s.name(i) +
+          " is not paired with one z port of the floating base as attach_foot pairs it");
+    const int point = what[port].first;
+    const double z = point < L->limbs() ? L->point(xb.data(), point)[2]
+                                        : L->body_point_position(xb.data(), point - L->limbs())[2];
+    x[s.state_offset(i)] = -z;
+  }
+  return x;
 }
 
 } // namespace ph
