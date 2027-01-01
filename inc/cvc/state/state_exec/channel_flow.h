@@ -261,6 +261,7 @@ public:
     std::uint64_t seq = 0;
     std::uint64_t host = 0; ///< a host's ticket (park_host), else 0
     host_sent_fn done;      ///< a host's: told once that its send is over
+    bool copy = false;      ///< a copy a host's tee made: not copied on (host_send_copy)
   };
   /// A host waiting to receive (host_receive): given one message, or the end.
   struct taker {
@@ -309,8 +310,8 @@ public:
   void park(const std::string &key, parked p);
   /// Park a host's send on `key`, at the tail: its ticket. Any number may be parked, on one key or
   /// on many.
-  std::uint64_t park_host(const std::string &key, value_t msg, std::size_t bytes,
-                          host_sent_fn done);
+  std::uint64_t park_host(const std::string &key, value_t msg, std::size_t bytes, host_sent_fn done,
+                          bool copy = false);
   /// Take a host's parked send out of `key`'s FIFO: false when it is not there (it was told, or
   /// cancelled, already).
   bool cancel_host(const std::string &key, std::uint64_t ticket);

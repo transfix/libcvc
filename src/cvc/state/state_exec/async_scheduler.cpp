@@ -1907,7 +1907,7 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     // copied, as a send that found room; then its msg-send returns.
     if (next.admit)
       next.admit(next.msg, next.reply);
-    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
+    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/!next.copy);
     if (process *p = procs_.find(next.pid)) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
     if (next.done)
@@ -1955,21 +1955,26 @@ send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes)
     return send_gate::open;
   if (!e->policy->copies.empty())
     return check_tee_send(*e, key, bytes); // IO-1b
+  return check_policy_send(*e, key, bytes);
+}
+
+send_gate async_scheduler::check_policy_send(detail::channel_table::entry &e,
+                                             const std::string &key, std::size_t bytes) {
   if (taker_waits(key))
     return send_gate::open; // a receiver takes it, here or in another group
-  if (!e->senders.empty())
-    prune_senders(*e, key);
-  if (e->policy->full == channel_full::wait && !e->senders.empty())
+  if (!e.senders.empty())
+    prune_senders(e, key);
+  if (e.policy->full == channel_full::wait && !e.senders.empty())
     return send_gate::park; // behind the senders parked before it
   const auto q = pending_messages_.find(key);
   const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
-  if (detail::channel_table::fits(*e, count, bytes))
+  if (detail::channel_table::fits(e, count, bytes))
     return send_gate::open;
-  switch (e->policy->full) {
+  switch (e.policy->full) {
   case channel_full::drop:
     return send_gate::open; // deliver_home drops it, and counts it
   case channel_full::refuse:
-    ++e->refused;
+    ++e.refused;
     return send_gate::full;
   case channel_full::wait:
     return send_gate::park;
@@ -2180,7 +2185,7 @@ bool async_scheduler::admit_head(const std::string &key) {
   if (e->senders.empty())
     return false;
   const std::size_t bytes = e->senders.front().bytes;
-  if (e->policy)
+  if (e->policy && !e->senders.front().copy)
     for (const std::string &c : e->policy->copies)
       if (!copy_room(c, bytes))
         return false;
@@ -2198,7 +2203,7 @@ bool async_scheduler::admit_head(const std::string &key) {
     // waiting), counted and copied, as a send that found room.
     if (next.admit)
       next.admit(next.msg, next.reply);
-    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
+    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/!next.copy);
     if (p) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
     if (next.done)
@@ -2314,26 +2319,49 @@ void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::park
 
 host_send_result async_scheduler::host_send(const std::string &key, value_t msg,
                                             host_sent_fn done) {
+  return send_for_host(key, std::move(msg), std::move(done), /*copy=*/false);
+}
+
+host_send_result async_scheduler::host_send_copy(const std::string &key, value_t msg,
+                                                 host_sent_fn done) {
+  return send_for_host(key, std::move(msg), std::move(done), /*copy=*/true);
+}
+
+host_send_result async_scheduler::send_for_host(const std::string &key, value_t msg,
+                                                host_sent_fn done, bool copy) {
   check_not_in_kernel("async_scheduler::host_send");
   verify_pump_owner(*this, "async_scheduler::host_send");
   using kind = host_send_result::kind;
-  if (homed_elsewhere(key, nullptr))
-    return {kind::remote, 0}; // no answer comes back from another group's home
+  if (group_ref home; homed_elsewhere(key, &home)) {
+    if (!copy)
+      return {kind::remote, 0}; // no answer comes back from another group's home
+    detail::route_entry e;      // as tee_out sends one
+    e.what = detail::route_entry::kind::send;
+    e.key = key;
+    e.value = std::move(msg);
+    e.copy = true;
+    post_routed(std::move(home), std::move(e));
+    return {kind::taken, 0};
+  }
   const std::size_t bytes = detail::message_bytes(msg);
-  switch (check_send(key, bytes)) {
+  detail::channel_table::entry *const own =
+      copy && !channels_.empty() ? channels_.find(key) : nullptr;
+  switch (own && !own->closed && own->policy ? check_policy_send(*own, key, bytes)
+                                             : check_send(key, bytes)) {
   case send_gate::closed:
     return {kind::closed, 0};
   case send_gate::full:
     return {kind::full, 0};
   case send_gate::park: {
-    const std::uint64_t ticket = channels_.park_host(key, std::move(msg), bytes, std::move(done));
+    const std::uint64_t ticket =
+        channels_.park_host(key, std::move(msg), bytes, std::move(done), copy);
     ++channels_.get(key).waited;
     return {kind::parked, ticket};
   }
   case send_gate::open:
     break;
   }
-  deliver_to_receivers(key, msg);
+  deliver_home(key, msg, /*uncapped=*/false, /*tee=*/!copy);
   return {kind::taken, 0};
 }
 

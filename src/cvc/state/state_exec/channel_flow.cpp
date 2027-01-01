@@ -191,8 +191,9 @@ void channel_table::park(const std::string &key, parked p) {
 }
 
 std::uint64_t channel_table::park_host(const std::string &key, value_t msg, std::size_t bytes,
-                                       host_sent_fn done) {
+                                       host_sent_fn done, bool copy) {
   parked p;
+  p.copy = copy;
   p.msg = std::move(msg);
   p.bytes = bytes;
   p.seq = ++park_seq_;

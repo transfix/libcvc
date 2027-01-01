@@ -73,6 +73,7 @@ public:
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
+  host_send_result host_send_copy(const std::string &key, value_t msg, host_sent_fn done) override;
   bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
   host_receive_result host_receive(const std::string &key, host_take_fn take) override;
   bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
