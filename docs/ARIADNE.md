@@ -13487,8 +13487,8 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
 - **Where its streams go: `stdio`**, a dict of `stdin`, `stdout` and `stderr`, each one of
   - `"own"`, the default: a channel of its own, as above;
   - `{to: CHANNEL}`: a channel the document could use that way. Several programs may share one, it
-    stays open when they end, and its own policy holds: an undeclared one drops past 1024 messages
-    and counts, and never holds the program up;
+    stays open when they end, and its own policy holds. One with no policy drops past 1024 messages
+    and never holds the program up; `(msg-stats)` counts that only for a channel with a policy;
   - `"inherit"`: where the calling program's own `print` goes, or what its `read-line` reads;
   - `"null"`: nowhere, or an empty input.
 
