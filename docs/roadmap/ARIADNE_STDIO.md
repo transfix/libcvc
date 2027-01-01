@@ -683,10 +683,11 @@ per name:
 - **Capture:**
   - The parent receives on `tool_errors` in a resident and appends to a state path. A
     `text_view:` bound there shows it.
-  - Phase IO-4 ships a `components/dev/console.ari`: a `text_view:` that follows a channel, and a
+  - `components/dev/console.ari` (built in IO-4d) is a `text_view:` that follows a channel, and a
     `message_input:` that sends to another.
-  - With it, `exec_console` shows each entry's prints, by spawning entry N with `stdout` bound to
-    its own channel.
+  - `exec_console` shows each entry's prints: entry N is spawned with `stdout` and `stderr` bound
+    to a channel of its own, `<id>.out.N`. No program can declare a channel's `full: wait`, so an
+    entry that prints more than 1024 messages between two frames loses the rest, which is said.
 - **Tee** (IO-Q9): observers and a DSL `tee:`, both. See 5.5.1.
 
 #### 5.5.1 Tee (IO-Q9: observers, and a DSL `tee:`)

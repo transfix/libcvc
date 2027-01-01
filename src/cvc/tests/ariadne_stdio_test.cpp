@@ -791,6 +791,89 @@ TEST(ModuleStdio, AnApplicationsLogKeepsItsNewestLines) {
   EXPECT_TRUE(d.until([&] { return log("notes").lines.empty(); })) << "closed, its log goes";
 }
 
+// ── the consoles (components/dev, IO-4d) ─────────────────────────────────────────────────────────
+
+// A document that imports the library's `file`, from the source tree.
+struct ConsoleDoc : Doc {
+  Ears ears;
+  ConsoleDoc(const std::string &name, const std::string &text) : Doc(name) {
+    art.add_component_path((fs::path(__FILE__).parent_path().parent_path() / "ariadne").string());
+    art.set_stdio(ears.stdio());
+    load(text);
+  }
+  std::string log() { return val("con.log"); }
+  bool logs(const std::string &part) {
+    return until([&] { return log().find(part) != std::string::npos; });
+  }
+};
+
+// console.ari: what a module prints is its scrollback, and its input line the module's stdin.
+TEST(Consoles, AConsoleIsAModulesTerminal) {
+  REQUIRE_HOST();
+  Doc files("console_kid");
+  files.write("kid.ari", "init: (msg-send \"stdout\" \"ready\")\non_tick: |\n"
+                         "  (begin\n    (set m (read-line))\n    (while (not (is-null m))\n"
+                         "      (begin (msg-send \"stderr\" (string.upper m))\n"
+                         "        (set m (read-line)))))\n" +
+                             std::string(kRoot));
+  ConsoleDoc d("console",
+               "import: cvc://components/dev/console.ari\nchannels: [says, hears]\n"
+               "on_tick: (console-step \"con\" \"says\")\nroot:\n  - load: " +
+                   (files.dir / "kid.ari").generic_string() +
+                   "\n    as: kid\n    stdio: {stdout: {to: says}, stderr: {to: says}, stdin: {to: "
+                   "hears}}\n  - include: console\n    args: {id: con, title: Kid, to: hears}\n");
+  EXPECT_TRUE(d.logs("ready")) << d.warnings();
+  d.art.run_program("(console-send \"con\" \"hears\" \"hello\")");
+  EXPECT_TRUE(d.logs("HELLO")) << d.log() << d.warnings();
+  EXPECT_EQ(d.log(), "ready\n> hello\nHELLO") << "the line not ended was ended first";
+  EXPECT_TRUE(d.ears.said.empty()) << d.ears.said[0].text;
+  d.art.run_program("(begin (state-set \"con.max_lines\" \"2\") (msg-send \"says\" (list 1 2)) "
+                    "(msg-send \"says\" \"end\"))");
+  EXPECT_TRUE(d.logs("end")) << d.log();
+  EXPECT_EQ(d.log(), "(1 2)\nend");
+  d.art.run_program("(console-clear \"con\")");
+  EXPECT_TRUE(d.until([&] { return d.log().empty(); })) << d.log();
+}
+
+// exec_console.ari: an entry's prints come before its result, a line each, by its number; none of
+// them goes where the document's do. One that prints faster than it is read is told what it lost.
+TEST(Consoles, TheExecConsoleShowsWhatAnEntryPrints) {
+  REQUIRE_HOST();
+  ConsoleDoc d("exec", "import: cvc://components/dev/exec_console.ari\n"
+                       "on_tick: (exec-console-step \"con\")\nroot:\n  - include: exec_console\n"
+                       "    args: {id: con}\n");
+  const std::string entry = "(begin (print 42) (eprint 43) (msg-send \\\"stdout\\\" "
+                            "\\\"half\\\") 7)";
+  d.art.run_program("(exec-console-run \"con\" \"" + entry + "\")");
+  EXPECT_TRUE(d.logs("[1] = 7")) << d.log() << d.warnings();
+  const std::string log = d.log();
+  EXPECT_EQ(log.substr(std::min(log.find('\n'), log.size())),
+            "\n[1] | 42\n[1] | 43\n[1] | half\n[1] = 7");
+  d.art.run_program("(exec-console-run \"con\" \"(begin (for i (range 3000) (print i)) 8)\")");
+  EXPECT_TRUE(d.logs("[2] = 8")) << d.log();
+  if (d.log().find("[2] | 2999\n") == std::string::npos)
+    EXPECT_NE(d.log().find("some of it was dropped"), std::string::npos) << d.log();
+  EXPECT_TRUE(d.ears.said.empty()) << d.ears.said[0].text;
+}
+
+// A document whose channels: are strict uses none it doesn't declare. Its entries run all the same,
+// print where the document does, and the scrollback says so, once.
+TEST(Consoles, AStrictDocumentsEntriesPrintWhereItDoes) {
+  REQUIRE_HOST();
+  ConsoleDoc d("exec_strict", "import: cvc://components/dev/exec_console.ari\nchannels: [news]\n"
+                              "on_tick: (exec-console-step \"con\")\nroot:\n"
+                              "  - include: exec_console\n    args: {id: con}\n");
+  for (const char *n : {"1", "2"}) {
+    d.art.run_program(std::string("(exec-console-run \"con\" \"(begin (print 4") + n + ") 7)\")");
+    EXPECT_TRUE(d.logs(std::string("[") + n + "] = 7")) << d.log() << d.warnings();
+  }
+  EXPECT_TRUE(d.until([&] { return d.ears.text() == "41\n42\n"; })) << d.ears.text();
+  const std::string said = "(what an entry prints goes where the document's own prints do";
+  const std::size_t at = d.log().find(said);
+  ASSERT_NE(at, std::string::npos) << d.log();
+  EXPECT_EQ(d.log().find(said, at + 1), std::string::npos) << d.log();
+}
+
 // The host's ends change under a running program: what it wrote before goes to the old ones, what
 // it writes next to the new, and with none it prints to stdout again.
 TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {

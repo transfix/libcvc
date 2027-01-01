@@ -1,0 +1,119 @@
+# console.ari — a REUSABLE console over two channels: a scrollback that shows what comes on one, and
+# an input line whose text goes to the other, a line a message. With `stdio:` on a load: or a
+# mounts: (docs/ARIADNE.md §9.9) it is a module's terminal: what the module prints, and its stdin.
+# It is plain widgets, so every backend draws it.
+#
+# Import the file for its units and the functions behind them:
+#   console         a window holding the panel
+#       args: id (console), title (Console), to ("": no input line)
+#   console_panel   just the widgets, to embed in a document's own window
+#       args: id (console), to ("")
+#
+# Use it:
+#     import: cvc://components/dev/console.ari
+#     channels: [tool_says, tool_hears]
+#     root:
+#       - load: tool.ari
+#         stdio: { stdout: {to: tool_says}, stderr: {to: tool_says}, stdin: {to: tool_hears} }
+#     windows:
+#       - include: console
+#         args: { id: con, title: Tool, to: tool_hears }
+#     on_tick: (console-step "con" "tool_says")     # shows what has come on tool_says
+#
+# A program follows any channel it may receive on this way, a channel's own tee: copy among them.
+# The console takes the messages: another reader of the same channel gets the ones it doesn't.
+# A string shows as it is, its newlines where the sender put them, and any other value as str
+# writes it, on a line of its own. A step takes at most 256 messages, so one that comes faster
+# waits, or is dropped, as its channel's full: says (§8.3). The scrollback keeps the last
+# ID.max_lines lines (500).
+#
+# The functions (any program of the document may call them):
+#   (console-step ID CHANNEL)        from on_tick: show what waits on CHANNEL
+#   (console-show ID TEXT)           add TEXT to the scrollback, as the channel's text is
+#   (console-send ID CHANNEL TEXT)   show "> TEXT" and send TEXT and a newline on CHANNEL, as
+#                                    (read-line) expects; what a full or closed channel refuses is
+#                                    said in the scrollback. Gives msg-send's answer
+#   (console-clear ID)               empty the scrollback
+#
+# State, with C = the include's id:
+#   C.log       the scrollback; C.draft the line being written (the input's bind)
+#   C.max_lines how many lines it keeps (500)
+#   C.ended     1 when the last line shown has ended: what comes next starts another
+
+functions: |
+  ; The text at KEY, or "".
+  (defun console-text (key)
+    (set v (state-get key))
+    (if (is-null v) "" (if (is-string v) v (str v))))
+  ; What a message shows: a string as it is, any other value on a line of its own.
+  (defun console-payload (m)
+    (set p (get-attr m "payload"))
+    (if (is-string p) p (str-concat (str p) "\n")))
+  ; Add TEXT to console C's scrollback, keeping its last C.max_lines. A newline at its end is kept
+  ; back (C.ended) until something follows it, so the view never ends in an empty line.
+  (defun console-show (c text)
+    (if (= text "")
+      nil
+      (begin
+        (set ends (string.ends-with text "\n"))
+        (set old (console-text (str-concat c ".log")))
+        (set more (if ends (string.substring text 0 (- (string.length text) 1)) text))
+        (set log (if (= (console-text (str-concat c ".ended")) "1") (str-concat old "\n" more)
+                   (str-concat old more)))
+        (set lines (string.split log "\n"))
+        (set cap (console-text (str-concat c ".max_lines")))
+        (set cap (if (= cap "") 500 (int (float cap))))
+        (if (> (length lines) cap)
+          (set log (string.join (slice lines (- (length lines) cap)) "\n"))
+          nil)
+        (state-set (str-concat c ".log") log)
+        (state-set (str-concat c ".ended") (if ends "1" "0")))))
+  (defun console-step (c channel)
+    (set waits (msg-pending channel))
+    (if (> waits 0)
+      (begin
+        (set parts (list))
+        (for i (range (if (> waits 256) 256 waits))
+          (set parts (append parts (console-payload (msg-recv channel)))))
+        (console-show c (string.join parts "")))
+      nil))
+  (defun console-send (c channel text)
+    ; What it typed is a line of its own, whatever came before it.
+    (if (= (console-text (str-concat c ".ended")) "0") (console-show c "\n") nil)
+    (console-show c (str-concat "> " text "\n"))
+    (set r (msg-send channel (str-concat text "\n")))
+    (if (= (get-attr r "status") "error")
+      (console-show c (str-concat "(not sent: " channel " is " (get-attr r "reason") ")\n"))
+      nil)
+    r)
+  (defun console-clear (c)
+    (state-set (str-concat c ".log") "")
+    (state-set (str-concat c ".ended") ""))
+
+units:
+  console:
+    args: { id: console, title: Console, to: "" }
+    window: "{title}"
+    id: "{id}"
+    closable: true
+    children:
+      - include: console_panel
+        args: { id: "{id}", to: "{to}" }
+
+  console_panel:
+    args: { id: console, to: "" }
+    type: group
+    id: "{id}_panel"
+    children:
+      # The scrollback fills the window less what is under it, and follows the newest line.
+      - text_view: "##{id}_log"
+        bind: "{id}.log"
+      - message_input: "##{id}_in"
+        bind: "{id}.draft"
+        hint: "a line for {to}"
+        max_lines: 1
+        send: Send
+        visible_when: (not (= "{to}" ""))
+        on: (console-send "{id}" "{to}" (get-attr event "text"))
+      - button: Clear
+        on: (console-clear "{id}")

@@ -1,7 +1,7 @@
 # dev/INDEX.ari — the dev collection of the Ariadne component library (docs/ARIADNE.md §6.5):
 # the document's running programs (processes), a Python console (py_console), and the dev tools
 # built on the tree and the table: the state inspector (state_inspector) and the exec console
-# (exec_console).
+# (exec_console); and a console over two channels, for a module's stdio (console).
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -19,6 +19,22 @@ meta:
   min_libcvc: 4.0.10
 
 catalog:
+  - component: console
+    file: console.ari
+    unit: console
+    nodes: []
+    binds: "<prefix>.{id}.log (the scrollback), <prefix>.{id}.{draft,ended}; reads <prefix>.{id}.max_lines"
+    for: "a console over two channels: a scrollback that shows what comes on one, and an input line that sends to the other (arg to; empty: no input line). With stdio: on a load: or a mounts: it is that module's terminal (docs/ARIADNE.md §9.9)"
+    args: { id: console, title: Console, to: "" }   # defaults
+    verbs: [msg-pending, msg-recv, msg-send]
+    note: "call (console-step ID CHANNEL) from on_tick, with the channel it shows; (console-send ID CHANNEL TEXT) is its input line, (console-show ID TEXT) adds a text of the document's own, (console-clear ID) empties it"
+  - component: console_panel
+    file: console.ari
+    unit: console_panel
+    nodes: []
+    binds: "<prefix>.{id}.log, <prefix>.{id}.{draft,ended}"
+    for: "the same console without a window, to embed in a document's own window"
+    args: { id: console, to: "" }
   - component: py_console
     file: py_console.ari
     unit: py_console
@@ -58,8 +74,8 @@ catalog:
     unit: exec_console
     nodes: []
     binds: "<prefix>.{id}.* (log, draft, n, started, runs.<n>.*, pending, proc) and processes.ari's rows at <prefix>.{id}.procs.* (their sort at <prefix>.{id}.procs.sort, the table's bind)"
-    for: "a DSL console whose every entry runs as a process of its own (\"console N\"), its value or exception in the scrollback, over the document's process table, sorted by a header's click and with each process's cpu, with Pause, Resume and Kill (volrover3's Exec Console)"
+    for: "a DSL console whose every entry runs as a process of its own (\"console N\"), what it prints and its value or exception in the scrollback, over the document's process table, sorted by a header's click and with each process's cpu, with Pause, Resume and Kill (volrover3's Exec Console)"
     args: { id: exec_console, title: Exec }   # defaults
-    verbs: [parse, eval, spawn, inspect, ps, pause, resume, kill]
+    verbs: [parse, eval, spawn, spawn-opts, msg-recv, inspect, ps, pause, resume, kill]
     note: "imports processes.ari; call (exec-console-step ID) from on_tick, which starts each entry, so it has on_tick's bounds and not an action's; an entry runs in the document's scope without its functions:"
     demos: [dev_tools.ari]
