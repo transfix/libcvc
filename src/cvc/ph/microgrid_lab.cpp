@@ -291,8 +291,8 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
         {"loss", summary::total_loss, {}},
         {"work", summary::total_work, {}}};
     r.spec = spec;
-    const std::map<std::string, vecd> supplied = {{"dgu4", added},
-                                                  {"line" + std::to_string(base_lines.size()), {0.0}}};
+    const std::map<std::string, vecd> supplied = {
+        {"dgu4", added}, {"line" + std::to_string(base_lines.size()), {0.0}}};
     lab_candidate c;
     c.name = "bus" + std::to_string(bus);
     c.bus = bus;
