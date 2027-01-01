@@ -529,9 +529,8 @@ std::string query_json(const query_spec &q) {
     o << ", \"channel_noise\": ";
     write_numbers(o, q.fit.channel_noise);
   }
-  o << ", \"noise_floor\": " << q.fit.noise_floor
-    << ", \"max_evals\": " << q.fit.max_evals << ", \"max_optimality\": " << q.max_optimality
-    << "},\n \"candidates\": [";
+  o << ", \"noise_floor\": " << q.fit.noise_floor << ", \"max_evals\": " << q.fit.max_evals
+    << ", \"max_optimality\": " << q.max_optimality << "},\n \"candidates\": [";
   for (size_t i = 0; i < q.candidates.size(); ++i) {
     const query_candidate &c = q.candidates[i];
     o << (i ? ",\n  " : "\n  ") << "{\"name\": " << quoted(c.name);

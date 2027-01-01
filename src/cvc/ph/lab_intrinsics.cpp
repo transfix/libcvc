@@ -11,13 +11,14 @@
 // The C-PHAST lab's runs in the DSL (cvc/ph/lab_intrinsics.h): each lab behind the generic job
 // forms, and its result laid out for a document's binds, canvas and charts.
 
+#include "lab_view.h"
+
 #include <algorithm>
 #include <boost/describe/enum.hpp>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/core/param_table.h>
-#include "lab_view.h"
 #include <cvc/ph/lab_intrinsics.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/types.h>
@@ -58,7 +59,9 @@ using namespace lab_view;
 
 namespace {
 
-const char *preset_name(lab_preset p) { return p == lab_preset::certifying ? "certifying" : "honest"; }
+const char *preset_name(lab_preset p) {
+  return p == lab_preset::certifying ? "certifying" : "honest";
+}
 
 // Channel j of every row.
 std::vector<double> column(const std::vector<vecd> &rows, size_t j) {
@@ -95,11 +98,17 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
   const double bus_y = 1.7, add_y = 3.9;
   // The estimate's readouts at the decision (the fit's last row) label the buses and lines.
   const vecd *est = r.past_fit.empty() ? nullptr : &r.past_fit.back();
-  const auto add = [&](const std::string &name, std::vector<std::pair<std::string, se::value_t>> f) {
+  const auto add = [&](const std::string &name,
+                       std::vector<std::pair<std::string, se::value_t>> f) {
     shapes.push_back({name, se::make_dict(std::move(f))});
   };
-  add("frame", {{"kind", text("rect")}, {"x", text("0")}, {"y", text("0")}, {"w", text("10")},
-                {"h", text("5")}, {"fill", text("#11151c")}, {"hit", text("none")},
+  add("frame", {{"kind", text("rect")},
+                {"x", text("0")},
+                {"y", text("0")},
+                {"w", text("10")},
+                {"h", text("5")},
+                {"fill", text("#11151c")},
+                {"hit", text("none")},
                 {"z", text("-10")}});
   for (size_t j = 0; j < r.lines.size(); ++j) {
     const line_spec &l = r.lines[j];
@@ -109,14 +118,22 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
     std::string label = fmt(l.R, "%.2g") + " ohm";
     if (est && 2 * r.buses + j < est->size())
       label += ", " + fmt(1e3 * (*est)[2 * r.buses + j], "%.0f") + " mA";
-    add("l" + std::to_string(j),
-        {{"kind", text("line")}, {"x1", text(fmt(x1))}, {"y1", text(fmt(bus_y))},
-         {"x2", text(fmt(x2))}, {"y2", text(fmt(bus_y))}, {"stroke", text("#8a96ad")},
-         {"width", text("0.06")}, {"tip", text(tip)}, {"z", text("-5")}});
-    add("l" + std::to_string(j) + "_label",
-        {{"kind", text("text")}, {"x", text(fmt((x1 + x2) / 2 - 0.85))},
-         {"y", text(fmt(bus_y - 0.7))}, {"text", text(label)}, {"size", text("11")},
-         {"fill", text("#8a96ad")}, {"hit", text("none")}});
+    add("l" + std::to_string(j), {{"kind", text("line")},
+                                  {"x1", text(fmt(x1))},
+                                  {"y1", text(fmt(bus_y))},
+                                  {"x2", text(fmt(x2))},
+                                  {"y2", text(fmt(bus_y))},
+                                  {"stroke", text("#8a96ad")},
+                                  {"width", text("0.06")},
+                                  {"tip", text(tip)},
+                                  {"z", text("-5")}});
+    add("l" + std::to_string(j) + "_label", {{"kind", text("text")},
+                                             {"x", text(fmt((x1 + x2) / 2 - 0.85))},
+                                             {"y", text(fmt(bus_y - 0.7))},
+                                             {"text", text(label)},
+                                             {"size", text("11")},
+                                             {"fill", text("#8a96ad")},
+                                             {"hit", text("none")}});
   }
   for (int k = 0; k < r.buses; ++k) {
     const std::string n = "b" + std::to_string(k);
@@ -126,22 +143,35 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
       v = fmt((*est)[2 * k], "%.3f") + " V";
       tip += "; estimated " + v + ", " + fmt(1e3 * (*est)[2 * k + 1], "%.0f") + " mA";
     }
-    add(n, {{"kind", text("circle")}, {"cx", text(fmt(bus_x(k)))}, {"cy", text(fmt(bus_y))},
-            {"r", text("0.42")}, {"fill", text("#4f7cac")}, {"stroke", text("#c8d0dc")},
-            {"width", text("0.05")}, {"tip", text(tip)}});
-    add(n + "_name", {{"kind", text("text")}, {"x", text(fmt(bus_x(k) - 0.24))},
-                      {"y", text(fmt(bus_y - 0.12))}, {"text", text("B" + std::to_string(k))},
-                      {"size", text("13")}, {"fill", text("#f0f3f7")}, {"hit", text("none")}});
+    add(n, {{"kind", text("circle")},
+            {"cx", text(fmt(bus_x(k)))},
+            {"cy", text(fmt(bus_y))},
+            {"r", text("0.42")},
+            {"fill", text("#4f7cac")},
+            {"stroke", text("#c8d0dc")},
+            {"width", text("0.05")},
+            {"tip", text(tip)}});
+    add(n + "_name", {{"kind", text("text")},
+                      {"x", text(fmt(bus_x(k) - 0.24))},
+                      {"y", text(fmt(bus_y - 0.12))},
+                      {"text", text("B" + std::to_string(k))},
+                      {"size", text("13")},
+                      {"fill", text("#f0f3f7")},
+                      {"hit", text("none")}});
     if (!v.empty())
-      add(n + "_v", {{"kind", text("text")}, {"x", text(fmt(bus_x(k) - 0.5))},
-                     {"y", text(fmt(bus_y + 0.62))}, {"text", text(v)}, {"size", text("11")},
-                     {"fill", text("#c8d0dc")}, {"hit", text("none")}});
+      add(n + "_v", {{"kind", text("text")},
+                     {"x", text(fmt(bus_x(k) - 0.5))},
+                     {"y", text(fmt(bus_y + 0.62))},
+                     {"text", text(v)},
+                     {"size", text("11")},
+                     {"fill", text("#c8d0dc")},
+                     {"hit", text("none")}});
   }
   for (size_t a = 0; a < r.candidates.size(); ++a) {
     const lab_candidate &c = r.candidates[a];
     const bool chosen = static_cast<int>(a) == r.chosen;
     const feasibility f = r.predicted.feasible[a];
-    const char *colour = chosen ? "#e0b050"
+    const char *colour = chosen                       ? "#e0b050"
                          : f == feasibility::rejected ? "#c0504d"
                          : f == feasibility::admitted ? "#6aa86a"
                                                       : "#8a96ad";
@@ -151,32 +181,52 @@ se::value_t microgrid_graph(const microgrid_lab_result &r) {
                             fmt(r.scenario.added_line_r, "%.2g") + " ohm) to bus " +
                             std::to_string(c.bus) + "; " + feasibility_text(f) +
                             (chosen ? "; chosen and executed" : "");
-    add(n + "_line", {{"kind", text("line")}, {"x1", text(fmt(x))}, {"y1", text(fmt(bus_y + 0.42))},
-                      {"x2", text(fmt(x))}, {"y2", text(fmt(add_y - 0.36))}, {"stroke", text(colour)},
+    add(n + "_line", {{"kind", text("line")},
+                      {"x1", text(fmt(x))},
+                      {"y1", text(fmt(bus_y + 0.42))},
+                      {"x2", text(fmt(x))},
+                      {"y2", text(fmt(add_y - 0.36))},
+                      {"stroke", text(colour)},
                       {"width", text(chosen ? "0.07" : "0.05")},
-                      {"dash", text(chosen ? "" : "0.18, 0.12")}, {"tip", text(tip)}, {"z", text("-5")}});
-    add(n, {{"kind", text("circle")}, {"cx", text(fmt(x))}, {"cy", text(fmt(add_y))},
-            {"r", text("0.36")}, {"fill", text(chosen ? "#5a4a20" : "#1d2430")},
-            {"stroke", text(colour)}, {"width", text("0.06")},
-            {"dash", text(chosen ? "" : "0.15, 0.1")}, {"tip", text(tip)}});
-    add(n + "_name", {{"kind", text("text")}, {"x", text(fmt(x - 0.24))}, {"y", text(fmt(add_y - 0.12))},
-                      {"text", text("B4")}, {"size", text("12")}, {"fill", text(colour)},
+                      {"dash", text(chosen ? "" : "0.18, 0.12")},
+                      {"tip", text(tip)},
+                      {"z", text("-5")}});
+    add(n, {{"kind", text("circle")},
+            {"cx", text(fmt(x))},
+            {"cy", text(fmt(add_y))},
+            {"r", text("0.36")},
+            {"fill", text(chosen ? "#5a4a20" : "#1d2430")},
+            {"stroke", text(colour)},
+            {"width", text("0.06")},
+            {"dash", text(chosen ? "" : "0.15, 0.1")},
+            {"tip", text(tip)}});
+    add(n + "_name", {{"kind", text("text")},
+                      {"x", text(fmt(x - 0.24))},
+                      {"y", text(fmt(add_y - 0.12))},
+                      {"text", text("B4")},
+                      {"size", text("12")},
+                      {"fill", text(colour)},
                       {"hit", text("none")}});
-    add(n + "_label", {{"kind", text("text")}, {"x", text(fmt(x + 0.5))}, {"y", text(fmt(add_y - 0.15))},
-                       {"text", text(c.name + (chosen ? " (chosen)" : ""))}, {"size", text("11")},
-                       {"fill", text(colour)}, {"hit", text("none")}});
+    add(n + "_label", {{"kind", text("text")},
+                       {"x", text(fmt(x + 0.5))},
+                       {"y", text(fmt(add_y - 0.15))},
+                       {"text", text(c.name + (chosen ? " (chosen)" : ""))},
+                       {"size", text("11")},
+                       {"fill", text(colour)},
+                       {"hit", text("none")}});
   }
   return se::make_dict({{"shapes", se::make_dict(std::move(shapes))}});
 }
 
 // Bus voltages, DGU currents or line currents: the readout indices of a network of `buses` DGUs
 // and `lines` lines, and their names.
-std::vector<std::pair<int, std::string>> group_channels(const std::string &group, int buses, int lines) {
+std::vector<std::pair<int, std::string>> group_channels(const std::string &group, int buses,
+                                                        int lines) {
   std::vector<std::pair<int, std::string>> out;
   if (group == "voltage" || group == "dgu_current")
     for (int k = 0; k < buses; ++k)
-      out.push_back({2 * k + (group == "voltage" ? 0 : 1), (group == "voltage" ? "v" : "i") +
-                                                               std::to_string(k)});
+      out.push_back({2 * k + (group == "voltage" ? 0 : 1),
+                     (group == "voltage" ? "v" : "i") + std::to_string(k)});
   else
     for (int j = 0; j < lines; ++j)
       out.push_back({2 * buses + j, "line" + std::to_string(j)});
@@ -230,13 +280,14 @@ se::value_t future_chart(const microgrid_lab_result &r, const lab_candidate &c,
       }
     }
     out.push_back(series(name + (truth ? " actual" : " truth so far"), x, scaled(y), colour));
-    const std::vector<double> lo = scaled(column(c.path_lo, ch)), hi = scaled(column(c.path_hi, ch));
+    const std::vector<double> lo = scaled(column(c.path_lo, ch)),
+                              hi = scaled(column(c.path_hi, ch));
     out.push_back(series(name + " predicted", tfut, scaled(column(c.predicted_path, ch)),
                          "dashed " + colour, &lo, &hi));
     for (size_t j = 0; j < r.history_channels.size(); ++j)
       if (past >= 0 && r.history_channels[j] == past) {
-        out.push_back(series(name + " measured", r.history_t,
-                             scaled(column(r.history_samples, j)), "points " + colour));
+        out.push_back(series(name + " measured", r.history_t, scaled(column(r.history_samples, j)),
+                             "points " + colour));
         break;
       }
   }
@@ -269,7 +320,8 @@ se::value_t history_chart(const microgrid_lab_result &r, bool voltages) {
                          "points " + colour));
     out.push_back(series(names[ch] + " truth", t, scaled(column(r.past_truth, ch)), colour));
     if (!r.past_fit.empty())
-      out.push_back(series(names[ch] + " fit", t, scaled(column(r.past_fit, ch)), "dashed " + colour));
+      out.push_back(
+          series(names[ch] + " fit", t, scaled(column(r.past_fit, ch)), "dashed " + colour));
   }
   return chart(std::move(out));
 }
@@ -300,8 +352,9 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
 
   std::string measured = "bus voltages (" + fmt(1e3 * s.noise, "%.3g") + " mV noise)";
   if (s.measure != lab_measure::voltages)
-    measured += (s.measure == lab_measure::all_currents ? ", every current" : ", the DGUs' currents") +
-                std::string(" (") + fmt(1e3 * s.current_noise, "%.3g") + " mA noise)";
+    measured +=
+        (s.measure == lab_measure::all_currents ? ", every current" : ", the DGUs' currents") +
+        std::string(" (") + fmt(1e3 * s.current_noise, "%.3g") + " mA noise)";
   const se::value_t scenario = se::make_dict({
       {"preset", text(preset)},
       {"seed", integer(static_cast<long long>(s.seed))},
@@ -311,7 +364,8 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
                     std::to_string(s.seed) + ": " + fmt(s.history_steps * s.dt, "%.3g") + " s of " +
                     measured + ", sampled every " + fmt(1e3 * s.sample_every * s.dt, "%.3g") +
                     " ms; horizon " + fmt(s.horizon * s.dt, "%.3g") + " s")},
-      {"limit", text("peak line current <= " + fmt(s.peak_limit, "%.3g") + " A, then the least energy lost")},
+      {"limit", text("peak line current <= " + fmt(s.peak_limit, "%.3g") +
+                     " A, then the least energy lost")},
   });
   const se::value_t fit = se::make_dict({
       {"admitted", se::value_t(r.fit_admitted)},
@@ -337,7 +391,8 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
           const bool ok_worst = l.upper ? worst <= l.bound : worst >= l.bound;
           const bool ok_best = l.upper ? best <= l.bound : best >= l.bound;
           held = ok_worst ? "holds" : ok_best ? "unresolved" : "breaks";
-          held += std::string("; truth ") + ((l.upper ? t <= l.bound : t >= l.bound) ? "holds" : "breaks");
+          held += std::string("; truth ") +
+                  ((l.upper ? t <= l.bound : t >= l.bound) ? "holds" : "breaks");
         }
       const std::string label = std::string(e.label[0] ? e.label : c.predicted.names[j].c_str()) +
                                 (e.unit[0] ? std::string(" (") + e.unit + ")" : "");
@@ -357,8 +412,8 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
     }
     std::string errors;
     for (const lab_channel_error &e : c.errors)
-      errors += (errors.empty() ? "" : "; ") + e.channels + " " +
-                fmt(1e3 * e.rmse, "%.3g") + (e.channels == "voltage" ? " mV" : " mA") + " RMSE";
+      errors += (errors.empty() ? "" : "; ") + e.channels + " " + fmt(1e3 * e.rmse, "%.3g") +
+                (e.channels == "voltage" ? " mV" : " mA") + " RMSE";
     candidates.push_back(se::make_dict({
         {"name", text(c.name)},
         {"bus", integer(c.bus)},
@@ -366,15 +421,18 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
         {"feasible", text(to_string(r.predicted.feasible[a]))},
         {"feasible_text", text(feasibility_text(r.predicted.feasible[a]))},
         {"true_feasible", text(to_string(r.actual.feasible[a]))},
-        {"score", text(fmt(r.predicted.score[a], "%.4f") + " +- " + fmt(r.predicted.score_bound[a], "%.3g") + " J")},
+        {"score", text(fmt(r.predicted.score[a], "%.4f") + " +- " +
+                       fmt(r.predicted.score_bound[a], "%.3g") + " J")},
         {"true_score", text(fmt(r.actual.score[a], "%.4f") + " J")},
         {"chosen", se::value_t(a == r.chosen)},
         {"true_best", se::value_t(a == r.actual.best)},
-        {"covered", text(c.covered ? "every entry's truth within its bound" : "a bound missed the truth")},
+        {"covered",
+         text(c.covered ? "every entry's truth within its bound" : "a bound missed the truth")},
         {"errors", text(errors)},
-        {"books", text("per step |loss error| " + fmt(c.loss_step_error, "%.2g") + " J, |work error| " +
-                       fmt(c.work_step_error, "%.2g") + " J; residual model " +
-                       fmt(c.model_residual, "%.2g") + ", truth " + fmt(c.truth_residual, "%.2g"))},
+        {"books",
+         text("per step |loss error| " + fmt(c.loss_step_error, "%.2g") + " J, |work error| " +
+              fmt(c.work_step_error, "%.2g") + " J; residual model " +
+              fmt(c.model_residual, "%.2g") + ", truth " + fmt(c.truth_residual, "%.2g"))},
         {"card", se::make_list(std::move(card))},
         {"rows", se::make_list(std::move(rows))},
     }));
@@ -395,8 +453,11 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
         truth = "the truth: " + (truth_a ? na : nb) + " lower by " +
                 fmt(std::fabs(r.actual.score[a] - r.actual.score[b]), "%.3g") + " J";
       }
-      pairs.push_back(se::make_dict({{"a", text(na)}, {"b", text(nb)}, {"verdict", text(verdict)},
-                                     {"text", text(what)}, {"truth", text(truth)}}));
+      pairs.push_back(se::make_dict({{"a", text(na)},
+                                     {"b", text(nb)},
+                                     {"verdict", text(verdict)},
+                                     {"text", text(what)},
+                                     {"truth", text(truth)}}));
     }
 
   // Each candidate's futures, predicted only (before the execution) and with the truth's.
@@ -428,7 +489,8 @@ se::value_t microgrid_lab_view(const microgrid_lab_result &r, const std::string 
       {"abstained", text(r.abstained)},
       {"chosen", text(name(r.chosen))},
       {"chosen_index", integer(r.chosen)},
-      {"true_best", text(r.actual.best >= 0 ? name(r.actual.best) : "none (the truth admits none)")},
+      {"true_best",
+       text(r.actual.best >= 0 ? name(r.actual.best) : "none (the truth admits none)")},
       {"regret", text(regret)},
       {"certificates", text(std::to_string(r.certified_orders - r.wrong_orders) + "/" +
                             std::to_string(r.certified_orders) + " certified orders and " +

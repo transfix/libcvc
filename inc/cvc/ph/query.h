@@ -67,7 +67,8 @@ struct history_fit_options {
   // Per measured channel (the history's channels' order), its own standard deviation in place of
   // `noise`, for channels measured differently (voltages and currents); empty: `noise` for all.
   vecd channel_noise;
-  double noise_floor = 0.002; // each measured channel is weighted by 1 / max(its noise, noise_floor)
+  // Each measured channel is weighted by 1 / max(its noise, noise_floor).
+  double noise_floor = 0.002;
   int max_evals = 20;          // residual evaluations, besides the Jacobian's
   double jacobian_step = 1e-4; // central differences in the prior-scaled coordinates
   double ftol = 1e-8, xtol = 1e-8, gtol = 1e-8;

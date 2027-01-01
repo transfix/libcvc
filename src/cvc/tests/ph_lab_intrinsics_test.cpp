@@ -105,7 +105,8 @@ size_t items(const std::string &csv) {
 TEST_P(PhLabIntrinsics, TheWaitingFormReturnsTheView) {
   const cvc::ph::microgrid_lab_result direct =
       cvc::ph::run_microgrid_lab(cvc::ph::microgrid_lab_preset("honest", 4));
-  const int pid = run("(state-set-tree \"v\" (ph.lab-microgrid (dict \"preset\" \"honest\" \"seed\" 4)))");
+  const int pid =
+      run("(state-set-tree \"v\" (ph.lab-microgrid (dict \"preset\" \"honest\" \"seed\" 4)))");
   ASSERT_TRUE(pump_until([&] { return finished(pid); })) << "the waiting call never resumed";
   EXPECT_EQ(exit_error(pid), "");
   EXPECT_EQ(key("v.outcome"), cvc::ph::to_string(direct.predicted.outcome));
@@ -161,7 +162,8 @@ TEST_P(PhLabIntrinsics, AParameterOutOfItsTableIsRefused) {
   const int seed = run("(ph.lab-microgrid (dict \"seed\" 0))");
   ASSERT_TRUE(pump_until([&] { return finished(seed); }));
   EXPECT_NE(exit_error(seed).find("seed"), std::string::npos) << exit_error(seed);
-  const int defaults = run("(state-set \"r.seed\" (get-attr (params.defaults \"ph.lab-microgrid\") \"seed\"))");
+  const int defaults =
+      run("(state-set \"r.seed\" (get-attr (params.defaults \"ph.lab-microgrid\") \"seed\"))");
   ASSERT_TRUE(pump_until([&] { return finished(defaults); }));
   EXPECT_EQ(key("r.seed"), "1");
 }
@@ -184,7 +186,8 @@ TEST(PhLabView, ItShowsTheRun) {
   const auto &candidates = *std::get<se::list_ptr>(se::field(v, "candidates")->v);
   ASSERT_EQ(candidates.size(), r.candidates.size());
   for (size_t a = 0; a < candidates.size(); ++a) {
-    EXPECT_EQ(std::get<bool>(se::field(candidates[a], "chosen")->v), static_cast<int>(a) == r.chosen);
+    EXPECT_EQ(std::get<bool>(se::field(candidates[a], "chosen")->v),
+              static_cast<int>(a) == r.chosen);
     EXPECT_EQ(std::get<std::string>(se::field(candidates[a], "feasible")->v),
               cvc::ph::to_string(r.predicted.feasible[a]));
   }

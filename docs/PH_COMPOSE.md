@@ -274,8 +274,10 @@ finely (RK4 at `dt / 16`); the model is the split step at `dt` with the same law
 (`run_microgrid_lab`, a `microgrid_lab_scenario`: seed, voltage noise, window, horizon,
 candidate buses, the peak line-current limit):
 
-1. measures the truth's bus voltages over one second, with seeded Gaussian noise, and
-   estimates the present state with `fit_history`;
+1. measures the truth's bus voltages over one second, with seeded Gaussian noise (and, with
+   `measure` dgu_currents or all_currents, the DGUs' or every current too, with `current_noise`
+   from a stream of its own, so a seed's voltages and added DGU stay the same), and estimates the
+   present state with `fit_history` (each channel weighted by its own noise, `channel_noise`);
 2. rolls out each candidate (the same DGU and a 0.4 ohm line added at bus 0 or bus 2) in the
    model, cards it (peak line current, voltage range, loss, work), bounds the card with
    `sampled_bounds` (starts from the fit's posterior at 2 sigma, plus the transition's error
@@ -288,9 +290,26 @@ candidate buses, the peak line-current limit):
    certified feasibility verdict holds in the truth, the choice's true regret, and the model's
    per-step books (loss, work, residual) against the truth's summed over its substeps.
 
-`lab_report` prints it; `lab_json` gives one JSON object. A certificate that the truth
-contradicts is a failure: `cvc ph lab microgrid` exits 1, and `ph_lab_test` checks that none
-occurs over several seeds.
+`lab_report` prints it; `lab_json` gives one JSON object, with `paths` the network, the measured
+history (the samples, the truth and the fit through them) and each candidate's futures too (the
+model's from the estimate, the envelope of its posterior draws, and the truth's). As `run_query`
+does, the lab abstains, with the reason in `abstained`, when the estimate is not admitted or the
+bounds hold no posterior draw. A certificate that the truth contradicts is a failure: `cvc ph
+lab microgrid` exits 1, and `ph_lab_test` checks that none occurs over several seeds.
+
+Two presets (`microgrid_lab_preset`) differ only in what is measured. Over seeds 1 to 12:
+
+- `honest`, the defaults: voltages alone, at 5 mV. The hidden currents are known to 36 to
+  108 mA, the peak bounds span ±0.09 to 0.39 A, and the lab abstains 9 times and is
+  inconclusive 3 times (0 certified orders, 8 certified feasibility verdicts).
+- `certifying`: every current measured too, at 5 mA. The currents are then known to 1 to 2 mA
+  and the peak bounds to ±2 to 6 mA. The lab certifies 5 times, is inconclusive 3 times (losses
+  1 mJ apart) and abstains 4 times (both candidates certified to break the limit, as they do):
+  8 certified orders and all 24 feasibility verdicts, the 8 choices the truth's best.
+
+No certificate was wrong in either. The C-PHAST lab's Ariadne application draws all of it
+([CPHAST_LAB.md](CPHAST_LAB.md)); `ph.lab-microgrid` runs it from a document
+(`cvc/ph/lab_intrinsics.h`).
 
 ## Training
 
@@ -769,7 +788,8 @@ cvc ph arm arm.json [--train-n 4] [--test-n 2,3,4,5,6,8] [--arm-train 200] [--ar
     [--arm-steps 200] [--context 5] [--horizon 50] [--observer fit|fd] [--data-seed 1]
 cvc ph leg leg.json [--leg FL|FR|RL|RR] [--load 20] [--stiffness 2e4] [--contact-damping 2e5] \
     [--clearance 0.02] [--dt 5e-4] [--order inputs_with_coupling]
-cvc ph lab microgrid [--seed 1] [--noise 0.005] [--json]
+cvc ph lab microgrid [--seed 1] [--preset honest|certifying] [--noise 0.005] [--measure voltages|dgu_currents|all_currents] \
+    [--current-noise 0.005] [--noise-floor 0.002] [--peak-limit 0.5] [--sigmas 2] [--json [--paths]]
 cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.5,1,1.5,2.25,3] \
     [--axis y|x] [--forecast 0.48] [--substeps 4] [--no-dry-friction] [--no-body-contacts]
 ```
@@ -786,8 +806,10 @@ cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.
 - `leg` drops a Go2 leg on a test rig onto compliant ground under a foot load, prints the books
   and the ground's force, and writes the system.
 - `lab microgrid` runs the microgrid lab ("The microgrid lab"): `--seed` picks the scenario,
-  `--noise` the voltage noise (V, default 0.005), `--json` prints one JSON object. It exits 1
-  when the truth contradicts a certificate.
+  `--preset` a named one (the flags after it override it), `--noise` the voltage noise (V,
+  default 0.005), `--measure` what else is measured and `--current-noise` its noise (A),
+  `--json` prints one JSON object (`--paths`: with the network, the history and the futures). It
+  exits 1 when the truth contradicts a certificate.
 - `go2-push` runs the Go2 push study ("The Go2 push study") for each push: one JSON line each on
   stdout, a line of summary each on stderr. It needs a libcvc built with MuJoCo.
 

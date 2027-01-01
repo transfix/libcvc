@@ -55,9 +55,9 @@ inline std::string csv(const std::vector<double> &v) {
 }
 
 inline se::value_t series(const std::string &label, const std::vector<double> &x,
-                   const std::vector<double> &y, const std::string &style,
-                   const std::vector<double> *lo = nullptr,
-                   const std::vector<double> *hi = nullptr) {
+                          const std::vector<double> &y, const std::string &style,
+                          const std::vector<double> *lo = nullptr,
+                          const std::vector<double> *hi = nullptr) {
   std::vector<std::pair<std::string, se::value_t>> e = {
       {"label", text(label)}, {"x", text(csv(x))}, {"y", text(csv(y))}, {"style", text(style)}};
   if (lo && hi) {
@@ -68,11 +68,13 @@ inline se::value_t series(const std::string &label, const std::vector<double> &x
 }
 
 inline se::value_t chart(std::vector<se::value_t> s, std::vector<se::value_t> markers = {}) {
-  return se::make_dict({{"s", se::make_list(std::move(s))}, {"m", se::make_list(std::move(markers))}});
+  return se::make_dict(
+      {{"s", se::make_list(std::move(s))}, {"m", se::make_list(std::move(markers))}});
 }
 
 inline se::value_t marker(double x, const std::string &label) {
-  return se::make_dict({{"x", text(fmt(x, "%.6g"))}, {"label", text(label)}, {"kind", text("note")}});
+  return se::make_dict(
+      {{"x", text(fmt(x, "%.6g"))}, {"label", text(label)}, {"kind", text("note")}});
 }
 
 // A table's columns, for a `columns: {bind}` (each a label).

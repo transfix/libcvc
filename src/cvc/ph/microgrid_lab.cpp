@@ -26,7 +26,8 @@ namespace ph {
 
 namespace {
 
-const std::vector<line_spec> kChain = {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}};
+// The four-DGU chain's lines (made on each call: libcvc keeps no namespace-scope objects).
+std::vector<line_spec> chain() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
 
 double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
 
@@ -123,7 +124,7 @@ std::string num(double v, const char *fmt = "%.6g") {
 
 std::string json_num(double v) { return std::isfinite(v) ? num(v, "%.9g") : "null"; }
 
-const char *measure_names[] = {"voltages", "dgu_currents", "all_currents"};
+constexpr const char *const measure_names[] = {"voltages", "dgu_currents", "all_currents"};
 
 void json_rows(std::ostringstream &o, const std::vector<vecd> &rows) {
   o << "[";
@@ -188,12 +189,13 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   microgrid_lab_result r;
   r.scenario = sc;
   const law_ptr dgu = reference_dgu();
-  const microgrid now = make_microgrid(dgu, 4, kChain);
+  const std::vector<line_spec> base_lines = chain();
+  const microgrid now = make_microgrid(dgu, 4, base_lines);
   const microgrid lone = make_microgrid(dgu, 1, {});
   rng g(sc.seed);
 
   r.buses = 4;
-  r.lines = kChain;
+  r.lines = base_lines;
 
   // The truth's start, its inputs, and its measured history (the bus voltages, and the currents
   // the scenario measures, noisy). The currents' noise has a stream of its own (gi), so the
@@ -244,7 +246,8 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   r.fit = fit_history(now.system, h, fo);
   r.fit_admitted = r.fit.admitted(now.system.state_dim());
   if (!r.fit.x_start.empty()) {
-    const rollout_result fitted = rollout(now.system, model, r.fit.x_start, u_now, sc.history_steps);
+    const rollout_result fitted =
+        rollout(now.system, model, r.fit.x_start, u_now, sc.history_steps);
     r.past_fit = readouts(now.system, fitted.x);
   }
   {
@@ -278,7 +281,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
     if (bus < 0 || bus >= 4)
       throw std::invalid_argument("cvc::ph: a microgrid lab candidate joins bus " +
                                   std::to_string(bus) + " of four");
-    std::vector<line_spec> lines = kChain;
+    std::vector<line_spec> lines = base_lines;
     lines.push_back({bus, 4, sc.added_line_r, sc.added_line_l});
     const microgrid m = make_microgrid(dgu, 5, lines);
     const std::vector<card_entry> spec = {
@@ -289,7 +292,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
         {"work", summary::total_work, {}}};
     r.spec = spec;
     const std::map<std::string, vecd> supplied = {{"dgu4", added},
-                                                  {"line" + std::to_string(kChain.size()), {0.0}}};
+                                                  {"line" + std::to_string(base_lines.size()), {0.0}}};
     lab_candidate c;
     c.name = "bus" + std::to_string(bus);
     c.bus = bus;
@@ -397,7 +400,8 @@ std::string lab_report(const microgrid_lab_result &r) {
   o << "ph lab microgrid: seed " << s.seed << ", the four-DGU chain, " << s.history_steps * s.dt
     << " s of bus voltages (noise " << num(1e3 * s.noise) << " mV)";
   if (s.measure != lab_measure::voltages)
-    o << " and " << (s.measure == lab_measure::all_currents ? "every current" : "the DGUs' currents")
+    o << " and "
+      << (s.measure == lab_measure::all_currents ? "every current" : "the DGUs' currents")
       << " (noise " << num(1e3 * s.current_noise) << " mA)";
   o << ", horizon " << s.horizon * s.dt << " s\n";
   o << "  estimate: " << (r.fit_admitted ? "admitted" : "NOT admitted") << " (rank " << r.fit.rank
@@ -453,7 +457,8 @@ std::string lab_json(const microgrid_lab_result &r, bool paths) {
   const microgrid_lab_scenario &s = r.scenario;
   o << "{\"seed\":" << s.seed << ",\"noise\":" << json_num(s.noise) << ",\"measure\":\""
     << to_string(s.measure) << "\",\"current_noise\":" << json_num(s.current_noise)
-    << ",\"noise_floor\":" << json_num(s.noise_floor) << ",\"peak_limit\":" << json_num(s.peak_limit)
+    << ",\"noise_floor\":" << json_num(s.noise_floor)
+    << ",\"peak_limit\":" << json_num(s.peak_limit)
     << ",\"history_s\":" << json_num(s.history_steps * s.dt)
     << ",\"horizon_s\":" << json_num(s.horizon * s.dt)
     << ",\"fit\":{\"admitted\":" << (r.fit_admitted ? "true" : "false")
@@ -505,8 +510,8 @@ std::string lab_json(const microgrid_lab_result &r, bool paths) {
     << ",\"chosen_breaks_limit\":" << (r.chosen_breaks_limit ? "true" : "false")
     << ",\"certified_orders\":" << r.certified_orders << ",\"wrong_orders\":" << r.wrong_orders
     << ",\"certified_feasibility\":" << r.certified_feasibility
-    << ",\"wrong_feasibility\":" << r.wrong_feasibility << ",\"abstained\":"
-    << (r.abstained.empty() ? std::string("null") : "\"" + r.abstained + "\"")
+    << ",\"wrong_feasibility\":" << r.wrong_feasibility
+    << ",\"abstained\":" << (r.abstained.empty() ? std::string("null") : "\"" + r.abstained + "\"")
     << ",\"suboptimality\":" << json_num(r.predicted.suboptimality);
   if (paths) {
     o << ",\"dt\":" << json_num(s.dt) << ",\"buses\":" << r.buses << ",\"lines\":[";
