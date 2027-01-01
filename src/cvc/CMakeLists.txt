@@ -723,6 +723,7 @@ set(SOURCE_FILES
   ph/microgrid.cpp
   ph/microgrid_lab.cpp
   ph/lab_intrinsics.cpp
+  ph/lab_intrinsics_go2.cpp
   ph/query.cpp
   ph/query_io.cpp
   ph/query_bounds.cpp

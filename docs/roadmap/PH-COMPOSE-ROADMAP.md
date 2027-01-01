@@ -315,9 +315,11 @@ reference network as the truth: the state estimated from noisy bus voltages, the
 (a DGU added at bus 0 or bus 2) rolled out, carded and ranked with sampled bounds, the choice
 executed in the truth and every candidate run there for evaluation, then predicted against
 actual per channel, every certificate checked against the truth, and the model's per-step
-books against the truth's. `cvc ph lab microgrid [--seed N] [--json]`; `ph_lab_test`.
-Not yet: an Ariadne scene drawing the predicted future over the actual one, and candidates
-beyond the added DGU (input steps, removed lines).
+books against the truth's. Measured currents (`measure`, `current_noise`) and two presets:
+honest (voltages only; seeds 1 to 12 abstain 9 times) and certifying (every current too, at the
+same noise; 5 certified, 0 wrong). `cvc ph lab microgrid [--seed N] [--preset P] [--json
+[--paths]]`; `ph_lab_test`. Not yet: candidates beyond the added DGU (input steps, removed
+lines).
 
 **Built so far: the Go2 lab's command selection** (`docs/PH_COMPOSE.md`, "The Go2 lab: command
 selection"; `cvc/ph/go2_lab.h`). The paper's Table 12 at one decision point, MuJoCo the truth:
@@ -333,7 +335,19 @@ library's limit. The forecast errs 27 to 55 mrad on stepping legs and rolls the 
 0.27 rad less than MuJoCo after the push; the sampled bounds do not cover that, and at half the
 default noise a feasibility verdict goes wrong. `cvc ph lab go2 <scene.xml>`; `ph_go2_lab_test`.
 Not yet: a trained Go2 policy in the loop, low-friction terrain, a bound on the model's own
-error, the Ariadne app over `go2_lab_json` (in progress separately).
+error.
+
+**Built so far: the C-PHAST lab, an Ariadne application** ([CPHAST_LAB.md](../CPHAST_LAB.md)),
+natively in arigl (and the microgrid scene in a terminal, ari). Both labs' runs are DSL jobs
+(`ph.lab-microgrid`, `ph.lab-go2`, `cvc/ph/lab_intrinsics.h`) and their windows components
+(`cvc://components/ph/`). The microgrid scene: the network drawn as a graph, the measured
+history, the action cards and the ranking pair by pair, Decide and Execute, the predicted
+futures over the actual ones. The Go2 scene: MuJoCo's Go2 in the world (the flat square), the
+push, the nine commands' cards and pairwise order, the forecast as a ghost over MuJoCo's Go2,
+the joints and C-PHAST's per-step books against MuJoCo's own energy (`mjENBL_ENERGY`), and
+Table 12's rows. `examples/ariadne/documents/cphast_lab.ari` (both scenes) and
+`cphast_microgrid_lab.ari`. Not yet: rewiring live (adding or removing a leg, a payload or an
+arm block), the browser.
 
 Still to come: the composition demos; the gym's scenario registry; the Jolt world around the
 robot.

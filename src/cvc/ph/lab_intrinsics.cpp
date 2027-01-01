@@ -553,6 +553,7 @@ job_op ph_lab_microgrid_op(sliced_threading threading) {
 void register_ph_lab_intrinsics(se::environment_ptr env, se::intrinsics_context &ictx,
                                 cvc::app &app) {
   register_job_op(env, ictx, app, ph_lab_microgrid_op());
+  register_ph_lab_go2_intrinsics(env, ictx, app);
   register_job_intrinsics(env, app);
 }
 
