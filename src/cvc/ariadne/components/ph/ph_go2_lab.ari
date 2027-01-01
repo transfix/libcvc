@@ -238,8 +238,9 @@ units:
             tooltip: "a run: MuJoCo's run-up and push, the state estimated, the nine candidates forecast, carded and ranked (and every branch run in MuJoCo, shown after Execute)"
           - button: "2. Execute in MuJoCo"
             on: (ph-go2-execute "{job}" "{view}")
-            disabled_when: (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
-                               (= (or (state-get "{job}.executed") "") "1"))
+            disabled_when: |
+              (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
+                (= (or (state-get "{job}.executed") "") "1"))
             tooltip: "the choice held for the hold, then the nominal command, in MuJoCo; every other candidate's branch too"
       - progress: run
         bind: "{job}.progress"
@@ -255,21 +256,21 @@ units:
       - text: ""
         bind: "{view}.scenario.limit"
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{view}.estimate") "") "") "" (string.join (list "Estimate: " (or (state-get "{view}.estimate") "")) ""))
       - separator
       - text: ""
         bind: "{view}.outcome_text"
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{view}.outcome") "") "") ""
-          (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))
-          "; executed: " (or (state-get "{view}.executed") "")) ""))
+            (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))
+            "; executed: " (or (state-get "{view}.executed") "")) ""))
       - type: group
         visible_when: (= (or (state-get "{job}.executed") "") "1")
         children:
           - text: ""
-            bind: >-
+            bind: |
               (string.join (list "MuJoCo's least tilt: " (or (state-get "{view}.true_best") "") "; regret: " (or (state-get "{view}.regret") "")) "")
           - text: ""
             bind: "{view}.certificates"
@@ -290,7 +291,7 @@ units:
     size: [440, 190]
     children:
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list (or (state-get "{view}.pose.time") "") ": " (or (state-get "{view}.pose.phase") "")) "")
       - slider_int: Control step
         bind: "{job}.step"
@@ -306,8 +307,9 @@ units:
           - button: Pause
             on: (state-set "{job}.playing" "0")
           - button: From the push
-            on: (begin (state-set "{job}.step" (str (- (int (or (state-get "{view}.scenario.push_step") "")) 15)))
-                       (state-set "{job}.playing" "1"))
+            on: |
+              (begin (state-set "{job}.step" (str (- (int (or (state-get "{view}.scenario.push_step") "")) 15)))
+                (state-set "{job}.playing" "1"))
       - combo: Speed
         bind: "{job}.speed"
         options: [real time / 2, slow motion (1/4), slower (1/8)]
@@ -339,9 +341,9 @@ units:
         on_select: (ph-go2-pick "{job}" "{view}" (get-attr event "row"))
         cells:
           - text: ""
-            bind: >-
+            bind: |
               (string.join (list (or (state-get "{view}.candidates.{i}.name") "")
-              (if (= (or (state-get "{view}.candidates.{i}.chosen") "") "true") " (chosen)" "")) "")
+                (if (= (or (state-get "{view}.candidates.{i}.chosen") "") "true") " (chosen)" "")) "")
           - text: ""
             bind: "{view}.candidates.{i}.command"
           - text: ""
@@ -354,10 +356,10 @@ units:
             bind: (if (= (or (state-get "{job}.executed") "") "1") (or (state-get "{view}.candidates.{i}.truth") "") "")
       - separator
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list "The card of " (or (state-get "{view}.sel.name") "") ": " (or (state-get "{view}.sel.command") "")) "")
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list (or (state-get "{view}.sel.feasible_text") "") "; forecast failure: " (or (state-get "{view}.sel.forecast_failure") "")) "")
       - table: Card
         id: "{id}_card"
@@ -391,10 +393,10 @@ units:
         values: [FL, FR, RL, RR]
         on: (ph-go2-show "{job}" "{view}")
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{job}.executed") "") "1")
-          "Solid: MuJoCo (before and after the decision); dashed: C-PHAST's forecast over the hold."
-          "Dashed: C-PHAST's forecast over the hold. Execute to draw MuJoCo's over it.")
+            "Solid: MuJoCo (before and after the decision); dashed: C-PHAST's forecast over the hold."
+            "Dashed: C-PHAST's forecast over the hold. Execute to draw MuJoCo's over it.")
       - type: group
         visible_when: (has? "chart")
         children:

@@ -124,8 +124,9 @@ units:
             tooltip: "a run: the history measured, the state estimated, both candidates predicted, carded and ranked"
           - button: "2. Execute"
             on: (ph-mg-execute "{job}" "{view}")
-            disabled_when: (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
-                               (= (or (state-get "{job}.executed") "") "1"))
+            disabled_when: |
+              (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
+                (= (or (state-get "{job}.executed") "") "1"))
             tooltip: "run the chosen candidate in the truth and draw it over the prediction (on an abstain, every candidate's truth, for comparison)"
       - progress: run
         bind: "{job}.progress"
@@ -139,18 +140,18 @@ units:
       - text: ""
         bind: "{view}.scenario.limit"
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{view}.fit.text") "") "") "" (string.join (list "Estimate: " (or (state-get "{view}.fit.text") "")) ""))
       - separator
       - text: ""
         bind: "{view}.outcome_text"
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{view}.outcome") "") "") ""
-          (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))) ""))
+            (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))) ""))
       - text: ""
         visible_when: (= (or (state-get "{job}.executed") "") "1")
-        bind: >-
+        bind: |
           (string.join (list "The truth's best: " (or (state-get "{view}.true_best") "") "; regret: " (or (state-get "{view}.regret") "")) "")
       - text: ""
         visible_when: (= (or (state-get "{job}.executed") "") "1")
@@ -171,9 +172,9 @@ units:
         background: { color: "#11151c" }
         pointer: "{view}.graph_hover"
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{view}.graph_hover") "") "") "solid: chosen; green: admitted; grey: unresolved; red: rejected"
-          (string.join (list "under the pointer: " (or (state-get "{view}.graph_hover") "")) ""))
+            (string.join (list "under the pointer: " (or (state-get "{view}.graph_hover") "")) ""))
 
   ph_mg_card:
     args: { view: phlab.mg.view, c: 0 }
@@ -181,13 +182,13 @@ units:
     visible_when: (!= (or (state-get "{view}.candidates.{c}.name") "") "")
     children:
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list (or (state-get "{view}.candidates.{c}.name") "") ": " (or (state-get "{view}.candidates.{c}.title") "")
-          (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") "  (CHOSEN)" "")) "")
+            (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") "  (CHOSEN)" "")) "")
       - text: ""
         bind: "{view}.candidates.{c}.feasible_text"
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list "score (energy lost): " (or (state-get "{view}.candidates.{c}.score") "")) "")
       - table: Card
         id: "ph_mg_card_{c}"
@@ -195,11 +196,11 @@ units:
         rows: 5
         cells: { bind: "{view}.candidates.{c}.rows" }
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list "truth: score " (or (state-get "{view}.candidates.{c}.true_score") "") "; "
-          (or (state-get "{view}.candidates.{c}.covered") "")) "")
+            (or (state-get "{view}.candidates.{c}.covered") "")) "")
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list "predicted vs actual: " (or (state-get "{view}.candidates.{c}.errors") "")) "")
 
   ph_mg_cards:
@@ -257,9 +258,9 @@ units:
     visible_when: (!= (or (state-get "{view}.candidates.{c}.name") "") "")
     children:
       - text: ""
-        bind: >-
+        bind: |
           (string.join (list (or (state-get "{view}.candidates.{c}.name") "")
-          (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") " (chosen, executed)" " (what-if)")) "")
+            (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") " (chosen, executed)" " (what-if)")) "")
       - chart: Future
         bind: "{view}.focus.{c}"
         legend: right
@@ -278,10 +279,10 @@ units:
         values: [voltage, dgu_current, line_current]
         on: (ph-mg-show "{job}" "{view}")
       - text: ""
-        bind: >-
+        bind: |
           (if (= (or (state-get "{job}.executed") "") "1")
-          "Solid: the truth (before and after the decision); dashed: the model's prediction, in the band its posterior draws span; points: the measured samples."
-          "Dashed: the model's prediction, in the band its posterior draws span; solid: the truth up to the decision. Execute to see what happens.")
+            "Solid: the truth (before and after the decision); dashed: the model's prediction, in the band its posterior draws span; points: the measured samples."
+            "Dashed: the model's prediction, in the band its posterior draws span; solid: the truth up to the decision. Execute to see what happens.")
       - type: group
         visible_when: (has? "chart")
         children:

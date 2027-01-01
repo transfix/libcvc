@@ -3378,9 +3378,11 @@ target_link_libraries(ph_lab_intrinsics_test
     GTest::gtest
     GTest::gtest_main
 )
-# ph_lab_intrinsics_test loads the ph components and the C-PHAST lab document from the source tree.
+# ph_lab_intrinsics_test loads the ph components and the C-PHAST lab document from the source tree,
+# and runs the Go2 lab on MuJoCo's Go2 when it has it.
 target_compile_definitions(ph_lab_intrinsics_test PRIVATE
-  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+  CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 
 target_link_libraries(ph_train_test
   PRIVATE

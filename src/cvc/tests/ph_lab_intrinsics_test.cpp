@@ -40,6 +40,9 @@
 #ifndef CVC_REPO_DIR
 #define CVC_REPO_DIR "."
 #endif
+#ifndef CVC_MUJOCO_MENAGERIE_DIR
+#define CVC_MUJOCO_MENAGERIE_DIR ""
+#endif
 
 namespace {
 
@@ -59,6 +62,7 @@ protected:
     env = se::builtins::make_default_environment();
     se::register_intrinsics(env, &ictx);
     cvc::register_job_op(env, ictx, app, cvc::ph::ph_lab_microgrid_op(GetParam()));
+    cvc::ph::register_ph_lab_go2_intrinsics(env, ictx, app);
     cvc::register_job_intrinsics(env, app);
   }
 
@@ -166,6 +170,53 @@ TEST_P(PhLabIntrinsics, AParameterOutOfItsTableIsRefused) {
       run("(state-set \"r.seed\" (get-attr (params.defaults \"ph.lab-microgrid\") \"seed\"))");
   ASSERT_TRUE(pump_until([&] { return finished(defaults); }));
   EXPECT_EQ(key("r.seed"), "1");
+}
+
+// What the host lacks fails the job, with the reason in its status, not the call: here the model
+// (an empty path, and no Menagerie where find_mujoco_menagerie looks).
+TEST_P(PhLabIntrinsics, AGo2RunWithoutItsModelSaysWhy) {
+  const int defaults =
+      run("(state-set \"r.preset\" (get-attr (params.defaults \"ph.lab-go2\") \"preset\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(defaults); }));
+  EXPECT_EQ(key("r.preset"), "lateral");
+  const int bad = run("(ph.lab-go2 (dict \"preset\" \"sideways\" \"model\" \"x.xml\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("sideways"), std::string::npos) << exit_error(bad);
+  const int caller = run("(ph.lab-go2-start (dict \"model\" \"/nonexistent/scene.xml\") \"go2\")");
+  ASSERT_TRUE(pump_until([&] { return finished(caller); }, 5.0)) << "-start returns at once";
+  EXPECT_EQ(exit_error(caller), "");
+  ASSERT_TRUE(pump_until([&] { return key("go2.busy") == "0" && !key("go2.status").empty(); }));
+  EXPECT_EQ(key("go2.status").rfind("failed", 0), 0u) << key("go2.status");
+}
+
+// A fast Go2 run through the DSL on MuJoCo's Go2: its view, and ph.lab-go2-pose over it.
+TEST_P(PhLabIntrinsics, AGo2RunsViewAndPose) {
+  const std::string model = std::string(CVC_MUJOCO_MENAGERIE_DIR) + "/unitree_go2/scene.xml";
+  if (std::string(CVC_MUJOCO_MENAGERIE_DIR).empty() || !std::filesystem::is_regular_file(model))
+    GTEST_SKIP() << "no MuJoCo Menagerie in this build";
+  const int pid = run("(begin (set v (ph.lab-go2 (dict \"fast\" true \"model\" \"" + model +
+                      "\")))"
+                      "  (state-data-set \"r.data\" (get-attr v \"data\"))"
+                      "  (del-attr v \"data\")"
+                      "  (state-set-tree \"v\" v)"
+                      "  (set p (ph.lab-go2-pose (state-data-get \"r.data\") 0 85))"
+                      "  (state-set \"r.on\" (if (get-attr p \"forecast_on\") \"1\" \"0\"))"
+                      "  (state-set \"r.base\" (get-attr (get-attr p \"truth\") \"base\"))"
+                      "  (state-set \"r.rods\" (length (get-attr (get-attr p \"truth\") \"rods\")))"
+                      "  (set q (ph.lab-go2-pose (state-data-get \"r.data\") 0 120))"
+                      "  (state-set \"r.later\" (if (get-attr q \"forecast_on\") \"1\" \"0\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }, 900.0)) << "the Go2 run never finished";
+  ASSERT_EQ(exit_error(pid), "");
+  EXPECT_EQ(key("v.candidates"), "9");
+  EXPECT_EQ(key("v.table12"), "4");
+  EXPECT_EQ(key("v.charts"), "9");
+  EXPECT_EQ(key("v.wrong"), "0") << key("v.certificates");
+  EXPECT_EQ(key("v.charts.0.joints_FL.s.0.who"), "mujoco");
+  EXPECT_EQ(key("v.charts.0.joints_FL.s.1.who"), "model");
+  EXPECT_EQ(items(key("r.base")), 16u);
+  EXPECT_EQ(key("r.rods"), "12");
+  EXPECT_EQ(key("r.on"), "1") << "step 85 is in the hold (76 .. 100)";
+  EXPECT_EQ(key("r.later"), "0");
 }
 
 INSTANTIATE_TEST_SUITE_P(Modes, PhLabIntrinsics,

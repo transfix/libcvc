@@ -26,8 +26,11 @@ namespace ph {
 
 namespace {
 
-// The four-DGU chain's lines, built on each call: a namespace-scope vector would be process-wide state.
-std::vector<line_spec> chain_lines() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
+// The four-DGU chain's lines, built on each call: a namespace-scope vector would be process-wide
+// state.
+std::vector<line_spec> chain_lines() {
+  return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}};
+}
 
 double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
 
@@ -124,7 +127,6 @@ std::string num(double v, const char *fmt = "%.6g") {
 
 std::string json_num(double v) { return std::isfinite(v) ? num(v, "%.9g") : "null"; }
 
-
 void json_rows(std::ostringstream &o, const std::vector<vecd> &rows) {
   o << "[";
   for (size_t k = 0; k < rows.size(); ++k) {
@@ -150,7 +152,8 @@ const char *to_string(lab_measure m) {
 }
 
 lab_measure lab_measure_from_string(const std::string &s) {
-  for (lab_measure m : {lab_measure::voltages, lab_measure::dgu_currents, lab_measure::all_currents})
+  for (lab_measure m :
+       {lab_measure::voltages, lab_measure::dgu_currents, lab_measure::all_currents})
     if (s == to_string(m))
       return m;
   throw std::invalid_argument("cvc::ph: unknown measurement '" + s +

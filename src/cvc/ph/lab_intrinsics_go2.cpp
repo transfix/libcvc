@@ -12,6 +12,7 @@
 // view, and ph.lab-go2-pose.
 
 #include "lab_view.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -47,12 +48,14 @@ template <> struct param_table<ph::ph_lab_go2_params> : param_fields<ph::ph_lab_
   using P = ph::ph_lab_go2_params;
   static constexpr auto fields = std::tuple{
       field("preset", &P::preset, doc("the scenario (go2_lab_presets): lateral, ...")),
-      field("seed", &P::seed, range(1, 1000000), doc("the sensor noise of the estimate and its draws")),
+      field("seed", &P::seed, range(1, 1000000),
+            doc("the sensor noise of the estimate and its draws")),
       field("fast", &P::fast,
             doc("feet-only contacts and fewer draws in the forecasts (5 to 10 times quicker); off: "
                 "the full model, the 42 body points too")),
       field("model", &P::model,
-            doc("the Go2's scene.xml; empty: the MuJoCo Menagerie's unitree_go2 where libcvc finds it")),
+            doc("the Go2's scene.xml; empty: the MuJoCo Menagerie's unitree_go2 where libcvc finds "
+                "it")),
   };
 };
 
@@ -118,9 +121,10 @@ std::string matrix(const std::array<double, 9> &m, const std::array<double, 3> &
 std::string base_matrix(const go2_lab_frame &f, const std::array<double, 3> &half) {
   const double w = f.base_rotation[0], x = f.base_rotation[1], y = f.base_rotation[2],
                z = f.base_rotation[3];
-  const std::array<double, 9> R = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
-                                   2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
-                                   2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+  const std::array<double, 9> R = {
+      1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y),
+      2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+      2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y)};
   std::array<double, 9> m{};
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
@@ -145,8 +149,8 @@ std::string rod_matrix(const std::array<double, 3> &a, const std::array<double, 
     c /= n1;
   const double e2[3] = {d[1] * e1[2] - d[2] * e1[1], d[2] * e1[0] - d[0] * e1[2],
                         d[0] * e1[1] - d[1] * e1[0]};
-  const std::array<double, 9> m = {e1[0] * w, e2[0] * w, d[0] * L, e1[1] * w, e2[1] * w,
-                                   d[1] * L, e1[2] * w, e2[2] * w, d[2] * L};
+  const std::array<double, 9> m = {e1[0] * w, e2[0] * w, d[0] * L,  e1[1] * w, e2[1] * w,
+                                   d[1] * L,  e1[2] * w, e2[2] * w, d[2] * L};
   return matrix(m, {(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2});
 }
 
@@ -191,8 +195,7 @@ std::vector<const go2_lab_frame *> truth_path(const go2_lab_result &r, const go2
   return out;
 }
 
-template <class F>
-std::vector<double> pick(const std::vector<const go2_lab_frame *> &fs, F f) {
+template <class F> std::vector<double> pick(const std::vector<const go2_lab_frame *> &fs, F f) {
   std::vector<double> v;
   for (const go2_lab_frame *p : fs)
     v.push_back(f(*p));
@@ -223,24 +226,33 @@ se::value_t go2_charts(const go2_lab_result &r, const go2_lab_candidate &c) {
     for (int j = 0; j < 3; ++j) {
       const int q = 3 * l + j;
       const std::string colour = "c" + std::to_string(j);
-      ss.push_back(tagged(series(std::string(joints[j]) + " MuJoCo", tt,
-                          pick(truth, [q](const go2_lab_frame &f) { return f.joints[q]; }), colour), "mujoco"));
+      ss.push_back(
+          tagged(series(std::string(joints[j]) + " MuJoCo", tt,
+                        pick(truth, [q](const go2_lab_frame &f) { return f.joints[q]; }), colour),
+                 "mujoco"));
       ss.push_back(tagged(series(std::string(joints[j]) + " C-PHAST", tf,
-                          pick(fc, [q](const go2_lab_frame &f) { return f.joints[q]; }),
-                          "dashed " + colour), "model"));
+                                 pick(fc, [q](const go2_lab_frame &f) { return f.joints[q]; }),
+                                 "dashed " + colour),
+                          "model"));
     }
     out.push_back({std::string("joints_") + legs[l], chart(std::move(ss), hold)});
   }
-  const auto tilt = [](const go2_lab_frame &f) { return std::max(std::fabs(f.roll), std::fabs(f.pitch)); };
+  const auto tilt = [](const go2_lab_frame &f) {
+    return std::max(std::fabs(f.roll), std::fabs(f.pitch));
+  };
   const auto height = [](const go2_lab_frame &f) { return f.base_position[2]; };
   std::vector<double> limit_t = {tt.empty() ? 0.0 : tt.front(), tt.empty() ? 1.0 : tt.back()};
-  out.push_back({"base", chart({tagged(series("height MuJoCo (m)", tt, pick(truth, height), "c0"), "mujoco"),
-                                tagged(series("height C-PHAST (m)", tf, pick(fc, height), "dashed c0"), "model"),
-                                tagged(series("tilt MuJoCo (rad)", tt, pick(truth, tilt), "c1"), "mujoco"),
-                                tagged(series("tilt C-PHAST (rad)", tf, pick(fc, tilt), "dashed c1"), "model"),
-                                tagged(series("height limit", limit_t, {s.fail_height, s.fail_height}, "dotted c3"), "model"),
-                                tagged(series("tilt limit", limit_t, {s.fail_tilt, s.fail_tilt}, "dotted c4"), "model")},
-                               hold)});
+  out.push_back(
+      {"base",
+       chart({tagged(series("height MuJoCo (m)", tt, pick(truth, height), "c0"), "mujoco"),
+              tagged(series("height C-PHAST (m)", tf, pick(fc, height), "dashed c0"), "model"),
+              tagged(series("tilt MuJoCo (rad)", tt, pick(truth, tilt), "c1"), "mujoco"),
+              tagged(series("tilt C-PHAST (rad)", tf, pick(fc, tilt), "dashed c1"), "model"),
+              tagged(series("height limit", limit_t, {s.fail_height, s.fail_height}, "dotted c3"),
+                     "model"),
+              tagged(series("tilt limit", limit_t, {s.fail_tilt, s.fail_tilt}, "dotted c4"),
+                     "model")},
+             hold)});
   // The books per control step over the hold: the change in the robot's energy (MuJoCo's own,
   // mjENBL_ENERGY, against the model's H) and the work of its actuators and contacts and what
   // its joints dissipate, MuJoCo's against the model's.
@@ -270,20 +282,25 @@ se::value_t go2_charts(const go2_lab_result &r, const go2_lab_candidate &c) {
     cA_m.push_back(sAm);
     cA_p.push_back(sAp);
   }
-  out.push_back({"books", chart({tagged(series("dE MuJoCo (mjENBL_ENERGY)", ts, dE_m, "c0"), "mujoco"),
-                                 tagged(series("dH C-PHAST", ts, dE_p, "dashed c0"), "model"),
-                                 tagged(series("actuators MuJoCo", ts, act_m, "c1"), "mujoco"),
-                                 tagged(series("actuators C-PHAST", ts, act_p, "dashed c1"), "model"),
-                                 tagged(series("contacts MuJoCo", ts, con_m, "c2"), "mujoco"),
-                                 tagged(series("contacts C-PHAST", ts, con_p, "dashed c2"), "model"),
-                                 tagged(series("joints' losses MuJoCo", ts, dis_m, "c3"), "mujoco"),
-                                 tagged(series("joints' losses C-PHAST", ts, dis_p, "dashed c3"), "model")})});
-  out.push_back({"residual", chart({tagged(series("residual MuJoCo", ts, res_m, "c0"), "mujoco"),
-                                    tagged(series("residual C-PHAST", ts, res_p, "dashed c0"), "model")})});
-  out.push_back({"energy", chart({tagged(series("energy change MuJoCo", ts, cE_m, "c0"), "mujoco"),
-                                  tagged(series("energy change C-PHAST", ts, cE_p, "dashed c0"), "model"),
-                                  tagged(series("actuators' work MuJoCo", ts, cA_m, "c1"), "mujoco"),
-                                  tagged(series("actuators' work C-PHAST", ts, cA_p, "dashed c1"), "model")})});
+  out.push_back(
+      {"books",
+       chart({tagged(series("dE MuJoCo (mjENBL_ENERGY)", ts, dE_m, "c0"), "mujoco"),
+              tagged(series("dH C-PHAST", ts, dE_p, "dashed c0"), "model"),
+              tagged(series("actuators MuJoCo", ts, act_m, "c1"), "mujoco"),
+              tagged(series("actuators C-PHAST", ts, act_p, "dashed c1"), "model"),
+              tagged(series("contacts MuJoCo", ts, con_m, "c2"), "mujoco"),
+              tagged(series("contacts C-PHAST", ts, con_p, "dashed c2"), "model"),
+              tagged(series("joints' losses MuJoCo", ts, dis_m, "c3"), "mujoco"),
+              tagged(series("joints' losses C-PHAST", ts, dis_p, "dashed c3"), "model")})});
+  out.push_back(
+      {"residual", chart({tagged(series("residual MuJoCo", ts, res_m, "c0"), "mujoco"),
+                          tagged(series("residual C-PHAST", ts, res_p, "dashed c0"), "model")})});
+  out.push_back(
+      {"energy",
+       chart({tagged(series("energy change MuJoCo", ts, cE_m, "c0"), "mujoco"),
+              tagged(series("energy change C-PHAST", ts, cE_p, "dashed c0"), "model"),
+              tagged(series("actuators' work MuJoCo", ts, cA_m, "c1"), "mujoco"),
+              tagged(series("actuators' work C-PHAST", ts, cA_p, "dashed c1"), "model")})});
   return se::make_dict(std::move(out));
 }
 
@@ -295,7 +312,9 @@ std::string books_text(const go2_push_books &b) {
 }
 
 std::string go2_outcome_text(const go2_lab_result &r) {
-  const auto name = [&](int a) { return a >= 0 ? r.candidates[a].command.name : std::string("none"); };
+  const auto name = [&](int a) {
+    return a >= 0 ? r.candidates[a].command.name : std::string("none");
+  };
   switch (r.predicted.outcome) {
   case verdict::certified:
     return "Certified: " + name(r.predicted.best) +
@@ -307,7 +326,8 @@ std::string go2_outcome_text(const go2_lab_result &r) {
   default:
     return "Abstain: no candidate is certified to stay up (every one has a bound across a limit, "
            "or breaks one). No choice is certified; the lab executes " +
-           name(r.executed) + ", the least tilt among those not rejected (or the nominal "
+           name(r.executed) +
+           ", the least tilt among those not rejected (or the nominal "
            "command when every one is).";
   }
 }
@@ -322,15 +342,15 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
   const se::value_t scenario = se::make_dict({
       {"preset", text(preset)},
       {"seed", integer(static_cast<long long>(s.seed))},
-      {"text", text((preset.empty() ? std::string() : preset + ", ") + "seed " +
-                    std::to_string(s.seed) + ": a push of " + fmt(s.sign * s.push, "%+.3g") +
-                    " m/s along " + axis + " at step " + std::to_string(s.push_step) + " (" +
-                    fmt(s.push_step * s.control_dt, "%.3g") + " s), the decision at step " +
-                    std::to_string(s.decision_step) + "; each command held " +
-                    std::to_string(s.hold_steps) + " steps (" +
-                    fmt(s.hold_steps * s.control_dt, "%.3g") + " s), then the nominal (" +
-                    fmt(s.nominal.x, "%.2g") + ", " + fmt(s.nominal.y, "%.2g") + ", " +
-                    fmt(s.nominal.z, "%.2g") + ") to step " + std::to_string(s.episode_steps))},
+      {"text",
+       text((preset.empty() ? std::string() : preset + ", ") + "seed " + std::to_string(s.seed) +
+            ": a push of " + fmt(s.sign * s.push, "%+.3g") + " m/s along " + axis + " at step " +
+            std::to_string(s.push_step) + " (" + fmt(s.push_step * s.control_dt, "%.3g") +
+            " s), the decision at step " + std::to_string(s.decision_step) +
+            "; each command held " + std::to_string(s.hold_steps) + " steps (" +
+            fmt(s.hold_steps * s.control_dt, "%.3g") + " s), then the nominal (" +
+            fmt(s.nominal.x, "%.2g") + ", " + fmt(s.nominal.y, "%.2g") + ", " +
+            fmt(s.nominal.z, "%.2g") + ") to step " + std::to_string(s.episode_steps))},
       {"model", text(std::string(s.body_contacts ? "the full model (feet and 42 body points)"
                                                  : "feet-only contacts (fast)") +
                      ", " + std::to_string(s.draws) + " posterior draws, " +
@@ -363,10 +383,11 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
         if (l.entry == c.predicted.names[j]) {
           limit = std::string(l.upper ? "<= " : ">= ") + fmt(l.bound, "%.3g");
           const double worst = l.upper ? p + d : p - d, best = l.upper ? p - d : p + d;
-          held = (l.upper ? worst <= l.bound : worst >= l.bound)  ? "holds"
+          held = (l.upper ? worst <= l.bound : worst >= l.bound) ? "holds"
                  : (l.upper ? best <= l.bound : best >= l.bound) ? "unresolved"
-                                                                  : "breaks";
-          held += std::string("; truth ") + ((l.upper ? t <= l.bound : t >= l.bound) ? "holds" : "breaks");
+                                                                 : "breaks";
+          held += std::string("; truth ") +
+                  ((l.upper ? t <= l.bound : t >= l.bound) ? "holds" : "breaks");
         }
       const char *label = go2_entry_label(c.predicted.names[j]);
       rows.push_back(se::make_list({text(label[0] ? label : c.predicted.names[j].c_str()),
@@ -393,12 +414,15 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
         {"chosen", se::value_t(a == r.chosen)},
         {"executed", se::value_t(a == r.executed)},
         {"oracle", se::value_t(a == r.oracle)},
-        {"covered", text(c.covered ? "every entry's truth within its bound" : "a bound missed the truth")},
-        {"errors", text("over the hold: joints " + fmt(1e3 * c.joint_rmse, "%.3g") + " mrad RMSE, height " +
-                        fmt(1e3 * c.height_rmse, "%.3g") + " mm, tilt " + fmt(1e3 * c.tilt_rmse, "%.3g") +
-                        " mrad, base " + fmt(1e3 * c.position_error, "%.3g") + " mm apart at the end")},
-        {"forecast_failure", text(c.forecast.failure_step < 0 ? "none in the hold"
-                                                              : "at step " + std::to_string(c.forecast.failure_step))},
+        {"covered",
+         text(c.covered ? "every entry's truth within its bound" : "a bound missed the truth")},
+        {"errors",
+         text("over the hold: joints " + fmt(1e3 * c.joint_rmse, "%.3g") + " mrad RMSE, height " +
+              fmt(1e3 * c.height_rmse, "%.3g") + " mm, tilt " + fmt(1e3 * c.tilt_rmse, "%.3g") +
+              " mrad, base " + fmt(1e3 * c.position_error, "%.3g") + " mm apart at the end")},
+        {"forecast_failure",
+         text(c.forecast.failure_step < 0 ? "none in the hold"
+                                          : "at step " + std::to_string(c.forecast.failure_step))},
         {"books_forecast", text("C-PHAST: " + books_text(c.forecast_books))},
         {"books_truth", text("MuJoCo: " + books_text(c.truth_books))},
         {"rows", se::make_list(std::move(rows))},
@@ -406,10 +430,13 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
   }
   // Table 12's rows for this scenario.
   const auto row = [&](const std::string &rule, int cand, int survival) {
-    return se::make_list({text(rule), text(cand >= 0 ? name(cand) : std::string("—")),
-                          text(survival >= 0 ? std::to_string(survival) + "/" + std::to_string(s.episode_steps)
-                                             : std::string("—")),
-                          text(survival >= s.episode_steps ? "recovers" : survival >= 0 ? "falls" : "")});
+    return se::make_list(
+        {text(rule), text(cand >= 0 ? name(cand) : std::string("—")),
+         text(survival >= 0 ? std::to_string(survival) + "/" + std::to_string(s.episode_steps)
+                            : std::string("—")),
+         text(survival >= s.episode_steps ? "recovers"
+              : survival >= 0             ? "falls"
+                                          : "")});
   };
   std::vector<se::value_t> table12 = {
       row("nominal continuation", r.nominal, r.survival_nominal),
@@ -444,10 +471,11 @@ se::value_t go2_lab_view(const go2_lab_result &r, const std::string &preset) {
       {"regret", text(regret)},
       {"replayed", text(r.replayed ? "executing it again gave its forced branch's bits"
                                    : "executing it again did NOT give its forced branch's bits")},
-      {"summary", text(std::to_string(r.recoveries) + " of " + std::to_string(n) +
-                       " commands recover; " + std::to_string(r.longest) +
-                       " survive as long as the oracle; the executed one " +
-                       (r.executed_longest ? "is among them" : "falls short by " + std::to_string(r.shortfall) + " steps"))},
+      {"summary",
+       text(std::to_string(r.recoveries) + " of " + std::to_string(n) + " commands recover; " +
+            std::to_string(r.longest) + " survive as long as the oracle; the executed one " +
+            (r.executed_longest ? "is among them"
+                                : "falls short by " + std::to_string(r.shortfall) + " steps"))},
       {"certificates", text(std::to_string(r.certified_orders - r.wrong_orders) + "/" +
                             std::to_string(r.certified_orders) + " certified orders and " +
                             std::to_string(r.certified_feasibility - r.wrong_feasibility) + "/" +
@@ -487,13 +515,13 @@ se::value_t go2_lab_pose(const go2_lab_result &r, int candidate, int step) {
                     step - d < static_cast<int>(r.candidates[c].forecast.frames.size());
   out.push_back({"forecast_on", se::value_t(hold)});
   if (hold)
-    out.push_back({"forecast", robot_parts(r.candidates[c].forecast.frames[static_cast<size_t>(step - d)],
-                                           r.base_half_extents)});
-  std::string phase = step < s.push_step ? "trotting on the nominal command"
-                      : step < d        ? "pushed"
-                      : step <= d + s.hold_steps
-                          ? "holding " + r.candidates[c].command.name
-                          : "back on the nominal command";
+    out.push_back(
+        {"forecast", robot_parts(r.candidates[c].forecast.frames[static_cast<size_t>(step - d)],
+                                 r.base_half_extents)});
+  std::string phase = step < s.push_step         ? "trotting on the nominal command"
+                      : step < d                 ? "pushed"
+                      : step <= d + s.hold_steps ? "holding " + r.candidates[c].command.name
+                                                 : "back on the nominal command";
   if (b.failure_step >= 0 && step > b.failure_step)
     phase += " (fallen at step " + std::to_string(b.failure_step) + ")";
   out.push_back({"phase", text(phase)});
@@ -514,11 +542,18 @@ struct go2_run {
   std::string preset;
 };
 
+// A run as a one-step stepper. What the host lacks (the model, MuJoCo) fails the job, so a
+// document reads why in its status rather than an error at the call.
 struct go2_stepper {
   go2_lab_scenario sc;
   std::string preset;
   std::optional<go2_run> out;
   bool step(std::size_t) {
+    if (sc.model.empty())
+      throw std::invalid_argument(
+          "ph.lab-go2: no Go2 model: give `model`, or set CVC_MUJOCO_MENAGERIE to the MuJoCo "
+          "Menagerie (cvcpkg's mujoco-menagerie, share/mujoco-menagerie)");
+    go2_lab_check(sc);
     out = go2_run{run_go2_lab(sc), preset};
     return true;
   }
@@ -541,16 +576,11 @@ job_op ph_lab_go2_op(sliced_threading threading) {
               ariadne::find_mujoco_menagerie(c.app().properties(ariadne::kMujocoMenagerieProperty));
           model = m.empty() ? std::string() : m + "/unitree_go2/scene.xml";
         }
-        if (model.empty())
-          throw std::invalid_argument(
-              "ph.lab-go2: no Go2 model: give `model`, or set CVC_MUJOCO_MENAGERIE to the MuJoCo "
-              "Menagerie (cvcpkg's mujoco-menagerie, share/mujoco-menagerie)");
         go2_stepper s;
         s.preset = p.preset;
         s.sc = go2_lab_preset(p.preset, model);
         s.sc.seed = static_cast<std::uint64_t>(p.seed);
         s.sc.fast = p.fast;
-        go2_lab_check(s.sc);
         return make_result_job(std::move(s));
       },
       [](go2_run &&m) { return go2_lab_view(m.r, m.preset); },
@@ -568,12 +598,15 @@ void register_ph_lab_go2_intrinsics(se::environment_ptr env, se::intrinsics_cont
   // `data`), as go2_lab_pose gives it.
   se::builtins::register_fn(env, "ph.lab-go2-pose", [](se::call_args args) -> se::value_t {
     if (args.size() != 3)
-      throw se::dsl_error("TypeError", "ph.lab-go2-pose: expected the run's data, a candidate and a step");
+      throw se::dsl_error("TypeError",
+                          "ph.lab-go2-pose: expected the run's data, a candidate and a step");
     const se::data_object_ptr *obj = std::get_if<se::data_object_ptr>(&args[0].v);
     const std::shared_ptr<const go2_lab_result> *r =
-        obj && *obj ? boost::any_cast<std::shared_ptr<const go2_lab_result>>(&(*obj)->payload) : nullptr;
+        obj && *obj ? boost::any_cast<std::shared_ptr<const go2_lab_result>>(&(*obj)->payload)
+                    : nullptr;
     if (!r || !*r)
-      throw se::dsl_error("TypeError", "ph.lab-go2-pose: the first argument is not a Go2 lab run's data");
+      throw se::dsl_error("TypeError",
+                          "ph.lab-go2-pose: the first argument is not a Go2 lab run's data");
     const auto whole = [](const se::value_t &v, const char *what) -> int {
       if (const std::int64_t *i = std::get_if<std::int64_t>(&v.v))
         return static_cast<int>(*i);
@@ -581,7 +614,8 @@ void register_ph_lab_go2_intrinsics(se::environment_ptr env, se::intrinsics_cont
         return static_cast<int>(std::lround(*d));
       if (const std::string *s = std::get_if<std::string>(&v.v))
         return std::atoi(s->c_str());
-      throw se::dsl_error("TypeError", std::string("ph.lab-go2-pose: the ") + what + " is not a number");
+      throw se::dsl_error("TypeError",
+                          std::string("ph.lab-go2-pose: the ") + what + " is not a number");
     };
     return go2_lab_pose(**r, whole(args[1], "candidate"), whole(args[2], "step"));
   });
