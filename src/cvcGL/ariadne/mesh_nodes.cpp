@@ -767,6 +767,7 @@ struct SourceSpec {
 struct LabData {
   std::string scope;            // the document's scope, which a relative key resolves in
   std::vector<std::string> own; // the keys this node publishes its results at: never its source
+  std::shared_ptr<const ari::ScopePrincipal> sandbox; // SceneNode::sandbox: its own scope's only
   cvc::followed_key seen;
   std::string path;     // the absolute path of the data last taken ("" before the first)
   std::string said;     // the last status follow_lab_data wrote, written once
@@ -793,6 +794,12 @@ bool lab_data_changed(cvc::app &a, LabData &L, const std::string &state,
   if (std::find(L.own.begin(), L.own.end(), path) != L.own.end()) {
     L.refused = true;
     say("error: source.state names this node's own result");
+    return false;
+  }
+  // A scene's text is checked as it mounts (sandbox_scene_refusal); the key can change later.
+  if (L.sandbox && !L.sandbox->local() && path.rfind(L.scope + cvc::state::SEPARATOR, 0) != 0) {
+    L.refused = true;
+    say("error: source.state: " + ari::sandbox_root_refusal(L.sandbox->principal, state, "read"));
     return false;
   }
   if (L.seen.changed(a.root(), path, d, pointee) && !d.empty()) {
@@ -2456,6 +2463,7 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   rt->follow.scope = out.bind_prefix;
   rt->mesh_key = g->stateName("mesh");
   rt->follow.own = {rt->mesh_key};
+  rt->follow.sandbox = n.sandbox;
   k.source_up = seed_str(a, base, "source.up", std::string(1, spec.up));
   k.source_flip = seed_bool(a, base, "source.flip", spec.flip);
   k.source_height = seed_num(a, base, "source.height", spec.height);
@@ -3054,6 +3062,10 @@ struct FeLabRT {
   std::uint64_t source_version = 0;
   LabData follow;                          // source.state, followed while source.file is empty
   std::shared_ptr<const cvc::volume> data; // the dataset's volume last taken from it
+  // A dataset's isovalues while the document gives none and no one has set them: the first volume
+  // sets them (apply_fe_loaded). Known here, not by an empty key: a slider on it seeds it with 0.
+  bool iso_open = false, iso2_open = false;
+  double iso2_set = 0.0;                   // the second bound this node last set itself
   std::string elements_key, boundary_key;  // <node>.elements, .boundary: the data channel
   std::uint64_t mesh_rev = 0;              // the meshes made (fe.mesh_rev)
   std::shared_ptr<const cvc::geometry> tetmesh, surface;
@@ -3969,18 +3981,24 @@ void apply_fe_loaded(FeLabRT &rt, const FeLoaded &L) {
   clear_fe_mesh(rt);
   // A dataset's values have whatever range they have: an isovalue nobody set (a document that
   // gives none), or a solid mesh's that this volume never reaches, goes to the middle of it, and
-  // the second bound to its default with it.
+  // a second bound nobody set to its default with it.
   if (L.dataset) {
     cvc::app &a = *rt.app;
     double lo = 0.0, hi = 1.0;
     fe_value_range(rt, lo, hi);
-    const std::string iso = ari::read_or<std::string>(a, rt.k.isovalue, "");
     const double v = ari::read_or<double>(a, rt.k.isovalue, 0.0);
+    const double v2 = ari::read_or<double>(a, rt.k.isovalue2, 0.0);
     const bool solid = ari::read_or<std::string>(a, rt.k.region, "solid") != "interval";
-    if (iso.empty() || (solid && !(v >= lo && v <= hi))) {
+    const bool empty = ari::read_or<std::string>(a, rt.k.isovalue, "").empty();
+    rt.iso2_open = rt.iso2_open && // else someone set it
+                   (v2 == 0.0 || std::fabs(v2 - rt.iso2_set) <= 1e-9 * std::fabs(rt.iso2_set));
+    if (empty || (rt.iso_open && v == 0.0) || (solid && !(v >= lo && v <= hi)))
       ari::write<double>(a, rt.k.isovalue, 0.5 * (lo + hi));
-      ari::write<double>(a, rt.k.isovalue2, default_isovalue2(rt));
+    if (rt.iso2_open) {
+      rt.iso2_set = default_isovalue2(rt);
+      ari::write<double>(a, rt.k.isovalue2, rt.iso2_set);
     }
+    rt.iso_open = false;
   }
   // An SDF computed after realize: mesh.isovalue2's default needed its range (realize_fe_lab).
   if (ari::read_or<std::string>(*rt.app, rt.k.isovalue2, "").empty())
@@ -4663,6 +4681,7 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   rt->elements_key = g->stateName("elements");
   rt->boundary_key = g->stateName("boundary");
   rt->follow.own = {rt->elements_key, rt->boundary_key};
+  rt->follow.sandbox = n.sandbox;
   k.source_dim = seed_num(a, base, "source.dim", spec.dim);
   k.source_algorithm = seed_str(a, base, "source.algorithm", spec.algorithm);
   k.source_up = seed_str(a, base, "source.up", std::string(1, spec.up));
@@ -4691,9 +4710,10 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   k.region =
       seed_str(a, base, "mesh.region", prop_str(pr, "region", ivl_region ? "interval" : "solid"));
   // (A dataset's with none given is the middle of its range, set as it comes: apply_fe_loaded.)
-  if (data && !pr.find("isovalue") && !ivl_bounds)
+  if (data && !pr.find("isovalue") && !ivl_bounds) {
     k.isovalue = ari::resolve_bind(base, "mesh.isovalue");
-  else
+    rt->iso_open = ari::read_or<std::string>(a, k.isovalue, "").empty();
+  } else
     k.isovalue = seed_num(a, base, "mesh.isovalue", pr.num("isovalue", ivl_bounds ? ivl[0] : 0.0));
   k.inside = seed_str(a, base, "mesh.inside",
                       prop_str(pr, "inside", n.source_sdf_mesh.empty() ? "above" : "below"));
@@ -4703,8 +4723,10 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   if (pr.find("isovalue2") || ivl_bounds || rt->have_volume)
     k.isovalue2 = seed_num(a, base, "mesh.isovalue2",
                            pr.num("isovalue2", ivl_bounds ? ivl[1] : default_isovalue2(*rt)));
-  else
+  else {
     k.isovalue2 = ari::resolve_bind(base, "mesh.isovalue2");
+    rt->iso2_open = data && ari::read_or<std::string>(a, k.isovalue2, "").empty();
+  }
   k.improve = seed_num(a, base, "mesh.improve", pr.num("improve", 0));
   k.improve_iterations =
       seed_num(a, base, "mesh.improve_iterations", pr.num("improve_iterations", 1));
@@ -4736,6 +4758,10 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
                           : rt->load_pending ? "loading " + spec.file + "..."
                                              : std::string("volume ready"));
   ari::write<double>(a, k.mesh_rev, 0.0);
+  // The count starts again: fe-controls-step's mark of the last mesh it took does too.
+  if (const std::string stored = ari::resolve_bind(base, "stored");
+      !ari::read_or<std::string>(a, stored, "").empty())
+    ari::write<std::string>(a, stored, std::string());
   ari::write<std::string>(a, k.field_min, "-");
   ari::write<std::string>(a, k.field_max, "-");
   ari::write<std::string>(a, k.last_mesh, std::string());

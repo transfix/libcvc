@@ -27,7 +27,9 @@
 //   - the same wait; its isovalue starts at the middle of the volume's range, and moves there again
 //     for a volume that never reaches it; auto_mesh meshes each volume as it comes; the mesh is at
 //     <node>.elements and .boundary, counted by fe.mesh_rev; a second lab takes the boundary by
-//     source: { node, key };
+//     source: { node, key }; a panel's sliders seeding the isovalues with 0 first change nothing,
+//     a bound the document gives stays, and a node realized again forgets the last mesh taken;
+//   - a sandboxed document's labs follow keys in its own scope only, whatever source.state says;
 //   and two apps in one process, each with its own nodes and datasets ticked in turn, each keep to
 //   their own; so do their documents' programs, which have the verbs the nodes' results go to
 //   (skeleton.compute, tiler.tile, contours.info), and an app that registered nothing has none.
@@ -362,9 +364,14 @@ void fe_lab_follows(cvc::app &app, const fs::path &dir) {
   (void)v1;
   (void)v2;
 #else
+  // A panel's sliders are drawn before the volume comes: their first frame seeds the keys.
+  d.set("domain", "fe.mesh.isovalue", "0");
+  d.set("domain", "fe.mesh.isovalue2", "0");
   d.put("data.volume.volume", v1);
   chk(d.until([&] { return d.num("domain", "fe.mesh_rev") == 1; }),
       "the volume comes and is meshed: " + d.get("domain", "fe.status"));
+  chk(d.num("domain", "fe.mesh.isovalue2") != 0.0,
+      "the second bound is its default: " + d.get("domain", "fe.mesh.isovalue2"));
   const double mid1 = 0.5 * (v1->min() + v1->max());
   chk(std::fabs(d.num("domain", "fe.mesh.isovalue") - mid1) < 1e-4,
       "with no isovalue given it is the middle of the range: " +
@@ -397,6 +404,61 @@ void fe_lab_follows(cvc::app &app, const fs::path &dir) {
           d.num("domain", "fe.mesh_rev") == 2,
       "no volume there: " + d.get("domain", "fe.status"));
 #endif
+}
+
+// An interval whose document gives one bound, a panel's seeds, and a node realized again.
+void fe_lab_bounds(cvc::app &app, const fs::path &dir) {
+  std::printf("== fe_lab: an interval's bounds, and a reload ==\n");
+  Scene s;
+  SceneNode n = lab_node("shell", "fe_lab", dir);
+  n.source_data = "volume";
+  n.props = map_of({{"region", "interval"}, {"isovalue2", "7"}});
+  s.nodes.push_back(n);
+  const volume_ptr v = ball(app, 10.0);
+  {
+    Doc d(app, "ld.ivl", s);
+    d.ticks(2);
+    d.set("shell", "fe.mesh.isovalue", "0"); // a slider's first frame
+    d.put("data.volume.volume", v);
+    chk(d.until([&] { return d.num("shell", "fe.mesh.isovalue") != 0.0; }) &&
+            std::fabs(d.num("shell", "fe.mesh.isovalue") - 0.5 * (v->min() + v->max())) < 1e-4,
+        "the bound not given goes to the middle: " + d.get("shell", "fe.mesh.isovalue"));
+    chk(d.num("shell", "fe.mesh.isovalue2") == 7.0,
+        "the one the document gives stays: " + d.get("shell", "fe.mesh.isovalue2"));
+    d.set("shell", "fe.stored", "1"); // as fe-controls-step leaves it
+    d.put("data.volume.volume", boost::any());
+  }
+  Doc again(app, "ld.ivl", s);
+  chk(again.num("shell", "fe.mesh_rev") == 0 && again.get("shell", "fe.stored").empty(),
+      "realized again, its count starts again and the mark of the last mesh taken goes");
+}
+
+void sandboxed_labs(cvc::app &app, const fs::path &dir) {
+  std::printf("== a sandboxed document's labs ==\n");
+  const mesh_ptr a = torus(24, 12, 4.0, 1.0), other = torus(30, 10, 3.0, 0.8);
+  const auto who = std::make_shared<cvc::ariadne::ScopePrincipal>();
+  who->principal = "file:" + dir.generic_string();
+  Scene s = fe_scene(dir);
+  s.nodes.push_back(mesh_scene(dir).nodes.front());
+  for (SceneNode &n : s.nodes)
+    n.sandbox = who;
+  Doc d(app, "ld.box", s);
+  cvc::state::instance(app)("ld.boxes.data.x.geometry").data(boost::any(other));
+  d.put("data.surface.geometry", a);
+  chk(d.until([&] { return d.mesh_at("mesh", "mesh") == a; }), "its own dataset is taken");
+  for (const char *key : {"/ld.boxes.data.x.geometry", "/ld.box"}) {
+    d.set("mesh", "mesh_ops.source.state", key);
+    d.ticks(5);
+    chk(has(d.get("mesh", "mesh_ops.status"), "may not read") && d.mesh_at("mesh", "mesh") == a,
+        std::string(key) + " is refused: " + d.get("mesh", "mesh_ops.status"));
+  }
+  d.set("domain", "fe.source.state", "/ld.boxes.data.x.geometry");
+  d.ticks(5);
+  chk(has(d.get("domain", "fe.status"), "may not read"), "an fe_lab's too");
+  d.set("mesh", "mesh_ops.source.state", "/ld.box.data.surface.geometry");
+  d.put("data.surface.geometry", other);
+  chk(d.until([&] { return d.mesh_at("mesh", "mesh") == other; }),
+      "a key from the root that is its own is taken (source: { node } names one)");
 }
 
 void two_apps(const fs::path &dir) {
@@ -470,6 +532,8 @@ int main() {
   fs::create_directories(dir, ec);
   mesh_lab_follows(app, dir);
   fe_lab_follows(app, dir);
+  fe_lab_bounds(app, dir);
+  sandboxed_labs(app, dir);
   two_apps(dir);
   std::printf("%s (%d failure%s)\n", fails ? "FAILED" : "OK", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
