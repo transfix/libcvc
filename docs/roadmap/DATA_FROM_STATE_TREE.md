@@ -35,9 +35,9 @@ the Windows clock ticks in milliseconds).
 | `geometry` (built-in) | `read_scene_node_geometry` | `source: { file }` (`read_geometry`); `material: { texture }` (`read_image`); `model:` (file, or a file in a `data:` package) | Generic data node (mesh, terrain, world). No `state`/`node` source |
 | `assets:` | `asset_geometry` | the asset's `source:` like `geometry` | — |
 | `volume_slice` | `volume_slice_nodes.cpp` | `source: { file }`: the whole volume, or a `slice_source` read plane by plane above 64 Mi voxels (`region_reads`); `{ sdf }`. `volume_of: <id>` shares another plane's source | Not `reads_data`: drawn as a generic `VolumeNode` |
-| `mesh_lab` | `mesh_nodes.cpp` | `<node>.source.file`, seeded from `source: { file }`; the `load`/`reload` requests read it on a worker (primitives and height fields are generated, not read) | — |
+| `mesh_lab` | `mesh_nodes.cpp` | `<node>.source.file`, seeded from `source: { file }`; the `load`/`reload` requests read it on a worker (primitives and height fields are generated, not read) | Follows `data`, `state` or `node` with no file named (`mesh_ops.source.state`): D4 |
 | skeleton (P2) | inside `mesh_lab` (`skeleton` request) | nothing: it works on the mesh `mesh_lab` holds | — |
-| `fe_lab` | `mesh_nodes.cpp` | `<node>.fe.source.{type,file,dim,...}`: a volume file or a mesh's SDF; `load`/`reload` | — |
+| `fe_lab` | `mesh_nodes.cpp` | `<node>.fe.source.{type,file,dim,...}`: a volume file or a mesh's SDF; `load`/`reload` | Follows `data`, `state` or `node` with no file named (`fe.source.state`): D5 |
 | `contour_lab` | `contour_lab_nodes.cpp` | `<node>.source.file` (a Reconstruct series) and the `load` request; it already follows `{ node, key }` and `{ state }` | — |
 | segmentation (P5) | core and intrinsics only; no node yet (P9 puts it on `volume_grid`) | — | — |
 | `volume_grid` | done in #1423 | — | — |
@@ -102,11 +102,14 @@ take the `state` and `node` sources.
 publishes `<node>.geometry`. `data:` already works through the generic path.
 
 **D4, `mesh_lab`:** its mesh comes from `data`, `state` or `node`, and the node publishes the mesh it
-holds. The `load`/`reload` requests and `source.file` go. mesh_tools' Load button calls
-`(data-load ...)` and points the node at the new dataset. The skeleton already works on that mesh.
+holds (`<node>.mesh`) and its tools' results. *Built:* the node follows `mesh_ops.source.state`, the
+same pointer and no copy, while `source.file` is empty. What is left is D6's: the `load`/`reload`
+requests and `source.file` go, and mesh_tools' Load button calls `(data-load ...)` and points the node
+at the new dataset. The skeleton already works on that mesh.
 
 **D5, `fe_lab`:** its volume comes from `data`, `state` or `node`, and a mesh's SDF comes from the
-`sdf` generator. fe_controls changes the same way as mesh_tools.
+`sdf` generator. *Built* the same way (`fe.source.state`; it publishes `<node>.elements` and
+`<node>.boundary`). fe_controls' own Load goes with mesh_tools'.
 
 **D6, `contour_lab` and the file decision:** `contour_lab` drops `source.file` and `load`; the
 series comes through a decoder (a `reconstruct_series` `as:`), and contour_tiler's Load button calls

@@ -32,6 +32,14 @@
 //       source.file (a relative path resolves against the document's directory), source.up
 //       (x | y | z), source.flip, source.height (> 0: fit) -- what `load` reads: a new file
 //       when they changed, else back to the loaded mesh
+//       source.state   while source.file is empty, the state key of a mesh the app holds, which
+//                      the node follows (docs/roadmap/DATA_FROM_STATE_TREE.md): seeded from
+//                      source: { data: <name>, item: geometry }, { state: <key> } or { node: <id>,
+//                      key: mesh }. It takes the mesh once it is there and again each time it
+//                      changes, between its own jobs, placed by source.up, .flip and .height (the
+//                      very geometry the app holds when they ask for nothing), and keeps the last
+//                      one while the key holds none. Before the first the node is empty, `status`
+//                      says what it waits for and the requests wait; `stop` drops them
 //       smooth.method (cotan | uniform | taubin), smooth.iterations, smooth.lambda,
 //       smooth.fix_boundary, decimate.target_faces (cvc::simplify), repair.weld,
 //       repair.remove_degenerate, repair.remove_unreferenced, repair.orient
@@ -39,7 +47,8 @@
 //       geodesic.source (clamped to #V-1; -1 = the highest vertex), modes.index (the
 //       Laplace-Beltrami eigenfunction, >= 1)                         (followed live)
 //       color.min, color.max                                          (published)
-//     and <node>.field_colors (below).
+//     and <node>.field_colors (below). The shown mesh is on the data channel at <node>.mesh
+//     (std::shared_ptr<const cvc::geometry>).
 //     `skeleton` runs cvc::skeletonize (cvc/geometry/skeleton.h) on the shown mesh's vertices as a
 //     sliced task on the app's scheduler. Its keys are under "<node>.mesh_ops.skeleton.*":
 //       <field>          skeleton_params' table (cvc/geometry/skeleton_params.h: robust,
@@ -77,9 +86,12 @@
 //       stats.tets, stats.hexes, stats.vertices, stats.quality_min, stats.quality_mean,
 //       stats.work_ms, field.min, field.max                            (published)
 //       last_mesh (published: the region and bounds the last mesh job started with, as
-//       fe_mesh_signature writes them; "" before the first)
+//       fe_mesh_signature writes them; "" before the first), mesh_rev (published: the meshes made)
 //       source.type (sdf | volume), source.file, source.dim, source.algorithm (v1 | v2 | igl),
 //       source.up, source.flip, source.height, auto.mesh, auto.solve
+//       source.state (while source.file is empty, the state key of a volume the app holds,
+//       followed as mesh_lab follows its mesh: source: { data: <name>, item: volume }, { state } or
+//       { node, key: volume }; a new volume loads by itself, then meshes with auto.mesh)
 //       mesh.region (solid | interval: what is meshed), mesh.isovalue,
 //       mesh.inside (below | above: which side of the isovalue a solid mesh fills),
 //       mesh.isovalue2 (an interval's second bound: the inclusive shell between the two
@@ -100,6 +112,11 @@
 //     below: an SDF's inner skin; above it for a density), but no more than half way to that end
 //     of the range; on the other side when isovalue sits at (or past) that end. (An SDF source is
 //     computed after realize: its load sets that default, unless mesh.isovalue2 was set first.)
+//     A dataset's isovalue, when none is given, is the middle of its volume's range, and a solid
+//     mesh's goes there again when a new volume never reaches it.
+//     The mesh is on the data channel at <node>.elements (the tetrahedra or hexahedra) and
+//     <node>.boundary (their outer surface), std::shared_ptr<const cvc::geometry> each, before
+//     fe.mesh_rev counts it.
 //     <node>.transfer_function is bound (tf_binding.h): its isocontours drive the bounds, over
 //     the range of the volume the last load brought.
 //

@@ -50,7 +50,7 @@ void register_tiler_intrinsics(state_exec::environment_ptr env,
                                state_exec::intrinsics_context &ictx, cvc::app &app);
 
 // The same for every program lane of `app`'s Ariadne documents: a provider registered on the app
-// under the key "tiler" (registering again replaces it).
+// under the key "tiler" (registering again replaces it). register_cvcgl_extensions calls it.
 void add_tiler_intrinsics(cvc::app &app);
 
 } // namespace cvc

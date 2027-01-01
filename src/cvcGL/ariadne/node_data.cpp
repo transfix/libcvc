@@ -15,12 +15,14 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/scene.h>
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/VolumeGridNode.h>
 #include <cvc/gl/ariadne/node_data.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/types.h> // a data object a program stored
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_slice.h>
 #include <utility>
@@ -159,6 +161,35 @@ void wait_for_datasets(RealizedScene &out, cvc::app &app, std::weak_ptr<Graphics
         return true;
     return false;
   });
+}
+
+namespace {
+
+// What a program stored with state-data-set is the DSL value holding a data object: its payload is
+// the geometry. Anything else is itself (cvc::volume_payload unwraps a volume's the same way).
+const boost::any &unwrapped(const boost::any &d) {
+  if (const auto *v = boost::any_cast<cvc::state_exec::value_t>(&d))
+    if (const auto *o = std::get_if<cvc::state_exec::data_object_ptr>(&v->v))
+      if (*o)
+        return (*o)->payload;
+  return d;
+}
+
+} // namespace
+
+std::shared_ptr<const cvc::geometry> geometry_payload(const boost::any &held) {
+  const boost::any &d = unwrapped(held);
+  if (const auto *c = boost::any_cast<std::shared_ptr<const cvc::geometry>>(&d))
+    return *c;
+  if (const auto *m = boost::any_cast<std::shared_ptr<cvc::geometry>>(&d))
+    return *m;
+  if (const auto *plain = boost::any_cast<cvc::geometry>(&d))
+    return std::make_shared<const cvc::geometry>(*plain); // a handle on the same arrays
+  return nullptr;
+}
+
+const void *geometry_payload_pointee(const boost::any &d) {
+  return cvc::any_pointee<const cvc::geometry, cvc::geometry>(unwrapped(d));
 }
 
 // --- VolumeFollower --------------------------------------------------------------------------

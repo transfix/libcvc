@@ -9,7 +9,10 @@
 # mesh. The colours come from the node's field colours (graphics.root.children.<node>.field_colors, a
 # transfer function): the Colours editor edits its ramp and opacity curve over the values'
 # histogram -- the surface is see-through where the curve is low -- and Colormap resets it to a
-# named, opaque ramp. Load reads another mesh file (source.*), so one node can switch datasets.
+# named, opaque ramp. Load reads another mesh file (source.*), so one node can switch datasets. A
+# node whose source: is a dataset the app holds ({ data: <name> }, { state } or { node, key })
+# follows it with File empty: a new mesh there is taken by itself, and a file named in File is read
+# in its place until File is emptied again.
 # Skeleton computes the skeleton of the mesh's vertices (cvc::skeletonize: strands and sheets
 # inside the surface, drawn in the node's <node>_strands / <node>_sheets children) from the
 # mesh_ops.skeleton.* parameters, a slice at a time on the app's scheduler: its bar shows the
@@ -22,11 +25,23 @@
 # the skeleton, pockets, structures, curation and segments also need Shewchuk's predicates
 # (CVC_WITH_SHEWCHUK), else their status says so.
 #
+# The node's results as datasets. Two functions put them in a dataset of the app's (data-put), for
+# scene nodes, other tools and Save:
+#   (mesh-tools-step NODE RESULT)   call from on_tick: each skeleton, pockets, structures, curation or
+#                                segments run that ended puts its parts as RESULT's outputs strands
+#                                and sheets; pockets; helices and beta_sheets; curated; segments and
+#                                watertight. A run that stopped or failed puts nothing
+#   (mesh-tools-keep NODE RESULT)   the mesh shown now (smoothed, decimated, ...) as RESULT's output
+#                                mesh; #f while the node has none. The window's Keep as a dataset
+#                                button does it, and shows when the `result` arg names a dataset
+#
 # Args (every one has a default, so a bare include works):
 #   node   the mesh_lab node's id (default mesh)
 #   title  the window's title (default Mesh tools)
 #   id     the instance id: the window's geometry persists under tree.<id> (default mesh_tools);
 #          give each include its own when a document drives several mesh_lab nodes
+#   result the dataset (data.<result>) Keep as a dataset puts the shown mesh in (default none: no
+#          button)
 #
 # Use it:
 #     import: cvc://components/mesh/mesh_tools.ari
@@ -38,9 +53,41 @@
 #           type: mesh_lab
 #           source: { file: stanford.bunny }
 
+functions: |
+  ; The run of TOOL (its keys under NODE's mesh_ops.TOOL) that ended since the last call, when it
+  ; gave a result: its PARTS, each (key output), from NODE.TOOL.<key> as RESULT's <output>.
+  ; mesh_ops.TOOL.stored names the last run taken in.
+  (defun mesh-tools-take (node result tool parts)
+    (set base (str-concat "graphics.root.children." node))
+    (set keys (str-concat base ".mesh_ops." tool))
+    (set pid (or (state-get (str-concat keys ".pid")) ""))
+    (if (and (!= pid "") (= (state-get (str-concat keys ".busy")) "0")
+             (!= pid (or (state-get (str-concat keys ".stored")) "")))
+      (begin
+        (state-set (str-concat keys ".stored") pid)
+        (if (string.starts-with (or (state-get (str-concat keys ".status")) "") "done")
+          (for p parts
+            (set v (state-data-get (str-concat base "." tool "." (nth p 0))))
+            (if (is-null v) nil (data-put result (nth p 1) v)))
+          nil))
+      nil))
+  ; From on_tick: each run that ended, as RESULT's outputs.
+  (defun mesh-tools-step (node result)
+    (mesh-tools-take node result "skeleton" (list (list "strands" "strands") (list "sheets" "sheets")))
+    (mesh-tools-take node result "pocket_tunnel" (list (list "surface" "pockets")))
+    (mesh-tools-take node result "secondary_structures"
+                     (list (list "helices" "helices") (list "sheets" "beta_sheets")))
+    (mesh-tools-take node result "curation" (list (list "surface" "curated")))
+    (mesh-tools-take node result "super_secondary"
+                     (list (list "segments" "segments") (list "surface" "watertight"))))
+  ; The Keep as a dataset button: the mesh NODE shows, as RESULT's output mesh.
+  (defun mesh-tools-keep (node result)
+    (set v (state-data-get (str-concat "graphics.root.children." node ".mesh")))
+    (if (is-null v) #f (begin (data-put result "mesh" v) #t)))
+
 units:
   mesh_tools:
-    args: { node: mesh, title: Mesh tools, id: mesh_tools }
+    args: { node: mesh, title: Mesh tools, id: mesh_tools, result: "" }
     window: "{title}"
     id: "{id}"
     children:
@@ -55,8 +102,17 @@ units:
         options: [Points, Wireframe, Surface]
         values: [0, 1, 2]
         def: 2
+      - button: Keep as a dataset
+        on: (mesh-tools-keep "{node}" "{result}")
+        visible_when: (!= "{result}" "")
+        enabled_when: (!= (or (state-get "graphics.root.children.{node}.mesh_ops.stats.vertices") "0") "0")
+        tooltip: "the mesh as it is shown now (smoothed, decimated, repaired) as a dataset of its own"
       - separator
       - text: "Source"
+      - text: "dataset"
+        bind: graphics.root.children.{node}.mesh_ops.source.state
+        visible_when: (and (!= (or (state-get "graphics.root.children.{node}.mesh_ops.source.state") "") "") (= (or (state-get "graphics.root.children.{node}.mesh_ops.source.file") "") ""))
+        tooltip: "the mesh comes from this key on the state tree, and follows it; name a File to read one in its place"
       - input_text: File
         bind: graphics.root.children.{node}.mesh_ops.source.file
         tooltip: "a mesh file; a relative path is read from the document's directory; stanford.bunny is built in"

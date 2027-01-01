@@ -25,6 +25,7 @@
 #ifndef CVC_GL_ARIADNE_NODE_DATA_H
 #define CVC_GL_ARIADNE_NODE_DATA_H
 
+#include <boost/any.hpp>
 #include <cvc/state/followed_key.h>
 #include <memory>
 #include <string>
@@ -32,6 +33,7 @@
 
 namespace cvc {
 class app;
+class geometry;
 class slice_source;
 class volume;
 namespace ariadne {
@@ -82,6 +84,16 @@ bool dataset_loading(cvc::app &app, const std::string &path);
 // long as `node` lives.
 void wait_for_datasets(RealizedScene &out, cvc::app &app, std::weak_ptr<GraphicsNode> node,
                        const std::vector<NodeDataSource> &sources);
+
+// The geometry a state key's data channel holds: a std::shared_ptr<const cvc::geometry> (a data:
+// entry's, a tool's result), a std::shared_ptr<cvc::geometry> or a cvc::geometry (a new handle on
+// its arrays), as such or as the payload of a data object a program stored there (state-data-set).
+// Null when it holds none of them.
+std::shared_ptr<const cvc::geometry> geometry_payload(const boost::any &d);
+
+// The object a geometry payload's pointer holds, or null (a plain geometry): what tells a new
+// payload from the same one written again (cvc::followed_key's pointee).
+const void *geometry_payload_pointee(const boost::any &d);
 
 // The volume a node shows, followed on the state tree. Keys, under the node's state path:
 //   source.volume   the key that holds the volume (relative to `scope`, '/'-rooted the root's),
