@@ -4,10 +4,16 @@
 head of transfix/libcvc#2207 (branch `tfx/stdio-io9b-stream`); line numbers are those, and #2207's
 are marked as its. Implementers re-check each one before editing. Nothing here was built or run.
 Where a claim rests on reading alone, or on a library's or Microsoft's documentation, it says so,
-and section 10 lists what is unverified. Section 11 says how the facts were gathered. None of
-section 8's questions is answered yet. Revised the same day: Joe asked that the terminal widget
-lean on existing implementations that the licence policy allows, so 4.2 now surveys them against
-that policy, and the widget takes its emulator, scrollback and selection from existing code.*
+and section 10 lists what is unverified. Section 11 says how the facts were gathered. Section 8
+marks the questions Joe has answered. Revised twice:*
+
+- *The same day, Joe asked that the terminal widget lean on existing implementations that the
+  licence policy allows. So 4.2 surveys them against that policy.*
+- *On 2027-01-01 Joe answered TS-Q16 and TS-Q1: port tvterm's adapter with its notice, and take
+  tvterm, libghostty-vt and a Zig toolchain as cvcpkg dependencies. 4.2.3 now builds the widget on
+  those, as a reading of the two answers that it states. cvcpkg facts are from its master,
+  cy-pca/cvcpkg@592e7cdc (2026-12-31), except where 2.3 says otherwise. The first reading was of a
+  local checkout 478 commits behind master.*
 
 ## 0. What is asked
 
@@ -33,7 +39,7 @@ Clew code drives a session without blocking. Everything stays inside the project
 
 - grants and host allow-lists decide who reaches what (ARIADNE_SPEC.md §11.9);
 - sandboxed documents, relay clients and guests are refused or narrowed as for `proc-run`;
-- browser and WASI builds refuse each part, and say so;
+- browser and WASI builds refuse each kind of session, and say so;
 - no singletons: every table is the app's;
 - a library fix goes in its cvcpkg recipe, never as a process-wide workaround in libcvc.
 
@@ -58,17 +64,19 @@ Clew code drives a session without blocking. Everything stays inside the project
   - Windows: a ConPTY pseudoconsole, `ResizePseudoConsole` for the size.
   - Signals are sent as typed by default (`^C` through the line discipline), so job control works
     as in a real terminal. A `direct` form sends to the foreground process group on POSIX.
-- **The widget, `terminal:` (TS-3, TS-4), built on existing code that the licence policy allows
-  (4.2).**
-  - The emulator is **libvterm** (MIT, C99), from a new cvcpkg recipe. Vim, Neovim, emacs-libvterm
-    and tvterm embed it.
-  - Scrollback, selection and copying come from **tvterm**'s libvterm adapter (MIT), ported into
-    `TerminalScreen` with its notice. tvterm can't be linked as it is: its types are tvision's, and
-    tvision is optional for its licence.
-  - **libghostty-vt** (MIT), which has scrollback, selection and search of its own, can replace
-    both behind `TerminalScreen` once cvcpkg has a Zig toolchain (TS-Q1).
-  - It draws cells in ImGui (arigl, arigl-web) and FTXUI (ari, tvision's windows, ari in a
-    browser), and falls back to a text form everywhere else.
+- **The widget, `terminal:` (TS-3, TS-4, TS-10), built on existing code: libghostty-vt, tvterm and
+  a Zig toolchain, as cvcpkg dependencies (Joe's answers to TS-Q1 and TS-Q16; 4.2.3).**
+  - The emulator is **libghostty-vt** (MIT), Ghostty's parser and screen. It has its own
+    scrollback, selection and search, and encoders for keys, the mouse and paste. Its C ABI has
+    been stable since vt-1.0.0.
+  - It builds with Zig 0.17, and cvcpkg's `zig` recipe is 0.15.2. How cvcpkg gets 0.17.1 is
+    TS-Q17.
+  - In `ari --backend tvision`, a window whose body is one terminal shows it in **tvterm**'s
+    view (MIT). tvterm's libvterm adapter is ported onto libghostty-vt, with tvterm's notice.
+    tvterm links tvision, so it comes only where tvision does.
+  - It draws cells in ImGui (arigl, arigl-web) and FTXUI (ari, tvision's other windows, ari in a
+    browser), and falls back to a text form in any other backend. Where libghostty-vt doesn't
+    build (Haiku), the widget is refused.
   - Keys typed into it go to the session, never to a document's programs.
   - The emulator is also the filter: no byte of a session ever reaches the real terminal or the
     clipboard.
@@ -102,8 +110,9 @@ Clew code drives a session without blocking. Everything stays inside the project
     nor write it.
   - Relay clients' programs and WASM guests never get a session. The three places that refuse
     `proc-*` today refuse these verbs too.
-- **Browser and WASI builds** refuse all three kinds: no programs, no sockets, no devices. The
-  widget still works there, on a session another participant shares through a room (TS-9).
+- **Browser and WASI builds** refuse all three kinds: no programs, no sockets, no devices. In a
+  browser the widget still works, on a session another participant shares through a room (TS-9).
+  A WASI build has no widget.
 - **Back-pressure.** Output is read only against credit (#2207's `grant`).
   - The emulator always takes what it is given, so a widget alone never stalls a session.
   - A document's `wait` copy paces the session, as a pipeline does.
@@ -111,8 +120,8 @@ Clew code drives a session without blocking. Everything stays inside the project
   - A serial device has no credit unless RTS/CTS or XON/XOFF is on, so there a copy drops and
     counts rather than stalls.
 - **Migration** is refused while a session is live, as IO-P7 refuses a live `proc:N`.
-- **Size.** TS-1 to TS-9 are 52-77 engineer-days (section 9). A local shell and ssh in a widget,
-  driven from clew, is TS-1 to TS-5: 26-39.
+- **Size.** TS-1 to TS-10 are 61-92 engineer-days (section 9). A local shell and ssh in a widget,
+  driven from clew, is TS-1 to TS-5: 26-41.
 
 ## 2. What exists
 
@@ -187,12 +196,16 @@ Clew code drives a session without blocking. Everything stays inside the project
   (`ARIADNE_STDIO.md:794-808`, and its row at `:1739`).
   - `proc-run`'s path check refuses a Windows device name, `COM3` among them, so that a program
     can't be handed a serial port as a file (`ARIADNE_STDIO.md:924-927`).
-- **No ssh client in libcvc.** cvcpkg packages OpenSSH's programs (read in the cvcpkg checkout's
-  `recipes/` on 2026-12-31), under the licence `SSH-OpenSSH`:
-  - `openssh`, portable 10.4p1: ssh, scp, sftp, the agent and sshd;
+- **No ssh client in libcvc.** cvcpkg packages OpenSSH's programs (read in the stale checkout's
+  `recipes/` on 2026-12-31, and master's `openssh` again in the revision), under the licence
+  `SSH-OpenSSH`:
+  - `openssh`, portable 10.4p1 (`upstream_version: "10.4.1"`): ssh, scp, sftp, the agent and sshd;
   - `openssh-win`, PowerShell/openssh-portable built with MSVC against cvcpkg's OpenSSL.
 
-  No recipe exists for libssh, libssh2, libvterm, libtsm or a Zig toolchain.
+  On cvcpkg's master, no library recipe exists for libssh, libssh2, libvterm, libtsm, tvterm or
+  libghostty-vt; crate-source entries for `libssh2-sys` and `libssh-rs-sys` are there, pinned for
+  wezterm. A `zig` recipe does exist, at 0.15.2. It came with the `ghostty` recipe, which packages
+  the Ghostty terminal program, not its library (cy-pca/cvcpkg#475 and #478; 4.2.3).
 - **OpenSSL is linked, optionally** (`src/cvc/CMakeLists.txt:2545-2572`):
   - libcrypto for device keys;
   - libssl for the connection engine's TLS, native only.
@@ -245,7 +258,9 @@ ARIADNE_STDIO_CATALOGUE.md covers stdio. Terminals add these lessons:
   Neovim bundles a copy in its own tree (`src/nvim/vterm`).
 - **tvterm** (magiblot, MIT) is a terminal widget for tvision on libvterm, on Unix and on Windows
   10 1809 and later through ConPTY. Its core library keeps the scrollback lines libvterm hands
-  out, and the user's selection, and copies text out of both. 4.2 ports that part.
+  out, and the user's selection, and copies text out of both. Its emulator sits behind an
+  interface of its own, `TerminalEmulator`. 4.2.3 links tvterm in the tvision backend, and ports
+  its adapter onto libghostty-vt.
 - **VS Code's terminal** is node-pty (a pty or ConPTY) plus xterm.js. The pty and the emulator are
   separate layers, and the emulator answers the program's queries itself.
 - **expect(1) and pexpect** drive an interactive program by sending text and waiting for text.
@@ -298,8 +313,9 @@ child's descriptors are made differs.
 ### 4.2 The emulator
 
 Joe's note for this section: lean on existing implementations that the licence policy allows.
-So this section states the policy, surveys what exists against it, and builds the widget on what
-passes.
+So this section states the policy and surveys what exists against it. Joe then chose from the
+survey (TS-Q16, then TS-Q1): libghostty-vt, tvterm and a Zig toolchain as dependencies, with
+tvterm's adapter ported and its notice kept. 4.2.3 is that choice, worked out.
 
 #### 4.2.1 The licence policy
 
@@ -313,6 +329,24 @@ libcvc is LGPL-2.1 (`LICENSE`). A third-party library it takes in meets the rule
 - it has an entry in `THIRD_PARTY_NOTICES.md`, with its notice;
 - it arrives as a cvcpkg package, never vendored into libcvc.
 
+Three of these need a word:
+
+- **The scan can't read a cvcpkg library.** `tools/singleton_scan/scan.py` reads only the objects
+  of libcvc's own targets, `CMakeFiles/<target>.dir/**/*.o` (`scan.py:234-261`). A library's
+  statics show up there only when its headers or templates put them into libcvc's objects, or
+  when its sources are compiled into a libcvc target, as ImGui's backends are (`scan.py:83-90`).
+  So a library from cvcpkg is checked by reading its sources, as 4.2.3 does for each one it
+  takes.
+- **"Never vendored" is about libraries.** Code bundled or ported with its notice has precedent:
+  XmlRpc++'s sources and kazlib's dictionary (`THIRD_PARTY_NOTICES.md:415, 490`).
+  `ScreenEmulator`, ported from tvterm's adapter (4.2.3), is that case.
+- **Some linked code has no entry.** tvision's archive is compiled into the shared libcvc
+  (`src/cvc/CMakeLists.txt:2743-2756`), and into the static one for wasm (`:2719-2739`). Yet
+  `THIRD_PARTY_NOTICES.md` names neither tvision nor Borland. Nor does it name FTXUI, linked into
+  `cvc` (`src/cvc/CMakeLists.txt:2702`), or Dear ImGui, whose OpenGL 3 backend is compiled into
+  cvcGL (`src/cvcGL/CMakeLists.txt:313-314`); ImGui appears only in its fonts' line (`:70`).
+  These gaps are older than this design, and are fixed apart from it (section 9).
+
 Two more decisions bear on a terminal:
 
 - **Apache-2.0 is taken only as a linked library,** never into libcvc's source, because the FSF
@@ -325,12 +359,12 @@ Two more decisions bear on a terminal:
 
 | | Licence | Within the policy | What it has | What stands in the way |
 |---|---|---|---|---|
-| **libvterm** (Paul Evans) | MIT | yes | A parser and a screen: damage, the alternate screen, reflow, and key, mouse and paste encoding (`vterm_keyboard_key`, `vterm_keyboard_unichar`, `vterm_keyboard_start_paste`, `vterm_mouse_move`, `vterm_mouse_button`). It hands each line that scrolls off to the embedder (`sb_pushline4`, with a continuation flag) and takes lines back on a resize (`sb_popline`). C99, with no dependencies. Vim, Neovim (a copy in its tree), emacs-libvterm, Qt Creator and tvterm embed it | It keeps no scrollback and no selection itself. 0.3.3 (2023-08) is its last release; `sb_pushline4` is on upstream's head (2024-07-16). Its build generates its encoding tables with Perl |
-| **tvterm-core** (magiblot) | MIT | as code to port, yes; as a library, no | A libvterm adapter, `source/tvterm-core/vtermemu.cc` (744 lines): up to 10,000 scrollback lines, each with its continuation flag; a selection in absolute rows across the scrollback and the screen, and its text; the wheel over the scrollback; keys to libvterm's; `TERM=xterm-256color` and `COLORTERM=truecolor` (`vtermemu.cc:249-250`). A pty layer for POSIX and for ConPTY | Its types are tvision's (`TDrawSurface`, `TEvent`, `TClipboard`; `include/tvterm/termemu.h`), so linking it would make tvision a dependency of every build. Its pty layer keeps process-wide statics (4.2.3) |
-| **libghostty-vt** (Ghostty) | MIT | yes, but for its toolchain | A parser and a screen with compressed scrollback, selection, search, key and mouse encoding, paste, kitty graphics, a snapshot of the whole state, and a render state with dirty rows (`include/ghostty/vt/`). Its C ABI is stable from vt-1.0.0 (2026-11-06); vt-1.1.0 is of 2026-12-10. Its CI builds it for Windows, macOS, Linux, FreeBSD, Android and wasm | Building it needs `zig` on the PATH (its `CMakeLists.txt` runs `zig build`), and cvcpkg has no Zig recipe. Whether it links into Emscripten's wasm-mt, and whether it keeps process-wide state, was not read |
+| **libvterm** (Paul Evans) | MIT | yes | A parser and a screen: damage, the alternate screen, reflow, and key, mouse and paste encoding (`vterm_keyboard_key`, `vterm_keyboard_unichar`, `vterm_keyboard_start_paste`, `vterm_mouse_move`, `vterm_mouse_button`). It hands each line that scrolls off to the embedder (`sb_pushline4`, with a continuation flag) and takes lines back on a resize (`sb_popline`). C99, with no dependencies. Vim, Neovim (a copy in its tree), emacs-libvterm, Qt Creator and tvterm embed it | It keeps no scrollback and no selection itself. 0.3.3 (2023-08) is its last release; `sb_pushline4` is on upstream's head (2024-07-16). Its build generates its encoding tables with Perl. Not taken: libghostty-vt has what it has, and the tvterm recipe builds without it (4.2.3) |
+| **tvterm-core** (magiblot) | MIT | as tvision is: optional, behind `CVC_ARIADNE_TVISION`, after the recipe's patches; never for wasm-mt | A libvterm adapter, `source/tvterm-core/vtermemu.cc` (744 lines): up to 10,000 scrollback lines, each with its continuation flag; a selection in absolute rows across the scrollback and the screen, and its text; the wheel over the scrollback; keys to libvterm's; `TERM=xterm-256color` and `COLORTERM=truecolor` (`vtermemu.cc:249-250`). Behind an emulator interface of its own (`TerminalEmulator`, `termemu.h:249-284`): a tvision view with selection and a scroll bar, a window and a frame. A pty layer for POSIX and for ConPTY | Its types are tvision's (`TDrawSurface` and `TEvent` in `include/tvterm/termemu.h`, `TClipboard` in its sources), so it comes only with tvision. Its controller always makes its own pty and two threads; its pty layer keeps process-wide statics; it builds libvterm in. The recipe's patches remove those (4.2.3). No tags; its CI is two Ubuntu jobs |
+| **libghostty-vt** (Ghostty) | MIT. Inside it: uucode (MIT and Unicode-3.0); highway (Apache-2.0 or BSD-3-Clause); simdutf and wuffs (Apache-2.0 or MIT); translate_c (MIT) (`deps/libghostty-vt-third-party.json`) | yes, but for wasm-mt, which is unproven, and its CPU-feature caches (TS-Q18) | A parser and a screen with compressed scrollback, reflow, selection, search, key, mouse, focus and paste encoding, kitty graphics, a snapshot of the whole state, and a render state with dirty rows (`include/ghostty/vt/`). No threads, an allocator given per handle, and callbacks with a userdata per terminal. Its C ABI is stable from vt-1.0.0 (2026-11-06); vt-1.1.0 is of 2026-12-10. Its CI builds it for Windows (GNU's ABI and MSVC's), macOS, Linux, FreeBSD, Android and wasm32-freestanding | It needs Zig 0.17, and cvcpkg's `zig` is 0.15.2. Upstream builds no archive for Emscripten. Some parts bring process-wide state: SIMD brings simdutf's and Highway's CPU-dispatch caches, kitty graphics a counter, `ghostty_sys_set` global hooks, and some aarch64 builds a `memset` cache. 4.2.3 builds kitty graphics out, never sets the hooks, and asks about the caches (TS-Q18) |
 | **libtsm** (Aetf's fork, used by kmscon) | MIT, except its hash table: CCAN's, LGPL-2.1-or-later (`LICENSE_htable`) | not as it stands: LGPL is libcvc's own licence, but it is not on the list | A parser and a screen with scrollback and selection, and keys through xkbcommon's keysyms | Meson, not CMake. Its Windows build is unknown. The hash table would need replacing, or Joe's yes |
 | **libtmt** (Rob King) | BSD-3-Clause | its licence, yes | One C file: a screen image, VT100 and part of xterm | Its README lists no scrollback. It decodes with the C library's multibyte functions, so by the process's locale, which is process-wide state. Unchanged since 2023 |
-| **HexeTerminal** | MIT (from st) | its licence, yes | st's emulator with its globals made members, and an ImGui view as its reference | Marked work in progress, and unchanged since 2020-11. A second emulator beside libvterm |
+| **HexeTerminal** | MIT (from st) | its licence, yes | st's emulator with its globals made members, and an ImGui view as its reference | Marked work in progress, and unchanged since 2020-11. A second emulator beside libghostty-vt |
 | **xterm.js** | MIT | yes, in a browser | VS Code's emulator, and ari's outer terminal in a browser (2.2) | JavaScript: it can't draw inside arigl's GL window or FTXUI's cells |
 | **alacritty_terminal**, the **vte** crate | Apache-2.0; Apache-2.0 or MIT | linked only (Apache-2.0); the crate under MIT | Alacritty's emulator; a parser | Rust. cvcpkg has a `rust` recipe, but libcvc's build compiles no Rust, and a C interface would be ours to write |
 | **VTE** (GNOME) | LGPL-3, with parts under GPL-3 (`COPYING.README`) | no: GPL-3, and LGPL-3 is not on the list | GNOME Terminal's emulator | A GTK widget besides |
@@ -341,44 +375,320 @@ Our own parser and screen would take 15-25 days: Paul Williams' DEC parser state
 reflow, the key and mouse encodings, the answers to queries, vttest conformance) is the rest. With
 the code above allowed, it is not proposed.
 
-#### 4.2.3 Recommendation: libvterm with tvterm's adapter, and libghostty-vt later
+#### 4.2.3 The choice: libghostty-vt for the screen, tvterm for tvision's windows
 
-- **libvterm, from a new cvcpkg recipe** for every platform and wasm-mt.
-  - The recipe builds upstream's head past 0.3.3, for `sb_pushline4`, which tvterm's adapter uses
-    (`vtermemu.cc:276`).
-  - It carries magiblot's two keyboard fixes from tvterm's libvterm fork (2024-10-21: Alt with a
-    multibyte character, and Shift kept beside other modifiers) as patches, offered upstream.
-  - It carries an upstream-ready patch that makes libvterm's ten file-level tables `const`: the
-    encodings (`encoding.c:157, 178, 210`), the key codes (`keyboard.c:70, 91, 107`), the colour
-    ramps (`pen.c:35, 39`), the screen's state callbacks (`screen.c:855`) and the default
-    allocator (`vterm.c:25`). A search of their uses found only reads, so the patch changes
-    nothing but what the singleton scan sees. The rest of libvterm's state is in its `VTerm`.
-    Line numbers are upstream's head, neovim/libvterm's `mirror` branch at `dfc4c5e5`.
-  - Its Perl step runs on cvcpkg's `perl`, which the OpenSSL recipe already builds with.
-- **tvterm's adapter, ported into `TerminalScreen`** (TS-Q16), with tvterm's MIT notice in
-  `THIRD_PARTY_NOTICES.md`, as the XmlRpc++ and kazlib code there carry theirs.
-  - The port keeps its logic and replaces tvision's types with ours: our cells, our key events,
-    the backend's clipboard.
-  - It brings the scrollback of whole lines with their continuation flags, the selection in
-    absolute rows (row 0 is the oldest scrollback line), a selection's text across the scrollback
-    and the screen, the wheel (the scrollback on the main screen, arrow keys on the alternate), the
-    colour conversion (default, indexed, RGB) and damage by row.
-  - **Not taken: tvterm's `TerminalController` and `pty.cc`.** The controller runs its own thread
-    on its own pty, which #2207's `Stream` already does (4.1). `pty.cc` keeps process-wide statics
-    (`static ConPtyApi conPty` at `pty.cc:231`, `static bool conPtyAvailable` at `:309`), loads a
-    `conpty.dll` from the DLL search path before the system's (`:235`), and hangs up with a
-    `sleep(1)` (`:132`). It is a reference for TS-1's ConPTY steps, not code to take.
-  - **Reflow stays off**, as tvterm leaves it. Its note says libvterm's reflow "will easily crash"
-    when the terminal shrinks under an alternate-screen program (`vtermemu.cc:277-279`). TS-3
-    fuzzes resizes, and turns reflow on only once they pass.
-- **libghostty-vt is the later swap (TS-Q1 (b)).** It has more: search, kitty graphics and
-  snapshots. It needs a Zig toolchain recipe in cvcpkg first, and its stable ABI is two months old.
-  Behind `TerminalScreen`, the swap is one file and its tests.
-- **Why not the others:** tvterm-core as a library brings tvision into every build; libtsm's hash
-  table is LGPL; libtmt follows the process's locale and keeps no scrollback; HexeTerminal is a
-  second, unmaintained emulator; xterm.js can't draw in GL or FTXUI; the Rust crates need Rust in
-  libcvc's build; VTE and ImGui-Terminal are outside the policy.
-- **`TerminalScreen` is fuzzed in the tree** (`fuzz_tty_screen`, TS-S6), libvterm included.
+Joe gave two answers. To TS-Q16: port tvterm's adapter, with its notice. Then, answering TS-Q1 as
+well: take tvterm, libghostty-vt and a Zig toolchain as cvcpkg dependencies. Read together, they
+give three parts. That is a reading of the two answers; if it is wrong, the third part is what
+changes.
+
+- **libghostty-vt is the emulator,** behind `TerminalScreen`, in every backend and headless
+  (5.4). Its scrollback, selection, reflow and encoders replace what the first plan took from
+  libvterm and from tvterm's adapter.
+- **tvterm is linked in the tvision backend only.** There, a window whose body is one terminal
+  shows it in tvterm's view.
+- **tvterm's adapter is ported onto libghostty-vt,** with tvterm's notice.
+  - Its `VTermEmulator` becomes `ScreenEmulator`: a `tvterm::TerminalEmulator` over the session's
+    `TerminalScreen`, keeping the adapter's structure, its key table and its colour conversion.
+  - `ScreenEmulator` stays in libcvc, since it is built on libcvc's `TerminalScreen`. What can be
+    offered upstream is its other form: an emulator over a libghostty-vt terminal of its own, fed
+    by tvterm's `ClientDataRead` (`termemu.h:195`), for tvterm's own program. tvterm's README
+    lists other emulators as not done yet (`README.md:61`).
+
+Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpkg's master
+`592e7cdc` and libcvc's master 8872362c4.
+
+##### Zig (TS-Q17)
+
+- **What cvcpkg has.** Its `zig` recipe is 0.15.2 (cy-pca/cvcpkg#475).
+  - It repackages ziglang.org's binaries, pinned by hash, as `rust` and `go` repackage theirs.
+    Their minisign signatures were checked when they were pinned.
+  - Its one user is `ghostty` 1.3.1, the Ghostty program, which requires exactly 0.15.2
+    (`recipes/ghostty/recipe.yaml:59-65`).
+  - Its artifacts and build rows cover Linux, macOS, FreeBSD and Windows
+    (`recipes/zig/recipe.yaml:46-63, 74-82`).
+- **What libghostty-vt needs: 0.17.** Its build requires the same major and minor version
+  (`build.zig.zon:7`; `src/build/zig.zig:5-18`). Zig 0.17.1 came out on 2026-11-02, with
+  binaries for Windows, macOS, Linux, FreeBSD, NetBSD and OpenBSD. ziglang.org ships none that
+  runs on Haiku.
+- **How cvcpkg gets it is TS-Q17.** The recommendation is to move `zig` to 0.17.1 and `ghostty`
+  to 1.4.0 in one change, since Ghostty 1.4.0 needs 0.17.0 (`build.zig.zon:6` at `v1.4.0`). A
+  comment in the zig recipe asks for that: bump it together with the recipes that build with it
+  (`recipes/zig/recipe.yaml:4-7`). The other options keep 0.15.2 for `ghostty` 1.3.1 beside
+  0.17.1, as `llvm20` stays beside `llvm`.
+- **It stays a repackaged binary.** Zig 0.15.2's source build needs an LLVM 20 with all 18 of the
+  targets it names (its `cmake/Findllvm.cmake:86-93`), and cvcpkg's `llvm` builds three
+  (`recipes/llvm/build.sh:45`). Zig 0.17's LLVM was not read.
+- **What Zig puts into libghostty-vt** is its standard library and its compiler_rt, and in a
+  static build ubsan_rt too (`src/build/GhosttyLibVt.zig:281-282`). All are under Zig's MIT
+  licence, though compiler_rt has files ported from LLVM's (section 10).
+
+##### The libghostty-vt recipe (TS-3)
+
+- **Source:** the release's source tarball and its dependency tarball, from
+  `release.files.ghostty.org`.
+  - Both are minisign-signed, as is their `SHA256SUMS` (`PACKAGING-LIBGHOSTTY.md:27-38, 59-61`).
+  - The scripts fetch them, as `ghostty`'s do: that host answers 403 to cvcpkg's own downloader
+    (`recipes/ghostty/recipe.yaml:29-31`).
+  - Their hashes are pinned when the recipe is written. Neither was fetched for this document,
+    which read GitHub's archive of the tag. That archive is not the release tarball: it has no
+    `LIB_VERSION`, so its `build.zig` reads `1.1.0-dev` (`PACKAGING-LIBGHOSTTY.md:87-97`).
+- **Build:** `zig build --system <deps> -Doptimize=ReleaseFast -Dcpu=baseline`, offline, as
+  upstream asks packagers to build it (`PACKAGING-LIBGHOSTTY.md:117-142`). TS-Q18 asks whether
+  libcvc's build is `ReleaseSafe` instead.
+  - `ZIG_GLOBAL_CACHE_DIR` is a new, empty directory: Zig 0.17's `--system` crashes on a cache
+    that holds the archive of an optional package (`PACKAGING-LIBGHOSTTY.md:179-187`).
+  - Windows names its ABI, `-Dtarget=x86_64-windows-gnu`, because the sources disagree on the
+    default. The docs say Zig picks GNU's (`PACKAGING-LIBGHOSTTY.md:445-446`), while the build
+    code picks MSVC's when none is asked for (`src/build/Config.zig:136-147`).
+- **A shared library on every native platform.**
+  - On Windows that is `ghostty-vt.dll` for GNU's ABI, upstream's one Tier 1 Windows target
+    (`PACKAGING-LIBGHOSTTY.md:441`). An MSVC program links it through its import library
+    (`dist/libghostty-vt/README-windows.md:9-10`), and upstream's CI builds and runs a Visual
+    Studio program against it (`.github/workflows/test.yml:449-531`).
+  - MSVC's ABI is the fallback. Its DLL needs the Windows SDK to build
+    (`src/build/WindowsCrt.zig:4-57`), and upstream's CI builds a Visual Studio program against it
+    without running it (`test.yml:420-447`).
+  - With either ABI, Zig's heap is not the MSVC CRT's, so what the library allocates goes back
+    through `ghostty_free` (`dist/doxygen/pages/memory.md:82-85`).
+  - Its notice is a paragraph, as MuJoCo's is, with its licences in
+    `share/licenses/libghostty-vt/` (`THIRD_PARTY_NOTICES.md:40-50`).
+  - Linking it statically into libcvc would be worse, for three reasons:
+    - its `ghostty_*` functions are exported with default visibility (`src/lib_vt.zig:195` on),
+      so libcvc's ELF library would export the whole C API unless it hid an archive's symbols;
+    - on some aarch64 targets the archive carries a `memset` of its own, which would take over
+      the host's (`src/quirks_memset.zig:173-190`);
+    - a GNU-ABI archive doesn't link with link.exe (`README-windows.md:59-61`), and upstream
+      links its SIMD archive with link.exe nowhere: its Visual Studio static example turns SIMD
+      off (`example/c-vt-cmake-static/CMakeLists.txt:9`).
+- **Options:** `-Dvt-features=-kitty-graphics` (below), and SIMD as TS-Q18 decides.
+  - Upstream asks a general-purpose package to keep SIMD and every feature
+    (`PACKAGING-LIBGHOSTTY.md:268-269, 285`).
+  - cvcpkg's prefixes are shared, so the recipe's notes say what it leaves out, and why.
+- **Platforms:**
+  - Linux, macOS, FreeBSD and Windows come first. Upstream builds all four
+    (`test.yml:918-935, 1486`).
+  - NetBSD and OpenBSD are tried, since Zig has binaries for them. That adds their rows to the
+    zig recipe. libghostty-vt's tiers don't list them (`PACKAGING-LIBGHOSTTY.md:439-443`).
+  - Where it doesn't build there is no emulator: on Haiku, where no Zig runs, and on NetBSD or
+    OpenBSD if the try fails. There `(has? "tty-screen")` and `(has? "tty-expect")` are false,
+    the widget is refused, and a session is its byte stream alone (6.3).
+- **The policy, checked by reading, not by a scan:**
+  - **Licences.** Nothing inside is GPL or LGPL, and nothing is under Apache-2.0 alone: highway
+    offers BSD-3-Clause, and simdutf and wuffs MIT (`deps/libghostty-vt-third-party.json:15-62`).
+    translate_c (MIT) is linked too (`:34-43`). So the notices that join libghostty-vt's are
+    uucode's MIT and Unicode-3.0, translate_c's, Zig's (above), and with SIMD, highway's and
+    simdutf's. The manifest describes the default build; which entries an option drops is read
+    from `src/build/GhosttyZig.zig:196-213`.
+  - **`ghostty_sys_set`** installs process-wide hooks (a PNG decoder, logging, secure random),
+    and is not thread-safe (`include/ghostty/vt/sys.h:18-25`). Their storage is in every build
+    (`src/terminal/c/sys.zig:91`). libcvc never sets them: kitty pictures are built out, and with
+    no log hook the library's messages are dropped (`sys.h:234-236`).
+  - **Kitty graphics** keeps a process-wide atomic counter
+    (`src/terminal/kitty/graphics_storage.zig:21-32`), and brings wuffs
+    (`GhosttyZig.zig:196-208`). It is built out: the widget draws no pictures (5.4), and
+    decoding them from a remote host is attack surface with no use.
+  - **CPU-feature caches.**
+    - SIMD brings simdutf's chosen implementation (`pkg/simdutf/vendor/simdutf.cpp:11346-11359`,
+      at file scope as this build compiles it, `:10559-10565`), Highway's chosen target and its
+      masks (`pkg/highway/src/cpp/targets.cpp:44-52, 70-73`), and Highway's warn and abort
+      hooks, which libcvc never sets (`abort.cc:36-50`).
+    - Without SIMD, aarch64 builds with no libc still cache `dc zva`'s block size in the
+      library's `memset` (`src/quirks_memset.zig:173-180, 501-504`).
+    - Each cache is written once, from the CPU, and is the same in every app. But each is
+      mutable and process-wide, so TS-Q18 asks whether such caches are an exception to the
+      policy.
+  - **The allocator.** `TerminalScreen` passes none, so the library uses its default: the C
+    library's malloc where libc is linked, which SIMD brings, and otherwise Zig's SMP allocator
+    (`src/lib/allocator.zig:64-78`; `GhosttyZig.zig:174-178`). Either is a heap, as malloc is,
+    not an app's state. Screen and scrollback pages come from the system's page allocator,
+    whatever is passed (`src/terminal/PageList.zig:579-599`).
+  - **Callbacks** take a userdata per terminal (`GHOSTTY_TERMINAL_OPT_USERDATA`,
+    `terminal.h:2036-2041`). So answers and titles reach their own session with no global.
+  - **Threads.** It starts none. A terminal is used from one thread at a time
+    (`dist/doxygen/pages/conventions.md:79-96`), which `TerminalScreen`'s lock gives.
+- **A panic** prints and traps (`src/lib_vt.zig:480-488`), which ends the host.
+  - But `ReleaseFast` turns safety checks off (`PACKAGING-LIBGHOSTTY.md:241-242`). There an
+    index out of bounds or an overflow is undefined behaviour, not a trap.
+  - So the fuzz job links a `ReleaseSafe` build (TS-S6), and TS-Q18 asks whether libcvc's build
+    is `ReleaseSafe` too.
+- **Fuzzing.** `TerminalScreen` is fuzzed in the tree (`fuzz_tty_screen`, TS-S6).
+  - libFuzzer likely sees no coverage inside a library Zig built, so it finds crashes there by
+    volume (an inference, section 10).
+  - Upstream gets coverage another way: AFL++ over Zig's libraries emitted as LLVM bitcode
+    (`test/fuzz-libghostty/README.md:1-42`; `test.yml:2780-2818`). TS-3 can reuse that harness
+    for the library's own parser.
+- **A browser: a fork in TS-9, not a gate.**
+  - Upstream builds wasm32-freestanding as a module of its own
+    (`src/build/GhosttyLibVt.zig:47-108`), and installs a static archive for every target, wasm
+    included (`build.zig:227-247`; read, not built). Emscripten is outside its tiers
+    (`PACKAGING-LIBGHOSTTY.md:437-443`).
+  - libcvc's pages would need a wasm32-emscripten archive. ari's pages are single-threaded
+    (`src/ari/CMakeLists.txt:645-648`). arigl-web built for wasm-mt needs an archive with atomics
+    and shared memory, since Emscripten can't mix pthread and non-pthread objects
+    (`src/cvcGL/CMakeLists.txt:545-546`). Upstream's module already uses bulk memory
+    (`PACKAGING-LIBGHOSTTY.md:500-503`). Zig 0.15.2 made wasm single-threaded by default; 0.17's
+    default was not read.
+  - Its licences would go beside the page, as ariglx-web's MuJoCo notices do
+    (`THIRD_PARTY_NOTICES.md:44-50`).
+  - That archive is a recipe patch, and unproven. TS-9 takes it if it works. Otherwise the page
+    draws cells the host sends, and runs no emulator (5.9).
+  - So libghostty-vt misses 4.2.1's wasm-mt rule for now, and tvterm never meets it (below).
+    Joe's answers take both anyway; TS-Q1's row in section 8 names the exception.
+
+##### The tvterm recipe (TS-10)
+
+- **Source:** magiblot/tvterm at `210eb235` (2026-08-14).
+  - It has no tags, so the commit is pinned, as the `tvision` recipe pins tvision's
+    (`recipes/tvision/recipe.yaml:4-6`).
+  - GitHub's archive leaves its submodules empty. The recipe builds against cvcpkg's `tvision`
+    (`TVTERM_USE_SYSTEM_TVISION`, `CMakeLists.txt:4`). That pin is 19 commits past tvterm's
+    submodule, and contains it (`compare 6402631...b4831e2`: ahead 19, behind 0).
+  - It is static, as tvision is. It goes into the shared libcvc beside the same tvision archive,
+    so the process has one copy of tvision's state.
+  - It is built position-independent. Its own build doesn't ask for that (`CMakeLists.txt:25`),
+    and tvision's recipe does the same for tvision (`-fPIC`, `recipes/tvision/recipe.yaml:73, 77`).
+- **Patches, upstream-ready, offered to magiblot:**
+  1. **A controller over the embedder's connection.**
+     - Today `tvterm::TerminalController::create()` always makes its own pty, and starts a reader
+       thread and a writer thread, both detached (`source/tvterm-core/termctrl.cc:86-109`). The
+       constructor that takes a pty is private (`include/tvterm/termctrl.h:51`), and the
+       controller holds its `PtyMaster` by value (`termctrl.h:41`).
+     - `PtyMaster`'s four methods, in `pty.cc`, are the controller's only pty seam: reading,
+       hanging up, resizing and writing (`termctrl.cc:187, 164, 287, 311`). The patch makes that
+       member an interface, with the pty as one implementation, and adds a `create()` that takes
+       another.
+     - The embedder pushes the client's data in, in place of the reader loop
+       (`termctrl.cc:181-226`). The patch compiles that loop out, and its `static thread_local`
+       buffer with it (`:183`). The writer thread stays (`:103-105`): it runs the emulator's
+       events and `updateState` (`:262-274`).
+     - Detaching a view becomes separate from hanging up. Today closing a view shuts its
+       controller down (`termview.cc:28-31`), and the writer loop then disconnects
+       (`termctrl.cc:162-165`), which through the interface would end the session.
+  2. **A build without the pty layer.** It drops `pty.cc`, and the `util` lookup that `forkpty`
+     needs (`deps/CMakeLists.txt:22-24`). The `pthread` lookup becomes `find_package(Threads)`,
+     since the writer thread stays. With `pty.cc` go:
+     - the process-wide `static ConPtyApi conPty` and `static bool conPtyAvailable`
+       (`pty.cc:231, 309`);
+     - the `LoadLibraryA("conpty")` search (`:235`);
+     - the `sleep(1)` hang-up (`:132`);
+     - the child's calls after `fork` that aren't async-signal-safe: `setenv`, `getenv`,
+       `execvp`, `setbuf`, `fprintf` and `strerror` (`:46-61`).
+  3. **A build without libvterm.** It drops `vtermemu.cc`, `debug.cc`'s `DebugCout` singleton
+     (`debug.cc:18`), `debug.h`'s include of `vtermemu.h` (`debug.h:98`), and the `vterm` link
+     and install lines (`CMakeLists.txt:37, 40`). With it, libvterm is no dependency at all.
+  4. **tvision found through pkg-config on Unix,** where cvcpkg's tvision ships a `.pc` file and
+     no CMake config. Its Windows and wasm packages ship one (`recipes/tvision/recipe.yaml:93-105`).
+     Also a `tvterm-config.cmake` that finds tvision first.
+  5. **A paste event.**
+     - tvision delivers pasted text as keys flagged `kbPaste` (tvision's `tkeys.h:135, 151`; its
+       `README.md:799`). `TerminalView` passes each key on as an event of its own
+       (`termview.cc:114-121`), so the emulator can't see where a paste ends.
+     - The patch has the view gather a flagged run with `TView::textEvent` (tvision's
+       `README.md:803-822`), and send it as one paste event. tvterm has none today
+       (`termemu.h:191-200`).
+- **Its notice:** tvterm's `COPYRIGHT` (MIT, 2021 magiblot), as an entry compiled into libcvc, in
+  the form Clipper2's takes (`THIRD_PARTY_NOTICES.md:302-334`). It covers `ScreenEmulator` too,
+  which is derived from tvterm's adapter.
+- **Platforms:**
+  - It builds where libcvc builds tvision natively: Linux, macOS, Windows, FreeBSD and NetBSD
+    (libcvc's own `cvcpkg/recipes/libcvc/recipe.yaml:218-219`).
+  - Its CI builds neither Windows nor macOS, though its README says it supports Windows 10 1809
+    and later (`README.md:11`). Those builds are first tried here.
+  - In a browser, ari has a tvision desktop (`ari_tvision`, `src/ari/CMakeLists.txt:864-871`).
+    tvterm there would need a wasm build of the recipe, the Emscripten libghostty-vt, and a
+    threaded page for its writer thread, and ari's pages are single-threaded. So a browser's
+    tvision windows draw a terminal in their FTXUI body (5.4).
+- **Its statics** are a reading of its sources, not a scan: the ones named above, and the key
+  table below.
+
+##### tvterm in the tvision backend (TS-10)
+
+- **Which windows.** A `terminal:` that is its window's whole body is drawn by a
+  `tvterm::TerminalView` (the selection, the wheel, a scroll bar; `termview.h:19-58`), in place of
+  the FTXUI body.
+  - The window stays libcvc's `ContentWindow`, and handles `cmTerminalUpdated`. tvterm's
+    `BasicTerminalWindow` (`termwnd.h:19-54`) isn't used, since libcvc's window does what the
+    backend needs:
+    - the Host keeps its windows as `ContentWindow`s, and finds them by cast
+      (`tvision_backend.cpp:516, 583-592, 645, 1209`);
+    - the document sets the title (`:667-673`), and closing goes through the document
+      (`:1184-1187`);
+    - the window routes the wheel (`:277-286`).
+  - The window's title stays the document's. The program's title is in `tty-screen`, escaped
+    (TS-S5).
+  - `escape:` leaves a tvterm view as it leaves any terminal widget (TS-S3).
+  - A terminal among other widgets stays in its window's FTXUI body. The hosted API hands out
+    whole bodies as cell grids, with no rectangle per widget
+    (`inc/cvc/ariadne/ftxui_backend.h:421-520`).
+- **Its controller** runs over the session, through patch 1.
+  - Writes go through 6.1's 4 KiB widget queue to the session's input, as other backends' keys
+    do. Resizes go to `tty-resize`.
+  - Closing the window detaches the view, and leaves the session.
+- **Its emulator is `ScreenEmulator`, the ported adapter.** It is tvterm's `VTermEmulator`,
+  aimed at the session's `TerminalScreen` instead of a libvterm of its own:
+  - `updateState` copies the rows changed since its last call into the `tvterm::TerminalSurface`
+    (5.4's damage by update number), with tvterm's colour conversion (`vtermemu.cc:156-193`). It
+    also copies the cursor and its blink, the title (escaped, TS-S5), the scrollback's offset,
+    its limit and whether it is on, and the mouse mode (`termemu.h:171-189`).
+  - A key goes through tvterm's key table (`vtermemu.cc:34-69`), now to libghostty-vt's key
+    events and its encoder.
+    - The table is ported as a `constexpr` array. The adapter's is a namespace-scope
+      `std::unordered_map` (`:34`), built at run time, which the singleton scan flags
+      (`tools/singleton_scan/scan.py:6-7`).
+    - libcvc never includes tvterm's `debug.h`, which defines a namespace-scope static
+      (`debug.h:50`).
+  - The mouse and the focus go through libghostty-vt's encoders. A scroll moves the screen's
+    viewport.
+  - The selection is `TerminalView`'s, in absolute rows across the scrollback
+    (`termview.h:25-27`; `termemu.h:55`), not libghostty-vt's gestures. `ScreenEmulator` maps
+    those rows onto a scrollback that drops its oldest lines under its caps, as tvterm's adapter
+    counts its own overflow (`vtermemu.cc:419, 534-540`).
+  - A copy formats the selection as text, and hands it to the backend's clipboard on the UI
+    thread. tvterm's adapter calls `TClipboard::setText` on a controller thread instead
+    (`vtermemu.cc:593`).
+  - A paste arrives as patch 5's one event, and goes to `ghostty_terminal_paste`
+    (`include/ghostty/vt/paste.h:146`), which brackets it when the program asked.
+  - Every call reaches it on a controller thread (`termctrl.cc:168-169, 208-217`), so each takes
+    `TerminalScreen`'s lock. The order is the controller's lock, then the screen's, and
+    `TerminalScreen` never calls a viewer while it holds its own.
+  - The session's bytes never pass through it. They reach `TerminalScreen` on the session's
+    thread, whether or not a window shows it (5.4).
+- **The backend's side,** in `tvision_backend.cpp`:
+  - `App::idle` broadcasts `cmCheckTerminalUpdates`, as tvterm's own program does
+    (`source/tvterm/app.cc:142-155`). libcvc's broadcasts nothing today
+    (`tvision_backend.cpp:1234-1249`).
+  - Which keys stay tvision's, and which pass to a focused terminal, is in 5.4.
+  - The command ids given to tvterm's `TVTermConstants` are below 1000, since `App::handleEvent`
+    takes every command of 1000 or more (`tvision_backend.cpp:1225-1228`). The tray's start at
+    30000 and the context menu's at 40000 (`:436-437`), and tvterm's own program uses ids from
+    2000 (`source/tvterm/cmds.h:14-20`).
+  - Any command the window enables while it has the focus is in 100-255, since a `TCommandSet`
+    holds only 0-255 (tvision's `views.h:246`). tvterm's window enables three that way
+    (`cmGrabInput`, `cmReleaseInput` and `cmStartSelection`, `termwnd.cc:148-153`).
+- **Licence:** tvterm links tvision, so it sits behind `CVC_ARIADNE_TVISION`. A build without
+  tvision has the widget through FTXUI and ImGui, as before. Nothing that every build needs
+  depends on either.
+
+##### Why not the others
+
+- libtsm's hash table is LGPL.
+- libtmt follows the process's locale, and keeps no scrollback.
+- HexeTerminal is a second, unmaintained emulator.
+- xterm.js can't draw in GL or FTXUI.
+- The Rust crates need Rust in libcvc's build.
+- VTE and ImGui-Terminal are outside the policy.
+
+##### What the first plan had, and this one drops
+
+- **libvterm's recipe,** with magiblot's two keyboard fixes, the `const` patch for its ten tables,
+  and its Perl step. libghostty-vt has what libvterm had, and patch 3 keeps libvterm out of
+  tvterm.
+- **Porting tvterm's scrollback and selection into `TerminalScreen`.** libghostty-vt has both.
+- **Reflow off.** tvterm left libvterm's reflow off, because it crashed on a shrink under an
+  alternate-screen program (`vtermemu.cc:277-279`). libghostty-vt reflows the primary screen on
+  a resize when wraparound is on, and not the alternate one
+  (`include/ghostty/vt/terminal.h:3184-3186`). Resizes are fuzzed all the same (TS-S6).
 
 ### 4.3 ssh
 
@@ -465,7 +775,7 @@ TS-Q10 defers.
 
   | Opener | `handle` | Where it runs |
   |---|---|---|
-  | `(proc-spawn PROGRAM ARGS (dict "tty" (dict "cols" C "rows" R) ...))` | `proc:N` | a program on a pty (5.2) |
+  | `(proc-spawn PROGRAM ARGS (dict "tty" (dict "cols" C "rows" R ["scrollback" L]) ...))` | `proc:N` | a program on a pty (5.2) |
   | `(ssh-open NAME [OPTS])` | `ssh:N` | the embedded client (5.6, TS-7) |
   | `(serial-open NAME [OPTS])` | `serial:N` | a device (5.7) |
 
@@ -506,8 +816,8 @@ the same pty, as a terminal's always is. TS-1 builds it in `cvc/core/process.{h,
    - A system with neither refuses `tty` with a reason. That may be Haiku, where `openpty` is only
      in libbsd (`ARIADNE_STDIO.md:1503-1508`) and `ptsname_r` is unverified. Plain `ptsname`
      returns a static buffer, and guarding it would take a process-wide lock, which TR9 rules out.
-   - Both ends are set close-on-exec at once. `openpty` doesn't do it itself, so this is 6.5.1's
-     "pipe window" again, and the same configure-checked care applies.
+   - Both ends are set close-on-exec at once. `openpty` doesn't do it itself, so this is
+     ARIADNE_STDIO.md 6.5.1's "pipe window" again, and the same configure-checked care applies.
 2. **Set the size** on the master with `TIOCSWINSZ`, before the fork.
 3. **In the child**, only async-signal-safe calls, as `launch()` makes now:
    - `setsid()`;
@@ -521,8 +831,9 @@ the same pty, as a terminal's always is. TS-1 builds it in `cvc/core/process.{h,
    - a read that fails with `EIO` (Linux, once every slave descriptor is closed) or returns 0 (the
      BSDs) is the output's end.
 5. **The environment** is the clean one (S13), plus `TERM=xterm-256color`. The host sets `TERM`,
-   never the document, as it sets every other value. libvterm's repertoire is close to xterm's
-   (section 10).
+   never the document, as it sets every other value. libghostty-vt's repertoire is close to what
+   `xterm-256color` describes, and that is the entry remote hosts are most likely to have (section
+   10).
 6. **`close_input` on a tty** can't half-close a pty. So `msg-close` on its `stdin` channel sends
    the terminal's `VEOF` character, as Ctrl-D would be typed, and keeps the pty open. It means
    something only to a program reading lines.
@@ -622,9 +933,8 @@ the same pty, as a terminal's always is. TS-1 builds it in `cvc/core/process.{h,
 ```yaml
 - terminal: "##shell"
   bind: shell.session       # a state key holding the session dict, or its handle
-  fit: true                 # the default: cols and rows follow the box; else cols: and rows:
-  scrollback: 5000          # lines kept above the screen (at most 100000)
-  escape: ctrl+]            # leaves the widget; every other key goes to the session
+  fit: true                 # the default: the session's size follows the box (below)
+  escape: ctrl+]            # leaves the widget; other keys go to the session, but copy and paste
   on_exit: (shell-ended)    # optional: a program run once, when the session's exit arrives
 ```
 
@@ -634,31 +944,45 @@ the same pty, as a terminal's always is. TS-1 builds it in `cvc/core/process.{h,
     `tty-expect` work headless.
   - It is not in the state tree, which would replicate every byte.
   - Any number of widgets may show one session. Input comes from the one with the focus.
-- **`TerminalScreen`**, the interface around libvterm, with tvterm's adapter ported inside it
-  (4.2.3, TS-3):
-  - bytes in, parsed in chunks of at most 64 KiB on the session's thread, under the screen's own
-    lock;
-  - the damaged rows, taken by the UI thread once a frame;
+  - Its settings are the session's, not a widget's. The scrollback in lines is the opener's
+    `"scrollback"` option (in `proc-spawn`'s `tty` dict, or in `ssh-open`'s and `serial-open`'s
+    options): 5000 by default, at most 100000.
+  - Its size follows the widget that last had the focus, when that widget fits (`fit: true`).
+    Other widgets showing the session draw the same grid, clipped or padded.
+- **`TerminalScreen`**, the interface around one libghostty-vt terminal per session, made when the
+  session opens (4.2.3, TS-3):
+  - bytes in, through `ghostty_terminal_vt_write`, in chunks of at most 64 KiB on the session's
+    thread, under the screen's own lock (a terminal is used from one thread at a time);
+  - the damaged rows, for any number of viewers.
+    - The screen keeps one render state per session, and updates it under its lock, in two
+      phases (`include/ghostty/vt/render.h:640-700`). An update consumes the terminal's dirty
+      state (`:647`), so viewers can't each keep a render state of their own.
+    - Instead the screen numbers its updates, and marks each row with the update that last
+      changed it. A viewer redraws the rows changed since the update it last drew, or every row
+      after a full redraw (`GHOSTTY_RENDER_STATE_DIRTY_FULL`, `render.h:44-57`).
+    - A widget's viewer is the UI thread, once a frame. A tvterm view's is its controller's
+      writer thread, in `updateState` (4.2.3);
   - the cells: characters with their combining marks, width 1 or 2, foreground and background
     (default, a 256-colour index, or RGB), bold, dim, italic, underline, reverse, strikethrough,
     blink;
   - the cursor (row, column, visible, shape), the title, and whether the alternate screen is on;
-  - the scrollback, as tvterm keeps it: whole lines from libvterm's `sb_pushline4`, each with its
-    continuation flag. tvterm gives none back when the screen grows; libvterm's `sb_popline` can
-    take them, and TS-3 adds it. It is capped in lines by
-    `scrollback:` (tvterm's fixed 10,000 becomes this) and in bytes by a host flag
-    (`--tty-scrollback-bytes`, 64 MiB for all of an app's sessions, the oldest lines dropped
-    first);
-  - the selection, as tvterm keeps it: two anchors in absolute rows, row 0 the oldest scrollback
-    line, so a selection holds still while output scrolls; and its text, across the scrollback and
-    the screen, with erased cells at a line's end left out, and a wrapped line copied as one line
-    (no newline before a continuation; `vtermemu.cc:568-640`);
-  - key and mouse encodings, through libvterm's keyboard and mouse functions, which honour the
-    program's cursor-key, keypad and mouse modes. tvterm's key table (`vtermemu.cc:36-68`) is the
-    start of ours;
-  - the terminal's answers to queries (device attributes, cursor position). They go back to the
-    session's input, ahead of keys (6.1).
-- **`Backend::terminal(label, key, const TerminalView &)`, a new virtual.**
+  - the scrollback, libghostty-vt's own. It is capped in lines by the opener's `"scrollback"`,
+    and in bytes by a host flag (`--tty-scrollback-bytes`, 64 MiB for all of an app's sessions),
+    from which the host sets each terminal's byte cap. Both go through its `SCROLLBACK_MAX_LINES`
+    and `SCROLLBACK_MAX_BYTES` options (`include/ghostty/vt/terminal.h:2313-2373`), whose caps
+    are estimates by pages of about 400 KB (`:2316-2319`). The oldest lines go first;
+  - one viewport per session, so widgets that show the same session scroll together;
+  - the selection, libghostty-vt's, with its gestures for a click, a drag, a word and a line
+    (`include/ghostty/vt/selection.h:547-1048`). Its text comes as plain text, through the
+    library's formatter (`include/ghostty/vt/formatter.h`);
+  - key, mouse, focus and paste encodings, through its encoders. They follow the program's modes:
+    cursor keys, the keypad, the mouse's modes and formats, bracketed paste, and kitty's keyboard
+    protocol when the program asks for it;
+  - the terminal's answers to queries, through its write-back callback
+    (`GHOSTTY_TERMINAL_OPT_WRITE_PTY`) and the query callbacks TS-S5 allows. They go back to the
+    session's input, ahead of keys (6.1). A query with no callback goes unanswered.
+- **`Backend::terminal(label, key, const TerminalFrame &)`, a new virtual.** (`TerminalFrame`,
+  not `TerminalView`, which is tvterm's.)
   - Its default draws the text form: the screen's rows as lines, with the cursor marked. So every
     backend has one, as the heatmap and canvas defaults do (`backend.h:1225-1238`).
   - It returns the widget's events: keys, text, paste, mouse, focus, its new size in cells, and
@@ -668,38 +992,48 @@ the same pty, as a terminal's always is. TS-1 builds it in `cvc/core/process.{h,
   | Backend | How |
   |---|---|
   | ImGui: arigl, and arigl-web in a browser | the draw list's rectangles and glyphs on a monospace font, one cell each (two for a wide character); cell metrics from that font, whatever the UI's font is; the cursor, the selection, a scrollbar |
-  | FTXUI: `ari`, and `ari --backend tvision` (FTXUI lays out each window's body, `tvision_backend.h:9-13`), and `ari` in a browser inside xterm.js | each cell one FTXUI pixel: its character, colours and attributes. The outer terminal's palette bounds the colours: FTXUI lowers 24-bit colour where the outer terminal lacks it (unverified, TS-4) |
+  | FTXUI: `ari`, the other windows of `ari --backend tvision` (FTXUI lays out each window's body, `tvision_backend.h:9-13`), and `ari` in a browser inside xterm.js | each cell one FTXUI pixel: its character, colours and attributes. The outer terminal's palette bounds the colours: FTXUI lowers 24-bit colour where the outer terminal lacks it (unverified, TS-4) |
+  | tvision: a window of `ari --backend tvision` whose body is one terminal | tvterm's view in libcvc's window, over `ScreenEmulator` (4.2.3, TS-10) |
   | any other | the text form |
 
-  - **What each backend's drawing leans on.** The drawing is ours in every backend, since no
-    terminal view found fits one under the policy:
-    - ImGui: HexeTerminal's ImGui view (MIT) is a reference for cells on a draw list. The one
-      maintained ImGui terminal found, ImGui-Terminal, is non-commercial (4.2.2).
-    - FTXUI: no FTXUI terminal widget was found. A libvterm cell becomes an FTXUI pixel as
-      tvterm's adapter makes it a tvision cell (`vtermemu.cc:160-185`: default, indexed and RGB
-      colours).
-    - tvision: tvterm's own view is a tvision view, but the tvision backend's window bodies are
-      FTXUI's (`tvision_backend.h:9-13`), so the FTXUI drawing serves it.
+  - **What each backend's drawing leans on:**
+    - ImGui: no ImGui terminal view found is both maintained and within the policy. HexeTerminal's
+      (MIT) is a reference for cells on a draw list, and ImGui-Terminal is non-commercial (4.2.2).
+      libghostty-vt's render state gives the rows, cells and styles to draw
+      (`include/ghostty/vt/render.h`).
+    - FTXUI: no FTXUI terminal widget was found. A render-state cell becomes an FTXUI pixel.
+    - tvision: tvterm's view, for a window whose body is one terminal (4.2.3). A terminal among
+      other widgets is in an FTXUI body, drawn as in ari.
 
 - **Input.**
-  - **Keys.** While the widget has the focus, every key but `escape:` goes to the session. The
-    host encodes it and writes it to the session's input itself. No document program sees it
-    (TS-S2).
+  - **Keys.** While the widget has the focus, every key but `escape:` and the copy and paste keys
+    goes to the session. The host encodes it and writes it to the session's input itself. No
+    document program sees it (TS-S2).
     - `escape:` leaves the widget, and pressing it twice sends it through (TS-Q7).
+    - Copy is Ctrl-Shift-C and paste Ctrl-Shift-V, as in most terminals, and Shift-Insert pastes
+      too. In arigl on macOS they are Cmd-C and Cmd-V. The right-click menu does both.
     - In the terminal backends, Ctrl-C with the focus here is `0x03` to the session, not SIGINT
-      for the document. How FTXUI and tvision receive Ctrl-C (a byte, or a signal) is checked in
-      TS-4.
+      for the document. How FTXUI receives it (a byte, or a signal) is checked in TS-4.
+    - tvision's `App::getEvent` turns Ctrl-C into SIGINT and Ctrl-\ into SIGQUIT before any view
+      sees them (`tvision_backend.cpp:1217-1221`). TS-4 passes them as `0x03` and `0x1c` while a
+      terminal has the focus.
+    - In tvision, some keys stay tvision's while a terminal has the focus, as `escape:` stays the
+      widget's. Its status line sees every key before any view (tvision's `tprogram.cpp:153-161`),
+      and libcvc's binds F10, F6, Alt-X and Ctrl-F5 (`tvision_backend.cpp:491-497`). The menu
+      bar takes the Alt shortcuts and its items' hot keys (tvision's `tmenubar.cpp:32`,
+      `tmnuview.cpp:527-539`). The widget's help lists them.
   - **Paste.** The clipboard's text is bracketed (`ESC [200~`...`ESC [201~`) when the program
     turned bracketed paste on (DECSET 2004). Otherwise it is sent as typed.
   - **Mouse.** Reports go to the session when the program asked for them (DECSET 1000, 1002, 1006).
     Otherwise the mouse selects. Shift with the mouse always selects, as in xterm.
   - **Text input** (an IME, dead keys) arrives as UTF-8 text.
-- **Selection and copy.** Copying is the user's act (a key, the right-click menu) through the
+- **Selection and copy.** Copying is the user's act (the copy key, the right-click menu) through the
   backend's clipboard (`set_clipboard`). A session can never write the clipboard (TS-S5).
-- **What it doesn't draw, yet:** Sixel, kitty and iTerm2 pictures. libvterm passes them by, as an
-  unrecognised DCS or APC. Whether to draw them, where `Backend::set_image` can, is for later.
-  libghostty-vt parses kitty's pictures itself (`include/ghostty/vt/kitty_graphics.h`), so the
-  swap of TS-Q1 (b) would bring them closer.
+- **What it doesn't draw, yet:** Sixel, kitty and iTerm2 pictures.
+  - libghostty-vt parses kitty's pictures (`include/ghostty/vt/kitty_graphics.h`), but TS-3
+    builds it without them, which keeps wuffs and a process-wide counter out (4.2.3).
+  - It has no Sixel: `include/ghostty/vt/device.h:40` only names the feature.
+  - Whether to draw pictures, where `Backend::set_image` can, is for later.
 - **The bell** flashes the widget. It makes no sound by default.
 
 ### 5.5 Driving a session from clew
@@ -842,8 +1176,10 @@ ari run --serial-allow 'COM3' doc.ari            # the name is the device
   | Mark and space parity | `CMSPAR` | refused | unverified | unverified | yes |
 
   An option a system can't do raises `ValueError` and names the system.
-- **The I/O** is Asio's `serial_port` on the connection engine's thread (4.4). An unplugged device
-  ends the session with `exit {reason "gone"}`.
+- **The I/O** is Asio's `serial_port` on the connection engine's thread (4.4). That thread only
+  moves bytes: it hands each chunk to the session's thread, which parses it into the screen. So a
+  flood from one device never holds up the engine's other I/O. An unplugged device ends the
+  session with `exit {reason "gone"}`.
 
 ### 5.8 Who gets sessions
 
@@ -900,15 +1236,16 @@ ari run --serial-allow 'COM3' doc.ari            # the name is the device
 | | pty | ssh under a pty | `ssh-open` | `serial-open` | The widget |
 |---|---|---|---|---|---|
 | Browser (ari-web, arigl-web) | refused: `can_run()` is false | refused | refused: no sockets (`(has? "net-connect")` is false, ARIADNE.md §10.10) | refused | yes, on a session another participant shares through a room (TS-9) |
-| WASI (node) | refused | refused | refused | refused | the text form |
+| WASI (node) | refused | refused | refused | refused | refused: it would need libghostty-vt built for WASI and a room to reach, and neither is planned |
 
 - **"Refused" means the verbs are unbound,** and `(has? ...)` is false for each.
   - A `requires:` entry that needs one refuses the document, naming why: "this build cannot run
     programs", "this build has no sockets", "this build has no serial ports".
   - The host flags are refused at startup, as `--credential-env` is in a browser
     (`docs/ARIADNE.md:12271-12273`).
-- **The emulator still builds for wasm:** libvterm is plain C. The widget shows a shared session
-  there.
+- **The emulator in a browser** is libghostty-vt built for Emscripten, if TS-9 finds that the
+  build works (4.2.3). Otherwise the widget there draws a shared session from cells the host
+  sends, and parses nothing. Either fork is TS-9's.
 - **Web Serial** (`navigator.serial`, in Chromium only, with the browser's own device chooser)
   could back `serial-open` in a page later. The chooser would be the user's grant. TS-Q11 asks.
 
@@ -926,7 +1263,7 @@ session thread: reads only against credit (#2207's grant)
 ```
 
 - **Credit is granted when the screen has parsed the last chunk, and every `wait` copy has room.**
-  This is 5.5.1's tee rule, with the screen as a consumer that is always ready.
+  This is ARIADNE_STDIO.md 5.5.1's tee rule, with the screen as a consumer that is always ready.
   - **A widget alone.** The session runs as fast as the emulator parses, and nothing queues.
     - A flood (`cat big.log`) costs parse time, bounded per chunk.
     - The UI draws the latest screen once a frame, never byte by byte.
@@ -978,9 +1315,17 @@ session thread: reads only against credit (#2207's grant)
 | Windows before 1809 | refused | — | — | — | yes | refused | yes | — |
 | macOS | `openpty` | yes | unverified | yes | `IOSSIOSPEED`; no mark or space | yes | yes | master, or the `macos` label |
 | FreeBSD, OpenBSD, NetBSD | `openpty` (`-lutil`) | yes | unverified | yes | numeric speeds; `cua` devices | yes | yes | a release build, no tests |
-| Haiku | `posix_openpt` if `ptsname_r` is there, else refused | unverified | unverified | unverified | unverified | yes | unverified | nothing |
+| Haiku | `posix_openpt` if `ptsname_r` is there, else refused | unverified | unverified | unverified | unverified | as pty | unverified | nothing |
 | Browser, WASI | refused | — | — | — | refused | refused | refused | every PR (the refusals) |
 
+- **The emulator** is wherever libghostty-vt builds (4.2.3).
+  - It comes first on Linux, macOS, FreeBSD and Windows, and is then tried on NetBSD and OpenBSD.
+  - On Haiku no Zig runs: ziglang.org ships no Haiku binary, and cvcpkg builds Haiku's packages
+    on Haiku (libcvc's `cvcpkg/recipes/libcvc/recipe.yaml:185-187`). So Haiku has no emulator,
+    nor do NetBSD and OpenBSD if their try fails.
+  - Without one, `(has? "tty-screen")` and `(has? "tty-expect")` are false, the widget is
+    refused, and a session is its byte stream alone.
+  - In a browser, it needs the Emscripten build (5.9).
 - **Tests.**
   - **pty:** `proc_echo` gains a tty mode. It reports `isatty`, its size, how many SIGWINCH it
     got, and a SIGINT. `ariadne_proc_test` runs it on Linux, macOS and Windows.
@@ -1009,15 +1354,17 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
   - Their answers reach libssh2 alone: never a document, the state tree or a log.
 - **TS-S5. A terminal's side channels are closed:**
   - OSC 52 writes to the clipboard are ignored, and queries of it are never answered;
-  - a title (OSC 0 and 2) becomes escaped text in the widget and in `tty-screen`, never the
-    window's title;
+  - a title (OSC 0 and 2) becomes escaped text in the widget and in `tty-screen`, never a
+    window's title in any backend, nor the outer terminal's;
   - an OSC 8 link is shown, and opened only by the user, through `open-url`'s allowlist;
   - DCS and APC passthroughs (tmux's) are ignored, and ENQ's answerback is empty;
   - a query whose answer would carry the host's data (a font, a window's place on the screen) is
     answered with fixed values or not at all.
 - **TS-S6. The emulator faces untrusted bytes** from a remote host or a device.
-  - It is fuzzed (`fuzz_tty_screen`, with libvterm built in the fuzz job), resizes included, since
-    tvterm found libvterm's reflow crashing on a shrink (4.2.3).
+  - It is fuzzed (`fuzz_tty_screen`, with a `ReleaseSafe` libghostty-vt linked into the fuzz
+    job), resizes included, since libghostty-vt reflows on a resize.
+  - A panic inside it traps, so it ends the host. In a `ReleaseFast` build, what `ReleaseSafe`
+    would trap on is undefined behaviour instead (4.2.3; TS-Q18).
   - Sizes are capped: 1000 columns, 500 rows, the scrollback in lines and in bytes, and an OSC or
     DCS string at 4 KiB.
   - Nothing on the input path recurses.
@@ -1029,7 +1376,8 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
   - Programs: lines marked for a pty.
   - ssh: hosts, by lines with optional key pins.
   - Serial: devices, by lines.
-  - A `*` tty line and `--proc-allow-any` reach the outermost document only, with 5.10's warnings.
+  - A `*` tty line and `--proc-allow-any` reach the outermost document only, with
+    ARIADNE_STDIO.md 5.10's warnings.
 - **TS-S9. A clean environment (S13),** plus `TERM` from the host. `SSH_AUTH_SOCK` passes only
   through `--proc-env`.
 - **TS-S10. A session never outlives what started it (S14).** It is closed:
@@ -1054,11 +1402,11 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
 
 | # | Question | Options | Recommendation |
 |---|---|---|---|
-| **TS-Q1** | The emulator | (a) libvterm, from a cvcpkg recipe, with tvterm's adapter, behind `TerminalScreen`; (b) libghostty-vt, after a Zig toolchain recipe in cvcpkg; (c) libtsm, with its LGPL hash table replaced | **(a)** now: MIT, C99, no new toolchain, embedded for years by Vim, Neovim and tvterm. (b) later, behind the same interface, for search, kitty pictures and snapshots. Our own parser is not offered: existing code covers it (4.2) |
+| **TS-Q1** | The emulator | (a) libvterm, from a cvcpkg recipe, with tvterm's adapter, behind `TerminalScreen`; (b) libghostty-vt, after a Zig toolchain recipe in cvcpkg; (c) libtsm, with its LGPL hash table replaced | **Answered by Joe: libghostty-vt, with a Zig toolchain** (4.2.3). The first recommendation was (a) now and (b) later. Taking libghostty-vt and tvterm leaves 4.2.1's wasm-mt rule unmet for now: libghostty-vt has no Emscripten build yet, and tvterm's writer thread needs a threaded page (4.2.3) |
 | **TS-Q2** | ssh | (a) `ssh` under a pty now, libssh2 embedded when asked; (b) libssh2 now as well; (c) libssh embedded; (d) a pty only, never embedded | **(a)**: the pty mode gives ssh for the cost of a policy line; the embedded client is for sandboxed documents (4.3) |
 | **TS-Q3** | How a program is allowed a pty | (a) separate `allow-tty` lines and a `proc.tty` grant; (b) any `proc.run` line may also run under a pty | **(a)**: a program under a pty prompts and takes the screen (5.8) |
 | **TS-Q4** | Sandboxed documents | (a) view-only by default, with `drive` granted per line; (b) drive always, as `proc-run`'s lines; (c) no sessions for sandboxed documents | **(a)**: driving a shell is the user's keyboard (5.8) |
-| **TS-Q5** | arisrv | (a) refuse the tty, ssh and serial flags at start; (b) the operator may enable them, with 5.10's warnings | **(a)**: a server document's input can come from clients, and an interactive session turns that into keystrokes. IO-P8 chose (b) for `proc-run`, so (b) is the consistent answer if Joe wants it |
+| **TS-Q5** | arisrv | (a) refuse the tty, ssh and serial flags at start; (b) the operator may enable them, with ARIADNE_STDIO.md 5.10's warnings | **(a)**: a server document's input can come from clients, and an interactive session turns that into keystrokes. IO-P8 chose (b) for `proc-run`, so (b) is the consistent answer if Joe wants it |
 | **TS-Q6** | What `tty-expect` matches | (a) literal texts, in printed text; (b) regular expressions, on a linear engine such as RE2 (BSD-3-Clause, a new dependency); (c) nothing: documents read the stream | **(a)** now, (b) when asked (5.5) |
 | **TS-Q7** | The widget's escape key | (a) `ctrl+]` by default, twice to send it, `escape:` to change it; (b) no escape key in GL, where the mouse moves the focus, and `ctrl+]` only in terminals; (c) `escape:` only, with no default | **(a)**: the same everywhere, and telnet's choice |
 | **TS-Q8** | Migration | (a) refuse while a session is live; (b) detach and reattach within one machine, after IO-5 | **(a)**, as IO-P7 (6.2) |
@@ -1069,7 +1417,9 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
 | **TS-Q13** | `known_hosts` for the embedded client | (a) a file of the host's own, plus the user's read only; (b) the user's `~/.ssh/known_hosts`, read and written | **(a)**: libcvc never writes the user's ssh files (4.3) |
 | **TS-Q14** | ConPTY on Windows before 24H2 | (a) the system's conhost; (b) Microsoft's OpenConsole redistributable (MIT) from a cvcpkg recipe | **(a)**, and (b) only if the system's conhost's bugs show up in TS-1 |
 | **TS-Q15** | Where this is tracked | (a) state-exec-lang, where this document was recorded; (b) ariadne-stdio, where IO-9 is; (c) a workstream of its own | **(b)**: TS-1 and TS-2 are IO-9b's next steps |
-| **TS-Q16** | How tvterm's adapter arrives | (a) ported into `TerminalScreen`, with its MIT notice in `THIRD_PARTY_NOTICES.md`; (b) asked upstream for a core free of tvision's types, then packaged in cvcpkg; (c) a reference only, with our adapter written fresh | **(a)**: the policy's never-vendor rule is about libraries, and derived code with its notice has precedent (XmlRpc++, kazlib). (b) needs magiblot's agreement and time; (c) rewrites what exists (4.2.3) |
+| **TS-Q16** | How tvterm's adapter arrives | (a) ported into `TerminalScreen`, with its MIT notice in `THIRD_PARTY_NOTICES.md`; (b) asked upstream for a core free of tvision's types, then packaged in cvcpkg; (c) a reference only, with our adapter written fresh | **Answered by Joe: port tvterm's adapter with its notice, and take tvterm itself as a dependency.** With libghostty-vt as the emulator (TS-Q1), the two answers are read together in 4.2.3. tvterm is linked in the tvision backend, and its adapter is ported onto libghostty-vt as `ScreenEmulator`, with tvterm's notice. An emulator of the same form over a terminal of its own is offered upstream. If that reading is wrong, 4.2.3's third part is what changes |
+| **TS-Q17** | Zig in cvcpkg | (a) `zig` to 0.17.1, with `ghostty` to 1.4.0 in the same change; (b) `zig` to 0.17.1, keeping a `zig015` for `ghostty` 1.3.1, as `llvm20` stays beside `llvm`; (c) a `zig017` beside `zig` 0.15.2 | **(a)**, as the zig recipe's own note asks: one Zig. (b) if ghostty 1.4.0's build needs work first (4.2.3) |
+| **TS-Q18** | libghostty-vt's build | (a) `ReleaseFast` without SIMD (`-Dsimd=false`): simdutf's and Highway's caches go, but aarch64 builds keep a `dc zva` cache, and it is much slower; (b) `ReleaseFast` with SIMD, as upstream asks packagers, with its CPU-feature caches named as an exception to the policy; (c) as (b), but `ReleaseSafe`, so a bug on untrusted bytes traps instead of being undefined | **(c)**, and (b) if TS-4's flood measurement shows `ReleaseSafe` costs too much. (a) doesn't reach zero process-wide state, and each cache is written once, from the CPU, the same in every app (4.2.3). The first recommendation was (a), before aarch64's cache was found |
 
 ## 9. Phases
 
@@ -1080,43 +1430,73 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
 | **TS-0** | This document | — | 1 |
 | **TS-1** | The pty mode in `cvc::process::Stream`. POSIX: the `openpty` configure check and the `posix_openpt` fallback, `setsid` and `TIOCSCTTY`, `TIOCSWINSZ`, the master as both ways, `EIO` as the end, SIGHUP by closing. Windows: ConPTY found at run time, the attribute, resize, the close on another thread, the job. Resize and signals (as typed, and `direct`). `proc_echo`'s tty mode; `ariadne_proc_test`'s cases on three systems | #2207 merged | 6-9 |
 | **TS-2** | The DSL: `proc-spawn`'s `tty`, `tty-resize`, `tty-signal`, `tty-close`. `allow-tty` lines, `--proc-allow-tty`, the `proc.tty` grant. `is_proc_verb`'s list. `TERM`. The migration refusal. Stubs in `cvc://testing/stubs.ari`; an `ari_tty_spawn` document test | IO-9b's parts 2-4; TS-1 | 4-6 |
-| **TS-3** | The emulator, from existing code (4.2.3). A libvterm recipe in cvcpkg for every platform and wasm-mt: upstream's head, magiblot's two keyboard fixes, the `const` patch, cvcpkg's `perl` for its tables. `TerminalScreen`, with tvterm's adapter ported and its notice in `THIRD_PARTY_NOTICES.md`: cells, damage, the scrollback, the selection and its text, key and mouse encoding, answers, the caps and TS-S5's filters. Reflow off until resizes pass the fuzzer. `fuzz_tty_screen`. Capture tests: byte files in, screens out | — (beside TS-1) | 5-8 |
-| **TS-4** | The `terminal:` widget: the schema, ARIADNE_SPEC.md and lint; `Backend::terminal` and its text form; ImGui and FTXUI drawing; focus, the escape key, keys, paste, mouse, the selection's gestures and copy; `tty-screen` and `tty-expect`. GL goldens, and tmux runs on FTXUI and tvision | TS-2, TS-3 | 7-11 |
+| **TS-3** | The emulator (4.2.3). In cvcpkg: Zig 0.17.1 (TS-Q17); a `libghostty-vt` recipe from its signed release and dependency tarballs, offline, a shared library on Linux, macOS, FreeBSD and Windows (GNU's ABI), built as TS-Q18 decides and without kitty graphics, its licences in `share/licenses/`; NetBSD and OpenBSD tried. In libcvc: `TerminalScreen` over it, with a userdata per session: cells, damage by update number for any number of viewers, the scrollback and its caps, the viewport, the selection and its text, the key, mouse, focus and paste encoders, the answers, TS-S5's filters; its notice in `THIRD_PARTY_NOTICES.md`; `fuzz_tty_screen` on a `ReleaseSafe` build, resizes included; `xterm-256color`'s entry checked with `infocmp` against what it parses; capture tests: byte files in, screens out | — (beside TS-1) | 7-12 |
+| **TS-4** | The `terminal:` widget: the schema, ARIADNE_SPEC.md and lint; `Backend::terminal` and its text form; ImGui and FTXUI drawing; the size that follows the focused widget; focus, the escape key, keys, the copy and paste keys, paste, mouse, the selection's gestures and copy; Ctrl-C and Ctrl-\ through to a focused terminal in tvision (`tvision_backend.cpp:1217-1221`), and how FTXUI receives Ctrl-C; `tty-screen` and `tty-expect`. The flood measurement: 64 KiB chunks against a frame's budget, and `ReleaseSafe`'s cost (TS-Q18). GL goldens, and tmux runs on FTXUI and tvision | TS-2, TS-3 | 7-11 |
 | **TS-5** | ssh under a pty: the docs, the `BatchMode` lines, `SSH_AUTH_SOCK`, a test against cvcpkg's `sshd` on loopback | TS-2 | 2-3 |
 | **TS-6** | Serial: `serial-open`, `serial-set`, `serial-status`; the host's lines; the `serial.open` grant; Asio and each platform's extras; the exclusive open. Tests on a pty pair (POSIX); by hand on Windows | TS-2, for the session's shape | 6-9 |
 | **TS-7** | ssh, embedded: a libssh2 recipe; `ssh-open`; `--ssh-allow` with pins, `--ssh-known-hosts`, `--ssh-identity`; the agent; the host's prompts; the policy-checked connect; `window-change`, `signal`, the exit status; the limits. Tests against `sshd` | TS-2; TS-Q2 | 10-14 |
 | **TS-8** | Sandboxed documents: the sheet's `tty:`, `ssh:` and `serial:` rows; the kept grants; view-only and `drive`; the call gate; the badge | IO-9c, IO-5, TS-4 | 5-7 |
-| **TS-9** | Sharing a session through a room (IO-7), the widget in a browser on a shared session, and remote input that the session's owner grants | IO-7, TS-4 | 5-8 |
+| **TS-9** | Sharing a session through a room (IO-7), the widget in a browser on a shared session, and remote input that the session's owner grants. In the page, one of two forks: libghostty-vt's Emscripten archive (a recipe patch, single-threaded, and with atomics for arigl-web's wasm-mt; unproven, not sized), or the widget drawing cells the host sends (2-3 of these days) | IO-7, TS-4 | 7-11 |
+| **TS-10** | tvterm in the tvision backend (4.2.3). In cvcpkg: a `tvterm` recipe at `210eb235` against cvcpkg's `tvision`, static and position-independent, with five upstream-ready patches (a controller over the embedder's connection, no pty layer, no libvterm, tvision through pkg-config, a paste event), offered to magiblot. In libcvc: `ScreenEmulator`, tvterm's adapter ported onto `TerminalScreen` with tvterm's notice; a window whose body is one terminal shows tvterm's view in libcvc's `ContentWindow`; `App::idle`'s broadcast; command ids below 1000; tvterm's notice in `THIRD_PARTY_NOTICES.md`. tmux runs of a tvterm view | TS-4; tvision's notice entry (below) | 7-10 |
 
-- **Total for TS-1 to TS-9:** 50-75 engineer-days. libghostty-vt in place of libvterm (TS-Q1
-  (b)) adds a Zig toolchain recipe to cvcpkg, which is not sized here.
-- **The shortest useful path** is TS-1 to TS-5, 24-37: a local shell and ssh in a widget, driven
-  from clew, for local documents. TS-3 can run beside TS-1 and TS-2.
+- **Total for TS-1 to TS-10:** 61-92 engineer-days. The Emscripten archive of libghostty-vt is
+  not sized (TS-9).
+- **The shortest useful path** is TS-1 to TS-5, 26-41: a local shell and ssh in a widget, driven
+  from clew, for local documents. TS-3 can run beside TS-1 and TS-2. TS-10 can run beside TS-5 to
+  TS-9.
+- **Apart from these phases:** the entries `THIRD_PARTY_NOTICES.md` lacks today, for tvision,
+  FTXUI and Dear ImGui (4.2.1). They are a change of their own, and tvision's comes before TS-10
+  adds tvterm's.
 - **Work in flight this must not collide with:**
   - IO-9b's PRs: #2207, then the channel ends, the host handles, the verbs and `tee:`. They edit
     `cvc/core/process.*`, the schedulers and `proc_host.*`. TS-1 and TS-2 come after the PRs they
     extend.
   - IO-9c (`sandbox.cpp`, `sandbox_programs.cpp`) and IO-5 (the SH17 pipe) come before TS-8.
   - `ftxui_backend.cpp` and `ImGuiBackend.cpp` are edited often (themes, tooltip fonts). TS-4
-    checks the open PRs when it starts.
+    checks the open PRs when it starts, and TS-10 does the same for `tvision_backend.cpp`.
+  - In cvcpkg, TS-3's Zig reaches `ghostty` if TS-Q17's (a) is taken. Both recipes are the
+    cvcpkg group's, who see the change first.
   - ariadne-coverage: each new verb needs its coverage entry, stubs and a document test.
 
 ## 10. Unverified
 
-- **libvterm:** its header and sources at upstream's head were read (the names in 4.2 are from
-  it), but it has not been built in cvcpkg, with MSVC, or for wasm-mt. That nothing writes its
-  tables through a pointer rests on a search of their uses; the singleton scan confirms it in
-  TS-3. That magiblot's two keyboard fixes apply to upstream's head unchanged is unread.
-- **tvterm's adapter:** read, not built. What ports cleanly from tvision's types is a reading, and
-  so is its line count as a measure of the port. Every `vterm_*` name it uses is in upstream's
-  header (`vterm_screen_callbacks_has_pushline4` at `vterm.h:557` among them); that it needs
-  nothing else from magiblot's fork is not yet shown by a build.
-- **libghostty-vt:** whether it links into Emscripten's wasm-mt, whether it keeps process-wide
-  state, and its Zig version. Its feature list is from its headers' names and examples.
+- **libghostty-vt:** read at `vt-1.1.0` in GitHub's archive of the tag, not built. Unproven:
+  - an archive for Emscripten, single-threaded or with atomics. Upstream's CI builds
+    wasm32-freestanding, and wasm32-wasi is a best-effort Tier 3 (`PACKAGING-LIBGHOSTTY.md:443`).
+    Zig 0.15.2 made wasm single-threaded by default; 0.17's default was not read;
+  - its GNU-ABI DLL beside libcvc's MSVC CRT. Upstream's CI runs a Visual Studio program against
+    it, but not libcvc;
+  - how much slower it is without SIMD on a flood, and what `ReleaseSafe` costs (TS-Q18);
+  - the release and dependency tarballs' hashes, and that `release.files.ghostty.org` serves
+    them. Neither was fetched;
+  - its builds on NetBSD and OpenBSD, which its tiers don't list;
+  - whether Zig's compiler_rt, which has files ported from LLVM's, carries LLVM's licence terms
+    into the library.
+
+  That it keeps no other process-wide state is a reading of the statics named in 4.2.3, and a
+  checker's search of the top-level `var`s in its Zig sources, not a scan. Zig's standard
+  library's were not searched.
+- **libFuzzer on a prebuilt Zig library** likely gets no coverage inside it. That is an inference
+  from how libFuzzer is instrumented; TS-3 sees what the fuzzer reaches. Upstream's AFL++ harness
+  does get coverage, through LLVM bitcode (4.2.3).
+- **`tty-expect`'s printed text.** Which libghostty-vt interface gives the text a screen prints as
+  it prints it is not settled; the formatter gives a screen's text. TS-4 picks one.
+- **tvterm:** read at `210eb235`, not built.
+  - Its CI builds neither Windows nor macOS, though its README says it supports Windows.
+  - Nothing it uses changed incompatibly in the 19 tvision commits past its pin. Headers it uses
+    changed compatibly (`ttext.h`, `scrncell.h`, `tstrview.h`), Unix tvision now sends
+    horizontal wheel events, and `formatStr` no longer returns null. That is a reading.
+  - Whether magiblot takes the five patches, and a libghostty-vt emulator of its own.
+  - That patch 1 lets the controller run with no reader thread, its writer thread kept, is a
+    reading of `termctrl.cc`.
+  - Its statics are a reading of its sources, not a scan.
+- **Zig:** 0.17.1's binaries' hashes are from `index.json`, not rehashed, and their minisign
+  signatures are to be checked when they are pinned. Zig 0.17's LLVM was not read.
 - **libtsm's Windows build**, and whether its hash table can be replaced without a fork.
-- **`xterm-256color`** as the `TERM` that best matches libvterm's repertoire. tvterm sets it, with
-  `COLORTERM=truecolor` (`vtermemu.cc:249-250`). TS-3 checks it with `infocmp` against what
-  libvterm parses.
+- **`xterm-256color`** as the `TERM` that best matches libghostty-vt's repertoire, which has no
+  Sixel (5.4). tvterm sets it,
+  with `COLORTERM=truecolor` (`vtermemu.cc:249-250`). TS-3 checks it with `infocmp` against what
+  libghostty-vt parses.
 - **libssh2:** that current releases still parse no `~/.ssh/config` (from a 2016 report), and
   which release first found the Windows agent's pipe. The pipe's name is in its `agent.c`.
 - **libssh:** its agent on Windows.
@@ -1131,8 +1511,7 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
 - **Haiku:** `ptsname_r`, `TIOCSCTTY`, a hangup when the master closes, and serial device names
   and rates.
 - **The BSDs:** mark and space parity, and the device names given in 5.7.
-- **FTXUI's handling of 24-bit colour** on a terminal without it, and how FTXUI and tvision
-  receive Ctrl-C.
+- **FTXUI's handling of 24-bit colour** on a terminal without it, and how FTXUI receives Ctrl-C.
 - **CI:** whether cvcpkg's `sshd` can run in the Linux job. That no Windows runner has a COM pair.
 - **Session sizes:** whether 64 KiB parse chunks keep a frame under its budget on a flood. TS-4
   measures it.
@@ -1160,18 +1539,54 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
   - `src/cvc/CMakeLists.txt`'s OpenSSL and tvision lines.
 - **#2207's `process.h`** was read from its head with `gh api`. Its description and its edit to
   ARIADNE_STDIO.md were read with `gh pr view` and `gh pr diff`.
-- **cvcpkg:** the `recipes/` folder of its checkout (openssh, openssh-win, openssl, perl, ftxui,
-  tvision, imgui, rust), and the absence of libssh, libssh2, libvterm, libtsm and Zig.
+- **cvcpkg:** at first, the `recipes/` folder of a local checkout 478 commits behind master
+  (openssh, openssh-win, openssl, perl, ftxui, tvision, imgui, rust). That checkout lacked the
+  `zig` and `ghostty` recipes. The revision read master, cy-pca/cvcpkg@592e7cdc, from the same
+  clone's `origin/master`:
+  - the recipe list;
+  - `zig`, `ghostty`, `tvision`, `rust`, `go`, `llvm` and `llvm20`;
+  - the recipe schema and the authoring docs;
+  - the toolchain notes in `docs/roadmap/`.
+- **The revision's sources** (4.2.3, read on 2026-12-31 and 2027-01-01, with `gh api` and from
+  source archives unpacked, not built, in the session's scratch folder):
+  - tvterm at `210eb235`:
+    - `CMakeLists.txt`, `deps/CMakeLists.txt` and `.gitmodules`;
+    - every header in `include/tvterm/`;
+    - `termctrl.cc`, `termview.cc`, `termwnd.cc`, `pty.cc`, `debug.cc` and `vtermemu.cc`;
+    - `source/tvterm/app.cc` and `cmds.h`, `COPYRIGHT`, its README and its workflows;
+    - its issues #8, #12 and #13;
+    - GitHub's compare of tvision `6402631...b4831e2`, and tvision's `README.md`, `tkeys.h`,
+      `views.h`, `tprogram.cpp`, `tmenubar.cpp` and `tmnuview.cpp` at `b4831e2`.
+  - libghostty-vt at `vt-1.1.0` (`58deb5fb`):
+    - `build.zig` and `build.zig.zon`;
+    - `src/build/`, `src/lib_vt.zig` and `src/terminal/sys.zig`;
+    - `PACKAGING-LIBGHOSTTY.md` and `dist/`;
+    - the headers in `include/ghostty/vt/`;
+    - `deps/libghostty-vt-third-party.json`, `pkg/highway` and `pkg/simdutf`;
+    - `test.yml`, `release-lib-vt.yml` and `test/fuzz-libghostty/`.
+  - Ghostty's `build.zig.zon` at `v1.4.0`; cy-pca/cvcpkg#475 and #478; Zig 0.15.2's
+    `cmake/Findllvm.cmake` and `src/target.zig`.
+  - [Zig's download index](https://ziglang.org/download/index.json) and its signing key.
+  - In libcvc: `tvision_backend.cpp`, the hosted API in `ftxui_backend.h`,
+    `tools/singleton_scan/scan.py`, `THIRD_PARTY_NOTICES.md`'s Clipper2, MuJoCo, XmlRpc++ and
+    kazlib entries, the `libcvc` recipe's tvision and Haiku rows, `ci.yml`'s tvision checks,
+    `src/ari/CMakeLists.txt`'s wasm and `ari_tvision` lines, and the FTXUI, tvision and ImGui
+    link lines of `src/cvc/CMakeLists.txt` and `src/cvcGL/CMakeLists.txt`.
+  - Four readers gathered these, and a fifth re-read the claims the design turns on, at their
+    lines. Four checkers then read the written revision against the same sources (libghostty-vt,
+    tvterm and tvision, cvcpkg and libcvc, and the document's own consistency), and their
+    corrections are in it.
 - **Emulator sources, read with `gh api` on 2026-12-31** (4.2):
   - [libvterm](https://github.com/neovim/libvterm/tree/mirror), upstream's exact mirror (the
     `mirror` branch, head `dfc4c5e5`): `include/vterm.h`, the history since 0.3.3, and a search of
     `src/*.c` for file-level statics and their uses;
   - [tvterm](https://github.com/magiblot/tvterm): its README, `COPYRIGHT`, the headers in
     `include/tvterm/`, and `source/tvterm-core/vtermemu.cc` and `pty.cc`; and its
-    [libvterm fork](https://github.com/magiblot/libvterm)'s commits;
-  - [libghostty-vt](https://github.com/ghostty-org/ghostty/blob/main/include/ghostty/vt.h): `vt.h`,
-    the names in `include/ghostty/vt/`, the top `CMakeLists.txt`, the CI's job list in
-    `.github/workflows/test.yml`, and the `vt-*` tags' dates;
+    [libvterm fork](https://github.com/magiblot/libvterm)'s commits (the revision read more,
+    above);
+  - [libghostty-vt](https://github.com/ghostty-org/ghostty/blob/main/include/ghostty/vt.h), on `main`:
+    `vt.h`, the names in `include/ghostty/vt/`, the top `CMakeLists.txt`, the CI's job list in
+    `.github/workflows/test.yml`, and the `vt-*` tags' dates (and, in the revision, above);
   - [libtsm, Aetf's fork](https://github.com/Aetf/libtsm): `COPYING` and `LICENSE_htable`;
   - [libtmt](https://github.com/deadpixi/libtmt): its README;
   - [HexeTerminal](https://github.com/FredrikAleksander/HexeTerminal) and
