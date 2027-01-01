@@ -319,8 +319,24 @@ books against the truth's. `cvc ph lab microgrid [--seed N] [--json]`; `ph_lab_t
 Not yet: an Ariadne scene drawing the predicted future over the actual one, and candidates
 beyond the added DGU (input steps, removed lines).
 
-Still to come: the Go2's decision points, candidate rollouts and action cards; the composition
-demos; the gym's scenario registry; the Jolt world around the robot.
+**Built so far: the Go2 lab's command selection** (`docs/PH_COMPOSE.md`, "The Go2 lab: command
+selection"; `cvc/ph/go2_lab.h`). The paper's Table 12 at one decision point, MuJoCo the truth:
+the Go2 trotting under the stand-in is pushed at step 75; at step 76 the measured state (MuJoCo's
+plus seeded sensor noise) goes to the floating Go2, and each of the nine recovery commands is
+forecast over the 24-step hold with a clone of the controller re-run on the predicted
+observations, carded, bounded over noise draws and ranked (`rank_candidates`, the score the
+largest predicted tilt). Every branch is executed in MuJoCo (the forced branches and the
+oracle), each certificate is checked against MuJoCo's card, and the report gives Table 12's
+rows for the scenario. On the default push (+2 m/s sideways) the nominal trot falls and the lab
+picks a command that recovers, with every certificate holding; five presets, one past the
+library's limit. The forecast errs 27 to 55 mrad on stepping legs and rolls the robot 0.08 to
+0.27 rad less than MuJoCo after the push; the sampled bounds do not cover that, and at half the
+default noise a feasibility verdict goes wrong. `cvc ph lab go2 <scene.xml>`; `ph_go2_lab_test`.
+Not yet: a trained Go2 policy in the loop, low-friction terrain, a bound on the model's own
+error, the Ariadne app over `go2_lab_json` (in progress separately).
+
+Still to come: the composition demos; the gym's scenario registry; the Jolt world around the
+robot.
 
 **What it depends on**
 
