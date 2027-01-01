@@ -173,7 +173,7 @@ SecondaryStructures.
 | SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 (Joe, 2026-11-28: LGPL-2.1 like the rest, §9 item 3) | As TightCocone | Tools › SuperSecondary Structures | Yes (V3, transfix/libcvc#1759): `cvc::super_secondary_structures` |
 | HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | Yes (V4, transfix/libcvc#1816): `cvc::hls_surface`, points and atoms; TexMol's T2 `mol.hls` |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
-| MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | No |
+| MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | Yes (V6): `cvc::level_set_segmentation`, one family with a mode, on the CPU |
 | SegCapsid, SegMonomer, SegSubunit | Virus maps: capsid layers from icosahedral symmetry, monomers, subunits by local symmetry | 8.7k + 3.8k + 11.7k | The CVC "LGPL" notice with a commercial-licence clause and no version; some Xcode "All rights reserved" stubs | XmlRpc++ for parameters | Tools › Segment Virus Map | Building blocks: gradient vector diffusion, GenSeg's critical points and fast marching |
 | SecStruct | Helices and sheets from a density map (structure tensor, helix and sheet hunters, cylinder fits) | 6.2k | Mixed: the CVC notice; some files have only an author banner or nothing | CGAL kernel only (LGPL); XmlRpc++ | Secondary Structure Elucidation, tab 0 | No. `cvc::find_secondary_structures` is tab 1, the surface-based method |
 | SweetMesh | A hex-mesh structure (Jacobians, normalisation, `.rawhs` I/O) and LBIE's run with aspect-ratio histograms | 2.7k | LGPL-2.1 on 12 files, none on 9 | Qt Core, Boost | Tools › LBIE Mesh Generation | Part: LBIE meshing and quality statistics; no hex-mesh structure |
@@ -355,6 +355,16 @@ continues from that plan's P11.
   - the legacy run writes `tmp/*Phi.rawiv` next to the input and takes the last volume opened
     (`CVCMainWindow.cpp:2782-2789, 2896-2905`). In arirov the input is the current volume and the
     level set is live data on the state tree, drawn on the slices as it evolves, as P9's labels are.
+
+  *As built (2027-01-01).* `cvc::level_set_segmentation` and its stepper
+  ([`level_set.h`](../../inc/cvc/volume/level_set.h)), `cvc levelset`, `segment.level-set`,
+  `pycvc.level_set_segmentation` and the `level_set` component. A `volume_grid` draws any label
+  volume the app holds (`labels:`), and a `-start` job may publish what it has so far
+  (`target.live`), which is how the boundary shows as it moves. Each legacy library had a CPU path
+  beside its CUDA kernels; the goldens are those paths' (tools/volrover-goldens, LevelSet), and with
+  `volrover_quirks` the port's functions are theirs bit for bit. Without it the means are summed in
+  double, the volume's faces are updated like any other voxel, and the functions are re-initialised
+  once more at the end (level_set.h lists every difference). Not built: the CUDA kernels.
 - **V7 Virus-map segmentation (L).** SegCapsid, SegMonomer and SegSubunit on P5 and P6's parts
   (gradient vector diffusion, critical points, multi-seed fast marching):
   - the XmlRpc++ parameter and result values become parameter tables and `result_job` results;

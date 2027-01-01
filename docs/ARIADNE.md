@@ -4229,6 +4229,7 @@ data:                                    # the app loads the data
   classes:                               # the classes it starts with
     - { name: membrane, color: [1, 0.2, 0.2], radius: 2 }
   points: { data: seeds }                # point classes (item: classes), or { state: <key> }
+  labels: { data: regions }              # a label volume (item: labels), or { state: <key> }
   session: { data: last }                # a session to apply (item: session), or { state: <key> }
   segment:                               # the Segmentation tab's keys (grid.segment.*)
     t_low: 72                            # cvc::seeded_segmentation_params' fields
@@ -4253,7 +4254,7 @@ seeds its key only while the key is empty:
 | key | meaning |
 |---|---|
 | `view`, `tool`, `slice.{x,y,z}` | `cvc::volume_grid_params`: the switch's view, what a click in a slice view does, the planes. A slice key's `min` and `max` properties are 0 and its last plane, so a slider with `range: key` (§4) spans the volume |
-| `display.*`, `source.*` | `cvc::volume_grid_display_params` (`point_scale`, `show_points`, `crosshairs`, `grey`, and `render`: what draws the volume in the 3D view) and `cvc::volume_grid_source_params`: `volume`, `points` and `session`, the state keys the node follows (relative to the document; seeded from `source:`, `points:` and `session:`, and editing one follows the new key), and `var` and `time` |
+| `display.*`, `source.*` | `cvc::volume_grid_display_params` (`point_scale`, `show_points`, `crosshairs`, `grey`, and `render`: what draws the volume in the 3D view) and `cvc::volume_grid_source_params`: `volume`, `points`, `session` and `labels`, the state keys the node follows (relative to the document; seeded from `source:`, `points:`, `session:` and `labels:`, and editing one follows the new key), and `var` and `time` |
 | `volumes` | published: the volumes `source.volume` may name, one per line, as it names them: each output of the document's `data:` entries that holds a volume (`data.<name>.<output>`), then the key `source.volume` names when it is not one of them; empty while it names none (a host that calls `setSource`). The component's Source combo picks from it, writing `source.volume` |
 | `classes`, `classes.<i>.{name,color,radius,variable,timestep,points}`, `classes.current` | the point classes as rows a `list:` binds (`color` is `r,g,b`; `points` is written). Editing, adding or removing a row edits the classes; `current` is the class a click marks |
 | `pick.*`, `pointer.*` | written by slice views (a viewport's `pick:` and `pointer:`, §5.18): each new pick is a step of a gesture under `tool`, the pointer fills the probe |
@@ -4317,7 +4318,17 @@ channel: `grid.segment.labels` (a `std::shared_ptr<const cvc::volume>`, UChar, 2
 named after it), `grid.segment.border` (a `std::shared_ptr<const cvc::point_classes>` with one
 class, `border`) and `grid.segment.surfaces.<n>` (class n's `cvc::geometry`). The app saves them: `(data-save "graphics.root.children.grid.grid.segment.classes"
 "segments.rawv" "volume")` writes the classes as one file's variables (VolumeGridRover's
-`SegTmp.rawv`), as the tab's Save classes does. A new volume clears the result. The data side is
+`SegTmp.rawv`), as the tab's Save classes does. A new volume clears the result.
+
+`labels:` (the key `grid.source.labels`) draws a label volume made elsewhere the same way: a
+segmentation the app runs itself (`segment.level-set`, below), a classifier's output, a loaded
+mask. It is a volume of bytes with the grid's dims; each label above 0 draws in a colour of its own
+from a fixed palette, 0 (the background) and 255 draw nothing, and volumes of other dims are left
+out. The node follows the key, so a program that puts a new volume there at each step shows its
+labels move. They share the tab's layer: `segment.show` and `segment.opacity` apply, and of these
+labels and the tab's own result the one that came last draws. They make no surfaces.
+
+The data side is
 core libcvc ([`volume_grid_segment.h`](../inc/cvc/volume/volume_grid_segment.h),
 [`class_surfaces.h`](../inc/cvc/volume/class_surfaces.h)) with pycvc and `segment.surfaces` in the
 DSL (`volume_grid_segment_test`, `class_surfaces_test`, `cvcgl_volume_grid_segment`,
@@ -4516,6 +4527,16 @@ scene:
   way, or a geometry (only its points are read: VolumeRover2's HLS Surface, Xu and Li's method;
   `edge_length`, `max_dim`, and the `multi_domain` scheme's `box` and `dims`), whose `isovalue`
   each run finds in [0, 1].
+- **Level-set segmentation** ([`level_set_intrinsics.h`](../inc/cvc/volume/level_set_intrinsics.h)):
+  `(segment.level-set v [params])` splits a volume into regions of like values with level sets
+  (`cvc::level_set_segmentation`, VolumeRover2's MSLevelSet, HOLevelSet and MultiPhase
+  segmentations; `mode` `two_phase`, `higher_order` or `multiphase` with `functions`, 2^n phases;
+  [PORT_PARAMETERS.md](PORT_PARAMETERS.md)). It gives a dict of `labels` (each voxel's phase, a
+  volume of bytes), `fields` (the level-set functions, positive inside: each one's boundary is its
+  isosurface at 0), `counts` and `means` (a phase each), `mode`, `iterations` and `changed` (the
+  voxels the last step moved). Its `-start` form also shows the labels while it runs: `target.live`
+  counts the labels published, at most ten a second, and its data channel holds the latest, which
+  `(state-data-get "target.live")` reads.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -8786,7 +8807,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 
 | collection | holds |
 |---|---|
-| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
+| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `material_classes`, `level_set`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
 | `mol/` | `molecule_view`, `surface`, `rcsb`, `dock_results` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
@@ -8857,6 +8878,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
+| `level_set` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) split into regions of like values with level sets ([`level_set.h`](../inc/cvc/volume/level_set.h): VolumeRover2's MSLevelSet, HOLevelSet and MultiPhase segmentations, its `mode`). Run starts `segment.level-set-start` with the parameters at `<job>.params.*` (arg `job`, default `level_set`), shown in PP1's generated panel ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)); Stop, Defaults, its progress and each phase's voxels and mean are in the window. Call `(level-set-step JOB RESULT)` from `on_tick`: it puts the labels in the dataset RESULT (arg `result`, default `regions`; `(data-new "regions")` makes one) as the output `labels` after each step and at the end, and then the level-set functions as `phi`, `phi_1`, ... A `volume_grid` with `labels: { data: RESULT }` draws them over its slices as they move; a volren over `{ data: RESULT, item: phi }` with an isosurface at 0 draws the boundary. Demo: `level_set.ari` (VolRover's CT) |
 | `hls_surface` (`volume/`) | no node: a point set or a molecule the app holds (args `source`, default `points`, and `item`, default `geometry`; `molecule` for a molecule's atoms), and its higher-order level set surface as a volume ([`hls_surface.h`](../inc/cvc/volume/hls_surface.h), the HLevelSet port: VolumeRover2's HLS Surface for points, TexMol's HLS molecular surface for atoms). Run starts `hls.surface-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `hls_surface`), shown in PP1's generated panel ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(hls-surface-step JOB RESULT)` from `on_tick`: once a run is done it puts the level-set function, a new volume, in the dataset RESULT (arg `result`, default the source) as the output `hls`, beside the input, and the isovalue, the source, the counts, the grid's size and the function's range under `<job>.info.*`. A volren with `source: { data: RESULT, item: hls }` and an isosurface draws the surface; `(hls-surface-show JOB NODE)`, also from `on_tick`, moves that volren's first isosurface to each run's level (-1.4 for atoms, found in [0, 1] for points) through its transfer function, once the renderer has seeded it. An application opens the window from its Tools menu as a dialog, as VolumeRover2 did (the component's header shows how arirov includes its tools). Demo: `hls_surface.ari` (a scanned head's points and 1GRL's atoms at once, each in its dialog) |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
@@ -9223,8 +9245,10 @@ value split at spaces (and, for
   through (§5.7), and where that scan would fail the load or warn, the mount is refused instead,
   naming what is missing: a `requires:` entry this host lacks, a function a program calls that it
   does not provide, or `gl.scene` for a document with a `scene:` on a host that draws none. An
-  optional entry this host lacks is not refused: the document said it copes. A mount's scene is
-  drawn as a `load:` module's is (§6.3): realized as it opens, taken down as it closes.
+  optional entry this host lacks is not refused: the document said it copes. Nor is the console of
+  a `python: { optional: true, console: true }` block (§9.6), which no mount runs: an application
+  keeps its Python console for when it is the document itself. A mount's scene is drawn as a
+  `load:` module's is (§6.3): realized as it opens, taken down as it closes.
 - **Limits.** At most 256 open mounts and 32 levels of them, as a document's `load:`s.
 - **Grants** (§5.7, ARIADNE_SHELL.md 4.5). The slot's `grants:` (and `deny:`), written as a
   `load:`'s are (§6.3), is the most any of its applications may get; without one, `extend.tray`
