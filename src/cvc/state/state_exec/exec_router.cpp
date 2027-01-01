@@ -822,6 +822,9 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
     deliver_to(first->pid, first->recv_seq, key, msg);
     return;
   }
+  // Else the host that has waited longest here (IO-9b).
+  if (!channels_.empty() && channels_.give_one(key, msg))
+    return;
   // Else the earliest record whose deadline has not passed, by an untracked deliver; one its
   // closed receiver refuses is stale at once, and the next is tried.
   const auto it = remote_waiters_.find(key);
