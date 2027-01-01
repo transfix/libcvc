@@ -4750,7 +4750,10 @@ requires:
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
 entry warns (`optional requirement NAME is not available on this host`), which `ari test`
-reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+reports as a note and does not fail a document on (§13). It is not posted to the bell (§5.24):
+the document said it copes, and on a host that lacks many such entries (nicotina's `e2ee-*`
+verbs, on a browser page with no key store) the bell would fill each time the document opened.
+`ari check` names them. A `scene:` on a host with no scene
 adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
 entry's warning already says so. An entry is one of:
 
@@ -7105,7 +7108,9 @@ menubar:
   `path` (the state path of what posted it) is what the bell names it by.
 - **What posts on its own:**
   - Every runtime warning (a broken expression, a resident that stopped, `AppRuntime`'s own),
-    at level warn, named by the document that raised it.
+    at level warn, named by the document that raised it. So does each warning a mounted
+    document's load gives, but for an optional `requires:` entry this host lacks (§5.7): that one
+    is a note, kept in `Runtime::mounts()` for `ari test --mounted`, not posted.
   - A job started with `cvc::schedule_published_job` (§1.9 of the library ports roadmap: the
     DSL's `-start` forms, fe_lab's jobs) when it ends: a failure always, as an error; a job that
     ran a second or more, as info; a cancelled one never. Its text is "<what>: <status>", where
