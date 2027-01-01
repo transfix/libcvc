@@ -11,11 +11,12 @@ namespace ariadne {
 
 namespace se = cvc::state_exec;
 
-DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin) {
+DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin, bool drop_when_gone) {
   DocumentStdio io;
   io.in = read_stdin ? &edge : nullptr;
-  io.sink = [&edge](const std::string &own, const std::string &mount) {
+  io.sink = [&edge, drop_when_gone](const std::string &own, const std::string &mount) {
     se::stdio_edge_sink_options o;
+    o.drop_when_gone = drop_when_gone;
     o.own_scope = own;
     o.mounted = !mount.empty();
     // A mount's is labelled with the mount, whatever scope inside it sent it. On the document's

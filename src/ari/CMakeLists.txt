@@ -145,6 +145,18 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:arix>"
                        "-DRUN:STRING=run;--headless" "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
                        -P "${_pyt}/python_stdio.cmake")
+      # What a Python program wrote before it ended, or raised, with the loop never run; and one
+      # whose work is each frame's, which its document's having none doesn't end.
+      add_test(NAME arix_python_ends
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:arix>"
+                       "-DRUN:STRING=run;--headless" "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_ends.cmake")
+      add_test(NAME arix_python_frames
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       on_frame)
+      add_test(NAME arix_python_watch
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       watch)
       add_test(NAME arix_python_interpreter
                COMMAND arix python -c "import _arihost; print(_arihost.host(), _arihost.attached())")
       set_tests_properties(arix_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION "arix False")
@@ -153,7 +165,8 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                            PASS_REGULAR_EXPRESSION "scripting hosts, arix, ariglx or arisrvx")
       cvc_ariadne_python_test_properties(arix_python_block arix_python_two_apps arix_python_program
                                          arix_python_error arix_python_interpreter
-                                         arix_matplotlib_backend arix_python_stdio)
+                                         arix_matplotlib_backend arix_python_stdio
+                                         arix_python_ends arix_python_frames arix_python_watch)
       set_property(TEST arix_matplotlib_backend APPEND PROPERTY
                    ENVIRONMENT "MPLCONFIGDIR=${CMAKE_CURRENT_BINARY_DIR}/mplconfig")
       # The py_console component over a document's console: true (arix test), the natives'

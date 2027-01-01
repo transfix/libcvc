@@ -34,16 +34,21 @@ struct HeadlessOptions {
   std::function<std::string()> take_signal;
   /// Never end for want of work: something outside the document may change it (a relay it joined).
   bool stays = false;
-  /// How long the exit may take to write what is left (IO-Q5).
+  /// Once the loop has ended, before what is left is written: what writes beside the document's
+  /// programs gives the last of its own (a scripting engine's half line).
+  std::function<void()> ending;
+  /// How long the exit may take to write what is left (IO-Q5); before that, as long again for the
+  /// handlers a signal reached in applications of their own processes.
   double finish_seconds = 2.0;
 };
 
 struct HeadlessExit {
   /// The process's exit status: 128 + n for a signal the document didn't handle; 141 when
-  /// stdout's reader left (128 + SIGPIPE, on Windows too); else the document's (quit code), and
-  /// without one 1 when its init: failed.
+  /// stdout's reader left (128 + SIGPIPE, on Windows too) or a write to it failed; else the
+  /// document's (quit code), and without one 1 when its init: failed. A write that failed only as
+  /// the exit wrote the last of the output makes 141 of a 0, and leaves another code as it is.
   int status = 0;
-  /// The signal that ended the run, "" for none.
+  /// The signal that ended the run, "" for none ("SIGPIPE" with the 141 above).
   std::string signal;
   /// Whether all of the output was written, or its reader had left.
   bool written = true;

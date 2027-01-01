@@ -177,7 +177,8 @@ public:
   /// Move the messages read so far to the back of `out`; the reader then reads ahead again.
   /// The number moved.
   std::size_t take_input(std::deque<std::string> &out);
-  /// The input has ended (EOF, a read error, ^Z on a console) and every message was taken.
+  /// The input has ended (EOF, a read error, ^Z on a console, stop_reader) and every message was
+  /// taken.
   bool input_ended() const;
   /// Bytes the reader has read ahead (tests).
   std::size_t input_held() const;
@@ -191,8 +192,11 @@ public:
   /// write, for text that isn't the outermost document's: toward a terminal it is escaped even
   /// with `raw` (S3).
   bool write_escaped(stdio_name n, std::string_view bytes);
-  /// The output's consumer has left (EPIPE or its Windows errors).
+  /// The output's consumer has left (EPIPE or its Windows errors), or a write to it failed.
   bool gone(stdio_name n) const;
+  /// Why a write to `n` failed, for one that failed otherwise than by its reader leaving (a full
+  /// disk, a descriptor that isn't open); "" for the rest.
+  std::string write_error(stdio_name n) const;
   /// Bytes queued for `n` and not yet written.
   std::size_t queued(stdio_name n) const;
   /// Wait until both queues are written or gone, however long that takes (IO-Q5 (a)).
@@ -212,6 +216,13 @@ public:
   bool finish(std::chrono::milliseconds limit);
   /// Whether finish left the writer in a write it couldn't end (tests).
   bool writer_detached() const;
+  /// Whether finish gave up while a write to `n` waited for a reader that had stopped reading, or
+  /// to the other output where the two are one pipe or file (2>&1).
+  bool stuck(stdio_name n) const;
+  /// After finish: point each stuck() output's descriptor at the null device, for the rest of the
+  /// process. Nothing written there later, by the host or a library in it, then waits for good for
+  /// that reader. For a host whose descriptors are the process's own. Nothing when none is stuck.
+  void drop_stuck();
 
   struct shared;
 
@@ -249,6 +260,9 @@ struct stdio_edge_sink_options {
   /// The label of a message from `scope` ("" for one with none), before stdio_label. Unset: the
   /// scope, or "?" for none.
   std::function<std::string(const std::string &scope)> label;
+  /// For a host that goes on without its output's consumer: once one has left, what the programs
+  /// write there is taken and dropped, with no error, rather than its channel closed `gone`.
+  bool drop_when_gone = false;
 };
 
 /// A sink that writes to `edge`, which outlives it.
@@ -274,14 +288,15 @@ public:
   /// there is none.
   bool stdin_closed() const noexcept { return in_closed_; }
   /// Take back the stdin no program has read: what waits on its channel, then what was held for
-  /// it. For a host about to release the channel, or to give stdin another one (put_unread on the
-  /// next driver over the same edge).
+  /// it. Nothing once a program closed it. For a host about to release the channel, or to give
+  /// stdin another one (put_unread on the next driver over the same edge).
   std::deque<value_t> take_unread();
   /// Feed these before anything the edge reads. Before the first pass().
   void put_unread(std::deque<value_t> messages);
 
 private:
   bool close_gone(stdio_name n, int i);
+  bool see_close(); // whether a program closed stdin; the reader stops at the first look
 
   scheduler_base &sched_;
   stdio_pump &pump_;
@@ -289,13 +304,16 @@ private:
   stdio_edge *in_;
   std::deque<value_t> held_; // read, not yet fed
   bool in_closed_ = false;
+  bool in_refused_ = false; // ... by a program
   bool out_closed_[2] = {false, false};
 };
 
 /// Run `sched` as scheduler::run does, with `io` passed between slices, so that what its programs
 /// print goes out as they run, however much: until nothing can run, or `max_steps` steps, or
-/// `max_seconds` of the run's own time (a time_budget). While a sink is full it waits here, which
-/// is not the programs' time. The steps taken.
+/// `max_seconds` of the run's own time (a time_budget). As in run(), a sleep is the run's time and,
+/// at 100 ns a step, its steps, and a run left with no more than waits that have no time limit ends
+/// at once: nothing here would end one. While a sink is full it waits here, which is not the
+/// programs' time. The steps taken.
 std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &io, std::uint64_t max_steps,
                                      double max_seconds);
 

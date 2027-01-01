@@ -630,7 +630,9 @@ Only the outermost document's (or `cvc exec`'s script's) three channels touch OS
   gone: a flood waits for the drain rather than losing its oldest lines.
 - **Built in IO-3c**, the other hosts, each a sink of `Runtime::set_stdio`:
   - `arigl`'s window has an edge of its own, before the document loads. It never sends raw bytes to
-    a terminal, and a reader that leaves closes the document's `stdout`, not the window.
+    a terminal. A reader that leaves closes neither the window nor the document's `stdout`: what is
+    written there after it is dropped (`stdio_edge_sink_options::drop_when_gone`). Closing the
+    channel made every later `print` raise, which stopped an `on_tick:` that prints for good.
   - A server document has `StdioLog`: a room step writes 100 lines or 64 KiB, and the rest are
     dropped and counted. A server's rules may not wait for their own log, so R3 gives way to S5
     here. The labels start at `init:`, in `arisrvx check` too.
@@ -1400,6 +1402,13 @@ a `room-call`'s arguments. So under arisrv:
   `stdio_edge::finish(limit)` (IO-3a) is that bound. On Windows it cancels the write that is
   stuck. On POSIX nothing ends a blocked write but its reader, so the writer thread is left behind,
   holding only its own state: it writes nothing more and never calls the host.
+  - The host's own last lines, and those of a library in it, would wait for the same reader.
+    `stdio_edge::drop_stuck()` points the descriptor finish gave up on at the null device, and the
+    other output's where the two are one pipe (`2>&1`). ari's exit lines go through an edge of their
+    own, with the same bound (`LiveWarnings::say`).
+  - The two outputs share one writer thread, so a reader of `stderr` that stopped reading holds
+    `stdout` up behind it, and the reverse. A thread for each would need a rule for `2>&1`, whose
+    order the one thread keeps.
 - **A sub-app's quit** closes its `own` channels `done`.
 
 ### 6.5 Windows and POSIX

@@ -5543,7 +5543,8 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
   `stderr` go out byte for byte, escaped toward a terminal unless `--stdio-raw`; its `stdin` gives a
   line a message, newline kept, or chunks with `--stdin-bytes`, and is at its end when the input is.
 - `arigl`'s window: as `ari run --headless`, never raw, and `stdin` is at its end when the host's is
-  a terminal. When `stdout`'s reader leaves, the document goes on.
+  a terminal. When the reader of `stdout` or `stderr` leaves, the document goes on, and what it
+  writes there is dropped: the channel stays open, and no `print` raises.
 - With a full-screen UI, `stdout` and `stderr` go to the host's log, and `stdin` is at its end.
 - A server document's (`arisrv --doc`) go to the relay's log, always labelled and escaped, from
   `init:` on. A step's lines are capped, and what is past the cap is dropped and counted. `stdin` is
@@ -5551,11 +5552,18 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 - A mounted module's `stdin` is at its end, and its output is always escaped and labelled with the
   mount, a line at a time.
 - `init:`'s `stdin` is at its end. What it writes goes out as it runs, in order with what follows.
-- When `stdout`'s reader leaves, the channel closes with the code `gone`, and a headless run ends
-  with status 141, unless an `on_signal:` program takes the `SIGPIPE` that says so.
+  Its caps are as with no host's stdio: a sleep is its own time, waiting for the host to take its
+  output is not, and it ends when only a message nothing will send could wake it.
+- A reload opens the three again. What it leaves running (an unchanged module's `on_tick:`, an
+  application, a program in flight) keeps its binding and is heard as before, and the input no
+  program has read goes to the new document. After a program closed `stdin`, the new document's is
+  at its end.
+- When `stdout`'s reader leaves, or a write to it fails, the channel closes with the code `gone`,
+  and a headless run ends with status 141, unless an `on_signal:` program takes the `SIGPIPE` that
+  says so. Found only by the exit's last write, it makes 141 of a status of 0.
 - A headless run also ends once none of its programs can go on. One that waits, with no time limit,
-  for what only another program would send or receive doesn't hold it; one that waits for `stdin`,
-  or for room in `stdout` or `stderr`, does.
+  for what only another program would send, receive or release doesn't hold it; one that waits for
+  `stdin`, or for room in `stdout` or `stderr`, does.
 
 | Call | Result |
 |---|---|

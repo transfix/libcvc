@@ -84,9 +84,14 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARIGL_WITH_PYTHON))
                COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:ariglx>" "-DRUN:STRING=run"
                        "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
                        -P "${_pyt}/python_stdio.cmake")
+      add_test(NAME ariglx_python_ends
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:ariglx>" "-DRUN:STRING=run"
+                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_ends.cmake")
       cvc_ariadne_python_test_properties(ariglx_python_check ariglx_python_program
-                                         ariglx_python_stdio)
-      set_tests_properties(ariglx_python_check ariglx_python_program ariglx_python_stdio PROPERTIES
+                                         ariglx_python_stdio ariglx_python_ends)
+      set_tests_properties(ariglx_python_check ariglx_python_program ariglx_python_stdio
+                           ariglx_python_ends PROPERTIES
                            RESOURCE_LOCK cvcgl_gl_context
                            SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp;SKIP: no DISPLAY")
       # matplotlib (pycvc_gl.ariadne_mpl): the default backend in ariglx, a blocking plt.show()
