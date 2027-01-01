@@ -324,9 +324,10 @@ entries may get (below).
   entry. An optional one warns.
 
 **Stdio.** `stdio:` on a `load:` site or a `mounts:` slot is a map of `stdin`, `stdout` and
-`stderr`, each `inherit`, `own` (the default, and a name that is left out), `null` (the YAML null
-or the word) or `{ to: <channel> }`. It gives every process of the mount its binding of that name
-(§11.6, *stdin, stdout and stderr*):
+`stderr`, each `inherit`, `own` (the default, and a name that is left out), `null` (the YAML null or
+the word) or `{ to: <channel> }`, or, for `stdout` and `stderr`, `{ tee: [<value>, <copy>, …] }` of
+one such value and one to eight copies, each `inherit` or `{ to: <channel> }`. It gives every
+process of the mount its binding of that name (§11.6, *stdin, stdout and stderr*):
 
 - `own`: the mount's own channel, which the host writes; for `stdin`, its end. `null`: nothing; for
   `stdin`, its end.
@@ -339,6 +340,10 @@ or the word) or `{ to: <channel> }`. It gives every process of the mount its bin
   it may send on (`stdout`, `stderr`) or receive on (`stdin`). Otherwise a warning says why and the
   name is `own`. The names `stdin`, `stdout` and `stderr`, and one with a `#`, warn and are `own`.
   A strict channel lint counts the channel as one the document uses.
+- `{ tee: … }`: the mount's own channel, whose messages are also sent, as the copies of a channel's
+  `tee:` are (§8.1), to the channel its first value names, when that is not `own`, and to each
+  copy's, at most 8 in all. A value that may not be used warns and is left out. Only what is sent
+  through the mount's binding of the name is copied.
 - A stream of the loading scope's is used in its one direction and never closed by the mount.
 - An entry's `stdio.<name>`, a word or a channel at `stdio.<name>.to`, goes over its slot's. An
   entry whose stdio changes is closed and opened again, its state kept and its `init:` not run

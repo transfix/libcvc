@@ -471,8 +471,11 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   if (out.stdio) {
     MountStdio s = *out.stdio;
     for (std::optional<cvc::state_exec::stdio_spec> *v : {&s.in, &s.out, &s.err})
-      if (*v)
+      if (*v) {
         sub((*v)->primary.channel);
+        for (cvc::state_exec::stdio_target &c : (*v)->copies)
+          sub(c.channel);
+      }
     if (!(s == *out.stdio))
       out.stdio = std::make_shared<const MountStdio>(std::move(s));
   }
@@ -2536,7 +2539,24 @@ struct Runtime::Impl {
   // have run: the document's and each mounted module's, over the channels of that scope at the
   // document's home, current_sched(), where every group's sends on them arrive. Made as a scope's
   // first process starts, and again after a load or a move (reset_stdio). Host thread.
+  // IO-4e a mount's stdout or stderr whose stdio: is a tee is the module's own channel, so what it
+  // copies is what the module sends, and no one else. The channel's policy copies each message it
+  // takes into these keys, the tee's first value among them (IO-1b's tee: a full `wait` one holds
+  // the module up, a full `drop` one loses its copy); `rest` is what the drain does with the
+  // channel's own messages.
+  struct StreamTee {
+    enum class left : std::uint8_t {
+      own,  // written as a module's own are
+      host, // written as print does with no stdio
+      none  // the copies have them, or nobody
+    };
+    std::vector<std::string> copies; // empty: no tee
+    left rest = left::own;
+    friend bool operator==(const StreamTee &, const StreamTee &) = default;
+  };
+  std::map<std::string, std::array<StreamTee, 2>> mount_tees_; // stdout's and stderr's, by scope
   struct ScopeStdio {
+    std::array<StreamTee, 2> tees; // as the pump was made with
     std::unique_ptr<cvc::state_exec::stdio_pump> pump;
     std::unique_ptr<cvc::state_exec::stdio_driver> driver;
     cvc::state_exec::stdio_sink sink; // the driver's, asked for `gone`
@@ -10294,6 +10314,7 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     }
   }
   std::erase_if(mount_bindings_, [&](const auto &b) { return path_under(b.first, scope); });
+  std::erase_if(mount_tees_, [&](const auto &t) { return path_under(t.first, scope); });
   // ARIADNE_SHELL_SH17.md SH17d-7c the streams its programs opened, or took, go with them: their
   // producers (a camera, a microphone) stop, and the players draining them. In process and out
   // alike: an application in its own process opens its streams here, at its calls.
@@ -21198,9 +21219,13 @@ cvc::state_exec::stdio_ptr Runtime::Impl::stdio_for(const std::string &scope) {
   if (const auto b = mount_bindings_.find(scope); b != mount_bindings_.end())
     return b->second;
   const auto m = mount_streams_.find(scope);
-  cvc::state_exec::stdio_ptr made = m != mount_streams_.end() && m->second.spec
-                                        ? make_mount_stdio(scope, m->second)
-                                        : own_stdio_for(scope);
+  cvc::state_exec::stdio_ptr made;
+  if (m != mount_streams_.end() && m->second.spec) {
+    made = make_mount_stdio(scope, m->second);
+  } else {
+    mount_tees_.erase(scope); // a reload may have taken its stdio: away
+    made = own_stdio_for(scope);
+  }
   return mount_bindings_[scope] = std::move(made);
 }
 
@@ -21218,21 +21243,13 @@ void Runtime::Impl::note_mount_stdio(const std::string &sub, const std::string &
 cvc::state_exec::stdio_ptr Runtime::Impl::make_mount_stdio(const std::string &scope,
                                                            const MountStreams &m) {
   namespace se = cvc::state_exec;
-  const se::stdio_ptr own = own_stdio_for(scope);
   const se::stdio_ptr up = stdio_for(m.parent);
-  // What is not given, and what can't be: its own, its stdin at its end.
-  const auto its_own = [&](se::stdio_name n) {
-    return own                       ? (*own)[n]
-           : n == se::stdio_name::in ? se::stdio_slot::null(/*host_owned=*/true)
-                                     : se::stdio_slot::host();
-  };
-  const auto slot = [&](se::stdio_name n) {
-    const std::optional<se::stdio_spec> &v = m.spec->at(n);
-    if (!v)
-      return own ? (*own)[n] : se::stdio_slot::host();
-    switch (v->primary.k) {
+  // Where one value of a tee, or a name's only one, goes. None: the module's own.
+  const auto given = [&](se::stdio_name n,
+                         const se::stdio_target &t) -> std::optional<se::stdio_slot> {
+    switch (t.k) {
     case se::stdio_target::kind::own:
-      return own ? (*own)[n] : se::stdio_slot::host();
+      break;
     case se::stdio_target::kind::null:
       return se::stdio_slot::null(n == se::stdio_name::in);
     case se::stdio_target::kind::inherit: {
@@ -21241,7 +21258,7 @@ cvc::state_exec::stdio_ptr Runtime::Impl::make_mount_stdio(const std::string &sc
         if (!g) // a repeat:'s instance
           g = m.grants.get();
         if (!g || !g->holds("delegate.stdin"))
-          break;
+          return se::stdio_slot::null(/*host_owned=*/true); // at its end
       }
       se::stdio_slot s = up ? (*up)[n] : se::stdio_slot::host();
       s.granted = s.k == se::stdio_slot::kind::channel; // the giver's: not the module's to close
@@ -21263,19 +21280,93 @@ cvc::state_exec::stdio_ptr Runtime::Impl::make_mount_stdio(const std::string &sc
         ictx.sched = &current_sched();
         ictx.channels = &policy;
         se::apply_chroot(ictx, cvc::state::instance(app), m.parent);
-        se::stdio_slot s =
-            se::stdio_channel_slot(&ictx, v->primary.channel, n, where, where.c_str());
+        se::stdio_slot s = se::stdio_channel_slot(&ictx, t.channel, n, where, where.c_str());
         s.granted = true;
         return s;
       } catch (const std::exception &e) {
-        warn_once(
-            "ari: mount '" + mount_of(scope) + "': " + e.what() +
-            (n == se::stdio_name::in ? " — its stdin is at its end" : " — it is the module's own"));
+        warn_once("ari: mount '" + mount_of(scope) + "': " + e.what() +
+                  (n == se::stdio_name::in         ? " — its stdin is at its end"
+                   : m.spec->at(n)->copies.empty() ? " — it is the module's own"
+                                                   : " — its tee: goes without it"));
+        if (n == se::stdio_name::in)
+          return se::stdio_slot::null(/*host_owned=*/true);
       }
       break;
     }
     }
-    return its_own(n);
+    return std::nullopt;
+  };
+  // A tee: what its module's own channel copies into, and what is left of it (StreamTee).
+  const auto tee_of = [&](se::stdio_name n) {
+    StreamTee tee;
+    const std::optional<se::stdio_spec> &v = m.spec->at(n);
+    if (!v || v->copies.empty())
+      return tee;
+    const auto push = [&](const std::string &key) {
+      if (std::find(tee.copies.begin(), tee.copies.end(), key) == tee.copies.end())
+        tee.copies.push_back(key); // two values may name one channel
+    };
+    const auto add = [&](const std::optional<se::stdio_slot> &s) {
+      if (!s || s->k != se::stdio_slot::kind::channel)
+        return false;
+      // A stream that is a tee itself, as the module that loads this one may have: a copy goes one
+      // hop, so what that tee reaches is named here.
+      for (const auto &[of, outer] : mount_tees_)
+        for (const se::stdio_name o : {se::stdio_name::out, se::stdio_name::err}) {
+          const StreamTee &t = outer[o == se::stdio_name::err];
+          if (of == scope || t.copies.empty() ||
+              se::resolve_channel_key(of, se::to_string(o)) != s->key)
+            continue;
+          if (t.rest != StreamTee::left::none)
+            push(s->key);
+          for (const std::string &c : t.copies)
+            push(c);
+          return true;
+        }
+      push(s->key);
+      return true;
+    };
+    const std::optional<se::stdio_slot> first = given(n, v->primary);
+    add(first);
+    for (const se::stdio_target &c : v->copies)
+      if (const std::optional<se::stdio_slot> s = given(n, c); !add(s) && s && !s->bound())
+        warn_once("ari: mount '" + mount_of(scope) + "': stdio: " + se::to_string(n) +
+                  ": tee: this host gives the document no stream to copy to — left out");
+    if (const std::string why = se::detail::copies_refusal(
+            se::resolve_channel_key(scope, se::to_string(n)), tee.copies);
+        !why.empty()) {
+      warn_once("ari: mount '" + mount_of(scope) + "': stdio: " + se::to_string(n) +
+                ": tee: " + why + " — it is the module's own");
+      return StreamTee{};
+    }
+    if (!tee.copies.empty())
+      tee.rest = !first           ? StreamTee::left::own
+                 : first->bound() ? StreamTee::left::none
+                                  : StreamTee::left::host;
+    return tee;
+  };
+  const std::array<StreamTee, 2> tees{tee_of(se::stdio_name::out), tee_of(se::stdio_name::err)};
+  if (tees[0].copies.empty() && tees[1].copies.empty())
+    mount_tees_.erase(scope);
+  else
+    mount_tees_[scope] = tees;
+  const se::stdio_ptr own = own_stdio_for(scope);
+  // With no stdio of the host's its own is its channel only where a tee: needs one.
+  const auto its_own = [&](se::stdio_name n) {
+    if (n != se::stdio_name::in && !stdio_on_ && tees[n == se::stdio_name::err].copies.empty())
+      return se::stdio_slot::host();
+    return own                       ? (*own)[n]
+           : n == se::stdio_name::in ? se::stdio_slot::null(/*host_owned=*/true)
+                                     : se::stdio_slot::host();
+  };
+  const auto slot = [&](se::stdio_name n) {
+    const std::optional<se::stdio_spec> &v = m.spec->at(n);
+    if (!v)
+      return stdio_on_ ? its_own(n) : se::stdio_slot::host();
+    if (!v->copies.empty() && !tees[n == se::stdio_name::err].copies.empty())
+      return (*own)[n];
+    const std::optional<se::stdio_slot> s = given(n, v->primary);
+    return s ? *s : its_own(n);
   };
   se::stdio_slot in = slot(se::stdio_name::in), out = slot(se::stdio_name::out),
                  err = slot(se::stdio_name::err);
@@ -21294,9 +21385,14 @@ void Runtime::Impl::refresh_mount_stdio() {
   for (const std::string &scope : scopes) {
     const se::stdio_ptr had = std::move(mount_bindings_[scope]);
     mount_bindings_.erase(scope);
+    const auto tee = [&] {
+      const auto t = mount_tees_.find(scope);
+      return t == mount_tees_.end() ? std::array<StreamTee, 2>{} : t->second;
+    };
+    const std::array<StreamTee, 2> copied = tee();
     const se::stdio_ptr now = stdio_for(scope);
     static const se::stdio_slot host;
-    bool same = true;
+    bool same = copied == tee();
     for (const se::stdio_name n : {se::stdio_name::in, se::stdio_name::out, se::stdio_name::err})
       same = same && (had ? (*had)[n] : host) == (now ? (*now)[n] : host);
     if (same)
@@ -21320,38 +21416,63 @@ cvc::state_exec::stdio_sink Runtime::Impl::given_init_sink(const std::string &sc
       return current_sched().get_channel_stats(s.key).closed;
     return gone && gone(n);
   };
-  sink.write = [this, given, write = std::move(own.write), &past,
-                &dropped](se::stdio_name n, const se::value_t &msg) {
-    const se::stdio_slot s = given ? (*given)[n] : se::stdio_slot::host();
-    if (s.k == se::stdio_slot::kind::null)
-      return;
-    if (s.k != se::stdio_slot::kind::channel || !s.granted) {
-      write(n, msg);
-      return;
-    }
-    // Into the channel, past what it holds, as a print that can't park is, and no further than
-    // what a mount's init: may write into a full output (kMountInitBytes).
+  // Into a channel, past what it holds, as a print that can't park is, and no further than what a
+  // mount's init: may write into a full output (kMountInitBytes).
+  const auto into = [this, &past, &dropped](const std::string &key, const se::value_t &msg) {
     past += se::stdio_payload(msg).size();
     se::async_scheduler &home = current_sched();
     try {
       const se::async_scheduler::pump_owner_scope token(home);
       if (past > kMountInitBytes ||
-          home.deliver_past_capacity(s.key, se::stdio_sent_on(msg, s.key)) == -1)
+          home.deliver_past_capacity(key, se::stdio_sent_on(msg, key)) == -1)
         ++dropped;
     } catch (const std::runtime_error &) { // another thread holds it this moment
-      if (past > kMountInitBytes || !home.post_message(s.key, se::stdio_sent_on(msg, s.key)))
+      if (past > kMountInitBytes || !home.post_message(key, se::stdio_sent_on(msg, key)))
         ++dropped;
     }
+  };
+  const auto t = mount_tees_.find(scope);
+  const std::array<StreamTee, 2> tees =
+      t == mount_tees_.end() ? std::array<StreamTee, 2>{} : t->second;
+  sink.write = [given, into, tees, write = std::move(own.write),
+                console = console_stdio().sink(scope, mount_of(scope))](se::stdio_name n,
+                                                                        const se::value_t &msg) {
+    const se::stdio_slot s = given ? (*given)[n] : se::stdio_slot::host();
+    if (s.k == se::stdio_slot::kind::null)
+      return;
+    if (s.k == se::stdio_slot::kind::channel && s.granted) {
+      into(s.key, msg);
+      return;
+    }
+    const StreamTee &tee = tees[n == se::stdio_name::err];
+    for (const std::string &key : tee.copies)
+      into(key, msg);
+    if (tee.rest == StreamTee::left::own)
+      write(n, msg);
+    else if (tee.rest == StreamTee::left::host)
+      console.write(n, msg);
   };
   return sink;
 }
 
 cvc::state_exec::stdio_ptr Runtime::Impl::own_stdio_for(const std::string &scope) {
   namespace se = cvc::state_exec;
-  if (!stdio_on_)
+  const auto teed = mount_tees_.find(scope);
+  if (!stdio_on_ && teed == mount_tees_.end())
     return nullptr;
+  const std::array<StreamTee, 2> tees =
+      teed == mount_tees_.end() ? std::array<StreamTee, 2>{} : teed->second;
   ScopeStdio &s = stdio_[scope];
+  if (s.pump && s.tees != tees) {
+    // A channel's policy is declared once: with no program left on it, it is made again. The
+    // modules inside it may send on it too.
+    stop_programs(scope);
+    write_out(s);
+    s.pump->release();
+    s = ScopeStdio{};
+  }
   if (!s.pump) {
+    s.tees = tees;
     const bool own = scope == prefix;
     // Only the document reads stdin, and only where the host gives it one.
     const bool reads = own && stdio_host_.in != nullptr;
@@ -21362,14 +21483,35 @@ cvc::state_exec::stdio_ptr Runtime::Impl::own_stdio_for(const std::string &scope
                                se::resolve_channel_key(scope, "stdout"),
                                se::resolve_channel_key(scope, "stderr")});
     s.sink = own ? stdio_host_.sink(scope, mount_of(scope)) : mount_own_sink(scope);
+    if (tees[0].rest != StreamTee::left::own || tees[1].rest != StreamTee::left::own) {
+      // IO-4e a tee whose first value is not the module's own: the copies have what it wrote.
+      const auto rest = [tees](se::stdio_name n) { return tees[n == se::stdio_name::err].rest; };
+      const se::stdio_sink own_ends = s.sink;
+      const se::stdio_sink console = console_stdio().sink(scope, mount_of(scope));
+      s.sink.room = [rest, own_ends](se::stdio_name n) {
+        return rest(n) == StreamTee::left::own && own_ends.room
+                   ? own_ends.room(n)
+                   : std::numeric_limits<std::size_t>::max();
+      };
+      s.sink.gone = [rest, own_ends](se::stdio_name n) {
+        return rest(n) == StreamTee::left::own && own_ends.gone && own_ends.gone(n);
+      };
+      s.sink.write = [rest, own_ends, console](se::stdio_name n, const se::value_t &msg) {
+        if (rest(n) == StreamTee::left::own)
+          own_ends.write(n, msg);
+        else if (rest(n) == StreamTee::left::host)
+          console.write(n, msg);
+      };
+    }
     s.driver =
         std::make_unique<se::stdio_driver>(home, *s.pump, s.sink, reads ? stdio_host_.in : nullptr);
     // Declared now, at the keys' home: a program in another group of the document (an action
     // group's, a spawn group's) uses the names before any declares them here.
-    home.declare_channel(s.pump->key(se::stdio_name::out),
-                         se::default_stdio_policy(se::stdio_name::out));
-    home.declare_channel(s.pump->key(se::stdio_name::err),
-                         se::default_stdio_policy(se::stdio_name::err));
+    for (const se::stdio_name n : {se::stdio_name::out, se::stdio_name::err}) {
+      se::channel_flow_policy policy = se::default_stdio_policy(n);
+      policy.copies = tees[n == se::stdio_name::err].copies;
+      home.declare_channel(s.pump->key(n), policy);
+    }
     if (reads) {
       s.driver->put_unread(std::move(stdin_unread_));
       stdin_unread_.clear();
@@ -21655,6 +21797,7 @@ void Runtime::Impl::forget_idle_stdio() {
     if (runs_in(scope))
       continue;
     std::erase_if(mount_bindings_, [&](const auto &b) { return path_under(b.first, scope); });
+    std::erase_if(mount_tees_, [&](const auto &t) { return path_under(t.first, scope); });
     const auto it = stdio_.find(scope);
     if (it == stdio_.end())
       continue;

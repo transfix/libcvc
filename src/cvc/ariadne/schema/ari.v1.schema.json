@@ -3236,11 +3236,31 @@
       "type": "object",
       "properties": {
         "stdin": {"$ref": "#/$defs/stdio_target"},
-        "stdout": {"$ref": "#/$defs/stdio_target"},
-        "stderr": {"$ref": "#/$defs/stdio_target"}
+        "stdout": {"$ref": "#/$defs/stdio_output"},
+        "stderr": {"$ref": "#/$defs/stdio_output"}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
+    },
+    "stdio_output": {
+      "anyOf": [
+        {"$ref": "#/$defs/stdio_target"},
+        {
+          "type": "object",
+          "properties": {
+            "tee": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 9,
+              "items": {"$ref": "#/$defs/stdio_target"}
+            }
+          },
+          "required": ["tee"],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ],
+      "description": "Where a module's stdout or stderr goes. { tee: [<value>, <copy>, ...] }: where its first value says, with a copy of each message the module sends to every other, each inherit or { to: <channel> }."
     },
     "stdio_target": {
       "anyOf": [
