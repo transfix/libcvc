@@ -251,7 +251,10 @@ add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
 # The intrinsics, and the snapshot verbs (state_exec_snapshot_verbs_test.cpp).
 add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
                                           state_exec_snapshot_verbs_test.cpp)
-add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
+# A channel's ends, capacity and policy, and a host's live resources
+# (state_exec_host_handles_test.cpp).
+add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp
+                                            state_exec_host_handles_test.cpp)
 add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
 add_executable(stdio_edge_test stdio_edge_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)

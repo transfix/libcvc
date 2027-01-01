@@ -129,8 +129,10 @@ enum class move_refusal : std::uint8_t {
   shared,         ///< the isolation walk refused it (any verdict but isolated)
   target_closed,  ///< the target refused the post (routed out, destroying, or not a group)
   unwritable,     ///< Stage M: the codec refused to write it (a closure generator)
-  channel_flow    ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
+  channel_flow,   ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
                   ///< can't carry until the codec part of IO-1 (channel_flow.h)
+  os_process      ///< IO-9b: a live resource of the host's it started, an OS program
+                  ///< (host_handles.h), which stays where its host runs it
 };
 /// "none", "unknown", "not ready", ..., "shared", "target closed".
 std::string to_string(move_refusal r);

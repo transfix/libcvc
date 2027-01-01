@@ -26,6 +26,7 @@
 #include <boost/shared_ptr.hpp>
 #include <cstdint>
 #include <cvc/state/state_exec/channel_flow.h>
+#include <cvc/state/state_exec/host_handles.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/types.h>
 #include <functional>
@@ -163,6 +164,8 @@ struct process_info {
   /// process waits for, under a priority policy), and the floor (docs/STATE_EXEC_LOCKS.md 7.2).
   int effective_priority = 0;
   int priority_floor = 0;
+  /// The host's live resources it started, by name (host_handles.h): "proc:3", an OS program.
+  std::vector<std::string> os;
 };
 
 /// One process as its group publishes it (S2-Q9; td 4.5's published info), for readers on other
@@ -202,6 +205,7 @@ struct published_process {
   double max_time = 0.0;
   std::uint64_t message_count = 0;
   std::uint64_t max_messages = 0;
+  std::vector<std::string> os; ///< process_info::os
 };
 
 /// Fill `info`'s budget-by-kind fields from a process's evaluation stats.
@@ -560,6 +564,40 @@ public:
     channel_stats s;
     s.queued = pending_message_count(key);
     return s;
+  }
+
+  /// IO-9b: keep the keys that start with `prefix` (`<root>.channels.proc.`), homed here, for the
+  /// host's own channels (channel_flow.h): one with no state here has ended, and one that is
+  /// closed is forgotten once it is drained. False when its home is another group's, and from a
+  /// scheduler that keeps none (this default). release_channels ends it.
+  virtual bool reserve_channels(const std::string &prefix) {
+    (void)prefix;
+    return false;
+  }
+  /// Whether `key` is under such a prefix: a strict `channels:` block does not have to list it.
+  virtual bool channel_reserved(const std::string &key) const {
+    (void)key;
+    return false;
+  }
+  /// Whether only the host sends on `key` (channel_flow_policy::host_sends).
+  virtual bool channel_host_sends(const std::string &key) const {
+    (void)key;
+    return false;
+  }
+
+  // --- A host's live resources (IO-9b: host_handles.h) ---
+  /// Record that the process `h.pid` started a resource the host runs, with its channels homed
+  /// here: listed in its row (process_info::os), and refused by a move or a snapshot that would
+  /// leave it behind, until it is dropped. False for a name held already, and from a scheduler
+  /// that keeps none (this default).
+  virtual bool hold_handle(host_handle h) {
+    (void)h;
+    return false;
+  }
+  /// The resource is over, and its channels released. False for a name not held.
+  virtual bool drop_handle(const std::string &name) {
+    (void)name;
+    return false;
   }
 
   // --- Process info (self/ps) ---

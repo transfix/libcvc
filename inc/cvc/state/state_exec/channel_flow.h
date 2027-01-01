@@ -108,6 +108,10 @@ struct channel_flow_policy {
   /// channel takes, at most kMaxChannelCopies, none of them this key or a '#' key. A copy is one
   /// hop: it lands in its target's queue and is not copied on from there.
   std::vector<std::string> copies;
+  /// IO-9b: only the host sends on it (host_send), as on a running program's stdout: a program's
+  /// msg-send raises PermissionError, so no document can write a program's output for it, and a
+  /// send from another group is dropped and counted.
+  bool host_sends = false;
   friend bool operator==(const channel_flow_policy &, const channel_flow_policy &) = default;
 };
 
