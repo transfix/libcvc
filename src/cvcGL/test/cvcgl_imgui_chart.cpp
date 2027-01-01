@@ -2,7 +2,8 @@
 // and as tall as `height`, it draws its series, a click on a legend entry hides that series (and
 // another shows it again), hovering adds a crosshair, and with `pick:` a click at the plot's right
 // edge writes the last x, on a numeric axis and on a time axis (x_time:). A look's c0 to c7 are its
-// series' colours, but for a series with a colour of its own.
+// series' colours, but for a series with a colour of its own. A labelled plot is one item with its
+// label: the pointer on either shows the plot's tooltip.
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
@@ -16,6 +17,7 @@
 #include <utility>
 #ifdef CVC_ENABLE_IMGUI
 #include <imgui.h>
+#include <imgui_internal.h> // the tooltip's window; how far down its line a label is
 #endif
 
 namespace ari = cvc::ariadne;
@@ -49,7 +51,8 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     count(dl, v0, colors);
     return event;
   }
-  ImVec2 plot_at, plot_label; // where the last plot began, and its label (the last item)
+  ImVec2 plot_at, plot_min, plot_max; // where the last plot began, and its item: box and label
+  float plot_label_y = 0.0f;          // its label, below the top of its line
   std::map<ImU32, int> plot_colors;
   void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
                   const std::string &overlay, double height) override {
@@ -57,7 +60,9 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     const int v0 = dl->VtxBuffer.Size;
     plot_at = ImGui::GetCursorScreenPos();
     ImGuiBackend::plot_lines(label, values, lo, hi, overlay, height);
-    plot_label = ImGui::GetItemRectMin();
+    plot_min = ImGui::GetItemRectMin();
+    plot_max = ImGui::GetItemRectMax();
+    plot_label_y = ImGui::GetCurrentWindow()->DC.PrevLineTextBaseOffset;
     count(dl, v0, plot_colors);
   }
   static void count(const ImDrawList *dl, int v0, std::map<ImU32, int> &by_color) {
@@ -204,6 +209,34 @@ int main() {
     chk(tst("ui.seek").value() == "1796742000",
         "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
   }
+  // A labelled plot's tooltip: its own `tooltip:`, and the value under the pointer where the plot
+  // is too low to draw it. Over the graph and over the label, as on one item.
+  for (const bool own : {true, false}) {
+    ari::Widget p = ari::plot("Load", "load", 0.0, 5.0, "", own ? 40.0 : 16.0);
+    if (own)
+      p.tooltip = "one minute's average";
+    ari::Widget pw = ari::window("Plots", {p});
+    pw.has_pos = true;
+    pw.size.w = {ari::Unit::Px, 600.0f};
+    pw.size.h = {ari::Unit::Px, 400.0f};
+    Session ps(pw);
+    cvc::state::instance(ps.app)("ui.load").value("1,2,4,3");
+    for (int f = 0; f < 3; ++f)
+      ps.frame();
+    const float mid_y = 0.5f * (ps.be.plot_min.y + ps.be.plot_max.y);
+    const auto tip_at = [&](float x) {
+      ps.move(ImVec2(x, mid_y));
+      ps.frame(); // a tooltip appears the frame after it is asked for
+      const ImGuiWindow *t = ImGui::FindWindowByName("##Tooltip_00");
+      return t && t->Active;
+    };
+    const std::string which = own ? "its own tooltip" : "a low plot's value";
+    chk(ps.be.plot_max.x - ps.be.plot_min.x > 400.0f, "a plot's item is its box and its label");
+    chk(tip_at(ps.be.plot_min.x + 60.0f), which + " shows over the graph");
+    chk(tip_at(ps.be.plot_max.x - 3.0f) == own,
+        which + (own ? ", and" : ", not") + " over the label");
+    chk(!tip_at(ps.be.plot_max.x + 30.0f), "... and none beside it");
+  }
   // A theme's look (docs/roadmap/ARIADNE_THEMES.md 5.2): its slots are the series' and a plot's.
   {
     ari::Widget lc = ari::chart("Rates", "", {{"a", "A", "#ff8000"}, {"b", "B", ""}});
@@ -222,9 +255,9 @@ int main() {
     const auto drew = [&](ImU32 c) { return ls.be.colors.count(c) != 0; };
     const auto plotted = [&](ImU32 c) { return ls.be.plot_colors.count(c) != 0; };
     const ImGuiStyle &ms = ImGui::GetStyle();
-    chk(std::fabs(ls.be.plot_label.y - ls.be.plot_at.y - ms.FramePadding.y) < 0.5f,
-        "a plot's label is on the line a slider's is on (" +
-            std::to_string(ls.be.plot_label.y - ls.be.plot_at.y) + " below its box's top)");
+    chk(std::fabs(ls.be.plot_label_y - ms.FramePadding.y) < 0.5f,
+        "a plot's label is on the line a slider's is on (" + std::to_string(ls.be.plot_label_y) +
+            " below its box's top)");
     chk(!plotted(ImGui::GetColorU32(ImGuiCol_Border)), "no frame in ImGui's own style");
     chk(plotted(ImGui::GetColorU32(ImGuiCol_PlotLines)), "... whose own colour its line has");
     chk(ls.be.ui_look() != nullptr, "the document's look reaches the backend");

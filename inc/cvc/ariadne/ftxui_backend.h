@@ -175,7 +175,11 @@ public:
   void begin_disabled() override;
   void end_disabled() override;
   void set_tooltip(const char *text) override;
+  void begin_trailer() override; // CV8c: the item before them stays the last item
+  void end_trailer() override;
   void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, on the tooltip line as any other.
+  void set_main_window_tooltip(const char *text, const TooltipOptions *o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
@@ -190,11 +194,6 @@ public:
   // §5.26 the leaf between them in that colour (FTXUI picks the terminal's nearest).
   void begin_text_color(const float rgb[3]) override;
   void end_text_color() override;
-  // Kind::Heatmap: coloured cells (a value's text in black or white on its colour, a mark's corner
-  // glyph), the labels, the legend as a bar under the grid. The pointer's cell is the hovered one;
-  // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
-  // clicks it.
-  HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
   // Kind::Canvas (docs/roadmap/ARIADNE_CANVAS.md, CV3): the shapes as a picture of the box's cells
   // (half-blocks, or Kitty / Sixel / iTerm2 pixels), rasterized again only when what it shows
   // changed and only in a walk that is drawn; its texts as cells over it, upright. The box's px: a

@@ -835,16 +835,7 @@
             "height": {"$ref": "#/$defs/tooltip_extent"},
             "max_width": {"$ref": "#/$defs/tooltip_extent"},
             "max_height": {"$ref": "#/$defs/tooltip_extent"},
-            "font": {
-              "type": "object",
-              "properties": {
-                "family": {"$ref": "#/$defs/string"},
-                "size": {"type": "number", "minimum": 6, "maximum": 96},
-                "weight": {"type": "number", "minimum": 100, "maximum": 900}
-              },
-              "patternProperties": {"^x-": true},
-              "additionalProperties": false
-            },
+            "font": {"$ref": "#/$defs/font"},
             "color": {"$ref": "#/$defs/color"},
             "background": {"$ref": "#/$defs/color"},
             "border": {"$ref": "#/$defs/color"},
@@ -912,7 +903,7 @@
       ]
     },
     "font": {
-      "description": "The font the widget and its subtree are drawn in (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
+      "description": "The font the widget and its subtree are drawn in, or a tooltip's (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
       "anyOf": [
         {"$ref": "#/$defs/string"},
         {
@@ -1917,7 +1908,7 @@
             "pick": {"$ref": "#/$defs/string", "description": "As a canvas:'s pick:."},
             "pointer": {"$ref": "#/$defs/string", "description": "As a canvas:'s pointer:."},
             "on": {"$ref": "#/$defs/program", "description": "Run after a pick's writes."},
-            "tooltip": {"$ref": "#/$defs/scalar"},
+            "tooltip": {"$ref": "#/$defs/tooltip"},
             "on_click": {"$ref": "#/$defs/program"},
             "on_hover": {"$ref": "#/$defs/program"},
             "on_hover_end": {"$ref": "#/$defs/program"},

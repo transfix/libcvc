@@ -1392,9 +1392,10 @@ none of its handlers. The block's literal `canvas:` gives the leaves' defaults (
 `pick:`, `pointer:`, `on:`, `tooltip:` and pointer handlers (`on_click:`, `on_hover:`,
 `on_hover_end:`, `on_drag_start:`, `on_drag:`, `on_drag_end:`). They run in the document's scope
 with a canvas's `event`, for the pointer over no window: a press a window takes never reaches them,
-and the document's `on_pointer:` still gets what they get. The main view's context menu, opened over
-the canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`.
-Its pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
+and the document's `on_pointer:` still gets what they get. Its `tooltip:`, which may be a map
+(§10.2), shows at the pointer while it rests there. The main view's context menu, opened over the
+canvas, has the `shape` under the pointer (`""` for none) and its `cx` and `cy` in its `event`. Its
+pictures' load state goes to `ariadne.main_window.status` and `.error` as a picture's does.
 
 A mounted application's own `main_window:` is read when it says `show: canvas`: it is what the main
 view shows while that application is in front (`front:`), in place of its scene where it has one.
@@ -3172,7 +3173,7 @@ keys set how the tooltip looks:
 tooltip:
   text: Drag to move the slice
   max_width: 360          # px, or "N%" of the screen: the text wraps no wider
-  font: {size: 15}
+  font: {family: mono, size: 15, weight: bold}
   color: "#e0e0e0"
   background: "#202428"
   padding: [10, 6]
@@ -3184,10 +3185,12 @@ tooltip:
   width or height. A tooltip is never larger than the screen, as above: a size past the screen is
   the screen's. With both `width:` and `max_width:`, the smaller wins, and the same for the
   heights. Content taller than the tooltip is cut at its foot.
-- **Font.** `font:` is a map of `family:`, `size:` (px, 6 to 96) and `weight:` (100 to 900).
-  ImGui draws `size:` now. `family:` and `weight:` draw once the backends load fonts at run time
-  (themes, TH7); until then they draw in the UI's font, without a warning. A terminal draws in its
-  own font.
+- **Font.** `font:` takes the forms of a widget's `font:` (below, `$defs/font`): a family's name,
+  or a map of `family:`, `size:` (px at UI size 100 %, or a percent), `weight:` (100 to 900,
+  `normal` or `bold`) and `style:` (`normal` or `italic`). Each part it leaves out is the font
+  around the widget, the one the tooltip is drawn in without a `font:`, and a percent is of that
+  font's size. ImGui picks the face as for a widget: the family's bold face from 600, its italic
+  face, else the nearest it has. A terminal draws in its own font.
 - **Colours.** `color:` is the text's colour, `background:` the fill, and `border:` the border's
   colour, or `none` for no border. Each takes the forms of §10.2 `color:`, including a key's or an
   expression's value, read each frame.
@@ -3209,8 +3212,9 @@ tooltip:
   tooltip stays inverse. A `border:` that is a colour draws a frame. The picture is drawn in half
   blocks above the text, on at most half the tooltip's rows, or all of them with no text. tvision
   draws a tooltip with options on the rows above its status line, never in the line.
-- A key the reader does not know warns. A size, colour, font or padding it cannot read warns, and
-  that key is left out. A map with neither `text:` nor `image:` is no tooltip.
+- A key the reader does not know warns. A size, colour or padding it cannot read warns, and that
+  key is left out; in `font:` only the part it cannot read is, as in a widget's `font:`. A map with
+  neither `text:` nor `image:` is no tooltip.
 - A heatmap's and a canvas's tooltip take the map too, and their tokens fill its `text:`.
 
 Joe settled the options' design on 2026-12-26 ("Take all recommended"):
@@ -3221,6 +3225,9 @@ Joe settled the options' design on 2026-12-26 ("Take all recommended"):
 - a picture that is never enlarged;
 - half blocks on a terminal;
 - colours in `color:`'s forms, with role names coming for every colour at once (TH6).
+
+Since TH3 loaded fonts at run time, a tooltip's `font:` takes the forms of a widget's `font:`, and
+ImGui draws its family, weight and style.
 
 #### `autofocus:`
 
@@ -3253,6 +3260,7 @@ font around it: the nearest `font:` above it, and at the top the UI font.
   `{size: N}`), a size not above 0, a weight outside 100 to 900, a style other than `normal` or
   `italic`, or another key. On a custom type `font:` is one of its props, its handler's to read
   (§10.4), as `background:` is.
+- A tooltip's `font:` (`tooltip:` above) takes the same forms, inside the widget's font.
 - A terminal draws in its own font and ignores `font:`.
 
 #### `repeat:`
@@ -3868,8 +3876,10 @@ A transfer-function editor bound to a key holding a `cvc::tf::model` as text
   `show_color:`, `show_opacity:`, `show_isocontours:`, `log_histogram:` and `info:` set the first
   view. `height:` is its height in px.
 - No `bind:` warns, and the widget draws a text saying so. A layer or a preset not known warns.
-- Without an editor of its own, the backend gets one composed of sliders, colour pickers and
-  buttons.
+- The core draws it on canvas primitives (a zoom strip, the canvas, an axis), with its right-click
+  menu, popups and tooltips through the backend's calls; a terminal adds rows of sliders, colour
+  pickers and buttons under its picture. A backend that draws no canvas, or a terminal without
+  colour, gets the whole editor composed of those rows.
 
 **Guide:** §5.4.
 
@@ -4144,8 +4154,12 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 - No `bind:` warns. `on:` without `pick:` warns: it never runs. A ramp stop that is not
   `[value, colour]`, a `cell_size:` not above 0, a `gap:` below 0, a `legend:` not known and a bad
   `mark_color:` each warn, and the default applies.
-- Without a heatmap of its own, the backend shows the label, a line of column labels, then a line
-  per row with each cell's text (else its value), `*` after a marked cell and `.` for no value.
+- The core lays the heatmap out and draws it on the canvas's primitives (Backend::canvas): in px
+  where the backend has pixels, on whole cells in a terminal, where the canvas takes the
+  keyboard's focus with a `pick:` or an `on_click:` (the arrows move a cell, Enter or Space clicks
+  it). A backend that draws no picture shows the label, a line of column labels, then a line per
+  row with each cell's text (else its value), `*` after a marked cell and `.` for no value, then
+  the legend's stops.
 
 **Guide:** §4.
 
