@@ -5210,9 +5210,6 @@ CVC_ARI_NOINLINE std::shared_ptr<const MountStdio> parse_stdio(Ctx &ctx, const Y
     std::string why;
     if (!se::parse_stdio_spec(name, value(value, kv.second, 3), one, why))
       ctx.warn("ari: " + where + "stdio: " + why + " — it is the module's own");
-    else if (!one.copies.empty())
-      ctx.warn("ari: " + where + "stdio: " + key +
-               ": tee: is not built yet — it is the module's own");
     else
       s.at(name) = std::move(one);
   }
@@ -8155,9 +8152,12 @@ void refs_from_widget(const Widget &root, std::vector<std::string> &out) {
     for (const MountStdio *s : {w->stdio.get(), w->mounts ? w->mounts->stdio.get() : nullptr})
       if (s)
         for (const std::optional<cvc::state_exec::stdio_spec> &v : {s->in, s->out, s->err})
-          if (v && v->primary.k == cvc::state_exec::stdio_target::kind::to &&
-              v->primary.channel.find('{') == std::string::npos)
-            out.push_back(v->primary.channel);
+          if (v)
+            for (std::size_t i = 0; i <= v->copies.size(); ++i)
+              if (const cvc::state_exec::stdio_target &t = i == 0 ? v->primary : v->copies[i - 1];
+                  t.k == cvc::state_exec::stdio_target::kind::to &&
+                  t.channel.find('{') == std::string::npos)
+                out.push_back(t.channel);
     for (auto c = w->children.rbegin(); c != w->children.rend(); ++c)
       todo.push_back(&*c);
   }

@@ -791,6 +791,158 @@ TEST(ModuleStdio, AnApplicationsLogKeepsItsNewestLines) {
   EXPECT_TRUE(d.until([&] { return log("notes").lines.empty(); })) << "closed, its log goes";
 }
 
+// IO-4e: a tee copies what the module writes, to where its first value says and to each copy, with
+// a host's stdio and without. What the document itself writes there is copied nowhere. A `tee:` on
+// the document's own channels: copies what anyone sends on the channel, the document included.
+struct TeeDoc : Doc {
+  Ears ears;
+  int reads = 0;
+  TeeDoc(const std::string &name, const std::string &channels, const std::string &out,
+         bool host = true)
+      : Doc(name) {
+    if (host)
+      art.set_stdio(ears.stdio());
+    write("kid.ari",
+          "init: (msg-send \"stdout\" \"from init\\n\")\n" +
+              once("(begin (msg-send \"stdout\" \"out\\n\") (msg-send \"stderr\" \"err\\n\"))") +
+              kRoot);
+    load("channels: [" + channels + "]\n" +
+         once("(begin (msg-send \"stdout\" \"the document's\\n\")"
+              " (msg-send \"said\" \"the document's\\n\"))") +
+         "root:\n  - load: kid.ari\n    as: kid\n    stdio: {stdout: " + out + "}\n");
+  }
+  // What came on channel `ch` so far, every message of it taken by a program that has ended.
+  std::string heard(const std::string &ch) {
+    const std::string key = "heard." + ch, nth = std::to_string(++reads);
+    art.run_program("(begin (while (> (msg-pending \"" + ch + "\") 0) (state-set \"" + key +
+                    "\" (str-concat (if (state-exists \"" + key + "\") (state-get \"" + key +
+                    "\") \"\") (get-attr (msg-recv \"" + ch +
+                    "\") \"payload\")))) (state-set \"read\" \"" + nth + "\"))");
+    EXPECT_TRUE(until([&] { return val("read") == nth; })) << warnings();
+    return val(key);
+  }
+  // `now()` has every one of `parts`; and then some frames, in which a copy too many would come.
+  template <class F> bool settles(F now, const std::vector<std::string> &parts) {
+    const bool all = until([&] {
+      const std::string got = now();
+      return std::all_of(parts.begin(), parts.end(), [&](const std::string &part) {
+        return got.find(part) != std::string::npos;
+      });
+    });
+    for (int i = 0; i < 20; ++i)
+      frame();
+    return all;
+  }
+};
+
+TEST(ModuleStdio, ATeeCopiesWhatTheModuleWritesAndNoMore) {
+  REQUIRE_HOST();
+  const std::vector<std::string> both{"from init\n", "out\n", "the document's\n"};
+  const std::size_t both_size = std::string("from init\nout\nthe document's\n").size();
+  {
+    TeeDoc d("tee_inherit", "log, said", "{tee: [inherit, {to: log}]}");
+    EXPECT_TRUE(d.settles([&] { return d.ears.text(); }, both)) << d.ears.text() << d.warnings();
+    EXPECT_EQ(d.ears.text().size(), both_size) << d.ears.text();
+    EXPECT_EQ(d.heard("log"), "from init\nout\n") << "both wrote to the same stdout";
+    EXPECT_EQ(d.ears.text(se::stdio_name::out, "includes.kid"), "") << "its first value has it";
+    EXPECT_EQ(d.ears.text(se::stdio_name::err, "includes.kid"), "err\n");
+  }
+  {
+    TeeDoc d("tee_own", "log, said", "{tee: [own, {to: log}]}");
+    EXPECT_TRUE(d.settles([&] { return d.ears.text() + d.heard("log"); }, both)) << d.warnings();
+    EXPECT_EQ(d.heard("log"), "from init\nout\n");
+    EXPECT_EQ(d.ears.text(se::stdio_name::out, "includes.kid"), "from init\nout\n");
+    EXPECT_EQ(d.ears.text(), "the document's\n");
+  }
+  {
+    TeeDoc d("tee_no_host", "log, said", "{tee: [{to: said}, {to: log}]}", /*host=*/false);
+    EXPECT_TRUE(d.settles([&] { return d.heard("said"); }, both))
+        << d.heard("said") << d.warnings();
+    EXPECT_EQ(d.heard("said").size(), both_size) << d.heard("said");
+    EXPECT_EQ(d.heard("log"), "from init\nout\n") << "both wrote to said";
+  }
+}
+
+TEST(ModuleStdio, ATeeOnTheDocumentsOwnChannelCopiesWhatAnyoneSends) {
+  REQUIRE_HOST();
+  TeeDoc d("tee_channel", "{channel: stdout, tee: [log]}, log, said", "inherit");
+  EXPECT_TRUE(
+      d.settles([&] { return d.heard("log"); }, {"from init\n", "out\n", "the document's\n"}))
+      << d.heard("log") << d.warnings();
+  EXPECT_EQ(d.heard("log").size(), std::string("from init\nout\nthe document's\n").size())
+      << d.heard("log");
+}
+
+// A copy's channel has its own say: a full `wait` one holds the module up until it is read. A
+// reload that takes the tee away ends it, the program it held up included.
+TEST(ModuleStdio, ATeesCopyPacesTheModuleAndAReloadEndsIt) {
+  REQUIRE_HOST();
+  Doc d("tee_pace");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari",
+          "on_tick: |\n  (begin (set i (int (if (state-exists \"i\") (state-get \"i\") 0)))\n"
+          "    (msg-send \"stdout\" \"x\") (state-set \"i\" (+ i 1)))\n" +
+              std::string(kRoot));
+  const auto doc = [](const std::string &stdio) {
+    return "lint: {channels: warn}\nchannels: [{channel: log, capacity: 2, full: wait}]\nroot:\n"
+           "  - load: kid.ari\n    as: kid\n" +
+           stdio;
+  };
+  d.load(doc("    stdio: {stdout: {tee: [inherit, {to: log}]}}\n"));
+  EXPECT_TRUE(d.until([&] { return d.val("includes.kid.i") == "2"; })) << d.warnings();
+  for (int i = 0; i < 50; ++i)
+    d.frame();
+  EXPECT_EQ(d.val("includes.kid.i"), "2") << "the log is full, and nobody reads it";
+  d.art.run_program("(msg-recv \"log\")");
+  EXPECT_TRUE(d.until([&] { return d.val("includes.kid.i") == "3"; })) << d.val("includes.kid.i");
+  d.load(doc("")); // no stdio: at all
+  EXPECT_TRUE(d.until([&] {
+    const std::string i = d.val("includes.kid.i");
+    return !i.empty() && std::stoi(i) > 20;
+  })) << d.val("includes.kid.i")
+      << d.warnings();
+}
+
+// A repeated module's copy is its own, as a channel it is given alone is.
+TEST(ModuleStdio, ARepeatedModulesTeeNamesItsOwnChannel) {
+  REQUIRE_HOST();
+  Doc d("tee_repeat");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari", "on_tick: (print 7)\n" + std::string(kRoot));
+  d.load("channels: [row_0, row_1]\n" +
+         once("(begin (state-set \"a\" (get-attr (msg-recv \"row_0\") \"scope\")) "
+              "(state-set \"b\" (get-attr (msg-recv \"row_1\") \"scope\")))") +
+         "root:\n  - load: kid.ari\n    as: kid{i}\n    repeat: 2\n"
+         "    stdio: {stdout: {tee: [own, {to: \"row_{i}\"}]}}\n");
+  EXPECT_TRUE(d.until([&] { return !d.val("b").empty(); })) << d.warnings();
+  EXPECT_NE(d.val("a"), d.val("b"));
+  EXPECT_NE(d.val("a").find("kid0"), std::string::npos) << d.val("a");
+}
+
+// A copy goes one hop, so a module whose stream is a tee gives a module inside it every place that
+// tee reaches: nothing the inner one writes ends in a channel that has no reader.
+TEST(ModuleStdio, ATeeInsideATeeReachesAllOfBoth) {
+  REQUIRE_HOST();
+  for (const char *inner : {"inherit", "{tee: [inherit, {to: near}]}"}) {
+    SCOPED_TRACE(inner);
+    Doc d("tee_nested");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("leaf.ari", once("(msg-send \"stdout\" \"leaf\\n\")") + kRoot);
+    d.write("kid.ari", "channels: [near]\nlint: {channels: warn}\nroot:\n  - load: leaf.ari\n"
+                       "    as: leaf\n    stdio: {stdout: " +
+                           std::string(inner) + "}\n");
+    d.load("channels: [log]\nlint: {channels: warn}\nroot:\n  - load: kid.ari\n    as: kid\n"
+           "    stdio: {stdout: {tee: [inherit, {to: log}]}}\n");
+    d.art.run_program("(state-set \"got\" (get-attr (msg-recv \"log\") \"payload\"))");
+    EXPECT_TRUE(d.until([&] { return d.val("got") == "leaf\n"; })) << d.warnings();
+    EXPECT_TRUE(d.until([&] { return ears.text() == "leaf\n"; })) << ears.text();
+    EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "");
+  }
+}
+
 // ── the consoles (components/dev, IO-4d) ─────────────────────────────────────────────────────────
 
 // A document that imports the library's `file`, from the source tree.

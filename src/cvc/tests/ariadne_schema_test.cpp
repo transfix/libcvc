@@ -428,6 +428,8 @@ const Mistake kMistakes[] = {
      "/channels/0/tee", "too many items", 0, 0},
     {"a stdio: value not in the list", "root:\n  - load: kid.ari\n    stdio: {stdout: mine}\n",
      "/root/0/stdio/stdout", "", 0, 0},
+    {"a tee: for a stdin", "root:\n  - load: kid.ari\n    stdio: {stdin: {tee: [own, inherit]}}\n",
+     "/root/0/stdio/stdin", "", 0, 0},
     {"a stdio: name that is none of the three",
      "root:\n  - mounts: apps\n    stdio: {stdoot: own}\n", "/root/0/stdio", "stdoot", 0, 0},
     {"a channel grant's mode not in the list",
@@ -546,7 +548,8 @@ const char *const kValid[] = {
     "channels: [log]\nroot:\n  - load: kid.ari\n    grants: [delegate.stdin]\n"
     "    stdio: {stdin: inherit, stdout: {to: log}, stderr: null, x-why: kept}\n"
     "  - load: two.ari\n    stdio: {stdin: 'null', stdout: own}\n"
-    "  - mounts: apps\n    stdio: {stdout: inherit, stderr: {to: log}}\n",
+    "  - mounts: apps\n    stdio: {stdout: inherit, stderr: {to: log}}\n"
+    "  - load: three.ari\n    stdio: {stdout: {tee: [inherit, {to: log}]}}\n",
     // IO-4: a channel grant's direction
     "root:\n  - load: kid.ari\n    channels:\n      a: x\n      b: {to: x, mode: ro}\n      c: "
     "{to: x, "

@@ -12195,6 +12195,7 @@ root:
 | `inherit` | the loading document's own stream | the same, with `delegate.stdin` (below) |
 | `null` | thrown away | at its end |
 | `{to: ch}` | the loading document's channel `ch`, which it reads as any other | what the document sends on `ch` |
+| `{tee: [v, c, ...]}` | `v`, one of the values above, and a copy to each `c` (below) | not for `stdin` |
 
 - **`own` is a log.** The host writes each line of it, `stdout`'s and `stderr`'s, labelled and
   escaped: to `stderr` under `ari run --headless` and in arigl's window, so `stdout` carries the
@@ -12209,6 +12210,14 @@ root:
   program's `msg-send` (or, for `stdin`, `msg-recv`) is: its grants, a strict channel policy, the
   sandbox. The channel's own `capacity:` and `full:` (§8.4) hold for it. One the document may not
   use that way is said in a warning, and the stream stays the module's own.
+- **`{tee: [v, c, ...]}`** sends what the module writes where `v` says, and a copy of each message
+  to every `c`, `inherit` or a `{to: ch}`, at most 8 channels in all: `stdout: {tee: [inherit,
+  {to: log}]}` shows a module's output and keeps it. It copies what the module sends on that
+  stream, and what it lets a module of its own send there; what the document or another module sends
+  on the same channel it doesn't. Each is a copy as a channel's `tee:` makes it (§8.4): a full
+  `full: wait` channel holds the module up, a full `drop` one loses its copy, a closed one takes no
+  more and the others go on, and a `tee:` that channel has of its own copies none of it. An entry's
+  own `stdio` takes no tee; its slot's may have one.
 - **`stdin: inherit` needs the `delegate.stdin` grant**, as keys need `delegate.keys`: what is typed
   is the outermost document's. A `load:` that passes it on without `grants: [delegate.stdin]` is
   refused. A module that doesn't ask for it in its `requires:` reads nothing, which the load says.
