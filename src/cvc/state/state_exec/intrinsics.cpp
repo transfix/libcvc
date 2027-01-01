@@ -2829,6 +2829,12 @@ value_t stdio_dict(const stdio_ptr &b) {
                     {"stderr", one(stdio_name::err)}});
 }
 
+stdio_ptr running_stdio(const intrinsics_context *ctx) { return binding_of(ctx); }
+
+void use_stdio(intrinsics_context *ctx, const stdio_binding &b, stdio_name n) {
+  use_slot(ctx, b, n);
+}
+
 stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
                             const char *who) {
   const dict_ptr *d = std::get_if<dict_ptr>(&opt.v);

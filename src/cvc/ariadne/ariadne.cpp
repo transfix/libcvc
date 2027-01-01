@@ -10196,6 +10196,13 @@ void Runtime::Impl::quit_app(const std::string &scope) {
   } catch (const std::exception &e) {
     warn_once("ari: quitting '" + scope + "': closing its streams: " + e.what());
   }
+  // ARIADNE_STDIO.md 5.10 (IO-9b) so do the OS programs they started: told to stop, never waited
+  // for here.
+  try {
+    close_scope_programs(&doc_scope_, scope);
+  } catch (const std::exception &e) {
+    warn_once("ari: quitting '" + scope + "': stopping its programs: " + e.what());
+  }
   quit_apps.insert(scope);
   // ARIADNE_SHELL_SH20.md F4c the focus passes on, past it and the applications nested in it (a
   // sandboxed one that stops comes here too); it asks for no attention.
@@ -12310,6 +12317,12 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     thaw();
     return "it has " + std::to_string(open.size()) + (open.size() == 1 ? " stream" : " streams") +
            " open (" + open.front() + "), which a move does not carry yet";
+  }
+  // ARIADNE_STDIO.md 5.10 (IO-P7) an OS program it started is this host's, and so are its pipes: it
+  // stays here while one runs.
+  if (const std::vector<std::string> live = scope_programs(&doc_scope_, sub); !live.empty()) {
+    thaw();
+    return "it has a live program (" + live.front() + "), which stays with its host";
   }
   // Its state crosses as its nodes' values: data on one (state-data-set's) waits (5.6).
   if (cvc::state *top = root.findDescendant(sub))
@@ -17578,7 +17591,8 @@ bool Runtime::Impl::nothing_running() const {
   for (const auto &[sub_prefix, t] : mount_ticks_)
     if (t.resident.pid >= 0)
       return false;
-  return true;
+  // IO-9b an OS program's pipes end in the channels of the scheduler it was started from.
+  return scope_programs(const_cast<cvc::state_exec::document_scope *>(&doc_scope_), "").empty();
 }
 
 void Runtime::Impl::ensure_placement(bool submitting) {
@@ -17738,6 +17752,9 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         retarget_document_streams(&doc_scope_, from, to);
         for (const auto &ag : old_actions) // and those its actions opened in an action group (S3d)
           retarget_document_streams(&doc_scope_, &ag->group->sched(), to);
+        // IO-9b none of its OS programs runs (nothing_running), and what is left of their channels
+        // is read where its programs are now.
+        keep_program_channels(&doc_scope_, *to);
       } catch (const std::exception &e) {
         teardown_note("moving", "re-pointing its streams (they are closed)", e.what());
         try {
@@ -18113,9 +18130,9 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     if (!ac.no_programs && scope_principal(app, prefix).local() &&
         scope_principal(app, ac.scope).local()) {
       if (!ac.held)
-        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
+        bind_proc_verbs(app, ac.env, ac.ictx);
       else if (ac.held->count("proc.run") && ac.proc_grant) // taken on the host thread
-        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path, ac.proc_grant);
+        bind_proc_verbs(app, ac.env, ac.ictx, ac.proc_grant);
     }
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
@@ -20045,7 +20062,7 @@ void Runtime::Impl::load_names() const {
     collect(env, init_found);
     install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
-      bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
+      bind_proc_verbs(app, env, ictx);
     collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
@@ -21321,12 +21338,14 @@ bool Runtime::Impl::any_goes_on(cvc::state_exec::async_scheduler &sched,
     for (const auto &[scope, s] : stdio_)
       if (s.pump->waits_on_edge(*p))
         return true;
-    if (!receives)
-      return false;
+    if (!receives) // parked on a program's stdin (IO-9b), which reads on, or ends
+      return program_uses(const_cast<se::document_scope *>(&doc_scope_), on.substr(5));
     const std::string key = on.substr(4);
     // What no program sends: a reply of the host's (a pool task's, a lane's, a sign-in's), on a
     // channel with a '#' (resolve_channel_key), and a stream's two channels (stream.cpp).
+    // So does an OS program that runs (IO-9b), on the channels it writes.
     return sched.pending_message_count(key) > 0 || key.find('#') != std::string::npos ||
+           program_uses(const_cast<se::document_scope *>(&doc_scope_), key) ||
            key.rfind("streams.", 0) == 0 || key.find(".streams.") != std::string::npos;
   });
 }

@@ -14,7 +14,7 @@
 
 #include <boost/shared_ptr.hpp>
 #include <cstring> // std::strcmp — document_scope's cross-module-stable type tag compare
-#include <cvc/state/state.h> // cvc::pin_vector
+#include <cvc/state/state.h>                   // cvc::pin_vector
 #include <cvc/state/state_exec/builtins.h>     // print_sink (make_stdio_print)
 #include <cvc/state/state_exec/channel_flow.h> // channel_policy::flow
 #include <cvc/state/state_exec/stdio_binding.h> // stdio_ptr (IO-2)
@@ -395,6 +395,12 @@ std::optional<std::string> future_channel_of(const value_t &v);
 /// The binding as (stdio) gives it: {stdin stdout stderr}, each its key, "null", or nil for a
 /// name that keeps today's path. Nil for every name when `b` is null.
 value_t stdio_dict(const stdio_ptr &b);
+
+/// The binding of the process `ctx` runs for now, or null: today's path.
+stdio_ptr running_stdio(const intrinsics_context *ctx);
+/// `n` of `b` is about to be used, by `ctx`'s process or for it (an OS program given the channel,
+/// IO-9b): its channel gets its policy, as at a print's, a read-line's or a msg verb's use.
+void use_stdio(intrinsics_context *ctx, const stdio_binding &b, stdio_name n);
 
 /// A child's binding from spawn-opts' "stdio" dict `opt`, over `parent` (the caller's). Each
 /// name takes "inherit" (the default: the caller's slot), "null", or a channel the caller could
