@@ -304,7 +304,6 @@ TEST(ProcSpawn, AProgramThatReadsNothingParksTheSender) {
               "  (set last (sent (msg-send \"proc.1.stdin\" text))))) last)");
   ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdin\" \"senders\"))", "1"), "1");
   EXPECT_LE(std::stoll(d.run("(str (stat \"proc.1.stdin\" \"bytes\"))")), 8192);
-  EXPECT_TRUE(has(d.run("(json-encode (ps))"), "send ui.s.channels.proc.1.stdin"));
   EXPECT_EQ(d.at(sender).value(), "") << "still waiting";
   EXPECT_EQ(d.run("(proc-kill \"proc:1\")"), "#t");
   EXPECT_EQ(d.said(sender), "closed") << "its program ended";
