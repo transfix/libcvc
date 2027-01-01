@@ -122,7 +122,6 @@ public:
   virtual quat body_rotation(int b) = 0;
   virtual vec3 geom_position(int g) = 0;
 
-  virtual void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) = 0;
   virtual std::vector<double> accelerations(bool constraints) = 0;
   virtual std::vector<double> mass_matrix() = 0;
 

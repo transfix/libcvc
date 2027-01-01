@@ -684,18 +684,6 @@ public:
     return {p[0], p[1], p[2]};
   }
 
-  void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) override {
-    std::copy(qpos.begin(), qpos.end(), _d->qpos);
-    std::copy(qvel.begin(), qvel.end(), _d->qvel);
-    _forces.clear();
-    _contacts.clear();
-    _constraint.clear();
-    _fresh = false;
-    refresh();
-    _books = mujoco_books{};
-    if (energy_on())
-      _books.energy_start = _d->energy[0] + _d->energy[1];
-  }
   std::vector<double> accelerations(bool constraints) override {
     _fresh = false; // they depend on the commands and pushes too, which refresh() does not track
     refresh();
@@ -805,7 +793,10 @@ public:
       q[0] = r.w, q[1] = r.x, q[2] = r.y, q[3] = r.z;
     }
     _fresh = false;
+    // The last step's readouts were of another state.
+    _forces.clear();
     _contacts.clear();
+    _constraint.clear();
     if (energy_on())
       _books.energy_start += energy().total() - e0;
   }
