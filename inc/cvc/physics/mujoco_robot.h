@@ -484,10 +484,10 @@ public:
   // energy it starts from moves with the robot's. Without a free joint, nothing.
   void move_base(const vec3 &by, double turn);
   // The robot's coordinates and velocities (nq() and nv() of them, in qpos() and qvel()'s order;
-  // QVEL empty: at rest) set as they are, the slots, commands and pushes kept, no step taken: a pose
-  // for its kinematics (link, body_position, bounds), such as a client's stand-in for another's
-  // robot, or a state to check a model against (accelerations, mass_matrix). The books take it as
-  // no work, as move_base, and the last step's readouts (actuator_forces(), contacts(),
+  // QVEL empty: at rest) set as they are, the slots, commands and pushes kept, no step taken: a
+  // pose for its kinematics (link, body_position, bounds), such as a client's stand-in for
+  // another's robot, or a state to check a model against (accelerations, mass_matrix). The books
+  // take it as no work, as move_base, and the last step's readouts (actuator_forces(), contacts(),
   // constraint_forces()) are cleared. Throws cvc::physics_error for the wrong counts or values that
   // are not finite.
   void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel = {});
