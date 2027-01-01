@@ -13489,11 +13489,19 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
     stays open when they end, and its own policy holds: an undeclared one drops past 1024 messages
     and counts, and never holds the program up;
   - `"inherit"`: where the calling program's own `print` goes, or what its `read-line` reads;
-  - `"null"`: nowhere, or an empty input.
+  - `"null"`: nowhere, or an empty input;
+  - `{tee: [FIRST COPY ...]}`, for stdout and stderr: each place is one of the above. Everything the
+    program writes there goes to the first, and a copy to each of the others (at most 8, and no
+    channel twice).
 
   ```lisp
   (proc-spawn "tool" (list) (dict "stdio" (dict "stdin" "null" "stderr" (dict "to" "log"))))
+  (proc-spawn "tool" (list) (dict "stdio" (dict "stdout" (dict "tee" (list "own" (dict "to" "log"))))))
   ```
+
+  A copy into a `wait` channel holds the program up while that channel is full, as the slowest
+  reader paces Unix `tee`. Any other copy drops what doesn't fit, which `(msg-stats)` counts, and
+  holds nothing up. Closing the first place ends that output; closing a copy ends only the copy.
 
   A name other than `own` is nil in the reply.
 - **Closing one of its outputs early** closes the pipe: the program's next write fails, as `head`

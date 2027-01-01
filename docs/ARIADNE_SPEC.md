@@ -5941,6 +5941,11 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
 - `stdio` is a dict of `stdin`, `stdout` and `stderr`, each `"own"` (the default), `"inherit"`,
   `"null"` or `{to: channel}`. `to` names a channel the caller may send on (receive on, for
   `stdin`); it is never closed by the program's end, and its own policy holds.
+  - `stdout` and `stderr` also take `{tee: [first copy ...]}`: 1 to 8 copies, each place one of the
+    four, none the same channel as another (`ValueError`). Each message goes to the first place and
+    to every copy, and the program's next output is read once all of them took, dropped or refused
+    it. A copy gets what a `drop` first place dropped, and is not copied on by its channel's own
+    `tee:`. On `stdin` a tee is a `ValueError`.
 - A program is its scope's: it outlives the process that started it, and stops when the scope's
   application quits, is unmounted or reloads, and when the document ends.
 - `(has? "proc-run")` is whether the host allows programs, and in a mount whether it holds

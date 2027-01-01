@@ -882,7 +882,13 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       directly;
     - `null`: NUL, or `/dev/null`;
     - `{to: channel}`: a channel in the caller's scope;
-    - `{tee: [...]}`: a primary and copies.
+    - `{tee: [...]}`: a primary and copies, on stdout and stderr. Built in the program's own
+      driver, which differs from 5.5.1's rules for a channel in two ways:
+      - It sends to one place at a time and reads the program's next output once every one is done
+        with the message. So a slow `wait` copy still paces the program, but the others have the
+        message meanwhile. No message reaches one and misses another.
+      - A copy gets what a `drop` primary dropped. A program's own stderr is `drop`, and a copy to a
+        `wait` log is how a document keeps every byte of it.
   - **Verbs.** Everything else is the existing `msg-*`, with IO-1's ends and policies. The only
     new verbs are `proc-run`, `proc-spawn` and `proc-kill`. `(has? "proc-run")` answers
     whether the host allows them.
