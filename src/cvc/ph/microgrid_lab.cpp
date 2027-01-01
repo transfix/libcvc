@@ -26,8 +26,8 @@ namespace ph {
 
 namespace {
 
-// The four-DGU chain's lines (made on each call: libcvc keeps no namespace-scope objects).
-std::vector<line_spec> chain() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
+// The four-DGU chain's lines, built on each call: a namespace-scope vector would be process-wide state.
+std::vector<line_spec> chain_lines() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
 
 double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
 
@@ -189,7 +189,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   microgrid_lab_result r;
   r.scenario = sc;
   const law_ptr dgu = reference_dgu();
-  const std::vector<line_spec> base_lines = chain();
+  const std::vector<line_spec> base_lines = chain_lines();
   const microgrid now = make_microgrid(dgu, 4, base_lines);
   const microgrid lone = make_microgrid(dgu, 1, {});
   rng g(sc.seed);

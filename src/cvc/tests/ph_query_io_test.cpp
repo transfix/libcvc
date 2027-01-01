@@ -14,10 +14,10 @@
 #include <cstdio>
 #include <cvc/ph/microgrid.h>
 #include <cvc/ph/query_io.h>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
-#include <unistd.h>
 
 using namespace cvc::ph;
 
@@ -259,9 +259,14 @@ TEST(PhQueryIo, NoDecisionRestsOnARejectedEstimate) {
 TEST(PhQueryIo, ASystemPathIsRelativeToTheQueryFile) {
   const microgrid now = make_microgrid(reference_dgu(), 4, kChain);
   const query_spec q = chain_query(now);
-  char tmpl[] = "/tmp/ph_query_io_XXXXXX";
-  ASSERT_NE(mkdtemp(tmpl), nullptr);
-  const std::string dir = tmpl;
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "ph_query_io";
+  fs::create_directories(base);
+  fs::path where; // a directory of our own: create_directory is false when the name is taken
+  for (int i = 0; i < 1000 && !fs::create_directory(where = base / std::to_string(i)); ++i) {
+  }
+  ASSERT_TRUE(fs::is_directory(where));
+  const std::string dir = where.string();
   { std::ofstream(dir + "/chain.json") << system_json(q.system); }
   std::string text = query_json(q);
   const size_t a = text.find("\"system\": ") + 10, b = text.find(",\n \"step\"");
@@ -276,7 +281,6 @@ TEST(PhQueryIo, ASystemPathIsRelativeToTheQueryFile) {
   } catch (const std::runtime_error &e) {
     EXPECT_NE(std::string(e.what()).find("missing.json"), std::string::npos);
   }
-  std::remove((dir + "/chain.json").c_str());
-  std::remove((dir + "/q.json").c_str());
-  rmdir(dir.c_str());
+  std::error_code ec;
+  fs::remove_all(where, ec);
 }
