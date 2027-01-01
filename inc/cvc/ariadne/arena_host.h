@@ -35,8 +35,8 @@ class arena_host {
 public:
   struct options {
     std::string scope; // the document's state prefix; empty at the root
-    // The room it would like: "local" for the outermost document. Empty, or somebody is in it: one
-    // named after the scope.
+    // The room it would like: "local" for the outermost document, unless the host keeps that one
+    // (AppRuntime::keep_local_room). Empty, or somebody is in it: one named after the scope.
     std::string room;
     std::vector<arena::level> levels;              // the hand-made ones; empty: the generator's
     std::function<void(const std::string &)> warn; // a line for the user; may be empty

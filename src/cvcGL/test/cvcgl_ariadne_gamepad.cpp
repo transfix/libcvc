@@ -10,7 +10,8 @@
 //   - in a document with an arena and a world its user walks in (arigl --walk), the stick and A are
 //     the paddle's and the ball's alone while the arena reads the user's input, and the user walks
 //     and jumps on them once it does not and what was held is let go (with Jolt: else only
-//     AriRuntime::walk_gamepad() is checked, what a room's controls are given).
+//     AriRuntime::walk_gamepad() is checked, what a room's controls are given). A game that was
+//     there before anybody walked is in another room than theirs.
 // Exits 77 (skipped) without SDL, without ImGui, or where SDL makes no virtual gamepad.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
@@ -163,6 +164,24 @@ void arena_and_walker(SDL_Joystick *joy) {
   frames(1);
   check(core.outer_arena_reads() && rt.walk_gamepad() == nullptr,
         "from the drain in which the arena reads again, it is the game's");
+
+  // The document again, and nobody walks until its game has started (arigl does so around a link to
+  // a relay): "you" in the game and "you" who walks are not in one room.
+  if (!walks)
+    return;
+  using local_walk = cvc::gl::ariadne::AriRuntime::local_walk;
+  rt.set_local_walk(local_walk::never);
+  for (const std::string &w : rt.load((dir / "walk.ari").string()))
+    check(false, "the document loads again without warnings", w);
+  frames(3);
+  check(game() != nullptr && !rt.local_walker(), "its game runs with nobody walking");
+  rt.set_local_walk(local_walk::always);
+  for (int i = 0; i < 20 && !rt.local_walker(); ++i)
+    frames(1);
+  const cvc::ariadne::arena_host *h = rt.app_runtime().arena("walk");
+  check(h && rt.local_walker(), "then a user walks beside it");
+  check(h && h->room() != cvc::gl::ariadne::local_user::kRoom, "in a room that is not the game's",
+        h ? h->room() : std::string("no game"));
 }
 
 } // namespace

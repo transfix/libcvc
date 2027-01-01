@@ -52,14 +52,16 @@ struct arena_spec {
   std::string levels_key; // `levels: {rows: KEY}`, in the document's scope; else empty
   std::string group;      // `controls: {group:}`: the Controls window's heading; empty: the default
   arena_draw_spec draw;
-  Value block; // as written: what a sandboxed application's process is sent
+  // The block as written, less the keys it does not have and any second one of a name: what a
+  // sandboxed application's process is sent.
+  Value block;
 };
 
 // Reads the block into `out`. False when the document runs without an arena: `warnings` then has
 // the one reason (an unknown kernel or plant, naming those this build runs; a rate or a rule the
-// kernel refuses; a key outside the document's scope, or under one of the runtime's own; not a
-// map). A key that is only ignored warns too, and the block still counts. Each warning starts
-// "arena: " or "arena.<key>: ".
+// kernel refuses; a key outside the document's scope, or under one of the runtime's own; a text
+// of more than 1024 characters; not a map). A key that is only ignored warns too, and the block
+// still counts. Each warning starts "arena: " or "arena.<key>: ".
 bool parse_arena_spec(const Value &block, arena_spec &out, std::vector<std::string> &warnings);
 
 // The hand-made levels a spec names, in the state of the document at `scope`: KEY.<n>.rows,
@@ -76,8 +78,9 @@ arena_levels read_arena_levels(cvc::app &app, const std::string &scope, const ar
                                std::vector<arena::level> &out, std::string *why = nullptr);
 
 // What a sandboxed application's process is sent (sandbox_programs.h): {k: arena, scope, block,
-// levels}, the block as written, its scalars as text, and the levels as rows. A null block says
-// that the scope has no arena any more: {k: arena, scope}.
+// levels}, an arena_spec's block, its scalars as text, and the levels as rows. A spec that was
+// read is short enough for one message. A null block says that the scope has no arena any more:
+// {k: arena, scope}.
 struct arena_order {
   std::string scope;
   bool play = false; // it has a block

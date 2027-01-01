@@ -1955,8 +1955,9 @@ program of the document runs for it. A document has at most one, and lists `aren
 
 A mounted document's is played in its mount's scope, by the process that its programs run in
 (§4.4, `processes:`). An imported library's warns and is ignored (§2.3). So does the outermost
-document's when the document has a world to walk in: the world runs. Under `arisrv --doc` every
-one warns and is ignored: a relay plays no arena yet.
+document's when the document has a world to walk in: the world runs. Under `arisrv --doc` the
+document's own and its `load:` fragments' warn and are ignored: a relay plays no arena yet, and
+opens no `mounts:` entry.
 
 - **`kind:`** (`bricks@1`): the kernel, `name@version`. This reader has `bricks@1`.
 - **`plant:`** (`kinematic`): what moves the balls: the kernel itself. This reader has no other.
@@ -2028,7 +2029,8 @@ one warns and is ignored: a relay plays no arena yet.
 A state key that `levels:` or `draw:` names is in the document's own scope: it does not start with
 `/`, and its first segment is not `ariadne`, `tree`, `args` or `argv`. An unknown `kind:`, `plant:`
 or `generator:` (the warning names what the reader has), a state key outside the scope, a value of
-the wrong kind, or a number the kernel refuses warns once, and the document runs without an arena.
+the wrong kind, a text of more than 1024 characters, or a number the kernel refuses warns once, and
+the document runs without an arena.
 A key the block does not have warns and is ignored.
 
 **The user's input.** The game reads the scope's `ariadne.input.keys` and `ariadne.input.pads.0`,

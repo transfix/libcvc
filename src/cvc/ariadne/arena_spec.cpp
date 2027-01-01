@@ -24,6 +24,8 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/types.h>
 #include <iterator>
+#include <map>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -95,13 +97,17 @@ constexpr sheet_frame kFrames[] = {
 // Whole numbers past these are nobody's: a count the kernel judges, and a sheet's frame.
 constexpr std::uint64_t kMostCount = 1'000'000;
 constexpr std::uint64_t kMostFrame = 65'535;
+// A text of the block: a name, a state key, a heading or a number.
+constexpr std::size_t kMostText = 1024;
 
-// All of `text` as a whole number from 0 to `most`: digits alone.
+// All of `text` as a whole number from 0 to `most`: digits alone, and no more of them than the
+// largest has.
 bool whole_number(std::string_view text, std::uint64_t most, std::uint64_t &out) {
+  constexpr std::size_t kMostDigits = 20; // UINT64_MAX's
   std::uint64_t n = 0;
   const char *const end = text.data() + text.size();
   const auto [at, ec] = std::from_chars(text.data(), end, n);
-  if (text.empty() || ec != std::errc() || at != end || n > most)
+  if (text.empty() || text.size() > kMostDigits || ec != std::errc() || at != end || n > most)
     return false;
   out = n;
   return true;
@@ -122,10 +128,17 @@ std::string joined(const std::vector<std::string> &names) {
   return out;
 }
 
-// What reading the block found: the first thing that refuses it, and the keys it ignores.
+// `key` of the map at `at` ("" for the block itself), as a warning names it.
+std::string path_in(const std::string &at, const std::string &key) {
+  return at.empty() ? key : at + "." + key;
+}
+
+// What reading the block found: the first thing that refuses it, the keys it ignores, and the ones
+// each of its maps has, by the map's path.
 struct findings {
   std::string refused;
   std::vector<std::string> ignored;
+  std::map<std::string, std::set<std::string, std::less<>>> keys;
 
   static std::string said(const std::string &at, const std::string &what) {
     return (at.empty() ? "arena: " : "arena." + at + ": ") + what;
@@ -155,8 +168,17 @@ public:
     }
     return section(v, path(key), _found);
   }
-  const Value *given(const std::string &key) const {
+  // The value under `key`. A text too long for one of the block's refuses it.
+  const Value *at(const std::string &key) const {
     const Value *v = _map ? _map->find(key) : nullptr;
+    if (!v || !v->is_scalar() || v->scalar.size() <= kMostText)
+      return v;
+    _found.refuse(path(key),
+                  "holds a text of more than " + std::to_string(kMostText) + " characters");
+    return nullptr;
+  }
+  const Value *given(const std::string &key) const {
+    const Value *v = at(key);
     return v && !(v->is_scalar() && v->scalar.empty()) ? v : nullptr;
   }
   void text(const std::string &key, std::string &into) const {
@@ -168,7 +190,7 @@ public:
   }
   // A text that may be written as nothing at all, to say none.
   void name(const std::string &key, std::string &into) const {
-    const Value *v = _map ? _map->find(key) : nullptr;
+    const Value *v = at(key);
     if (v && v->is_scalar())
       into = v->scalar;
     else if (v)
@@ -205,15 +227,16 @@ public:
     for (std::size_t i = 0; i < n; ++i)
       whole(key, v->items[i], most, into[i]);
   }
-  // Warns of every key but `known`.
+  // The keys it has are `known`: warns of every other one.
   void only(const std::vector<std::string_view> &known) const {
+    _found.keys[_at].insert(known.begin(), known.end());
     if (_map)
       for (const Value::Entry &e : _map->entries)
         if (e.first.rfind("x-", 0) != 0 && // a comment, as everywhere in the format
             std::find(known.begin(), known.end(), e.first) == known.end())
           _found.ignore(_at, "has no key " + in_quotes(e.first));
   }
-  std::string path(const std::string &key) const { return _at.empty() ? key : _at + "." + key; }
+  std::string path(const std::string &key) const { return path_in(_at, key); }
 
 private:
   const Value *_map;
@@ -305,6 +328,10 @@ void read_bots(const section &top, findings &found, arena::rules &into) {
   const Value *v = top.given("bots");
   if (!v)
     return;
+  if (v->is_seq() && v->items.size() > static_cast<std::size_t>(arena::kSeats)) {
+    found.refuse("bots", "names more than 4 seats");
+    return;
+  }
   const std::vector<Value> seats = v->is_seq() ? v->items : std::vector<Value>{*v};
   for (const Value &s : seats) {
     std::uint64_t n = 0;
@@ -383,6 +410,21 @@ void read_block(const Value &block, findings &found, arena_spec &spec) {
     found.refuse(key, why.substr(std::min(key.size() + 2, why.size())));
   else
     found.refuse("rules", why);
+}
+
+// `v`, at `at` in a block that was read and not refused, with the keys its maps have alone, each
+// once: the first, which is the one that was read. What is left is short whatever the document
+// wrote beside it.
+Value own_keys(const Value &v, const std::string &at, const findings &found) {
+  const auto own = found.keys.find(at);
+  if (!v.is_map() || own == found.keys.end())
+    return v;
+  Value out;
+  out.kind = Value::Kind::Map;
+  for (const Value::Entry &e : v.entries)
+    if (own->second.count(e.first) != 0 && !out.find(e.first))
+      out.entries.push_back({e.first, own_keys(e.second, path_in(at, e.first), found)});
+  return out;
 }
 
 // ── the levels ──────────────────────────────────────────────────────────────────────────────────
@@ -512,24 +554,20 @@ arena_levels levels_at(cvc::state &at, const std::string &key, bool settled,
 
 // ── the message ─────────────────────────────────────────────────────────────────────────────────
 
-// No key of the block nests deeper than draw: frames: brick: and its items. What does is an
-// ignored key's, and goes as nothing: the message's encoder refuses 64 levels (value_cbor.h).
-constexpr int kDeepest = 16;
-
-se::value_t to_message(const Value &v, int depth) {
-  if (v.is_scalar() || depth > kDeepest)
-    return se::value_t(v.is_scalar() ? v.scalar : std::string());
+se::value_t to_message(const Value &v) {
+  if (v.is_scalar())
+    return se::value_t(v.scalar);
   if (v.is_seq()) {
     std::vector<se::value_t> items;
     items.reserve(v.items.size());
     for (const Value &i : v.items)
-      items.push_back(to_message(i, depth + 1));
+      items.push_back(to_message(i));
     return se::make_list(std::move(items));
   }
   std::vector<std::pair<std::string, se::value_t>> entries;
   entries.reserve(v.entries.size());
   for (const Value::Entry &e : v.entries)
-    entries.emplace_back(e.first, to_message(e.second, depth + 1));
+    entries.emplace_back(e.first, to_message(e.second));
   return se::make_dict(std::move(entries));
 }
 
@@ -609,7 +647,7 @@ bool parse_arena_spec(const Value &block, arena_spec &out, std::vector<std::stri
     return false;
   }
   warnings.insert(warnings.end(), found.ignored.begin(), found.ignored.end());
-  spec.block = block;
+  spec.block = own_keys(block, "", found);
   out = std::move(spec);
   return true;
 }
@@ -665,7 +703,7 @@ se::value_t arena_message(const std::string &scope, const Value *block,
   message.emplace_back("k", se::value_t("arena"));
   message.emplace_back("scope", se::value_t(scope));
   if (block) {
-    message.emplace_back("block", to_message(*block, 0));
+    message.emplace_back("block", to_message(*block));
     std::vector<se::value_t> rows;
     rows.reserve(levels.size());
     for (const arena::level &level : levels)

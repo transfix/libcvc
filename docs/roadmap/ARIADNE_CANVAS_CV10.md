@@ -2021,7 +2021,7 @@ unless another file is named:
 - *The host knows no Runtime.* It takes an app, a scope, the parsed block and the hand-made levels,
   so an application's own process runs the same class. AppRuntime runs one for the outermost
   document and each mount here; it plays after the frame's programs, by one `dt` a drain
-  (`Runtime::set_frame_step`; cvcGL's fixed clock sets it).
+  (`Runtime::set_frame_step`; cvcGL's fixed clock and `ari snapshot` set it).
 - *Its clock.* The host pumps its own holon on the thread that calls `frame()`, with `server_pump`
   advancing it by `dt`; 6.10's `world_worker` is not used (it stays for the relay). A frame plays at
   most half a second and drops the rest.
@@ -2044,7 +2044,9 @@ unless another file is named:
   for the outermost document too.
 - *A clash of keys* is marked on the arena's rows alone, not on the host's row with the same key.
 - *The room* is `local` for the outermost document when nobody is in it, else, and for every mount,
-  `local:<scope, with ':' for '.'>`, and `-2`, `-3`, ... after a name that is taken.
+  `local:<scope, with ':' for '.'>`, and `-2`, `-3`, ... after a name that is taken. cvcGL keeps
+  `local` for the user who walks (`AppRuntime::keep_local_room`), who may come after the game
+  started: there the outermost document's is named after its scope too.
 - *A game starts once its document is set up:* its `state:` seeds and `init:` have run, for an
   application in its own process with all that `init:` wrote applied, and its levels are whole. An
   `init:` whose process stopped, or whose application was closed, before it ended or before all it
@@ -2061,8 +2063,11 @@ unless another file is named:
   stops counts for the walker only once let go. A key held then does not wait: its next auto-repeat
   is the camera's. The overlay lets go of the camera's keys at the next key or mouse event, not in
   the frame itself.
-- *A relay's server document plays none* and says so. Nor does the outermost document when it has a
-  world to walk; a mounted document with one plays its arena.
+- *A relay's server document plays none* and says so, of its `load:` fragments' too. Nor does the
+  outermost document when it has a world to walk; a mounted document with one plays its arena.
+- *A block is short:* a text of it has at most 1024 characters and `bots:` at most 4 seats, and an
+  application's own process is sent the keys the block has alone, so the message fits a frame of
+  its pipe whatever the document writes beside them.
 - *Moved to BK5:* tests 13, 15 and 16, the gate's half about the main canvas being shown, Controls
   rows of mounted arenas, `in_background: hold`, and a warning when a document's levels never come.
 - *Known:* `levels: { rows: KEY }` of a key nobody ever writes waits for good, with no warning.

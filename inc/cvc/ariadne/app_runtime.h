@@ -496,6 +496,11 @@ public:
   // The game at `scope`, a mount's sub-prefix or the outermost document's own (prefix()). Null:
   // none runs here for it.
   const arena_host *arena(const std::string &scope) const;
+  // For a host whose user may walk in the document's world, now or later (cvcGL's local_user):
+  // they are "you" in the room `local`, as the outermost document's player is. Kept, the room is
+  // theirs also while they are not in it, and that game takes the one named after its scope.
+  // Before load().
+  void keep_local_room(bool keep) { localRoomKept_ = keep; }
   // The seconds a drain counts for them (Runtime::set_frame_step): below 0, the default, the real
   // time since the last one.
   void set_frame_step(double seconds) { rt_.set_frame_step(seconds); }
@@ -610,6 +615,7 @@ private:
   };
   std::map<std::string, PlayedArena> arenas_;
   bool hadArena_ = false; // this document had one: its <prefix>.arena is not the next one's
+  bool localRoomKept_ = false; // keep_local_room
   void take_arena(Widget &root, const std::function<void(std::string)> &warn);
   void sync_arenas(const std::vector<Runtime::SceneMount> *mounts); // null: as they were
   void play_arenas();                                               // each drain, after the worlds

@@ -2654,14 +2654,39 @@ void AppRuntime::arena_warning(const std::string &scope, const std::string &text
   add_warning("ari: " + (scope == prefix_ ? std::string() : "mount '" + scope + "': ") + text);
 }
 
+namespace {
+constexpr const char *kNoArenaHere =
+    "arena: a relay plays no arena yet: the document runs without it";
+
+// Takes the arenas out of the load: fragments under `w`, which is in the document at `scope`, and
+// tells `each` their scopes.
+void drop_loaded_arenas(Widget &w, const std::string &scope,
+                        const std::function<void(const std::string &)> &each) {
+  const std::string at = w.scope.empty() ? scope : resolve_bind(scope, w.scope);
+  if (w.mount_scene && w.mount_scene->arena) {
+    auto without = std::make_shared<MountScene>(*w.mount_scene);
+    without->arena.reset();
+    w.mount_scene = std::move(without);
+    each(at);
+  }
+  for (Widget &c : w.children)
+    drop_loaded_arenas(c, at, each);
+}
+} // namespace
+
 // The game of the document whose tree `root` is, in the place of the last one's: made at the next
 // drain (sync_arenas). A block that does not run here goes from the tree, before the Controls
-// window lists its keys.
+// window lists its keys. On a relay the load: fragments' go too, and are said here: a server
+// document draws nothing, so none of its mounts ever opens.
 void AppRuntime::take_arena(Widget &root, const std::function<void(std::string)> &warn) {
   arenas_.erase(prefix_); // the last one leaves its room first
-  if (root.arena && !rt_.host_facts().arena) {
-    warn("ari: arena: a relay plays no arena yet: the document runs without it");
+  if (!rt_.host_facts().arena) {
+    if (root.arena)
+      warn(std::string("ari: ") + kNoArenaHere);
     root.arena.reset();
+    drop_loaded_arenas(root, prefix_, [&](const std::string &scope) {
+      warn("ari: mount '" + scope + "': " + kNoArenaHere);
+    });
   } else if (root.arena && avatarRules_) {
     warn("ari: arena: the document has a world to walk in, which has the user's keys: the world "
          "runs, and the arena does not");
@@ -2711,7 +2736,7 @@ void AppRuntime::sync_arenas(const std::vector<Runtime::SceneMount> *mounts) {
       continue;
     if (!rt_.host_facts().arena) {
       a.settled = true;
-      arena_warning(scope, "arena: a relay plays no arena yet: the document runs without it");
+      arena_warning(scope, kNoArenaHere);
       continue;
     }
     std::vector<arena::level> levels;
@@ -2754,7 +2779,7 @@ void AppRuntime::sync_arenas(const std::vector<Runtime::SceneMount> *mounts) {
       }
       arena_host::options o;
       o.scope = scope;
-      if (scope == prefix_)
+      if (scope == prefix_ && !localRoomKept_)
         o.room = "local";
       o.levels = std::move(levels);
       o.warn = [this, scope = scope](const std::string &text) { arena_warning(scope, text); };

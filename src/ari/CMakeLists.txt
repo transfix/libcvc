@@ -327,6 +327,13 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DEXPECT1=Followed: https://example.org/notes"
                    "-DEXPECT2=Pressed: after the link"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  # CV10 a game's time is the snapshot's frames': the score after 100 of them at 5 a second
+  # (tests/snapshot_arena.ari), whatever the machine's speed.
+  add_test(NAME ari_snapshot_arena
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--width@@60@@--height@@12@@--frames@@100@@--fps@@5@@${CMAKE_CURRENT_SOURCE_DIR}/tests/snapshot_arena.ari"
+                   "-DEXPECT1=Score: 50 "
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   # CV3 (docs/roadmap/ARIADNE_CANVAS.md) a canvas as the terminal draws it: half-blocks and its
   # text as cells, not the text form; a click on the text where it is drawn picks it
   # (tests/canvas_terminal.ari).
@@ -385,7 +392,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
                        ari_stubs_library_mounted ari_stubs_refused
                        ari_rich_text ari_rich_text_conformance ari_snapshot_click
-                       ari_canvas_terminal
+                       ari_canvas_terminal ari_snapshot_arena
                        ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")

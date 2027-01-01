@@ -587,6 +587,50 @@ arena: { kind: bricks@1 }
   EXPECT_TRUE(room_empty(app, "local"));
 }
 
+// Nor does a load: fragment of it, one in another's included: each is said once, by its scope, as
+// the document loads, since a document that draws nothing opens none of them.
+TEST(ArenaRuntime, ARelaysLoadedDocumentsPlayNone) {
+  NEEDS_YAML();
+  const cvc_test::TempPath dir("arena_runtime_relay_load");
+  fs::create_directories(dir);
+  const auto write_doc = [&](const char *name, const char *text) {
+    std::ofstream(dir / name, std::ios::binary) << text;
+    return (dir / name).string();
+  };
+  write_doc("inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+arena: { kind: bricks@1 }
+root:
+  - text: inner
+)");
+  write_doc("tier.ari", R"(meta: { name: Tier, min_libcvc: "0.0.0" }
+arena: { kind: bricks@1 }
+root:
+  - load: inner.ari
+    as: inner
+)");
+  const std::string path = write_doc("server.ari", R"(meta: { name: Server, min_libcvc: "0.0.0" }
+server: { publish: [board] }
+root:
+  - load: tier.ari
+    as: tier
+)");
+  cvc::app app;
+  ari::ServerDocument doc(app, "standup");
+  ASSERT_EQ(doc.read(path), "");
+  texts warned = doc.load(path);
+  for (std::uint64_t tick = 0; tick < 5; ++tick)
+    doc.step(tick, static_cast<double>(tick) * kTick);
+  for (std::string &w : doc.runtime().take_warnings())
+    warned.push_back(std::move(w));
+  const std::string tier = doc.prefix() + ".includes.tier";
+  const std::string why = "': arena: a relay plays no arena yet";
+  EXPECT_EQ(holding(warned, "a relay plays no arena yet"), 2) << lines(warned);
+  EXPECT_EQ(holding(warned, "mount '" + tier + why), 1) << lines(warned);
+  EXPECT_EQ(holding(warned, "mount '" + tier + ".includes.inner" + why), 1) << lines(warned);
+  EXPECT_EQ(doc.runtime().arena(tier), nullptr);
+  EXPECT_FALSE(there(app, tier + ".arena"));
+}
+
 // ── the Controls window ─────────────────────────────────────────────────────────────────────────
 
 namespace {

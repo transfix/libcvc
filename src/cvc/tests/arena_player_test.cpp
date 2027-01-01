@@ -16,6 +16,7 @@
 #include <clocale>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cvc/ariadne/arena.h>
 #include <cvc/ariadne/arena_player.h>
 #include <cvc/ariadne/arena_spec.h>
@@ -30,6 +31,7 @@
 #include <cvc/state/state_exec/value_cbor.h>
 #include <gtest/gtest.h>
 #include <initializer_list>
+#include <locale>
 #include <map>
 #include <memory>
 #include <set>
@@ -279,6 +281,69 @@ TEST(ArenaSpec, EveryKeyIsRead) {
                               f.flash, f.goalie, f.rescue, f.ball, f.neutral, f.fast}),
             (std::vector<int>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}));
   EXPECT_TRUE(same(s.block, block)) << "as written: a sandboxed application's process reads it";
+}
+
+// What a sandboxed application's process reads is the block's own: no key it does not have, in any
+// of its maps, and of two with one name the first, the one that counts.
+TEST(ArenaSpec, TheBlockItKeepsHasItsOwnKeysOnceEach) {
+  ra::arena_spec s;
+  lines warnings;
+  ASSERT_TRUE(ra::parse_arena_spec(
+      map({{"x-note", t("a comment")},
+           {"hz", t("60")},
+           {"mystery", map({{"hz", t("120")}})},
+           {"hz", t("240")},
+           {"rules", map({{"gravity", t("9.8")}, {"lives", t("2")}, {"lives", t("5")}})},
+           {"levels", map({{"x-note", list({"a", "b"})}, {"seed", t("42")}})},
+           {"controls", map({{"colour", t("red")}})},
+           {"draw", map({{"shapes", map({{"stars", t("s1")}, {"balls", t("s2")}})},
+                         {"frames", map({{"steel", t("9")}, {"gold", t("10")}})}})}}),
+      s, warnings));
+  EXPECT_EQ(warnings.size(), 5u) << "one for each unknown key, none for a comment";
+  EXPECT_EQ(s.game.rules.hz, 60);
+  EXPECT_EQ(s.game.rules.lives, 2u);
+  EXPECT_TRUE(same(s.block, map({{"hz", t("60")},
+                                 {"rules", map({{"lives", t("2")}})},
+                                 {"levels", map({{"seed", t("42")}})},
+                                 {"controls", map({})},
+                                 {"draw", map({{"shapes", map({{"balls", t("s2")}})},
+                                               {"frames", map({{"steel", t("9")}})}})}})));
+}
+
+// Nothing the block holds is long, so that it fits one message to a process.
+TEST(ArenaSpec, ATooLongTextOrListRefusesTheBlock) {
+  const auto refusal = [](Value block) {
+    ra::arena_spec s;
+    lines warnings;
+    return ra::parse_arena_spec(block, s, warnings) ? lines{"(taken)"} : warnings;
+  };
+  const Value longest = t(std::string(1024, 'a')), longer = t(std::string(1025, 'a'));
+  const std::string why = ": holds a text of more than 1024 characters";
+  const auto group = [](const Value &v) { return map({{"controls", map({{"group", v}})}}); };
+  const auto bind = [](const Value &v) { return map({{"draw", map({{"bind", v}})}}); };
+  const auto balls = [](const Value &v) {
+    return map({{"draw", map({{"shapes", map({{"balls", v}})}})}});
+  };
+  const auto keys = [](const Value &v) { return map({{"levels", map({{"rows", v}})}}); };
+  EXPECT_EQ(refusal(group(longest)), lines{"(taken)"});
+  EXPECT_EQ(refusal(bind(longest)), lines{"(taken)"});
+  EXPECT_EQ(refusal(balls(longest)), lines{"(taken)"});
+  EXPECT_EQ(refusal(keys(longest)), lines{"(taken)"});
+  EXPECT_EQ(refusal(group(longer)), lines{"arena.controls.group" + why});
+  EXPECT_EQ(refusal(bind(longer)), lines{"arena.draw.bind" + why});
+  EXPECT_EQ(refusal(balls(longer)), lines{"arena.draw.shapes.balls" + why});
+  EXPECT_EQ(refusal(keys(longer)), lines{"arena.levels.rows" + why});
+  const Value digits = t("11." + std::string(2000, '0')); // a number all the same
+  EXPECT_EQ(refusal(map({{"rules", map({{"ball_speed", digits}})}})),
+            lines{"arena.rules.ball_speed" + why});
+  EXPECT_EQ(refusal(map({{"bots", list({"1", "2", "3", "4"})}})), lines{"(taken)"});
+  EXPECT_EQ(refusal(map({{"bots", list({"1", "1", "1", "1", "1"})}})),
+            lines{"arena.bots: names more than 4 seats"});
+  const Value zeros = t(std::string(40, '0') + "1"); // in a list no key's limit sees it
+  Value bots = list({"2"});
+  bots.items.push_back(zeros);
+  EXPECT_EQ(refusal(map({{"bots", bots}})).size(), 1u);
+  EXPECT_NE(refusal(map({{"bots", bots}})), lines{"(taken)"});
 }
 
 // A seed is 64 bits: past 2^53 a double would lose its last digits.
@@ -811,8 +876,8 @@ TEST(ArenaMessage, WithoutABlockTheScopeHasNoArenaAnyMore) {
 }
 
 // A key the block has not may hold anything, and the encoder refuses what nests 64 deep: that key
-// does not cost a document its arena.
-TEST(ArenaMessage, AnIgnoredKeyNestedPastTheEncodersLimitCrosses) {
+// does not cost a document its arena, nor does one longer than a message may be.
+TEST(ArenaMessage, WhatTheBlockDoesNotHaveStaysBehind) {
   Value deep = t("bottom");
   for (int i = 0; i < 100; ++i) {
     Value outer;
@@ -820,11 +885,66 @@ TEST(ArenaMessage, AnIgnoredKeyNestedPastTheEncodersLimitCrosses) {
     outer.items.push_back(std::move(deep));
     deep = std::move(outer);
   }
-  const Value block = map({{"mystery", deep}, {"hz", t("60")}});
+  const Value huge = t(std::string(std::size_t{5} << 20, '.'));
+  Value block = map({{"mystery", deep},
+                     {"x-note", huge},
+                     {"hz", t("60")},
+                     {"rules", map({{"gravity", huge}, {"lives", t("2")}})}});
+  for (int i = 0; i < 1000; ++i)
+    block.entries.emplace_back("hz", t("240"));
+  ra::arena_spec s;
+  lines warnings;
+  ASSERT_TRUE(ra::parse_arena_spec(block, s, warnings));
+  const se::value_t message = ra::arena_message("a", &s.block, {});
+  EXPECT_LT(se::encode_cbor(message).size(), 256u);
   ra::arena_order out;
   std::string why;
-  ASSERT_TRUE(ra::read_arena_message(across(ra::arena_message("a", &block, {})), out, &why)) << why;
-  EXPECT_EQ(out.block.str("hz"), "60");
+  ASSERT_TRUE(ra::read_arena_message(across(message), out, &why)) << why;
+  EXPECT_TRUE(same(out.block, map({{"hz", t("60")}, {"rules", map({{"lives", t("2")}})}})));
+}
+
+// The longest block there is, and as many levels as a game has, are far below a frame of the
+// process's pipe, which nothing longer crosses (kSandboxFrameMax, 4 MiB).
+TEST(ArenaMessage, TheLongestGameFitsAFrameOfThePipe) {
+  const Value text = t(std::string(1024, 'a'));
+  Value shapes = map({}), rules = map({});
+  const arena::rules own;
+  for (const char *name : {"balls", "paddles", "goalie", "bricks", "lanes", "tags", "score",
+                           "lives", "level", "banner"})
+    shapes.entries.emplace_back(name, text);
+  for (const auto &[name, value] : std::vector<std::pair<const char *, double>>{
+           {"paddle_w", own.paddle_w},
+           {"goalie_scale", own.goalie_scale},
+           {"ball_r", own.ball_r},
+           {"brick_w", own.brick_w},
+           {"brick_h", own.brick_h},
+           {"ball_speed", own.ball_speed},
+           {"ball_min", own.ball_min},
+           {"ball_max", own.ball_max},
+           {"paddle_speed", own.paddle_speed},
+           {"angle_k", own.angle_k},
+           {"min_vy_share", own.min_vy_share},
+           {"autolaunch_s", own.autolaunch_s},
+           {"hold_s", own.hold_s},
+           {"stall_s", own.stall_s},
+           {"unstick_s", own.unstick_s},
+           {"unstick_cos", own.unstick_cos},
+           {"unstick_sin", own.unstick_sin},
+           {"split_cos", own.split_cos},
+           {"split_sin", own.split_sin}}) {
+    std::string digits = std::to_string(value); // with six decimals, then zeros
+    digits.resize(1024, '0');
+    rules.entries.emplace_back(name, t(digits));
+  }
+  const Value block = map({{"controls", map({{"group", text}})},
+                           {"rules", rules},
+                           {"levels", map({{"rows", text}})},
+                           {"draw", map({{"bind", text}, {"shapes", shapes}})}});
+  ra::arena_spec s;
+  lines warnings;
+  ASSERT_TRUE(ra::parse_arena_spec(block, s, warnings)) << (warnings.empty() ? "" : warnings[0]);
+  const std::vector<arena::level> levels(1000, level_at(3));
+  EXPECT_LT(se::encode_cbor(ra::arena_message("a", &s.block, levels)).size(), std::size_t{1} << 20);
 }
 
 TEST(ArenaMessage, WhatIsNoneOfOursIsRefused) {
@@ -900,15 +1020,41 @@ TEST(ControlBindings, PadInputsAreNumbersByName) {
     EXPECT_EQ(ra::pad_inputs_of(bad), readings()) << bad;
 }
 
-// A stick's fraction survives a process whose decimal point is a comma (a GUI toolkit sets it).
-TEST(ControlBindings, PadInputsDoNotFollowTheLocale) {
-  for (const char *name : {"de_DE.UTF-8", "de-DE", "German_Germany.1252", "fr_FR.UTF-8"})
-    if (std::setlocale(LC_NUMERIC, name))
-      break;
+namespace {
+struct comma_numpunct : std::numpunct<char> {
+  char do_decimal_point() const override { return ','; }
+};
+} // namespace
+
+// A stick's fraction survives a process whose decimal point is a comma (a GUI toolkit sets it): a
+// stream's, on every host...
+TEST(ControlBindings, PadInputsDoNotFollowTheGlobalCppLocale) {
+  const std::locale was =
+      std::locale::global(std::locale(std::locale::classic(), new comma_numpunct));
   const std::map<std::string, double> read = ra::pad_inputs_of(R"({"LeftX":-0.575})");
-  std::setlocale(LC_NUMERIC, "C");
+  std::locale::global(was);
   EXPECT_EQ(read, (std::map<std::string, double>{{"LeftX", -0.575}}));
 }
+
+// ... and the C library's, where a locale that writes one is installed. Emscripten has none.
+#ifndef __EMSCRIPTEN__
+TEST(ControlBindings, PadInputsDoNotFollowTheCLocale) {
+  bool comma = false;
+  for (const char *name :
+       {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "de-DE", "German", "fr_FR.UTF-8"}) {
+    char half[16] = {0};
+    if (std::setlocale(LC_NUMERIC, name))
+      std::snprintf(half, sizeof half, "%.1f", 0.5);
+    if ((comma = std::string(half) == "0,5"))
+      break;
+  }
+  const std::map<std::string, double> read = ra::pad_inputs_of(R"({"LeftX":-0.575})");
+  std::setlocale(LC_NUMERIC, "C");
+  if (!comma)
+    GTEST_SKIP() << "no locale with a decimal comma is installed";
+  EXPECT_EQ(read, (std::map<std::string, double>{{"LeftX", -0.575}}));
+}
+#endif
 
 TEST(ControlBindings, AnAbsentOrEmptyLeafIsTheDefault) {
   cvc::app app;

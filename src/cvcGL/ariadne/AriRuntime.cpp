@@ -896,6 +896,8 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
   // declared before app_rt_, so the Runtime it points at is destroyed first.
   app_rt_.set_backend(backend_);
   backend_.install(app_rt_.runtime(), *overlay_);
+  // The user may walk at any time (set_local_walk), in local_user::kRoom: no game plays there.
+  app_rt_.keep_local_room(true);
 #ifdef __EMSCRIPTEN__
   // docs/roadmap/ARIADNE_THEMES.md 5.3: the page follows the look (its loading screen and error
   // lines), and the page's prefers-color-scheme is the system's mode (frame()).

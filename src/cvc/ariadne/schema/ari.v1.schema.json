@@ -800,6 +800,7 @@
         "bots": {
           "type": ["array", "integer"],
           "items": {"type": "integer"},
+          "maxItems": 4,
           "description": "The seats a built-in player has for the whole game, 1 to 4, never the user's (default none)."
         },
         "controls": {

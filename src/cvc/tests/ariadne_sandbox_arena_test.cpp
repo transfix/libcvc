@@ -343,37 +343,45 @@ struct Shell {
           return m.serial;
     return 0;
   }
-  // Opens levels_doc and lets its init: end, with more writes than a drain applies: one drain has
-  // been, and the last write, the level, still waits. False when it did not come to that.
-  bool end_init_with_writes_left() {
-    start(levels_doc(3000));
-    if (!pump_until([&] { return at("waits") == "1"; }))
-      return false;
+  // Opens levels_doc and lets its init: end, with more writes than a drain applies: the shell has
+  // been told that it ended, and the last write, the level, still waits. Says what went otherwise.
+  static constexpr int kPads = 3000; // kSandboxApplyPerFrame and half as many again
+  testing::AssertionResult end_init_with_writes_left() {
     using clock = std::chrono::steady_clock;
-    const auto left = [&] {
-      const ca::SandboxReplica *const r = rt().sandbox_replica(sub);
-      return r ? r->stats().backlog : 0;
+    const auto no = [&](const std::string &what) {
+      return testing::AssertionFailure() << what << " (" << status() << ") " << error();
     };
+    start(levels_doc(kPads));
+    if (!pump_until([&] { return at("waits") == "1"; }))
+      return no("init: did not start");
+    const auto here = [&]() -> std::uint64_t { // its writes that came: applied, or waiting
+      const ca::SandboxReplica *const r = rt().sandbox_replica(sub);
+      const ca::SandboxReplicaStats s = r ? r->stats() : ca::SandboxReplicaStats();
+      return s.applied + s.backlog;
+    };
+    // A program of the scope starts there once init: has ended: when what it writes is here, so is
+    // the word of that end, sent before.
+    if (!rt().run_program_in_mount("game", "(state-set \"after\" 1)", nullptr))
+      return no("it runs no program");
+    const std::uint64_t before = here(), all = before + kPads + 2;
     put("go", "1");
     frame();
-    std::size_t was = 0;
     clock::time_point since = clock::now();
-    for (const clock::time_point end = since + 60s; clock::now() < end;) {
-      const std::size_t now = left();
-      const clock::duration still = clock::now() - since;
-      if (now != was) {
-        was = now;
-        since = clock::now();
-      } else if (now > ca::kSandboxApplyPerFrame && still > 200ms) {
-        frame();
-        return at("mine.1.rows") == rows('1');
-      } else if (now == 0 && still > 500ms) { // `go` came after the tick: another one
+    for (const clock::time_point end = since + 60s; here() < all;) { // and no drain meanwhile
+      if (clock::now() >= end)
+        return no("only " + std::to_string(here() - before) + " of its writes came");
+      if (here() == before && clock::now() - since > 2s) { // `go` came after the tick
         frame();
         since = clock::now();
       }
       std::this_thread::sleep_for(2ms);
     }
-    return false;
+    frame();
+    if (status() != "open")
+      return no("its end was not heard of");
+    if (at("mine.1.rows") != rows('1'))
+      return no("the drain applied all it wrote");
+    return testing::AssertionSuccess();
   }
   // `n` drains of a sixtieth of a second, each a frame of the game.
   void frames(int n) {
@@ -547,12 +555,13 @@ TEST_F(SandboxArenaProcess, ItPlaysTheLevelsItsInitLeft) {
 // applies: its game waits for the last.
 TEST_F(SandboxArenaProcess, ItsGameWaitsForAllItsInitWrote) {
   Shell s(dir);
-  ASSERT_TRUE(s.end_init_with_writes_left()) << s.status() << s.error();
+  ASSERT_TRUE(s.end_init_with_writes_left());
+  const std::string last = std::to_string(Shell::kPads - 1);
   EXPECT_EQ(s.run_of(s.sub), 0u);
   EXPECT_EQ(s.at("pad.0"), "0");
-  EXPECT_EQ(s.at("pad.2999"), "");
+  EXPECT_EQ(s.at("pad." + last), "");
   ASSERT_TRUE(s.played()) << s.status() << s.error();
-  EXPECT_EQ(s.at("pad.2999"), "2999");
+  EXPECT_EQ(s.at("pad." + last), last);
   EXPECT_EQ(s.at("arena.status.digest"), digest_of(rows('2')));
   const ca::SandboxReplica *const r = s.rt().sandbox_replica(s.sub);
   ASSERT_TRUE(r);
@@ -564,7 +573,7 @@ TEST_F(SandboxArenaProcess, ItsGameWaitsForAllItsInitWrote) {
 TEST_F(SandboxArenaProcess, AnInitWhoseWritesWereLostRunsAgain) {
   namespace se = cvc::state_exec;
   Shell s(dir);
-  ASSERT_TRUE(s.end_init_with_writes_left()) << s.status() << s.error();
+  ASSERT_TRUE(s.end_init_with_writes_left());
   const std::shared_ptr<ca::SandboxProcess> first = s.rt().sandbox_process(s.sub);
   ASSERT_TRUE(first);
   ASSERT_TRUE(first->send(se::make_dict({{"k", se::value_t(std::string("test.crash"))}})));
