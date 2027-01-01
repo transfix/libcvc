@@ -138,8 +138,8 @@ to the same bits as one without. `wind_force()` and `wind_torque()` give the las
 **The state as a model sees it.** For checking a model of the robot against MuJoCo (cvc::ph's
 floating base, `docs/PH_COMPOSE.md`, "Floating base"):
 
-- `set_state(qpos, qvel)` puts a state in, the commands and pushes kept, and begins the books again
-  there;
+- `set_state(qpos, qvel)` puts a state in (`qvel` empty: at rest), the commands, pushes and slots
+  kept; the books take it as no work, and the last step's readouts are cleared;
 - `accelerations()` is MuJoCo's `qacc` at the current state and commands (`mj_forward`, nothing
   steps), and `accelerations(false)` its `qacc_smooth`, the bodies and joints alone (no contacts,
   limits or dry friction);
