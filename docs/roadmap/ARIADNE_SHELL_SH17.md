@@ -1639,6 +1639,11 @@ SH17c is three PRs, each reviewable alone and each leaving the shell working:
     (`ProgramHost::dsl_names`: its builtins, the stdlib's modules and the intrinsics), and for
     init: those bound before the host verbs. The process binds each to a call, and the sandbox
     (`confine`) then binds the ones it may not call to SH12's refusal, exactly as in process.
+  - **State-path arguments.** Each call keeps its verb's marks (`path_native`): the `scope`
+    message carries the shell's verbs' masks (`path_args`, and `init_path_args` for init:), so
+    `@a.b` written in a marked argument crosses as the path `"a.b"`, as it reaches the verb in
+    process, and the node is not read there. A verb with no entry takes values, as under a shell
+    that sends none. SH12's refusal keeps the marks of the verb it replaces.
   - **The `-async` forms.** An `-async` form is its plain verb's call, returning a future.
   - **Values.** A value that does not cross (a closure, a native, a generator, a host object)
     fails the call in the process with a `TypeError`.

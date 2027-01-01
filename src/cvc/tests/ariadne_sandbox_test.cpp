@@ -685,6 +685,57 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
   EXPECT_GE(bound, 7) << "each context, the child's included, is filled by the host";
 }
 
+// at-paths validation finding 2: SH12's refusal keeps the state-path arguments of the verb it
+// replaces (path_native), as any wrapper of a native does, so @a.b written there is the path and
+// no node is read, in process and in an application's own process (whose calls are marked with
+// the shell's verbs' marks). Before, the refusal took values.
+TEST(AriadneSandbox, ARefusalKeepsItsVerbsStatePathArguments) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  const std::string box = "doc.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  se::channel_policy channels;
+  se::document_scope document;
+  ProgramHost::Hooks hooks;
+  hooks.fill = [](ProgramContext &pc, se::exec_group *) {
+    const auto ran = [](se::call_args) -> se::value_t { return se::value_t(std::string("ran")); };
+    se::builtins::register_fn(pc.env, "marked-verb", se::with_path_args(ran, 1));
+    se::builtins::register_fn(pc.env, "last-verb", se::with_path_args(ran, se::kLastPathArg));
+    se::builtins::register_fn(pc.env, "plain-verb", ran);
+  };
+  ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
+  se::async_scheduler &sched = app.exec_scheduler();
+  const std::shared_ptr<ProgramContext> pc =
+      host.make_context(box, sched, app.exec_async_host(), std::nullopt,
+                        std::make_shared<const NotifyScope>(), nullptr, nullptr, nullptr);
+  const auto marks = [&](const char *name) {
+    const se::value_t *v = pc->env->lookup(name);
+    const se::native_fn *fn = v ? std::get_if<se::native_fn>(&v->v) : nullptr;
+    return fn ? se::path_args_of(*fn) : 0xdeadu;
+  };
+  EXPECT_EQ(marks("marked-verb"), 1u);
+  EXPECT_EQ(marks("last-verb"), se::kLastPathArg);
+  EXPECT_EQ(marks("plain-verb"), 0u);
+  // ... and each is the refusal, @a.b there for a node that does not exist.
+  for (const std::string program :
+       {"(marked-verb @nowhere.x)", "(last-verb 1 @nowhere.x)", "(plain-verb @nowhere.x)"}) {
+    se::execute_options opts;
+    opts.env = pc->env;
+    opts.owner = host.owner();
+    opts.owner_root = host.root();
+    opts.root_path = box;
+    const int pid = sched.execute(program, opts);
+    sched.sync_run(100000, 5.0);
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    ASSERT_TRUE(info && info->status == se::process_status::failed) << program;
+    EXPECT_TRUE(
+        contains(se::exception_summary(sched.get_exit_exception(pid).value_or(se::value_t())),
+                 "PermissionError: "))
+        << program;
+    sched.reap(pid);
+  }
+}
+
 // ---- mounts: documents, imports, python:, datasets, scenes, requires: -----------------------
 
 const char *const kShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }

@@ -18,6 +18,9 @@
 //     of process as in (SH12);
 //   - a granted verb works, and a withdrawn one refuses at its next call; has? follows at once;
 //   - a granted data-load is checked as in process (#1758's URI and format checks, same text);
+//   - a granted verb's state-path arguments (path_native) hold as in process: @a.b written there
+//     crosses as the path, for a node that does not exist and for one that holds text, in init:
+//     too, and an unmarked verb's argument is the node's value;
 //   - each quantity of the call gate refuses its excess;
 //   - (ps) is confined in it, and merged into the shell's; the shell's (kill) stops its process;
 //   - a busy loop leaves the shell's frame time unchanged and posts the notice;
@@ -317,6 +320,35 @@ void register_feed_verb(cvc::app &app) {
       });
 }
 
+// Host verbs that say what they were given, each granted to the application: test-path-first's
+// argument 0 is a state path, test-path-last's last argument is one (kLastPathArg, as a -start
+// target's), and test-path-none takes values.
+void register_path_verbs(cvc::app &app) {
+  ca::register_action_intrinsics(
+      app, "test.path-verbs", [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        const auto said = [](const se::value_t &v) {
+          const auto *s = std::get_if<std::string>(&v.v);
+          return se::value_t(v.type_name() + (s ? " " + *s : std::string()));
+        };
+        se::builtins::register_fn(
+            env, "test-path-first",
+            se::with_path_args(
+                [said](se::call_args args) { return args.empty() ? se::value_t() : said(args[0]); },
+                1));
+        se::builtins::register_fn(env, "test-path-last",
+                                  se::with_path_args(
+                                      [said](se::call_args args) {
+                                        return args.empty() ? se::value_t() : said(args.back());
+                                      },
+                                      se::kLastPathArg));
+        se::builtins::register_fn(env, "test-path-none", [said](se::call_args args) {
+          return args.empty() ? se::value_t() : said(args[0]);
+        });
+      });
+}
+
+const std::vector<std::string> kPathVerbs = {"test-path-first", "test-path-last", "test-path-none"};
+
 const std::vector<std::string> kStreamVerbs = {"stream-open", "stream-info", "stream-close",
                                                "test-stream-feed"};
 
@@ -596,6 +628,44 @@ TEST_F(Programs, AGrantedDataLoadIsCheckedOutOfProcessAsInProcess) {
   EXPECT_TRUE(contains(out[0], "outside its own directory")) << out[0];
   EXPECT_TRUE(contains(out[1], "'m.vtk' is a .vtk file")) << out[1];
   EXPECT_EQ(out[2], "") << "the one on the list is called";
+}
+
+// at-paths validation finding 2: a granted verb's state-path arguments (path_native) hold out of
+// process as in process. The scope message carries each verb's marks (path_args, init_path_args),
+// and its process marks the verb's call with them, so @a.b written in a marked argument crosses as
+// the path "a.b": for a node that does not exist, for one that holds text, as the last argument
+// (kLastPathArg), and in init:. An unmarked verb gets the node's value. Before the marks crossed,
+// its process read the node there and the shell got nil or the node's text as the path.
+TEST_F(Programs, AHostVerbsStatePathArgumentsHoldOutOfProcessAsInProcess) {
+  const std::string doc = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+init: |
+  (state-set "init_got" (test-path-first @nowhere.y))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+  const std::string program =
+      "(begin (state-set \"a.b\" \"hello\")"
+      " (state-set \"got\" (json-encode (list (test-path-first @nowhere.x)"
+      " (test-path-first @a.b) (test-path-last 1 @a.b) (test-path-none @a.b)))))";
+  const auto outcome = [&](bool own) {
+    Shell s(dir, own, kPathVerbs);
+    register_path_verbs(s.app);
+    s.load();
+    EXPECT_TRUE(s.open(doc)) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    EXPECT_EQ(s.run(program), "");
+    EXPECT_TRUE(s.pump_until([&] {
+      return !val(s.app, s.sub + ".got").empty() && !val(s.app, s.sub + ".init_got").empty();
+    }));
+    return val(s.app, s.sub + ".got") + " init: " + val(s.app, s.sub + ".init_got");
+  };
+  const std::string in = outcome(false), out = outcome(true);
+  EXPECT_EQ(out, in);
+  EXPECT_EQ(out, "[\"string nowhere.x\",\"string a.b\",\"string a.b\",\"string hello\"]"
+                 " init: string nowhere.y");
 }
 
 // 4.5 the call gate's checks, each refusing its excess.
