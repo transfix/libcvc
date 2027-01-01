@@ -869,6 +869,29 @@ TEST_F(RunWithStdio, ALineAtATimeFromASlowProducerNeverStalls) {
   EXPECT_LE(stats.stalls, 1u) << "of " << stats.idle_waits << " waits";
 }
 
+TEST_F(RunWithStdio, AHostsOutputNeverStalls) {
+  // What a host sends in a posted call, as a program's output is (IO-9b), comes with no process
+  // step. The loop hears of the call; without that each line would wait out the 50 ms bound.
+  std::thread host([this] {
+    for (int i = 0; i < 20; ++i) {
+      std::this_thread::sleep_for(10ms);
+      sched.post_call([i](scheduler_base &s) {
+        s.host_send("stdout", value_t("line " + std::to_string(i) + "\n"), nullptr);
+        if (i == 19)
+          s.host_send("done", value_t(std::string("all")), nullptr);
+      });
+    }
+  });
+  const result r = run(R"S((begin (msg-recv "done") nil))S", "");
+  host.join();
+  std::string want;
+  for (int i = 0; i < 20; ++i)
+    want += "line " + std::to_string(i) + "\n";
+  EXPECT_EQ(r.out, want);
+  EXPECT_GT(stats.idle_waits, 0u);
+  EXPECT_LE(stats.stalls, 1u) << "of " << stats.idle_waits << " waits";
+}
+
 TEST_F(RunWithStdio, AWakeLeftQueuedDoesNotStopALaterRun) {
   // The writer's wakes during the exit drain post queries no pass of the loop takes; one applied
   // in a later run of the scheduler must not stop that run.

@@ -10,6 +10,9 @@
 #              has gone, and cvc exec ends with status 1, not a signal
 # gone-result  cvc exec (sleeps, then its result) | proc_echo exit 0: the result line finds the
 #              reader gone, and the status is 1
+# spawn        proc_echo out 2000000 | cvc exec (a program it starts, with its own stdin and stdout:
+#              proc-spawn's "inherit", IO-9b) | proc_echo count: every byte through, past every
+#              queue on the way, each of which is bounded
 foreach(v CVC ECHO WORK CASE)
   if(NOT DEFINED ${v})
     message(FATAL_ERROR "cvc_exec_stdio_pipeline: -D${v}= is required")
@@ -86,6 +89,23 @@ elseif(CASE STREQUAL "gone-result")
   endif()
   if(NOT err MATCHES "cvc exec: stdout")
     fail("want a line on stderr saying stdout's reader has gone")
+  endif()
+elseif(CASE STREQUAL "spawn")
+  # One line of 2000000 bytes would be cut by read-line's bound, so stdin comes as bytes. The
+  # script's value is nil: nothing is written after what the program wrote.
+  file(WRITE "${WORK}/spawn.sx" "(begin
+  (set p (proc-spawn \"${ECHO}\" (list \"echo\")
+           (dict \"binary\" #t \"stdio\" (dict \"stdin\" \"inherit\" \"stdout\" \"inherit\"))))
+  (set x (msg-recv (get-attr p \"exit\")))
+  (if (= (get-attr x \"code\") 0) nil (str x)))
+")
+  execute_process(COMMAND "${ECHO}" out 2000000
+                  COMMAND "${CVC}" exec --stdin bytes --proc-allow "${ECHO} echo" -f "${WORK}/spawn.sx"
+                  COMMAND "${ECHO}" count
+                  OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 120)
+  string(STRIP "${out}" out)
+  if(NOT codes STREQUAL "0;0;0" OR NOT out STREQUAL "2000000")
+    fail("want 2000000 bytes through the script's program")
   endif()
 else()
   message(FATAL_ERROR "cvc_exec_stdio_pipeline: no case ${CASE}")

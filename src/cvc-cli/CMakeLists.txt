@@ -133,6 +133,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
              COMMAND cvc-cli exec --proc-allow-any -e "(get-attr (proc-run \"${_echo}\" (list \"print\" \"x\")) \"code\")")
     set_tests_properties(cvc_exec_proc_allow_any_warns PROPERTIES PASS_REGULAR_EXPRESSION
       "cvc exec: --proc-allow-any: the script may run any program on this computer, with any arguments.*cvc exec: the script: 1 program run, 1 through unbounded lines")
+    # proc-spawn (IO-9b): the script uses the program while it runs, and the run waits for it; one
+    # the script leaves running is stopped, so the command ends.
+    add_test(NAME cvc_exec_proc_spawn
+             COMMAND cvc-cli exec --proc-allow "${_echo} echo"
+                     -e "(let ((p (proc-spawn \"${_echo}\" (list \"echo\")))) (msg-send (get-attr p \"stdin\") \"from-a-channel\") (msg-close (get-attr p \"stdin\")) (let ((m (msg-recv (get-attr p \"stdout\")))) (str-concat \"got:\" (get-attr m \"payload\") \":\" (str (get-attr (msg-recv (get-attr p \"exit\")) \"code\")))))")
+    set_tests_properties(cvc_exec_proc_spawn PROPERTIES PASS_REGULAR_EXPRESSION "got:from-a-channel:0")
+    add_test(NAME cvc_exec_proc_spawn_left_running
+             COMMAND cvc-cli exec --proc-allow "${_echo} sleep {int}"
+                     -e "(begin (proc-spawn \"${_echo}\" (list \"sleep\" \"600000\")) (str-concat \"le\" \"ft\"))")
+    set_tests_properties(cvc_exec_proc_spawn_left_running PROPERTIES
+      PASS_REGULAR_EXPRESSION "left" TIMEOUT 60)
     if(WIN32)
       # A host's own command line on Windows (5.10) is read by the C runtime's rules, as its
       # narrow argv was: a batch file's partly quoted program path and '""' inside quotes start
@@ -182,7 +193,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     endif()
     # cvc exec in pipelines (IO-2d): proc_echo writes its stdin or reads its stdout, or leaves
     # before it is done (cvc_exec_stdio_pipeline.cmake says what each case checks).
-    foreach(_case lines bytes gone gone-result)
+    foreach(_case lines bytes gone gone-result spawn)
       add_test(NAME cvc_exec_stdio_pipeline_${_case}
                COMMAND ${CMAKE_COMMAND} "-DCVC=$<TARGET_FILE:cvc-cli>" "-DECHO=${_echo}"
                        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_stdio_pipeline/${_case}"
