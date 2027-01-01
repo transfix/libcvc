@@ -944,12 +944,12 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
       apply_requeue(e.key, std::move(msg), 0);
     return;
   }
-  // IO-1: a closed key, drained, answers at once with its end.
-  if (!channels_.empty())
-    if (const detail::channel_table::entry *f = channels_.find(e.key); f && f->closed) {
-      post_end(e.key, e.from, e.pid, e.seq, end_answer(*f));
-      return;
-    }
+  // IO-1: a closed key, drained, answers at once with its end; so does a name of the host's that
+  // has ended and kept no state (IO-9b).
+  if (const channel_end *const end = channel_closed(e.key)) {
+    post_end(e.key, e.from, e.pid, e.seq, end_answer(*end));
+    return;
+  }
   remote_waiters_[e.key].push_back(remote_waiter{e.from, e.pid, e.seq, e.deadline});
   if (router_)
     router_->note_remote_waiters(1);

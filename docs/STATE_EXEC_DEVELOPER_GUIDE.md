@@ -2955,9 +2955,10 @@ sched.drop_handle("proc:3");
 - A reserved channel is forgotten by itself once it is closed and read out, so a document that
   starts many programs doesn't gather their channels.
 - A reserved name with no channel therefore **has ended**: `msg-recv` gives nil, `msg-send` and
-  `msg-close` find it closed. A late reader never waits for ever.
-- A strict channel policy lets reserved names through: no document can declare a name made at run
-  time.
+  `msg-close` find it closed. A late reader never waits for ever, in the channel's own group or in
+  another.
+- A strict channel policy lets reserved names through, in every group of the document: no document
+  can declare a name made at run time.
 - A policy's `host_sends` makes a channel the host's alone to send on. A program's `msg-send` or
   `print` there is a `PermissionError`, and a post from another thread or group is dropped and
   counted, so nothing forges what a program wrote or its exit.

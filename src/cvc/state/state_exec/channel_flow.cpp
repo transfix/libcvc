@@ -248,13 +248,16 @@ void channel_table::drop_bare(const std::string &key) {
     erase(key);
 }
 
-void channel_table::reserve(std::string prefix) {
-  if (!prefix.empty() && std::find(reserved_.begin(), reserved_.end(), prefix) == reserved_.end())
-    reserved_.push_back(std::move(prefix));
+bool channel_table::reserve(std::string prefix) {
+  if (prefix.empty() || std::find(reserved_.begin(), reserved_.end(), prefix) != reserved_.end())
+    return false;
+  reserved_.push_back(std::move(prefix));
+  return true;
 }
 
-bool channel_table::reserved(std::string_view key) const noexcept {
-  for (const std::string &p : reserved_)
+bool channel_table::reserved_by(std::span<const std::string> prefixes,
+                                std::string_view key) noexcept {
+  for (const std::string &p : prefixes)
     if (key.size() > p.size() && key.substr(0, p.size()) == p && key[p.size()] >= '0' &&
         key[p.size()] <= '9')
       return true;
