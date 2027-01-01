@@ -1130,6 +1130,10 @@ TEST(StdioFamily, AHostsOwnBindingIsLeftBehindWhenItAsks) {
       slot::channel(kIn, true), slot::channel("mine"), slot::channel(kErr, true)));
   const int thrown_away =
       start(std::make_shared<stdio_binding>(slot::channel(kIn, true), slot::null(), slot::host()));
+  slot crossed = slot::channel(kErr, true);
+  crossed.taken_from = stdio_name::err;
+  const int swapped = start(std::make_shared<stdio_binding>(slot::channel(kIn, true), crossed,
+                                                            slot::channel(kErr, true)));
   family_options asks;
   asks.host_stdio = true;
   const auto why = [&](int pid, const family_options &fo) {
@@ -1140,7 +1144,9 @@ TEST(StdioFamily, AHostsOwnBindingIsLeftBehindWhenItAsks) {
   EXPECT_EQ(why(no_input, asks), "");
   EXPECT_NE(why(programs, asks).find("stdio"), std::string::npos);
   EXPECT_NE(why(thrown_away, asks).find("stdio"), std::string::npos);
-  for (const int pid : {hosts, no_input, programs, thrown_away}) {
+  EXPECT_NE(why(swapped, asks).find("stdio"), std::string::npos)
+      << "its stdout is the host's stderr, which a new home would not know";
+  for (const int pid : {hosts, no_input, programs, thrown_away, swapped}) {
     EXPECT_NE(why(pid, {}).find("stdio"), std::string::npos) << "a snapshot that didn't ask";
     sched.kill(pid);
   }

@@ -2573,8 +2573,11 @@ struct Runtime::Impl {
     ~GuestsHost() { set(nullptr); }
   };
   std::map<std::string, cvc::state_exec::stdio_sink> guest_sinks_; // by label. Host thread
-  // Give what the writers queued to the host's sink: while it has room, or all of it.
+  // Give what the writers queued to the host's sink: while it has room, up to about kGuestPass
+  // bytes of what was there as it began, or all of that.
+  static constexpr std::size_t kGuestPass = std::size_t{64} * 1024;
   bool pump_guests(bool all);
+  bool pumping_guests_ = false; // in it now. Host thread
   bool guests_wait();
   // Runtime::wake(), from any thread, and the scheduler wait_for_work() is waiting in now.
   std::mutex wake_m_;
@@ -2595,6 +2598,16 @@ struct Runtime::Impl {
   // go, keeping the stdin that no program has read: before the channels are released (a load, an
   // unload) or their home changes (a move).
   void reset_stdio();
+  // The scopes with a pump, whose programs may be bound.
+  std::vector<std::string> stdio_scopes() const;
+  // Whether a program of `scope`, or of one inside it, runs in any of the document's groups.
+  bool runs_in(const std::string &scope);
+  // A load: its reset_stdio() left what it keeps running (a module's on_tick:, an application, an
+  // action in flight) bound to keys nothing moves. Pumps again for those of `scopes`; and once the
+  // new tree is in, and what it dropped has stopped, none for the rest.
+  void resume_stdio(const std::vector<std::string> &scopes);
+  void forget_idle_stdio();
+  std::vector<std::string> stdio_resumed_; // until forget_idle_stdio()
   // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
   // file_dialog: widgets. A stack drawn after the document (emit_dialogs), the top one taking the
   // input and every other window drawn disabled. Only the host thread opens, draws and answers
@@ -8890,7 +8903,8 @@ void Runtime::Impl::render() {
     clear_settings_holes(std::string()); // ARIADNE_SHELL.md 4.8 planted afresh as the walk meets
                                          // each mount
     data_bound_.clear(); // the new tree's load:s bind theirs as they first draw
-    drop_mount_ticks(); // §12 the old tree's module ticks the new one does not keep
+    drop_mount_ticks();  // §12 the old tree's module ticks the new one does not keep
+    forget_idle_stdio(); // IO-3 nor their stdout and stderr
     // ARIADNE_SHELL.md 4.6 the new tree's load:s publish their command lines again as the walk
     // meets them (plan_windows_menu, above, found them and what they hold).
     prepared_mounts_.clear();
@@ -17400,8 +17414,10 @@ Runtime::Impl::~Impl() {
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
     kill_and_reap(ag->group->sched(), "tearing down");
-  try { // what its programs wrote last (IO-3)
+  try { // what its programs, and what writes beside them, wrote last (IO-3)
     reset_stdio();
+    guests_.set(nullptr);
+    pump_guests(true);
   } catch (const std::exception &e) {
     teardown_note("tearing down", "writing its programs' last output", e.what());
   }
@@ -20361,6 +20377,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   // queued stays. A global's state is the app's, and stays; a document at the app's root has no
   // prefix, and every key is its own. Its stdout and stderr are written first, and the stdin none
   // of its programs has read is kept for the next (IO-3).
+  const std::vector<std::string> scopes = m_->stdio_scopes();
   m_->reset_stdio();
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
@@ -20412,6 +20429,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  m_->resume_stdio(scopes);
   return warnings;
 }
 
@@ -21047,9 +21065,10 @@ cvc::state_exec::stdio_ptr Runtime::Impl::stdio_for(const std::string &scope) {
                          se::default_stdio_policy(se::stdio_name::out));
     home.declare_channel(s.pump->key(se::stdio_name::err),
                          se::default_stdio_policy(se::stdio_name::err));
-    if (reads)
+    if (reads) {
       s.driver->put_unread(std::move(stdin_unread_));
-    stdin_unread_.clear();
+      stdin_unread_.clear();
+    }
   }
   return s.pump->binding();
 }
@@ -21061,11 +21080,20 @@ bool Runtime::Impl::has_runnable() {
 bool Runtime::Impl::pump_guests(bool all) {
   namespace se = cvc::state_exec;
   StdioGuests &g = *guests_.all;
-  bool moved = false;
+  if (std::exchange(pumping_guests_, true))
+    return false; // the host's sink wrote here itself: the pass it is in, or the next, takes it
+  const std::shared_ptr<void> pumped(nullptr, [this](void *) { pumping_guests_ = false; });
+  bool moved = false, rest = false;
   std::unique_lock<std::mutex> lock(g.m);
   for (const se::stdio_name n : {se::stdio_name::out, se::stdio_name::err}) {
     StdioGuests::Queue &q = g.queues[StdioGuests::index(n)];
-    while (!q.texts.empty() && stdio_host_.sink) {
+    // What was there as the pass began: a writer on another thread may add more as fast.
+    std::size_t bytes = 0;
+    for (std::size_t left = q.texts.size(); left > 0 && stdio_host_.sink; --left) {
+      if (!all && bytes >= kGuestPass) {
+        rest = true;
+        break;
+      }
       se::stdio_sink &sink = guest_sinks_[q.texts.front().label];
       if (!sink.write)
         sink = stdio_host_.sink(q.texts.front().label, q.texts.front().label);
@@ -21075,6 +21103,7 @@ bool Runtime::Impl::pump_guests(bool all) {
       const std::string text = std::move(q.texts.front().text);
       q.texts.pop_front();
       q.bytes -= text.size();
+      bytes += text.size();
       moved = true;
       if (gone)
         continue;
@@ -21085,6 +21114,8 @@ bool Runtime::Impl::pump_guests(bool all) {
   }
   if (moved)
     g.room.notify_all();
+  if (rest)
+    wake(); // the host's next wait for work ends at once
   if (g.dropped >= g.warn_at) {
     const std::uint64_t lost = g.dropped;
     g.warn_at = lost * 10;
@@ -21115,6 +21146,8 @@ Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
       if (std::this_thread::get_id() == g->thread) { // the host's: nobody else empties it
         Impl &host = *g->host;                       // which goes on this thread alone
         while (!q.fits(text.size())) {
+          if (host.pumping_guests_)
+            break; // the host's sink wrote here itself: nothing empties it meanwhile
           lock.unlock();
           if (!host.pump_guests(false)) {
             if (host.stdio_host_.interrupted && host.stdio_host_.interrupted()) {
@@ -21140,6 +21173,13 @@ Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
     q.texts.push_back({label, std::string(text)});
     q.bytes += text.size();
     g->host->wake();
+    if (std::this_thread::get_id() == g->thread) {
+      // On the host's own thread it goes out now, as the sink has room: the loop may not run for a
+      // while, or ever (a Python program before its host.run(), or one that raises there).
+      Impl &host = *g->host;
+      lock.unlock();
+      host.pump_guests(false);
+    }
     return true;
   };
 }
@@ -21201,6 +21241,66 @@ void Runtime::Impl::reset_stdio() {
   stdio_.clear();
 }
 
+std::vector<std::string> Runtime::Impl::stdio_scopes() const {
+  std::vector<std::string> scopes;
+  for (const auto &[scope, s] : stdio_)
+    scopes.push_back(scope);
+  return scopes;
+}
+
+bool Runtime::Impl::runs_in(const std::string &scope) {
+  namespace se = cvc::state_exec;
+  if (!group_ && !used_scheduler_)
+    return false; // nothing ran yet
+  const std::string rel = se::process_scope(scope, prefix);
+  std::vector<se::async_scheduler *> scheds{&current_sched()};
+  for (const auto &ag : action_groups_)
+    scheds.push_back(&ag->group->sched());
+  for (const auto &sg : spawn_groups_)
+    if (sg->group)
+      scheds.push_back(&sg->group->sched());
+  for (se::async_scheduler *const sched : scheds) {
+    std::optional<se::async_scheduler::pump_owner_scope> token;
+    try {
+      token.emplace(*sched);
+    } catch (const std::runtime_error &) {
+      return true; // another thread runs it now
+    }
+    for (const se::process_info &p : sched->list_processes())
+      if (p.owner == owner_ && !se::is_finished(p.status) &&
+          (rel.empty() || path_under(p.scope, rel)))
+        return true;
+  }
+  return false;
+}
+
+void Runtime::Impl::resume_stdio(const std::vector<std::string> &scopes) {
+  for (const std::string &scope : scopes)
+    if (runs_in(scope)) {
+      stdio_for(scope);
+      stdio_resumed_.push_back(scope);
+    }
+}
+
+void Runtime::Impl::forget_idle_stdio() {
+  for (const std::string &scope : std::exchange(stdio_resumed_, {})) {
+    const auto it = stdio_.find(scope);
+    if (it == stdio_.end() || runs_in(scope))
+      continue;
+    std::optional<cvc::state_exec::async_scheduler::pump_owner_scope> token;
+    try {
+      token.emplace(current_sched());
+    } catch (const std::runtime_error &) {
+      continue; // it stays until the next load
+    }
+    write_out(it->second);
+    if (scope == prefix)
+      stdin_unread_ = it->second.driver->take_unread();
+    it->second.pump->release();
+    stdio_.erase(it);
+  }
+}
+
 void Runtime::set_stdio(DocumentStdio io) {
   if (!io) {
     clear_stdio();
@@ -21208,9 +21308,7 @@ void Runtime::set_stdio(DocumentStdio io) {
   }
   assert_outside_pump(m_->app, m_->group_.get());
   Impl &m = *m_;
-  std::vector<std::string> scopes; // whose programs may be running, bound already
-  for (const auto &[scope, s] : m.stdio_)
-    scopes.push_back(scope);
+  const std::vector<std::string> scopes = m.stdio_scopes();
   m.reset_stdio();
   m.pump_guests(true); // to the ends they were written for
   m.guest_sinks_.clear();
@@ -21227,9 +21325,7 @@ void Runtime::clear_stdio() {
   Impl &m = *m_;
   if (!m.stdio_on_)
     return;
-  std::vector<std::string> scopes;
-  for (const auto &[scope, s] : m.stdio_)
-    scopes.push_back(scope);
+  const std::vector<std::string> scopes = m.stdio_scopes();
   m.reset_stdio();
   m.guests_.set(nullptr); // what writes beside the programs does it itself again
   m.pump_guests(true);
@@ -21313,8 +21409,11 @@ bool Runtime::Impl::any_goes_on(cvc::state_exec::async_scheduler &sched,
     const std::optional<se::process_info> p = sched.get_process_info(pid);
     if (!p || p->status != se::process_status::waiting || !p->waiting_on)
       return true; // ready, awaiting a call or a frame, or ended and not reaped yet
-    // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender.
+    // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender,
+    // "lock /<key>" for a lock.
     const std::string &on = *p->waiting_on;
+    if (on.rfind("lock /", 0) == 0)
+      return false; // no time limit (a deadline, above): its holder goes on, or nobody releases it
     const bool receives = on.rfind("msg ", 0) == 0;
     if (!receives && on.rfind("send ", 0) != 0)
       return true;

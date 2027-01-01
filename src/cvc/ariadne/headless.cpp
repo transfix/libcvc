@@ -86,12 +86,18 @@ HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options) {
       next = clock::now(); // nothing to pace
   }
 
+  // A signal ends on_tick: with the run: the exit's own frames aren't paced.
+  if (!how.signal.empty())
+    doc.stop_ticks();
   // The applications in processes of their own run the handlers the signal reached there.
+  if (from_os)
+    doc.finish_signals(options.finish_seconds);
+  if (options.ending)
+    options.ending();
+  // What is left has its own time, whatever those handlers took.
   const auto until =
       clock::now() + std::chrono::duration_cast<clock::duration>(
                          std::chrono::duration<double>(std::max(0.0, options.finish_seconds)));
-  if (from_os)
-    doc.finish_signals(options.finish_seconds);
   const auto left = [&] {
     return std::max(0.0, std::chrono::duration<double>(until - clock::now()).count());
   };
@@ -106,6 +112,11 @@ HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options) {
     how.status = rt.exit_code();
     if (how.status == 0 && rt.init_failed())
       how.status = 1;
+    // The reader may have left, or the disk filled up, with the last of it.
+    if (how.status == 0 && !told_gone && doc.stdout_gone()) {
+      how.signal = "SIGPIPE";
+      how.status = kSigpipeStatus;
+    }
   }
   return how;
 }

@@ -388,6 +388,23 @@ TEST(DocumentStdio, AReloadKeepsTheEnds) {
   EXPECT_EQ(ears.text(), "\"old\"\n\"new init\"\n\"new\"\n");
 }
 
+// A host that goes on without its output's reader (arigl's window): what is printed after it left
+// is dropped, and print doesn't raise.
+TEST(DocumentStdio, AHostMayGoOnWithoutItsReader) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  out.close_r();
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("unread");
+  d.art.set_stdio(edge_stdio(edge, /*read_stdin=*/true, /*drop_when_gone=*/true));
+  d.load(once("(print 0)") + kRoot);
+  ASSERT_TRUE(d.until([&] { return edge.gone(se::stdio_name::out); }));
+  d.art.run_program("(begin (print 1) (print 2) (state-set \"done\" 1))");
+  EXPECT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+  EXPECT_FALSE(d.art.runtime().stdout_gone());
+  d.art.clear_stdio();
+}
+
 // A module or an application that a reload leaves running goes on being heard: its on_tick: is the
 // one that was there, and no new program starts beside it. In the app's group, and in the
 // document's own.
@@ -1084,6 +1101,56 @@ TEST(Headless, AProgramABlocksThreadMayWakeHoldsTheRun) {
   EXPECT_EQ(h.got, "\"sent\"\n") << h.doc->warnings();
 }
 
+// ... as may the threads of a program that drives the document from outside it (a Python one).
+TEST(Headless, AProgramAHostsThreadMayWakeHoldsTheRun) {
+  REQUIRE_HOST();
+  Headless h("woken_by_a_host");
+  h.doc->load(kRoot);
+  h.doc->art.expect_messages();
+  h.doc->art.run_program("(print (msg-recv \"go\"))");
+  h.read_all();
+  std::thread late([&app = h.doc->app] {
+    std::this_thread::sleep_for(1500ms);
+    app.exec_router().post_message(se::resolve_channel_key("ui.docs.io", "go"),
+                                   se::value_t(std::string("sent")));
+  });
+  end_after(h, 20);
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  late.join();
+  EXPECT_EQ(h.got, "\"sent\"\n") << h.doc->warnings();
+}
+
+// Such a program's own work each frame holds the run for as long as it says it has some.
+TEST(Headless, AHostsWorkEachFrameHoldsTheRun) {
+  REQUIRE_HOST();
+  Headless h("kept");
+  h.doc->load(kRoot);
+  int n = 0;
+  h.doc->art.add_frame_hook([&] {
+    if (++n == 12)
+      h.doc->art.keep_running(false);
+  });
+  h.doc->art.keep_running(true);
+  h.read_all();
+  end_after(h, 20);
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_GE(n, 12);
+  EXPECT_LE(n, 20) << "and no longer";
+}
+
+// What writes beside the programs gives the last of its own as the loop ends, and it goes out.
+TEST(Headless, WhatItsHostGivesLastGoesOut) {
+  REQUIRE_HOST();
+  Headless h("ending");
+  h.doc->load(kRoot);
+  h.doc->art.run_program("(begin (print 1) (quit))");
+  const Runtime::StdioWriter write = h.doc->art.runtime().stdio_writer("beside");
+  h.options.ending = [&] { write(se::stdio_name::out, "half a line"); };
+  h.read_all();
+  EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
+  EXPECT_EQ(h.got, "1\n[beside] half a line\n");
+}
+
 // S9: the reader of stdout leaves. The printer doesn't fill a queue no one reads: the run ends
 // with SIGPIPE's status, on every system.
 TEST(Headless, AReaderThatLeftEndsTheRun) {
@@ -1529,16 +1596,15 @@ TEST(StdioWriter, PastItsQueueStdoutWaitsAndStderrDrops) {
   ears.room = 1;
   EXPECT_TRUE(d.until([&] { return written.load(); }));
   other.join();
-  d.frame();
+  EXPECT_TRUE(d.until([&] { return !d.art.runtime().stdio_waits(); })) << "a pass moves a part";
   EXPECT_EQ(ears.text(se::stdio_name::out, "python"), half + half + "from another thread\n");
   EXPECT_EQ(ears.text(se::stdio_name::err, "python"), half + half);
   EXPECT_NE(d.warnings().find("5 bytes"), std::string::npos) << d.warnings();
 
   ears.said.clear();
   EXPECT_TRUE(write(se::stdio_name::out, half + half));
-  EXPECT_TRUE(write(se::stdio_name::out, "the host's own\n")) << "it makes the room itself";
-  EXPECT_EQ(ears.said.size(), 1u);
-  d.frame();
+  EXPECT_TRUE(write(se::stdio_name::out, "the host's own\n"));
+  EXPECT_EQ(ears.said.size(), 2u) << "on the host's thread it goes out as it is written";
   ears.room = 0;
   EXPECT_TRUE(write(se::stdio_name::out, half + half));
   stop = true;

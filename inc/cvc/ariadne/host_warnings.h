@@ -70,6 +70,10 @@ public:
   void use_edge(cvc::state_exec::stdio_edge *edge);
   // Wait until what went to stderr is written, or its reader has gone, at most `seconds`.
   bool flush(double seconds = 2.0);
+  // The host's own last lines, on stderr, each with its newline: behind what went there before and
+  // through the same edge, so a reader that stopped reading holds the host's end up for the 2 s its
+  // edge has to end, and no longer.
+  void say(const std::string &lines);
 
   // A warning while the document runs: to every place above, each of its lines labelled and
   // escaped (labelled_lines).
@@ -109,6 +113,7 @@ public:
 private:
   void write_log(const std::string &kind, std::string_view text); // "<time> <runtime>: <kind>: ..."
   void write_stderr(const std::string &kind, std::string_view text);
+  void own_edge(); // the edge stderr's lines go through, made at the first where none was given
   void take(const char *kind, const std::string &text, const std::string &mount, std::size_t &n);
 
   std::string runtime_;
@@ -117,6 +122,7 @@ private:
   std::FILE *log_ = nullptr;
   bool toStderr_ = false;
   bool summary_ = true;                              // summarize() says how many lines there were
+  bool crlf_ = false;                                // Windows: a line's end, through own_
   cvc::state_exec::stdio_edge *edge_ = nullptr;      // where stderr's lines go: use_edge's, or
   std::unique_ptr<cvc::state_exec::stdio_edge> own_; // this one's, made at the first
   std::size_t stderrDropped_ = 0;

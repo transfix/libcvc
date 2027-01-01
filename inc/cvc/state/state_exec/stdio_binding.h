@@ -65,19 +65,26 @@ struct stdio_slot {
   /// The host made this key for its edge: its first use declares 6.4's default policy. On a null
   /// slot, that its host has no stdin to give.
   bool host_owned = false;
+  /// The host's slot this one was taken from, where that isn't its own name's: a child's stdout
+  /// that is its parent's stderr (spawn-opts). Unset for a name's own.
+  std::optional<stdio_name> taken_from;
   /// The key came through a read-only grant (mode: ro): it may be received on, never closed,
   /// as the grantee itself may not close it (IO-1). Only a stdin slot can be one.
   bool read_only = false;
 
   static stdio_slot host() { return {}; }
-  static stdio_slot null(bool host_owned = false) { return {kind::null, {}, host_owned, false}; }
+  static stdio_slot null(bool host_owned = false) {
+    return {kind::null, {}, host_owned, std::nullopt, false};
+  }
   static stdio_slot channel(std::string key, bool host_owned = false, bool read_only = false) {
-    return {kind::channel, std::move(key), host_owned, read_only};
+    return {kind::channel, std::move(key), host_owned, std::nullopt, read_only};
   }
   bool bound() const noexcept { return k != kind::host; }
+  /// Whether it is as its host made it: the host's own, for its own name.
+  bool as_hosts() const noexcept { return host_owned && !taken_from; }
   friend bool operator==(const stdio_slot &a, const stdio_slot &b) {
     return a.k == b.k && a.key == b.key && a.host_owned == b.host_owned &&
-           a.read_only == b.read_only;
+           a.taken_from == b.taken_from && a.read_only == b.read_only;
   }
 };
 
@@ -98,10 +105,11 @@ struct stdio_binding {
   /// Whether any slot is bound (a channel or null).
   bool any_bound() const noexcept { return in.bound() || out.bound() || err.bound(); }
   /// Whether every bound slot is the host's own: a key it made for its edge, or a stdin at its end
-  /// (null), whoever left it so. Not one a program gave (spawn-opts), nor an output it threw away.
+  /// (null), whoever left it so. Not one a program gave (spawn-opts), the host's other output
+  /// among them, nor an output it threw away.
   bool host_edge() const noexcept {
     const auto hosts = [](const stdio_slot &s) {
-      return !s.bound() || (s.k == stdio_slot::kind::channel && s.host_owned);
+      return !s.bound() || (s.k == stdio_slot::kind::channel && s.as_hosts());
     };
     return (in.k == stdio_slot::kind::null || hosts(in)) && hosts(out) && hosts(err);
   }

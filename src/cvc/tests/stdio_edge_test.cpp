@@ -486,6 +486,60 @@ TEST(StdioEdge, FinishGivesUpAtItsLimitAndCountsWhatIsLeft) {
   EXPECT_FALSE(called_late);
 }
 
+// What finish gave up on, a later write by the host or a library in it would wait for as long:
+// drop_stuck() puts the null device there, and at the other output where the two are one pipe.
+TEST(StdioEdge, AStuckOutputIsDroppedForTheRestOfTheProcess) {
+  for (const bool one_pipe : {false, true}) {
+    os_pipe in, out, err;
+#if defined(_WIN32)
+    int second = _dup(one_pipe ? out.w : err.w);
+#else
+    int second = ::dup(one_pipe ? out.w : err.w);
+#endif
+    late_reader late(out.r, 20s); // a write that still waits there fails this, not the whole run
+    stdio_edge edge(pipes(in.r, out.w, second));
+    ASSERT_TRUE(edge.write(stdio_name::out, std::string(1 << 20, 'a')));
+    EXPECT_FALSE(edge.stuck(stdio_name::out));
+    EXPECT_FALSE(edge.finish(100ms));
+    EXPECT_TRUE(edge.stuck(stdio_name::out));
+    EXPECT_EQ(edge.stuck(stdio_name::err), one_pipe);
+    edge.drop_stuck();
+#if defined(_WIN32)
+    const bool dropped = !edge.writer_detached();
+#else
+    const bool dropped = true;
+#endif
+    if (dropped) {
+      const auto t0 = std::chrono::steady_clock::now();
+      EXPECT_TRUE(put(out.w, std::string(1 << 20, 'b')));
+      EXPECT_TRUE(put(second, one_pipe ? std::string(1 << 20, 'c') : "still read\n"));
+      EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+    }
+    late.cancelled = true;
+    os_pipe::close_fd(second);
+    out.close_w(); // the pipe's end, should it be reading
+    late.t.join();
+    err.close_w();
+    EXPECT_EQ(slurp(err.r), one_pipe || !dropped ? "" : "still read\n");
+  }
+}
+
+// A write that fails with its reader still there says why (a full disk, a descriptor not open for
+// it); a reader that left is the ordinary end of a pipeline, and says nothing.
+TEST(StdioEdge, AWriteThatFailedSaysWhy) {
+  os_pipe in, out, err;
+  err.close_r();
+  stdio_edge edge(pipes(in.r, out.r, err.w)); // the read end: no write to it succeeds
+  edge.write(stdio_name::out, "lost\n");
+  edge.write(stdio_name::err, "nobody\n");
+  EXPECT_TRUE(edge.finish(60s));
+  EXPECT_TRUE(edge.gone(stdio_name::out));
+  EXPECT_NE(edge.write_error(stdio_name::out), "");
+  EXPECT_TRUE(edge.gone(stdio_name::err));
+  EXPECT_EQ(edge.write_error(stdio_name::err), "");
+  EXPECT_EQ(edge.lost_bytes(), 12u);
+}
+
 TEST(StdioEdge, FinishReturnsAsSoonAsAllIsWritten) {
   os_pipe in, out;
   stdio_edge edge(pipes(in.r, out.w, out.w));
