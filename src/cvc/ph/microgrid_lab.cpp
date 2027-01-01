@@ -26,7 +26,8 @@ namespace ph {
 
 namespace {
 
-const std::vector<line_spec> kChain = {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}};
+// The four-DGU chain's lines, built on each call: a namespace-scope vector would be process-wide state.
+std::vector<line_spec> chain_lines() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
 
 double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
 
@@ -127,7 +128,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
   microgrid_lab_result r;
   r.scenario = sc;
   const law_ptr dgu = reference_dgu();
-  const microgrid now = make_microgrid(dgu, 4, kChain);
+  const microgrid now = make_microgrid(dgu, 4, chain_lines());
   const microgrid lone = make_microgrid(dgu, 1, {});
   rng g(sc.seed);
 
@@ -189,7 +190,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
     if (bus < 0 || bus >= 4)
       throw std::invalid_argument("cvc::ph: a microgrid lab candidate joins bus " +
                                   std::to_string(bus) + " of four");
-    std::vector<line_spec> lines = kChain;
+    std::vector<line_spec> lines = chain_lines();
     lines.push_back({bus, 4, sc.added_line_r, sc.added_line_l});
     const microgrid m = make_microgrid(dgu, 5, lines);
     const std::vector<card_entry> spec = {
@@ -200,7 +201,7 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
         {"work", summary::total_work, {}}};
     r.spec = spec;
     const std::map<std::string, vecd> supplied = {{"dgu4", added},
-                                                  {"line" + std::to_string(kChain.size()), {0.0}}};
+                                                  {"line" + std::to_string(chain_lines().size()), {0.0}}};
     lab_candidate c;
     c.name = "bus" + std::to_string(bus);
 
