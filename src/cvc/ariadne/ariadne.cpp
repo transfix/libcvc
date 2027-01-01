@@ -3767,7 +3767,8 @@ struct Runtime::Impl {
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
   // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
-  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  // resolved for this frame: its colours read, its picture published. None: the text alone. For
+  // the main window's canvas (main_canvas_w_), which has no item, at the pointer (§8.4).
   void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
@@ -3809,14 +3810,17 @@ struct Runtime::Impl {
     // The menubar already has a menu of this title (fem_gallery.ari's own "Windows"): the items go
     // at the end of that one, after a separator, rather than in a second menu of the same name.
     bool merged = false;
-    // The windows no menu item of the document already toggles: title, resolved open-state and
-    // raise paths.
+    // The windows no menu item of the document already toggles: title (its label), resolved
+    // open-state and raise paths.
     struct Item {
       std::string title, open_path, raise_path;
       // Listed only while this key is "1": a mount's scene window (ARIADNE_SHELL.md 4.3), at
       // <sub>.ariadne.scene, which only a host that drew its scene sets. Elsewhere (ari's
       // terminals, a scene adapter that draws no mounted scene) the window never shows.
       std::string when_path;
+      // Its bind:, which titles it in place of its label (window_title), and the scope that
+      // resolves in.
+      std::string bind, scope;
     };
     std::vector<Item> items;
     // The windows a `repeat:` makes (conference_roster's per-peer cameras): their template in
@@ -4534,7 +4538,9 @@ struct Runtime::Impl {
   // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
   // over last frame, for the main view's right-click menu.
   Widget main_canvas_w_;
-  const Widget *main_canvas_from_ = nullptr;
+  // The block's own it was made from, held: a closed application's widget, freed, could give a
+  // new one its address, and so its tooltip and handlers, were the key a bare pointer.
+  std::shared_ptr<const Widget> main_canvas_from_;
   MainWindow main_canvas_look_;
   CanvasEmitted main_canvas_got_;
   // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
@@ -4856,8 +4862,13 @@ struct Runtime::Impl {
     std::string id, title, open_path, raise_path;
     std::string own_title; // without its application's name before it, for its group (SH19)
   };
-  std::vector<RepeatedWindow> repeated_windows(); // this frame's instances
-  bool windows_menu_has_items();                  // anything to list this frame
+  // This frame's instances; without `titled`, only how many (their titles left empty).
+  std::vector<RepeatedWindow> repeated_windows(bool titled = true);
+  bool windows_menu_has_items(); // anything to list this frame
+  // §5.9 a window's title as its title bar shows it (emit_node's Kind::Window): what its bind:
+  // gives, a state path or a read-lane expression, in `scope`; else `label`.
+  std::string window_title(const std::string &label, const std::string &bind,
+                           const std::string &scope);
   bool windows_menu_listed(const WindowsMenuPlan::Item &it); // its when_path, if any, is "1"
   void emit_windows_menu(const std::string &title);
   void emit_windows_menu_items();
@@ -7446,9 +7457,17 @@ void Runtime::Impl::emit_node(const Widget &w) {
 // tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
 // loaded, and when it failed, there is no picture.
 void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  // §8.4 the main window's canvas is drawn behind the windows, not as an item: its tooltip goes at
+  // the pointer, which emit_canvas gives one only while main_canvas_event says is over it and over
+  // no window (in the application's scope, for one in front).
+  const bool at_pointer = &w == &main_canvas_w_;
   const TooltipSpec &sp = w.tooltip_spec;
   if (!sp.any()) {
-    if (!text.empty())
+    if (text.empty())
+      return;
+    if (at_pointer)
+      backend->set_main_window_tooltip(text.c_str(), nullptr);
+    else
       backend->set_tooltip(text.c_str());
     return;
   }
@@ -7462,7 +7481,8 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   colour(sp.color_src, o.color);
   colour(sp.background_src, o.background);
   colour(sp.border_src, o.border);
-  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) &&
+      (at_pointer || backend->item_shows_tooltip())) {
     const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
     const std::string name =
         sp.image_bind.empty()
@@ -7491,7 +7511,10 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   }
   if (text.empty() && o.image.empty())
     return;
-  backend->set_tooltip_styled(text.c_str(), o);
+  if (at_pointer)
+    backend->set_main_window_tooltip(text.c_str(), &o);
+  else
+    backend->set_tooltip_styled(text.c_str(), o);
 }
 
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
@@ -9173,6 +9196,8 @@ void Runtime::Impl::plan_windows_menu() {
                            resolve_bind(scope, "tree." + id + ".raise")});
         if (mount && id == kSceneWindowId) // the loader's scene window, shown as its scene is
           windows.back().when_path = resolve_bind(scope, "ariadne.scene");
+        windows.back().bind = w.bind; // titled as its title bar is, as the menu is drawn
+        windows.back().scope = scope;
         p.any_closable = p.any_closable || w.closable;
         in_menubar = false;
         break;
@@ -9258,7 +9283,21 @@ void Runtime::Impl::plan_windows_menu() {
   scene_plan_ = std::move(scene_plan);
 }
 
-std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
+std::string Runtime::Impl::window_title(const std::string &label, const std::string &bind,
+                                        const std::string &scope) {
+  if (bind.empty())
+    return label;
+  std::string t;
+  if (is_expr(bind)) {
+    const ScopedTo in(*this, scope, nullptr); // the read lane reads state, in the window's scope
+    t = eval_text(bind);
+  } else {
+    t = read_string(app, resolve_at(scope, bind));
+  }
+  return t.empty() ? label : t;
+}
+
+std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows(bool titled) {
   std::vector<RepeatedWindow> out;
   for (const auto &[tmpl, scope] : windows_menu.repeated) {
     // The instances its windows are drawn with this frame.
@@ -9277,14 +9316,8 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       if (windows_menu.toggled.count(r.open_path))
         continue;
       // Its title as the window shows it: the bound one (a peer's name), else its label.
-      r.title = fill(tmpl->label);
-      if (!tmpl->bind.empty()) {
-        const std::string bind = fill(tmpl->bind);
-        const std::string t =
-            is_expr(bind) ? eval_text(bind) : read_string(app, resolve_at(scope, bind));
-        if (!t.empty())
-          r.title = t;
-      }
+      if (titled)
+        r.title = window_title(fill(tmpl->label), fill(tmpl->bind), scope);
       out.push_back(std::move(r));
     }
   }
@@ -9319,7 +9352,10 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
         r.raise_path = resolve_bind(scope, "tree." + id + ".raise");
         if (windows_menu.toggled.count(r.open_path))
           continue;
-        r.title = fill(w->label.empty() ? id : w->label);
+        // As its title bar has it: nicotina's sign-in window reads "Sign in to NAME (HOST)", by
+        // the site it is for, where its label names no site.
+        if (titled)
+          r.title = window_title(fill(w->label.empty() ? id : w->label), fill(w->bind), scope);
         r.own_title = r.title;
         if (!app_name.empty())
           r.title = app_name + ": " + r.title;
@@ -9339,7 +9375,7 @@ bool Runtime::Impl::windows_menu_has_items() {
                      [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
          !frame_apps.empty() ||
          ((!windows_menu.repeated.empty() || !windows_menu.repeated_mounts.empty()) &&
-          !repeated_windows().empty());
+          !repeated_windows(/*titled=*/false).empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -9397,8 +9433,8 @@ void Runtime::Impl::emit_windows_menu_items() {
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
     if ((quit_apps.empty() || app_running(it.open_path)) && // §5.25 a quit application's come
         windows_menu_listed(it))                            // back with it
-      entries.push_back(
-          {std::string(), it.title, it.open_path, it.raise_path, innermost_app(it.open_path)});
+      entries.push_back({std::string(), window_title(it.title, it.bind, it.scope), it.open_path,
+                         it.raise_path, innermost_app(it.open_path)});
   for (RepeatedWindow &r : repeated_windows()) {
     const int k = innermost_app(r.open_path);
     entries.push_back({r.id, k >= 0 && !r.own_title.empty() ? r.own_title : r.title, r.open_path,
@@ -10651,6 +10687,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   slot.source = r.source;
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
   for (const std::string &warning : r.warnings) { // its own parse's, named as the mount's
+    // §5.7 an optional requires: entry this host lacks is no fault: the document said it copes,
+    // and (has? NAME) tells it. Such a note stays in mounts() (ari test --mounted reports it) and
+    // `ari check` names it, but the bell does not get it: a document that lists many (nicotina's
+    // e2ee-* verbs, on a browser page that keeps no keys) would fill it each time it opens.
+    if (is_optional_requirement_warning(warning))
+      continue;
     cvc::notification n;
     n.text = warning;
     n.level = 1;
@@ -14742,7 +14784,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
   const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
   const Widget *own = spec ? spec->canvas.get() : nullptr;
   const MainWindow &look = d.look;
-  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_.get() ||
       look.canvas_bind != main_canvas_look_.canvas_bind ||
       look.canvas_has_view != main_canvas_look_.canvas_has_view ||
       look.canvas_fit != main_canvas_look_.canvas_fit ||
@@ -14764,7 +14806,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     }
     o.fit = look.canvas_fit;
     o.y_up = look.canvas_y_up;
-    main_canvas_from_ = own;
+    main_canvas_from_ = spec ? spec->canvas : nullptr;
     main_canvas_look_ = look;
   }
   const std::array<float, 4> area = backend->main_window_area();
@@ -14799,9 +14841,16 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     e.warning = std::move(warning);
     return e;
   };
+  // §8.4 its on_hover_end:, as a widget's: kept while the pointer is over it, run once it is not.
+  const auto note_hover = [&] {
+    if (main_canvas_got_.over && !main_canvas_w_.on_hover_end.empty())
+      hovered_now[ctx.instance] =
+          HoverEnd{main_canvas_w_.on_hover_end, current_prefix(), current_functions()};
+  };
   if (plan) { // 5.2 its list, its handlers and its pick: are the application's
     const ScopedTo in(*this, plan->scope, plan->functions);
     main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    note_hover();
     // Its pictures' load state is its own: its main_window.status, not the document's (in the
     // shell's tree, so a sandboxed one's reaches its process as the shell's write).
     const auto mirror = [&](const char *leaf, const std::string &v) {
@@ -14814,6 +14863,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     return;
   }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  note_hover();
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
 
@@ -16214,7 +16264,7 @@ int Runtime::Impl::bring_to_front(const std::string &scope, bool behind, std::st
       ++raised;
     }
   }
-  for (const RepeatedWindow &r : repeated_windows())
+  for (const RepeatedWindow &r : repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
       raise(r.raise_path, false);
       ++raised;
@@ -16368,7 +16418,7 @@ bool Runtime::Impl::app_has_window(const std::string &sub) const {
         (drawn_last(it.raise_path) ||
          (!it.when_path.empty() && front != sub && read_string(app, it.when_path) == "main")))
       return true;
-  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows())
+  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, sub) && read_bool_or(app, r.open_path, 1) != 0 &&
         drawn_last(r.raise_path))
       return true;

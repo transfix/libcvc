@@ -132,3 +132,7 @@ cvc_add_fuzzer(fuzz_arena_snapshot)
 # 12. A hand-made level's rows (ARIADNE_CANVAS_CV10.md 9.5, BK1): rows to grid, its alphabet, its
 # shape and its digest. Seeded with generated levels' rows and the fallbacks.
 cvc_add_fuzzer(fuzz_arena_level)
+
+# 13. What a host's stdio edge parses from the OS (docs/roadmap/ARIADNE_STDIO.md S9, IO-2b): its
+# stdin splitter (lines, bytes, a console's CRLF and ^Z) and its terminal escaper over chunks.
+cvc_add_fuzzer(fuzz_stdio_edge)

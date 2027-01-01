@@ -1323,10 +1323,11 @@ jobs:
 
   # cvc::physics::mujoco_robot (docs/MUJOCO.md): a minimal libcvc with CVC_WITH_MUJOCO on, from
   # cvcpkg's mujoco and mujoco-menagerie only, running the Go2's tests (standing on flat and sloped
-  # height fields, pushes, the energy books, determinism), the G1's walking policy (parity with
-  # mjchar's numpy walker, and walking), `cvc mujoco`, and its pycvc binding
-  # (test_pycvc_mujoco.py, the gym's reset and step). No other lane turns MuJoCo on. Only when the
-  # robot's code, what it stands on, its build or this file changed.
+  # height fields, pushes, the energy books, determinism, and a Go2 in a Jolt world both ways,
+  # hence Jolt here too), the G1's walking policy (parity with mjchar's numpy walker, walking, and
+  # its contact slots), `cvc mujoco`, and its pycvc binding (test_pycvc_mujoco.py, the gym's reset
+  # and step). No other lane turns MuJoCo on. Only when the robot's code, what it stands on, its
+  # build or this file changed.
   mujoco:
     if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'MuJoCo robot (Go2, linux)' }}
@@ -1380,13 +1381,13 @@ jobs:
         with:
           version: latest
 
-      - name: Install cvcpkg, cmake/ninja, boost, pegtl, mujoco, the Menagerie, Python and SWIG
+      - name: Install cvcpkg, cmake/ninja, boost, pegtl, Jolt, mujoco, the Menagerie, Python and SWIG
         if: steps.paths.outputs.run == 'true'
         run: |
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           mkdir -p "$MJ_DEPS"
-          for p in boost pegtl mujoco mujoco-menagerie python312 numpy-cp312 swig; do
+          for p in boost pegtl joltphysics mujoco mujoco-menagerie python312 numpy-cp312 swig; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$MJ_DEPS" --config release --link shared \
               --no-fallback-to-source 2>&1 | tail -3
@@ -1412,6 +1413,9 @@ jobs:
             2>&1 | tee configure.log
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
+          # The Go2 in a Jolt world (MujocoWorldContact) needs Jolt; without it those tests skip.
+          grep -q "cvc::physics Jolt backend ENABLED" configure.log \
+            || { echo "::error::the configure did not find cvcpkg's Jolt"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
             physics_legged_test cvc-cli pycvc -j"$(nproc)"
 
@@ -3466,6 +3470,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
+              stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
           # Jolt is built without RTTI, as are the two libcvc files that subclass its classes
           # (src/cvc/CMakeLists.txt), so that typeinfo exists nowhere and libcvc.so fails to
@@ -3563,6 +3569,7 @@ jobs:
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
               state_exec_channel_flow_test
+              stdio_edge_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3589,6 +3596,7 @@ jobs:
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
         state_exec_channel_flow_test
+        stdio_edge_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test

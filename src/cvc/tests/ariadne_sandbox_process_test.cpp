@@ -12,14 +12,15 @@
 // and ari-sandbox: it starts and answers; on Windows it imports no user32 or gdi32; another
 // build is refused; it dies with the shell, and lives on after the thread that started it ends; a
 // crash, a crash at start-up, an exit, no Hello and a pipe it stops reading each stop it with the
-// reason; the 17th is refused; its pid range; its log; the idle process's memory.
+// reason; the 17th is refused; its pid range; its log; the idle process's memory; a variant found
+// from an install's prefix whose lib/ is a link.
 //
 // Most tests start ari-sandbox-test, the same program with test hooks (src/ari-sandbox), from
 // beside this test. The import check and the memory reading use ari-sandbox itself.
 //
 // Run with --sh17-helper, this program is the tests' stand-in shell: it starts a sandbox process
 // from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
-// killed.
+// killed. Run with --sh17-where NAME, it prints where the shell finds the variant NAME.
 
 #include "temp_path.h"
 
@@ -70,6 +71,7 @@
 #include <cerrno>
 #include <csignal>
 #include <unistd.h>
+extern char **environ;
 #endif
 
 namespace ca = cvc::ariadne;
@@ -177,6 +179,14 @@ int run_helper() {
   std::fflush(stdout);
   for (;;)
     std::this_thread::sleep_for(1h);
+}
+
+// --sh17-where NAME: where the shell would find the sandbox variant NAME (sandbox_binary), from
+// wherever this copy of the program runs ("" for nowhere).
+int run_where(const char *name) {
+  std::printf("%s\n", cvc::process::path_utf8(ca::sandbox_binary(name)).c_str());
+  std::fflush(stdout);
+  return 0;
 }
 
 #if defined(_WIN32)
@@ -568,6 +578,63 @@ TEST(AriSandbox, TheShellFindsItNextToLibcvcAndItAnswers) {
   const std::vector<std::string> caps = p->hello().capabilities;
   EXPECT_EQ(std::find(caps.begin(), caps.end(), "test"), caps.end()) << "no test hooks in it";
   EXPECT_TRUE(p->ping(10.0));
+}
+
+// SH17d-7b a variant installed with its host is found from an install's prefix whose lib/ is a
+// link to the libcvc the host runs with, as publish-cvcpkg.yml's ari-media check lays one out:
+// bin/ with the program and the variant, libcvc's directory linked in as lib/, first on the
+// loader's path. A copy of this program, run there with --sh17-where, finds the variant beside
+// itself. macOS's dyld names libcvc by its real path, past the link, so looking beside libcvc
+// alone found nothing there, and the shell started ari-sandbox, with no players (ari-media 4.0.21
+// to 4.0.24 published no macOS package). The variant's name is made up: the build tree may hold
+// ari-sandbox-media beside libcvc itself.
+TEST(AriSandbox, AVariantInstalledBesideTheProgramIsFoundThroughALinkedLib) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "a Windows install has cvc.dll in bin/, beside the program";
+#else
+  namespace fs = std::filesystem;
+  const fs::path libdir = fs::canonical(CVC_TEST_LIBCVC_DIR); // libcvc's, from the build
+  const fs::path self = cvc::process::self_path();
+  ASSERT_FALSE(self.empty());
+  const fs::path prefix = cvc_test::own_temp_path("sh17_prefix");
+  fs::create_directories(prefix / "bin");
+  fs::create_directory_symlink(libdir, prefix / "lib");
+  const fs::path program = prefix / "bin" / self.filename();
+  fs::copy_file(self, program);
+  fs::permissions(program, fs::perms::owner_all, fs::perm_options::add);
+  const char *name = "ari-sandbox-prefix-probe";
+  std::ofstream(prefix / "bin" / name) << "a stand-in: only found, never run\n";
+  const std::string want = cvc::process::path_utf8(fs::canonical(prefix / "bin" / name));
+
+  cvc::process::RunRequest req;
+  req.program = program;
+  req.args = {"--sh17-where", name};
+  req.timeout = 120;
+  const std::string lib = cvc::process::path_utf8(prefix / "lib");
+  const std::vector<std::string> loader = {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"};
+  for (char **e = environ; e && *e; ++e) {
+    const std::string kv = *e;
+    const std::string::size_type eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0)
+      continue;
+    const std::string key = kv.substr(0, eq);
+    if (std::find(loader.begin(), loader.end(), key) == loader.end())
+      req.env.emplace_back(key, kv.substr(eq + 1));
+  }
+  for (const std::string &key : loader) {
+    const char *was = std::getenv(key.c_str());
+    req.env.emplace_back(key, was && *was ? lib + ":" + was : lib);
+  }
+  const cvc::process::RunResult r = cvc::process::run(req);
+  std::error_code ec;
+  fs::remove_all(prefix, ec);
+  ASSERT_TRUE(r.started) << r.error;
+  ASSERT_EQ(r.code, 0) << r.signal << " " << r.err;
+  std::string got = r.out;
+  while (!got.empty() && (got.back() == '\n' || got.back() == '\r'))
+    got.pop_back();
+  EXPECT_EQ(got, want) << "libcvc is at " << libdir << "; the program at " << program;
+#endif
 }
 
 // 4.2, 4.7: win32k lockdown (SH17e) needs a process that loads neither user32 nor gdi32. Its
@@ -1939,6 +2006,8 @@ TEST_F(OwnProcessShell, TheTerminalHostsRunItWithItsOwnProcess) {
 int main(int argc, char **argv) {
   if (argc >= 2 && std::string(argv[1]) == "--sh17-helper")
     return run_helper();
+  if (argc >= 3 && std::string(argv[1]) == "--sh17-where")
+    return run_where(argv[2]);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

@@ -4803,7 +4803,10 @@ requires:
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
 entry warns (`optional requirement NAME is not available on this host`), which `ari test`
-reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+reports as a note and does not fail a document on (§13). It is not posted to the bell (§5.24):
+the document said it copes, and on a host that lacks many such entries (nicotina's `e2ee-*`
+verbs, on a browser page with no key store) the bell would fill each time the document opened.
+`ari check` names them. A `scene:` on a host with no scene
 adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
 entry's warning already says so. An entry is one of:
 
@@ -5198,6 +5201,11 @@ others, with no menu items to write:
   desktop's window manager, picking a window shows it in front of the others: a closed one opens,
   and an open one stays open and comes to the front. The window's X closes it, so a
   `closable: false` window can't be closed from the menu.
+- Each item is the title the window's title bar shows: what its `bind:` gives (a state path, or an
+  expression read in the window's scope), else its label. nicotina's sign-in window,
+  `window: Sign in to TX.WTF` with `bind: app.signin_title`, is listed as its title bar reads,
+  "Sign in to NAME (HOST)" for the site it is for, not by its label. libcvc 4.0.24 and earlier
+  list a repeated window (below) by its `bind:`, and every other window by its label.
 - It lists only the windows no menu item of the document already toggles. A document with its own
   "Settings" or "View" menu bound to `tree.<id>.open` (`lsystem_forest.ari`,
   `conference_roster.ari`) keeps it, and the Windows menu lists only the windows that menu leaves
@@ -7158,7 +7166,9 @@ menubar:
   `path` (the state path of what posted it) is what the bell names it by.
 - **What posts on its own:**
   - Every runtime warning (a broken expression, a resident that stopped, `AppRuntime`'s own),
-    at level warn, named by the document that raised it.
+    at level warn, named by the document that raised it. So does each warning a mounted
+    document's load gives, but for an optional `requires:` entry this host lacks (§5.7): that one
+    is a note, kept in `Runtime::mounts()` for `ari test --mounted`, not posted.
   - A job started with `cvc::schedule_published_job` (§1.9 of the library ports roadmap: the
     DSL's `-start` forms, fe_lab's jobs) when it ends: a failure always, as an error; a job that
     ran a second or more, as info; a cancelled one never. Its text is "<what>: <status>", where

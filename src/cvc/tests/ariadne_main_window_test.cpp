@@ -853,6 +853,41 @@ TEST(MainWindowCanvas, ATerminalGetsItAndAMonoTerminalShowsNone) {
   fs::remove_all(dir);
 }
 
+// §8.4 its on_hover_end: runs once the pointer leaves it, onto a window, as a widget's: not while
+// the pointer is over it, and once.
+TEST(MainWindowCanvas, ItsHoverEndRunsWhenThePointerLeaves) {
+  std::string text = kCanvasDoc;
+  const std::string at = "    pick: desk.picked\n";
+  ASSERT_NE(text.find(at), std::string::npos);
+  text.insert(text.find(at), "    on_hover_end: |\n"
+                             "      (state-set \"desk.left\" (str-concat (if (is-null (state-get "
+                             "\"desk.left\")) \"\" (state-get \"desk.left\")) \"x\"))\n");
+  const TempPath dir("ariadne_main_window_canvas_hover_end");
+  const fs::path doc = write_doc(dir, "desk.ari", text);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, false)); // home
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "") << "the pointer is still over it";
+  rt.post_input(press(InputEvent::Kind::MouseMove, 120.0f, 100.0f, true)); // onto a window
+  EXPECT_TRUE(pump_until(rt, [&] { return peek(app, "ui.desk.desk.left") == "x"; }))
+      << "its on_hover_end: ran: " << peek(app, "ui.desk.desk.left");
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.desk.desk.left"), "x") << "once";
+  fs::remove_all(dir);
+}
+
 // A picture by URI loads through the picture cache and is handed over once it is in.
 TEST(MainWindowRuntime, APictureByUriIsHandedOverOnceLoaded) {
   const TempPath dir("ariadne_main_window_picture");
@@ -2319,6 +2354,308 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
       << "ari draws no scene: the colour";
   EXPECT_EQ(screen.find("Racer \xE2\x80\x94 Driving"), std::string::npos) << "not in front";
   fs::remove_all(dir);
+}
+
+// ---- §8.4 the main window's canvas's tooltip, in a terminal ------------------------------------
+
+namespace {
+
+// `doc` with `from` replaced by `to`, once; empty when `from` is not in it.
+std::string with(std::string doc, const std::string &from, const std::string &to) {
+  const std::size_t at = doc.find(from);
+  return at == std::string::npos ? std::string() : doc.replace(at, from.size(), to);
+}
+
+// The last row of a screen render_to_string drew, where FTXUI puts a tooltip.
+std::string last_row(const std::string &screen) {
+  std::string s = screen;
+  while (!s.empty() && s.back() == '\n')
+    s.pop_back();
+  const std::size_t at = s.rfind('\n');
+  return at == std::string::npos ? s : s.substr(at + 1);
+}
+
+} // namespace
+
+// §8.4 the main window's canvas shows its tooltip: as a canvas: widget does, its tokens filled in
+// for the shape under the pointer (home, with its tip; docs, with none), on the tooltip line at
+// the screen's foot, while the pointer is over no window; over a window, none. Without colour
+// (§5.12) nothing is drawn there, so there is nothing to show one for.
+TEST(MainWindowTerminal, TheCanvasShowsItsTooltipOverNoWindow) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip");
+  const std::string tip_doc =
+      with(with(kTermCanvasDoc, "    pick: desk.picked\n",
+                "    pick: desk.picked\n    tooltip: \"{shape} at {cx},{cy}: {tip}\"\n"),
+           "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the home square }");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  for (const FtxuiBackend::Options::Palette palette :
+       {FtxuiBackend::Options::Palette::Rgb24, FtxuiBackend::Options::Palette::Mono}) {
+    const bool mono = palette == FtxuiBackend::Options::Palette::Mono;
+    SCOPED_TRACE(mono ? "without colour" : "in colour");
+    cvc::app app;
+    AppRuntime art(app, "ui.desk");
+    FtxuiBackend be(palette_options(palette));
+    art.set_backend(be);
+    const std::vector<std::string> warns = art.load(doc.string());
+    EXPECT_TRUE(warns.empty()) << warns.front();
+    Runtime &rt = art.runtime();
+    be.render_to_string(rt, 80, 24);
+    const auto move = [&](int x, int y) {
+      be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Move, x, y, 0));
+    };
+    const auto shows = [&](const std::string &want) {
+      return term_until(be, rt, 80, 24, [&] { return be.tooltip() == want; });
+    };
+    move(6, 3); // (52, 56): home
+    if (mono) {
+      for (int i = 0; i < 5; ++i) {
+        be.render_to_string(rt, 80, 24);
+        rt.drain();
+      }
+      EXPECT_EQ(be.tooltip(), "") << "no canvas drawn, so none under the pointer";
+      continue;
+    }
+    const std::string home = "home at 52,56: the home square";
+    EXPECT_TRUE(shows(home)) << "the tooltip line says: " << be.tooltip();
+    const std::string text = be.render_to_string(rt, 80, 24);
+    EXPECT_NE(last_row(text).find(home), std::string::npos) << "at the foot:\n" << text;
+    move(20, 4); // (164, 72): docs, which has no tip
+    EXPECT_TRUE(shows("docs at 164,72: ")) << "the tooltip line says: " << be.tooltip();
+    int wx = 0, wy = 0;
+    ASSERT_TRUE(be.find_text("notes body", wx, wy));
+    move(wx + 1, wy); // in the window: no shape there, but the tooltip: would still say where
+    EXPECT_TRUE(shows("")) << "over a window, the canvas's is not shown: " << be.tooltip();
+  }
+  fs::remove_all(dir);
+}
+
+// §10.2 the main window's canvas's tooltip: as a map keeps its options on the tooltip line, as a
+// widget's does (tvision draws them from render_tooltip's cells).
+TEST(MainWindowTerminal, ItsTooltipKeepsItsOptions) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip_options");
+  const std::string tip_doc =
+      with(kTermCanvasDoc, "    pick: desk.picked\n",
+           "    pick: desk.picked\n    tooltip: { text: \"{shape}\", background: \"#202428\" }\n");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Move, 6, 3, 0)); // home
+  EXPECT_TRUE(term_until(be, rt, 80, 24, [&] { return be.tooltip() == "home"; }))
+      << "the tooltip line says: " << be.tooltip();
+  EXPECT_TRUE(be.tooltip_styled()) << "with its options";
+  fs::remove_all(dir);
+}
+
+// §8.4 the windows keep the pointer from the canvas behind them, in a terminal as under ImGui: a
+// middle press on a window does not make the canvas hovered again, a focused widget's tooltip
+// does not hide the canvas's while the pointer rests on the canvas, and while a combo's list is
+// open the pointer is the UI's wherever it is. (A right press there opens the window's menu.)
+TEST(MainWindowTerminal, TheWindowsKeepThePointerFromTheCanvas) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_tip_ui");
+  const std::string tip_doc =
+      with(with(with(kTermCanvasDoc, "    pick: desk.picked\n",
+                     "    pick: desk.picked\n    tooltip: \"{shape} at {cx},{cy}: {tip}\"\n"),
+                "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the home square }"),
+           "    size: [200, 96]\n    children:\n      - text: notes body\n",
+           "    size: [240, 160]\n    children:\n      - text: notes body\n"
+           "      - button: Go\n        tooltip: the button's tip\n"
+           "        on: (state-set \"desk.went\" \"1\")\n"
+           "      - combo: Pick\n        bind: desk.choice\n        options: [one, two, three]\n");
+  ASSERT_FALSE(tip_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", tip_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const auto mouse = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.deliver(art, TermEvent::mouse_event(kind, x, y, button));
+  };
+  const auto shows = [&](const std::string &want) {
+    return term_until(be, rt, 80, 24, [&] { return be.tooltip() == want; });
+  };
+  const auto settle = [&] {
+    for (int i = 0; i < 5; ++i) {
+      be.render_to_string(rt, 80, 24);
+      rt.drain();
+    }
+  };
+  const std::string home = "home at 52,56: the home square";
+  int wx = 0, wy = 0, gx = 0, gy = 0, px = 0, py = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  ASSERT_TRUE(be.find_text("Go", gx, gy));
+  ASSERT_TRUE(be.find_text("Pick", px, py));
+
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // home
+  ASSERT_TRUE(shows(home)) << "the tooltip line says: " << be.tooltip();
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // the window
+  ASSERT_TRUE(shows("")) << be.tooltip();
+  mouse(TermEvent::Mouse::Press, wx + 1, wy, 2); // the middle button
+  mouse(TermEvent::Mouse::Release, wx + 1, wy, 2);
+  settle();
+  EXPECT_EQ(be.tooltip(), "") << "a middle press on a window is the window's";
+
+  mouse(TermEvent::Mouse::Move, gx, gy, 0); // the button: its tooltip, under the pointer
+  EXPECT_TRUE(shows("the button's tip")) << "hovered: " << be.tooltip();
+  mouse(TermEvent::Mouse::Press, gx, gy, 1);
+  mouse(TermEvent::Mouse::Release, gx, gy, 1); // ... which keeps the focus
+  EXPECT_TRUE(shows("the button's tip")) << "focused: " << be.tooltip();
+  EXPECT_EQ(peek(app, "ui.desk.desk.went"), "1") << "the click was the button's";
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // home, the button still focused
+  EXPECT_TRUE(shows(home)) << "the canvas's, where the pointer rests: " << be.tooltip();
+
+  mouse(TermEvent::Mouse::Move, px, py, 0);
+  mouse(TermEvent::Mouse::Press, px, py, 1);
+  mouse(TermEvent::Mouse::Release, px, py, 1); // its list opens
+  settle();
+  mouse(TermEvent::Mouse::Move, 6, 3, 0);
+  settle();
+  EXPECT_NE(be.tooltip(), home) << "a combo's list open: the pointer is the UI's";
+  be.deliver(art, TermEvent::key_event("Escape")); // it closes
+  settle();
+  mouse(TermEvent::Mouse::Move, 7, 3, 0);
+  EXPECT_TRUE(shows("home at 60,56: the home square")) << be.tooltip();
+  fs::remove_all(dir);
+}
+
+// ARIADNE_CANVAS.md 5.1 a gesture that begins on the main window's canvas is the document's to
+// its end, as ImGui keeps one: dragged over a window, the canvas's on_drag: and pointer:, and the
+// document's on_pointer:, still get its moves, and its release there ends it. With nothing held,
+// a move over a window is the window's. A scene behind the windows (arigl run --terminal's
+// camera, the host's background) keeps its drag over a window the same way.
+TEST(MainWindowTerminal, ADragFromTheCanvasStaysTheDocumentsOverAWindow) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas_drag");
+  const std::string drag_doc = with(
+      with(kTermCanvasDoc, "    pick: desk.picked\n",
+           "    pick: desk.picked\n"
+           "    pointer: desk.under\n"
+           "    on_drag: |\n"
+           "      (state-set \"desk.dragged\" (get-attr event \"shape\"))\n"
+           "    on_drag_end: |\n"
+           "      (state-set \"desk.dropped\" (get-attr event \"shape\"))\n"),
+      "state:\n",
+      "on_pointer: |\n"
+      "  (if (= (get-attr event \"kind\") \"mouse_move\")\n"
+      "      (state-set \"desk.moves\" (str-concat (if (is-null (state-get \"desk.moves\"))\n"
+      "                                               \"\" (state-get \"desk.moves\")) \"m\"))\n"
+      "      #f)\n"
+      "state:\n");
+  ASSERT_FALSE(drag_doc.empty());
+  const fs::path doc = write_doc(dir, "desk.ari", drag_doc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be(palette_options(FtxuiBackend::Options::Palette::Rgb24));
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const auto mouse = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.deliver(art, TermEvent::mouse_event(kind, x, y, button));
+  };
+  const auto val = [&](const std::string &leaf) { return peek(app, "ui.desk.desk." + leaf); };
+  const auto until = [&](const std::string &leaf, const std::string &want) {
+    return term_until(be, rt, 80, 24, [&] { return val(leaf) == want; });
+  };
+  const auto settle = [&] {
+    for (int i = 0; i < 5; ++i) {
+      be.render_to_string(rt, 80, 24);
+      rt.drain();
+    }
+  };
+  int wx = 0, wy = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  mouse(TermEvent::Mouse::Move, 6, 3, 0); // over home, no window
+  ASSERT_TRUE(until("moves", "m")) << "the document's on_pointer: says: " << val("moves");
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // over the window, nothing held
+  settle();
+  EXPECT_EQ(val("moves"), "m") << "a move over a window, nothing held, is the window's";
+  mouse(TermEvent::Mouse::Move, 6, 3, 0);
+  ASSERT_TRUE(until("moves", "mm")) << val("moves");
+  mouse(TermEvent::Mouse::Press, 6, 3, 1);      // on home
+  mouse(TermEvent::Mouse::Move, wx + 1, wy, 0); // dragged over the window
+  EXPECT_TRUE(until("moves", "mmm"))
+      << "its move over the window is the document's: " << val("moves");
+  EXPECT_TRUE(until("dragged", "home")) << "the canvas's on_drag: names its press's shape";
+  EXPECT_TRUE(term_until(be, rt, 80, 24, [&] { return !val("under.x").empty(); }))
+      << "its pointer: is written there";
+  mouse(TermEvent::Mouse::Release, wx + 1, wy, 1);
+  EXPECT_TRUE(until("dropped", "home")) << "its release over the window ends it";
+  mouse(TermEvent::Mouse::Move, wx + 2, wy, 0); // let go: the window's again
+  settle();
+  EXPECT_EQ(val("moves"), "mmm") << "after the release, a move over the window is the window's";
+  EXPECT_EQ(val("under.x"), "") << "and the canvas's pointer: is emptied";
+
+  std::string camera; // what the scene behind the windows was given
+  const auto scene = [&](const TermEvent &ev) {
+    camera += ev.mouse == TermEvent::Mouse::Press     ? "p"
+              : ev.mouse == TermEvent::Mouse::Move    ? "m"
+              : ev.mouse == TermEvent::Mouse::Release ? "r"
+                                                      : "?";
+    return true; // the scene takes all it is given
+  };
+  const auto via_scene = [&](TermEvent::Mouse kind, int x, int y, int button) {
+    be.route(rt, TermEvent::mouse_event(kind, x, y, button), scene, {});
+    be.render_to_string(rt, 80, 24);
+  };
+  via_scene(TermEvent::Mouse::Press, 30, 20, 2); // the middle button, on no window
+  via_scene(TermEvent::Mouse::Move, wx + 1, wy, 2);
+  via_scene(TermEvent::Mouse::Release, wx + 1, wy, 2);
+  via_scene(TermEvent::Mouse::Move, wx + 2, wy, 0);
+  EXPECT_EQ(camera, "pmr") << "its drag over the window is the scene's; the move after, not";
+  fs::remove_all(dir);
+}
+
+// §8.4 an application's canvas in front shows its own tooltip, read in its scope: with no
+// tooltip: on its canvas, the tip of the shape under the pointer, over no window. Without colour,
+// none: nothing is drawn there.
+TEST(MainWindowFrontCanvas, ItShowsItsShapesTipInFront) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const std::string app_doc =
+      with(kDeskApp, "fill: \"#ff0000\" }", "fill: \"#ff0000\", tip: the desk's home }");
+  ASSERT_FALSE(app_doc.empty());
+  for (const FtxuiBackend::Options::Palette palette :
+       {FtxuiBackend::Options::Palette::Rgb24, FtxuiBackend::Options::Palette::Mono}) {
+    const bool mono = palette == FtxuiBackend::Options::Palette::Mono;
+    SCOPED_TRACE(mono ? "without colour" : "in colour");
+    TermShell s(mono ? "ariadne_main_window_front_tip_mono" : "ariadne_main_window_front_tip",
+                app_doc, kGrantingSlot, palette);
+    ASSERT_TRUE(s.open()) << peek(s.app, "ui.shell.shell.apps.desk.status");
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    ASSERT_EQ(s.ask(), "granted");
+    ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+    s.be.deliver(s.art, TermEvent::mouse_event(TermEvent::Mouse::Move, 60, 18, 0)); // home
+    if (mono) {
+      for (int i = 0; i < 5; ++i)
+        s.draw();
+      EXPECT_EQ(s.be.tooltip(), "") << "no canvas drawn, so none under the pointer";
+      continue;
+    }
+    EXPECT_TRUE(s.until([&] { return s.be.tooltip() == "the desk's home"; }))
+        << "the tooltip line says: " << s.be.tooltip();
+    const std::string text = s.draw();
+    EXPECT_NE(last_row(text).find("the desk's home"), std::string::npos) << text;
+  }
 }
 
 // ---- a picture or a video chosen on the shell's Settings page ----------------------------------
