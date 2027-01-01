@@ -242,8 +242,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP,
   # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation, and the HLS and
   # level-set demos' own tests (examples/ariadne/documents/hls_surface.ari, level_set.ari). Each
-  # run renders
-  # offscreen, so it takes the GL-context lock; it skips where nothing renders unless
+  # run renders offscreen, so it takes the GL-context lock; it skips where nothing renders unless
   # CVC_REQUIRE_RENDER is set.
   if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_executable(arigl_test_command_test arigl_test_command_test.cpp)

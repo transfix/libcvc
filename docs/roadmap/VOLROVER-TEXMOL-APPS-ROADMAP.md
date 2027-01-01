@@ -628,7 +628,7 @@ serves them later; moving them is not part of this plan.
 | Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built, on the current volume (AR1 part 2); hex meshes are V9 |
 | Tools › SuperSecondary Structures | `mesh/super_secondary` | Built (V3) |
 | MMHLS › GenerateRawV, GenerateMesh | `volume/multi_domain_mesh` | V5 |
-| MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | V6 |
+| MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | Built (V6) |
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
@@ -708,14 +708,20 @@ settings as a state subtree.
     slider to 1e150, which ImGui asserts on). The panel generator takes such a bound for none, and
     the backend bounds every slider's ends. A Reconstruct `.ser` opened without its section files
     read as an empty stack; it is an error now, and arirov opens a `.zip` of the series.
-- **AR2 arirov v2 (rolling):** each V port adds its window when it lands; V2's and V3's are in. The
-  parity table above is a test, in volrover's `tests/arirov`: a scripted run (`arigl test`, which
-  #1801 added) opens each tool on a fixture, runs it as its window does, and compares the dataset
+- **AR2 arirov v2 (rolling):** each V port adds its window when it lands; V2's, V3's and V6's are
+  in. The parity table above is a test, in volrover's `tests/arirov`: a scripted run (`arigl test`,
+  which #1801 added) opens each tool on a fixture, runs it as its window does, and compares the dataset
   it leaves, byte for byte, with what the core makes of the same input, beside a fact the core's
   own test holds it to.
 - **AR3 arirov in the shell, and the retirement (M):**
   - arirov in the shell's catalog, mounted, with its scene in the main view (SH3, SH6), its keys and
     pointer granted (SH7), and its icon (SH10);
+  - *built (2027-01-01):* `share/arirov/shell.json` in volrover is a catalog of arirov, which
+    `bin/arirov --shell` opens in the host's shell, and its parity run mounts arirov from it as the
+    shell does. arirov has no `keys:` or `on_pointer:` of its own to ask grants for: its views take
+    the pointer as any scene window's or the main view's. It asks for the main view once. In libcvc
+    a mount no longer refuses a catalog document for its optional Python console's verbs (§6.8);
+    the console itself stays out of a shell, which runs no application's `python:`;
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.

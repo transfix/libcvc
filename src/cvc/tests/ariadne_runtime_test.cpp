@@ -17292,6 +17292,9 @@ TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
   art.load(shell.string());
   Runtime &rt = art.runtime();
   cvc::state &tree = cvc::state::instance(app);
+  // As a catalog's, which run as local: the sandbox refuses any python: block, optional or not.
+  for (const char *n : {"console", "needs_console"})
+    tree(std::string("ui.shell.apps.") + n + ".catalog").value("1");
   for (const char *n : {"needs_scene", "calls", "optional", "scene", "console", "needs_console"})
     tree(std::string("ui.shell.apps.") + n + ".uri")
         .value((dir / (std::string(n) + ".ari")).generic_string());
