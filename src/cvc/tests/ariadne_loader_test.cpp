@@ -8525,6 +8525,11 @@ windows:
 TEST(AriadneChannelLint, AStdioChannelMustBeDeclared) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("sl_kid.ari", "root: [ { text: hi } ]\n");
+  LoadResult tee = fresh_load_file(write_temp_ari(
+      "main_sl_tee.ari", "channels: [log]\nwindows:\n  - window: W\n    children:\n      - load: "
+                         "sl_kid.ari\n        stdio: { stdout: { tee: [own, { to: lgo }] } }\n"));
+  EXPECT_FALSE(tee.ok) << "a tee's copy is one it uses";
+  EXPECT_NE(tee.error.find("lgo"), std::string::npos) << tee.error;
   for (const char *site : {"load: sl_kid.ari", "mounts: apps"}) {
     const std::string doc = std::string("channels: [log]\nwindows:\n  - window: W\n    children:\n"
                                         "      - ") +

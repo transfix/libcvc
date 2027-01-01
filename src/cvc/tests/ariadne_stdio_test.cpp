@@ -791,6 +791,133 @@ TEST(ModuleStdio, AnApplicationsLogKeepsItsNewestLines) {
   EXPECT_TRUE(d.until([&] { return log("notes").lines.empty(); })) << "closed, its log goes";
 }
 
+// IO-4e: a tee copies what the module writes, to where its first value says and to each copy, with
+// a host's stdio and without. What the document itself writes there is copied nowhere.
+TEST(ModuleStdio, ATeeCopiesWhatTheModuleWritesAndNoMore) {
+  REQUIRE_HOST();
+  const std::string kid =
+      "init: (msg-send \"stdout\" \"from init\\n\")\n" +
+      once("(begin (msg-send \"stdout\" \"out\\n\") (msg-send \"stderr\" \"err\\n\"))") + kRoot;
+  const auto doc = [](const std::string &out) {
+    return "channels: [log, said]\n" +
+           once("(begin (msg-send \"stdout\" \"the document's\\n\")"
+                " (msg-send \"said\" \"the document's\\n\"))") +
+           "root:\n  - load: kid.ari\n    as: kid\n    stdio: {stdout: " + out + "}\n";
+  };
+  const auto heard = [](Doc &d, const std::string &ch, const std::string &key) {
+    return d.until([&] {
+      d.art.run_program("(while (> (msg-pending \"" + ch + "\") 0) (state-set \"" + key +
+                        "\" (str-concat (if (state-exists \"" + key + "\") (state-get \"" + key +
+                        "\") \"\") (get-attr (msg-recv \"" + ch + "\") \"payload\"))))");
+      return d.val(key).find("out\n") != std::string::npos;
+    });
+  };
+  {
+    Doc d("tee_inherit");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("kid.ari", kid);
+    d.load(doc("{tee: [inherit, {to: log}]}"));
+    EXPECT_TRUE(heard(d, "log", "log")) << d.val("log") << d.warnings();
+    EXPECT_EQ(d.val("log"), "from init\nout\n");
+    std::string shown = ears.text();
+    for (const char *part : {"from init\n", "out\n", "the document's\n"})
+      EXPECT_NE(shown.find(part), std::string::npos) << part << "not in " << shown;
+    EXPECT_EQ(shown.size(), std::string("from init\nout\nthe document's\n").size()) << shown;
+    EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "") << "its first value has it";
+    EXPECT_EQ(ears.text(se::stdio_name::err, "includes.kid"), "err\n");
+  }
+  {
+    Doc d("tee_own");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("kid.ari", kid);
+    d.load(doc("{tee: [own, {to: log}]}"));
+    EXPECT_TRUE(heard(d, "log", "log")) << d.val("log") << d.warnings();
+    EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "from init\nout\n");
+    EXPECT_EQ(ears.text(), "the document's\n");
+  }
+  {
+    Doc d("tee_no_host");
+    d.write("kid.ari", kid);
+    d.load(doc("{tee: [{to: said}, {to: log}]}"));
+    EXPECT_TRUE(heard(d, "log", "log")) << d.val("log") << d.warnings();
+    EXPECT_TRUE(heard(d, "said", "said")) << d.val("said") << d.warnings();
+    EXPECT_EQ(d.val("log"), "from init\nout\n");
+    EXPECT_NE(d.val("said").find("from init\n"), std::string::npos) << d.val("said");
+  }
+}
+
+// A copy's channel has its own say: a full `wait` one holds the module up until it is read. A
+// reload that takes the tee away ends it, the program it held up included.
+TEST(ModuleStdio, ATeesCopyPacesTheModuleAndAReloadEndsIt) {
+  REQUIRE_HOST();
+  Doc d("tee_pace");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari",
+          "on_tick: |\n  (begin (set i (int (if (state-exists \"i\") (state-get \"i\") 0)))\n"
+          "    (msg-send \"stdout\" \"x\") (state-set \"i\" (+ i 1)))\n" +
+              std::string(kRoot));
+  const auto doc = [](const std::string &stdio) {
+    return "lint: {channels: warn}\nchannels: [{channel: log, capacity: 2, full: wait}]\nroot:\n"
+           "  - load: kid.ari\n    as: kid\n" +
+           stdio;
+  };
+  d.load(doc("    stdio: {stdout: {tee: [inherit, {to: log}]}}\n"));
+  EXPECT_TRUE(d.until([&] { return d.val("includes.kid.i") == "2"; })) << d.warnings();
+  for (int i = 0; i < 50; ++i)
+    d.frame();
+  EXPECT_EQ(d.val("includes.kid.i"), "2") << "the log is full, and nobody reads it";
+  d.art.run_program("(msg-recv \"log\")");
+  EXPECT_TRUE(d.until([&] { return d.val("includes.kid.i") == "3"; })) << d.val("includes.kid.i");
+  d.load(doc("")); // no stdio: at all
+  EXPECT_TRUE(d.until([&] {
+    const std::string i = d.val("includes.kid.i");
+    return !i.empty() && std::stoi(i) > 20;
+  })) << d.val("includes.kid.i")
+      << d.warnings();
+}
+
+// A repeated module's copy is its own, as a channel it is given alone is.
+TEST(ModuleStdio, ARepeatedModulesTeeNamesItsOwnChannel) {
+  REQUIRE_HOST();
+  Doc d("tee_repeat");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari", "on_tick: (print 7)\n" + std::string(kRoot));
+  d.load("channels: [row_0, row_1]\n" +
+         once("(begin (state-set \"a\" (get-attr (msg-recv \"row_0\") \"scope\")) "
+              "(state-set \"b\" (get-attr (msg-recv \"row_1\") \"scope\")))") +
+         "root:\n  - load: kid.ari\n    as: kid{i}\n    repeat: 2\n"
+         "    stdio: {stdout: {tee: [own, {to: \"row_{i}\"}]}}\n");
+  EXPECT_TRUE(d.until([&] { return !d.val("b").empty(); })) << d.warnings();
+  EXPECT_NE(d.val("a"), d.val("b"));
+  EXPECT_NE(d.val("a").find("kid0"), std::string::npos) << d.val("a");
+}
+
+// A copy goes one hop, so a module whose stream is a tee gives a module inside it every place that
+// tee reaches: nothing the inner one writes ends in a channel that has no reader.
+TEST(ModuleStdio, ATeeInsideATeeReachesAllOfBoth) {
+  REQUIRE_HOST();
+  for (const char *inner : {"inherit", "{tee: [inherit, {to: near}]}"}) {
+    SCOPED_TRACE(inner);
+    Doc d("tee_nested");
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("leaf.ari", once("(msg-send \"stdout\" \"leaf\\n\")") + kRoot);
+    d.write("kid.ari", "channels: [near]\nlint: {channels: warn}\nroot:\n  - load: leaf.ari\n"
+                       "    as: leaf\n    stdio: {stdout: " +
+                           std::string(inner) + "}\n");
+    d.load("channels: [log]\nlint: {channels: warn}\nroot:\n  - load: kid.ari\n    as: kid\n"
+           "    stdio: {stdout: {tee: [inherit, {to: log}]}}\n");
+    d.art.run_program("(state-set \"got\" (get-attr (msg-recv \"log\") \"payload\"))");
+    EXPECT_TRUE(d.until([&] { return d.val("got") == "leaf\n"; })) << d.warnings();
+    EXPECT_TRUE(d.until([&] { return ears.text() == "leaf\n"; })) << ears.text();
+    EXPECT_EQ(ears.text(se::stdio_name::out, "includes.kid"), "");
+  }
+}
+
 // ── the consoles (components/dev, IO-4d) ─────────────────────────────────────────────────────────
 
 // A document that imports the library's `file`, from the source tree.
