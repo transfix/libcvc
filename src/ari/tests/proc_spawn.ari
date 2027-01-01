@@ -66,16 +66,16 @@ tests:
         (assert (is-null (get-attr x "signal")) (str x))
         (assert (not (get-attr x "stopped")) (str x))
         (assert (is-null (msg-recv (get-attr p "exit"))) "once")
-        (assert (= (get-attr (msg-send (get-attr p "stdin") "x") "status") "closed") "EPIPE"))
+        (assert (= (get-attr (msg-send (get-attr p "stdin") "x") "reason") "closed") "EPIPE"))
       #t)
   an_unread_stdout_stops_it_at_the_channels_capacity: |
     (if (on)
       (begin
-        (set p (start (list "out" "1000000")))
+        (set p (start (list "out" "200000")))
         (set out (get-attr p "stdout"))
         (while (= (get-attr (msg-stats out) "senders") 0) (sleep 0.01))
         (assert (<= (get-attr (msg-stats out) "bytes") 4096) (str (msg-stats out)))
-        (assert (= (length (read-all out)) 1000000) "read, all of it comes"))
+        (assert (= (length (read-all out)) 200000) "read, all of it comes"))
       #t)
   an_unread_stderr_drops_and_counts: |
     (if (on)

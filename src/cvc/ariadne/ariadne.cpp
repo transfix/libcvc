@@ -17752,9 +17752,6 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         retarget_document_streams(&doc_scope_, from, to);
         for (const auto &ag : old_actions) // and those its actions opened in an action group (S3d)
           retarget_document_streams(&doc_scope_, &ag->group->sched(), to);
-        // IO-9b none of its OS programs runs (nothing_running), and what is left of their channels
-        // is read where its programs are now.
-        keep_program_channels(&doc_scope_, *to);
       } catch (const std::exception &e) {
         teardown_note("moving", "re-pointing its streams (they are closed)", e.what());
         try {
@@ -17790,6 +17787,9 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       if (left_group0 && group_)
         if (se::async_scheduler *s0 = app.exec_scheduler_probe())
           s0->release_channels(channel_flow_prefix());
+      // IO-9b none of its OS programs runs (nothing_running), and what is left of their channels is
+      // read here now: this is their home since the old group left the router.
+      keep_program_channels(&doc_scope_, current_sched());
       declare_flows();
     } catch (const std::exception &e) {
       teardown_note("moving", "declaring its channels' policies at its new home", e.what());
