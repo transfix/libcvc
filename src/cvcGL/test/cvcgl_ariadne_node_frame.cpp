@@ -13,8 +13,9 @@
 // Each pair under both poly-data mappers (VTK's, and the low-memory one WebGL2 uses). Without a
 // renderer that rasterises, the pictures are skipped (and said so) and the rest still runs.
 //
-// On Apple's software renderer (macOS CI) a frame of the sea takes seconds, so the pictures there
-// are fewer (see short_run). CVC_NODE_FRAME_SHORT=1 runs that set anywhere, and 0 the whole one.
+// On Apple's software renderer (macOS CI) a frame of the sea takes seconds and the clouds do not
+// draw the same twice, so the pictures there are fewer and the pairs are of the sea alone (see
+// short_run). CVC_NODE_FRAME_SHORT=1 runs that set anywhere, and 0 the whole one.
 
 #include <algorithm>
 #include <array>
@@ -69,9 +70,13 @@ double elapsed() {
 
 // The short set of pictures. The whole set draws the sea for some 180 frames in 32 scenes, and on
 // Apple's software renderer a frame of it takes 1.4-4.5 s (cvcgl_local_user's note in
-// CMakeLists.txt): the test never finished in its 900 s there. The short set is 36 frames in 6
-// scenes: the turned and moved pair under both mappers, and the globe's pair under VTK's. It leaves
-// out the anchor: camera pairs and the small planet. The structure and anchor checks always run.
+// CMakeLists.txt): the test never finished in its 900 s there. Nor does that renderer draw the deck
+// the same way twice: in 24 drawings of the untransformed scene (macOS CI, 2026-12-31) the sea had
+// 7360 pixels each time and the clouds 645 or 738, so a pair of the deck's pictures says nothing
+// there about its frame. The short set is 46 frames in 9 scenes: the turned and moved pair under
+// both mappers and the globe's under VTK's, compared by the sea alone, and the deck drawn but not
+// compared. It leaves out the anchor: camera pairs and the small planet. The structure and anchor
+// checks, the deck's own frame among them, always run.
 bool short_run = false;
 
 constexpr double kPi = 3.14159265358979323846;
@@ -238,8 +243,9 @@ void dump(const Shot &s, const std::string &name) {
   }
 }
 
-void report(const std::string &what, const Shot &a, const Shot &b, double meanMax,
-            double shareMax) {
+// Prints how far apart a pair is, and checks it unless it is only for the log (`judged` false).
+void report(const std::string &what, const Shot &a, const Shot &b, double meanMax, double shareMax,
+            bool judged = true) {
   static int pair = 0;
   dump(a, std::to_string(pair) + "a");
   dump(b, std::to_string(pair) + "b");
@@ -250,7 +256,8 @@ void report(const std::string &what, const Shot &a, const Shot &b, double meanMa
   census(b, seaB, cloudB);
   std::printf("     %s: mean |a-b| %.2f, %.2f%% of pixels past 32 (sea %d/%d, cloud %d/%d)\n",
               what.c_str(), d.mean, 100.0 * d.share, seaA, seaB, cloudA, cloudB);
-  chk(d.mean <= meanMax && d.share <= shareMax, what + ": the two pictures match");
+  if (judged)
+    chk(d.mean <= meanMax && d.share <= shareMax, what + ": the two pictures match");
 }
 
 // The sea and the deck over it, in metres. `frame` adds each node's transform and frame props.
@@ -635,10 +642,13 @@ void planet(cvc::app &app, const char *mapper) {
 
 void pictures(cvc::app &app, const char *mapper) {
   std::printf("== pictures (%s mapper) ==\n", mapper);
+  // The short set draws the deck under VTK's mapper alone (volumes do not go through either).
+  const bool low = cvc::gl::lowMemoryMapperPolicy(app) == cvc::gl::LowMemoryMapperPolicy::Force;
+  const bool deck = !(short_run && low);
   // 1. Untransformed against turned, moved and in kilometres.
   Frame a;
   const Camera ca{{0, -1200, 150}, {0, 0, 250}, {0, 0, 1}, 1.0, 20000.0};
-  const Shot sa = shoot(app, std::string("nfp_a_") + mapper, sea_and_sky(a), {{ca, 6}},
+  const Shot sa = shoot(app, std::string("nfp_a_") + mapper, sea_and_sky(a, deck), {{ca, 6}},
                         [](SceneGraph &, SceneRenderer &) {});
   if (!sa.drawn) {
     std::printf("     (skipped: this build did not rasterise)\n");
@@ -648,8 +658,9 @@ void pictures(cvc::app &app, const char *mapper) {
     std::printf("     warning: %s\n", w.c_str());
   int sea, cloud;
   census(sa, sea, cloud);
-  chk(sea > kW * kH / 10 && cloud > 20, "the sea and the deck both draw (" + std::to_string(sea) +
-                                            " sea, " + std::to_string(cloud) + " cloud pixels)");
+  chk(sea > kW * kH / 10 && (cloud > 20 || !deck),
+      std::string(deck ? "the sea and the deck both draw (" : "the sea draws (") +
+          std::to_string(sea) + " sea, " + std::to_string(cloud) + " cloud pixels)");
   Frame b;
   b.moved = true;
   b.position[0] = 5000.0f;
@@ -666,7 +677,7 @@ void pictures(cvc::app &app, const char *mapper) {
   const Camera cb{toB(ca.eye), toB(ca.focal), apply(R, ca.up), 1.0 / 1000.0, 20.0};
   bool rotationAgrees = false;
   const Shot sb =
-      shoot(app, std::string("nfp_b_") + mapper, sea_and_sky(b), {{cb, 6}},
+      shoot(app, std::string("nfp_b_") + mapper, sea_and_sky(b, deck), {{cb, 6}},
             [&](SceneGraph &sg, SceneRenderer &) {
               auto f = part(sg, "sea")->findChildByName("frame");
               const vtkSmartPointer<vtkMatrix4x4> w = f->getWorldTransform();
@@ -677,8 +688,19 @@ void pictures(cvc::app &app, const char *mapper) {
               rotationAgrees = worst < 1e-9;
             });
   chk(rotationAgrees, "the frame's world matrix is the node's turn and move, a metre 1/1000");
-  report("turned, moved and in km against untransformed", sa, sb, 1.0, 0.005);
-  if (short_run && cvc::gl::lowMemoryMapperPolicy(app) == cvc::gl::LowMemoryMapperPolicy::Force) {
+  report("turned, moved and in km against untransformed", sa, sb, 1.0, 0.005, !short_run || low);
+  if (short_run && deck) {
+    census(sb, sea, cloud);
+    chk(sea > kW * kH / 10 && cloud > 20, "turned, moved and in km, both still draw (" +
+                                              std::to_string(sea) + " sea, " +
+                                              std::to_string(cloud) + " cloud pixels)");
+    const Shot wa = shoot(app, std::string("nfp_as_") + mapper, sea_and_sky(a, false), {{ca, 4}},
+                          [](SceneGraph &, SceneRenderer &) {});
+    const Shot wb = shoot(app, std::string("nfp_bs_") + mapper, sea_and_sky(b, false), {{cb, 4}},
+                          [](SceneGraph &, SceneRenderer &) {});
+    report("the sea alone, turned, moved and in km against untransformed", wa, wb, 1.0, 0.005);
+  }
+  if (short_run && low) {
     std::printf("     (the other pairs are left out of the short set)\n");
     return;
   }
@@ -742,8 +764,10 @@ void pictures(cvc::app &app, const char *mapper) {
     ff.deckSunEl = fg.deckSunEl = ff.sunEl;
     fg.extra = {{"anchor", "tangent"}, {"metres_per_unit", num(kA)}};
     fg.radii = {"1", "1", num(kB / kA)};
-    const Shot sf = shoot(app, std::string("nfp_f_") + mapper, sea_and_sky(ff, true, 1200, 1500),
-                          {{flat, 6}}, [](SceneGraph &, SceneRenderer &) {});
+    // (The short set's pair is of the sea alone; its deck is drawn on the globe only.)
+    const Shot sf =
+        shoot(app, std::string("nfp_f_") + mapper, sea_and_sky(ff, !short_run, 1200, 1500),
+              {{flat, short_run ? 4 : 6}}, [](SceneGraph &, SceneRenderer &) {});
     const Shot sg = shoot(app, std::string("nfp_g_") + mapper, sea_and_sky(fg, true, 1200, 1500),
                           {{globe, 6}}, [](SceneGraph &, SceneRenderer &) {});
     for (const std::string &w : sg.warnings)
@@ -753,7 +777,13 @@ void pictures(cvc::app &app, const char *mapper) {
     chk(seaG > kW * kH / 10 && cloudG > 20, "a globe's tangent plane draws the sea and the deck (" +
                                                 std::to_string(seaG) + " sea, " +
                                                 std::to_string(cloudG) + " cloud pixels)");
-    report("a WGS 84 tangent plane against the flat sea and deck", sf, sg, 1.5, 0.01);
+    if (short_run) {
+      const Shot wg = shoot(app, std::string("nfp_gs_") + mapper, sea_and_sky(fg, false),
+                            {{globe, 4}}, [](SceneGraph &, SceneRenderer &) {});
+      report("the sea alone, a WGS 84 tangent plane against the flat sea", sf, wg, 1.5, 0.01);
+    } else {
+      report("a WGS 84 tangent plane against the flat sea and deck", sf, sg, 1.5, 0.01);
+    }
   }
 }
 
