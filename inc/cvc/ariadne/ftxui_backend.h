@@ -95,8 +95,9 @@ public:
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
-    // at Rgb24, and tvision draws each colour as the nearest the terminal has.
-    enum class Palette { Auto, Rgb24, Colors256, Colors16 };
+    // at Rgb24, and tvision draws each colour as the nearest the terminal has. Mono is a terminal
+    // with no colour, as FTXUI takes one under NO_COLOR: every cell in the terminal's own colours.
+    enum class Palette { Auto, Rgb24, Colors256, Colors16, Mono };
     Palette palette = Palette::Auto;
   };
 
@@ -134,6 +135,7 @@ public:
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
   void raise_next_window() override; // to the top, the focus left where it is (not hosted)
+  void next_window_behind(const std::vector<std::string> &ids) override; // hosted: ::behind
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
   // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
   // holding the focused widget, else the one last clicked or raised), the window under the
@@ -173,7 +175,11 @@ public:
   void begin_disabled() override;
   void end_disabled() override;
   void set_tooltip(const char *text) override;
+  void begin_trailer() override; // CV8c: the item before them stays the last item
+  void end_trailer() override;
   void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, on the tooltip line as any other.
+  void set_main_window_tooltip(const char *text, const TooltipOptions *o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
@@ -188,11 +194,6 @@ public:
   // §5.26 the leaf between them in that colour (FTXUI picks the terminal's nearest).
   void begin_text_color(const float rgb[3]) override;
   void end_text_color() override;
-  // Kind::Heatmap: coloured cells (a value's text in black or white on its colour, a mark's corner
-  // glyph), the labels, the legend as a bar under the grid. The pointer's cell is the hovered one;
-  // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
-  // clicks it.
-  HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
   // Kind::Canvas (docs/roadmap/ARIADNE_CANVAS.md, CV3): the shapes as a picture of the box's cells
   // (half-blocks, or Kitty / Sixel / iTerm2 pixels), rasterized again only when what it shows
   // changed and only in a walk that is drawn; its texts as cells over it, upright. The box's px: a
@@ -429,6 +430,7 @@ public:
     bool closable = false;
     bool resizable = true; // the user may resize it (§5.9 `resizable:`)
     bool raise = false;    // bring it to the front: the core raised it in this walk (§5.9)
+    std::vector<std::string> behind; // new, it goes behind these windows (next_window_behind)
     int x = 0, y = 0; // placement from the authored pos / persisted geometry / the host (cells)
     // Outer size per axis: the user's (user_sized), else the authored size, else 0 (fit the
     // content). A size the host gave the window to fit its content is never reported back here,

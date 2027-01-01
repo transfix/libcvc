@@ -27,6 +27,8 @@
 //   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
 //     them, the shell's writes to their targets reach it, and writes through them land where they
 //     land in process, with nothing refused;
+//   - SH17d-11 the action caps it asks for itself are a request, held to what the shell allows, as
+//     in process, and it asks for nobody else's;
 //   - SH17d-5 its rasters are painted there and shown here, at the token they have in process;
 //   - SH17d-7c its streams are the shell's, opened at its calls: fed and drawn here, read by
 //     stream-info there, with nothing of them in its state; bounded; closed when its process stops
@@ -413,13 +415,14 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
       "(save-url \"https://x.org/a.png\")",
       "(fullscreen)",
       "(spawn-isolated \"1\")",
+      "(spawn-isolated-opts (dict) \"1\")",
       "(msg-recv \"oidc#txwtf\")",
       "(msg-send \"/everyone\" \"x\")",
       "(await (dict \"__future__\" \"ari#1:shell#key\"))",
       "(msg-recv (dict \"__future__\" \"ui.shell.channels.secret\"))",
       "(with-lock \"/shell.lock\" (state-set \"held\" 1))",
       "(raise (ValueError (json-encode (list (has? \"data-load\") (has? \"notify\")"
-      " (has? \"spawn-isolated\")))))",
+      " (has? \"spawn-isolated\") (has? \"spawn-isolated-opts\")))))",
       "(begin (set i 0) (while (< i 100) (spawn \"(while t (await #f))\") (set i (+ i 1))))",
   };
   const auto outcomes = [&](bool own) {
@@ -448,7 +451,7 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
   ASSERT_EQ(in.size(), out.size());
   for (std::size_t i = 0; i < in.size(); ++i) {
     EXPECT_EQ(in[i], out[i]) << (i < programs.size() ? programs[i] : "a process verb");
-    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
+    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false,false]"))
         << "a refusal: " << in[i];
   }
 }
@@ -940,6 +943,88 @@ root:
     EXPECT_EQ(val(s.app, tree + "other.open"), "");
     EXPECT_NE(val(s.app, tree + "main.raise"), "1");
   }
+}
+
+// SH17d-11 the action caps it asks for itself (its own ariadne.limits.action_max_*, ARIADNE_SPEC.md
+// 7.5) count as they do in the shell's process: once the shell lets it set them, up to the shell's
+// most, and never past the shell's own. It writes nobody else's: another application's, the root's
+// or the shell's leaves for it. The loop fits in 5000 steps and not in 100 (as in
+// AriadneMounts.AnEntrysActionCapsAreItsOuterDocumentsToGive); time is no cap here.
+TEST_F(Programs, ItsOwnActionCapsAreARequestAsInTheShellsProcess) {
+  const std::string loop =
+      "(begin (set i 0) (while (< i 200) (set i (+ i 1))) (state-set \"r\" (str i)))";
+  const std::string caps = ".ariadne.limits.";
+  std::map<bool, std::vector<std::string>> attempts; // how its writes elsewhere ended, each way
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    Shell s(dir / (own ? "own" : "here"), own);
+    s.load();
+    cvc::state &t = cvc::state::instance(s.app);
+    const std::string root = "ariadne.limits.action_max_steps";
+    const std::string leaf = "ui.shell.apps.boxed.limits.action_max_steps";
+    const std::string most = "ui.shell.apps.boxed.limits.own_max.action_max_steps";
+    t(root).value(std::string("0"));
+    t(leaf).value(std::string("100"));
+    ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+    ASSERT_EQ(s.process() != nullptr, own);
+    // Its program asks for `value`: whether that reached the shell's tree.
+    const auto asks = [&](const std::string &cap, const std::string &value) {
+      EXPECT_EQ(s.run("(state-set \"ariadne.limits." + cap + "\" \"" + value + "\")"), "") << cap;
+      const bool there = s.pump_until([&] { return val(s.app, s.sub + caps + cap) == value; });
+      EXPECT_TRUE(there) << cap << "='" << val(s.app, s.sub + caps + cap) << "', not '" << value
+                         << "'";
+      return there;
+    };
+    const auto killed = [&] { return contains(s.run(loop), "max_steps_exceeded"); };
+    const auto finishes = [&] { return s.run(loop).empty(); };
+
+    EXPECT_TRUE(killed()) << "the shell's 100";
+    ASSERT_TRUE(asks("action_max_steps", "5000"));
+    EXPECT_TRUE(killed()) << "asked, and not allowed to set it";
+    t(most).value(std::string("6000"));
+    EXPECT_TRUE(finishes()) << "allowed up to 6000, its 5000 count";
+    ASSERT_TRUE(asks("action_max_steps", "100"));
+    EXPECT_TRUE(killed()) << "its own 100";
+    ASSERT_TRUE(asks("action_max_steps", "0"));
+    EXPECT_TRUE(finishes()) << "no cap asked: the 6000";
+    ASSERT_TRUE(asks("action_max_steps", ""));
+    EXPECT_TRUE(killed()) << "nothing asked: the shell's 100 again";
+
+    // A request above the most does not raise it, nor does one above the shell's own cap.
+    t(most).value(std::string("100"));
+    for (const char *more : {"5000", "0"}) {
+      ASSERT_TRUE(asks("action_max_steps", more));
+      EXPECT_TRUE(killed()) << more << ", held to the most, 100";
+    }
+    t(most).value(std::string("6000"));
+    t(root).value(std::string("100"));
+    ASSERT_TRUE(asks("action_max_steps", "5000"));
+    EXPECT_TRUE(killed()) << "the shell has 100 itself";
+    t(root).value(std::string("0"));
+    EXPECT_TRUE(finishes());
+
+    // The other two reach the shell the same way.
+    ASSERT_TRUE(asks("action_max_time", "5"));
+    ASSERT_TRUE(asks("action_max_memory", "1048576"));
+    if (const ca::SandboxReplica *r = own ? s.rt().sandbox_replica(s.sub) : nullptr)
+      EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+
+    // Nobody else's: another application's request, its own most and leaf, and the root's.
+    const fs::path other = write_doc(s.dir, "apps/other.ari", kBoxed);
+    t("ui.shell.apps.other.uri").value(other.generic_string());
+    ASSERT_TRUE(s.pump_until([&] { return val(s.app, "ui.shell.apps.other.status") == "open"; }))
+        << val(s.app, "ui.shell.apps.other.error");
+    for (const std::string &key :
+         {std::string("ui.shell.includes.other.ariadne.limits.action_max_steps"),
+          std::string("ui.shell.apps.other.limits.own_max.action_max_steps"), most, leaf, root}) {
+      const std::string before = val(s.app, key);
+      attempts[own].push_back(s.run("(state-set \"/" + key + "\" \"77\")"));
+      for (int i = 0; i < 20; ++i)
+        s.frame();
+      EXPECT_EQ(val(s.app, key), before) << key;
+    }
+  }
+  EXPECT_EQ(attempts[false], attempts[true]) << "ended the same way in both";
 }
 
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.

@@ -2257,7 +2257,9 @@ jobs:
           grep -qE "video (ready|playing) audio (ready|playing)" ari-media-player.txt \
             || { echo "::error::ari-media did not open the test clip and tone"; exit 1; }
           # ari-sandbox-media: a sandboxed application's video plays, from a prefix laid out as an
-          # install lays it out (see the Linux lane).
+          # install lays it out (see the Linux lane). dyld names libcvc by its real path, the
+          # stage's, past the lib/ link, so the shell finds the variant beside ari-media itself
+          # (sandbox_binary; ariadne_sandbox_process_test checks it in ordinary CI).
           test -x stage-ari-media/bin/ari-sandbox-media \
             || { echo "::error::ari-media's stage has no bin/ari-sandbox-media"; exit 1; }
           otool -L stage-ari-media/bin/ari-sandbox-media |

@@ -355,8 +355,11 @@ work serves SH17f and Stage M.
 
     Its `Hello` reports what it has. The shell then answers `has?` and checks `requires:` for an
     out-of-process mount against what both processes have.
-  - **Where the shell finds it:** next to the libcvc library it loaded, never on `PATH`. This also
-    works for a pycvc host, whose executable is Python.
+  - **Where the shell finds it:** next to the libcvc library it loaded (or in `../bin` beside it),
+    else next to the program, never on `PATH`. Next to libcvc also works for a pycvc host, whose
+    executable is Python. Next to the program is for macOS, whose dyld names a library by its real
+    path: from a prefix whose `lib/` is a link, libcvc names a directory the variant need not be
+    in (SH17d-7b).
 - **Starting it.**
   1. The shell creates two anonymous pipes on Windows, or one `AF_UNIX` `socketpair` on POSIX
      (4.10).
@@ -464,6 +467,13 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
 
 - `init:` no longer completes inside the frame that opens the mount. The windows wait as
   *starting*, so the document's first drawing is the same as before, a frame or two later.
+- Which process answers first does not change what is in front. Each entry has its place in the
+  order they were asked for (`MountSlot::asked`: when the shell first sees it, or starts its
+  process again), and an application that opens after one asked for later opens its windows
+  behind that one's, without the focus (`Runtime::Impl::opens_behind`,
+  `Backend::next_window_behind`): those of its first walk, and its scene's window when its scene
+  is first drawn. What it opens after that is in front, as any new window is, and so are a modal
+  window and one raised by name.
 - A synchronous host verb, such as `notify` returning an id, becomes a call that parks the
   program. Where parking is forbidden (`park_forbidden`, `stackless_evaluator.cpp:754`), the call
   raises a `RuntimeError` saying the verb needs the shell.
@@ -543,7 +553,8 @@ This is a `state_inbound_gate`, as `room_write_gate` is.
   gets an owner and a rule in SH17b, from a complete list:
   - **The shell's alone, refused from the child:** `tree.*`, `ariadne.*` (`scene`, `scene_focus`,
     `focus`, `permissions.app`, `main_window.shows`), `args`, `argv`, and the hole nodes
-    themselves.
+    themselves. The action caps the document asks for itself (`ariadne.limits.action_max_*`) are
+    the exception under `ariadne` (SH17d-11, 5.5).
   - **Both write, and the last write the shell applies wins:** `viewers.main.camera.*`. The camera
     controller writes it from input, and a program writes it from code.
   - **The world's, refused from the child while a world runs:** `scene.world`, `physics`,
@@ -2548,6 +2559,13 @@ presenter does in process.
   stopped*, and one opened then fails, *its sandbox process is not running*; a process that names
   no players fails it, saying so. The file is never decoded in the shell. `stop_sandboxed` fails
   the mount's players.
+- **Found next to the program too** (2026-12-29). `sandbox_binary` looked next to libcvc and in
+  `../bin` beside it. macOS's dyld names a library by its real path, past any link. So in
+  `publish-cvcpkg.yml`'s ari-media check, whose prefix links the libcvc stage's `lib/`, libcvc
+  named the stage's own directory. That directory has `ari-sandbox` and no `ari-sandbox-media`, so
+  the shell started `ari-sandbox` and the video failed, *its sandbox process plays no media (its
+  Hello names no players)*. No macOS ari-media published from 4.0.21 to 4.0.24. It now looks next
+  to the program last, where the program's package installs the variant.
 - **Left for later**:
   - this FFmpeg (cvcpkg's `ffmpeg-lgpl`) imports `user32` and `gdi32` once loaded: `avutil` for
     DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
@@ -2578,6 +2596,11 @@ presenter does in process.
     - a message for a player it does not have is dropped, and one naming none refused;
     - with no process, or `ari-sandbox` (no players), the open says so;
     - `make_player` gives a widget the route of its innermost scope;
+  - `ariadne_sandbox_process_test`, AVariantInstalledBesideTheProgramIsFoundThroughALinkedLib
+    (POSIX): a copy of the test, run from a prefix with the program and a variant in `bin/` and
+    libcvc's directory linked in as `lib/`, finds the variant beside itself. On macOS it failed
+    before the fix; ordinary CI's macOS lanes run it, which build no FFmpeg and so no
+    `ari-sandbox-media`;
   - `ariadne_sandbox_replica_test`, through a shell running an application in its own process: its
     `video:` widget's player gets the mount's route, and a feed from it opens in that process; the
     shell's own scope has none;
@@ -2904,6 +2927,28 @@ path, and a copy of each output in the child, for a document that only passes it
   - `Shell.ADocumentPutsItsDataAgainUnderAnotherNameInItsOwnProcess`: volume_filters' gate,
     reduced, starts in its own process, and the store's `original` is the decoder's volume, the
     same object. It fails without SH17d-10.
+
+**SH17d-11: the action caps an application asks for itself.** Found in SH17d-10's trial on #2101's
+master. A mounted document may set its own action caps, up to the most its outer document allows
+(`limits.own_max.<cap>`), in its `state:` or from its programs (ARIADNE_SPEC.md 7.5, guide 2.2).
+Its `state:` counted in its own process too, as the shell writes the seeds. What its programs wrote
+did not: the gate held every key under `ariadne`.
+
+- **Taken.** A value on `ariadne.limits.action_max_steps`, `action_max_time` or
+  `action_max_memory` of the mount itself (`kOwnActionCaps`). Every other key under `ariadne` is
+  still refused, one above or below those three included, and so is anything but a value on them. A
+  document withdraws a request with an empty value.
+- **A request, no more.** `Runtime::Impl::action_caps` reads it in the shell at each submission,
+  as it reads one written in the shell's process: it counts only when the entry's
+  `limits.own_max.<cap>` is there, held to that and to the outer document's own cap. Those leaves
+  are the shell's, outside the mount, where the gate takes nothing.
+- **Tested.**
+  - `MountWriteGateCaps.ItsOwnActionCapsPassAndNothingElseUnderAriadne`
+    (`ariadne_sandbox_replica_test`): the three, their neighbours under `ariadne`, another mount's,
+    the root's and the shell's leaves;
+  - `Programs.ItsOwnActionCapsAreARequestAsInTheShellsProcess` (`ariadne_sandbox_programs_test`),
+    in the shell's process and in its own: a request not allowed, allowed, over the most, over the
+    shell's own cap, and withdrawn; and writes to another application's caps and to the shell's.
 
 ### 5.6 As built in SH17f
 
@@ -3322,6 +3367,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
     shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - It closes every descriptor it inherited before it waits. Two launchers that fork at the same
+    moment can each leave their child the write end of the other's pipe, and two children that
+    waited with those open both stayed there until the 15 s limit for `Hello`.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
     the scope share none the user may write (an ssh session's, a system service's), the user's
     systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where

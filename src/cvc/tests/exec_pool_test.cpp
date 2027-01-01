@@ -937,7 +937,9 @@ exec_group::options logged_opts(cvc::app &app, const std::string &name, pump_ord
 
 // A program that counts to n, then calls `fin` (which sets `flag`): with workers nothing of the
 // host's drives an attached `any` group, so the case watches the flag and reads the result after
-// the detach.
+// the detach. A pump ends on pump_seconds and can end between (fin) and the program's last `i`
+// (under tsan it does): a case that reads the result waits for finished_held too before it
+// detaches.
 std::string counting_then_fin(int n) {
   return "(begin (set i 0) (while (< i " + std::to_string(n) + ") (set i (+ i 1))) (fin) i)";
 }
@@ -999,7 +1001,9 @@ TEST(ExecPoolContinuous, AttachedGroupsRunOnTheWorkers) {
   const int pb = b.execute(counting_then_fin(3000), eb);
   pool.attach(a);
   pool.attach(b);
-  const bool done = settles([&] { return fa.load() && fb.load(); }, 30.0);
+  const bool done = settles([&] { return fa.load() && fb.load(); }, 30.0) && settles([&] {
+                      return finished_held(pool, a, pa) && finished_held(pool, b, pb);
+                    });
   pool.detach(a);
   pool.detach(b);
   ASSERT_TRUE(done);
@@ -1036,7 +1040,8 @@ TEST(ExecPoolContinuous, ForceMoveGivesEachPumpAnotherWorker) {
   eo.env = env_with_fin(fin);
   const int pid = g.execute(counting_then_fin(2000), eo);
   pool.attach(g);
-  const bool done = settles([&] { return fin.load(); }, 30.0);
+  const bool done = settles([&] { return fin.load(); }, 30.0) &&
+                    settles([&] { return finished_held(pool, g, pid); });
   pool.detach(g);
   ASSERT_TRUE(done);
   EXPECT_EQ(result_of(g, pid), "2000");
@@ -1476,11 +1481,13 @@ TEST(ExecPoolContinuous, ASubmitInsideWithGroupIsPumped) {
     pid = g.execute(counting_then_fin(10), eo);
   });
   const bool held_after = cvc::detail::host_held_here(g);
-  const bool done = settles([&] { return fin.load(); });
+  const bool done = settles([&] { return fin.load(); }); // no with_group here: it would wake g
+  const bool ended = settles([&] { return finished_held(pool, g, pid); });
   pool.detach(g);
   EXPECT_TRUE(held_inside);
   EXPECT_FALSE(held_after);
   ASSERT_TRUE(done) << "the program submitted under with_group was never pumped";
+  ASSERT_TRUE(ended);
   EXPECT_EQ(result_of(g, pid), "10");
 }
 
@@ -1957,7 +1964,8 @@ TEST(ExecPoolContinuous, AQueuedCallbackDoesNotFreezeABusyGroup) {
   const int pumps_alone = count.n.load();
   const bool ran_alone = fin.load() || pumps_alone >= kPumpsAlone;
   const bool called_alone = called.load();
-  const bool done = drive(pool, [&] { return fin.load() && called.load(); }, 30.0);
+  const bool done =
+      drive(pool, [&] { return fin.load() && called.load() && finished_held(pool, g, pid); }, 30.0);
   pool.detach(g);
   std::printf("S-M3: %d pumps while the host serviced nothing\n", pumps_alone);
   ASSERT_TRUE(done);
@@ -4326,11 +4334,27 @@ TEST(ExecPool, PL10_DestroyingABusyPool) {
   EXPECT_EQ(detail::live_groups(app), 0u);
   EXPECT_EQ(pool->stats().attached, 0u);
   pool.reset(); // joins
-  const long threads_after = s2a_thread_count(), handles_after = s2a_handle_count();
-  std::printf("PL-10: %u workers; threads %ld before the pool, %ld with it, %ld after; handles "
-              "%ld before, %ld after\n",
-              workers, threads_before, threads_with_pool, threads_after, handles_before,
-              handles_after);
+  // A joined thread can still be listed for a moment after its join returns: Linux wakes the join
+  // when it clears the thread's tid, early in the thread's exit, and takes the thread off
+  // /proc/self/task only when it releases it, later. Under TSan on a loaded runner three of the
+  // seven were still listed (2026-12-30). So the count after is the first, within 5 s, that is back
+  // near the count before: a worker still running then was not stopped.
+  const auto joined = std::chrono::steady_clock::now();
+  long threads_after = s2a_thread_count();
+  int recounts = 0;
+  while (threads_before >= 0 && threads_after > threads_before + 2 &&
+         std::chrono::steady_clock::now() - joined < std::chrono::seconds(5)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    threads_after = s2a_thread_count();
+    ++recounts;
+  }
+  const double settled_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - joined).count();
+  const long handles_after = s2a_handle_count();
+  std::printf("PL-10: %u workers; threads %ld before the pool, %ld with it, %ld after (%d "
+              "recounts, %.1f ms after the join); handles %ld before, %ld after\n",
+              workers, threads_before, threads_with_pool, threads_after, recounts, settled_ms,
+              handles_before, handles_after);
   ASSERT_TRUE(drove);
   EXPECT_EQ(later, at_detach) << "a group was pumped after its detach";
   if (threads_before >= 0 && threads_after >= 0 && threads_with_pool >= 0) {

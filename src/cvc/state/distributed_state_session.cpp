@@ -13,6 +13,7 @@
 #include <cvc/state/state_data_hydrator.h>
 #include <cvc/state/state_distributed_metrics.h>
 #include <cvc/state/state_transport_inproc.h>
+#include <stdexcept>
 // The IPC transport is Unix domain sockets: not on Windows, and not on wasip1, which has no
 // socket(), bind() or connect() (src/cvc/CMakeLists.txt leaves it out of both builds).
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -32,6 +33,13 @@ distributed_state_session::~distributed_state_session() { stop(); }
 
 std::shared_ptr<distributed_state_session>
 distributed_state_session::join(app &ctx, const distributed_state_config &config) {
+  // The ipc and gRPC transports dial only once they listen (connect_to_peer is false before
+  // start()), so a node with seeds and no listen address would join connected to nothing.
+  if (config.transport != transport_kind::inproc && !config.seeds.empty() &&
+      config.listen_address.empty())
+    throw std::runtime_error("distributed_state_session: a node that dials seeds over ipc or gRPC "
+                             "needs a listen_address of its own");
+
   // Use shared_ptr with private ctor via raw-new + shared_ptr(raw).
   auto session = std::shared_ptr<distributed_state_session>(new distributed_state_session(config));
 
@@ -170,11 +178,14 @@ distributed_state_session::join(app &ctx, const distributed_state_config &config
         });
   }
 
-  // 11. Start pump thread.
+  // 11. Start pump thread. It holds the session by raw pointer, never a shared_ptr: a copy there
+  // would keep the session alive for as long as the pump runs, and the pump runs until stop(), so
+  // the destructor's stop() would never come and the shard would outlive its app.
   session->_app_ctx = &ctx;
   session->_running.store(true, std::memory_order_release);
   if (config.pump_interval_ms > 0) {
-    session->_pump_thread = std::thread([session]() { session->pump_loop(); });
+    distributed_state_session *self = session.get();
+    session->_pump_thread = std::thread([self]() { self->pump_loop(); });
   }
 
   return session;

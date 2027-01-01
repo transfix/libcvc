@@ -40,6 +40,7 @@
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
+#include <cvc/state/state_exec/stdio_binding.h> // IO-2: the reserved stdio names
 #include <cvc/state/state_exec/types.h>
 #include <cvc/tf/model.h> // tf_editor presets + the scene transfer_function: model
 #include <cvc/tf/vinay.h> // the scene transfer_function: vinay: import
@@ -3521,6 +3522,8 @@ bool tooltip_extent(const YAML::Node &v, TooltipExtent &out) {
   return true;
 }
 
+void read_font(Ctx &ctx, const YAML::Node &n, WidgetFont &f, const std::string &p);
+
 // §10.2 `tooltip:` written as a map: `text:` (Widget::tooltip, text or an expression) and how the
 // tooltip looks (Widget::tooltip_spec). A key not known, or a value that does not read, warns, and
 // that key is left out. A map with neither text: nor image: is no tooltip.
@@ -3547,32 +3550,7 @@ void parse_tooltip(Ctx &ctx, const YAML::Node &t, Widget &w) {
       if (!tooltip_extent(v, e))
         bad(k, "px (0 or more) or \"N%\" of the screen");
     } else if (k == "font") {
-      if (!v.IsMap()) {
-        bad(k, "a map of family:, size: and weight:");
-        continue;
-      }
-      for (const auto &f : v) {
-        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
-        double d = 0.0;
-        if (fk == "family") {
-          if (f.second.IsScalar())
-            o.font_family = f.second.Scalar();
-          else
-            bad("font family", "a font's name");
-        } else if (fk == "size") {
-          if (number_into(f.second, d) && d >= 6.0 && d <= 96.0)
-            o.font_size = static_cast<float>(d);
-          else
-            bad("font size", "px, 6 to 96");
-        } else if (fk == "weight") {
-          if (number_into(f.second, d) && d >= 100.0 && d <= 900.0)
-            o.font_weight = static_cast<int>(std::lround(d));
-          else
-            bad("font weight", "100 to 900");
-        } else if (fk.rfind("x-", 0) != 0) {
-          ctx.warn(where + "font: has no key '" + fk + "' (family, size, weight) — ignored");
-        }
-      }
+      read_font(ctx, v, o.font, where); // §10.2 `font:`'s forms, as on a widget
     } else if (k == "color" || k == "background") {
       ItemColor &c = k == "color" ? o.color : o.background;
       std::string &src = k == "color" ? sp.color_src : sp.background_src;
@@ -3705,21 +3683,21 @@ void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
 }
 
-// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style. A
-// value that is not one warns and is left unset, so the widget keeps the font around it.
-void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
-  WidgetFont &f = w.font;
+// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style: a
+// widget's, or a tooltip's (`p` starts each warning: "ari: ", or the tooltip's "ari: 'Go' tooltip
+// "). A value that is not one warns and is left unset, so the font around it stands.
+void read_font(Ctx &ctx, const YAML::Node &n, WidgetFont &f, const std::string &p) {
   if (n.IsScalar()) {
     double size = 0.0;
     if (n.Scalar().empty() || number_into(n, size))
-      ctx.warn("ari: font: '" + n.Scalar() +
+      ctx.warn(p + "font: '" + n.Scalar() +
                "' is not a family's name (a size is {size: N}) — ignored");
     else
       f.family = n.Scalar();
     return;
   }
   if (!n.IsMap()) {
-    ctx.warn("ari: font: must be a family's name or a map (family, size, weight, style) — ignored");
+    ctx.warn(p + "font: must be a family's name or a map (family, size, weight, style) — ignored");
     return;
   }
   for (const auto &kv : n) {
@@ -3729,7 +3707,7 @@ void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
     double x = 0.0;
     if (k == "family") {
       if (s.empty() || number_into(v, x))
-        ctx.warn("ari: font family: is a family's name (ui, mono or an installed one) — ignored");
+        ctx.warn(p + "font family: is a family's name (ui, mono or an installed one) — ignored");
       else
         f.family = s;
     } else if (k == "size") {
@@ -3738,11 +3716,11 @@ void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
         if (number_into(pct, x) && x > 0.0)
           f.size = Extent{Unit::Percent, static_cast<float>(x)};
         else
-          ctx.warn("ari: font size: '" + s + "' is not a percent above 0 — ignored");
+          ctx.warn(p + "font size: '" + s + "' is not a percent above 0 — ignored");
       } else if (number_into(v, x) && x > 0.0) {
         f.size = Extent{Unit::Px, static_cast<float>(x)};
       } else {
-        ctx.warn("ari: font size: '" + s + "' is not px above 0 or a percent — ignored");
+        ctx.warn(p + "font size: '" + s + "' is not px above 0 or a percent — ignored");
       }
     } else if (k == "weight") {
       if (s == "normal" || s == "regular")
@@ -3752,20 +3730,20 @@ void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
       else if (number_into(v, x) && x >= 100.0 && x <= 900.0)
         f.weight = static_cast<int>(x);
       else
-        ctx.warn("ari: font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
+        ctx.warn(p + "font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
     } else if (k == "style") {
       if (s == "normal")
         f.italic = 0;
       else if (s == "italic")
         f.italic = 1;
       else
-        ctx.warn("ari: font style: '" + s + "' is not normal or italic — ignored");
+        ctx.warn(p + "font style: '" + s + "' is not normal or italic — ignored");
     } else {
-      ctx.warn("ari: font: has no key '" + k + "' (family, size, weight, style) — ignored");
+      ctx.warn(p + "font: has no key '" + k + "' (family, size, weight, style) — ignored");
     }
   }
   if (n.size() == 0)
-    ctx.warn("ari: font: {} sets nothing — ignored");
+    ctx.warn(p + "font: {} sets nothing — ignored");
 }
 
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
@@ -3815,7 +3793,7 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
     parse_background(ctx, n["background"], w);
   // Its font: too; on any other widget the font it and its subtree are drawn in (10.2).
   if (has(n, "font") && w.kind != Kind::Custom)
-    parse_font(ctx, n["font"], w);
+    read_font(ctx, n["font"], w.font, "ari: ");
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
   if (has(n, "color") && (w.kind == Kind::Text || w.kind == Kind::Radio || w.kind == Kind::Button ||
@@ -7577,6 +7555,37 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
         d.capacity_bytes = false;
         d.full.clear();
       }
+      // IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that each get a copy of every message
+      // this one takes. A bad tee warns and is ignored whole; a name given twice is kept once.
+      if (const YAML::Node tee = e["tee"]) {
+        const std::string self = d.global ? "/" + d.name : d.name;
+        std::vector<std::string> names;
+        std::string why;
+        if (!tee.IsSequence())
+          why = "is not a list of channels";
+        else if (tee.size() > cvc::state_exec::kMaxChannelCopies)
+          why =
+              "names more than " + std::to_string(cvc::state_exec::kMaxChannelCopies) + " channels";
+        for (std::size_t i = 0; why.empty() && tee.IsSequence() && i < tee.size(); ++i) {
+          const YAML::Node t = tee[i];
+          const std::string n = t.IsScalar() ? t.Scalar() : std::string();
+          if (n.empty())
+            why = "names a channel that is empty or not text";
+          else if (n.find('#') != std::string::npos)
+            why = "names '" + n + "', a runtime channel no program sends on";
+          else if (n == self)
+            why = "names the channel itself";
+          else if (std::find(names.begin(), names.end(), n) != names.end())
+            ctx.warn("ari: channels: '" + d.name + "' tee names '" + n + "' twice — kept once");
+          else
+            names.push_back(n);
+        }
+        if (!why.empty()) {
+          ctx.warn("ari: channels: '" + d.name + "' tee " + why + " — ignored");
+          names.clear();
+        }
+        d.tee = std::move(names);
+      }
     }
     if (std::any_of(out.begin(), out.end(),
                     [&](const ChannelDecl &x) { return x.name == d.name; })) {
@@ -8065,9 +8074,13 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   for (const KeyBinding &k : r.keys)
     refs_from_script(k.on, refs);
   refs_from_widget(r.root, refs);
+  for (const ChannelDecl &d : r.channels) // IO-1b: each tee: target is a channel the doc sends on
+    refs.insert(refs.end(), d.tee.begin(), d.tee.end());
   for (const std::string &ch : refs) {
     if (ch.find('#') != std::string::npos)
       continue; // a '#'-runtime channel (tick/key/pointer/signal) is never linted
+    if (cvc::state_exec::is_stdio_name(ch))
+      continue; // IO-2: stdin, stdout and stderr are reserved, never declared (ARIADNE.md §8)
     bool declared;
     std::string what;
     if (!ch.empty() && ch.front() == '/') {
