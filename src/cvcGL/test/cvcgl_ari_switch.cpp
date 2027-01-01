@@ -127,6 +127,23 @@ scene:
   picked.value(std::string());
   rt.step(1.0 / 30.0);
   chk(cleared_to(true, 0.1, 0.9, 0.1), "an empty key: a's gradient again");
+  // A node that tints the scene's background each frame, from what it was at its first (as
+  // cloud_sky does toward the fog's colour): the colour picked goes over it, and never into it.
+  picked.value(std::string("0.25,0.5,0.75"));
+  rt.step(1.0 / 30.0);
+  double own[3] = {-1, 0, 0};
+  const_cast<cvc::gl::ariadne::RealizedScene *>(rt.realized())
+      ->custom_ticks.push_back([&own](vtkRenderer *r) {
+        if (own[0] < 0)
+          r->GetBackground(own);
+        r->SetBackground(0.5 * own[0], 0.5 * own[1], 0.5 * own[2]);
+      });
+  rt.step(1.0 / 30.0);
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(false, 0.25, 0.5, 0.75), "the colour picked stays, over a node that tints");
+  picked.value(std::string());
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(true, 0.05, 0.45, 0.05), "an empty key: a's own gradient, as the node tints it");
   picked.value(std::string("0.25,0.5,0.75"));
   rt.step(1.0 / 30.0);
 
