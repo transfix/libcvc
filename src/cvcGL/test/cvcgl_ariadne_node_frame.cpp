@@ -780,7 +780,8 @@ void pictures(cvc::app &app, const char *mapper) {
     if (short_run) {
       const Shot wg = shoot(app, std::string("nfp_gs_") + mapper, sea_and_sky(fg, false),
                             {{globe, 4}}, [](SceneGraph &, SceneRenderer &) {});
-      report("the sea alone, a WGS 84 tangent plane against the flat sea", sf, wg, 1.5, 0.01);
+      // 0.11 when right (GPU and llvmpipe), 1.14 with the node's unit 10% off.
+      report("the sea alone, a WGS 84 tangent plane against the flat sea", sf, wg, 0.5, 0.005);
     } else {
       report("a WGS 84 tangent plane against the flat sea and deck", sf, sg, 1.5, 0.01);
     }
