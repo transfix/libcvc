@@ -522,6 +522,7 @@ TEST(ProcSpawn, ADropCopyNeverStallsTheProgram) {
   Doc d(c);
   d.art->load(write_doc("drop.ari", "meta: {min_libcvc: 3.4.0}\n"
                                     "channels:\n"
+                                    "  - {channel: log}\n"
                                     "  - {channel: few, capacity: 8KiB, full: drop}\n"
                                     "root:\n  - text: drop\n")
                   .string());
