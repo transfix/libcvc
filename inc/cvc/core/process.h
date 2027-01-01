@@ -222,6 +222,9 @@ struct StreamHandlers {
   // Nothing more reaches the program's stdin: it closed it, or it ended, before close_input() did.
   // What was not written is dropped. Once at most.
   std::function<void()> input_end;
+  // The program has ended, and what it left in its group: nothing of it runs any more. What it
+  // wrote may still be unread, so its outputs and `exit` may come much later. Once, before `exit`.
+  std::function<void()> gone;
   // It has ended, and so have both of its outputs. The last call of all, and once.
   std::function<void(const StreamExit &)> exit;
 };

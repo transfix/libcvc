@@ -30,6 +30,14 @@
 //                   limit), and a newline
 //   sleep MS        sleep MS milliseconds
 //   ignore-term     POSIX: ignore SIGTERM from here on
+//   on-term MS      POSIX: from here on SIGTERM makes it clean up: MS ms later it writes "saved"
+//                   and a newline to stdout, and exits 0
+//   count-term MS   POSIX: wait for a SIGTERM, without sleeping, then MS ms more, and write how
+//                   many came and a newline to stdout
+//   hand-over       POSIX: start a copy of itself that does the arguments after this one; this one
+//                   only waits, and SIGTERM ends it at once, as a shell that runs a program
+//   leave           POSIX: start a copy of itself that leaves the group (setsid) and does the
+//                   arguments after this one; once it has left, this one exits 0
 //   spawn-sleeper MS  start a copy of itself that sleeps MS ms and then writes "late" (it keeps
 //                   this one's stdout), write "sleeper PID" and a newline to stderr, and don't wait
 //                   for it
@@ -83,6 +91,16 @@ void write_n(std::FILE *f, long long n) {
 }
 
 long long number(const char *s) { return std::strtoll(s, nullptr, 10); }
+
+#if !defined(_WIN32)
+volatile std::sig_atomic_t terms = 0, cleanup_ms = 0;
+extern "C" void count_term(int) { terms = terms + 1; }
+extern "C" void clean_up(int) { // only what a signal handler may call
+  usleep(static_cast<useconds_t>(cleanup_ms) * 1000);
+  (void)!::write(1, "saved\n", 6);
+  _exit(0);
+}
+#endif
 
 #if defined(_WIN32)
 // UTF-16 text as UTF-8.
@@ -267,6 +285,51 @@ int main(int argc, char **argv) {
     } else if (op == "ignore-term") {
 #if !defined(_WIN32)
       std::signal(SIGTERM, SIG_IGN);
+#endif
+    } else if (op == "on-term") {
+      const long long ms = number(arg());
+#if defined(_WIN32)
+      (void)ms;
+#else
+      cleanup_ms = static_cast<std::sig_atomic_t>(ms);
+      std::signal(SIGTERM, clean_up);
+#endif
+    } else if (op == "count-term") {
+      const long long ms = number(arg());
+#if defined(_WIN32)
+      (void)ms;
+#else
+      std::signal(SIGTERM, count_term);
+      std::printf("counting\n");
+      std::fflush(stdout);
+      while (terms == 0) {
+      }
+      const auto first = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - first < std::chrono::milliseconds(ms)) {
+      }
+      std::printf("%d\n", static_cast<int>(terms));
+      std::fflush(stdout);
+#endif
+    } else if (op == "hand-over") {
+#if !defined(_WIN32)
+      if (fork() != 0)
+        for (;;)
+          pause();
+#endif
+    } else if (op == "leave") {
+#if !defined(_WIN32)
+      int left[2];
+      if (pipe(left) != 0)
+        return 3;
+      if (fork() != 0) {
+        char c;
+        ::close(left[1]);
+        (void)!::read(left[0], &c, 1); // its end: the copy has closed it
+        _exit(0);
+      }
+      setsid();
+      ::close(left[0]);
+      ::close(left[1]);
 #endif
     } else if (op == "spawn-sleeper") {
       const std::string ms = arg();
