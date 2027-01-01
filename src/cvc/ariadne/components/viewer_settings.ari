@@ -10,6 +10,8 @@
 #   graphics.root.children.grid.visible     the scene's grid (cvc::gl::GridNode)
 #   graphics.root.children.axis.visible     the origin axis (cvc::gl::AxisNode)
 #   graphics.root.show_bbox                 the box around the whole scene
+#   viewers.<viewer>.background             the colour the main view clears to, "r,g,b"; empty: the
+#                                           scene's own background: (viewer main only)
 #   viewers.<viewer>.camera.settings.*      cvc::gl::CameraController (camera_controls.ari)
 #   shadows.*                               cvc::gl::ShadowSettings (scene_controls.ari); these act
 #                                           once the scene has shadows (a `shadows:` block)
@@ -67,6 +69,14 @@ units:
       - checkbox: Scene bounds
         bind: graphics.root.show_bbox
         tooltip: "the box around everything in the scene"
+      - color: Background
+        bind: viewers.{viewer}.background
+        visible_when: (= "{viewer}" "main")
+        tooltip: "the colour behind the scene"
+      - button: The scene's background
+        on: (state-set "viewers.{viewer}.background" "")
+        visible_when: (and (= "{viewer}" "main") (!= (or (state-get "viewers.{viewer}.background") "") ""))
+        tooltip: "the scene's own background again (its background:), in place of the colour picked"
       - separator
       - text: "Camera"
       - include: camera_settings
