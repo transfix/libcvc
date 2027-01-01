@@ -101,7 +101,8 @@ struct Ears {
   }
 };
 
-// A document in a folder of its own, laid out by a real backend as `ari run --headless` does.
+// A document in a folder of its own, laid out by a real backend as `ari run --headless` does. As it
+// goes it writes what still waits to its ends, so a test declares what those use before it.
 struct Doc {
   fs::path dir;
   cvc::app app;
@@ -184,8 +185,8 @@ std::string print_rows(int from, int n) {
 // two encodings; nothing of either reaches the process's own stdout or stderr.
 TEST(DocumentStdio, InitAndLaterLinesTakeOnePath) {
   REQUIRE_HOST();
-  Doc d("one_path");
   Ears ears;
+  Doc d("one_path");
   d.art.set_stdio(ears.stdio());
   testing::internal::CaptureStdout();
   testing::internal::CaptureStderr();
@@ -226,8 +227,8 @@ TEST(DocumentStdio, InitsReadLineIsAtItsEnd) {
 // An init: may print more than its channel holds: its host takes it as it runs.
 TEST(DocumentStdio, AnInitThatPrintsMoreThanItsChannelHoldsLosesNothing) {
   REQUIRE_HOST();
-  Doc d("init_flood");
   Ears ears;
+  Doc d("init_flood");
   ears.room = 10000; // a pass at a time
   d.art.set_stdio(ears.stdio());
   d.load("init: |\n  " + print_rows(0, 2000) + "\n" + kRoot);
@@ -246,8 +247,8 @@ TEST(DocumentStdio, AnInitThatWaitsForAMessageEndsAtOnce) {
   };
   for (const auto &[init, fails] : inits) {
     SCOPED_TRACE(init);
-    Doc d("init_waits");
     Ears ears;
+    Doc d("init_waits");
     d.art.set_stdio(ears.stdio());
     const auto from = std::chrono::steady_clock::now();
     d.load("init: |\n  " + std::string(init) + "\n" + kRoot);
@@ -260,8 +261,8 @@ TEST(DocumentStdio, AnInitThatWaitsForAMessageEndsAtOnce) {
 // stdout holds. Its scope is emptied as the document's is, so it goes on; its init:'s output too.
 TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
   REQUIRE_HOST();
-  Doc d("mount");
   Ears ears;
+  Doc d("mount");
   d.art.set_stdio(ears.stdio());
   d.write("kid.ari", "init: |\n  " + print_rows(0, 1000) + "\n" +
                          once("(begin " + print_rows(1000, 2000) + " (state-set \"done\" 1))") +
@@ -279,8 +280,8 @@ TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
 // too, whose stdin its host left at its end.
 TEST(DocumentStdio, AProgramStillMovesItsChildWithTheSnapshotVerb) {
   REQUIRE_HOST();
-  Doc d("move_child");
   Ears ears;
+  Doc d("move_child");
   d.art.set_stdio(ears.stdio());
   const std::string moves = once(
       "(begin (print 1)"
@@ -306,8 +307,8 @@ TEST(DocumentStdio, AProgramStillMovesItsChildWithTheSnapshotVerb) {
 // drain_end): each still hears its own programs, past what a channel holds.
 TEST(DocumentStdio, AHostThatPumpsTheAppItselfHearsEveryLine) {
   REQUIRE_HOST();
-  Doc d("one_pump");
   Ears ears;
+  Doc d("one_pump");
   d.art.set_stdio(ears.stdio());
   d.load(once("(begin " + print_rows(0, 2000) + " (state-set \"done\" 1))") + kRoot);
   ASSERT_TRUE(eventually([&] {
@@ -344,8 +345,8 @@ TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
 // it writes next to the new, and with none it prints to stdout again.
 TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {
   REQUIRE_HOST();
-  Doc d("change");
   Ears first, second;
+  Doc d("change");
   d.art.set_stdio(first.stdio());
   d.load("on_tick: (begin (print (state-get \"say\")) (state-set \"n\" (+ 1 (int (state-get "
          "\"n\")))))\nstate: {n: 0, say: a}\n" +
@@ -375,8 +376,8 @@ TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {
 // A reload keeps the ends: what the old document wrote is written, and the new one's follows.
 TEST(DocumentStdio, AReloadKeepsTheEnds) {
   REQUIRE_HOST();
-  Doc d("reload");
   Ears ears;
+  Doc d("reload");
   d.art.set_stdio(ears.stdio());
   d.load(once("(begin (print \"old\") (state-set \"done\" 1))") + kRoot);
   ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
@@ -414,6 +415,7 @@ TEST(DocumentStdio, WhatAReloadLeavesRunningIsStillHeard) {
     const bool mounted = (i & 1) != 0; // an application a mounts: opened, or a load:
     const bool isolated = (i & 2) != 0;
     SCOPED_TRACE(std::string(mounted ? "mounts:" : "load:") + (isolated ? ", isolated" : ""));
+    Ears ears;
     Doc d("reload_kept");
     if (isolated) {
       cvc::state::instance(d.app)("state_exec.locks.threading").value(std::string("shared"));
@@ -422,7 +424,6 @@ TEST(DocumentStdio, WhatAReloadLeavesRunningIsStillHeard) {
       d.app.exec_pool(o);
       cvc::state::instance(d.app)("ariadne.exec.isolate_documents").value(std::string("true"));
     }
-    Ears ears;
     d.art.set_stdio(ears.stdio());
     d.write("kid.ari", "on_tick: (begin (state-set \"n\" (+ 1 (int (state-get \"n\")))) (print "
                        "(int (state-get \"n\"))))\nstate: {n: 0}\n" +
@@ -479,8 +480,8 @@ TEST(DocumentStdio, AProgramInFlightOverAReloadKeepsItsEnds) {
 // nothing reads.
 TEST(DocumentStdio, AModuleTheReloadDropsLeavesNoEnds) {
   REQUIRE_HOST();
-  Doc d("reload_dropped");
   Ears ears;
+  Doc d("reload_dropped");
   d.art.set_stdio(ears.stdio());
   d.write("kid.ari", "on_tick: (print 1)\n" + std::string(kRoot));
   d.load("root:\n  - load: kid.ari\n    as: kid\n");
@@ -554,8 +555,8 @@ TEST(DocumentStdio, AfterAProgramClosedStdinTheNextDocumentsIsAtItsEnd) {
 // program in (await nil) waits for the next one.
 TEST(DocumentStdio, APumpBetweenFramesStartsNone) {
   REQUIRE_HOST();
-  Doc d("between");
   Ears ears;
+  Doc d("between");
   d.art.set_stdio(ears.stdio());
   d.load("on_tick: (state-set \"ticks\" (+ 1 (int (state-get \"ticks\"))))\nstate: {ticks: 0}\n" +
          std::string(kRoot));
@@ -575,8 +576,8 @@ TEST(DocumentStdio, APumpBetweenFramesStartsNone) {
 // neither the line it is on nor the label before it.
 TEST(DocumentStdio, NoTextStartsALineWithoutItsHostsLabel) {
   REQUIRE_HOST();
-  Doc d("lines");
   std::vector<std::string> lines;
+  Doc d("lines");
   d.art.set_stdio(
       line_stdio([&](se::stdio_name n, const std::string &mount, std::string_view line) {
         lines.push_back("[" + mount + "] " + se::to_string(n) + ": " + std::string(line));
@@ -608,6 +609,7 @@ TEST(DocumentStdio, NoTextStartsALineWithoutItsHostsLabel) {
 // sends then is dropped, never kept without a bound, and the user is told how many.
 TEST(DocumentStdio, AnActionGroupsPrintToAFullStdoutIsDroppedAndSaid) {
   REQUIRE_HOST();
+  Ears ears;
   Doc d("action_group");
   cvc::state &root = cvc::state::instance(d.app);
   root("state_exec.locks.threading").value(std::string("shared"));
@@ -617,7 +619,6 @@ TEST(DocumentStdio, AnActionGroupsPrintToAFullStdoutIsDroppedAndSaid) {
   root("ariadne.exec.isolate_documents").value(std::string("true"));
   root("ariadne.exec.parallel_actions").value(std::string("2"));
   root("ariadne.limits.action_max_time").value(std::string("30"));
-  Ears ears;
   ears.room = 0;
   d.art.set_stdio(ears.stdio());
   d.load(kRoot);
@@ -646,6 +647,7 @@ TEST(DocumentStdio, AnActionGroupsPrintToAFullStdoutIsDroppedAndSaid) {
 // one of the document's spawn groups, as with no stdio, and prints through the same ends.
 TEST(DocumentStdio, ASpawnIsolatedChildKeepsItsGroupAndPrintsHere) {
   REQUIRE_HOST();
+  Ears ears;
   Doc d("spawn_group");
   cvc::state &root = cvc::state::instance(d.app);
   root("state_exec.locks.threading").value(std::string("shared"));
@@ -655,7 +657,6 @@ TEST(DocumentStdio, ASpawnIsolatedChildKeepsItsGroupAndPrintsHere) {
   root("ariadne.exec.isolate_documents").value(std::string("true"));
   root("ariadne.exec.spawn_groups").value(std::string("2"));
   root("ariadne.limits.action_max_time").value(std::string("30"));
-  Ears ears;
   d.art.set_stdio(ears.stdio());
   d.load(kRoot);
   d.frame();
@@ -1392,7 +1393,6 @@ TEST(Headless, RawIsTheOutermostDocumentsAlone) {
 // and said once at the first and at each ten times as many; the program never waits.
 TEST(StdioLog, AStepsShareIsWrittenAndTheRestIsCounted) {
   REQUIRE_HOST();
-  Doc d("log");
   std::vector<std::string> out, err;
   StdioLog::Options o;
   o.label = "[relay] doc";
@@ -1401,6 +1401,7 @@ TEST(StdioLog, AStepsShareIsWrittenAndTheRestIsCounted) {
   };
   o.step_lines = 50;
   StdioLog log(o);
+  Doc d("log");
   d.art.set_stdio(log.stdio());
   d.write("kid.ari", once("(begin (msg-send \"stdout\" \"a\\n[relay] doc: stdout: b\\n\")"
                           " (state-set \"done\" 1))") +
@@ -1442,7 +1443,6 @@ TEST(StdioLog, AStepsShareIsWrittenAndTheRestIsCounted) {
 // The share is of bytes too: long lines reach it before the count does.
 TEST(StdioLog, AStepsShareIsOfBytesToo) {
   REQUIRE_HOST();
-  Doc d("log_bytes");
   std::size_t bytes = 0;
   StdioLog::Options o;
   o.label = "doc";
@@ -1452,6 +1452,7 @@ TEST(StdioLog, AStepsShareIsOfBytesToo) {
   };
   o.step_bytes = 10000;
   StdioLog log(o);
+  Doc d("log_bytes");
   d.art.set_stdio(log.stdio());
   d.load(kRoot);
   d.art.run_program("(begin (print \"" + std::string(30000, 'y') + "\") (state-set \"done\" 1))");
@@ -1472,11 +1473,11 @@ TEST(StdioWriter, ItsTextGoesToTheHostsEndsUnderItsName) {
   REQUIRE_HOST();
   Runtime::StdioWriter write;
   {
+    Ears ears;
     Doc d("writer");
     write = d.art.runtime().stdio_writer("python");
     EXPECT_FALSE(d.art.runtime().has_stdio());
     EXPECT_FALSE(write(se::stdio_name::out, "nobody's\n")) << "before the ends are set";
-    Ears ears;
     d.art.set_stdio(ears.stdio());
     EXPECT_TRUE(d.art.runtime().has_stdio());
     d.load(once("(begin (print \"the document's\") (state-set \"done\" 1))") + kRoot);
@@ -1522,7 +1523,6 @@ TEST(StdioWriter, NothingItTookIsLostWhenTheLoopNeverRuns) {
 // there as it began, and the frame goes on.
 TEST(StdioWriter, AFloodIsTakenAPassAtATime) {
   REQUIRE_HOST();
-  Doc d("writer_flood");
   Runtime::StdioWriter write;
   int taken = 0;
   DocumentStdio io;
@@ -1534,6 +1534,7 @@ TEST(StdioWriter, AFloodIsTakenAPassAtATime) {
     };
     return sink;
   };
+  Doc d("writer_flood");
   d.art.set_stdio(std::move(io));
   d.load(kRoot);
   write = d.art.runtime().stdio_writer("python");
@@ -1565,7 +1566,6 @@ TEST(StdioWriter, ItsLinesAreLabelledInAPipe) {
 // itself, until the host is asked to stop.
 TEST(StdioWriter, PastItsQueueStdoutWaitsAndStderrDrops) {
   REQUIRE_HOST();
-  Doc d("writer_full");
   Ears ears;
   ears.room = 0;
   DocumentStdio io = ears.stdio();
@@ -1575,6 +1575,7 @@ TEST(StdioWriter, PastItsQueueStdoutWaitsAndStderrDrops) {
     ++asked;
     return stop.load();
   };
+  Doc d("writer_full");
   d.art.set_stdio(std::move(io));
   d.load(kRoot);
   const auto write = d.art.runtime().stdio_writer("python");

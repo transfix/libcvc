@@ -2913,12 +2913,14 @@ host_receive_result m = sched.host_receive(key, [](const value_t *msg, const cha
   one FIFO with the processes that wait, and nothing that looks for a sender's process (a kill, a
   prune of dead senders) touches it. Any number may wait, on one key or on several.
 - **Its `done` is told once:** `true` when the channel took the message, `false` when the channel
-  closed or was released first. `done` may send again. A host that must keep the order of what it
-  sends sends one message at a time.
+  closed or was released first. It runs in the middle of a delivery, so it only notes the answer or
+  posts a call (`post_call`). A host that must keep the order of what it sends sends one message at
+  a time.
 - **A close drops what is parked**, a host's message as a program's. A host that ends a channel
   closes it after its last send is over, never before.
 - **A waiting host receive counts as a receiver**, so a send finds one and no capacity holds it
-  back. It is given one message, or the end, and then is over.
+  back. It is given one message, or the end, and then is over. A message that comes back from a
+  receiver in another group that ended meanwhile reaches it too.
 - `cancel_host_send(key, ticket)` and `cancel_host_receive(key, ticket)` take either back.
 - While either waits, the key's state can't be released, and a process with that channel can't move.
 - On a key homed in another exec group both answer `remote`, and nothing waits: a host serves a
@@ -2953,9 +2955,10 @@ sched.drop_handle("proc:3");
 - A reserved channel is forgotten by itself once it is closed and read out, so a document that
   starts many programs doesn't gather their channels.
 - A reserved name with no channel therefore **has ended**: `msg-recv` gives nil, `msg-send` and
-  `msg-close` find it closed. A late reader never waits for ever.
-- A strict channel policy lets reserved names through: no document can declare a name made at run
-  time.
+  `msg-close` find it closed. A late reader never waits for ever, in the channel's own group or in
+  another.
+- A strict channel policy lets reserved names through, in every group of the document: no document
+  can declare a name made at run time.
 - A policy's `host_sends` makes a channel the host's alone to send on. A program's `msg-send` or
   `print` there is a `PermissionError`, and a post from another thread or group is dropped and
   counted, so nothing forges what a program wrote or its exit.

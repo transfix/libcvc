@@ -230,19 +230,34 @@ std::size_t channel_table::give(entry &e, const value_t *msg, const channel_end 
   return takers.size();
 }
 
+bool channel_table::give_one(const std::string &key, const value_t &msg) {
+  entry *const e = find(key);
+  if (!e || e->takers.empty())
+    return false;
+  const taker first = std::move(e->takers.front());
+  e->takers.erase(e->takers.begin());
+  if (first.take)
+    first.take(&msg, nullptr);
+  drop_bare(key);
+  return true;
+}
+
 void channel_table::drop_bare(const std::string &key) {
   const entry *const e = find(key);
   if (e && !e->policy && !e->closed && e->senders.empty() && e->takers.empty() && e->pacing.empty())
     erase(key);
 }
 
-void channel_table::reserve(std::string prefix) {
-  if (!prefix.empty() && std::find(reserved_.begin(), reserved_.end(), prefix) == reserved_.end())
-    reserved_.push_back(std::move(prefix));
+bool channel_table::reserve(std::string prefix) {
+  if (prefix.empty() || std::find(reserved_.begin(), reserved_.end(), prefix) != reserved_.end())
+    return false;
+  reserved_.push_back(std::move(prefix));
+  return true;
 }
 
-bool channel_table::reserved(std::string_view key) const noexcept {
-  for (const std::string &p : reserved_)
+bool channel_table::reserved_by(std::span<const std::string> prefixes,
+                                std::string_view key) noexcept {
+  for (const std::string &p : prefixes)
     if (key.size() > p.size() && key.substr(0, p.size()) == p && key[p.size()] >= '0' &&
         key[p.size()] <= '9')
       return true;

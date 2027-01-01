@@ -574,7 +574,8 @@ public:
     (void)prefix;
     return false;
   }
-  /// Whether `key` is under such a prefix: a strict `channels:` block does not have to list it.
+  /// Whether `key` is under such a prefix, at its home: a strict `channels:` block does not have to
+  /// list it, in any group.
   virtual bool channel_reserved(const std::string &key) const {
     (void)key;
     return false;

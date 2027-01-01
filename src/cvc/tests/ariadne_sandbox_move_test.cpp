@@ -707,8 +707,8 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
 // bound to that host's ends, which no snapshot carries. It moves all the same, a resident that
 // prints with it: what it printed here is heard here, and the move leaves nothing of it behind.
 TEST_F(Move, AnApplicationWhoseOutputItsHostTakesStillMoves) {
-  Shell s(dir);
   std::string heard;
+  Shell s(dir);
   s.art->set_stdio(ca::line_stdio(
       [&](cvc::state_exec::stdio_name, const std::string &mount, std::string_view line) {
         heard += "[" + mount + "] " + std::string(line) + "\n";
@@ -733,8 +733,8 @@ TEST_F(Move, AnApplicationWhoseOutputItsHostTakesStillMoves) {
 
 // ... and when the move fails, its output still comes here.
 TEST_F(Move, AMoveThatFailsLeavesItsOutputHere) {
-  Shell s(dir, {}, {"--test-refuse-adopt"});
   std::size_t heard = 0;
+  Shell s(dir, {}, {"--test-refuse-adopt"});
   s.art->set_stdio(ca::line_stdio(
       [&](cvc::state_exec::stdio_name, const std::string &, std::string_view) { ++heard; }));
   s.load();
