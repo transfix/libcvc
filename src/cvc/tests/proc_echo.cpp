@@ -17,6 +17,7 @@
 //   count           read stdin to EOF and print how many bytes came
 //   out N / err N   write N bytes ('x') to stdout / stderr
 //   print TEXT      write TEXT (UTF-8, on Windows too) and a newline to stdout
+//   lines-err       as lines, to stderr
 //   trickle N MS    write the lines "1" to "N" to stdout, sleeping MS milliseconds after each
 //   utf8-split      write a euro sign to stdout in two writes, 200 ms apart, then a newline
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
@@ -140,16 +141,17 @@ int main(int argc, char **argv) {
       std::size_t n;
       while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0)
         write_all(stdout, buf, n);
-    } else if (op == "lines") {
+    } else if (op == "lines" || op == "lines-err") {
+      std::FILE *const to = op == "lines" ? stdout : stderr;
       std::string line;
       for (int c = std::fgetc(stdin); c != EOF; c = std::fgetc(stdin)) {
         line.push_back(static_cast<char>(c));
         if (c == '\n') {
-          write_all(stdout, line.data(), line.size());
+          write_all(to, line.data(), line.size());
           line.clear();
         }
       }
-      write_all(stdout, line.data(), line.size());
+      write_all(to, line.data(), line.size());
     } else if (op == "count") {
       char buf[65536];
       long long total = 0;

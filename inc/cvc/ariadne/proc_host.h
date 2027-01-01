@@ -2,7 +2,7 @@
 #define CVC_ARIADNE_PROC_HOST_H
 
 // Ariadne — a host letting its documents run OS programs (docs/roadmap/ARIADNE_STDIO.md 5.10,
-// IO-9a; docs/ARIADNE.md §10.11).
+// IO-9a and IO-9b; docs/ARIADNE.md §10.11).
 //
 // A document runs a program only when its host says which, as it reaches the network only when its
 // host says where (net_host.h). ari, arigl, arisrv and cvc exec take, on their command line:
@@ -34,6 +34,46 @@
 // The reply's `code` is the exit code (nil when a signal ended it), `signal` the signal's name
 // ("SIGKILL"; on Windows a program the host stopped), `truncated` whether stdout or stderr was cut
 // at --proc-max-output, `ms` how long it ran.
+//
+// and, to use a program while it runs:
+//
+//   (proc-spawn PROGRAM ARGS [OPTS])
+//   ;; (set p (proc-spawn "tool" (list "--watch") (dict "stdio" (dict "stderr" "null"))))
+//   ;; => {handle "proc:3" stdin "proc.3.stdin" stdout "proc.3.stdout" stderr nil
+//   ;;     exit "proc.3.exit"}
+//   (proc-kill HANDLE)   ;; #t when it ran: it is being stopped. Its exit comes later
+//
+// proc-spawn's caller parks until the program runs (or raises RuntimeError: why it did not start).
+// OPTS: env, cwd and binary as above, and
+//   stdio    a dict of stdin, stdout and stderr, each
+//            "own"           a new channel, named in the reply (the default)
+//            "inherit"       the caller's own (ARIADNE_STDIO.md 5.1)
+//            "null"          the null device: an end at once, or a drop
+//            {to: CHANNEL}   a channel the caller may send on (receive on, for stdin)
+// There is no timeout: a program runs until it ends, is stopped, or its caller's scope ends.
+//
+// Its channels are the document's, under `channels`, and made by the host: a program of the
+// document sends on `stdin` with msg-send and closes it with msg-close, which is the program's end
+// of input; it reads the others with msg-recv, whose message is msg-send's, its payload the text as
+// it came (part of a line, or many; never part of a UTF-8 character) or bytes. Sending on one of
+// those raises PermissionError. Each holds --proc-channel-capacity (64 KiB):
+//   stdin, stdout  wait. A document that reads slowly makes the program wait in its write; one that
+//                  sends faster than the program reads waits in its msg-send.
+//   stderr         drops what it has no room for, and counts it (msg-stats). So waiting for `exit`
+//                  without reading stderr never hangs. For every byte, {to: a `wait` channel}.
+//   exit           gets one dict, {code 0 signal nil ms 41 stopped #f}, once every byte of stdout
+//                  and stderr is in its channel. `code` is nil when a signal ended it, `signal` its
+//                  name, `stopped` whether the host stopped it (proc-kill, its scope's end).
+// A document that waits for `exit` and never reads stdout hangs, if the program writes more there
+// than the channel holds: read it to its end, or give it "null". Each closes once it is complete,
+// so a msg-recv past the last message gives nil, however late. A channel given with {to:} or
+// "inherit" is left open: others may use it.
+//
+// A program belongs to the scope that started it, and is stopped with it: quitting an application,
+// closing its document, the host's end. While it runs, its caller's processes stay where they are
+// (no group move, snapshot or move to another process), and `(ps)` names it in their `os` column.
+// proc-spawn raises RuntimeError outside a document's own group: in a spawn-isolated child, or an
+// action that runs in an action group (S3d).
 //
 // What is checked, before anything starts, in this order: ARGS is a list of at most 256 strings,
 // 32 KiB in all, with no NUL (TypeError, ValueError); the program and ARGS match one of the host's
@@ -75,6 +115,11 @@
 
 namespace cvc {
 class app;
+namespace state_exec {
+class document_scope;
+struct intrinsics_context;
+class scheduler_base;
+} // namespace state_exec
 namespace ariadne {
 
 // What the host's flags asked for.
@@ -122,7 +167,7 @@ std::string proc_flags_help();
 std::string enable_proc(cvc::app &app, const ProcHostConfig &config);
 
 // Turn `app`'s off again: programs built afterwards get no proc-* verbs, and a call to one bound
-// earlier raises. Programs already running run to their end.
+// earlier raises. A proc-run in flight runs to its end; proc-spawn's programs are stopped.
 void disable_proc(cvc::app &app);
 
 // What enable_proc turned on, and what its documents have run.
@@ -229,6 +274,26 @@ struct ProcGrant {
 void bind_proc_verbs(cvc::app &app, const cvc::state_exec::environment_ptr &env,
                      cvc::state_exec::async_host &host, const std::string &scope,
                      std::shared_ptr<const ProcGrant> grant = nullptr);
+// The same for a program with a context, a document's: proc-spawn and proc-kill too, whose programs
+// are kept in its document_scope. `ictx` outlives `env`.
+void bind_proc_verbs(cvc::app &app, const cvc::state_exec::environment_ptr &env,
+                     cvc::state_exec::intrinsics_context &ictx,
+                     std::shared_ptr<const ProcGrant> grant = nullptr);
+
+// What a document's runtime asks of proc-spawn's programs in `doc`, on its scheduler's thread. A
+// scope is a program's root path; one includes those under it, and "" is every one.
+//
+// The handles of the programs of `scope` that have not ended ("proc:3").
+std::vector<std::string> scope_programs(cvc::state_exec::document_scope *doc,
+                                        const std::string &scope);
+// Stop them, without waiting, and close their channels: how many there were.
+std::size_t close_scope_programs(cvc::state_exec::document_scope *doc, const std::string &scope);
+// Whether one of them reads or writes the channel `key` (a scheduler key): who waits there goes on.
+bool program_uses(cvc::state_exec::document_scope *doc, const std::string &key);
+// The document's processes run on `sched` from now on (none of its programs does): a program's
+// channel is read there as it was where it was made.
+void keep_program_channels(cvc::state_exec::document_scope *doc,
+                           cvc::state_exec::scheduler_base &sched);
 
 // Whether `name` is one of the proc-* verbs (proc-run, and IO-9b's proc-spawn and proc-kill), with
 // or without "-async": a relay's client environments refuse them outright.

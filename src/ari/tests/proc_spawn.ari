@@ -1,0 +1,119 @@
+# proc_spawn.ari — `ari test` for proc-spawn and proc-kill (docs/roadmap/ARIADNE_STDIO.md 5.10,
+# IO-9b): the outermost document runs proc_echo (src/cvc/tests/proc_echo.cpp) with its stdin, stdout
+# and stderr as channels, under the host's --proc-allow lines. ctest runs it twice
+# (src/ari/CMakeLists.txt):
+#   ari_proc_spawn      --set proc_echo=PATH, lines for PATH (lines, count, print {word},
+#                       out {int}, err {int}, sleep {int}, exit {int}, out {int} exit {int}) and
+#                       --proc-channel-capacity 4KiB
+#   ari_proc_spawn_off  no --proc-* flag: the host has no proc-spawn, so `ari test` refuses this
+#                       document, whose tests call it, and says so (the ctest checks that line).
+#
+#   ari test --set proc_echo=build/bin/proc_echo --proc-allow 'build/bin/proc_echo lines' ...
+
+meta: { name: proc-spawn test, min_libcvc: 4.0.19 }
+
+functions: |
+  (defun on () (not (or (is-null (state-get "proc_echo")) (= (state-get "proc_echo") ""))))
+  (defun echo () (state-get "proc_echo"))
+  (defun start (args) (proc-spawn (echo) args))
+  (defun payload (ch) (get-attr (msg-recv ch) "payload"))
+  ; What is left of CH to its end, as one string.
+  (defun read-all (ch)
+    (let ((out "") (m (msg-recv ch)))
+      (while (not (is-null m))
+        (begin (set out (str-concat out (get-attr m "payload"))) (set m (msg-recv ch))))
+      out))
+  ; What THUNK raises, as "<class>: <message>", or "no error".
+  (defun raised (thunk)
+    (try (begin (thunk) "no error")
+      (catch (PermissionError e) (str-concat "PermissionError: " (get-attr e "message")))
+      (catch (TypeError e) (str-concat "TypeError: " (get-attr e "message")))
+      (catch (ValueError e) (str-concat "ValueError: " (get-attr e "message")))
+      (catch (Exception e) (str-concat "Exception: " (get-attr e "message")))))
+
+tests:
+  has_answers_what_the_host_allows: |
+    (assert (= (has? "proc-spawn") (on)) "proc-spawn is there exactly when a line allows a program")
+    (assert (= (has? "proc-kill") (on)))
+  a_line_goes_round: |
+    (if (on)
+      (begin
+        (set p (start (list "lines")))
+        (msg-send (get-attr p "stdin") "one\n")
+        (assert (= (payload (get-attr p "stdout")) "one\n"))
+        (msg-send (get-attr p "stdin") "two\n")
+        (assert (= (payload (get-attr p "stdout")) "two\n") "it is still running")
+        (msg-close (get-attr p "stdin"))
+        (assert (is-null (msg-recv (get-attr p "stdout"))) "closing its stdin ends it")
+        (assert (= (get-attr (msg-recv (get-attr p "exit")) "code") 0)))
+      #t)
+  closing_stdin_is_its_end_of_input: |
+    (if (on)
+      (begin
+        (set p (start (list "count")))
+        (msg-send (get-attr p "stdin") "12345")
+        (msg-close (get-attr p "stdin"))
+        (assert (= (read-all (get-attr p "stdout")) "5\n")))
+      #t)
+  the_exit_comes_after_all_of_its_output: |
+    (if (on)
+      (begin
+        (set p (start (list "out" "20000" "exit" "3")))
+        (set out (read-all (get-attr p "stdout")))
+        (set x (msg-recv (get-attr p "exit")))
+        (assert (= (length out) 20000) (str (length out)))
+        (assert (= (get-attr x "code") 3) (str x))
+        (assert (is-null (get-attr x "signal")) (str x))
+        (assert (not (get-attr x "stopped")) (str x))
+        (assert (is-null (msg-recv (get-attr p "exit"))) "once")
+        (assert (= (get-attr (msg-send (get-attr p "stdin") "x") "status") "closed") "EPIPE"))
+      #t)
+  an_unread_stdout_stops_it_at_the_channels_capacity: |
+    (if (on)
+      (begin
+        (set p (start (list "out" "1000000")))
+        (set out (get-attr p "stdout"))
+        (while (= (get-attr (msg-stats out) "senders") 0) (sleep 0.01))
+        (assert (<= (get-attr (msg-stats out) "bytes") 4096) (str (msg-stats out)))
+        (assert (= (length (read-all out)) 1000000) "read, all of it comes"))
+      #t)
+  an_unread_stderr_drops_and_counts: |
+    (if (on)
+      (begin
+        (set p (start (list "err" "200000")))
+        (assert (= (get-attr (msg-recv (get-attr p "exit")) "code") 0) "nobody had to read it")
+        (assert (> (get-attr (msg-stats (get-attr p "stderr")) "dropped") 0)
+                (str (msg-stats (get-attr p "stderr")))))
+      #t)
+  its_streams_go_where_stdio_says: |
+    (if (on)
+      (begin
+        (set p (proc-spawn (echo) (list "err" "3")
+                           (dict "stdio" (dict "stdin" "null" "stderr" (dict "to" "errors")))))
+        (assert (is-null (get-attr p "stdin")) "null has no channel")
+        (assert (= (read-all (get-attr p "stdout")) ""))
+        (assert (= (get-attr (msg-recv (get-attr p "exit")) "code") 0))
+        (assert (= (payload "errors") "xxx"))
+        (assert (not (get-attr (msg-stats "errors") "closed")) "the document's own stays open"))
+      #t)
+  a_kill_stops_it: |
+    (if (on)
+      (begin
+        (set p (start (list "sleep" "60000")))
+        (assert (proc-kill (get-attr p "handle")))
+        (set x (msg-recv (get-attr p "exit")))
+        (assert (get-attr x "stopped") (str x))
+        (assert (not (proc-kill (get-attr p "handle"))) "it has ended"))
+      #t)
+  what_no_line_allows_is_refused: |
+    (if (on)
+      (begin
+        (set m (raised (lambda () (start (list "print" "-x")))))
+        (assert (string.contains m "PermissionError: proc-spawn: ") m)
+        (set m (raised (lambda () (proc-spawn "sh" (list "-c" "echo hi")))))
+        (assert (string.contains m "PermissionError: proc-spawn: sh: ") m)
+        (set m (raised (lambda () (proc-spawn (echo) (list "print" "a") (dict "timeout" 3)))))
+        (assert (string.contains m "ValueError: proc-spawn: ") m)
+        (set m (raised (lambda () (msg-send (get-attr (start (list "print" "a")) "stdout") "x"))))
+        (assert (string.contains m "PermissionError: ") m))
+      #t)

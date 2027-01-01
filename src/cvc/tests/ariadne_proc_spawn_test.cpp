@@ -1,0 +1,755 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// proc-spawn and proc-kill (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9b; cvc/ariadne/proc_host.h):
+// OS programs whose stdin, stdout and stderr a document uses while they run. Each case runs a
+// document's own programs in an AppRuntime, as ari does, against proc_echo, built beside it. What a
+// program does is waited for, never timed: the long limits are room for a sanitizer build on a busy
+// runner.
+
+#include <algorithm>
+#include <chrono>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/proc_host.h>
+#include <cvc/core/app.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/intrinsics.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+namespace ari = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace pr = cvc::process;
+namespace fs = std::filesystem;
+using steady = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+constexpr auto kPatience = 60s;
+
+// proc_echo, by the path a line names it with (forward slashes, so a DSL string holds it).
+std::string echo() {
+#if defined(_WIN32)
+  std::string s = pr::path_utf8(pr::self_path().parent_path() / "proc_echo.exe");
+  std::replace(s.begin(), s.end(), '\\', '/');
+  return s;
+#else
+  return pr::path_utf8(pr::self_path().parent_path() / "proc_echo");
+#endif
+}
+
+bool has(const std::string &text, const std::string &part) {
+  return text.find(part) != std::string::npos;
+}
+
+ari::ProcHostConfig any_echo() {
+  ari::ProcHostConfig c;
+  c.allow = {echo() + " *"};
+  return c;
+}
+
+// What every script here may use.
+std::string prelude() {
+  return "(defun echo () \"" + echo() +
+         "\")\n"
+         // The payloads of CH, to its end, as one string.
+         "(defun read-all (ch)\n"
+         "  (let ((out \"\") (m (msg-recv ch)))\n"
+         "    (while (not (is-null m))\n"
+         "      (begin (set out (str-concat out (get-attr m \"payload\"))) (set m (msg-recv "
+         "ch))))\n"
+         "    out))\n"
+         // A program's exit, as "code signal stopped".
+         "(defun exit-of (p)\n"
+         "  (let ((x (msg-recv (get-attr p \"exit\"))))\n"
+         "    (str-concat (str (get-attr x \"code\")) \" \"\n"
+         "                (if (is-null (get-attr x \"signal\")) \"-\" (get-attr x \"signal\")) \" "
+         "\"\n"
+         "                (if (get-attr x \"stopped\") \"stopped\" \"ended\"))))\n"
+         "(defun stat (ch name) (get-attr (msg-stats ch) name))\n"
+         // What THUNK raises, as "<class>: <message>".
+         "(defun raised (thunk)\n"
+         "  (try (begin (thunk) \"no error\")\n"
+         "    (catch (PermissionError e) (str-concat \"PermissionError: \" (get-attr e "
+         "\"message\")))\n"
+         "    (catch (TypeError e) (str-concat \"TypeError: \" (get-attr e \"message\")))\n"
+         "    (catch (ValueError e) (str-concat \"ValueError: \" (get-attr e \"message\")))\n"
+         "    (catch (RuntimeError e) (str-concat \"RuntimeError: \" (get-attr e \"message\")))\n"
+         "    (catch (Exception e) (str-concat \"Exception: \" (get-attr e \"message\")))))\n";
+}
+
+// A document at ui.s whose host allows `config`'s programs, and the lines its host logs.
+struct Doc {
+  cvc::app app;
+  ari::FtxuiBackend backend;
+  std::unique_ptr<ari::AppRuntime> art;
+  std::string error;
+  std::mutex m;
+  std::vector<std::string> lines;
+  std::shared_ptr<void> log;
+  int asked = 0;
+
+  explicit Doc(const ari::ProcHostConfig &config = any_echo()) {
+    error = ari::enable_proc(app, config);
+    EXPECT_EQ(error, "");
+    log = ari::log_proc_events(app, [this](const std::string &l) {
+      std::lock_guard<std::mutex> lock(m);
+      lines.push_back(l);
+    });
+    open();
+  }
+  ~Doc() {
+    art.reset();
+    log.reset();
+  }
+  void open() {
+    art = std::make_unique<ari::AppRuntime>(app, "ui.s");
+    art->set_backend(backend);
+  }
+
+  cvc::state &at(const std::string &key) { return cvc::state::instance(app)("ui.s." + key); }
+
+  // Draw and drain until `done` holds, for up to `limit`.
+  template <class F> bool until(F done, steady::duration limit = kPatience) {
+    const auto end = steady::now() + limit;
+    for (;;) {
+      art->drain();
+      if (done())
+        return true;
+      if (steady::now() >= end)
+        return false;
+      std::this_thread::sleep_for(2ms);
+    }
+  }
+  // Start `body`, whose value (made a string) is kept at the key it returns.
+  std::string start(const std::string &body) {
+    const std::string key = "t.r" + std::to_string(++asked);
+    art->run_program(prelude() + "(state-set \"" + key + "\" (str-concat \"=\" (try (str (begin " +
+                     body +
+                     ")) (catch (Exception e) (str-concat \"error: \" (get-attr e "
+                     "\"message\"))))))");
+    return key;
+  }
+  // What the program that start() gave `key` for said, once it has.
+  std::string said(const std::string &key) {
+    if (!until([&] { return !at(key).value().empty(); }))
+      return "<nothing: " + processes() + ">";
+    return at(key).value().substr(1);
+  }
+  std::string run(const std::string &body) { return said(start(body)); }
+  // Read `expr` until it gives `want`, or time is up: what it gave last.
+  std::string wait_for(const std::string &expr, const std::string &want) {
+    std::string got;
+    const auto end = steady::now() + kPatience;
+    do {
+      got = run(expr);
+    } while (got != want && steady::now() < end);
+    return got;
+  }
+  std::string processes() { return run_quick("(json-encode (ps))"); }
+  std::string run_quick(const std::string &body) {
+    const std::string key = start(body);
+    until([&] { return !at(key).value().empty(); }, 5s);
+    return at(key).value();
+  }
+  std::vector<std::string> logged() {
+    std::lock_guard<std::mutex> lock(m);
+    return lines;
+  }
+  bool logged_line(const std::string &part) {
+    for (const std::string &l : logged())
+      if (has(l, part))
+        return true;
+    return false;
+  }
+};
+
+fs::path write_doc(const std::string &name, const std::string &text) {
+  const fs::path dir = fs::temp_directory_path() / "cvc_proc_spawn_test";
+  fs::create_directories(dir);
+  const fs::path p = dir / name;
+  std::ofstream(p) << text;
+  return p;
+}
+
+// ── what it gives, and a program's whole life ─────────────────────────────────────────────────
+
+TEST(ProcSpawn, WithoutAFlagThereIsNone) {
+  ari::ProcHostConfig off;
+  Doc d(off);
+  EXPECT_FALSE(d.art->runtime().has("proc-spawn"));
+  EXPECT_FALSE(d.art->runtime().has("proc-kill"));
+  Doc on;
+  EXPECT_TRUE(on.art->runtime().has("proc-spawn"));
+  EXPECT_TRUE(on.art->runtime().has("proc-kill"));
+}
+
+TEST(ProcSpawn, GivesAHandleAndItsChannels) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"print\" \"hi\"))))"
+                  " (str-concat (get-attr p \"handle\") \" \" (get-attr p \"stdin\") \" \""
+                  "  (get-attr p \"stdout\") \" \" (get-attr p \"stderr\") \" \""
+                  "  (get-attr p \"exit\")))"),
+            "proc:1 proc.1.stdin proc.1.stdout proc.1.stderr proc.1.exit");
+  // A message is a msg-send's, as the other verbs give one.
+  EXPECT_EQ(d.run("(let ((m (msg-recv \"proc.1.stdout\")))"
+                  " (str-concat (get-attr m \"status\") \" \" (get-attr m \"path\") \" \""
+                  "  (get-attr m \"content_type\")))"),
+            "delivered proc.1.stdout text/plain");
+  EXPECT_EQ(d.run("(exit-of (dict \"exit\" \"proc.1.exit\"))"), "0 - ended");
+}
+
+TEST(ProcSpawn, LinesGoRoundWhileItRuns) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"lines\"))) (got \"\"))"
+                  " (for (i (list \"a\" \"b\" \"c\"))"
+                  "  (begin (msg-send (get-attr p \"stdin\") (str-concat i \"\\n\"))"
+                  "   (set got (str-concat got (get-attr (msg-recv (get-attr p \"stdout\")) "
+                  "\"payload\")))))"
+                  " (msg-close (get-attr p \"stdin\"))"
+                  " (set got (str-concat got \"|\" (read-all (get-attr p \"stdout\"))))"
+                  " (str-concat got \"|\" (exit-of p)))"),
+            "a\nb\nc\n||0 - ended");
+}
+
+// msg-close is the program's end of input; what was sent before it arrives first.
+TEST(ProcSpawn, ClosingStdinIsItsEndOfInput) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"count\"))))"
+                  " (msg-send (get-attr p \"stdin\") \"12345\")"
+                  " (msg-send (get-attr p \"stdin\") \"678\")"
+                  " (msg-close (get-attr p \"stdin\"))"
+                  " (read-all (get-attr p \"stdout\")))"),
+            "8\n");
+}
+
+// The exit comes once, after every byte of both outputs, and the channels read as ended however
+// late: they never leave a reader waiting.
+TEST(ProcSpawn, TheExitComesAfterEveryByteAndLateReadersSeeTheEnd) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 4096;
+  Doc d(c);
+  // 100 000 bytes through 4 KiB, by a reader that starts late and after the program could be gone.
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"out\" \"100000\" \"exit\" \"3\"))))"
+                  " (sleep 0.5)"
+                  " (let ((out (read-all (get-attr p \"stdout\"))))"
+                  "  (str-concat (str (length out)) \" \" (exit-of p))))"),
+            "100000 3 - ended");
+  EXPECT_EQ(
+      d.run("(str-concat (str (msg-recv \"proc.1.stdout\")) (str (msg-recv \"proc.1.stderr\"))"
+            " (str (msg-recv \"proc.1.exit\")))"),
+      "nilnilnil");
+  EXPECT_EQ(d.run("(get-attr (msg-send \"proc.1.stdin\" \"x\") \"status\")"), "closed");
+}
+
+// ── every queue is bounded ────────────────────────────────────────────────────────────────────
+
+TEST(ProcSpawn, AnUnreadStdoutStopsTheProgramAndNothingElse) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  Doc d(c);
+  const std::string p = d.start("(let ((p (proc-spawn (echo) (list \"out\" \"4000000\")))) "
+                                "(get-attr p \"handle\"))");
+  ASSERT_EQ(d.said(p), "proc:1");
+  // Full, and the sender waits: the channel holds its capacity at most, and the program is stuck.
+  ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdout\" \"senders\"))", "1"), "1");
+  std::this_thread::sleep_for(200ms);
+  const std::string held = d.run("(str (stat \"proc.1.stdout\" \"bytes\"))");
+  EXPECT_LE(std::stoll(held), 8192) << held;
+  EXPECT_GT(std::stoll(held), 0) << held;
+  EXPECT_FALSE(d.logged_line("proc:1 exit"));
+  // The document goes on, and so does another of its programs.
+  EXPECT_EQ(d.run("(read-all (get-attr (proc-spawn (echo) (list \"print\" \"on\")) \"stdout\"))"),
+            "on\n");
+  // Read, all of it arrives.
+  EXPECT_EQ(d.run("(let ((n 0) (m (msg-recv \"proc.1.stdout\")))"
+                  " (while (not (is-null m)) (begin (set n (+ n (length (get-attr m \"payload\"))))"
+                  "  (set m (msg-recv \"proc.1.stdout\")))) n)"),
+            "4000000");
+}
+
+TEST(ProcSpawn, AProgramThatReadsNothingParksTheSender) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  Doc d(c);
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:1");
+  const std::string sender =
+      d.start("(let ((text \"" + std::string(4096, 'x') +
+              "\") (last \"\"))"
+              " (for (i (range 200)) (if (= last \"closed\") nil"
+              "  (set last (get-attr (msg-send \"proc.1.stdin\" text) \"status\")))) last)");
+  ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdin\" \"senders\"))", "1"), "1");
+  EXPECT_LE(std::stoll(d.run("(str (stat \"proc.1.stdin\" \"bytes\"))")), 8192);
+  EXPECT_TRUE(has(d.run("(json-encode (ps))"), "send ui.s.channels.proc.1.stdin"));
+  EXPECT_EQ(d.at(sender).value(), "") << "still waiting";
+  EXPECT_EQ(d.run("(proc-kill \"proc:1\")"), "#t");
+  EXPECT_EQ(d.said(sender), "closed") << "its program ended";
+}
+
+// Nobody reads stderr: it drops what does not fit and counts it, so waiting for `exit` never hangs
+// (Joe, 2026-12-31).
+TEST(ProcSpawn, AnUnreadStderrIsDroppedAndCounted) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  Doc d(c);
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"err\" \"1000000\")))"), "0 - ended");
+  EXPECT_EQ(d.run("(let ((s (msg-stats \"proc.1.stderr\")))"
+                  " (str-concat (get-attr s \"full\") \" \""
+                  "  (if (> (get-attr s \"dropped\") 0) \"dropped\" \"kept\") \" \""
+                  "  (if (> (get-attr s \"bytes\") 8192) \"over\" \"bounded\")))"),
+            "drop dropped bounded");
+}
+
+// The count is right: one line is one message here, and each is sent once the one before counted.
+TEST(ProcSpawn, TheCountOfAnUnreadStderrsDropsIsExact) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 1024; // two lines fit
+  Doc d(c);
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"lines-err\")) \"handle\")"), "proc:1");
+  const std::string send = "(get-attr (msg-send \"proc.1.stdin\" (str-concat \"" +
+                           std::string(499, 'x') + "\" \"\\n\")) \"status\")";
+  for (int i = 1; i <= 20; ++i) {
+    ASSERT_EQ(d.run(send), "delivered");
+    const std::string n = std::to_string(i);
+    ASSERT_EQ(d.wait_for("(str (+ (stat \"proc.1.stderr\" \"sent\") (stat \"proc.1.stderr\" "
+                         "\"dropped\")))",
+                         n),
+              n);
+  }
+  EXPECT_EQ(d.run("(str-concat (str (stat \"proc.1.stderr\" \"sent\")) \" \""
+                  " (str (stat \"proc.1.stderr\" \"dropped\")))"),
+            "2 18");
+  EXPECT_EQ(d.run("(begin (msg-close \"proc.1.stdin\") (exit-of (dict \"exit\" \"proc.1.exit\")))"),
+            "0 - ended");
+}
+
+// ── `stdio` ───────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcSpawn, NullIsAnEndAndADrop) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"count\" \"err\" \"100000\")"
+                  "  (dict \"stdio\" (dict \"stdin\" \"null\" \"stderr\" \"null\")))))"
+                  " (str-concat (str (get-attr p \"stdin\")) (str (get-attr p \"stderr\")) \" \""
+                  "  (read-all (get-attr p \"stdout\")) (exit-of p)))"),
+            "nilnil 0\n0 - ended");
+}
+
+// A channel given with {to:} is the document's: two programs may share it, and it stays open.
+TEST(ProcSpawn, ToAChannelSharesItAndLeavesItOpen) {
+  Doc d;
+  EXPECT_EQ(
+      d.run(
+          "(let ((o (dict \"stdio\" (dict \"stdout\" (dict \"to\" \"log\") \"stderr\" (dict "
+          "\"to\" \"log\")))))"
+          " (let ((a (proc-spawn (echo) (list \"print\" \"one\") o)))"
+          "  (let ((first (exit-of a)))"
+          "   (let ((b (proc-spawn (echo) (list \"err\" \"3\") o)))"
+          "    (str-concat (str (get-attr a \"stdout\")) \" \" first \" \" (exit-of b) \" \""
+          "     (get-attr (msg-recv \"log\") \"payload\") (get-attr (msg-recv \"log\") \"payload\")"
+          "     \" \" (if (stat \"log\" \"closed\") \"closed\" \"open\"))))))"),
+      "nil 0 - ended 0 - ended one\nxxx open");
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"x\") (dict "
+                        "\"stdio\" (dict \"stdout\" (dict \"to\" \"a#b\"))))))"),
+                  "ValueError: proc-spawn: stdout can't go to 'a#b'"));
+}
+
+// A channel nobody declared drops past its bound and counts; the program never waits for it.
+TEST(ProcSpawn, ToAnUndeclaredChannelNeverStallsTheProgram) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 1024; // what one message carries at most
+  Doc d(c);
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"out\" \"2000000\")"
+                  " (dict \"stdio\" (dict \"stdout\" (dict \"to\" \"log\")))))"),
+            "0 - ended");
+  EXPECT_EQ(
+      d.run("(let ((s (msg-stats \"log\"))) (if (<= (get-attr s \"queued\") 1024) \"bounded\" "
+            "\"over\"))"),
+      "bounded");
+}
+
+// "inherit": the program writes where its caller's print does.
+TEST(ProcSpawn, InheritIsTheCallersOwnStream) {
+  Doc d;
+  EXPECT_EQ(
+      d.run(
+          "(spawn-opts \"(begin (print 1) (msg-recv (get-attr (proc-spawn \\\"" + echo() +
+          "\\\" (list \\\"print\\\" \\\"two\\\") (dict \\\"stdio\\\" (dict \\\"stdout\\\" "
+          "\\\"inherit\\\" \\\"stdin\\\" \\\"inherit\\\"))) \\\"exit\\\")) (print 3))\""
+          " (dict \"stdio\" (dict \"stdout\" \"out\" \"stdin\" \"null\")))"
+          " (str-concat (get-attr (msg-recv \"out\") \"payload\")"
+          " (get-attr (msg-recv \"out\") \"payload\") (get-attr (msg-recv \"out\") \"payload\"))"),
+      "1\ntwo\n3\n");
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"x\") (dict "
+                        "\"stdio\" \"inherit\"))))"),
+                  "TypeError: proc-spawn: stdio is a dict"));
+}
+
+TEST(ProcSpawn, ItsOptionsAreChecked) {
+  Doc d;
+  const auto refused = [&](const std::string &opts) {
+    return d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"x\") " + opts + ")))");
+  };
+  EXPECT_TRUE(has(refused("3"), "TypeError: proc-spawn: OPTS is a dict"));
+  EXPECT_TRUE(
+      has(refused("(dict \"timeout\" 3)"), "ValueError: proc-spawn: 'timeout' is not an option"));
+  EXPECT_TRUE(
+      has(refused("(dict \"stdin\" \"x\")"), "ValueError: proc-spawn: 'stdin' is not an option"));
+  EXPECT_TRUE(has(refused("(dict \"stdio\" (dict \"fd3\" \"own\"))"),
+                  "ValueError: proc-spawn: stdio: 'fd3' is not one of"));
+  EXPECT_TRUE(has(refused("(dict \"stdio\" (dict \"stdout\" \"log\"))"),
+                  "ValueError: proc-spawn: stdout takes inherit, own, null, {to: <channel>}"));
+  EXPECT_TRUE(has(refused("(dict \"stdio\" (dict \"stdout\" 3))"),
+                  "TypeError: proc-spawn: stdout takes inherit, own, null, {to: <channel>}"));
+  EXPECT_TRUE(has(refused("(dict \"stdio\" (dict \"stdin\" (dict \"tee\" (list \"a\"))))"),
+                  "ValueError: proc-spawn: stdin takes no tee"));
+  EXPECT_TRUE(has(refused("(dict \"stdio\" (dict \"stdout\" \"inherit\"))"), "proc-spawn: stdout"))
+      << "its caller's stdout is no channel here";
+  EXPECT_EQ(ari::proc_host_status(d.app).starts, 0u);
+}
+
+TEST(ProcSpawn, IsCheckedAgainstTheHostsLinesAsProcRunIs) {
+  ari::ProcHostConfig c;
+  c.allow = {echo() + " print {word}"};
+  Doc d(c);
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"-x\"))))"),
+                  "PermissionError: proc-spawn: "));
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn \"sh\" (list \"-c\" \"x\"))))"),
+                  "PermissionError: proc-spawn: sh: "));
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" 7))))"),
+                  "TypeError: proc-spawn: argument 2 is"));
+  EXPECT_TRUE(
+      has(d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"a\") (dict \"cwd\" "
+                "\"../x\"))))"),
+          "PermissionError: proc-spawn: "));
+  EXPECT_EQ(ari::proc_host_status(d.app).starts, 0u);
+  EXPECT_TRUE(d.logged_line("proc refused: sh (2 args) by ui.s: "));
+  EXPECT_EQ(d.run("(read-all (get-attr (proc-spawn (echo) (list \"print\" \"a\")) \"stdout\"))"),
+            "a\n");
+}
+
+// ── its text ──────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcSpawn, ACharacterIsNeverSplitAndBinaryIsBytes) {
+  Doc d;
+  const std::string all = d.run("(read-all (get-attr (proc-spawn (echo) (list \"utf8-split\")) "
+                                "\"stdout\"))");
+  EXPECT_EQ(all.find("\xEF\xBF\xBD"), std::string::npos) << all;
+  EXPECT_NE(all.find("\xE2\x82\xAC"), std::string::npos) << all; // a euro sign, sent in two writes
+  EXPECT_EQ(d.run("(let ((m (msg-recv (get-attr (proc-spawn (echo) (list \"print\" \"a\") (dict "
+                  "\"binary\" #t)) \"stdout\"))))"
+                  " (str-concat (get-attr m \"content_type\") \" \" (if (is-bytes (get-attr m "
+                  "\"payload\")) \"bytes\" \"text\")))"),
+            "application/octet-stream bytes");
+}
+
+// ── ending one ────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcSpawn, ProcKillStopsIt) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"print\" \"up\" \"sleep\" \"60000\")) "
+                  "\"handle\")"),
+            "proc:1");
+  const auto t0 = steady::now();
+  EXPECT_EQ(d.run("(proc-kill \"proc:1\")"), "#t");
+  EXPECT_TRUE(has(d.run("(exit-of (dict \"exit\" \"proc.1.exit\"))"), " stopped"));
+  EXPECT_LT(steady::now() - t0, 50s);
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:1\"))"), d.run("(str #f)")) << "it has ended";
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:99\"))"), d.run("(str #f)"));
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-kill 1)))"), "TypeError: proc-kill: "));
+  EXPECT_EQ(d.run("(read-all \"proc.1.stdout\")"), "up\n") << "what it wrote is still there";
+}
+
+// (msg-close stdout), as `head` does to what feeds it: the program's next write fails.
+TEST(ProcSpawn, ClosingItsStdoutEarlyEndsThePipe) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"write-until-fails\"))))"
+                  " (msg-recv (get-attr p \"stdout\")) (msg-close (get-attr p \"stdout\"))"
+                  " (str-concat (read-all (get-attr p \"stderr\")) (exit-of p)))"),
+            "write failed\n0 - ended");
+}
+
+// Only the host writes a program's output and its exit.
+TEST(ProcSpawn, ItsOutputAndItsExitCannotBeForged) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:1");
+  for (const char *ch : {"stdout", "stderr", "exit"})
+    EXPECT_TRUE(
+        has(d.run("(raised (lambda () (msg-send \"proc.1." + std::string(ch) + "\" \"forged\")))"),
+            "PermissionError: "))
+        << ch;
+}
+
+// What fails to start, or is refused, leaves nothing: no place taken, no channel.
+TEST(ProcSpawn, AFailedStartLeavesNothing) {
+  const fs::path bad = write_doc(
+#if defined(_WIN32)
+      "not_a_program.exe",
+#else
+      "not_a_program",
+#endif
+      "no program at all\n");
+  fs::permissions(bad, fs::perms::owner_all);
+  std::string path = pr::path_utf8(bad);
+  std::replace(path.begin(), path.end(), '\\', '/');
+  ari::ProcHostConfig c = any_echo();
+  c.allow.push_back(path + " *");
+  c.limits.max_live = 1;
+  Doc d(c);
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-spawn \"" + path + "\" (list))))"),
+                  "RuntimeError: proc-spawn: " + path + " did not start: "));
+  EXPECT_EQ(d.run("(get-attr (msg-stats \"proc.1.stdout\") \"queued\")"), "0");
+  EXPECT_EQ(d.run("(json-encode (get-attr (inspect (self-pid)) \"os\"))"), "[]");
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended");
+  EXPECT_FALSE(d.logged_line("proc:1 start")) << "it never ran";
+}
+
+// ── the limits ────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcSpawn, EachCountsAgainstTheLimitsWhileItRuns) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.max_live = 1;
+  c.limits.rate = 3;
+  Doc d(c);
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"count\")) \"handle\")"), "proc:1");
+  const std::string again = "(raised (lambda () (proc-spawn (echo) (list \"print\" \"a\"))))";
+  EXPECT_TRUE(has(d.run(again), "RuntimeError: proc-spawn: " + echo() +
+                                    ": 1 programs are running for this document already"));
+  EXPECT_TRUE(has(d.run("(raised (lambda () (proc-run (echo) (list \"print\" \"a\"))))"),
+                  "programs are running"))
+      << "proc-run's are counted with them";
+  EXPECT_EQ(d.run("(begin (msg-close \"proc.1.stdin\") (exit-of (dict \"exit\" \"proc.1.exit\")))"),
+            "0 - ended");
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended");
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended");
+  EXPECT_TRUE(has(d.run(again), "3 programs started for this document in the last minute"));
+}
+
+TEST(ProcSpawn, ItsStartAndItsExitAreLogged) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"print\" \"hello\" \"exit\" \"4\"))))"
+                  " (read-all (get-attr p \"stdout\")) (exit-of p))"),
+            "4 - ended");
+  ASSERT_TRUE(d.until([&] { return d.logged().size() >= 2; }));
+  const std::vector<std::string> l = d.logged();
+  EXPECT_EQ(l[0].rfind("proc:1 start ", 0), 0u) << l[0];
+  EXPECT_TRUE(has(l[0], "(4 args) by ui.s pid ")) << l[0];
+  EXPECT_EQ(l[1].rfind("proc:1 exit 4 after ", 0), 0u) << l[1];
+  EXPECT_TRUE(has(l[1], "(6 out, 0 err)")) << l[1];
+  EXPECT_EQ(ari::proc_host_status(d.app).starts, 1u);
+}
+
+// (ps) names a process's live programs, and no longer once they are over.
+TEST(ProcSpawn, PsNamesItWhileItRuns) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"count\"))))"
+                  " (let ((live (json-encode (get-attr (inspect (self-pid)) \"os\"))))"
+                  "  (msg-close (get-attr p \"stdin\")) (exit-of p)"
+                  "  (str-concat live (json-encode (get-attr (inspect (self-pid)) \"os\")))))"),
+            "[\"proc:1\"][]");
+}
+
+// ── who may, and what ends with what ──────────────────────────────────────────────────────────
+
+// An application that is quit takes its programs with it, at once; the document's own go on.
+TEST(ProcSpawn, QuittingAnApplicationStopsItsPrograms) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const std::string line = echo() + " sleep {int}";
+  ari::ProcHostConfig c;
+  c.allow = {line, echo() + " count"};
+  Doc d(c);
+  write_doc("quit_sub.ari", "meta: {min_libcvc: 3.4.0}\n"
+                            "requires:\n  - {name: proc.run, programs: [\"" +
+                                line +
+                                "\"]}\n"
+                                "root:\n  - text: sub\n"
+                                "on_tick: |\n"
+                                "  (if (is-null (state-get \"h\"))\n"
+                                "    (begin (state-set \"h\" (get-attr (proc-spawn \"" +
+                                echo() +
+                                "\" (list \"sleep\" \"60000\")) \"handle\"))\n"
+                                "     (state-set \"no\" (try (begin (proc-spawn \"" +
+                                echo() +
+                                "\" (list \"count\")) \"ran\") (catch (PermissionError e) "
+                                "\"refused\")))))\n");
+  const fs::path doc = write_doc("quit_parent.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                                    "root:\n"
+                                                    "  - load: quit_sub.ari\n"
+                                                    "    as: sub\n"
+                                                    "    grants: [{proc.run: [\"" +
+                                                        line + "\"]}]\n");
+  d.art->load(doc.string());
+  cvc::state &tree = cvc::state::instance(d.app);
+  const std::string sub = "ui.s.includes.sub";
+  ASSERT_TRUE(d.until([&] {
+    d.art->runtime().render();
+    return !tree(sub + ".no").value().empty();
+  }));
+  EXPECT_EQ(tree(sub + ".h").value(), "proc:1");
+  EXPECT_EQ(tree(sub + ".no").value(), "refused") << "a line its grant does not cover";
+  EXPECT_TRUE(d.logged_line("by ui.s.includes.sub pid "));
+  // Another scope's handle is none of the document's.
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:1\"))"), d.run("(str #f)"));
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"count\")) \"handle\")"), "proc:2");
+  EXPECT_EQ(ari::scope_programs(&d.art->runtime().document_scope(), "").size(), 2u);
+
+  ASSERT_TRUE(d.art->runtime().quit_mounted(sub));
+  ASSERT_TRUE(d.until([&] { return d.logged_line("proc:1 exit "); }));
+  ASSERT_TRUE(d.until(
+      [&] { return ari::scope_programs(&d.art->runtime().document_scope(), sub).empty(); }));
+  EXPECT_FALSE(d.logged_line("proc:2 exit "));
+  EXPECT_EQ(d.run("(begin (msg-close \"proc.2.stdin\") (exit-of (dict \"exit\" \"proc.2.exit\")))"),
+            "0 - ended");
+}
+
+// A document that closes stops its programs without waiting for them on the thread that draws; the
+// app waits, as it goes.
+TEST(ProcSpawn, ClosingTheDocumentStopsThemAndDoesNotWait) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.kill_grace = 3;
+  auto d = std::make_unique<Doc>(c);
+  for (int i = 0; i < 3; ++i) // on POSIX they ignore SIGTERM: the grace, then SIGKILL
+    ASSERT_EQ(d->run("(let ((p (proc-spawn (echo) (list \"ignore-term\" \"print\" \"up\" \"sleep\" "
+                     "\"60000\")))) (get-attr (msg-recv (get-attr p \"stdout\")) \"payload\"))"),
+              "up\n");
+  const auto t0 = steady::now();
+  d->art.reset();
+  const auto closing = steady::now() - t0;
+  EXPECT_LT(closing, 2s) << "it waited out the grace";
+  const auto t1 = steady::now();
+  while (d->logged().size() < 6 && steady::now() - t1 < kPatience)
+    std::this_thread::sleep_for(5ms);
+  for (const char *e : {"proc:1 exit ", "proc:2 exit ", "proc:3 exit "})
+    EXPECT_TRUE(d->logged_line(e)) << e;
+}
+
+// The same with the app going at once: its programs have ended when it has gone.
+TEST(ProcSpawn, NoProgramOutlivesTheApp) {
+  std::mutex m;
+  int exits = 0;
+  {
+    Doc d;
+    const std::shared_ptr<void> log = ari::log_proc_events(d.app, [&](const std::string &l) {
+      std::lock_guard<std::mutex> lock(m);
+      exits += has(l, " exit ") ? 1 : 0;
+    });
+    // One that runs, one whose output is stuck on a full channel, one being written to.
+    ASSERT_EQ(
+        d.run("(str-concat (get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) "
+              "\"handle\") (get-attr (proc-spawn (echo) (list \"out\" \"4000000\")) \"handle\") "
+              "(get-attr (proc-spawn (echo) (list \"lines\")) \"handle\"))"),
+        "proc:1proc:2proc:3");
+    d.start("(msg-recv \"proc.1.stdout\")");
+    d.art->drain();
+  }
+  SUCCEED() << exits;
+}
+
+// A document started again after one closed has no handle, channel or program of the first.
+TEST(ProcSpawn, AReloadedDocumentStartsClean) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"print\" \"old\" \"sleep\" \"60000\")) "
+                  "\"handle\")"),
+            "proc:1");
+  d.art.reset();
+  d.open();
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:1\"))"), d.run("(str #f)"));
+  EXPECT_EQ(
+      d.run("(let ((p (proc-spawn (echo) (list \"print\" \"new\"))))"
+            " (str-concat (get-attr p \"handle\") \" \" (read-all (get-attr p \"stdout\"))))"),
+      "proc:2 new\n")
+      << "a number is given once in an app";
+}
+
+TEST(ProcSpawn, TurningProgramsOffStopsThem) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:1");
+  const std::string waits = d.start("(exit-of (dict \"exit\" \"proc.1.exit\"))");
+  ari::disable_proc(d.app);
+  EXPECT_TRUE(has(d.said(waits), " stopped"));
+}
+
+// A program is not killed with the process that started it, but with its scope: an action may start
+// one and end. A call whose caller is killed before it has the handle leaves none running.
+TEST(ProcSpawn, ItOutlivesTheActionThatStartedIt) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"lines\")) \"handle\")"), "proc:1");
+  EXPECT_EQ(d.run("(begin (msg-send \"proc.1.stdin\" \"still here\\n\") (get-attr (msg-recv "
+                  "\"proc.1.stdout\") \"payload\"))"),
+            "still here\n");
+}
+
+// A spawn-isolated child runs on another scheduler, with no document: it is told so.
+TEST(ProcSpawn, OutsideTheDocumentsOwnGroupItIsRefused) {
+  Doc d;
+  EXPECT_TRUE(has(d.run("(begin (spawn-isolated \"(msg-send \\\"why\\\" (try (begin (proc-spawn "
+                        "\\\"" +
+                        echo() +
+                        "\\\" (list \\\"print\\\" \\\"x\\\")) \\\"ran\\\") (catch (RuntimeError e) "
+                        "(get-attr e \\\"message\\\")) (catch (Exception e) \\\"other\\\")))\")"
+                        " (get-attr (msg-recv \"why\") \"payload\"))"),
+                  "proc-spawn: no document here"));
+}
+
+// A live program keeps the document where it is: its pipes end in that scheduler's channels.
+TEST(ProcSpawn, TheDocumentDoesNotMoveWhileItRuns) {
+  Doc d;
+  cvc::state::instance(d.app)("ariadne.exec.isolate_documents").value(std::string("true"));
+  d.art.reset();
+  d.open();
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"lines\")) \"handle\")"), "proc:1");
+  const se::exec_group *const before = d.art->runtime().isolated_group();
+  ASSERT_NE(before, nullptr) << d.art->runtime().isolation_reason();
+  int calls = 0;
+  d.art->register_verb("late-verb", [&] { ++calls; }); // would have the placement decided again
+  EXPECT_EQ(d.run("(begin (msg-send \"proc.1.stdin\" \"a\\n\") (get-attr (msg-recv "
+                  "\"proc.1.stdout\") \"payload\"))"),
+            "a\n");
+  EXPECT_EQ(d.art->runtime().isolated_group(), before);
+  EXPECT_EQ(d.run("(begin (msg-close \"proc.1.stdin\") (exit-of (dict \"exit\" \"proc.1.exit\")))"),
+            "0 - ended");
+  ASSERT_TRUE(
+      d.until([&] { return ari::scope_programs(&d.art->runtime().document_scope(), "").empty(); }));
+  EXPECT_EQ(d.run("(begin (late-verb) \"called\")"), "called") << "it moves once none runs";
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(d.run("(str (msg-recv \"proc.1.stdout\"))"), "nil") << "ended there too";
+}
+
+// What waits for a live program goes on: a host that runs until nothing can (ari run --headless)
+// waits for it. With no program behind it, the same wait never ends.
+TEST(ProcSpawn, AWaitForALiveProgramGoesOn) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"count\")) \"handle\")"), "proc:1");
+  const std::string reader = d.start("(read-all \"proc.1.stdout\")");
+  ASSERT_TRUE(d.until([&] { return !d.art->runtime().programs_live(true) ? false : true; }));
+  std::this_thread::sleep_for(50ms);
+  d.art->drain();
+  EXPECT_TRUE(d.art->runtime().programs_live()) << "the program may still write";
+  EXPECT_EQ(d.run("(begin (msg-close \"proc.1.stdin\") \"closed\")"), "closed");
+  EXPECT_EQ(d.said(reader), "0\n");
+  const std::string never = d.start("(msg-recv \"nobody.sends.here\")");
+  EXPECT_TRUE(d.until([&] { return !d.art->runtime().programs_live(); })) << never;
+}
+
+} // namespace

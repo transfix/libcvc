@@ -3587,7 +3587,7 @@ jobs:
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
               state_exec_channel_flow_test
-              stdio_edge_test ariadne_host_signals_test ariadne_stdio_test
+              stdio_edge_test ariadne_host_signals_test ariadne_stdio_test ariadne_proc_spawn_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3614,7 +3614,7 @@ jobs:
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
         state_exec_channel_flow_test
-        stdio_edge_test ariadne_host_signals_test ariadne_stdio_test ariadne_proc_test
+        stdio_edge_test ariadne_host_signals_test ariadne_stdio_test ariadne_proc_test ariadne_proc_spawn_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test

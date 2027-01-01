@@ -2012,6 +2012,8 @@ list(APPEND SOURCE_FILES ariadne/document_stdio.cpp ariadne/headless.cpp)
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
 list(APPEND SOURCE_FILES ariadne/proc_host.cpp)
+# ... and proc-spawn and proc-kill (IO-9b): programs whose streams are channels
+list(APPEND SOURCE_FILES ariadne/proc_spawn.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).

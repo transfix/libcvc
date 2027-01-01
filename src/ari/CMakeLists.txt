@@ -284,7 +284,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # below, and the HLS demo, whose tests need its scene (arigl_test_command_test runs them).
   ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                          EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
-                                 tests/sandbox_media.ari tests/proc_run.ari
+                                 tests/sandbox_media.ari tests/proc_run.ari tests/proc_spawn.ari
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
@@ -423,6 +423,26 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   set_tests_properties(ari_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION
                        "calls \\(proc-run \\.\\.\\.\\), which this host does not provide")
   ari_document_tests_cover(tests/proc_run.ari BY ari_proc_run ari_proc_run_off)
+  # proc-spawn and proc-kill (IO-9b; tests/proc_spawn.ari), the same way: proc_echo's streams are
+  # channels of 4 KiB, so the back-pressure case needs few bytes.
+  add_test(NAME ari_proc_spawn
+           COMMAND ari test --set "proc_echo=${_echo}"
+                   --proc-allow "${_echo} lines" --proc-allow "${_echo} count"
+                   --proc-allow "${_echo} print {word}" --proc-allow "${_echo} sleep {int}"
+                   --proc-allow "${_echo} out {int}" --proc-allow "${_echo} err {int}"
+                   --proc-allow "${_echo} out {int} exit {int}"
+                   --proc-channel-capacity 4KiB
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_spawn.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_proc_spawn_off
+           COMMAND ari test "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_spawn.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_proc_spawn ari_proc_spawn_off PROPERTIES
+                       SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp"
+                       TIMEOUT 300)
+  set_tests_properties(ari_proc_spawn_off PROPERTIES PASS_REGULAR_EXPRESSION
+                       "calls \\(proc-spawn \\.\\.\\.\\), which this host does not provide")
+  ari_document_tests_cover(tests/proc_spawn.ari BY ari_proc_spawn ari_proc_spawn_off)
   add_executable(ari_net_test ari_net_test.cpp)
   target_link_libraries(ari_net_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   # The sign-in tests' document and fake browser (tests/oidc_probe.ari, tests/fake_browser.py).
