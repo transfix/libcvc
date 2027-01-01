@@ -35,6 +35,7 @@ namespace ph {
 
 namespace {
 
+using cvc::physics::go2_foot_name;
 using cvc::physics::go2_gait_controller;
 using cvc::physics::legged_controller;
 using cvc::physics::legged_observation;
@@ -45,7 +46,6 @@ using cvc::physics::vec3;
 using clock_type = std::chrono::steady_clock;
 
 constexpr int kJoints = 12, kLegs = 4;
-const char *const kLegNames[kLegs] = {"FL", "FR", "RL", "RR"};
 // The card's readout channels, per control step.
 enum { kHeight, kTilt, kGrowth, kSideways, kChannels };
 
@@ -241,7 +241,7 @@ go2_lab_forecast run_forecast(const forecast_setup &S, const go2_lab_command &cm
   const int body = s.add_block(S.L, "go2");
   std::vector<int> contacts;
   for (int l = 0; l < kLegs; ++l)
-    contacts.push_back(attach_foot(s, body, 3 * l, S.contacts[l], kLegNames[l]));
+    contacts.push_back(attach_foot(s, body, 3 * l, S.contacts[l], go2_foot_name(l)));
   for (size_t k = kLegs; k < S.contacts.size(); ++k) {
     const int p = static_cast<int>(k) - kLegs;
     contacts.push_back(
@@ -603,15 +603,15 @@ go2_lab_result run_go2_lab(const go2_lab_scenario &scenario) {
   for (int l = 0; l < kLegs; ++l) {
     const char *part[3] = {"_hip", "_thigh", "_calf"};
     for (int j = 0; j < 3; ++j) {
-      B.layout.bodies[3 * l + j] = mj.body(std::string(kLegNames[l]) + part[j]);
+      B.layout.bodies[3 * l + j] = mj.body(std::string(go2_foot_name(l)) + part[j]);
       if (B.layout.bodies[3 * l + j] < 0)
         throw std::invalid_argument("cvc::ph: the Go2 lab's model has no body " +
-                                    std::string(kLegNames[l]) + part[j]);
+                                    std::string(go2_foot_name(l)) + part[j]);
     }
-    B.layout.feet[l] = mj.geom(kLegNames[l]);
+    B.layout.feet[l] = mj.geom(go2_foot_name(l));
     if (B.layout.feet[l] < 0)
       throw std::invalid_argument("cvc::ph: the Go2 lab's model has no foot geom " +
-                                  std::string(kLegNames[l]));
+                                  std::string(go2_foot_name(l)));
   }
   B.pose = go2.controller().servo().pose;
   go2.set_command(sc.nominal.x, sc.nominal.y, sc.nominal.z);
