@@ -29,6 +29,7 @@
 // The core owns every cvc::state read and write.
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -223,7 +224,8 @@ ariadne::SettingsEdit ImGuiBackend::settings(const char *label, const char *id,
         held = number_of(n.value);
       int v = int_of(held);
       const bool changed =
-          n.has_range ? ImGui::SliderInt("##v", &v, int_of(n.min), int_of(n.max), n.fmt.c_str(),
+          n.has_range ? ImGui::SliderInt("##v", &v, std::max(int_of(n.min), INT_MIN / 2),
+                                         std::min(int_of(n.max), INT_MAX / 2), n.fmt.c_str(),
                                          n.log ? ImGuiSliderFlags_Logarithmic : 0)
                       : ImGui::DragInt("##v", &v, 1.0f, 0, 0, n.fmt.c_str());
       held = v;
@@ -237,8 +239,10 @@ ariadne::SettingsEdit ImGuiBackend::settings(const char *label, const char *id,
       if (!ImGui::IsAnyItemActive())
         held = number_of(n.value);
       double v = held;
+      // ImGui asserts on a slider's end past half its type's range, which ends the process.
+      const double lo = std::max(n.min, -DBL_MAX / 2), hi = std::min(n.max, DBL_MAX / 2);
       const bool changed =
-          n.has_range ? ImGui::SliderScalar("##v", ImGuiDataType_Double, &v, &n.min, &n.max,
+          n.has_range ? ImGui::SliderScalar("##v", ImGuiDataType_Double, &v, &lo, &hi,
                                             n.fmt.c_str(), n.log ? ImGuiSliderFlags_Logarithmic : 0)
                       : ImGui::DragScalar("##v", ImGuiDataType_Double, &v,
                                           static_cast<float>(std::max(1e-3, std::fabs(v) * 0.01)),

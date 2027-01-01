@@ -3,12 +3,17 @@
 // column: ImGui re-fits such a column to its content each frame, and the slider took ~65% of the
 // column, so the column shrank every frame until a 48 px floor snapped it back and the slider could
 // not be dragged. A slider in a cell now fills the cell, so an auto column settles at once.
+// And a slider whose ends are past what ImGui takes (1e150 was the super-secondary window's) is
+// drawn, where ImGui's assertion ended the process.
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/state/state.h>
+#include <limits>
 #include <string>
 #include <vector>
 #ifdef CVC_ENABLE_IMGUI
@@ -42,8 +47,8 @@ ari::Widget row(const ari::Track &last) {
   return g;
 }
 
-// The slider column's drawn width on each of `frames` frames, in a `host_w` px window.
-std::vector<float> slider_column_widths(const ari::Track &last, float host_w, int frames) {
+// Draws `frames` frames of `root` in a `host_w` px window, `each` called after each.
+template <class Each> void draw(const ari::Widget &root, float host_w, int frames, Each &&each) {
   ImGuiContext *ctx = ImGui::CreateContext();
   // libcvcGL may carry its own copy of imgui (a static imgui, as on Windows): hand it this context.
   cvc::gl::ImGuiBackend::setImGuiContext(ctx);
@@ -53,13 +58,12 @@ std::vector<float> slider_column_widths(const ari::Track &last, float host_w, in
   unsigned char *px = nullptr;
   int w = 0, h = 0;
   io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed
-  std::vector<float> out;
   {
     cvc::app app;
     ari::Runtime rt(app, "ui");
     cvc::gl::ImGuiBackend be;
     rt.set_backend(&be);
-    rt.set_root(ari::group({row(last)}));
+    rt.set_root(root);
     for (int f = 0; f < frames; ++f) {
       io.DeltaTime = 1.0f / 60.0f;
       ImGui::NewFrame();
@@ -68,18 +72,26 @@ std::vector<float> slider_column_widths(const ari::Track &last, float host_w, in
       rt.render();
       ImGui::End();
       ImGui::Render();
-      // The context's one 7-column table is the row (read through ctx, not GImGui: the test and
-      // libcvcGL may each have their own imgui globals).
-      float width = -1.0f;
-      for (int i = 0; i < ctx->Tables.GetMapSize(); ++i)
-        if (ImGuiTable *t = ctx->Tables.TryGetMapData(i))
-          if (t->ColumnsCount == 7)
-            width = t->Columns[6].WidthGiven;
-      out.push_back(width);
+      each(app, ctx);
     }
   }
   cvc::gl::ImGuiBackend::setImGuiContext(nullptr); // with a shared imgui this clears ours too
   ImGui::DestroyContext(ctx);
+}
+
+// The slider column's drawn width on each of `frames` frames, in a `host_w` px window.
+std::vector<float> slider_column_widths(const ari::Track &last, float host_w, int frames) {
+  std::vector<float> out;
+  draw(ari::group({row(last)}), host_w, frames, [&](cvc::app &, ImGuiContext *ctx) {
+    // The context's one 7-column table is the row (read through ctx, not GImGui: the test and
+    // libcvcGL may each have their own imgui globals).
+    float width = -1.0f;
+    for (int i = 0; i < ctx->Tables.GetMapSize(); ++i)
+      if (ImGuiTable *t = ctx->Tables.TryGetMapData(i))
+        if (t->ColumnsCount == 7)
+          width = t->Columns[6].WidthGiven;
+    out.push_back(width);
+  });
   return out;
 }
 
@@ -114,6 +126,21 @@ int main() {
   chk(settled(fixed, 8), "a fixed slider column holds its width");
   chk(!fixed.empty() && std::fabs(fixed.back() - 72.0f) < 1.0f,
       "at its authored 72 px (got " + std::to_string(fixed.empty() ? -1.0f : fixed.back()) + ")");
+
+  // Ends past half the type's range, which ImGui asserts on. The values stay the document's.
+  const double none = std::numeric_limits<double>::quiet_NaN();
+  int drawn = 0;
+  std::string kept;
+  draw(ari::group({ari::slider_float("wide", "s.wide", 0.0, 1e150, 1.2),
+                   ari::slider_float("wider", "s.wider", -1e300, 1e300, 5.0),
+                   ari::slider_float("none", "s.none", none, none, 1.0),
+                   ari::slider_int("ints", "s.ints", INT_MIN, INT_MAX, 7)}),
+       400.0f, 3, [&](cvc::app &app, ImGuiContext *) {
+         ++drawn;
+         cvc::state &s = cvc::state::instance(app);
+         kept = s("ui.s.wide").value() + " " + s("ui.s.ints").value();
+       });
+  chk(drawn == 3 && kept == "1.2 7", "sliders with ends ImGui takes none of are drawn: " + kept);
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

@@ -12,6 +12,7 @@
 
 #include <algorithm> // std::max
 #include <cfloat>
+#include <climits>
 #include <cmath> // fmod: the arc's turn
 #include <cstring>
 #include <cvc/ariadne/appearance.h>
@@ -4184,6 +4185,16 @@ ariadne::BoolEdit ImGuiBackend::checkbox(const char *label, bool current) {
 }
 
 #ifdef CVC_ENABLE_IMGUI
+namespace {
+// A slider's end as ImGui takes it. Past half its type's range ImGui asserts, which ends the
+// process, and a document's lo: and hi: (or a bound key's range) may be any number.
+float slider_end(double v) {
+  constexpr double most = static_cast<double>(FLT_MAX) / 2.0;
+  return std::isnan(v) ? 0.0f : static_cast<float>(std::clamp(v, -most, most));
+}
+int slider_end(int v) { return std::clamp(v, INT_MIN / 2, INT_MAX / 2); }
+} // namespace
+
 // Keep a slider / input / combo / colour widget's TRAILING label from clipping in a narrow window.
 // ImGui lays a labeled widget out as [frame of CalcItemWidth()][ItemInnerSpacing][label]; the
 // default item width (~65% of the content region) leaves only the remainder for the label, so a
@@ -4241,7 +4252,7 @@ ariadne::IntEdit ImGuiBackend::slider_int(const char *label, const char *key, in
 #ifdef CVC_ENABLE_IMGUI
   int &v = *cache_int(key, current, ImGui::IsAnyItemActive());
   reserve_label_width(label, in_flow_row());
-  const bool changed = ImGui::SliderInt(label, &v, lo, hi);
+  const bool changed = ImGui::SliderInt(label, &v, slider_end(lo), slider_end(hi));
   const bool committed = ImGui::IsItemDeactivatedAfterEdit(); // the drag ended
   return {changed, committed, v};
 #else
@@ -4261,7 +4272,7 @@ ariadne::DoubleEdit imgui_slider_double(const char *label, const char *key, doub
   float &v = *cache_float(key, static_cast<float>(current), ImGui::IsAnyItemActive());
   reserve_label_width(label, in_row);
   const bool changed =
-      ImGui::SliderFloat(label, &v, static_cast<float>(lo), static_cast<float>(hi), fmt,
+      ImGui::SliderFloat(label, &v, slider_end(lo), slider_end(hi), fmt,
                          log ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None);
   const bool committed = ImGui::IsItemDeactivatedAfterEdit();
   return {changed, committed, static_cast<double>(v)};

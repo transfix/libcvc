@@ -90,11 +90,10 @@ units:
       - slider_float: "Merge ratio"
         bind: "{keys}.merge_ratio"
         lo: 0
-        hi: 1e+150
-        range: key
+        hi: 12
         fmt: "%g"
         def: 1.2
-        tooltip: "merge_ratio: two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this (0 .. 1e+150)"
+        tooltip: "merge_ratio: two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this (0 .. 1e+150); the table sets no other end, so the slider's is a guess"
       - input_int: "Segments"
         bind: "{keys}.segments"
         lo: 0

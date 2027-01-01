@@ -541,6 +541,11 @@ TEST(ParamPanel, WidgetForEachKind) {
   EXPECT_TRUE(w.guessed_range);
   EXPECT_EQ(w.hi, 1);
   EXPECT_FALSE(w.range_from_key);
+  // Nor is 1e150, which keeps a number's square finite (ImGui takes no slider that long).
+  w = cvc::param_panel_widget(info("merge_ratio", "number", 0, 1e150, "1.2"));
+  EXPECT_TRUE(w.guessed_range);
+  EXPECT_EQ(w.hi, 12);
+  EXPECT_FALSE(w.range_from_key);
   // An infinite default (a threshold that is off): no slider holds it, so it is text, and the
   // widget seeds the key with it.
   w = cvc::param_panel_widget(info("cp_feature_threshold", "number", kNone, kNone, "-inf"));
