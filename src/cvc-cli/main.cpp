@@ -42,7 +42,7 @@
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/pose_stream.h>
-#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: its programs (ARIADNE_STDIO.md 5.10)
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -3352,7 +3352,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
       "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
-      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n"
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run,\n"
+      "                                          or proc-spawn to use it while it runs)\n"
       "  cvc exec -f filter.sx < in.txt > out.txt   (its read-line and print)\n\n"
       "The script's stdin, stdout and stderr are this command's: print, eprint, read-line,\n"
       "and the msg verbs on \"stdin\", \"stdout\" and \"stderr\". stdin is read only once\n"
@@ -3362,7 +3363,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "unless --stdio-raw; pipes and files get every byte as it was written. The run ends\n"
       "when every process has ended, or when those left wait for what nothing can send: each\n"
       "is said on stderr, and the status is 1 if the script's own process is one. A read of\n"
-      "stdin is never one of them: input, or its end, can still come.\n");
+      "stdin is never one of them: input, or its end, can still come. Nor is a wait for a\n"
+      "program proc-spawn started, while it runs; one still running at the end is stopped.\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3386,9 +3388,9 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "stdio-raw", po::bool_switch(),
       "write control characters to a terminal as they are (by default they are escaped there, "
       "as \\xNN)");
-  // ARIADNE_STDIO.md 5.10 the programs the script may run with (proc-run), as Ariadne's hosts take
-  // them (proc_host.h): none without one of these.
-  po::options_description proc("Programs (proc-run)");
+  // ARIADNE_STDIO.md 5.10 the programs the script may run (proc-run, proc-spawn), as Ariadne's
+  // hosts take them (proc_host.h): none without one of these.
+  po::options_description proc("Programs (proc-run, proc-spawn)");
   for (const char *f : cvc::ariadne::kProcValueFlags)
     proc.add_options()(f + 2, po::value<std::vector<std::string>>()->composing());
   proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
@@ -3523,11 +3525,14 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   using cvc::state_exec::stdio_name;
   const auto say = [&edge](const std::string &line) { edge.write(stdio_name::err, line + "\n"); };
 
-  // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
-  // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
-  // script until the program ends). The warnings for --proc-allow-any and `*` lines, now and at
-  // the end.
+  // proc-run, proc-spawn and proc-kill (ARIADNE_STDIO.md 5.10), when a flag allows a program:
+  // added over the script's env above (the default and the state intrinsics), run inline on this
+  // scheduler (proc-run's call parks the script until the program ends, proc-spawn's until it has
+  // started). proc-spawn's programs are this run's, as a document's are its own: `programs` holds
+  // them, and goes before the scheduler. The warnings for --proc-allow-any and `*` lines, now and
+  // at the end.
   cvc::state_exec::async_host proc_async(&sched);
+  cvc::state_exec::document_scope programs;
   const std::string proc_document =
       vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
   std::vector<std::string> proc_warned;
@@ -3540,7 +3545,9 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       say(w);
     edge.flush(); // before anything the script writes
     opts.env = cvc::state_exec::environment::extend(opts.env);
-    cvc::ariadne::bind_proc_verbs(app, opts.env, proc_async, opts.name);
+    ictx.host = &proc_async;
+    ictx.document = &programs;
+    cvc::ariadne::bind_proc_verbs(app, opts.env, ictx);
   }
 
   int pid = sched.execute(script, opts);
@@ -3550,13 +3557,24 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // nothing sends to would wait forever: the run ends there instead, and says so below. The edge
   // ends some waits itself (stdio_pump::waits_on_edge), and the run waits for those: a read of
   // stdin (a line, or the input's end) and a print parked on a full stdout or stderr (room, or
-  // the reader gone). A sleeper's or a timed wait's deadline is waited for too.
-  cvc::state_exec::run_with_stdio(sched, pump, edge, nullptr, [&sched, &pump] {
-    for (const cvc::state_exec::process_info &p : sched.list_processes())
+  // the reader gone). A program proc-spawn started ends others: it writes, reads, or exits. A
+  // sleeper's or a timed wait's deadline is waited for too.
+  cvc::state_exec::run_with_stdio(sched, pump, edge, nullptr, [&sched, &pump, &programs] {
+    for (const cvc::state_exec::process_info &p : sched.list_processes()) {
       if (pump.waits_on_edge(p))
         return false;
+      // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender.
+      if (p.status != cvc::state_exec::process_status::waiting || !p.waiting_on)
+        continue;
+      const std::string &on = *p.waiting_on;
+      const std::size_t at = on.rfind("msg ", 0) == 0 ? 4 : on.rfind("send ", 0) == 0 ? 5 : 0;
+      if (at != 0 && cvc::ariadne::program_uses(&programs, on.substr(at)))
+        return false;
+    }
     return true;
   });
+  // What still runs is stopped, as with any scope that ends; the app waits for it as it goes.
+  cvc::ariadne::close_scope_programs(&programs, "");
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);

@@ -2037,7 +2037,11 @@ bool scheduler::cancel_host_receive(const std::string &key, std::uint64_t ticket
 bool scheduler::post_call(std::function<void(scheduler_base &)> fn) {
   control_cmd cmd;
   cmd.what = control_cmd::kind::query;
-  cmd.query = std::move(fn);
+  cmd.query = [this, fn = std::move(fn)](scheduler_base &s) {
+    fn(s);
+    if (on_call_)
+      on_call_();
+  };
   return post_control(-1, std::move(cmd)); // a query names no process
 }
 

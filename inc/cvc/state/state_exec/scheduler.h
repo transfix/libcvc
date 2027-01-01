@@ -291,6 +291,10 @@ public:
   host_receive_result host_receive(const std::string &key, host_take_fn take) override;
   bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
   bool post_call(std::function<void(scheduler_base &)> fn) override;
+  /// Told after each posted call has run, on the scheduler's thread; null for none. A loop that
+  /// moves messages between runs (run_with_stdio) hears there that a call may have brought some,
+  /// which no process step shows.
+  void set_on_call(std::function<void()> fn) { on_call_ = std::move(fn); }
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
@@ -598,7 +602,8 @@ private:
   void admit_tee(const std::string &key);
   void admit_all_tees();
 
-  const process_ptr no_process_; // null: current_process() while none is stepped
+  std::function<void()> on_call_; // set_on_call
+  const process_ptr no_process_;  // null: current_process() while none is stepped
 
   /// Select the next process to run based on scheduling policy.
   const process_ptr *select_process();
