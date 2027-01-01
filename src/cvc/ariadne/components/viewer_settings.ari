@@ -71,6 +71,7 @@ units:
         tooltip: "the box around everything in the scene"
       - color: Background
         bind: viewers.{viewer}.background
+        def: "" # empty until one is picked: the scene's own background shows
         visible_when: (= "{viewer}" "main")
         tooltip: "the colour behind the scene"
       - button: The scene's background

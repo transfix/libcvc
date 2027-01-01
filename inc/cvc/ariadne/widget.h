@@ -570,6 +570,9 @@ struct WidgetNode {
   // too costly to redo every frame.
   bool commit_on_release = false;
   std::string sdef; // Combo / Radio default (an option label, or — with `values` — a value)
+  // Color `def: ""`: an empty key is left empty (the picker shows white) until a colour is picked,
+  // for a key whose being empty means something. Without it the first frame seeds the key.
+  bool keep_empty = false;
   std::vector<std::string> options; // Combo / Radio options (the DISPLAYED labels)
   bool radio_row = false;           // Radio: the options side by side (`radio_row:`), else stacked
   // Kind::Tabs with children: each child's tab title (its `tab:`, else its label), parallel to

@@ -7253,7 +7253,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   case Kind::Color: {
     const std::string path = resolve(w.bind);
     const std::string dflt = w.sdef.empty() ? std::string("1,1,1") : w.sdef;
-    const std::string cur = read_or_seed<std::string>(app, path, dflt);
+    const std::string cur = w.keep_empty ? read_or<std::string>(app, path, dflt)
+                                         : read_or_seed<std::string>(app, path, dflt);
     float rgb[3] = {1.0f, 1.0f, 1.0f};
     parse_rgb3(cur, rgb); // leaves the 1,1,1 default on a parse failure
     const ColorEdit e = w.fmt == "hex" ? b.color_hex(label, rgb) : b.color(label, rgb);

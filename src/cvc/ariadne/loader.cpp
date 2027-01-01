@@ -2731,6 +2731,7 @@ CVC_ARI_NOINLINE void parse_color(Ctx &ctx, const YAML::Node &n, const std::stri
   const std::string bind = str(n, "bind");
   check_bind(ctx, "color", label, bind);
   w = color_widget(label, bind, str(n, "default", str(n, "def")));
+  w.keep_empty = w.sdef.empty() && (n["default"] || n["def"]);
   w.on = action(n);
   // fmt: rgb (a field per channel, the default) or hex (one "#rrggbb" field).
   w.fmt = str(n, "fmt", "rgb");
