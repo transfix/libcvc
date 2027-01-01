@@ -14,6 +14,7 @@
 // beside this test, instead of cat or sh, so they run the same on every platform.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <cvc/core/process.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
@@ -624,6 +626,8 @@ public:
         order_ += fd == 1 ? 'o' : 'e';
       }
       cv_.notify_all();
+      if (in_output_)
+        in_output_();
       if (credit_ > 0)
         stream()->grant(fd, bytes.size());
     };
@@ -710,6 +714,7 @@ public:
   }
   void destroy() { stream_.reset(); }
 
+  std::function<void()> in_output_; // called in the output handler, before it grants more
   std::string error;
   std::string got_[3];
   bool ended_[3] = {false, false, false};
@@ -1119,6 +1124,40 @@ TEST(ProcStream, DestroyedWhileItRunsItIsStoppedAndNoHandlerRunsAfter) {
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(r.order(), order);
     EXPECT_EQ(r.broken(), "");
+  }
+}
+
+// ... and in the middle of a handler, which may still call it: the destructor waits for that one.
+TEST(ProcStream, DestroyedWhileAHandlerRunsItWaitsForIt) {
+  Recorder r;
+  std::atomic<bool> inside{false}, left{false};
+  r.in_output_ = [&] {
+    inside = true;
+    std::this_thread::sleep_for(300ms);
+    left = true;
+  };
+  ASSERT_TRUE(r.start(stream_request({"print", "one", "sleep", "30000"}))) << r.error;
+  while (!inside)
+    std::this_thread::sleep_for(1ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  r.destroy();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+  EXPECT_TRUE(left);
+  EXPECT_EQ(r.exits_, 1);
+  EXPECT_TRUE(r.exit_.stopped);
+  EXPECT_EQ(r.broken(), "");
+}
+
+// Its outputs close as it is destroyed. A program that ends of that was stopped all the same.
+TEST(ProcStream, DestroyedWhileItWritesItWasStopped) {
+  for (int i = 0; i < 40; ++i) {
+    SCOPED_TRACE(i);
+    Recorder r(0);
+    ASSERT_TRUE(r.start(stream_request({"out", "4000000"}))) << r.error;
+    std::this_thread::sleep_for(10ms); // it fills its pipe, and waits
+    r.destroy();
+    ASSERT_EQ(r.exits_, 1);
+    ASSERT_TRUE(r.exit_.stopped) << r.exit_.code << " " << r.exit_.signal;
   }
 }
 
