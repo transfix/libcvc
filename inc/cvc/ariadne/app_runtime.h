@@ -209,6 +209,12 @@ public:
   // it runs whichever loop drives the frames. Hooks run in the order added. `keeps_running`: the
   // hook is work of the document's own, so a headless run goes on while there is one (live()).
   void add_frame_hook(std::function<void()> hook, bool keeps_running = false);
+  // Whether a hook has such work now, for one that is added before it knows (the scripting host's:
+  // pycvc.ari.Host adds its hook as it starts, and its program's on_frame and watch come later).
+  void keep_running(bool on);
+  // Threads of a host extension may send to the document's programs at any time (a Python
+  // program's): one that waits for a message counts as live() then, as with a document's own block.
+  void expect_messages();
   // A host extension's part in each mounts: entry's life (Runtime::MountEvent): `hook` runs as an
   // application opens, before its state: and init:, and as it closes, on the host thread. The
   // relay's (relay_session.h) joins a mounted application's relay: block. Throw from an open to
@@ -661,6 +667,8 @@ private:
   std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
   bool frameWork_ = false;                         // one of them keeps the run going (live)
+  bool hostWork_ = false;                          // keep_running
+  bool othersSend_ = false;                        // expect_messages
   std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);

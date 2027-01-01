@@ -2189,7 +2189,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // A window leaves the terminal alone, so the document's stdin, stdout and stderr are this
   // process's (docs/ARIADNE.md 9.9), as under ari run --headless; its stdin only when it isn't a
   // terminal, which would hold a shell's keys. Made before the app, so it outlives what writes
-  // through it. A reader that leaves closes the document's stdout and not its window.
+  // through it. The window outlives a reader that leaves: what is written after it is dropped.
   std::optional<cvc::state_exec::stdio_edge> edge;
 #ifndef __EMSCRIPTEN__
   if (!offscreen) {
@@ -2199,8 +2199,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
 #endif
   // However the run ends, what its document wrote last has 2 s to go out (IO-Q5).
   const std::shared_ptr<void> edge_ends(nullptr, [&edge](void *) {
-    if (edge)
-      edge->finish(std::chrono::seconds(2));
+    if (!edge)
+      return;
+    edge->finish(std::chrono::seconds(2));
+    edge->drop_stuck(); // nor does anything after it wait for a reader that stopped reading
   });
 
   cvc::app app;
@@ -2306,7 +2308,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   rt.app_runtime().register_quit(); // on: quit and (quit [code]): the exit status is the code
   if (edge) { // before the load, so init:'s first line takes the path every later one does
     ari::DocumentStdio io =
-        ari::edge_stdio(*edge, /*read_stdin=*/!cvc::state_exec::fd_is_terminal(0));
+        ari::edge_stdio(*edge, /*read_stdin=*/!cvc::state_exec::fd_is_terminal(0),
+                        /*drop_when_gone=*/true);
     io.interrupted = [&app] { return ari::signals_of(app).trapped(); };
     rt.app_runtime().set_stdio(std::move(io));
   }
@@ -2890,8 +2893,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     signalRoute.reset(); // the previous handlers
     cam.detach();
     if (edge) { // the last output goes out; what comes after the run writes to stdout itself
+#ifdef CVC_ARIADNE_PYTHON
+      scripting.python->flush_stdio(); // its half line, if it left one
+#endif
       rt.app_runtime().runtime().finish_stdio(1.0);
       edge->finish(std::chrono::seconds(2));
+      edge->drop_stuck();
       rt.app_runtime().clear_stdio();
     }
     if (!exit_signal.empty())
