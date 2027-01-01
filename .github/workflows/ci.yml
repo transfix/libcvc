@@ -1323,10 +1323,11 @@ jobs:
 
   # cvc::physics::mujoco_robot (docs/MUJOCO.md): a minimal libcvc with CVC_WITH_MUJOCO on, from
   # cvcpkg's mujoco and mujoco-menagerie only, running the Go2's tests (standing on flat and sloped
-  # height fields, pushes, the energy books, determinism), the G1's walking policy (parity with
-  # mjchar's numpy walker, and walking), `cvc mujoco`, and its pycvc binding
-  # (test_pycvc_mujoco.py, the gym's reset and step). No other lane turns MuJoCo on. Only when the
-  # robot's code, what it stands on, its build or this file changed.
+  # height fields, pushes, the energy books, determinism, and a Go2 in a Jolt world both ways,
+  # hence Jolt here too), the G1's walking policy (parity with mjchar's numpy walker, walking, and
+  # its contact slots), `cvc mujoco`, and its pycvc binding (test_pycvc_mujoco.py, the gym's reset
+  # and step). No other lane turns MuJoCo on. Only when the robot's code, what it stands on, its
+  # build or this file changed.
   mujoco:
     if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'MuJoCo robot (Go2, linux)' }}
@@ -1380,13 +1381,13 @@ jobs:
         with:
           version: latest
 
-      - name: Install cvcpkg, cmake/ninja, boost, pegtl, mujoco, the Menagerie, Python and SWIG
+      - name: Install cvcpkg, cmake/ninja, boost, pegtl, Jolt, mujoco, the Menagerie, Python and SWIG
         if: steps.paths.outputs.run == 'true'
         run: |
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           mkdir -p "$MJ_DEPS"
-          for p in boost pegtl mujoco mujoco-menagerie python312 numpy-cp312 swig; do
+          for p in boost pegtl joltphysics mujoco mujoco-menagerie python312 numpy-cp312 swig; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$MJ_DEPS" --config release --link shared \
               --no-fallback-to-source 2>&1 | tail -3
@@ -1412,6 +1413,9 @@ jobs:
             2>&1 | tee configure.log
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
+          # The Go2 in a Jolt world (MujocoWorldContact) needs Jolt; without it those tests skip.
+          grep -q "cvc::physics Jolt backend ENABLED" configure.log \
+            || { echo "::error::the configure did not find cvcpkg's Jolt"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
             physics_legged_test cvc-cli pycvc -j"$(nproc)"
 
