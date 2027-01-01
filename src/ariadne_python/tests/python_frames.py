@@ -1,6 +1,9 @@
-"""A Python program whose work is each frame's, under arix run --headless (ctests arix_python_frames
-and arix_python_watch): its document has nothing left to run, and the run goes on until the program
-closes it. `on_frame` counts twelve frames; `watch` waits for what a thread sets after a second."""
+"""A Python program whose work is each frame's, under arix run --headless (ctests arix_python_frames,
+arix_python_watch and arix_python_batch): its document has nothing left to run, and the run goes on
+until the program closes it. `on_frame` counts twelve frames; `watch` waits for what a thread sets
+after a second. `batch` runs its frames itself, a number of them and then until it has what it wants,
+and ends without closing the document: the host doesn't go on for a hook whose run is over, and a
+`host.run()` after them does."""
 
 import os
 import sys
@@ -18,6 +21,22 @@ def later():
     time.sleep(1)
     host.set("go", "now")
 
+
+if sys.argv[1] == "batch":
+
+    @host.on_frame
+    def step(dt):
+        seen.append(dt)
+        if len(seen) == 30:
+            print("python_frames.py: went on to 30")
+            host.request_close()
+
+    host.run(frames=5)
+    host.run(until=lambda: len(seen) >= 9)
+    print(f"python_frames.py: ran {len(seen)}")
+    if sys.argv[2:] == ["run"]:
+        host.run()
+    sys.exit(0)
 
 if sys.argv[1] == "on_frame":
 

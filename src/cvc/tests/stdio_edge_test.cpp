@@ -41,6 +41,7 @@
 #include <fcntl.h> // F_SETNOSIGPIPE (macOS, NetBSD)
 #include <poll.h>
 #include <pthread.h>
+#include <sys/stat.h> // mkfifo
 #include <unistd.h>
 #endif
 
@@ -524,6 +525,40 @@ TEST(StdioEdge, AStuckOutputIsDroppedForTheRestOfTheProcess) {
     EXPECT_EQ(slurp(err.r), one_pipe || !dropped ? "" : "still read\n");
   }
 }
+
+#if !defined(_WIN32)
+// A named pipe, as a terminal: where its close would wait for the write still in it (macOS), it is
+// left as it is, and the exit goes on.
+TEST(StdioEdge, AStuckNamedPipeDoesNotHoldTheExit) {
+  const std::string path =
+      testing::TempDir() + "stdio_edge_fifo_" + std::to_string(static_cast<long>(::getpid()));
+  ::unlink(path.c_str());
+  ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
+  int r = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  int w = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  ::unlink(path.c_str());
+  ASSERT_GE(r, 0);
+  ASSERT_GE(w, 0);
+  ASSERT_EQ(::fcntl(r, F_SETFL, 0), 0); // its reads wait again
+  {
+    os_pipe in, err;
+    late_reader late(r, 20s); // an exit that waits for a reader fails this, not the whole run
+    stdio_edge edge(pipes(in.r, w, err.w));
+    ASSERT_TRUE(edge.write(stdio_name::out, std::string(1 << 20, 'a')));
+    ASSERT_TRUE(eventually([&] { return readable(r); })); // the writer is in its write
+    EXPECT_FALSE(edge.finish(100ms));
+    EXPECT_TRUE(edge.stuck(stdio_name::out));
+    const auto from = std::chrono::steady_clock::now();
+    edge.drop_stuck();
+    EXPECT_LT(std::chrono::steady_clock::now() - from, 10s);
+#if !defined(__APPLE__)
+    EXPECT_TRUE(put(w, std::string(1 << 20, 'b'))) << "it goes to the null device";
+#endif
+  }
+  os_pipe::close_fd(r); // ends the write the edge left behind
+  os_pipe::close_fd(w);
+}
+#endif
 
 // A write that fails with its reader still there says why (a full disk, a descriptor not open for
 // it); a reader that left is the ordinary end of a pipeline, and says nothing.
@@ -1396,6 +1431,19 @@ TEST_F(InitRunThatWaits, ASleepIsTheRunsOwnTime) {
       const ran r = bounded(script, 0.3, plain);
       EXPECT_LT(r.seconds, 3.0);
       EXPECT_LT(r.cpu, 1.5);
+      EXPECT_NE(r.how, "terminated");
+    }
+}
+
+// Sleeps and timed waits too short for a slice to end at are its steps all the same: 100 ns a step,
+// so that a million of them end a run that only polls after a tenth of a second.
+TEST_F(InitRunThatWaits, AShortSleepCountsAsALongOne) {
+  for (const char *script : {"(while #t (sleep 0.001))", "(while #t (msg-recv \"nobody\" 0.001))",
+                             "(while (not (state-exists \"x\")) (sleep 0.0005))"})
+    for (const bool plain : {true, false}) {
+      SCOPED_TRACE(std::string(script) + (plain ? ", scheduler::run" : ", with stdio"));
+      const ran r = bounded(script, 8.0, plain, 1'000'000);
+      EXPECT_LT(r.seconds, 3.0);
       EXPECT_NE(r.how, "terminated");
     }
 }

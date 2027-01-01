@@ -157,6 +157,13 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       add_test(NAME arix_python_watch
                COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
                        watch)
+      # One that ran its frames itself and ended, and one whose host.run() comes after them.
+      add_test(NAME arix_python_batch
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       batch)
+      add_test(NAME arix_python_batch_run
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       batch run)
       add_test(NAME arix_python_interpreter
                COMMAND arix python -c "import _arihost; print(_arihost.host(), _arihost.attached())")
       set_tests_properties(arix_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION "arix False")
@@ -166,7 +173,12 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       cvc_ariadne_python_test_properties(arix_python_block arix_python_two_apps arix_python_program
                                          arix_python_error arix_python_interpreter
                                          arix_matplotlib_backend arix_python_stdio
-                                         arix_python_ends arix_python_frames arix_python_watch)
+                                         arix_python_ends arix_python_frames arix_python_watch
+                                         arix_python_batch arix_python_batch_run)
+      set_tests_properties(arix_python_batch PROPERTIES TIMEOUT 120
+                           PASS_REGULAR_EXPRESSION "ran 9" FAIL_REGULAR_EXPRESSION "went on")
+      set_tests_properties(arix_python_batch_run PROPERTIES TIMEOUT 120
+                           PASS_REGULAR_EXPRESSION "ran 9.*went on to 30")
       set_property(TEST arix_matplotlib_backend APPEND PROPERTY
                    ENVIRONMENT "MPLCONFIGDIR=${CMAKE_CURRENT_BINARY_DIR}/mplconfig")
       # The py_console component over a document's console: true (arix test), the natives'

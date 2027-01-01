@@ -495,6 +495,66 @@ TEST(DocumentStdio, AModuleTheReloadDropsLeavesNoEnds) {
   EXPECT_FALSE(d.app.exec_scheduler().channel_declared(key)) << key;
 }
 
+// What a new document says of its stdout (channels:) holds once the module the reload dropped has
+// stopped, whose ends go with it.
+TEST(DocumentStdio, AReloadThatDropsAModuleKeepsTheDocumentsPolicies) {
+  REQUIRE_HOST();
+  Ears ears;
+  Doc d("reload_policy");
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari", "on_tick: (print 1)\n" + std::string(kRoot));
+  d.load(once("(print \"old\")") + "root:\n  - load: kid.ari\n    as: kid\n");
+  ASSERT_TRUE(d.until([&] {
+    return !ears.text().empty() && !ears.text(se::stdio_name::out, "includes.kid").empty();
+  })) << d.warnings();
+  d.load("channels:\n  - {channel: stdout, capacity: 8KiB, full: drop, tee: [log]}\n"
+         "  - {channel: log, capacity: 64KiB, full: drop}\n" +
+         std::string(kRoot));
+  for (int i = 0; i < 3; ++i)
+    d.frame();
+  const se::channel_stats out =
+      d.app.exec_scheduler().get_channel_stats(se::resolve_channel_key("ui.docs.io", "stdout"));
+  EXPECT_TRUE(out.declared);
+  EXPECT_EQ(out.policy.capacity, 8192u);
+  EXPECT_EQ(out.policy.full, se::channel_full::drop);
+  d.art.run_program("(begin (print \"new\") (state-set \"done\" 1))");
+  ASSERT_TRUE(d.until([&] { return d.val("done") == "1"; })) << d.warnings();
+  d.frame();
+  EXPECT_EQ(ears.text(), "\"old\"\n\"new\"\n");
+  EXPECT_EQ(
+      d.app.exec_scheduler().pending_message_count(se::resolve_channel_key("ui.docs.io", "log")),
+      1u)
+      << "its copy";
+}
+
+// A host that took its ends back, and loads again: what the reload keeps running prints to the
+// process's own stdout, as it did before the load.
+TEST(DocumentStdio, AReloadWithNoEndsStillPrintsWhatItKeeps) {
+  REQUIRE_HOST();
+  Ears ears;
+  Doc d("reload_no_ends");
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari",
+          "on_tick: (begin (print (state-get \"say\")) (state-set \"n\" (+ 1 (int (state-get "
+          "\"n\")))))\nstate: {n: 0, say: a}\n" +
+              std::string(kRoot));
+  const std::string doc = "root:\n  - load: kid.ari\n    as: kid\n";
+  d.load(doc);
+  const auto ticks = [&](int more) {
+    const int upto = std::atoi(d.val("includes.kid.n").c_str()) + more;
+    return d.until([&] { return std::atoi(d.val("includes.kid.n").c_str()) >= upto; });
+  };
+  ASSERT_TRUE(ticks(2)) << d.warnings();
+  testing::internal::CaptureStdout();
+  d.art.clear_stdio();
+  d.load(doc);
+  cvc::state::instance(d.app)("ui.docs.io.includes.kid.say").value("b");
+  const bool on = ticks(3);
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_TRUE(on) << d.warnings();
+  EXPECT_NE(out.find("\"b\"\n"), std::string::npos) << out;
+}
+
 // Lines read ahead of a reload are the next document's, whichever program starts first there: a
 // mounted module's here, whose stdin is at its end.
 TEST(DocumentStdio, AReloadKeepsTheLinesReadAheadForTheDocument) {
@@ -522,19 +582,32 @@ TEST(DocumentStdio, AReloadKeepsTheLinesReadAheadForTheDocument) {
 }
 
 // A program closed stdin, so nothing more is read; the document loaded next finds it at its end,
-// not a stdin whose lines never come.
+// not a stdin whose lines never come, nor the lines the program left. Whether the reader had
+// started, or not yet; and where the input had ended before the program's close.
 TEST(DocumentStdio, AfterAProgramClosedStdinTheNextDocumentsIsAtItsEnd) {
   REQUIRE_HOST();
-  for (const bool read : {true, false}) { // the reader had started, or not yet
-    SCOPED_TRACE(read ? "a line was read" : "nothing was read");
+  for (const char *how : {"a line was read", "nothing was read", "its input had ended"}) {
+    SCOPED_TRACE(how);
+    const bool read = std::string(how) != "nothing was read";
+    const bool ended = std::string(how) == "its input had ended";
     os_pipe in, out, err;
     put(in.w, "one\ntwo\n");
+    if (ended)
+      in.close_w();
     se::stdio_edge edge(pipes(in.r, out.w, err.w));
     Doc d("closed_stdin");
     d.art.set_stdio(edge_stdio(edge));
+    const std::string closes = "(msg-close \"stdin\") (state-set \"closed\" 1)";
     d.load(once(std::string("(begin ") + (read ? "(read-line) " : "") +
-                "(msg-close \"stdin\") (state-set \"closed\" 1))") +
+                (ended ? "(state-set \"read\" 1)" : closes) + ")") +
            kRoot);
+    if (ended) {
+      const std::string key = se::resolve_channel_key("ui.docs.io", "stdin");
+      ASSERT_TRUE(d.until([&] {
+        return d.val("read") == "1" && d.app.exec_scheduler().channel_closed(key) != nullptr;
+      })) << d.warnings();
+      d.art.run_program("(begin " + closes + ")");
+    }
     ASSERT_TRUE(d.until([&] { return d.val("closed") == "1"; })) << d.warnings();
     d.frame();
     d.load("on_tick: |\n  (if (not (state-exists \"again\"))\n    (begin (state-set \"again\" 1)"
@@ -1150,6 +1223,53 @@ TEST(Headless, WhatItsHostGivesLastGoesOut) {
   h.read_all();
   EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
   EXPECT_EQ(h.got, "1\n[beside] half a line\n");
+}
+
+// ... with no wait for a reader that stopped: the loop has ended, and nothing would end that wait
+// but the reader. It goes out if the reader takes it in the time the exit has.
+TEST(Headless, WhatItsHostGivesLastDoesNotHoldTheExit) {
+  REQUIRE_HOST();
+  for (const bool reads : {false, true}) {
+    SCOPED_TRACE(reads ? "a reader that goes on" : "a reader that stopped");
+    std::atomic<bool> gives_up{true};
+    Headless h("ending_stuck");
+    DocumentStdio io = edge_stdio(*h.edge);
+    io.interrupted = [&] { return gives_up.load(); };
+    h.doc->art.set_stdio(std::move(io));
+    h.doc->load(kRoot);
+    const Runtime::StdioWriter write = h.doc->art.runtime().stdio_writer("beside");
+    const std::string line = std::string(1000, 'x') + "\n";
+    for (int i = 0; i < 2000; ++i) // more than the pipe, the edge and the writers' queue hold
+      ASSERT_TRUE(write(se::stdio_name::out, line));
+    gives_up = false;
+    std::atomic<bool> ended{false};
+    std::thread frees([&] { // so that a wait with no end fails here, rather than hangs
+      (void)eventually([&] { return ended.load(); }, 10s);
+      gives_up = true;
+    });
+    double seconds = 0;
+    h.options.finish_seconds = reads ? 20.0 : 0.5;
+    h.options.ending = [&] {
+      if (reads)
+        h.read_all();
+      const auto from = std::chrono::steady_clock::now();
+      write(se::stdio_name::out, std::string(4000, 'y'));
+      seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    if (!reads) {
+      const HeadlessExit how = run_headless(h.doc->art, h.options);
+      EXPECT_FALSE(how.written);
+      h.out.close_r(); // ends the write the edge left behind
+    } else {
+      EXPECT_TRUE(h.run().written);
+      const std::string last = "[beside] " + std::string(4000, 'y') + "\n";
+      ASSERT_GE(h.got.size(), last.size());
+      EXPECT_EQ(h.got.substr(h.got.size() - last.size()), last);
+    }
+    ended = true;
+    frees.join();
+    EXPECT_LT(seconds, 5.0);
+  }
 }
 
 // S9: the reader of stdout leaves. The printer doesn't fill a queue no one reads: the run ends
