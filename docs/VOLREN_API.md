@@ -1291,7 +1291,8 @@ node only has to compose its world matrix during traversal and hand it over.
 ## cvcGL node (`inc/cvc/gl/VolRenNode.h`)
 
 `VolRenNode` raycasts as a `render_pass` (above) and composites the frame into
-the VTK scene as a depth-mapped translucent quad. Where there are threads the
+the VTK scene as a depth-mapped quad, blended over what is behind it ("How the
+picture meets the scene", below). Where there are threads the
 pass is marched on the node's worker thread (one frame in flight, latest camera
 wins); where there are none — single-threaded wasm, or
 `CVC_SLICED_THREADING=cooperative` in the environment when the node is made —
@@ -1360,10 +1361,9 @@ a picture raycast for its camera is not what a light sees.
 
 **The composite filters PREMULTIPLIED color.** The node uploads `frame::color`
 **verbatim** — the raycaster's background is forced to black, so its RGB is
-already the volume's color times its own alpha — and a `//VTK::TCoord::Impl`
-fragment replacement divides alpha back out *after* VTK samples and modulates
-the texture. That ordering is the whole point: bilinear interpolation is linear
-only in premultiplied space. Un-premultiplying on the CPU before the upload (as
+already the volume's color times its own alpha — samples it filtered, and blends
+the result as it is, with `(ONE, ONE_MINUS_SRC_ALPHA)`. Bilinear interpolation
+is linear only in premultiplied space. Un-premultiplying on the CPU before the upload (as
 the node originally did) hands the filter straight alpha, whose transparent
 texels carry RGB=0, and the filter then blends that in as if it were black
 paint — a dark halo on every silhouette, smeared over several pixels when the
@@ -1376,10 +1376,34 @@ over a backdrop, asserting that no pixel of the blend region is darker than the
 backdrop — 199 with the premultiplied upload (i.e. no fringe at all) against
 160 with a straight-alpha one.
 
-The divide is by the *final* fragment alpha, which equals the texture's alpha
-because the node draws this quad unlit at opacity 1. That is a real constraint,
-not an accident: `setOpacity()` on a `VolRenNode` would have its opacity divided
-straight back out.
+The picture's own alpha is the only one: `setOpacity()` on a `VolRenNode` does
+not fade it. Scale the transfer function's opacities, or give a view a look
+(`VolumeLook::opacity`).
+
+**How the picture meets the scene.** The quad draws in the renderer's opaque
+layer, after every other prop there (a culler, `src/cvcGL/blended_picture.cpp`,
+moves pictures to the end of each frame's list, the farthest first), and twice:
+
+1. its colour, blended and depth-tested, writing no depth. What the volume lets
+   through shows in proportion to the picture's alpha, whichever was added to the
+   scene first;
+2. its depth alone, where the picture covers half or more of what is behind it.
+   The translucent layer comes next, so a translucent line or surface behind the
+   volume's body is hidden by depth, and one in front of it draws over it.
+
+`frame::depth` holds a hit only where a ray met an isosurface or gathered
+`depth_alpha_threshold` (0.5) of opacity. A fragment takes the nearest hit among
+the texels its bilinear colour read covers, so a silhouette keeps the body's
+depth. One with no hit, a haze, is tested at the depth where its line of sight
+enters the volumes' world box: what stands in front of the box hides the haze,
+and the haze draws over what is inside or behind. Three things follow. Opaque
+geometry *inside* a haze gets all of the haze over it, also the part behind it.
+A translucent line behind a haze draws over the haze, at its full strength. And
+two volumes that interpenetrate are ordered whole, by their centres. Each needs
+the raycast to stop at the scene's depth, which it does not read.
+`cvcgl_volren_blend` pins the rest: the mix against the plate behind, a plate in
+front, translucent plates either side, two volumes, with shadows on, for both
+projections.
 
 **`converged()` is not optional for a capture, and the demo proves it.** The
 raycast runs on a worker, so the picture on screen at an arbitrary tick was
@@ -1865,14 +1889,14 @@ Dropped (dead or superseded — see the modernization plan):
   *rotated* or Poisson tap pattern: the regular grid banded on some scenes,
   which is why the tap count is exposed rather than fixed.
 - **Casting the volume onto cvcGL scene GEOMETRY.** Two independent blockers,
-  both in the *node*, not in `cvc::volren`: `VolRenNode::applyFrame` re-poses
+  both in the *node*, not in `cvc::volren`: `VolRenNode::tick` re-poses
   its quad across the *viewer* camera's frustum every frame (and
   `applyTransformToVTK()` is deliberately a no-op), so from a light's viewpoint
   that quad is an arbitrarily-oriented billboard whose fragment depth was
   generated for the wrong camera; and `SceneGraph::setShadowsEnabled` builds
   `StridedShadowBaker -> vtkShadowMapPass -> vtkTranslucentPass`, where the
-  baker and the shadow pass are **opaque-only** while the VolRenNode quad
-  renders in the *translucent* pass, after shadows are resolved. Doing it
+  baker draws every opaque prop from the light, so the quad, opaque too, is
+  kept out of it (`setPropCastsShadow`). Doing it
   properly means a light-view raycast built from `vtkShadowMapBakerPass::
   GetLightCameras()` (VTK's own baked camera, not our fit), converted with
   `depth_to_window_z()`, min-combined into `(*GetShadowMaps())[i]` by a baker

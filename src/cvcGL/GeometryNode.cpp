@@ -1,3 +1,5 @@
+#include "blended_picture.h" // a node drawn as a picture (drawAsPicture)
+
 #include <algorithm>
 #include <boost/lexical_cast.hpp>
 #include <cctype>
@@ -67,7 +69,7 @@ namespace {
 // bake, which draws the opaque one) and draws in the volume layer, in its place in the renderer's
 // prop order among the volumes, as translucent geometry draws: blended, with the depth test on
 // and no depth written (vtkOpenGLActor::Render reads the translucent flag).
-class GeometryActor : public vtkOpenGLActor {
+class GeometryActor : public vtkOpenGLActor, public BlendedPicture {
 public:
   static GeometryActor *New();
   vtkTypeMacro(GeometryActor, vtkOpenGLActor);
@@ -96,8 +98,14 @@ public:
   // layer below): the mapper's draw, then the shader-input textures bound for it let go of their
   // units (see bindShaderTextures).
   void Render(vtkRenderer *ren, vtkMapper *mapper) override {
-    vtkOpenGLActor::Render(ren, mapper);
-    ReleaseBound();
+    const auto draw = [&] {
+      vtkOpenGLActor::Render(ren, mapper);
+      ReleaseBound();
+    };
+    if (isPicture)
+      drawPicture(ren, *this, draw);
+    else
+      draw();
   }
 
   // The shader-input textures GeometryNode::bindShaderTextures activated for the draw under way
@@ -1586,6 +1594,14 @@ bool GeometryNode::drawsWithVolumes() const {
   return a && a->WithVolumes;
 }
 
+void GeometryNode::drawAsPicture(bool ready) {
+  if (auto *a = GeometryActor::SafeDownCast(m_actor)) {
+    a->isPicture = true;
+    a->pictureReady = ready;
+    a->ForceOpaqueOn();
+  }
+}
+
 bool GeometryNode::usesLowMemoryMapper() const {
   return m_mapper && m_mapper->IsA("vtkOpenGLLowMemoryPolyDataMapper");
 }
@@ -1646,6 +1662,9 @@ void GeometryNode::onUpdateShader(vtkObject *caller, unsigned long, void *client
   auto *program = static_cast<vtkShaderProgram *>(callData);
   if (!self || !program)
     return;
+  if (program->IsUniformUsed(BlendedPicture::kPassUniform))
+    if (auto *a = GeometryActor::SafeDownCast(self->m_actor))
+      program->SetUniformi(BlendedPicture::kPassUniform, a->pass);
   // Push registered uniforms + bind registered textures for THIS shader program.
   // Uniforms optimised out of a given program (e.g. the depth-only shadow shader)
   // are simply not found and skipped.

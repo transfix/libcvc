@@ -76,11 +76,11 @@ namespace {
 constexpr int kWidth = 960, kHeight = 720;
 constexpr double kDt = 1.0 / 30.0;
 
-// The views: four following the main camera at one size, and the bound one. The GPU volume is
-// white through a thin opacity ramp, so its brightness is its opacity and half of it shows (VTK's
-// opacity is per voxel, as volren's and volslice's are: the ball's core is some 20 voxels deep, so
-// a dense ramp saturates either way, and a grey ramp's bright core makes up for a thinner front);
-// volren's alpha test needs a dense one.
+// The views: four following the main camera at one size, and the bound one. The two volumes drawn
+// through (VTK's and volren's) are white through a thin opacity ramp, so their brightness is their
+// opacity and half of it shows (the opacity is per voxel: the ball's core is some 20 voxels deep,
+// so a dense ramp saturates either way, and a grey ramp's bright core makes up for a thinner
+// front).
 const char *kDoc = R"(meta:
   name: volume restyle test
   min_libcvc: 4.0.12
@@ -166,7 +166,7 @@ scene:
         shaded: false
         unshaded: true
         resolution_scale: 1.0
-        transfer_function: { preset: grayscale, alpha: [[0, 0], [0.3, 0], [1, 0.8]] }
+        transfer_function: { color: [[0, 1, 1, 1], [1, 1, 1, 1]], alpha: [[0, 0], [0.3, 0], [1, 0.1]] }
 )";
 
 // A volslice node seen from the main camera and from a view with a camera of its own; a sample
@@ -589,27 +589,9 @@ int main() {
           str(h));
     check(t.n > 50 && t.b > t.r + 30 && t.g > t.r + 20,
           std::string(kinds[third]) + ": one colour, cyan, in its view", str(t));
-    if (third < 2) { // blended over the background: half as dense is darker
-      check(o.lum < p.lum * 0.92, std::string(kinds[third]) + ": half the opacity is darker",
-            str(o) + " vs " + str(p));
-    } else { // volren's quad is opaque, alpha-tested and unpremultiplied: another picture
-      int differ = 0, total = 0;
-      for (int y = 0; y < std::min(gPlain.h, gHalf.h); ++y)
-        for (int x = 2 * gPlain.w / 3; x < std::min(gPlain.w, gHalf.w); ++x) {
-          ++total;
-          const unsigned char *a =
-              &now[(static_cast<std::size_t>(gPlain.y0 + y) * kWidth + gPlain.x0 + x) * 3];
-          const unsigned char *b =
-              &now[(static_cast<std::size_t>(gHalf.y0 + y) * kWidth + gHalf.x0 + x) * 3];
-          for (int c = 0; c < 3; ++c)
-            if (std::abs(int(a[c]) - int(b[c])) > 8) {
-              ++differ;
-              break;
-            }
-        }
-      check(differ * 20 > total, "volren: half the opacity raycasts another picture",
-            std::to_string(differ) + " of " + std::to_string(total) + " px differ");
-    }
+    // Blended over the background, each of them: half as dense is darker.
+    check(o.lum < p.lum * 0.92, std::string(kinds[third]) + ": half the opacity is darker",
+          str(o) + " vs " + str(p));
   }
 
   // transfer_function: { bind: <key> }: the model string at the key, followed.

@@ -5,16 +5,18 @@
 //
 //  - COLOR: the raycast frame (RGBA8, PREMULTIPLIED -- the raycaster's internal
 //    background is forced to black, so alpha carries all compositing) uploaded
-//    verbatim through GeometryNode's zero-copy texture path and un-premultiplied
-//    in the fragment shader, after the texture filter, because bilinear
-//    interpolation is only linear in premultiplied space (filtering straight
-//    alpha darkens every silhouette).  The quad renders in the TRANSLUCENT pass
-//    so the scene shows through where the volume is thin.
+//    verbatim and blended as it is, because bilinear interpolation is only linear
+//    in premultiplied space (filtering straight alpha darkens every silhouette).
+//    The quad renders in the OPAQUE layer, after everything else there, so the
+//    scene shows through where the volume is thin.
 //  - DEPTH: the frame's eye-space depth map goes in as an R32F texture and a
 //    //VTK::Depth::Impl fragment replacement converts it to window z with the
 //    live camera's near/far (pushed as uniforms every tick), so volume pixels
 //    depth-test PER PIXEL against the opaque scene — geometry intersecting
-//    the volume occludes it correctly.
+//    the volume occludes it correctly.  A haze too thin to have a depth of its
+//    own is tested where its line of sight enters the volumes' box.  The quad
+//    draws a second time for its depth alone, where it covers half or more, so
+//    that the translucent layer, drawn next, goes behind the volume by depth.
 //  - TRANSFORM: the node's composed scene-graph world matrix (parent chain,
 //    the standard `matrix`/position/rotation/scale keys) is multiplied into
 //    each volume's volume_settings::model_transform before every raycast, so
@@ -69,7 +71,7 @@
 //   - setTexture(img, zeroCopy) + texture_modified(): per-frame color upload
 //     that ALIASES the cvc::image buffer instead of copying it;
 //   - addFragmentShaderReplacement(): how the gl_FragDepth write and the
-//     un-premultiply are injected into VTK's shader;
+//     picture's own color are injected into VTK's shader;
 //   - setShaderTexture(): binding the R32F depth map;
 //   - updateVertices(): re-posing the quad across the camera frustum.
 //

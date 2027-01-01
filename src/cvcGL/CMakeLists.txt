@@ -1049,6 +1049,14 @@ add_test(NAME cvcgl_volren_node COMMAND cvcgl_volren_node)
 # outlier, so scope the override to it rather than loosening the lane budget.
 set_tests_properties(cvcgl_volren_node PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 
+# How that node's picture meets the scene: fog blended over what is behind it, by its alpha and
+# whatever the order the two were added in; hidden by what stands in front; a solid volume against
+# translucent geometry by depth; two volumes, far to near.
+add_executable(cvcgl_volren_blend test/cvcgl_volren_blend.cpp)
+target_link_libraries(cvcgl_volren_blend PRIVATE cvcGL)
+add_test(NAME cvcgl_volren_blend COMMAND cvcgl_volren_blend)
+set_tests_properties(cvcgl_volren_blend PROPERTIES TIMEOUT 900)
+
 # The same node with no render thread (CVC_SLICED_THREADING=cooperative, the way single-threaded
 # wasm runs it): tick() marches the raycast a slice at a time, the preview first, the job keys
 # report it, a moving camera stops the fill-in, and the picture is the threaded node's. Its
