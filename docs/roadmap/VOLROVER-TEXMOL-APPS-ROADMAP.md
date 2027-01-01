@@ -598,31 +598,31 @@ serves them later; moving them is not part of this plan.
 
 | VolumeRover2 | arirov | Status |
 |---|---|---|
-| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Built (AR1); Save asks for a name, not a place |
-| File › Save / Load Property Map | Save and load the app's settings subtree | New, small |
+| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Built (AR1); Save asks where, in a save dialog (AR1 part 2) |
+| File › Save / Load Property Map | Save and load the app's settings subtree | Built (AR1 part 2): the tools' parameters, the renderer, the transfer function, the background and the View menu's switches, as JSON |
 | File › Save Image | "Save image..." in a view's right-click menu (#1533) | Built |
 | File › Options | `viewer_settings`; the shell's Settings once built | Built in part |
 | View › Select Current Volume | The data browser's current volume | Built (AR1) |
 | View › Show Volume Grid Rover | `volume/volume_grid` with its Probe, Segmentation and Contours tabs | Built (P8–P10) |
-| View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds), `mesh_tools` | Grid, axis and bounds built; the background colour, wire cube and clipping to the box are small additions |
+| View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds, the background), `mesh_tools`, arirov's View menu | Built (AR1 part 2 added the background colour, the wire cube and clipping to the volume's box) |
 | Tools › the four filters | `volume/volume_filters` | Built (V0) |
 | Tools › Segment Virus Map | `volume/virus_segmentation` | V7 |
-| Tools › Secondary Structure Elucidation | `mesh/secondary_structures`, both methods | T5's component, then V8 |
+| Tools › Secondary Structure Elucidation | `mesh/secondary_structures`, both methods | The points' method built (T5); the density's is V8 |
 | Tools › Show Histogram | `tf_editor`'s histogram layer | Built |
 | Tools › Surface Curation | `mesh/curation` | Built (V2) |
-| Tools › HLS Surface | `volume/hls_surface` | V4 |
-| Tools › Pocket/Tunnel Detection | `mesh/pocket_tunnel` | T5's component |
-| Tools › Skeletonization | `mesh/mesh_tools`' Skeleton section | Built (P2) |
-| Tools › Tight Cocone | `mesh/tight_cocone` | V1 |
+| Tools › HLS Surface | `volume/hls_surface` | Built (V4) |
+| Tools › Pocket/Tunnel Detection | `mesh/pocket_tunnel` | Built (T5) |
+| Tools › Skeletonization | `mesh/mesh_tools`' Skeleton section | Built (P2), on the current geometry (AR1 part 2) |
+| Tools › Tight Cocone | `mesh/tight_cocone` | Built (V1) |
 | Tools › Contour Tiler | `mesh/contour_tiler` and `volume_grid`'s Contours tab | Built (P4, P10) |
-| Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built; hex meshes are V9 |
+| Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built, on the current volume (AR1 part 2); hex meshes are V9 |
 | Tools › SuperSecondary Structures | `mesh/super_secondary` | Built (V3) |
 | MMHLS › GenerateRawV, GenerateMesh | `volume/multi_domain_mesh` | V5 |
 | MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | V6 |
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
-| Help › About | A window from the app's `meta:` | Built (AR1) |
+| Help › About | A window from the app's `meta:` | Built (AR1), with arirov's version and libcvc's (AR1 part 2) |
 
 **From volrover3** (cyconv's Appendix B): the grid, axis and bounding box; camera settings and
 rigs (`camera_controls`); SDF and isosurface (the `sdf` data generator, `mesh_tools`); procedural
@@ -680,17 +680,29 @@ settings as a state subtree.
     (`cvcgl_arirov`, in transfix/libcvc#1755's history) opened a volume, a surface and contours
     through the app and ran each tool on them: the filters, the material classes, Tight Cocone,
     pockets and tunnels, secondary structures, GenSeg, the contour tiler, the skeleton and LBIE.
-  - **Left for part 2.** The scripted run of each tool on the released hosts: `ari test` has no GL
-    scene and `arigl` no `test`, so libcvc gives `arigl` one (test documents, as `ari test` runs
-    them), and volrover's CI runs arirov's tool tests with it. mesh_lab and fe_lab read a file of
-    their own (their window's File field), so the skeleton and LBIE do not take the current
-    geometry or volume, and their results are not datasets yet: they need a `source: { data }` (a
-    state key, as contour_lab has). Save asks for a name, not a place (SDK-4 has no save dialog).
-    File > Save / Load Property Map (the app's settings subtree, `saved:`) and Help > About's
-    version line.
-- **AR2 arirov v2 (rolling):** each V port adds its window when it lands. The parity table above is
-  a test: a scripted run opens each tool on a fixture and checks its result against the core's own
-  test.
+  *AR1 part 2, built:* libcvc 4.0.25's pieces, then arirov's use of them in volrover.
+  - **The labs take a dataset.** `mesh_lab` and `fe_lab` have `source: { data: NAME }` (or
+    `{ state: KEY }`), followed on the state tree, and publish what they make at keys of their
+    own, so the skeleton and LBIE work on the current geometry and volume and arirov takes their
+    results as datasets, like every other tool's.
+  - **A save dialog** on every host with the open dialog (`file_dialog:` with `save: true`):
+    native, the terminal's, and a browser page's private files or a download.
+  - **volren is blended into the scene** as the other two renderers are, in depth order with the
+    scene's lines, where its picture was an opaque, alpha-tested quad.
+  - **The skeleton's, the tiler's and the contour stacks' verbs in documents**
+    (`skeleton.compute`, `tiler.tile`, `contours.info`), with their parameter tables: the property
+    map saves the tables' fields, and the parity run compares with the verbs.
+  - **The property map, the background colour, the wire cube, clipping to the volume's box, and
+    About's version line.** `data-save` writes a program's own text, so the map is the app's.
+  - **Found by the parity run:** the super-secondary window ended an ImGui host's process (a
+    slider to 1e150, which ImGui asserts on). The panel generator takes such a bound for none, and
+    the backend bounds every slider's ends. A Reconstruct `.ser` opened without its section files
+    read as an empty stack; it is an error now, and arirov opens a `.zip` of the series.
+- **AR2 arirov v2 (rolling):** each V port adds its window when it lands; V2's and V3's are in. The
+  parity table above is a test, in volrover's `tests/arirov`: a scripted run (`arigl test`, which
+  #1801 added) opens each tool on a fixture, runs it as its window does, and compares the dataset
+  it leaves, byte for byte, with what the core makes of the same input, beside a fact the core's
+  own test holds it to.
 - **AR3 arirov in the shell, and the retirement (M):**
   - arirov in the shell's catalog, mounted, with its scene in the main view (SH3, SH6), its keys and
     pointer granted (SH7), and its icon (SH10);
