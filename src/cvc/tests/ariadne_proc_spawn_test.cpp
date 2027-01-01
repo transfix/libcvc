@@ -85,6 +85,8 @@ std::string prelude() {
          "\"\n"
          "                (if (get-attr x \"stopped\") \"stopped\" \"ended\"))))\n"
          "(defun stat (ch name) (get-attr (msg-stats ch) name))\n"
+         // Why a msg-send was refused, or "sent".
+         "(defun sent (r) (try (get-attr r \"reason\") (catch (KeyError e) \"sent\")))\n"
          // What THUNK raises, as "<class>: <message>".
          "(defun raised (thunk)\n"
          "  (try (begin (thunk) \"no error\")\n"
@@ -121,6 +123,9 @@ struct Doc {
     log.reset();
   }
   void open() {
+    // Some read a great deal in one action, past the caps an action has by default.
+    cvc::state::instance(app)("ariadne.limits.action_max_steps").value(std::string("0"));
+    cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string("0"));
     art = std::make_unique<ari::AppRuntime>(app, "ui.s");
     art->set_backend(backend);
   }
@@ -220,7 +225,7 @@ TEST(ProcSpawn, GivesAHandleAndItsChannels) {
 TEST(ProcSpawn, LinesGoRoundWhileItRuns) {
   Doc d;
   EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"lines\"))) (got \"\"))"
-                  " (for (i (list \"a\" \"b\" \"c\"))"
+                  " (for i (list \"a\" \"b\" \"c\")"
                   "  (begin (msg-send (get-attr p \"stdin\") (str-concat i \"\\n\"))"
                   "   (set got (str-concat got (get-attr (msg-recv (get-attr p \"stdout\")) "
                   "\"payload\")))))"
@@ -257,7 +262,7 @@ TEST(ProcSpawn, TheExitComesAfterEveryByteAndLateReadersSeeTheEnd) {
       d.run("(str-concat (str (msg-recv \"proc.1.stdout\")) (str (msg-recv \"proc.1.stderr\"))"
             " (str (msg-recv \"proc.1.exit\")))"),
       "nilnilnil");
-  EXPECT_EQ(d.run("(get-attr (msg-send \"proc.1.stdin\" \"x\") \"status\")"), "closed");
+  EXPECT_EQ(d.run("(sent (msg-send \"proc.1.stdin\" \"x\"))"), "closed");
 }
 
 // ── every queue is bounded ────────────────────────────────────────────────────────────────────
@@ -295,8 +300,8 @@ TEST(ProcSpawn, AProgramThatReadsNothingParksTheSender) {
   const std::string sender =
       d.start("(let ((text \"" + std::string(4096, 'x') +
               "\") (last \"\"))"
-              " (for (i (range 200)) (if (= last \"closed\") nil"
-              "  (set last (get-attr (msg-send \"proc.1.stdin\" text) \"status\")))) last)");
+              " (for i (range 200) (if (= last \"closed\") nil"
+              "  (set last (sent (msg-send \"proc.1.stdin\" text))))) last)");
   ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdin\" \"senders\"))", "1"), "1");
   EXPECT_LE(std::stoll(d.run("(str (stat \"proc.1.stdin\" \"bytes\"))")), 8192);
   EXPECT_TRUE(has(d.run("(json-encode (ps))"), "send ui.s.channels.proc.1.stdin"));
@@ -325,10 +330,10 @@ TEST(ProcSpawn, TheCountOfAnUnreadStderrsDropsIsExact) {
   c.limits.channel_capacity = 1024; // two lines fit
   Doc d(c);
   ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"lines-err\")) \"handle\")"), "proc:1");
-  const std::string send = "(get-attr (msg-send \"proc.1.stdin\" (str-concat \"" +
-                           std::string(499, 'x') + "\" \"\\n\")) \"status\")";
+  const std::string send =
+      "(sent (msg-send \"proc.1.stdin\" (str-concat \"" + std::string(499, 'x') + "\" \"\\n\")))";
   for (int i = 1; i <= 20; ++i) {
-    ASSERT_EQ(d.run(send), "delivered");
+    ASSERT_EQ(d.run(send), "sent");
     const std::string n = std::to_string(i);
     ASSERT_EQ(d.wait_for("(str (+ (stat \"proc.1.stderr\" \"sent\") (stat \"proc.1.stderr\" "
                          "\"dropped\")))",
@@ -391,10 +396,11 @@ TEST(ProcSpawn, InheritIsTheCallersOwnStream) {
   Doc d;
   EXPECT_EQ(
       d.run(
-          "(spawn-opts \"(begin (print 1) (msg-recv (get-attr (proc-spawn \\\"" + echo() +
+          "(spawn-opts (dict \"stdio\" (dict \"stdout\" \"out\" \"stdin\" \"null\")) \"(begin "
+          "(print 1) (msg-recv (get-attr (proc-spawn \\\"" +
+          echo() +
           "\\\" (list \\\"print\\\" \\\"two\\\") (dict \\\"stdio\\\" (dict \\\"stdout\\\" "
-          "\\\"inherit\\\" \\\"stdin\\\" \\\"inherit\\\"))) \\\"exit\\\")) (print 3))\""
-          " (dict \"stdio\" (dict \"stdout\" \"out\" \"stdin\" \"null\")))"
+          "\\\"inherit\\\" \\\"stdin\\\" \\\"inherit\\\"))) \\\"exit\\\")) (print 3))\")"
           " (str-concat (get-attr (msg-recv \"out\") \"payload\")"
           " (get-attr (msg-recv \"out\") \"payload\") (get-attr (msg-recv \"out\") \"payload\"))"),
       "1\ntwo\n3\n");
@@ -468,6 +474,7 @@ TEST(ProcSpawn, ProcKillStopsIt) {
   ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"print\" \"up\" \"sleep\" \"60000\")) "
                   "\"handle\")"),
             "proc:1");
+  ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdout\" \"sent\"))", "1"), "1");
   const auto t0 = steady::now();
   EXPECT_EQ(d.run("(proc-kill \"proc:1\")"), "#t");
   EXPECT_TRUE(has(d.run("(exit-of (dict \"exit\" \"proc.1.exit\"))"), " stopped"));
@@ -579,6 +586,7 @@ TEST(ProcSpawn, QuittingAnApplicationStopsItsPrograms) {
   c.allow = {line, echo() + " count"};
   Doc d(c);
   write_doc("quit_sub.ari", "meta: {min_libcvc: 3.4.0}\n"
+                            "menubar:\n  - menu: Sub\n    items:\n      - menu_item: Hi\n"
                             "requires:\n  - {name: proc.run, programs: [\"" +
                                 line +
                                 "\"]}\n"
@@ -614,7 +622,11 @@ TEST(ProcSpawn, QuittingAnApplicationStopsItsPrograms) {
   EXPECT_EQ(ari::scope_programs(&d.art->runtime().document_scope(), "").size(), 2u);
 
   ASSERT_TRUE(d.art->runtime().quit_mounted(sub));
-  ASSERT_TRUE(d.until([&] { return d.logged_line("proc:1 exit "); }));
+  ASSERT_TRUE(d.until([&] {
+    d.art->runtime().render();
+    return d.logged_line("proc:1 exit ");
+  }));
+  EXPECT_EQ(tree("ui.s.ariadne.apps.sub.running").value(), "0");
   ASSERT_TRUE(d.until(
       [&] { return ari::scope_programs(&d.art->runtime().document_scope(), sub).empty(); }));
   EXPECT_FALSE(d.logged_line("proc:2 exit "));
@@ -700,16 +712,35 @@ TEST(ProcSpawn, ItOutlivesTheActionThatStartedIt) {
             "still here\n");
 }
 
-// A spawn-isolated child runs on another scheduler, with no document: it is told so.
+// A program's channels live in its document's own group. A spawn-isolated child in a group of the
+// spawn set has no document to own it, and an action in an action group is outside its home.
 TEST(ProcSpawn, OutsideTheDocumentsOwnGroupItIsRefused) {
-  Doc d;
-  EXPECT_TRUE(has(d.run("(begin (spawn-isolated \"(msg-send \\\"why\\\" (try (begin (proc-spawn "
-                        "\\\"" +
-                        echo() +
-                        "\\\" (list \\\"print\\\" \\\"x\\\")) \\\"ran\\\") (catch (RuntimeError e) "
-                        "(get-attr e \\\"message\\\")) (catch (Exception e) \\\"other\\\")))\")"
-                        " (get-attr (msg-recv \"why\") \"payload\"))"),
-                  "proc-spawn: no document here"));
+  for (const char *const where : {"spawn_groups", "parallel_actions"}) {
+    SCOPED_TRACE(where);
+    Doc d;
+    cvc::state &root = cvc::state::instance(d.app);
+    root("ariadne.exec.isolate_documents").value(std::string("true"));
+    root(std::string("ariadne.exec.") + where).value(std::string("1"));
+    d.art.reset();
+    d.open();
+    if (std::string(where) == "spawn_groups") {
+      const std::string said = d.run(
+          "(begin (spawn-isolated \"(msg-send \\\"why\\\" (try (begin (proc-spawn \\\"" + echo() +
+          "\\\" (list \\\"print\\\" \\\"x\\\")) \\\"ran\\\") (catch (RuntimeError e) (get-attr e "
+          "\\\"message\\\")) (catch (Exception e) \\\"other\\\")))\")"
+          " (get-attr (msg-recv \"why\") \"payload\"))");
+      EXPECT_TRUE(has(said, "proc-spawn: no document here")) << said;
+    } else {
+      const std::string said =
+          d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"x\"))))");
+      EXPECT_TRUE(has(said,
+                      "RuntimeError: proc-spawn: this process runs outside its document's own "
+                      "group"))
+          << said;
+    }
+    ASSERT_NE(d.art->runtime().isolated_group(), nullptr) << d.art->runtime().isolation_reason();
+    EXPECT_TRUE(ari::scope_programs(&d.art->runtime().document_scope(), "").empty());
+  }
 }
 
 // A live program keeps the document where it is: its pipes end in that scheduler's channels.
