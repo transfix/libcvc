@@ -27,9 +27,16 @@
 # total budget and a step time cap (docs/ARIADNE.md §2.3), where the Run action's would kill it at
 # its 5000th step. Without on_tick calling (exec-console-step), an entry stays queued. Its value,
 # printed, comes back as "[N] = value", an exception as "[N] ! Class: message", and a process
-# killed or stopped at a limit as "[N] killed". A long entry runs beside the frame, as every
-# process does, and shows in the table, where Pause, Resume and Kill act on the selected process
-# (a right-click on a row too). The scrollback keeps the last ID.max_lines lines (500).
+# killed or stopped at a limit as "[N] killed". What it prints comes before that as it prints it,
+# "[N] | line": its stdout and its stderr (print, eprint, msg-send "stdout") are the channel
+# ID.out.N of the document's, which (exec-console-step) reads. Between two steps the channel holds
+# 1024 messages: of an entry that prints more than that the rest is dropped, and the scrollback
+# says so. What a program the entry started prints once the entry has ended isn't shown. A document
+# whose channels: are strict (its lint.channels) uses none it doesn't declare, so there an entry
+# prints where the document does, and the scrollback says that once. A long entry runs beside the
+# frame, as every process does, and shows in the table, where Pause, Resume and Kill act on the
+# selected process (a right-click on a row too). The scrollback keeps the last ID.max_lines lines
+# (500).
 #
 # The table is processes.ari's: (processes-step ROWS) writes its rows, here under ID.procs, and
 # names each process's application. Since SDK-9 every process of a document has a name: "action"
@@ -56,7 +63,8 @@
 #   C.log           the scrollback; C.draft the entry being written (the input's bind)
 #   C.dialect       how entries are read: "clew", or "sexp" (the default, and for any other text)
 #   C.n             the last entry's number; C.runs.<n>.{source, dialect, pid, status, value,
-#                   error} (status: queued, running, done, error or killed); C.started the last
+#                   error, out, part} (status: queued, running, done, error or killed; out: the
+#                   channel it prints to, part: its line not ended yet); C.started the last
 #                   entry exec-console-step has looked at; C.pending the entries still running
 #   C.procs.*       the process table's rows (processes.ari: count, <i>.{pid, app, name, status,
 #                   cpu, steps, waits, memory}, total, more, every, max, sort)
@@ -135,6 +143,59 @@ functions: |
               #f)))
         (state-set (str-concat c ".n") (str n))
         (if ok n #f))))
+  ; Start entry N of console C (its state key RUN) as the process "console N", which prints to the
+  ; channel C.out.N: its pid. Where the document may use only the channels it declares, it prints
+  ; where the document does.
+  (defun exec-console-spawn (c n run)
+    (set program (exec-console-program run))
+    (set name (str-concat "console " n))
+    (set out (str-concat c ".out." n))
+    (try
+      (begin
+        (set pid (spawn-opts (dict "name" name "stdio" (dict "stdout" out "stderr" out)) program))
+        (state-set (str-concat run ".out") out)
+        pid)
+      (catch (e)
+        ; Spawned without it first: what else may refuse one (too many processes) raises again here.
+        (set pid (spawn program name))
+        (if (= (exec-console-text (str-concat c ".uncaptured")) "1")
+          nil
+          (begin
+            (state-set (str-concat c ".uncaptured") "1")
+            (exec-console-say c (str-concat "(what an entry prints goes where the document's own "
+                                            "prints do: " (get-attr e "message") ")"))))
+        pid)))
+  ; Show what entry N of console C has printed since the last call, a line at a time; the last one,
+  ; not ended yet, once it is or, when ENDED, now.
+  (defun exec-console-take (c n ended)
+    (set run (str-concat c ".runs." n))
+    (set out (exec-console-text (str-concat run ".out")))
+    (if (= out "")
+      nil
+      (begin
+        (set waits (msg-pending out))
+        (set part (exec-console-text (str-concat run ".part")))
+        (if (or (> waits 0) (and ended (not (= part ""))))
+          (begin
+            (set parts (list part))
+            (for i (range waits)
+              (begin
+                (set p (get-attr (msg-recv out) "payload"))
+                (set parts (append parts (if (is-string p) p (str-concat (str p) "\n"))))))
+            (set lines (string.split (string.join parts "") "\n"))
+            (set last (- (length lines) 1))
+            (set rest (string.join (slice lines last) ""))
+            (set whole (if (and ended (not (= rest ""))) lines (slice lines 0 last)))
+            (if (> (length whole) 0)
+              (exec-console-say c (str-concat "[" n "] | "
+                                              (string.join whole (str-concat "\n[" n "] | "))))
+              nil)
+            (if (>= waits 1024)
+              (exec-console-say c (str-concat "[" n "] (it prints faster than it is read: some of "
+                                              "it was dropped)"))
+              nil)
+            (state-set (str-concat run ".part") (if ended "" rest)))
+          nil))))
   ; Spawn console C's entries queued since the last call, each a process named "console N". The
   ; program that calls this spawns them, so they have its caps: from on_tick, a resident's (no
   ; total budget, its step time cap), where an action's would end them at its 5000th step.
@@ -150,9 +211,10 @@ functions: |
             (if (= (exec-console-text (str-concat run ".status")) "queued")
               (try
                 (begin
-                  (set pid (spawn (exec-console-program run) (str-concat "console " n)))
-                  (state-set (str-concat run ".pid") (str pid))
+                  ; Before it starts: it may end, and say so, before this goes on.
                   (state-set (str-concat run ".status") "running")
+                  (set pid (exec-console-spawn c n run))
+                  (state-set (str-concat run ".pid") (str pid))
                   (set pending (exec-console-text (str-concat c ".pending")))
                   (state-set (str-concat c ".pending")
                              (if (= pending "") n (str-concat pending " " n))))
@@ -164,7 +226,8 @@ functions: |
         (state-set (str-concat c ".started") (str last))
         (state-set (str-concat c ".procs.at") "0")) ; the table shows them at once
       nil))
-  ; Entry N of console C, if it ended: its line in the scrollback, and #t; #f while it runs.
+  ; What entry N of console C printed, and, if it ended, its line in the scrollback and #t; #f while
+  ; it runs.
   (defun exec-console-report (c n)
     (set run (str-concat c ".runs." n))
     (set status (exec-console-text (str-concat run ".status")))
@@ -183,6 +246,7 @@ functions: |
               nil))
           nil))
       nil)
+    (exec-console-take c n (not (= status "running"))) ; all it printed, when its status was read
     (if (= status "done")
       (exec-console-say c (str-concat "[" n "] = " (exec-console-text (str-concat run ".value"))))
       (if (= status "error")

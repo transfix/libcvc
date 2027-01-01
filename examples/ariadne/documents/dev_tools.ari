@@ -8,9 +8,10 @@
 # each back as its own type and refuses what is not one: try "abc" on volume.slices. Find lists
 # the nodes whose path holds a text.
 #
-# The Exec window runs each entry as a process of its own, named "console N", and prints its
-# value or its exception under it:
+# The Exec window runs each entry as a process of its own, named "console N", and shows what it
+# prints and its value or its exception under it:
 #     (+ 1 2)
+#     (begin (print "hello") (eprint "and a warning") 3)
 #     (state-info "volume.iso")
 #     (state-child-names "volume")
 #     (begin (sleep 30) "slept")        ; shows in the table as it sleeps: select it, then Kill
