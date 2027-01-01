@@ -1285,9 +1285,12 @@ a `room-call`'s arguments. So under arisrv:
 - **Group moves** (`move_refusal`).
   - IO-9a needs nothing new: a running `proc-run` is an async call in flight, which is already
     refused.
-  - IO-9b adds a refusal: a family that started a `proc:N` that is still live.
-- **Snapshots** (`family_check`): the same refusal. A handle whose program has exited, and whose
-  channels are closed and drained, no longer counts.
+  - IO-9b adds a refusal, `os_process`: a process that started a `proc:N` that is still live.
+- **Snapshots** (`family_check`): the same refusal, and one more, by the program's channels: a
+  family is refused while a live program's channel lies under what it would take, whoever started
+  the program. An action often starts one and ends, and it is the channels a snapshot would leave
+  behind. A program that has exited no longer counts; what is left in its channels does, as any
+  channel's messages do.
 - **SH17f** (moving an application into its own process): refused while the application has a live
   program. It already refuses a call in flight.
 - **Not proposed:** leaving the program with the host and forwarding its channels to the moved
