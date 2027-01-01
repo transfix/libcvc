@@ -274,7 +274,6 @@ TEST(DocumentStdio, AMountsPrintNeverParksForGood) {
   EXPECT_EQ(ears.text(), "") << "a mount's output came as the document's own";
 }
 
-// A mount reads no stdin: it is the document's, and a mount's is at its end.
 // A program still moves its child with the snapshot verb once a host gave the document stdio: the
 // restored child has its restorer's ends again, and each line comes out once. In a mounted module
 // too, whose stdin its host left at its end.
@@ -322,6 +321,7 @@ TEST(DocumentStdio, AHostThatPumpsTheAppItselfHearsEveryLine) {
   EXPECT_EQ(ears.text(), rows(0, 2000));
 }
 
+// A mount reads no stdin: it is the document's, and a mount's is at its end.
 TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
   REQUIRE_HOST();
   os_pipe in, out, err;
@@ -386,6 +386,95 @@ TEST(DocumentStdio, AReloadKeepsTheEnds) {
   ASSERT_TRUE(d.until([&] { return d.val("redone") == "1"; })) << d.warnings();
   d.frame();
   EXPECT_EQ(ears.text(), "\"old\"\n\"new init\"\n\"new\"\n");
+}
+
+// A module or an application that a reload leaves running goes on being heard: its on_tick: is the
+// one that was there, and no new program starts beside it. In the app's group, and in the
+// document's own.
+TEST(DocumentStdio, WhatAReloadLeavesRunningIsStillHeard) {
+  REQUIRE_HOST();
+  for (const int i : {0, 1, 2, 3}) {
+    const bool mounted = (i & 1) != 0; // an application a mounts: opened, or a load:
+    const bool isolated = (i & 2) != 0;
+    SCOPED_TRACE(std::string(mounted ? "mounts:" : "load:") + (isolated ? ", isolated" : ""));
+    Doc d("reload_kept");
+    if (isolated) {
+      cvc::state::instance(d.app)("state_exec.locks.threading").value(std::string("shared"));
+      cvc::pool_options o;
+      o.threads = 2;
+      d.app.exec_pool(o);
+      cvc::state::instance(d.app)("ariadne.exec.isolate_documents").value(std::string("true"));
+    }
+    Ears ears;
+    d.art.set_stdio(ears.stdio());
+    d.write("kid.ari", "on_tick: (begin (state-set \"n\" (+ 1 (int (state-get \"n\")))) (print "
+                       "(int (state-get \"n\"))))\nstate: {n: 0}\n" +
+                           std::string(kRoot));
+    const std::string doc =
+        mounted ? "root:\n  - mounts: apps\n" : "root:\n  - load: kid.ari\n    as: kid\n";
+    d.load(doc);
+    if (mounted)
+      cvc::state::instance(d.app)("ui.docs.io.apps.kid.uri")
+          .value((d.dir / "kid.ari").generic_string());
+    const auto heard = [&] { return ears.text(se::stdio_name::out, "includes.kid"); };
+    ASSERT_TRUE(d.until([&] { return heard().find("3\n") != std::string::npos; }))
+        << heard() << d.warnings();
+    for (const char *const reload : {"first", "second"}) {
+      d.load(doc);
+      const std::size_t before = heard().size();
+      EXPECT_TRUE(eventually(
+          [&] {
+            d.frame();
+            return heard().size() > before + 8;
+          },
+          10s))
+          << "after the " << reload << " reload: n is " << d.val("includes.kid.n") << "; "
+          << d.warnings();
+    }
+  }
+}
+
+// A program of the document's own, in flight over a reload, is heard too, and still reads.
+TEST(DocumentStdio, AProgramInFlightOverAReloadKeepsItsEnds) {
+  REQUIRE_HOST();
+  os_pipe in, out, err;
+  se::stdio_edge edge(pipes(in.r, out.w, err.w));
+  Doc d("reload_flight");
+  d.art.set_stdio(edge_stdio(edge));
+  d.load(kRoot);
+  d.art.run_program("(begin (state-set \"up\" 1) (state-set \"got\" (read-line)) (print 1))");
+  ASSERT_TRUE(d.until([&] { return d.val("up") == "1"; })) << d.warnings();
+  d.frame();
+  d.load(kRoot);
+  put(in.w, "late\n");
+  EXPECT_TRUE(eventually(
+      [&] {
+        d.frame();
+        return d.val("got") == "late\n";
+      },
+      10s))
+      << "'" << d.val("got") << "' " << d.warnings();
+  in.close_w();
+  d.art.clear_stdio();
+}
+
+// A module that the new document no longer has isn't kept for: its stdout is a name again that
+// nothing reads.
+TEST(DocumentStdio, AModuleTheReloadDropsLeavesNoEnds) {
+  REQUIRE_HOST();
+  Doc d("reload_dropped");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("kid.ari", "on_tick: (print 1)\n" + std::string(kRoot));
+  d.load("root:\n  - load: kid.ari\n    as: kid\n");
+  const auto heard = [&] { return ears.text(se::stdio_name::out, "includes.kid"); };
+  ASSERT_TRUE(d.until([&] { return !heard().empty(); })) << d.warnings();
+  const std::string key = se::resolve_channel_key("ui.docs.io.includes.kid", "stdout");
+  ASSERT_TRUE(d.app.exec_scheduler().channel_declared(key)) << key;
+  d.load(kRoot);
+  d.frame();
+  d.frame();
+  EXPECT_FALSE(d.app.exec_scheduler().channel_declared(key)) << key;
 }
 
 // Lines read ahead of a reload are the next document's, whichever program starts first there: a
