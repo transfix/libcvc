@@ -3808,14 +3808,17 @@ struct Runtime::Impl {
     // The menubar already has a menu of this title (fem_gallery.ari's own "Windows"): the items go
     // at the end of that one, after a separator, rather than in a second menu of the same name.
     bool merged = false;
-    // The windows no menu item of the document already toggles: title, resolved open-state and
-    // raise paths.
+    // The windows no menu item of the document already toggles: title (its label), resolved
+    // open-state and raise paths.
     struct Item {
       std::string title, open_path, raise_path;
       // Listed only while this key is "1": a mount's scene window (ARIADNE_SHELL.md 4.3), at
       // <sub>.ariadne.scene, which only a host that drew its scene sets. Elsewhere (ari's
       // terminals, a scene adapter that draws no mounted scene) the window never shows.
       std::string when_path;
+      // Its bind:, which titles it in place of its label (window_title), and the scope that
+      // resolves in.
+      std::string bind, scope;
     };
     std::vector<Item> items;
     // The windows a `repeat:` makes (conference_roster's per-peer cameras): their template in
@@ -4857,8 +4860,13 @@ struct Runtime::Impl {
     std::string id, title, open_path, raise_path;
     std::string own_title; // without its application's name before it, for its group (SH19)
   };
-  std::vector<RepeatedWindow> repeated_windows(); // this frame's instances
-  bool windows_menu_has_items();                  // anything to list this frame
+  // This frame's instances; without `titled`, only how many (their titles left empty).
+  std::vector<RepeatedWindow> repeated_windows(bool titled = true);
+  bool windows_menu_has_items(); // anything to list this frame
+  // §5.9 a window's title as its title bar shows it (emit_node's Kind::Window): what its bind:
+  // gives, a state path or a read-lane expression, in `scope`; else `label`.
+  std::string window_title(const std::string &label, const std::string &bind,
+                           const std::string &scope);
   bool windows_menu_listed(const WindowsMenuPlan::Item &it); // its when_path, if any, is "1"
   void emit_windows_menu(const std::string &title);
   void emit_windows_menu_items();
@@ -9182,6 +9190,8 @@ void Runtime::Impl::plan_windows_menu() {
                            resolve_bind(scope, "tree." + id + ".raise")});
         if (mount && id == kSceneWindowId) // the loader's scene window, shown as its scene is
           windows.back().when_path = resolve_bind(scope, "ariadne.scene");
+        windows.back().bind = w.bind; // titled as its title bar is, as the menu is drawn
+        windows.back().scope = scope;
         p.any_closable = p.any_closable || w.closable;
         in_menubar = false;
         break;
@@ -9267,7 +9277,21 @@ void Runtime::Impl::plan_windows_menu() {
   scene_plan_ = std::move(scene_plan);
 }
 
-std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
+std::string Runtime::Impl::window_title(const std::string &label, const std::string &bind,
+                                        const std::string &scope) {
+  if (bind.empty())
+    return label;
+  std::string t;
+  if (is_expr(bind)) {
+    const ScopedTo in(*this, scope, nullptr); // the read lane reads state, in the window's scope
+    t = eval_text(bind);
+  } else {
+    t = read_string(app, resolve_at(scope, bind));
+  }
+  return t.empty() ? label : t;
+}
+
+std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows(bool titled) {
   std::vector<RepeatedWindow> out;
   for (const auto &[tmpl, scope] : windows_menu.repeated) {
     // The instances its windows are drawn with this frame.
@@ -9286,14 +9310,8 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       if (windows_menu.toggled.count(r.open_path))
         continue;
       // Its title as the window shows it: the bound one (a peer's name), else its label.
-      r.title = fill(tmpl->label);
-      if (!tmpl->bind.empty()) {
-        const std::string bind = fill(tmpl->bind);
-        const std::string t =
-            is_expr(bind) ? eval_text(bind) : read_string(app, resolve_at(scope, bind));
-        if (!t.empty())
-          r.title = t;
-      }
+      if (titled)
+        r.title = window_title(fill(tmpl->label), fill(tmpl->bind), scope);
       out.push_back(std::move(r));
     }
   }
@@ -9328,7 +9346,10 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
         r.raise_path = resolve_bind(scope, "tree." + id + ".raise");
         if (windows_menu.toggled.count(r.open_path))
           continue;
-        r.title = fill(w->label.empty() ? id : w->label);
+        // As its title bar has it: nicotina's sign-in window reads "Sign in to NAME (HOST)", by
+        // the site it is for, where its label names no site.
+        if (titled)
+          r.title = window_title(fill(w->label.empty() ? id : w->label), fill(w->bind), scope);
         r.own_title = r.title;
         if (!app_name.empty())
           r.title = app_name + ": " + r.title;
@@ -9348,7 +9369,7 @@ bool Runtime::Impl::windows_menu_has_items() {
                      [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
          !frame_apps.empty() ||
          ((!windows_menu.repeated.empty() || !windows_menu.repeated_mounts.empty()) &&
-          !repeated_windows().empty());
+          !repeated_windows(/*titled=*/false).empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -9406,8 +9427,8 @@ void Runtime::Impl::emit_windows_menu_items() {
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
     if ((quit_apps.empty() || app_running(it.open_path)) && // §5.25 a quit application's come
         windows_menu_listed(it))                            // back with it
-      entries.push_back(
-          {std::string(), it.title, it.open_path, it.raise_path, innermost_app(it.open_path)});
+      entries.push_back({std::string(), window_title(it.title, it.bind, it.scope), it.open_path,
+                         it.raise_path, innermost_app(it.open_path)});
   for (RepeatedWindow &r : repeated_windows()) {
     const int k = innermost_app(r.open_path);
     entries.push_back({r.id, k >= 0 && !r.own_title.empty() ? r.own_title : r.title, r.open_path,
@@ -16237,7 +16258,7 @@ int Runtime::Impl::bring_to_front(const std::string &scope, bool behind, std::st
       ++raised;
     }
   }
-  for (const RepeatedWindow &r : repeated_windows())
+  for (const RepeatedWindow &r : repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
       raise(r.raise_path, false);
       ++raised;
@@ -16391,7 +16412,7 @@ bool Runtime::Impl::app_has_window(const std::string &sub) const {
         (drawn_last(it.raise_path) ||
          (!it.when_path.empty() && front != sub && read_string(app, it.when_path) == "main")))
       return true;
-  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows())
+  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, sub) && read_bool_or(app, r.open_path, 1) != 0 &&
         drawn_last(r.raise_path))
       return true;
