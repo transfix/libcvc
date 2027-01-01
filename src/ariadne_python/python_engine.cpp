@@ -382,6 +382,7 @@ PyObject *arihost_add_frame_hook(PyObject *self, PyObject *fn) {
     Py_DECREF(p);
   });
   AppRuntime *rt = state_of(self).lent.handles.runtime;
+  rt->expect_messages(); // the program's threads may send to the document's
   rt->add_frame_hook([held, rt] {
     Gil gil;
     PyObject *r = PyObject_CallObject(held.get(), nullptr);
@@ -396,6 +397,19 @@ PyObject *arihost_add_frame_hook(PyObject *self, PyObject *fn) {
     PyErr_Print();
     rt->request_close(1);
   });
+  Py_RETURN_NONE;
+}
+
+// keep_running(on): whether the program has work each frame (its on_frame hooks, its watches), so
+// that a run which ends when nothing is left to do goes on (AppRuntime::keep_running).
+PyObject *arihost_keep_running(PyObject *self, PyObject *on) {
+  if (!state_of(self).lent.attached)
+    return not_attached();
+  const int keep = PyObject_IsTrue(on);
+  if (keep < 0)
+    return nullptr;
+  if (AppRuntime *rt = state_of(self).lent.handles.runtime)
+    rt->keep_running(keep != 0);
   Py_RETURN_NONE;
 }
 
@@ -1149,6 +1163,8 @@ const PyMethodDef kArihostMethods[] = {
      "Whether the document's host takes sys.stdout and sys.stderr now."},
     {"add_frame_hook", arihost_add_frame_hook, METH_O,
      "Call fn() at the end of every frame of the document's runtime."},
+    {"keep_running", arihost_keep_running, METH_O,
+     "keep_running(on): whether the program has work each frame, which keeps the run going."},
 #ifdef CVC_ARIADNE_PYTHON_SERVER
     {"queue_set", arihost_queue_set, METH_VARARGS,
      "queue_set(path, text): the relay writes it on its next room step."},
@@ -1924,6 +1940,18 @@ int Engine::run_loop(const std::function<int()> &loop) {
     }
   } running{a};
   return loop();
+}
+
+void Engine::flush_stdio() {
+  if (!ok_)
+    return;
+  Gil gil;
+  if (!state_->lent.stdio)
+    return;
+  PyObject *r = PyObject_CallMethod(state_->helper, "flush_host_streams", nullptr);
+  if (!r)
+    std::fprintf(stderr, "%s: %s\n", config_.host.c_str(), take_error(state_->helper).c_str());
+  Py_XDECREF(r);
 }
 
 int Engine::serve(const std::string &path, const std::vector<std::string> &args,

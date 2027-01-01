@@ -444,7 +444,7 @@ are arigl's own, as under `ari run --headless` (§9.9): bytes to a pipe or a fil
 terminal, a mounted module's lines labelled. The rest differs in three ways: its `stdin` is at its
 end when arigl's is a terminal, whose keys are the shell's; there is no `--stdio-raw`; and when
 `stdout`'s reader leaves the window stays open, and what the document writes from then on is
-dropped. `arigl snapshot` prints as `ari snapshot` does.
+dropped, with no error in the program that wrote it. `arigl snapshot` prints as `ari snapshot` does.
 
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
@@ -10758,7 +10758,9 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   go where a mounted module's lines go (§9.9), under the name `python`, so they never land on a
   drawn screen or in the middle of the document's own bytes: `[python] line`, or
   `ari: print [python]: line` in the log. The interpreter is one per process, so its lines name no
-  document.
+  document. That holds for a Python program from its first line, before its `host.run()` or without
+  one, and for the traceback of one that raises. A line with no newline waits for the rest of it,
+  until the run ends.
   - Any thread may print. Past 1 MiB that the host hasn't taken yet, `sys.stdout` waits for it (at
     most 2 s on a thread that isn't the host's) and `sys.stderr` drops what doesn't fit; a warning
     says what was dropped.
@@ -10835,6 +10837,9 @@ host.run()  # the host's own loop: run's window, snapshot's frames
   `--offscreen` or `--headless` it says `"embedded"` inside a scripting host, so `Host(mode=...)`
   adopts it as `Host()` would, and `"window"` under plain `python`.
 - In `arix` the Host has no GL (its mode is `"headless"`).
+- Under `arix run --headless` a run ends when nothing is left that could run (§9.9). An `on_frame`
+  hook or a `watch` is work of each frame, so a program with one runs until it, or its document,
+  closes the run (`host.request_close()`). A thread of the program's own doesn't hold it.
 
 **`<host> python`.** The embedded interpreter as `python3`, with the host's packages:
 `ariglx python -m pytest`, or `ariglx python -m grl_snam.ariadne live austin-freedrive`. That
@@ -12160,26 +12165,34 @@ caps (`ariadne.limits.action_max_time`, 0.1 s by default, covers its wait for ro
 `action_max_steps`), and so do the programs it spawns. An `on_tick:` program and what it spawns have
 no such limit, so write a filter there.
 
-**The end.** The run ends, and gives what is left of its output 2 seconds to go out, when:
+**The end.** The run ends when:
 
 | What happened | Exit status |
 |---|---|
 | the document called `(quit [code])` | the code, 0 without one |
 | a signal came that no `on_signal:` program takes (Ctrl-C, SIGTERM) | 128 + its number: 130, 143 |
-| `stdout`'s reader left, as `head` does | 141 (128 + SIGPIPE's 13, on Windows too) |
+| `stdout`'s reader left, as `head` does, or a write to it failed | 141 (128 + SIGPIPE's 13, on Windows too) |
 | nothing is left that could run | 0, or 1 when `init:` failed |
 
 - A document with an `on_signal:` gets the signal and decides for itself: `SIGPIPE` says that
   `stdout`'s reader left. On Windows Ctrl-C and Ctrl-Break are `SIGINT`, and closing the console,
-  logging off or shutting down are `SIGTERM`.
+  logging off or shutting down are `SIGTERM`. A signal nothing takes ends `on_tick:` with the run.
+- What is left of the output has 2 seconds to go out. A reader that stopped reading, without
+  leaving, holds the exit up for that long and no longer, `stderr`'s too: the rest is lost, and ari
+  says how many bytes. After a signal, the applications in processes of their own have as long for
+  their handlers first.
+- When only that last write finds that the reader left, or that the disk is full, the status is 141
+  in place of a 0; a code the document gave stays. Why a write failed goes to `stderr`, unless it
+  is that the reader left.
 - "Nothing is left" means no program that can go on: one that waits for a key, a pointer or a
-  signal doesn't count. Neither does one that waits, with no time limit, for a message or for room
-  in a channel, when every other program does too: a worker whose jobs are done doesn't hold the
-  run. Waiting for `stdin`, for room in `stdout` or `stderr`, or for a reply of the host's, does
-  count. An `on_tick:` always counts, and so does a call in flight, a relay the document joined, a
-  scene with a world in it and an application in a process of its own. With a `python:` block every
-  program that hasn't ended counts, as a thread of the block may send to it. A filter that reads
-  its input in a spawned program ends when that program does.
+  signal doesn't count. Neither does one that waits, with no time limit, for a message, for room
+  in a channel or for a lock, when every other program does too: a worker whose jobs are done
+  doesn't hold the run. Waiting for `stdin`, for room in `stdout` or `stderr`, or for a reply of the
+  host's, does count. An `on_tick:` always counts, and so does a call in flight, a relay the document
+  joined, a scene with a world in it and an application in a process of its own. With a `python:`
+  block, or a Python program in place of the document (§9.6), every program that hasn't ended
+  counts, as a thread of the Python may send to it. A filter that reads its input in a spawned
+  program ends when that program does.
 - A warning, a program's failure included, doesn't change the status. `init:`'s does, as nothing
   else may ever run.
 
@@ -12192,7 +12205,13 @@ document its stdio, `edge_stdio(edge)` over the process's descriptors, `line_std
 lines for a host's log, or a sink of the host's own; `run_headless` is the loop. `StdioLog` is
 `line_stdio` with a cap on each step, for a server's log. `Runtime::stdio_writer(label)` lets the
 host's other writers, an embedded interpreter's streams for one, print beside the document from any
-thread. Each scope's keys are its `channels.stdin`, `channels.stdout` and `channels.stderr`.
+thread; on the host's own, what it writes goes out at once while the sink has room. A host that goes
+on once its reader has left passes `edge_stdio` `drop_when_gone`. One whose descriptors are the
+process's own calls the edge's `drop_stuck()` after `finish`, so nothing written later waits for a
+reader that stopped reading. A host extension that works each frame says so with
+`AppRuntime::keep_running`, and one whose threads send to the document's programs with
+`expect_messages`. Each scope's keys are its `channels.stdin`, `channels.stdout` and
+`channels.stderr`.
 
 ---
 

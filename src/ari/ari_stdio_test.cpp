@@ -237,23 +237,29 @@ namespace {
 // ari with pipes for its stdin and stdout, so a test can wait for its first line before it sends
 // a signal. On Windows it is in a process group of its own, of this process's console.
 struct Child {
+  // Its stderr: this process's, a pipe of its own that nobody reads, or its stdout's (2>&1).
+  enum class Stderr { ours, unread, stdouts };
 #if defined(_WIN32)
-  HANDLE process = nullptr, to = nullptr, from = nullptr;
+  HANDLE process = nullptr, to = nullptr, from = nullptr, err = nullptr;
   DWORD pid = 0;
 #else
   pid_t pid = -1;
-  int to = -1, from = -1;
+  int to = -1, from = -1, err = -1;
 #endif
   std::string got;
 
-  explicit Child(const std::vector<std::string> &args) {
+  explicit Child(const std::vector<std::string> &args, Stderr where = Stderr::ours) {
 #if defined(_WIN32)
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
-    HANDLE in_r = nullptr, out_w = nullptr;
+    HANDLE in_r = nullptr, out_w = nullptr, err_w = nullptr;
     CreatePipe(&in_r, &to, &inherit, 0);
     CreatePipe(&from, &out_w, &inherit, 0);
     SetHandleInformation(to, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(from, HANDLE_FLAG_INHERIT, 0);
+    if (where == Stderr::unread) {
+      CreatePipe(&err, &err_w, &inherit, 0);
+      SetHandleInformation(err, HANDLE_FLAG_INHERIT, 0);
+    }
     std::string line = "\"" + binary().string() + "\"";
     for (const std::string &a : args)
       line += " \"" + a + "\"";
@@ -264,7 +270,9 @@ struct Child {
     start.dwFlags = STARTF_USESTDHANDLES;
     start.hStdInput = in_r;
     start.hStdOutput = out_w;
-    start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    start.hStdError = where == Stderr::ours     ? GetStdHandle(STD_ERROR_HANDLE)
+                      : where == Stderr::unread ? err_w
+                                                : out_w;
     PROCESS_INFORMATION made{};
     if (CreateProcessA(nullptr, text.data(), nullptr, nullptr, TRUE, CREATE_NEW_PROCESS_GROUP,
                        nullptr, nullptr, &start, &made)) {
@@ -274,9 +282,11 @@ struct Child {
     }
     CloseHandle(in_r);
     CloseHandle(out_w);
+    if (err_w)
+      CloseHandle(err_w);
 #else
-    int in[2] = {-1, -1}, out[2] = {-1, -1};
-    if (::pipe(in) != 0 || ::pipe(out) != 0)
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, errs[2] = {-1, -1};
+    if (::pipe(in) != 0 || ::pipe(out) != 0 || (where == Stderr::unread && ::pipe(errs) != 0))
       return;
     const std::string bin = binary().string();
     std::vector<char *> argv{const_cast<char *>(bin.c_str())};
@@ -287,15 +297,21 @@ struct Child {
     if (pid == 0) {
       ::dup2(in[0], 0);
       ::dup2(out[1], 1);
-      for (const int fd : {in[0], in[1], out[0], out[1]})
-        ::close(fd);
+      if (where != Stderr::ours)
+        ::dup2(where == Stderr::unread ? errs[1] : out[1], 2);
+      for (const int fd : {in[0], in[1], out[0], out[1], errs[0], errs[1]})
+        if (fd > 2)
+          ::close(fd);
       ::execv(bin.c_str(), argv.data());
       ::_exit(127);
     }
     ::close(in[0]);
     ::close(out[1]);
+    if (errs[1] >= 0)
+      ::close(errs[1]);
     to = in[1];
     from = out[0];
+    err = errs[0];
 #endif
   }
   ~Child() {
@@ -306,6 +322,8 @@ struct Child {
     }
     CloseHandle(to);
     CloseHandle(from);
+    if (err)
+      CloseHandle(err);
 #else
     if (pid > 0) {
       ::kill(pid, SIGKILL);
@@ -313,6 +331,8 @@ struct Child {
     }
     ::close(to);
     ::close(from);
+    if (err >= 0)
+      ::close(err);
 #endif
   }
   Child(const Child &) = delete;
@@ -346,19 +366,26 @@ struct Child {
   }
   void read_all() { (void)until(std::string()); }
   // Its exit status: 128 + n when signal n ended it unhandled, as a shell gives it, less 1000 so
-  // that no test takes one for the other.
-  int wait() {
+  // that no test takes one for the other. 9001 when it hasn't ended in `seconds`.
+  int wait(int seconds = 120) {
 #if defined(_WIN32)
     DWORD code = 9001;
-    if (WaitForSingleObject(process, 120000) == WAIT_OBJECT_0)
+    if (WaitForSingleObject(process, static_cast<DWORD>(seconds) * 1000) == WAIT_OBJECT_0)
       GetExitCodeProcess(process, &code);
     return static_cast<int>(code);
 #else
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (;;) {
+      int status = 0;
+      const pid_t got = ::waitpid(pid, &status, WNOHANG);
+      if (got == pid) {
+        pid = -1;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status) - 1000;
+      }
+      if ((got < 0 && errno != EINTR) || std::chrono::steady_clock::now() >= until)
+        return 9001;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    pid = -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status) - 1000;
 #endif
   }
   // A Ctrl-C's: SIGINT; on Windows Ctrl-Break, the one a process group takes.
@@ -426,6 +453,49 @@ TEST(AriHeadless, UnhandledSigtermExits143) {
   EXPECT_EQ(c.wait(), 143) << "143 exited, not killed";
 }
 #endif
+
+// IO-Q5, whichever output it is and whoever says the last word there: a reader that stopped
+// reading, and didn't leave, holds the exit for the 2 s and no longer. Nothing ari itself says at
+// the end, how much was lost or which programs ran, waits for it either.
+TEST(AriHeadless, AStuckReaderDoesNotHoldTheExit) {
+  REQUIRE_ARI();
+  TempDir dir;
+  // A small line at a time first, each a write of its own, so that Windows' 4 KiB pipe is full to
+  // its last byte once the write that waits is cancelled; then a flood, for the others' larger one.
+  const auto floods = [&](const std::string &name, const std::string &to) {
+    const auto send = [&](std::size_t n) {
+      return "(msg-send \\\"" + to + "\\\" \\\"" + std::string(n - 1, 'x') + "\\n\\\")";
+    };
+    return dir.write(name + ".ari",
+                     doc("on_tick: |\n"
+                         "  (begin\n"
+                         "    (if (not (state-exists \"n\"))\n"
+                         "      (begin (state-set \"n\" 0)\n"
+                         "             (spawn \"(begin (set i 0) (while (< i 80) (begin " +
+                         send(64) + " (sleep 0.01) (set i (+ i 1)))) (state-set \\\"full\\\" 1) " +
+                         "(while t " + send(1000) +
+                         "))\")))\n"
+                         "    (if (state-exists \"full\")\n"
+                         "      (state-set \"n\" (+ 1 (int (state-get \"n\")))))\n"
+                         "    (if (> (int (state-get \"n\")) 20) (quit 5)))\n"));
+  };
+  const struct {
+    const char *name, *to;
+    Child::Stderr where;
+  } cases[] = {
+      {"stderr alone", "stderr", Child::Stderr::unread},
+      {"stdout, and stderr with it", "stdout", Child::Stderr::stdouts},
+      {"stderr, and stdout with it", "stderr", Child::Stderr::stdouts},
+      {"stdout alone", "stdout", Child::Stderr::unread},
+  };
+  int i = 0;
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.name);
+    Child ari(headless(floods("f" + std::to_string(++i), c.to), {"--proc-allow-any"}), c.where);
+    ASSERT_TRUE(ari.started());
+    EXPECT_EQ(ari.wait(40), 5);
+  }
+}
 
 // A line typed while it runs is answered then, not at the input's end.
 TEST(AriHeadless, ALineIsAnsweredWhileTheInputStaysOpen) {

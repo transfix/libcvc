@@ -34,6 +34,7 @@
 //     stream-info there, with nothing of them in its state; bounded; closed when its process stops
 //     or it quits (in process too, where they keep their descriptors).
 
+#include "os_pipe.h"
 #include "temp_path.h"
 
 #include <algorithm>
@@ -44,7 +45,9 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h>         // DataStore: what a granted data-load bound
 #include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
-#include <cvc/ariadne/files.h>        // picked_files: a picked file's handle
+#include <cvc/ariadne/document_stdio.h>
+#include <cvc/ariadne/files.h> // picked_files: a picked file's handle
+#include <cvc/ariadne/headless.h>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_calls.h>
@@ -65,6 +68,7 @@
 #include <cvc/state/state_exec/builtins.h> // register_fn: test-stream-feed
 #include <cvc/state/state_exec/coverage_file.h>
 #include <cvc/state/state_exec/intrinsics.h> // intrinsics_context, document_scope
+#include <cvc/state/state_exec/stdio_edge.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -1239,6 +1243,50 @@ root:
   EXPECT_LT(waited, 4.0);
   ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 10.0));
   EXPECT_TRUE(contains(p->reason(), "ran past 2")) << p->reason();
+}
+
+// ari run --headless: what is left to write has its own time once those handlers have had theirs,
+// so a reader a little behind still gets all of it.
+TEST_F(Programs, TheExitsOutputHasItsOwnTimeAfterThoseHandlers) {
+  cvc_test::os_pipe out, err;
+  se::stdio_edge_options pipes;
+  pipes.out_fd = out.w;
+  pipes.err_fd = err.w;
+  se::stdio_edge edge(pipes);
+  Shell s(dir, true);
+  cvc::state::instance(s.app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  s.load(kSignalShell);
+  ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [delegate.signals]
+on_signal: |
+  (while t (await #f))
+root:
+  - text: boxed
+)")) << s.status()
+     << ": " << s.error();
+  s.art->set_stdio(ca::edge_stdio(edge, /*read_stdin=*/false));
+  const std::string line = std::string(1000, 'x') + "\n";
+  const ca::Runtime::StdioWriter write = s.rt().stdio_writer("beside");
+  for (int i = 0; i < 300; ++i)
+    ASSERT_TRUE(write(se::stdio_name::out, line));
+  // Its reader starts while the exit writes: after the handler's 1 s, before the output's.
+  std::string got;
+  std::thread reader([&] {
+    std::this_thread::sleep_for(1400ms);
+    got = cvc_test::slurp(out.r);
+  });
+  ca::HeadlessOptions run;
+  run.edge = &edge;
+  run.finish_seconds = 1.0;
+  bool sent = false;
+  run.take_signal = [&] { return std::exchange(sent, true) ? "" : "SIGTERM"; };
+  const ca::HeadlessExit how = ca::run_headless(*s.art, run);
+  s.art->clear_stdio();
+  out.close_w();
+  reader.join();
+  EXPECT_EQ(how.status, 143);
+  EXPECT_TRUE(how.written);
+  EXPECT_EQ(std::count(got.begin(), got.end(), '\n'), 300);
 }
 
 // Hot reload: its document changed on disk is parsed again (the host's watch). A change that leaves
