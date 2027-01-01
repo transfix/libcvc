@@ -1,7 +1,7 @@
 # cvc::ph composition: compositional port-Hamiltonian world models (C-PHAST)
 
-Status: Phases 1-3 merged (transfix/libcvc#1227, #1265, #1287); Phase 4 in review (#1560);
-Phase 5 in review. This plan covers native C++ composition of port-Hamiltonian (pH)
+Status: Phases 1-5 merged (transfix/libcvc#1227, #1265, #1287, #1560, #1575); Phase 6's
+floating base and push study in review. This plan covers native C++ composition of port-Hamiltonian (pH)
 components in `cvc::ph`, with pycvc bindings and `cvc ph ...` subcommands. It follows the way
 GRL-SNAM and LieSPHGP were brought into libcvc.
 
@@ -161,7 +161,7 @@ imports phast and copies none of it.
      wrong; voltage-only queries are mostly inconclusive, full-state ones certify.
    - pycvc: `fit_history`, `card`, `ph_rank`. Still to do: a `cvc ph query` subcommand (it needs
      a query file format); the paper's analytic bounds (Prop. F.7/F.8) in place of sampled ones.
-4. **Training (in review, #1560): native, Joe's choice (2026-11-26).**
+4. **Training (merged, #1560): native, Joe's choice (2026-11-26).**
    - `cvc/ph/ad.h`: a reverse-mode tape owned by the caller.
    - `cvc/ph/train.h`:
      - `canonical_t<T>`, canonical_law's arithmetic over a scalar type: with `double` it is the
@@ -185,8 +185,7 @@ imports phast and copies none of it.
    - Not yet: calibration on source networks (Eqs. 76-77), the Go2 leg blocks (Phase 5 first).
      Shubham's checkpoints, if they come, load as `"cvc-ph-law/1"` through the fixture
      script's exporter.
-5. **Mechanics (in review, stacked on Phase 4).** `cvc/ph/mechanical.h`, docs/PH_COMPOSE.md's
-   "Mechanics".
+5. **Mechanics (merged, #1575).** `cvc/ph/mechanical.h`, docs/PH_COMPOSE.md's "Mechanics".
    - Attachment-point ports and inputs (Eq. 49) through `serial_chain` on `canonical_law`, and a
      pendulum's cosine potential.
    - Algorithm 2's step: Cayley coupling (`coupling_scheme::cayley`, the implicit midpoint of the
@@ -209,7 +208,7 @@ imports phast and copies none of it.
    - Not yet:
      - phast's learned TCN observer residual (Eq. 66);
      - the `⊗ I_d` lift of the dense coupling for multi-DOF blocks;
-     - a floating base (body plus legs);
+     - a floating base (body plus legs): Phase 6;
      - training a mechanical law natively (canonical_t has no cosine or attachment points yet);
      - the size-equivariant coupling kernel the paper proposes for new interactions.
 
@@ -239,7 +238,41 @@ Decided by Joe (2026-11-14): after Phase 5, build a demo, gym and lab for C-PHAS
 MuJoCo's actuation and physics in the libcvc world. The first robot is the Unitree Go2,
 which lines up with the paper's Go2 push-recovery study.
 
-**What it is**
+**First, in review (transfix/libcvc#2076): the floating base and the push study**
+(docs/PH_COMPOSE.md, "Floating base", "Contact with the floor", "The Go2 push study").
+
+- `cvc/ph/floating.h`: a free body carrying limbs of revolute joints as one exact pH block (Hamel
+  form on SE(3), its energy the sum of its bodies'), with ports at the limbs' end points and at any
+  body point, and the joints' dry friction. `go2_body_law` is the Go2 from `go2.xml`. Against
+  MuJoCo 4.0's free-joint Go2: `M(q)` to 8.7e-15, accelerations at random poses to 5.0e-12,
+  rollouts at RK4's and the split step's own orders.
+- Contact as MuJoCo's: `soft_contact_law` (MuJoCo's static law, `d^2 / (1 - d) K r / A`),
+  `composite::connect_friction` (a damper in the cone), `attach_foot`. Every constant comes from
+  go2.xml, MuJoCo's documented solver parameters and the model's own invweight0, which matches
+  MuJoCo's to 3e-10.
+- The coupling step on frozen blocks (`block_law::freeze`): the same solve on the active
+  coordinates with an analytic Jacobian, 100 to 240 times faster on the Go2. Newton backtracks
+  and continues in the stage's length; a stage the frozen solve cannot finish at a kink goes to
+  the reference. The step's own books (`step_ledger`) close where the endpoints' trapezoid misses
+  stiff dampers' work.
+- `cvc/ph/go2_push.h`, `cvc ph go2-push`: the paper's push study natively, MuJoCo the truth. The
+  forecast from the measured state follows MuJoCo to 4 to 6 mrad RMSE over the joints on every
+  push that recovers, and lands the falls (within 9.8 mrad and 20 mm over the horizon). It reaches
+  the failure predicate within two control steps of MuJoCo's, and its books close to 0.005 J.
+  With MuJoCo's forces replayed, the floating base follows to 0.03 to 0.39 mrad.
+- `mujoco_robot`: `set_state`, `accelerations`, `mass_matrix`, `constraint_forces`, an integrator
+  option.
+- The `⊗ I_d` lift was optional here and is not done: the floating base couples its legs inside
+  one block, so it does not need it.
+
+**Then: the floating Go2 in files and in Python** (docs/PH_COMPOSE.md, "Files" and "Python")
+
+- `cvc-ph-law/1` kinds `soft_contact` and `floating`, so the study's model (`go2_on_ground`: the
+  floating Go2 on MuJoCo's floor) writes to and reads from `cvc-ph-system/1` like any composite.
+- pycvc: `ph_go2_json`, `ph_composite.go2_state` / `floating_state` / `floating_coordinates`,
+  `ph_go2_push_study`, and `simulate`'s per-step `capped` and `unsolved_stages`.
+
+**Still to do: the lab itself**
 
 - **Scenes in the libcvc world.**
   - The Go2 on the shared terrain, beside Jolt vehicles and water.
@@ -286,8 +319,8 @@ demos; the gym's scenario registry; the Jolt world around the robot.
 
 - Phases 2 to 5 here. Phase 5 brought state-dependent attachment maps, the state from
   positions (finite differences or a window fit), the learned skew coupling (the arm's), contact
-  as a port, and the Go2's legs as blocks. The lab still needs a floating base (body plus legs)
-  and the coupling's lift to multi-DOF legs.
+  as a port, and the Go2's legs as blocks. Phase 6's first PR adds the floating base (body plus
+  legs); the coupling's lift to multi-DOF legs is not needed for it.
 - MuJoCo in libcvc: the mujoco workstream's plant (`CVC_WITH_MUJOCO`, a `legged` plant kind).
   Under that workstream's proposed split, MuJoCo owns the robot, Jolt keeps the vehicles and
   the world, and both read one height field. One-way proxies come first; two-way contact and

@@ -17,7 +17,9 @@ Checks:
      inconclusive and abstaining outcomes;
   8. a short native training run of a DGU law (ph_train_dgu);
   9. mechanics: the arm, its count-transfer fit, a Go2 leg on compliant ground;
-  10. errors: a wrong-sized state, an unknown scheme, a malformed file.
+  10. the floating Go2 on MuJoCo's floor (ph_go2_json): its file reads back, its state from
+      MuJoCo's qpos and qvel and back, and a short drop that solves every coupling stage;
+  11. errors: a wrong-sized state, an unknown scheme, a malformed file.
 Script-style, like the other pycvc tests; self-skips (exit 0) when the running pycvc predates the
 bindings.
 """
@@ -199,7 +201,42 @@ if hasattr(pycvc, "ph_arm_json"):
     check(abs(f - 20.0) < 0.01, f"the ground carries the load: {f}")
     check(leg.check(50)["rate_error"] < 1e-12, "the leg on the ground balances its power")
 
-# 10. Errors.
+# 10. The floating Go2 on MuJoCo's floor.
+if hasattr(pycvc, "ph_go2_json"):
+    go2 = pycvc.ph_composite(pycvc.ph_go2_json())
+    kinds = [go2.block(i)["kind"] for i in range(go2.blocks())]
+    check(go2.blocks() == 1 + 4 + 42 and kinds[0] == "floating" and set(kinds[1:]) == {"soft_contact"},
+          f"the Go2 on the floor: {go2.blocks()} blocks")
+    check(go2.block(1)["name"] == "FL" and "unilateral" in go2.describe(), "feet first, unilateral dampers")
+    check(pycvc.ph_composite(go2.system_json()).system_json() == go2.system_json(), "the Go2's file reads back")
+    feet_only = pycvc.ph_composite(pycvc.ph_go2_json(body_contacts=False, dry_friction=False))
+    check(feet_only.blocks() == 5, "feet only")
+    qpos = [0.0, 0.0, 0.27, 1.0, 0.0, 0.0, 0.0] + [0.0, 0.9, -1.8] * 4
+    qvel = [0.1, 0.0, -0.05, 0.0, 0.2, 0.0] + [0.0] * 12
+    x = go2.go2_state(qpos, qvel)
+    check(len(x) == go2.state_dim(), "go2_state fills the state")
+    base = go2.floating_state(qpos, qvel)
+    check(np.array_equal(x[:len(base)], base), "the floating base's part is floating_state's")
+    back = go2.floating_coordinates(x)
+    check(np.allclose(back["qpos"], qpos, atol=1e-12) and np.allclose(back["qvel"], qvel, atol=1e-12),
+          "floating_coordinates inverts floating_state")
+    feet = [go2.block(1 + l)["state_offset"] for l in range(4)]
+    check(all(x[o] > 0 for o in feet), "all four feet touch the floor at 0.27 m")
+    r = go2.simulate(x, None, steps=200, dt=5e-4, coupling="cayley", order="inputs_with_coupling",
+                     substeps=1, tol=1e-10, max_iter=40)
+    check(r["converged"] and max(r["unsolved_stages"]) == 0 and not any(r["capped"]),
+          "the drop solves every stage")
+    check(np.isfinite(r["H"]).all() and all(r["x"][-1][o] > 0 for o in feet), "still on its feet after 0.1 s")
+    for bad, what in ((lambda: go2.floating_state(qpos, qvel, block=1), "a contact is not a floating base"),
+                      (lambda: leg.go2_state(qpos, qvel), "a leg is not the Go2 on the floor")):
+        try:
+            bad()
+        except (RuntimeError, ValueError):
+            checks += 1
+        else:
+            raise AssertionError(f"{what} did not raise")
+
+# 11. Errors.
 for bad, what in ((lambda: g.energy([1.0, 2.0]), "a wrong-sized state"),
                   (lambda: g.simulate(x0, u0, coupling="trapezoid"), "an unknown coupling"),
                   (lambda: pycvc.ph_composite('{"format": "cvc-ph-system/9"}'), "a wrong format"),
