@@ -524,6 +524,15 @@ const Mistake kMistakes[] = {
      "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: Hi, "
      "max_width: 140%}\n",
      "/windows/0/children/0/tooltip/max_width", "is not any of the forms", 0, 0},
+    // ... its font: in a widget font:'s forms ($defs/font)
+    {"a tooltip font's style that is not one",
+     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: Hi, "
+     "font: {style: oblique}}\n",
+     "/windows/0/children/0/tooltip/font/style", "'oblique' is not one of the values", 0, 0},
+    {"a tooltip font's weight that is no weight",
+     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: Hi, "
+     "font: {weight: heavy}}\n",
+     "/windows/0/children/0/tooltip/font/weight", "is not any of the forms", 0, 0},
     // contributes: (ARIADNE_SHELL.md 4.7, 4.14): a settings page is checked as one, a menu's
     // entry is a list of items
     {"a misspelt key in a contributed settings page",
@@ -546,6 +555,11 @@ const char *const kValid[] = {
     "          image: {src: pic, bind: pic_key, status: pic_status}\n          x-note: hi\n",
     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: (a), "
     "image: 'https://example.com/a.png', border: {bind: edge}, padding: 6}\n",
+    // ... its font: as a widget's: a family's name, a percent, a weight by name, a style
+    "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: a, font: "
+    "mono}\n      - button: Bold\n        tooltip: {text: b, font: {family: Liberation Sans, "
+    "size: '125%', weight: bold, style: italic}}\n      - button: Plain\n        tooltip: {text: "
+    "c, font: {size: 13, weight: normal, style: normal}}\n",
     // a world: block with a controller's own policy, ~ giving a key back to the room
     "world:\n  avatars:\n    archetypes:\n      g1: {body: {mass: 35}, controllers: [humanoid@1]}\n"
     "    policy: {max_speed: 4, energy: {run_cost: 0.4, empty: rest}}\n  controllers:\n"

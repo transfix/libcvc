@@ -1350,10 +1350,12 @@ add_executable(cvcgl_imgui_maximize test/cvcgl_imgui_maximize.cpp)
 target_link_libraries(cvcgl_imgui_maximize PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_maximize COMMAND cvcgl_imgui_maximize)
 # Tooltips (§10.2): a long one wraps to fit the viewport and stays inside it, by each corner and
-# edge of the screen and when it is taller than the screen; a short one is as it was. No window,
-# no GL.
+# edge of the screen and when it is taller than the screen; a short one is as it was; a font: draws
+# in its face (copies of the bundled font under faces' names) and at its size. No window, no GL.
 add_executable(cvcgl_imgui_tooltip test/cvcgl_imgui_tooltip.cpp)
 target_link_libraries(cvcgl_imgui_tooltip PRIVATE cvcGL)
+target_compile_definitions(cvcgl_imgui_tooltip PRIVATE
+  CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
 # The main window's canvas's tooltip (§8.4): over a shape and no window, the canvas: widget's,
 # for the document's own canvas and an application's in front; over a window, none. No GL.

@@ -125,8 +125,9 @@ void show_styled(const char *s, const Style &st) {
     return;
   // The style first: the font and padding size the text and the window, the colours draw them.
   int colours = 0, vars = 0;
-  if (st.font_size > 0.0f)
-    ImGui::PushFont(nullptr, st.font_size);
+  const bool font = st.font != nullptr || st.font_size > 0.0f;
+  if (font)
+    ImGui::PushFont(st.font, st.font_size);
   if (st.has_padding) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, st.padding);
     ++vars;
@@ -193,7 +194,7 @@ void show_styled(const char *s, const Style &st) {
   }
   ImGui::PopStyleColor(colours);
   ImGui::PopStyleVar(vars);
-  if (st.font_size > 0.0f)
+  if (font)
     ImGui::PopFont();
 }
 
