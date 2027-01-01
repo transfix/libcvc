@@ -49,6 +49,12 @@
 // std::shared_ptr<const cvc::point_classes>, one class "border") and grid.segment.surfaces.<n>
 // (class n's cvc::geometry).
 //
+// LABELS FROM ELSEWHERE. grid.source.labels names a state key whose data channel holds a label
+// volume some other tool made (a level-set segmentation's, cvc::level_set_segmentation, while it
+// runs; a material classification's). The planes draw it the same way, over a volume of its dims:
+// each label above 0 in point_classes' palette, 0 (the background) and 255 clear, with
+// grid.segment.show and .opacity. Of these and the tab's own result, what came last draws.
+//
 // A new volume (the grid adopting another) stops a run and clears the result, whose labels no
 // longer fit. No statics, no globals: two grids, or two apps, share nothing (§1.3).
 #ifndef CVC_GL_VOLUMEGRIDSEGMENTATION_H
@@ -90,6 +96,8 @@ public:
   bool request(const std::string &cmd, const std::string &arg);
   // The grid took another volume: stop a run, clear the result.
   void volumeChanged();
+  // What grid.source.labels holds now (null: nothing).
+  void setSourceLabels(std::shared_ptr<const cvc::volume> labels);
   // Drive the run (progress, live labels, the result when it ends), apply the keys, and redraw the
   // label layers and surfaces that changed. On the owner thread, after the planes' own tick.
   // Returns true when the drawing changed.
@@ -97,7 +105,8 @@ public:
 
   bool running() const { return static_cast<bool>(m_job); }
   // For hosts and tests: the plane's label layer, the 3D group, the rows, the drawn labels (the
-  // result's, or the labels so far while it runs), and how many times a layer was recoloured.
+  // result's, the labels so far while it runs, or grid.source.labels'), and how many times a layer
+  // was recoloured.
   std::shared_ptr<GeometryNode> labelsOverlay(cvc::slice_axis a) const;
   std::shared_ptr<NullGraphicNode> segments() const { return m_segments; }
   const std::vector<cvc::segment_class_row> &rows() const { return m_rows; }
@@ -136,6 +145,11 @@ private:
   std::vector<cvc::segment_class_row> m_rows;
   std::vector<std::shared_ptr<GeometryNode>> m_classNodes; // by class (null: no surface)
   std::size_t m_surfaceKeys = 0;                           // grid.segment.surfaces.<n> written
+
+  // grid.source.labels' volume, its labels' colours, and whether it came after the result.
+  std::shared_ptr<const cvc::volume> m_sourceLabels;
+  std::vector<cvc::segment_class_row> m_sourceRows;
+  bool m_sourceLast = false;
 
   // Drawing.
   cvc::volume_grid_segment_view_params m_view;

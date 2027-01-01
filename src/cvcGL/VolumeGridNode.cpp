@@ -331,6 +331,13 @@ void VolumeGridNode::followSources() {
     else if (!d.empty())
       status("error: " + m_followSession.path() + " holds no volume grid session");
   }
+  if (follow("labels", m_followLabels, d)) {
+    std::shared_ptr<cvc::slice_source> src;
+    std::shared_ptr<const cvc::volume> vol;
+    if (!d.empty() && (!cvc::volume_payload(d, src, vol) || !vol))
+      status("error: " + m_followLabels.path() + " holds no label volume");
+    m_segmentation->setSourceLabels(vol);
+  }
 }
 
 // grid.volumes, what the panel's Source combo offers. The document's data: entries are the links

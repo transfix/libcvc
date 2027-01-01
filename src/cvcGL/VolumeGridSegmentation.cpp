@@ -27,6 +27,7 @@
 #include <cvc/gl/VolumeSliceNode.h>
 #include <cvc/image/image.h>
 #include <cvc/state/state.h>
+#include <cvc/volume/point_classes.h>
 #include <cvc/volume/segmentation_params.h>
 #include <sstream>
 #include <vtkActor.h>
@@ -131,7 +132,27 @@ std::shared_ptr<GeometryNode> VolumeGridSegmentation::labelsOverlay(cvc::slice_a
 std::shared_ptr<const cvc::volume> VolumeGridSegmentation::shownLabels() const {
   if (m_job && m_live && m_view.live)
     return m_live;
-  return m_labels;
+  return m_sourceLast ? m_sourceLabels : m_labels;
+}
+
+void VolumeGridSegmentation::setSourceLabels(std::shared_ptr<const cvc::volume> labels) {
+  m_sourceLabels = std::move(labels);
+  m_sourceLast = static_cast<bool>(m_sourceLabels);
+  m_sourceRows.clear();
+  if (!m_sourceLabels)
+    return;
+  // A colour for each label, as the classes of points are coloured; 0 is the background.
+  const double most = m_sourceLabels->max();
+  const int rows = most > 0.0 ? static_cast<int>(std::min(most, 254.0)) + 1 : 1;
+  for (int n = 0; n < rows; ++n) {
+    cvc::segment_class_row r;
+    r.visible = n > 0;
+    if (n > 0) {
+      const std::vector<double> c = cvc::point_class_palette(static_cast<std::size_t>(n - 1));
+      r.color = {c[0], c[1], c[2]};
+    }
+    m_sourceRows.push_back(r);
+  }
 }
 
 void VolumeGridSegmentation::seed() {
@@ -282,6 +303,7 @@ void VolumeGridSegmentation::apply(cvc::volume_grid_segment_result r) {
 
   // The data channel: the labels, each class's voxels (named after it), the border, the surfaces.
   m_labels = std::make_shared<const cvc::volume>(s.labels);
+  m_sourceLast = false; // drawn until other labels come
   m_grid.getState("grid.segment.labels").data(boost::any(m_labels));
   auto classes = std::make_shared<std::vector<cvc::volume>>(std::move(s.classes));
   for (std::size_t c = 0; c < classes->size() && c < s.class_names.size(); ++c)
@@ -425,7 +447,9 @@ void VolumeGridSegmentation::readRows() {
 bool VolumeGridSegmentation::syncLayers() {
   const std::shared_ptr<const cvc::volume> lab = shownLabels();
   const bool live = lab && lab == m_live;
-  const std::vector<cvc::segment_class_row> &rows = live ? m_liveRows : m_rows;
+  const std::vector<cvc::segment_class_row> &rows = live                           ? m_liveRows
+                                                    : lab && lab == m_sourceLabels ? m_sourceRows
+                                                                                   : m_rows;
   if (lab)
     ensureLayers();
   const std::string common = std::to_string(reinterpret_cast<std::uintptr_t>(lab.get())) + '|' +

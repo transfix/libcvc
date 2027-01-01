@@ -16,6 +16,7 @@
 //   - that request waits for the seeds the node names when they come after the volume (a
 //     program's key written late, a session, a dataset), not for a dataset that failed;
 //   - T6: two apps, each with a grid, segment at once and share nothing;
+//   - labels from elsewhere (`labels:`, grid.source.labels) draw over the planes as they change;
 //   - rendered (offscreen): each class's labels show over the plane in its colour.
 
 #include "streaming_test_util.h"
@@ -664,6 +665,114 @@ void live_labels() {
         "once done, the planes show the result's labels");
 }
 
+// Labels from elsewhere (labels:, grid.source.labels: a level-set segmentation's): drawn over the
+// planes as they change, in two apps each with its own, until the tab's own run ends after them.
+void labels_from_elsewhere() {
+  const auto halves = [](cvc::app &app, int n, int from) { // 0 below x = from, then 1 and 2
+    auto v = std::make_shared<cvc::volume>(app, cvc::dimension(n, n, n), cvc::UChar,
+                                           cvc::bounding_box(0, 0, 0, n - 1.0, n - 1.0, n - 1.0));
+    for (int k = 0; k < n; ++k)
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+          (*v)(i, j, k, i < from ? 0 : j < n / 2 ? 1 : 2);
+    return std::shared_ptr<const cvc::volume>(v);
+  };
+  struct one {
+    cvc::app app;
+    std::unique_ptr<realized_doc> d;
+    std::shared_ptr<cvc::gl::VolumeGridNode> g;
+  } apps[2];
+  for (one &o : apps) {
+    o.app.properties("system.log_verbosity", "0");
+    cvc::gl::ariadne::register_cvcgl_extensions(o.app);
+    cvc::state::instance(o.app)("vols.b").data(
+        boost::any(std::make_shared<const cvc::volume>(blobs(o.app))));
+    cvc::state::instance(o.app)("vols.p").data(boost::any(blob_seeds()));
+    o.d = std::make_unique<realized_doc>(
+        o.app, "labels",
+        doc("labels", "/vols.b",
+            "      points: { state: /vols.p }\n      labels: { state: /tool.labels }\n",
+            ", make_surfaces: false"));
+    for (const std::string &w : o.d->warnings)
+      check(false, "labels: realizes without warnings", w);
+    o.g = std::dynamic_pointer_cast<cvc::gl::VolumeGridNode>(o.d->sg.getGraphics("g"));
+    if (!o.g) {
+      check(false, "the labelled grid exists");
+      return;
+    }
+    o.d->tick(2);
+  }
+  one &a = apps[0];
+  const std::string k = a.g->stateName() + ".grid";
+  cvc::gl::VolumeGridSegmentation &seg = a.g->segmentation();
+  check(val(a.app, k + ".source.labels") == "/tool.labels", "labels: seeds grid.source.labels",
+        val(a.app, k + ".source.labels"));
+  check(!seg.shownLabels(), "nothing there yet: no labels drawn");
+
+  const auto put = [](one &o, const std::shared_ptr<const cvc::volume> &v) {
+    cvc::state::instance(o.app)("tool.labels").data(boost::any(v));
+    o.d->tick(2);
+  };
+  const auto first = halves(a.app, N, 12), second = halves(a.app, N, 6);
+  put(a, first);
+  const auto layer = seg.labelsOverlay(cvc::slice_axis::z);
+  check(seg.shownLabels() == first && layer && layer->isVisible() && layer->hasTexture(),
+        "a label volume put at the key draws over the planes");
+  check(!apps[1].g->segmentation().shownLabels(), "in its own app alone");
+  const std::size_t uploads = seg.layerUploads();
+  a.d->tick(3);
+  check(seg.layerUploads() == uploads, "unchanged labels are not drawn again");
+  put(a, second);
+  check(seg.shownLabels() == second && seg.layerUploads() == uploads + 3,
+        "the next ones redraw all three planes");
+  put(a, halves(a.app, N + 2, 6));
+  check(layer && !layer->isVisible(), "labels of other dims are not drawn");
+  put(a, second);
+  set(a.app, k + ".segment.show", "0");
+  a.d->tick(2);
+  check(!layer->isVisible(), "the tab's Show hides them");
+  set(a.app, k + ".segment.show", "1");
+  a.d->tick(2);
+
+  // The tab's run ends after them: its result draws, until they change again.
+  set(a.app, k + ".request", "segment");
+  check(a.d->settle(), "the seeded run ends");
+  const auto own = data_at<cvc::volume>(a.app, k + ".segment.labels");
+  check(own && seg.shownLabels() == own, "the seeded result draws once it is there");
+  put(a, first);
+  check(seg.shownLabels() == first, "then the next labels put at the key");
+  cvc::state::instance(a.app)("tool.labels").data(boost::any());
+  a.d->tick(2);
+  check(seg.shownLabels() == own, "taken away, the seeded result draws again");
+
+  if (!cvcgl_test::renderAvailable(a.app))
+    return;
+  cvc::gl::SceneRenderer sr(a.d->sg, 240, 240, /*offscreen=*/true);
+  put(a, first);
+  set(a.app, k + ".segment.show_surfaces", "0");
+  a.d->tick();
+  sr.setBackground(0, 0, 0);
+  cvcgl_test::topView(sr, 11.5, 11.5, 13.0);
+  a.d->tick();
+  const cvcgl_test::Frame f = cvcgl_test::grab(sr);
+  const auto at = [&](double x, double y) {
+    const auto p = cvcgl_test::toPx(sr, x, y, 12.0);
+    return f.at(int(p[0]), int(p[1]));
+  };
+  const auto colour = [&](double x, double y) {
+    const unsigned char *c = at(x, y);
+    return std::array<int, 3>{c[0], c[1], c[2]};
+  };
+  const auto apart = [](const std::array<int, 3> &p, const std::array<int, 3> &q) {
+    return std::abs(p[0] - q[0]) + std::abs(p[1] - q[1]) + std::abs(p[2] - q[2]);
+  };
+  const auto clear = colour(1.0, 1.0), one_c = colour(22.0, 2.0), two_c = colour(22.0, 22.0);
+  check(std::max({clear[0], clear[1], clear[2]}) - std::min({clear[0], clear[1], clear[2]}) < 12,
+        "label 0 leaves the plane as it is");
+  check(apart(one_c, clear) > 60 && apart(two_c, clear) > 60 && apart(one_c, two_c) > 60,
+        "labels 1 and 2 each draw in a colour of their own");
+}
+
 // Rendered (offscreen): each class's labels show over the plane in its colour, the plane's grey
 // where nothing is labelled. Skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 void rendered() {
@@ -719,6 +828,7 @@ int main() {
   opens_segmented_and_two_apps();
   request_waits_for_its_seeds(dir);
   live_labels();
+  labels_from_elsewhere();
   rendered();
   std::error_code ec;
   fs::remove_all(dir, ec);

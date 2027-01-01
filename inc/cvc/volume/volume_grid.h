@@ -112,6 +112,7 @@ struct volume_grid_source_params {
   std::string volume;  // a cvc::volume (or a slice_source): what the planes cut
   std::string points;  // point classes: they replace the grid's each time they change
   std::string session; // a volume_grid_session: applied each time it changes
+  std::string labels;  // a label volume of the same dims: drawn over the planes, as it changes
   int var = 0;         // the variable and timestep the volume holds: the classes of others are
   int time = 0;        // kept, not shown
 };
@@ -165,6 +166,9 @@ struct param_table<volume_grid_source_params> : param_fields<volume_grid_source_
       field("session", &P::session,
             doc("the state key whose data channel holds a session: applied each time it "
                 "changes")),
+      field("labels", &P::labels,
+            doc("the state key whose data channel holds a label volume of the volume's dims, "
+                "drawn over the planes as it changes: a colour for each label above 0")),
       field("var", &P::var, range(0, none),
             doc("the variable the volume holds (the classes of others are kept, not shown)")),
       field("time", &P::time, range(0, none),

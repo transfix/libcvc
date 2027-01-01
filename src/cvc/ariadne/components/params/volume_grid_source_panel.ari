@@ -42,6 +42,10 @@ units:
         bind: "{keys}.session"
         def: ""
         tooltip: "session: the state key whose data channel holds a session: applied each time it changes"
+      - input_text: "Labels"
+        bind: "{keys}.labels"
+        def: ""
+        tooltip: "labels: the state key whose data channel holds a label volume of the volume's dims, drawn over the planes as it changes: a colour for each label above 0"
       - input_int: "Var"
         bind: "{keys}.var"
         lo: 0
