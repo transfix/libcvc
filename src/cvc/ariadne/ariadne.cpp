@@ -45,6 +45,7 @@
 #include <cvc/ariadne/media_player.h>  // §5.13 video: / audio: players
 #include <cvc/ariadne/media_save.h>    // §5.29 saving a picture or a video
 #include <cvc/ariadne/mount_scene.h>   // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/mount_stdio.h>
 #include <cvc/ariadne/net_host.h>      // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>     // pump_oidc
 #include <cvc/ariadne/principal.h>     // set_scope_principal: what a mount runs as (SH11)
@@ -465,6 +466,15 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   for (LinkHole &h : out.links) {
     sub(h.name);
     sub(h.target);
+  }
+  // IO-4: and the channels its stdio: names ({to: row_{i}}).
+  if (out.stdio) {
+    MountStdio s = *out.stdio;
+    for (std::optional<cvc::state_exec::stdio_spec> *v : {&s.in, &s.out, &s.err})
+      if (*v)
+        sub((*v)->primary.channel);
+    if (!(s == *out.stdio))
+      out.stdio = std::make_shared<const MountStdio>(std::move(s));
   }
 }
 
@@ -2536,7 +2546,45 @@ struct Runtime::Impl {
   DocumentStdio stdio_host_;
   cvc::state_exec::stdio_sink own_sink_; // the document's own, asked whether stdout's reader left
   bool stdio_on_ = false;                // off after clear_stdio(): no new process is bound
+  std::vector<std::string> stdio_scopes() const { // whose programs have run
+    std::vector<std::string> all;
+    for (const auto &[scope, s] : stdio_)
+      all.push_back(scope);
+    return all;
+  }
   std::map<std::string, ScopeStdio> stdio_;           // by scope
+  // ---- a module's stdio: (IO-4, mount_stdio.h; docs/ARIADNE.md 9.9) ----
+  // What the document that loads it gives it, by its sub-prefix: of each mount with a stdio: or
+  // channels of its parent's (`links`), which a module inside it may name. Filled by
+  // plan_windows_menu, by open_mount, and, for the instances of a repeat:, as they are drawn.
+  struct MountStreams {
+    std::string parent; // the scope it is loaded in
+    std::shared_ptr<const MountStdio> spec;
+    std::shared_ptr<const MountGrants> grants;
+    std::vector<LinkHole> links;
+    bool repeated = false;
+  };
+  std::map<std::string, MountStreams> mount_streams_;
+  // The binding each mount's processes start with, made as the first starts (stdio_for); null
+  // where every name keeps today's path. Again after reset_stdio, and when what it was made from
+  // has changed (refresh_mount_stdio).
+  std::map<std::string, cvc::state_exec::stdio_ptr> mount_bindings_;
+  bool mount_streams_changed_ = false; // planned again since refresh_mount_stdio looked
+  void note_mount_stdio(const std::string &sub, const std::string &parent, const Widget &w,
+                        bool repeated);
+  // The pump's binding over `scope`'s own channels; null with no stdio.
+  cvc::state_exec::stdio_ptr own_stdio_for(const std::string &scope);
+  cvc::state_exec::stdio_ptr make_mount_stdio(const std::string &scope, const MountStreams &m);
+  // Stop the programs whose mount's stdio: is no longer what they started with: a reload changed
+  // it, or the user withdrew delegate.stdin. What they start as again has the new one.
+  void refresh_mount_stdio();
+  // What a mount's init: prints, by its binding. Its counts are run_mount_init's to report.
+  cvc::state_exec::stdio_sink given_init_sink(const std::string &scope,
+                                              cvc::state_exec::stdio_sink own, std::size_t &past,
+                                              std::size_t &dropped);
+  // Stop every program under `scope`: its ticks, its actions and what they started. `alone`: of
+  // that scope, and not of the mounts inside it.
+  void stop_programs(const std::string &scope, bool alone = false);
   std::deque<cvc::state_exec::value_t> stdin_unread_; // for the document's next driver
   // What stdio_writer()s were given and the host's sink has not taken yet. Shared with them, as
   // they outlive this; `m` guards it.
@@ -4180,6 +4228,9 @@ struct Runtime::Impl {
     std::vector<std::string> grants;
     bool has_argv = false;
     std::vector<std::string> argv;
+    // IO-4 where its stdin, stdout and stderr go, as it opened: its slot's stdio:, each name the
+    // entry gives itself (<entry>.stdio.<name>) over it. Null: all three are its own.
+    std::shared_ptr<const MountStdio> stdio;
     // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
     std::vector<std::string> net_origins;
     std::vector<TestSpec> tests;                    // its tests: (ari test --mounted)
@@ -4400,6 +4451,10 @@ struct Runtime::Impl {
   void publish_mount_status(const MountSlot &slot);
   // What the loader is asked for an entry: its URI, args, grants and argv (4.2, 4.5, 4.6).
   MountRequest mount_request(const MountSlot &slot, const MountsSpec &spec) const;
+  // IO-4 what the entry `entry` (its id `as`) gives its application for its stdin, stdout and
+  // stderr: `given`, its slot's, with the names it gives itself over it.
+  std::shared_ptr<const MountStdio> entry_stdio(const std::string &entry, const std::string &as,
+                                                const std::shared_ptr<const MountStdio> &given);
   std::vector<std::string> mount_list(const std::vector<std::string> &literal,
                                       const std::string &bind, const std::string &scope) const;
   std::string mount_norm(const std::string &uri, const std::string &base) const;
@@ -5815,8 +5870,11 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
   // output: past kMountInitBytes beyond it the rest is dropped, and the drop said.
   std::optional<cvc::state_exec::stdio_sink> init_sink;
   std::size_t past = 0, dropped = 0;
-  if (stdio_on_) {
-    init_sink = stdio_host_.sink(sub_prefix, mount_of(sub_prefix));
+  const auto streams = mount_streams_.find(sub_prefix);
+  const bool given = streams != mount_streams_.end() && streams->second.spec;
+  if (stdio_on_ || given) {
+    init_sink = stdio_on_ ? stdio_host_.sink(sub_prefix, mount_of(sub_prefix))
+                          : console_stdio().sink(sub_prefix, mount_of(sub_prefix));
     init_sink->write = [&past, &dropped, room = std::exchange(init_sink->room, nullptr),
                         write = std::move(init_sink->write)](cvc::state_exec::stdio_name n,
                                                              const cvc::state_exec::value_t &msg) {
@@ -5829,6 +5887,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
       }
       write(n, msg);
     };
+    if (given) // IO-4
+      init_sink = given_init_sink(sub_prefix, std::move(*init_sink), past, dropped);
   }
   run_init(
       app, sub_prefix, script, &errs,
@@ -5871,6 +5931,9 @@ void Runtime::Impl::emit_container(const Widget &w) {
   if (scoped) {
     const std::string parent_prefix = current_prefix(); // before the push
     const std::string sub_prefix = resolve_bind(parent_prefix, w.scope);
+    // IO-4 an instance of a repeat: is met here first; any other mount, as it was planned.
+    if (emitting_repeat_ && (w.stdio || !w.links.empty() || mount_streams_.count(sub_prefix)))
+      note_mount_stdio(sub_prefix, parent_prefix, w, true);
     // Plant the mount's parent-scope holes once, BEFORE emitting the fragment that reads them.
     if (!w.links.empty() && wired_mounts.insert(sub_prefix).second)
       wire_holes(parent_prefix, sub_prefix, w.links);
@@ -8925,6 +8988,8 @@ void Runtime::Impl::render() {
   contributed_menus_drawn = false;
   reconcile_mounts();    // ARIADNE_SHELL.md 4.2 the mounts: entries opened, closed or changed
   refresh_withdrawals(); // 4.5 what the user withdrew comes off at this frame
+  if (std::exchange(mount_streams_changed_, false))
+    refresh_mount_stdio(); // IO-4
   plan_frame_apps();     // §5.25 the repeated applications' instances this frame
   measure_mounts();      // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
@@ -9062,6 +9127,7 @@ void Runtime::Impl::plan_windows_menu() {
   WindowsMenuPlan p;
   std::vector<std::pair<const Widget *, std::string>> mounts; // the mounts: slots met
   std::map<std::string, std::shared_ptr<const MountGrants>> loads; // the load:s' mounts met
+  std::map<std::string, MountStreams> streams; // IO-4 the mounts given a stdio: or channels
   // ARIADNE_SHELL.md 4.8 the documents' shares:, by scope: the root's, then each mount's.
   std::map<std::string, std::shared_ptr<const Shares>> shares;
   if (root.shares)
@@ -9194,6 +9260,8 @@ void Runtime::Impl::plan_windows_menu() {
         // ARIADNE_SHELL.md 4.5 a load:'s mount and what it holds (a mounts: entry's is its slot's)
         if (!is_mounts_app(inner))
           loads[inner] = w.grants;
+        if (w.stdio || !w.links.empty())
+          streams[inner] = {scope, w.stdio, w.grants, w.links};
         if (w.mount_scene && !slot_wrappers.count(&w)) // a load:'s (4.3)
           scene_plan.push_back(
               {inner, !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1),
@@ -9364,6 +9432,11 @@ void Runtime::Impl::plan_windows_menu() {
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
   load_grants_ = std::move(loads);
+  for (auto &[sub, m] : mount_streams_) // a repeat:'s instances, which are met as they are drawn
+    if (m.repeated)
+      streams.emplace(sub, std::move(m));
+  mount_streams_ = std::move(streams);
+  mount_streams_changed_ = true;
   // SH20 a load: with no menubar: of its own (§5.25) is a module of the application or document
   // that loads it for F2 (load_unlisted_), and for the focus too unless it takes keys of its own
   // (load_components_; ARIADNE_SHELL.md 4.6: delegate.keys go to the focused application).
@@ -10117,6 +10190,50 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   b.pop_id();
 }
 
+void Runtime::Impl::stop_programs(const std::string &scope, bool alone) {
+  const auto within = [&](const std::string &s) {
+    return alone ? s == scope : path_under(s, scope);
+  };
+  for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
+    if (within(it->first)) {
+      stop_resident(it->second.resident);
+      it = mount_ticks_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (group_ || used_scheduler_) { // where they run: its group's scheduler, else group 0's
+    try {
+      cvc::state_exec::async_scheduler &sched = current_sched();
+      for (const auto &[pid, ac] : live_actions_)
+        if (ac && !ac->ended && within(ac->scope)) {
+          // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
+          cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
+          cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
+          where.kill(pid);
+          for (const int child : ac->children)
+            where.kill(child);
+        }
+      // Every process under it, in the document's group, its action groups (S3d), where an action
+      // placed there spawned its children, and its spawn groups (S3b), where a spawn-isolated child
+      // keeps its parent's scope: the children still queued there made first (R3b F1).
+      apply_queued_spawns(scope);
+      const std::string rel = cvc::state_exec::process_scope(scope, prefix);
+      std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
+      for (const auto &ag : action_groups_)
+        scheds.push_back(&ag->group->sched());
+      for (const auto &sg : spawn_groups_)
+        scheds.push_back(&sg->group->sched());
+      for (cvc::state_exec::async_scheduler *s : scheds)
+        for (const cvc::state_exec::process_info &p : s->list_processes())
+          if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
+              (alone ? p.scope == rel : path_under(p.scope, rel)))
+            s->kill(p.pid);
+    } catch (const std::exception &) {
+    }
+  }
+}
+
 // §5.25 Quit: the application's windows, menus and tray icons go, its on_tick: and the programs it
 // started stop, and so do the children they spawned or forked, which share its scope (an action
 // that has ended leaves its children running). Its state stays, so opening it again (Windows >
@@ -10142,44 +10259,7 @@ void Runtime::Impl::quit_app(const std::string &scope) {
       slot.holding = false;
     }
   release_front(scope); // ARIADNE_SHELL.md 4.14 the default main window comes back
-  for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
-    if (path_under(it->first, scope)) {
-      stop_resident(it->second.resident);
-      it = mount_ticks_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  if (group_ || used_scheduler_) { // where they run: its group's scheduler, else group 0's
-    try {
-      cvc::state_exec::async_scheduler &sched = current_sched();
-      for (const auto &[pid, ac] : live_actions_)
-        if (ac && !ac->ended && path_under(ac->scope, scope)) {
-          // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
-          cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
-          cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
-          where.kill(pid);
-          for (const int child : ac->children)
-            where.kill(child);
-        }
-      // Every process under it, in the document's group, its action groups (S3d), where an action
-      // placed there spawned its children, and its spawn groups (S3b), where a spawn-isolated child
-      // keeps its parent's scope: the children still queued there made first (R3b F1).
-      apply_queued_spawns(scope);
-      const std::string rel = cvc::state_exec::process_scope(scope, prefix);
-      std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
-      for (const auto &ag : action_groups_)
-        scheds.push_back(&ag->group->sched());
-      for (const auto &sg : spawn_groups_)
-        scheds.push_back(&sg->group->sched());
-      for (cvc::state_exec::async_scheduler *s : scheds)
-        for (const cvc::state_exec::process_info &p : s->list_processes())
-          if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
-              path_under(p.scope, rel))
-            s->kill(p.pid);
-    } catch (const std::exception &) {
-    }
-  }
+  stop_programs(scope);
   // IO-3 what they printed is written, and their stdout and stderr forgotten: open again for the
   // application's next start.
   for (auto it = stdio_.begin(); it != stdio_.end();) {
@@ -10191,6 +10271,7 @@ void Runtime::Impl::quit_app(const std::string &scope) {
       ++it;
     }
   }
+  std::erase_if(mount_bindings_, [&](const auto &b) { return path_under(b.first, scope); });
   // ARIADNE_SHELL_SH17.md SH17d-7c the streams its programs opened, or took, go with them: their
   // producers (a camera, a microphone) stop, and the players draining them. In process and out
   // alike: an application in its own process opens its streams here, at its calls.
@@ -10624,6 +10705,42 @@ std::vector<std::string> held_origins(const Widget &wrapper, const std::string &
 }
 } // namespace
 
+namespace {
+// Whether two mounts' stdio: say the same (null: all three their own).
+bool same_stdio(const std::shared_ptr<const MountStdio> &a,
+                const std::shared_ptr<const MountStdio> &b) {
+  return a == b || (a && b && *a == *b);
+}
+} // namespace
+
+std::shared_ptr<const MountStdio>
+Runtime::Impl::entry_stdio(const std::string &entry, const std::string &as,
+                           const std::shared_ptr<const MountStdio> &given) {
+  namespace se = cvc::state_exec;
+  const std::string at = entry + cvc::state::SEPARATOR + "stdio";
+  try {
+    if (!cvc::state::instance(app).findDescendant(at))
+      return given;
+  } catch (const std::exception &) {
+    return given;
+  }
+  MountStdio s = given ? *given : MountStdio{};
+  for (const se::stdio_name n : {se::stdio_name::in, se::stdio_name::out, se::stdio_name::err}) {
+    const std::string key = at + cvc::state::SEPARATOR + se::to_string(n);
+    const std::string to = read_string(app, key + cvc::state::SEPARATOR + "to");
+    const std::string word = to.empty() ? read_string(app, key) : std::string();
+    if (to.empty() && word.empty())
+      continue; // its slot's
+    se::stdio_spec one;
+    std::string why;
+    if (!se::parse_stdio_spec(
+            n, to.empty() ? se::value_t(word) : se::make_dict({{"to", se::value_t(to)}}), one, why))
+      warn_once("ari: mounts: entry '" + as + "': stdio: " + why + " — it is its own");
+    s.at(n) = std::move(one); // its own, when refused
+  }
+  return s.empty() ? nullptr : std::make_shared<const MountStdio>(std::move(s));
+}
+
 MountRequest Runtime::Impl::mount_request(const MountSlot &slot, const MountsSpec &spec) const {
   MountRequest rq;
   rq.uri = slot.uri;
@@ -10642,6 +10759,7 @@ MountRequest Runtime::Impl::mount_request(const MountSlot &slot, const MountsSpe
   // 4.6 and its command line.
   rq.has_argv = slot.has_argv;
   rq.argv = slot.argv;
+  rq.stdio = slot.stdio; // IO-4
   return rq;
 }
 
@@ -10884,6 +11002,11 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     }
   }
   slot.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
+  note_mount_stdio(sub, slot.parent_scope, *slot.wrapper, false); // IO-4, before its init:
+  if (slot.own_process && slot.wrapper->stdio && slot.wrapper->stdio->gives_any())
+    warn_once("ari: mount '" + slot.as +
+              "' runs in a process of its own, which its stdio: does not reach yet — what it "
+              "prints goes to that process's log, and its stdin is at its end");
   if (cov_) [[unlikely]]
     cov_->realized(w.origin); // ACV-5 a mounts: slot, realized as a document opens in it
   if (!slot.wrapper->app_name.empty())
@@ -12140,6 +12263,13 @@ void Runtime::Impl::begin_move(const std::string &sub, MountSlot &slot, bool by_
   for (const auto &[w, scope] : mounts_widgets_) // its slot's processes: setting, for the limit
     if (!w->bind.empty() && w->mounts && resolve_at(scope, w->bind) == slot.slot_key)
       m->processes = w->mounts->processes;
+  if (slot.wrapper && slot.wrapper->stdio && slot.wrapper->stdio->gives_any()) { // IO-4
+    slot.move = std::move(m);
+    roll_back_move(sub, slot,
+                   "its stdio: passes it streams of this process, which a process of its own does "
+                   "not reach yet");
+    return;
+  }
   SandboxLauncher &launcher = sandbox_launcher(); // the binary an open starts (SH17d)
   launcher.set_max_processes(m->processes ? processes_of(*m->processes, slot.parent_scope).max
                                           : kSandboxMaxDefault);
@@ -12340,6 +12470,7 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
       if (path_under(it->first, sub)) {
         write_out(it->second);
         it->second.pump->release();
+        mount_bindings_.erase(it->first); // made again with its pump, should it come back
         m.stdio.push_back(it->first);
         it = stdio_.erase(it);
       } else {
@@ -12593,6 +12724,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
     bool catalog = false; // 4.12 <entry>.catalog: the slot's document says it is its catalog's
     bool has_grants = false, has_argv = false; // ARIADNE_SHELL.md 4.5, 4.6
     std::vector<std::string> grants, argv;
+    std::shared_ptr<const MountStdio> stdio; // IO-4
   };
   std::vector<Want> want;
   std::set<std::string> wanted;
@@ -12635,6 +12767,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
       // Its own grants (picked from the slot's) and its argv, when it names them.
       x.grants = entry_list(app, entry + cvc::state::SEPARATOR + "grants", x.has_grants, true);
       x.argv = entry_list(app, entry + cvc::state::SEPARATOR + "argv", x.has_argv, false);
+      x.stdio = entry_stdio(entry, as, w->mounts ? w->mounts->stdio : nullptr);
       if (!wanted.insert(x.sub).second) {
         warn_once("ari: two mounts: slots mount '" + as + "' in one scope — the first is kept");
         continue;
@@ -12657,6 +12790,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
       closing.emplace_back(sub, true);
     } else if (x->has_grants != slot.has_grants || x->grants != slot.grants) {
       closing.emplace_back(sub, false); // other grants: opened again with them, resumed
+    } else if (!same_stdio(x->stdio, slot.stdio)) {
+      closing.emplace_back(sub, false); // IO-4 ... and another stdio:
     } else if (asks_answered(sub, slot)) {
       closing.emplace_back(sub, false); // 4.5 the user allowed what it asked for: again, resumed
     } else if (sheet_answered(sub, slot)) {
@@ -12691,6 +12826,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      slot.stdio = x.stdio;
       // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
       const MountSlot *const in = slot_around(x.scope);
       slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
@@ -13117,6 +13253,8 @@ void Runtime::Impl::refresh_withdrawals() {
   for (const auto &[sub, g] : load_grants_)
     visit(sub, g);
   withdrawn_ = std::move(next);
+  if (!changed.empty())
+    mount_streams_changed_ = true; // IO-4: delegate.stdin may be among them
   for (const std::string &sub : changed) {
     // Its on_tick: starts again, so its (has? ...) answers as it holds now (a program started from
     // now on reads the new grants as it starts; one already running keeps what it started with).
@@ -20364,6 +20502,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   // queued stays. A global's state is the app's, and stays; a document at the app's root has no
   // prefix, and every key is its own. Its stdout and stderr are written first, and the stdin none
   // of its programs has read is kept for the next (IO-3).
+  const std::vector<std::string> scopes = m_->stdio_scopes();
   m_->reset_stdio();
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
@@ -20415,6 +20554,10 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  // A program the reload leaves running (a module's on_tick:, an open application) is bound
+  // already: what it prints is written from here on too.
+  for (const std::string &scope : scopes)
+    m_->stdio_for(scope);
   return warnings;
 }
 
@@ -21027,6 +21170,160 @@ std::string Runtime::Impl::mount_of(const std::string &scope) const {
 }
 
 cvc::state_exec::stdio_ptr Runtime::Impl::stdio_for(const std::string &scope) {
+  if (scope == prefix)
+    return own_stdio_for(scope);
+  if (const auto b = mount_bindings_.find(scope); b != mount_bindings_.end())
+    return b->second;
+  const auto m = mount_streams_.find(scope);
+  cvc::state_exec::stdio_ptr made = m != mount_streams_.end() && m->second.spec
+                                        ? make_mount_stdio(scope, m->second)
+                                        : own_stdio_for(scope);
+  return mount_bindings_[scope] = std::move(made);
+}
+
+void Runtime::Impl::note_mount_stdio(const std::string &sub, const std::string &parent,
+                                     const Widget &w, bool repeated) {
+  MountStreams &m = mount_streams_[sub];
+  if (m.parent == parent && m.spec == w.stdio && m.grants == w.grants &&
+      m.links.size() == w.links.size())
+    return;
+  m = {parent, w.stdio, w.grants, w.links, repeated};
+  if (repeated && mount_bindings_.count(sub))
+    refresh_mount_stdio();
+}
+
+cvc::state_exec::stdio_ptr Runtime::Impl::make_mount_stdio(const std::string &scope,
+                                                           const MountStreams &m) {
+  namespace se = cvc::state_exec;
+  const se::stdio_ptr own = own_stdio_for(scope);
+  const se::stdio_ptr up = stdio_for(m.parent);
+  // What is not given, and what can't be: its own, its stdin at its end.
+  const auto its_own = [&](se::stdio_name n) {
+    return own                       ? (*own)[n]
+           : n == se::stdio_name::in ? se::stdio_slot::null(/*host_owned=*/true)
+                                     : se::stdio_slot::host();
+  };
+  const auto slot = [&](se::stdio_name n) {
+    const std::optional<se::stdio_spec> &v = m.spec->at(n);
+    if (!v)
+      return own ? (*own)[n] : se::stdio_slot::host();
+    switch (v->primary.k) {
+    case se::stdio_target::kind::own:
+      return own ? (*own)[n] : se::stdio_slot::host();
+    case se::stdio_target::kind::null:
+      return se::stdio_slot::null(n == se::stdio_name::in);
+    case se::stdio_target::kind::inherit: {
+      if (n == se::stdio_name::in) { // delegate.stdin, as it holds it now
+        const MountGrants *g = grants_of(scope);
+        if (!g) // a repeat:'s instance
+          g = m.grants.get();
+        if (!g || !g->holds("delegate.stdin"))
+          break;
+      }
+      se::stdio_slot s = up ? (*up)[n] : se::stdio_slot::host();
+      s.granted = s.k == se::stdio_slot::kind::channel; // the giver's: not the module's to close
+      return s;
+    }
+    case se::stdio_target::kind::to: {
+      // The key a program of the scope that loads it gets for the name, and checked as it is. The
+      // channels granted to that scope are planted first: it may not have been drawn yet.
+      for (auto p = mount_streams_.find(m.parent); p != mount_streams_.end();
+           p = mount_streams_.find(p->second.parent))
+        if (!p->second.links.empty() && wired_mounts.insert(p->first).second)
+          wire_holes(p->second.parent, p->first, p->second.links);
+      const std::string where = std::string("stdio: ") + se::to_string(n);
+      try {
+        se::channel_policy policy = channel_policy_;
+        if (const ScopePrincipal who = scope_principal(app, m.parent); !who.local())
+          policy.sandbox = who.principal;
+        se::intrinsics_context ictx;
+        ictx.sched = &current_sched();
+        ictx.channels = &policy;
+        se::apply_chroot(ictx, cvc::state::instance(app), m.parent);
+        se::stdio_slot s =
+            se::stdio_channel_slot(&ictx, v->primary.channel, n, where, where.c_str());
+        s.granted = true;
+        return s;
+      } catch (const std::exception &e) {
+        warn_once(
+            "ari: mount '" + mount_of(scope) + "': " + e.what() +
+            (n == se::stdio_name::in ? " — its stdin is at its end" : " — it is the module's own"));
+      }
+      break;
+    }
+    }
+    return its_own(n);
+  };
+  se::stdio_slot in = slot(se::stdio_name::in), out = slot(se::stdio_name::out),
+                 err = slot(se::stdio_name::err);
+  if (!in.bound() && !out.bound() && !err.bound())
+    return nullptr;
+  return std::make_shared<const se::stdio_binding>(std::move(in), std::move(out), std::move(err),
+                                                   /*made_by_host=*/true);
+}
+
+void Runtime::Impl::refresh_mount_stdio() {
+  namespace se = cvc::state_exec;
+  // Outermost first (a scope sorts before the ones inside it), as one may copy its parent's.
+  std::vector<std::string> scopes;
+  for (const auto &[scope, b] : mount_bindings_)
+    scopes.push_back(scope);
+  for (const std::string &scope : scopes) {
+    const se::stdio_ptr had = std::move(mount_bindings_[scope]);
+    mount_bindings_.erase(scope);
+    const se::stdio_ptr now = stdio_for(scope);
+    static const se::stdio_slot host;
+    bool same = true;
+    for (const se::stdio_name n : {se::stdio_name::in, se::stdio_name::out, se::stdio_name::err})
+      same = same && (had ? (*had)[n] : host) == (now ? (*now)[n] : host);
+    if (same)
+      mount_bindings_[scope] = had; // its first uses are recorded there
+    else
+      stop_programs(scope, /*alone=*/true);
+  }
+}
+
+cvc::state_exec::stdio_sink Runtime::Impl::given_init_sink(const std::string &scope,
+                                                           cvc::state_exec::stdio_sink own,
+                                                           std::size_t &past,
+                                                           std::size_t &dropped) {
+  namespace se = cvc::state_exec;
+  const se::stdio_ptr given = stdio_for(scope);
+  se::stdio_sink sink = own;
+  sink.room = nullptr;
+  sink.gone = [this, given, gone = own.gone](se::stdio_name n) {
+    const se::stdio_slot s = given ? (*given)[n] : se::stdio_slot::host();
+    if (s.k == se::stdio_slot::kind::channel && s.granted)
+      return current_sched().get_channel_stats(s.key).closed;
+    return gone && gone(n);
+  };
+  sink.write = [this, given, write = std::move(own.write), &past,
+                &dropped](se::stdio_name n, const se::value_t &msg) {
+    const se::stdio_slot s = given ? (*given)[n] : se::stdio_slot::host();
+    if (s.k == se::stdio_slot::kind::null)
+      return;
+    if (s.k != se::stdio_slot::kind::channel || !s.granted) {
+      write(n, msg);
+      return;
+    }
+    // Into the channel, past what it holds, as a print that can't park is, and no further than
+    // what a mount's init: may write into a full output (kMountInitBytes).
+    past += se::stdio_payload(msg).size();
+    se::async_scheduler &home = current_sched();
+    try {
+      const se::async_scheduler::pump_owner_scope token(home);
+      if (past > kMountInitBytes ||
+          home.deliver_past_capacity(s.key, se::stdio_sent_on(msg, s.key)) == -1)
+        ++dropped;
+    } catch (const std::runtime_error &) { // another thread holds it this moment
+      if (past > kMountInitBytes || !home.post_message(s.key, se::stdio_sent_on(msg, s.key)))
+        ++dropped;
+    }
+  };
+  return sink;
+}
+
+cvc::state_exec::stdio_ptr Runtime::Impl::own_stdio_for(const std::string &scope) {
   namespace se = cvc::state_exec;
   if (!stdio_on_)
     return nullptr;
@@ -21202,6 +21499,7 @@ void Runtime::Impl::reset_stdio() {
       stdin_unread_ = s.driver->take_unread();
   }
   stdio_.clear();
+  mount_bindings_.clear();
 }
 
 void Runtime::set_stdio(DocumentStdio io) {
@@ -21211,9 +21509,7 @@ void Runtime::set_stdio(DocumentStdio io) {
   }
   assert_outside_pump(m_->app, m_->group_.get());
   Impl &m = *m_;
-  std::vector<std::string> scopes; // whose programs may be running, bound already
-  for (const auto &[scope, s] : m.stdio_)
-    scopes.push_back(scope);
+  const std::vector<std::string> scopes = m.stdio_scopes(); // whose programs are bound already
   m.reset_stdio();
   m.pump_guests(true); // to the ends they were written for
   m.guest_sinks_.clear();
@@ -21230,9 +21526,7 @@ void Runtime::clear_stdio() {
   Impl &m = *m_;
   if (!m.stdio_on_)
     return;
-  std::vector<std::string> scopes;
-  for (const auto &[scope, s] : m.stdio_)
-    scopes.push_back(scope);
+  const std::vector<std::string> scopes = m.stdio_scopes();
   m.reset_stdio();
   m.guests_.set(nullptr); // what writes beside the programs does it itself again
   m.pump_guests(true);

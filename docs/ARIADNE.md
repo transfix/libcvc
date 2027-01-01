@@ -4815,6 +4815,7 @@ entry's warning already says so. An entry is one of:
   | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
   | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
   | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
+  | `delegate.stdin` | reads the `stdin` of the document that loads it, where that passes it on with `stdio: {stdin: inherit}` (§9.9) |
   | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
   | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
   | `extend.tray` | has its tray icons join the parent's tray |
@@ -8546,6 +8547,8 @@ root:
   pointer over its own windows, `delegate.signals` its `on_signal:` for the signals passed on to
   it (§6.8 says which, and when). Without the token each is ignored with a warning, as before.
 - `argv:` is the module's command line, parsed by its own `args:` block (§5.6).
+- `stdio:` is where its `stdin`, `stdout` and `stderr` go: `{stdout: inherit, stderr: {to: errors}}`
+  (§9.9). Without it they are its own.
 
 The parent's input still comes first: its `on_key:` sees every key, and a key one of its `keys:`
 bindings has never reaches a module. The parent can also pass on what the module needs through a
@@ -9101,6 +9104,8 @@ shell.apps.<id>.limits.own_max.<cap>      the most it may set that cap to itself
 shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
 shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
 shell.apps.<id>.argv              its command line (§5.6)
+shell.apps.<id>.stdio.<name>      where its stdin, stdout or stderr goes, over the slot's stdio:
+                                    (§9.9): inherit, own, null, or a channel at .to
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
@@ -9942,7 +9947,8 @@ A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-i
 refused, as `spawn-isolated` is. A snapshot carries no binding, so what may move is a process that
 has only the one its host gave it:
 
-- The `snapshot` verb takes one, and `restore` gives the process its restorer's. It refuses a
+- The `snapshot` verb takes one, a module's as its `stdio:` gives it (§9.9) too, and `restore`
+  gives the process its restorer's. It refuses a
   process that a program rebound (`spawn-opts`), one waiting in `(read-line)` and one waiting to
   print to a full `stdout`: a `RuntimeError` with the `reason` `"channel flow"`.
 - A sandboxed application moves to a process of its own (§6.8). The binding stays behind, and what
@@ -12137,8 +12143,8 @@ beside other work, `spawn` a program that loops on `(read-line)`.
 **Input.** `stdin` gives a line a message, its newline kept, so a filter that sends on what it reads
 changes nothing; a last line without a newline comes as it is. `--stdin-bytes` gives the bytes as
 they come instead, in chunks of at most 64 KiB, for input that isn't text. At the end `(read-line)`
-gives nil. Only the outermost document's programs read it: a mounted module's `stdin` is at its end,
-and so is `init:`'s, which can't wait for input.
+gives nil. Only the outermost document's programs read it, unless it passes it on (`stdio:`, below):
+a mounted module's `stdin` is at its end, and so is `init:`'s, which can't wait for input.
 
 **Output.** What the document writes goes out byte for byte, in order, to a pipe or a file. On
 Windows too: a newline stays a newline. Toward a terminal its control characters are escaped
@@ -12159,6 +12165,55 @@ A full `stderr` drops what doesn't fit instead, and never holds a program up. An
 caps (`ariadne.limits.action_max_time`, 0.1 s by default, covers its wait for room too, and
 `action_max_steps`), and so do the programs it spawns. An `on_tick:` program and what it spawns have
 no such limit, so write a filter there.
+
+**A module's streams: `stdio:`.** A `load:`, and a `mounts:` slot, says where the module's three
+go ([`mount_stdio.h`](../inc/cvc/ariadne/mount_stdio.h)):
+
+```yaml
+channels: [errors]
+root:
+  - load: tool.ari
+    as: tool
+    stdio:
+      stdout: inherit          # this document's stdout
+      stderr: {to: errors}     # a channel of this document's, which it reads
+      stdin: null              # at its end
+  - mounts: apps
+    stdio: {stdout: {to: errors}}   # every application's; an entry's own goes over it
+```
+
+| Value | `stdout`, `stderr` | `stdin` |
+|---|---|---|
+| `own` (the default) | the module's own, which the host writes beside the document's, labelled | at its end |
+| `inherit` | the loading document's own stream | the same, with `delegate.stdin` (below) |
+| `null` | thrown away | at its end |
+| `{to: ch}` | the loading document's channel `ch`, which it reads as any other | what the document sends on `ch` |
+
+- **One direction.** The module may send on the `stdout` and `stderr` it is given and receive on
+  the `stdin`, and nothing else. It can't read what the document writes there, and it can't close
+  the stream. What it prints carries its scope (`(get-attr m "scope")`), and a line of a module
+  that inherits the document's `stdout` keeps its label: `[includes.tool] line`.
+- **`{to: ch}`** names a channel as a program of the loading document does, and is checked as that
+  program's `msg-send` (or, for `stdin`, `msg-recv`) is: its grants, a strict channel policy, the
+  sandbox. The channel's own `capacity:` and `full:` (§8.4) hold for it. One the document may not
+  use that way is said in a warning, and the stream stays the module's own.
+- **`stdin: inherit` needs the `delegate.stdin` grant**, as keys need `delegate.keys`: what is typed
+  is the outermost document's. A `load:` that passes it on without `grants: [delegate.stdin]` is
+  refused. A module that doesn't ask for it in its `requires:` reads nothing, which the load says.
+  Of a slot's applications the ones that hold the token read it. Once the user withdraws it
+  (Permissions..., §6.8), every program of the module stops, and what starts again finds its
+  `stdin` at its end, in the modules it passed it on to as well.
+- **Programs the module starts** have its streams, as any child has its parent's (§8.5). Its
+  `init:` has them too, its `stdin` at its end: what `init:` prints past 1 MiB is dropped, and said.
+- **A reload** that changes a module's `stdio:` stops that module's programs, which start again with
+  the new one. One that leaves it alone stops nothing. An entry whose `stdio` changes is closed and
+  opened again, resumed.
+- **With no stdio of the host's** (`ari test`, a host that set none) `null` and `{to: ch}` work the
+  same, so a document's tests can read what its modules print.
+- **Not yet:** an application in a process of its own (§6.8) keeps its own streams: what it prints
+  goes to that process's log, a `stdio:` that gives it any other is warned about as it opens, and a
+  running one isn't moved to a process of its own. A WebAssembly guest's output is its host's
+  (§12), whatever the `stdio:` of the module that loads it.
 
 **The end.** The run ends, and gives what is left of its output 2 seconds to go out, when:
 

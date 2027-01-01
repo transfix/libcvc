@@ -23,6 +23,10 @@ constexpr GrantToken kTokens[] = {
      "its on_signal: runs for the signals passed on to it: an interrupt (Ctrl-C) while it has the "
      "focus, a request to end (SIGTERM, SIGHUP) always; a list in grants: limits which",
      "be told when it is interrupted, or when the shell is asked to end"},
+    {"delegate.stdin",
+     "it reads the standard input of the document that loads it, where that passes it on "
+     "(stdio: {stdin: inherit})",
+     "read what you type or pipe into the shell's standard input"},
     {"extend.menubar", "it may add items to the parent's menus", "add items to the shell's menus"},
     {"extend.tray", "its tray icons join the parent's tray", "show icons in the shell's tray"},
     {"extend.context_menu", "it may add items to the right-click menus the parent opens to it",

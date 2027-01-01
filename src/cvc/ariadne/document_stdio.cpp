@@ -11,6 +11,24 @@ namespace ariadne {
 
 namespace se = cvc::state_exec;
 
+namespace {
+// Whose line it is, as its label says it: its sender's scope under the document's, so a module's
+// own (`mount`), and one further in that writes to this module's stream (stdio: {stdout:
+// inherit}), each have theirs. `own` is the stream's scope, `from` the sender's, which the runtime
+// put on the message. What neither names is the stream's: "" for the document itself.
+std::string line_source(const std::string &own, const std::string &mount, const std::string &from) {
+  const std::string doc =
+      own.size() > mount.size() ? own.substr(0, own.size() - mount.size() - !mount.empty()) : "";
+  if (from.empty() || from == own)
+    return mount;
+  const bool inside = own.empty() || (from.size() > own.size() && from[own.size()] == '.' &&
+                                      from.compare(0, own.size(), own) == 0);
+  if (!inside)
+    return mount.empty() ? from : mount;
+  return doc.empty() ? from : from.substr(doc.size() + 1);
+}
+} // namespace
+
 DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin) {
   DocumentStdio io;
   io.in = read_stdin ? &edge : nullptr;
@@ -18,10 +36,9 @@ DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin) {
     se::stdio_edge_sink_options o;
     o.own_scope = own;
     o.mounted = !mount.empty();
-    // A mount's is labelled with the mount, whatever scope inside it sent it. On the document's
-    // own keys a message from elsewhere (a host's, another document's through a '/' name) is
-    // labelled with where it came from.
-    o.label = [mount](const std::string &scope) { return mount.empty() ? scope : mount; };
+    // On the document's own keys a message from elsewhere (a module's that inherits them, a host's)
+    // is labelled with where it came from.
+    o.label = [own, mount](const std::string &from) { return line_source(own, mount, from); };
     return se::stdio_edge_sink(edge, std::move(o));
   };
   return io;
@@ -30,9 +47,11 @@ DocumentStdio edge_stdio(se::stdio_edge &edge, bool read_stdin) {
 DocumentStdio line_stdio(StdioLineFn line) {
   DocumentStdio io;
   auto fn = std::make_shared<const StdioLineFn>(std::move(line));
-  io.sink = [fn](const std::string &, const std::string &mount) {
+  io.sink = [fn](const std::string &own, const std::string &mount) {
     se::stdio_sink sink;
-    sink.write = [fn, label = se::stdio_label(mount)](se::stdio_name n, const se::value_t &msg) {
+    sink.write = [fn, own, mount](se::stdio_name n, const se::value_t &msg) {
+      const std::string label =
+          se::stdio_label(line_source(own, mount, se::stdio_scope(msg).value_or(std::string())));
       se::each_stdio_line(se::stdio_payload(msg),
                           [&](std::string_view one) { (*fn)(n, label, one); });
     };

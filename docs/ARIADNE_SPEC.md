@@ -323,6 +323,30 @@ entries may get (below).
   entry does (§5.1): a `load:` module's refuses the document, and a `mounts:` entry's refuses that
   entry. An optional one warns.
 
+**Stdio.** `stdio:` on a `load:` site or a `mounts:` slot is a map of `stdin`, `stdout` and
+`stderr`, each `inherit`, `own` (the default, and a name that is left out), `null` (the YAML null
+or the word) or `{ to: <channel> }`. It gives every process of the mount its binding of that name
+(§11.6, *stdin, stdout and stderr*):
+
+- `own`: the mount's own channel, which the host writes; for `stdin`, its end. `null`: nothing; for
+  `stdin`, its end.
+- `inherit`: the loading scope's binding of the name, the host's path where it has none. `stdin`
+  asks for the mount to hold `delegate.stdin`, else it is at its end. A `load:` site whose grants
+  do not give `delegate.stdin` and that says `stdin: inherit` refuses its document, as a required
+  token not granted does; in a mounted document, it refuses that mount. A slot that neither grants
+  nor asks it warns.
+- `{ to: <channel> }`: the key a program of the loading scope gets for that name, which must be one
+  it may send on (`stdout`, `stderr`) or receive on (`stdin`). Otherwise a warning says why and the
+  name is `own`. The names `stdin`, `stdout` and `stderr`, and one with a `#`, warn and are `own`.
+  A strict channel lint counts the channel as one the document uses.
+- A stream of the loading scope's is used in its one direction and never closed by the mount.
+- An entry's `stdio.<name>`, a word or a channel at `stdio.<name>.to`, goes over its slot's. An
+  entry whose stdio changes is closed and opened again, its state kept and its `init:` not run
+  again. When a reload, or a token the user withdrew, changes what a mount is given, the programs
+  of that scope stop, and its `on_tick:` starts again.
+- An application in a process of its own has that process's streams, whatever its `stdio:`, which
+  warns when it gives any but `own`; and one given any but `own` is not moved to one.
+
 **`functions:`** are `(defun …)` forms every program of the document can call. Imported
 functions come first, then the document's own. A document's own function replaces an imported
 one of the same name, without a warning unless the one it replaces was granted to it by a mount,
@@ -5555,8 +5579,9 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 - A server document's (`arisrv --doc`) go to the relay's log, always labelled and escaped, from
   `init:` on. A step's lines are capped, and what is past the cap is dropped and counted. `stdin` is
   at its end.
-- A mounted module's `stdin` is at its end, and its output is always escaped and labelled with the
-  mount, a line at a time.
+- A mounted module's `stdin` is at its end and its output is its own, unless its `stdio:` gives it
+  others (§4.4). What it writes to the host is always escaped and labelled with its mount, a line at
+  a time.
 - `init:`'s `stdin` is at its end. What it writes goes out as it runs, in order with what follows.
 - When `stdout`'s reader leaves, the channel closes with the code `gone`, and a headless run ends
   with status 141, unless an `on_signal:` program takes the `SIGPIPE` that says so.
@@ -6832,7 +6857,7 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 `(has? name)`. Both answer the same question for one name, which is one of:
 
 - **A grant token**, what a mounted document asks of the document that loads it: `delegate.keys`,
-  `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
+  `delegate.pointer`, `delegate.signals`, `delegate.stdin`, `extend.menubar`, `extend.context_menu`,
   `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
   `request.main_view`, `request.main_window`, `request.open`, `net.origin`, `proc.run`. A mount
   holds a token when it

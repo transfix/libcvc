@@ -1990,6 +1990,8 @@ namespace {
 // and so would one left on today's path. Hosts' own snapshots and the coordinator's migrate have
 // no restorer to give one, and keep refusing any binding.
 bool only_host_edge(const stdio_binding &b) {
+  if (b.host_made) // IO-4: every process of its chroot has this binding, the restorer's too
+    return true;
   for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
     if (!b[n].host_owned)
       return false;

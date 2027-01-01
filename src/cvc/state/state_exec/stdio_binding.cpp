@@ -52,6 +52,17 @@ std::optional<std::string_view> stdio_key_root(std::string_view key) noexcept {
   return head.substr(0, head.size() - kChannels.size());
 }
 
+value_t stdio_sent_on(const value_t &msg, const std::string &key) {
+  const dict_ptr *d = std::get_if<dict_ptr>(&msg.v);
+  std::vector<std::pair<std::string, value_t>> out;
+  if (d && *d)
+    for (const auto &[k, v] : **d)
+      out.emplace_back(k, k == "path" ? value_t(key) : v);
+  else
+    out = {{"status", value_t(std::string("delivered"))}, {"path", value_t(key)}, {"payload", msg}};
+  return make_dict(std::move(out));
+}
+
 std::string stdio_payload(const value_t &msg) {
   const value_t *v = &msg;
   if (const auto *d = std::get_if<dict_ptr>(&msg.v)) {

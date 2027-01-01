@@ -27,6 +27,7 @@
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/mount_stdio.h>
 #include <cvc/ariadne/requires.h>    // free_heads: a granted function brings the ones it calls
 #include <cvc/ariadne/sandbox.h>     // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
 #include <cvc/ariadne/saved_settings.h> // saved: (ARIADNE_SHELL.md 4.13)
@@ -570,6 +571,7 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  std::shared_ptr<const MountStdio> site_stdio; // ... and its stdio: (IO-4)
   // load_mount's: the fragment opens as a mounts: entry, an application, so its relay: block is
   // carried for the host to join (transfix/libcvc#1683), and its saved: keys for the host to keep
   // (#2030). Read for the top site alone.
@@ -5162,6 +5164,61 @@ bool mounted_main_canvas(const YAML::Node &frag) {
   return mw && mw.IsMap() && mw["show"] && mw["show"].IsScalar() && mw["show"].Scalar() == "canvas";
 }
 
+// IO-4 (mount_stdio.h, docs/ARIADNE.md 9.9) `stdio:` on a load: or a mounts:, `v`: a map of stdin,
+// stdout and stderr, each a value of stdio_spec.h's. One that isn't warns, and that name is the
+// module's own. Null when it gives none. `where` names the site in a warning.
+CVC_ARI_NOINLINE std::shared_ptr<const MountStdio> parse_stdio(Ctx &ctx, const YAML::Node &v,
+                                                               const std::string &where) {
+  namespace se = cvc::state_exec;
+  if (!v)
+    return nullptr;
+  if (!v.IsMap()) {
+    ctx.warn("ari: " + where + "stdio: is a map of stdin, stdout and stderr — ignored");
+    return nullptr;
+  }
+  // YAML's null is the word; an extension key is the author's own.
+  const auto value = [](const auto &self, const YAML::Node &n, int depth) -> se::value_t {
+    if (n.IsNull())
+      return se::value_t(std::string("null"));
+    if (n.IsScalar())
+      return se::value_t(n.Scalar());
+    if (depth == 0)
+      return se::value_t();
+    if (n.IsSequence()) {
+      std::vector<se::value_t> items;
+      for (const YAML::Node &i : n)
+        items.push_back(self(self, i, depth - 1));
+      return se::make_list(std::move(items));
+    }
+    std::vector<std::pair<std::string, se::value_t>> entries;
+    for (const auto &kv : n)
+      if (kv.first.IsScalar() && kv.first.Scalar().rfind("x-", 0) != 0)
+        entries.emplace_back(kv.first.Scalar(), self(self, kv.second, depth - 1));
+    return se::make_dict(std::move(entries));
+  };
+  MountStdio s;
+  for (const auto &kv : v) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (key.rfind("x-", 0) == 0)
+      continue;
+    se::stdio_name name;
+    if (!se::parse_stdio_name(key, name)) {
+      ctx.warn("ari: " + where + "stdio: '" + key + "' is not stdin, stdout or stderr — ignored");
+      continue;
+    }
+    se::stdio_spec one;
+    std::string why;
+    if (!se::parse_stdio_spec(name, value(value, kv.second, 3), one, why))
+      ctx.warn("ari: " + where + "stdio: " + why + " — it is the module's own");
+    else if (!one.copies.empty())
+      ctx.warn("ari: " + where + "stdio: " + key +
+               ": tee: is not built yet — it is the module's own");
+    else
+      s.at(name) = std::move(one);
+  }
+  return s.empty() ? nullptr : std::make_shared<const MountStdio>(std::move(s));
+}
+
 CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::string &uri,
                                    const YAML::Node &frag, Ctx &sub, Widget &w) {
   for (const std::string &m : sub.warnings)
@@ -5288,6 +5345,15 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       ctx.warn(not_held(uri, "keys:", "delegate.keys"));
   }
   w.grants = std::move(grants);
+  // IO-4 where its stdin, stdout and stderr go. Its stdin is the one of this document only with
+  // delegate.stdin: a load: that passes it on without granting that is refused where the grants
+  // are checked (app_runtime.cpp), and a module that doesn't ask for it reads nothing.
+  w.stdio = ctx.site_is_app ? ctx.site_stdio : parse_stdio(ctx, n["stdio"], "load '" + uri + "': ");
+  if (w.stdio && w.stdio->passes_stdin() && !ctx.site_is_app &&
+      w.grants->granted.has("delegate.stdin") && !w.grants->holds("delegate.stdin"))
+    ctx.warn("ari: load '" + uri +
+             "': stdio: stdin: inherit reaches a module that does not ask for it — its stdin is "
+             "at its end (list delegate.stdin in its requires:)");
   // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
   // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
   // the Settings window of the document that loads it while it runs. A main_window: that shows a
@@ -5594,7 +5660,15 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
   spec->base = ctx.base_dir;
   // ARIADNE_SHELL.md 4.5 the most any of its applications may get (the defaults without grants:),
   // bounded by what this document holds when the Runtime opens one.
-  spec->grants = std::make_shared<const GrantSet>(parse_grants(ctx, n, "mounts: ", true));
+  auto given = std::make_shared<const GrantSet>(parse_grants(ctx, n, "mounts: ", true));
+  // IO-4 where its applications' stdin, stdout and stderr go, an entry's own stdio over it. Its
+  // stdin reaches the ones that hold delegate.stdin: with that neither granted nor asked, none.
+  spec->stdio = parse_stdio(ctx, n["stdio"], "mounts: ");
+  if (spec->stdio && spec->stdio->passes_stdin() && !given->has("delegate.stdin") &&
+      !given->ask.count("delegate.stdin"))
+    ctx.warn("ari: mounts: stdio: stdin: inherit reaches no application without grants: "
+             "[delegate.stdin] — their stdin is at its end");
+  spec->grants = std::move(given);
   w.mounts = std::move(spec);
 }
 
@@ -8076,6 +8150,14 @@ void refs_from_widget(const Widget &root, std::vector<std::string> &out) {
     todo.pop_back();
     refs_from_script(w->on, out);
     refs_from_script(w->tick_script, out);
+    // IO-4 a channel its stdio: names is one the document uses. One a repeat: makes ({to: row_{i}})
+    // is known as it runs, where the document's channel policy checks it.
+    for (const MountStdio *s : {w->stdio.get(), w->mounts ? w->mounts->stdio.get() : nullptr})
+      if (s)
+        for (const std::optional<cvc::state_exec::stdio_spec> &v : {s->in, s->out, s->err})
+          if (v && v->primary.k == cvc::state_exec::stdio_target::kind::to &&
+              v->primary.channel.find('{') == std::string::npos)
+            out.push_back(v->primary.channel);
     for (auto c = w->children.rbegin(); c != w->children.rend(); ++c)
       todo.push_back(&*c);
   }
@@ -8672,6 +8754,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    ctx.site_stdio = req.stdio;
     ctx.site_is_app = true;
     // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
     if (!req.principal.empty() && sandboxed_principal(req.principal)) {
