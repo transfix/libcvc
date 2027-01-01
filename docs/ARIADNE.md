@@ -3963,7 +3963,8 @@ request waits with it, which `stop` drops. A file named in `source.file` is read
 dataset's place, until `source.file` is emptied again. A mesh_lab takes points alone too (the
 skeleton and the other tools read only the vertices); an fe_lab needs the whole volume in memory. An
 fe_lab given no isovalue meshes at the middle of the volume's range, and moves a solid mesh's there
-again when a new volume never reaches it.
+again when a new volume never reaches it (a 0 in the key before the first volume is a slider's seed,
+not a choice). A sandboxed document's lab follows keys in the document's own scope only.
 
 The results go back the same way. A mesh_lab's shown mesh is on the data channel at `<node>.mesh`,
 and an fe_lab's at `<node>.elements` (the tetrahedra or hexahedra) and `<node>.boundary` (their outer
@@ -7442,7 +7443,9 @@ colour off. A `color` picker's key (`"r,g,b"`) can colour another widget directl
   `color` is the last widget type the loader looks for, `color:` beside `button:` is that button's
   colour. The picker shows a field per channel; with `fmt: hex` it shows one `#rrggbb` field beside
   its swatch instead (`Backend::color_hex`; a backend without one draws the default picker), as the
-  `volume_grid` component's class tables do. Its key holds `r,g,b` either way.
+  `volume_grid` component's class tables do. Its key holds `r,g,b` either way. Its first frame seeds
+  an empty key with `def:` (white when it has none); `def: ""` leaves the key empty until a colour
+  is picked, for a key whose being empty means something (`viewers.main.background`).
 
 **Backends.**
 
@@ -8360,16 +8363,21 @@ writes there (§5.17):
 - The name field starts with `name`, and keeps it as the user walks the folders. A name typed
   without an extension takes `accept`'s first, and one of another kind is refused. The name's
   extension is the format `data-save` writes.
-- A file that is there already is asked about (`surface.off is there already. Replace it?`), and is
-  written over only after **Replace**. Picking the place writes nothing.
-- It stays within the document's file access, as opening does: a sandboxed document saves among
-  its own files only, and no link leads out of them.
+- A file that is there when the place is picked is asked about (`surface.off is there already.
+  Replace it?`), and is picked only after **Replace**. Picking the place writes nothing, and a save
+  that fails part way leaves the old file as it was.
+- It stays within the document's file access, as opening does: a sandboxed `file:` document saves
+  among its own files only, and no link leads out of them. A `remote:` one has none to write, and
+  the dialog raises rather than open.
 - In a browser page Save puts the file among the page's private files, where the open dialog lists
   it, and a **Download** button answers with a download instead. `data-save` waits for the page to
   have written it, and raises when it could not.
 - The handle is good for more than one save, so a program can offer Save beside Save as, until
-  `(file-forget H)`. Only programs of the document that asked may write there: to another
-  principal's it names nothing. It reads nothing: `data-open` and `http-upload` refuse it.
+  `(file-forget H)`. Only programs that run as the principal that asked may write there or forget it
+  (local documents all run as one, `local`): to another's it names nothing. It reads nothing:
+  `data-open` and `http-upload` refuse it.
+- An application in a process of its own asks with the verb: a handle a `file_dialog:` widget
+  writes to its `bind:`, to open or to save, is not one that process was given.
 
 **Stacking.** A dialog opened while another is open goes over it: the one under it is drawn
 disabled until the top one is answered. A dialog is over every window of the document, a modal
