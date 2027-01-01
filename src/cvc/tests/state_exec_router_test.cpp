@@ -6871,7 +6871,7 @@ std::vector<int> s2ck_local_pids(async_scheduler &sched, const std::string &owne
 
 // A (ps) row's keys, in local (ps)'s order.
 std::vector<std::string> s2ck_ps_keys() {
-  return {"pid", "name", "status", "priority", "uid", "steps", "scope", "owner"};
+  return {"pid", "name", "status", "priority", "uid", "steps", "scope", "owner", "os"};
 }
 
 } // namespace

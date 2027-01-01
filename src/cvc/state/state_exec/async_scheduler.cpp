@@ -2408,6 +2408,10 @@ channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
     if (q != pending_messages_.end())
       for (const value_t &m : q->second)
         s.bytes += detail::message_bytes(m);
+    if (const channel_end *const end = channel_closed(key)) { // IO-9b: a reserved key that ended
+      s.closed = true;
+      s.end = *end;
+    }
     return s;
   }
   s.state = true;

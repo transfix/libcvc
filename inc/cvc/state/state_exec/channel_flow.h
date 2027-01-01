@@ -330,7 +330,7 @@ public:
   const channel_end *end_of(const std::string &key) const noexcept;
   /// Whether only the host sends on `key` (channel_flow_policy::host_sends).
   bool host_sends(const std::string &key) const noexcept {
-    const entry *const e = reserved_.empty() ? nullptr : find(key);
+    const entry *const e = find(key);
     return e && e->policy && e->policy->host_sends;
   }
   /// Forget a reserved key that is closed, once its queue is drained (the caller's to know).
