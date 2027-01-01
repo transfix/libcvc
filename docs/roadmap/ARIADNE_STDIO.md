@@ -15,8 +15,8 @@ after MC.9-MC.11. The scheduler part (`msg-close`, `capacity:` and `full:`, the 
 `msg-stats`) is built ([ARIADNE.md](../ARIADNE.md) §8.3,
 [`channel_flow.h`](../../inc/cvc/state/state_exec/channel_flow.h)); until the codec part, a move
 refuses a process or family with channel state. IO-1b's first part, `tee:` on `channels:`, is
-built too ([ARIADNE.md](../ARIADNE.md) §8.4, 5.5.1's last item); its second, copies on link holes,
-waits for Joe. IO-2's core is built too: the binding
+built too ([ARIADNE.md](../ARIADNE.md) §8.4, 5.5.1); its second, a `tee:` on a sub-app's `stdio:`,
+is built in IO-4e, without link holes (5.5.1's last item). IO-2's core is built too: the binding
 ([`stdio_binding.h`](../../inc/cvc/state/state_exec/stdio_binding.h)), `spawn-opts` and
 `spawn-isolated-opts` (IO-Q1 (a)), `(stdio)`, `print` and `eprint` through it, `read-line`, and the
 scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exec/stdio_pump.h);
@@ -81,7 +81,8 @@ The questions, then:
 - **Later, through the same names:** WASM guests' WASI fds 0-2, out-of-process sub-apps (SH17),
   and piping to another participant through the relay.
 - **Tee (Joe: observers, and a DSL `tee:`).** A channel's declaration, or a name on `stdio:`, can
-  list channels that each get a copy of every message.
+  list channels that get copies: on a declaration, of every message the channel takes; on a
+  sub-app's `stdio:`, of what that sub-app itself sends, and no more.
   - The primary keeps its own reader and policy.
   - A copy is one hop. It parks the sender only if its channel is declared `wait` (5.5.1).
 - **OS programs (Joe: `proc-run` now).** `(proc-run ...)` runs a program the host allows, its
@@ -716,15 +717,23 @@ Joe chose both: observers stay, and documents get a `tee:` key now.
       stdio:
         stdout: {tee: [inherit, {to: tool_log}]}    # the parent's stdout, and a copy to tool_log
     ```
-- **How it lowers.**
-  - The primary lowers as 5.5 says: a link hole to one target.
-  - The copies go:
-    - on a link hole, as a list beside its target (`LinkHole` gains `copies`);
-    - on a declared channel, into its policy record beside `capacity` and `full:` (IO-1).
-  - Delivery gains one loop, and only on keys that declare a policy or sit behind such a hole.
-    An undeclared key's path doesn't change (R8).
-  - `resolve_channel`, the loader's grant lowering and the lint stay as they are. They check
-    each copy as they check a target.
+- **Whose messages are copied** depends on where the tee is written:
+  - **On a sub-app's `stdio:`, only what the sub-app itself sends through that stream** (Joe,
+    2026-12-31: "Only the sub-app's"). In the example, `tool_log` gets what `tool.ari` prints. What
+    the parent, or another sub-app, prints on the same stdout is not copied to it.
+  - **On `channels:`, every message the channel takes**, whoever sent it (#2087).
+- **How it lowers.** The copies always go into a channel's policy record, beside `capacity` and
+  `full:` (IO-1):
+  - for `channels:`, the declared channel's;
+  - for a sub-app's `stdio:`, that of the sub-app's own channel (`own`, 5.5). Its stream is bound
+    to that channel, and every value of the tee, the first included, is a copy from it. Only the
+    sub-app sends there, so only its messages are copied. The target channels don't change.
+  - Delivery gains one loop, and only on keys that declare a policy. An undeclared key's path
+    doesn't change (R8).
+  - `resolve_channel` and the loader's grant lowering stay as they are. Each copy is checked as a
+    target is.
+  - As first designed, the copies were a list on the sub-app's link hole. A binding is looked at
+    before any hole (5.5), so a hole's copies would never be made in a host that binds stdio.
 - **A copy is one hop.** A copy lands in its target's queue and is not copied on from there,
   even when the target declares a `tee:` of its own.
   - So a tee can't loop or multiply, and needs no cycle check.
@@ -775,10 +784,18 @@ Joe chose both: observers stay, and documents get a `tee:` key now.
     one.
   - `msg-stats` gives the primary's `copies`; a copy's drops are its target's `dropped`. A sender
     parked for a copy counts in the primary's `waited`.
-  - Not yet: copies on link holes (a mount's grants); grant direction, which waits for them; a
-    mounted or `load:`ed document's `channels:`, which the loader doesn't read (its `capacity:`
-    and `full:` neither), so its `tee:` does nothing; and the codec, so a move still refuses a
-    document with a policy, copies included.
+  - Not yet: copies on a `channels:` grant, which nothing needs now; a mounted or `load:`ed
+    document's `channels:`, which the loader doesn't read (its `capacity:` and `full:` neither), so
+    its `tee:` does nothing; and the codec, so a move still refuses a document with a policy,
+    copies included.
+- **Built: the `stdio:` form** (IO-4e, [ARIADNE.md](../ARIADNE.md)'s `stdio:` table). It follows
+  the rules above, except that its first value is a copy like the others:
+  - So each target answers for itself. A full `wait` one, the first or not, holds the sub-app up. A
+    full `drop` or `refuse` one loses its copy, a closed one takes no more, and the others go on.
+  - A sub-app inside one with a tee, if it inherits that stream, is copied too: it sends through
+    it.
+  - At most 8 channels in all, the first value's included. More warn, and the stream is `own`.
+  - A value the document may not use is left out, with a warning, and the others stay.
 
 ### 5.6 Out-of-process sub-apps (SH17)
 
@@ -1756,7 +1773,8 @@ recommendation (P1, P5, P7). P2, P3, P4 and P6 changed the design (5.10).
 - a copy is one hop;
 - `wait` copies pace the sender, and other copies drop.
 
-Joe can change them in review.
+Joe can change them in review. One he has decided (2026-12-31): a `tee:` on a sub-app's `stdio:`
+copies only what the sub-app itself sends.
 
 ### 8.2 What the IO-P answers left open
 
@@ -1781,7 +1799,7 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 | **IO-0** | The two gaps, two PRs. (a) F2: a test that a module granted a channel `ro` can't send on it, then `resolve_channel` honours the mode. (b) F1: a test that a document's `print` of ESC under `ari run` reaches the screen, then the S3 escaping on a terminal and print routed to the log under a full-screen UI (IO-Q10, IO-Q11). Also F3's two stale lines | IO-Q7, IO-Q10, IO-Q11 | 2-4 |
 | **IO-0c** | The spec: this design as `docs/roadmap/ARIADNE_STDIO.md` in libcvc, with each answer to section 8 | Joe's answers | 1-2 |
 | **IO-1** | Channels gain `msg-close`, capacity and `full:` policies, the parked sender in both schedulers, `msg-stats`, and the codec carrying them. A/B of the msg rows | the codec part only: MC.9-MC.11 (IO-Q14 (b), 2026-12-24) | 6-9 |
-| **IO-1b** | `tee:` on `channels:` (5.5.1): copies on declared channels and on link holes; `wait` copies admitted with the primary; per-target drops in `msg-stats`; the 8-copy cap; the codec carrying the list. It needs no A/B of its own if the undeclared path is unchanged, which review checks. Part 1, declared channels, is built (5.5.1's last item); part 2, link holes, waits for Joe; the codec waits with IO-1's | IO-1 | 2-3 |
+| **IO-1b** | `tee:` on `channels:` (5.5.1): copies on declared channels; `wait` copies admitted with the primary; per-target drops in `msg-stats`; the 8-copy cap; the codec carrying the list. It needs no A/B of its own if the undeclared path is unchanged, which review checks. Declared channels are built; a sub-app's `stdio:` came with IO-4e and needed no link holes; the codec waits with IO-1's | IO-1 | 2-3 |
 | **IO-2** | The per-process binding: spawn inheritance and options, `(stdio)`, `print` to `stdout`, `eprint`, `read-line`. The `cvc exec` and pycvc edges (pycvc's `print` to `sys.stdout` falls out). Tests: `cvc exec` filters bytes unchanged, gives EOF, and handles EPIPE, on Linux and Windows | IO-1 | 5-7 |
 | **IO-3** | The Ariadne edge: `ari run --headless`; reader and writer threads; the full-screen rule; the arigl, arix and arisrv labels; the Windows console and pipe paths; browser builds. CI: `printf ... \| ari run --headless cat.ari \| ...` on the three platforms | IO-2 | 6-9 |
 | **IO-4** | Sub-apps: `stdio:` on `load:` and `mounts:`, lowered to grants with direction; `delegate.stdin`; the schema, `ARIADNE_SPEC.md` and lint; `components/dev/console.ari`; the exec console's per-entry capture; `stdio:`'s `{tee: [...]}` (5.5.1) | IO-2 and IO-1b; after state-exec-lang's T1-4b (#1956), which edits the same loader and schema | 7-9 |
