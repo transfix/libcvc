@@ -1183,6 +1183,9 @@ TEST(AriadneContributesRuntime, SH19_AnItemShowsItsKeyAndTheShellsKeysWin) {
   EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.went"), "yes") << "its binding's on:, in its scope";
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.mounted"), "0");
   EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.ariadne.mounted"), "1");
+  // The host's libcvc version, for each document's About window.
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.libcvc"), cvc::ariadne::libcvc_version());
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.ariadne.libcvc"), cvc::ariadne::libcvc_version());
 
   // Not granted delegate.keys: its keys never reach it, so each shows shadowed.
   Shell held("keys_none");

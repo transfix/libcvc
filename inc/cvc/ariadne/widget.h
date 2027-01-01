@@ -104,6 +104,8 @@ struct DialogSpec {
   std::string kind;  // a message box's kind: info, warning, error or question ("" = info)
   std::string input; // a message box's text field: the state key it edits ("" = none)
   std::string dir;   // a file dialog's starting folder, relative to the document's directory
+  bool save = false; // a file dialog that asks for a place to save a file
+  std::string name;  // ... the name it starts with: a literal, or an expression read as it opens
 };
 
 // How a Kind::Image fills its box (`fit:`) and the box's shape (`shape:`); media.h fits a picture

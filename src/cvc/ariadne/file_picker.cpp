@@ -120,14 +120,37 @@ std::string browser_join(const std::string &dir, const std::string &text, std::s
   return out;
 }
 
+// The kinds `accept` lists, for a message.
+std::string kinds_text(const std::vector<std::string> &accept) {
+  std::string kinds;
+  for (const std::string &a : accept)
+    kinds += (kinds.empty() ? "" : ", ") + a;
+  return kinds;
+}
+
 } // namespace
 
 void ComposedFilePicker::open(const FilePickRequest &req, FilePickDone done,
                               FilePickerOptions opts) {
   if (active_)
     finish({});
-  req_ = req;
+  FilePickRequest one = req;
+  one.save = false;
   done_ = std::move(done);
+  start(one, std::move(opts));
+}
+
+void ComposedFilePicker::open_save(FilePickRequest req, FileSaveDone done, FilePickerOptions opts) {
+  if (active_)
+    finish({});
+  req.save = true;
+  save_done_ = std::move(done);
+  start(req, std::move(opts));
+}
+
+void ComposedFilePicker::start(const FilePickRequest &req, FilePickerOptions opts) {
+  req_ = req;
+  req_.name = req.save ? req.name.substr(req.name.find_last_of("/\\") + 1) : std::string();
   opts_ = std::move(opts);
   if (opts_.browser && !browser_files_available())
     opts_.browser = false; // no private files here (node, an old browser): the disk, as natively
@@ -135,8 +158,9 @@ void ComposedFilePicker::open(const FilePickRequest &req, FilePickDone done,
   fresh_ = true;
   token_ = std::make_shared<unsigned>(openings_ + 1);
   window_id_ = opts_.id_prefix + "." + std::to_string(++openings_);
-  field_.clear();
+  field_ = name_ = req_.name;
   error_.clear();
+  confirm_.clear();
   selected_ = -1;
   waiting_ = false;
   if (opts_.browser) {
@@ -165,16 +189,140 @@ void ComposedFilePicker::open(const FilePickRequest &req, FilePickDone done,
 void ComposedFilePicker::close() {
   active_ = false;
   done_ = nullptr;
+  save_done_ = nullptr;
   entries_.clear();
   token_.reset(); // a browser's answer still out finds it gone
   waiting_ = false;
 }
 
-void ComposedFilePicker::finish(std::vector<std::shared_ptr<FileSource>> picked) {
+void ComposedFilePicker::finish(std::vector<std::shared_ptr<FileSource>> picked,
+                                std::shared_ptr<FileTarget> target) {
   FilePickDone done = std::move(done_);
+  FileSaveDone save_done = std::move(save_done_);
   close();
   if (done)
     done(std::move(picked), std::string());
+  if (save_done)
+    save_done(std::move(target), std::string());
+}
+
+// Into the folder `text` named, from the list or the name field. Saving, the file's name goes back
+// in the field (the one asked for, when the text typed there was the folder's).
+void ComposedFilePicker::enter(fs::path dir, std::string browser_dir, const std::string &text) {
+  dir_ = std::move(dir);
+  browser_dir_ = std::move(browser_dir);
+  if (name_ == text)
+    name_ = req_.name;
+  field_ = req_.save ? name_ : std::string();
+  list();
+}
+
+std::string ComposedFilePicker::save_name(const std::string &name) {
+  if (name.empty() || name == "." || name == "..") {
+    error_ = "Type the file's name";
+    return std::string();
+  }
+  const std::vector<std::string> exts = accepted_extensions(req_.accept);
+  const std::size_t dot = name.find_last_of('.');
+  const bool bare = dot == std::string::npos || dot + 1 == name.size();
+  const std::string full = bare && !exts.empty() ? name.substr(0, dot) + "." + exts.front() : name;
+  if (!file_accepted(req_.accept, full, guess_mime_type(full))) {
+    error_ = full + " is not one of: " + kinds_text(req_.accept);
+    return std::string();
+  }
+  return full;
+}
+
+void ComposedFilePicker::save_disk(const fs::path &p, const std::string &text) {
+  std::error_code ec;
+  if (!fs::is_directory(p.parent_path(), ec)) {
+    error_ = "No such folder: " + text;
+    return;
+  }
+  const std::string name = save_name(path_utf8(p.filename()));
+  if (name.empty())
+    return;
+  const fs::path to = p.parent_path() / utf8_path(name);
+  // A link could lead out of the root, one to nothing included: it is not written through.
+  const fs::file_status there = fs::symlink_status(to, ec);
+  if (!inside_root(to) || (!root_.empty() && fs::is_symlink(there))) {
+    error_ = "That is outside this document's files";
+    return;
+  }
+  if (fs::is_directory(to, ec)) {
+    error_ = name + " is a folder";
+    return;
+  }
+  if (fs::exists(there)) {
+    confirm_ = path_utf8(to);
+    return;
+  }
+  finish({}, local_file_target(path_utf8(to)));
+}
+
+void ComposedFilePicker::save_browser(const std::string &path, const std::string &text) {
+  // The page lists the folder it is in, later: whether it is there, and what the name is now.
+  const std::size_t slash = path.find_last_of('/');
+  const std::string parent = slash == std::string::npos ? std::string() : path.substr(0, slash);
+  const std::string typed = slash == std::string::npos ? path : path.substr(slash + 1);
+  waiting_ = true;
+  const std::weak_ptr<unsigned> token = token_;
+  const bool asked =
+      browser_list_files(parent, [this, token, parent, path, typed,
+                                  text](std::vector<BrowserEntry> got, const std::string &error) {
+        if (!token.lock())
+          return; // closed, answered or opened again since
+        waiting_ = false;
+        if (!error.empty()) {
+          error_ = "No such folder: " + text;
+          return;
+        }
+        const auto there = [&got](const std::string &name) {
+          return std::find_if(got.begin(), got.end(),
+                              [&name](const BrowserEntry &e) { return e.name == name; });
+        };
+        if (const auto d = there(typed); typed.empty() || (d != got.end() && d->dir)) {
+          enter(dir_, path, text);
+          return;
+        }
+        const std::string name = save_name(typed);
+        if (name.empty())
+          return;
+        const std::string to = parent.empty() ? name : parent + "/" + name;
+        if (const auto e = there(name); e != got.end()) {
+          if (e->dir)
+            error_ = name + " is a folder";
+          else
+            confirm_ = to;
+          return;
+        }
+        finish({}, browser_file_target(to));
+      });
+  if (!asked) {
+    waiting_ = false;
+    error_ = "This page cannot list its files";
+  }
+}
+
+void ComposedFilePicker::download() {
+  error_.clear();
+  // A folder chosen in the list is no name for a file: the last one is.
+  const bool folder = std::any_of(entries_.begin(), entries_.end(),
+                                  [this](const Entry &e) { return e.dir && e.name == field_; });
+  const std::string &text = folder ? name_ : field_;
+  const std::string name = save_name(text.substr(text.find_last_of("/\\") + 1));
+  if (name.empty())
+    return;
+  if (std::shared_ptr<FileTarget> to = browser_download_target(name))
+    finish({}, std::move(to));
+  else
+    error_ = "This page cannot download files";
+}
+
+void ComposedFilePicker::replace() {
+  const std::string to = std::move(confirm_);
+  confirm_.clear();
+  finish({}, opts_.browser ? browser_file_target(to) : local_file_target(to));
 }
 
 std::string ComposedFilePicker::folder() const {
@@ -203,8 +351,16 @@ void ComposedFilePicker::fill(std::vector<Entry> dirs, std::vector<Entry> files,
       }
       entries_.push_back(std::move(e));
     }
-  // The list shows one entry chosen (a radio list always does): the first file, else the first
-  // folder, else "..", which Open takes while the name field is empty.
+  // Saving, the file of the name in the field is the one chosen, if it is there: a file the user
+  // picks to replace is always a change. Opening, the list shows one entry chosen (a radio list
+  // always does): the first file, else the first folder, else "..", which Open takes while the name
+  // field is empty.
+  if (req_.save) {
+    const auto named = std::find_if(entries_.begin(), entries_.end(),
+                                    [this](const Entry &e) { return !e.dir && e.name == name_; });
+    selected_ = named == entries_.end() ? -1 : static_cast<int>(named - entries_.begin());
+    return;
+  }
   selected_ = entries_.empty() ? -1 : 0;
   for (std::size_t i = 0; i < entries_.size(); ++i)
     if (!entries_[i].dir) {
@@ -273,8 +429,9 @@ void ComposedFilePicker::list() {
 
 void ComposedFilePicker::go(const std::string &text) {
   error_.clear();
+  confirm_.clear();
   if (text.empty()) {
-    error_ = "Choose a file, or type its name";
+    error_ = req_.save ? "Type the file's name" : "Choose a file, or type its name";
     return;
   }
   if (opts_.browser) {
@@ -288,9 +445,11 @@ void ComposedFilePicker::go(const std::string &text) {
   }
   std::error_code ec;
   if (fs::is_directory(p, ec)) {
-    dir_ = p;
-    field_.clear();
-    list();
+    enter(p, browser_dir_, text);
+    return;
+  }
+  if (req_.save) {
+    save_disk(p, text);
     return;
   }
   if (!fs::exists(p, ec)) {
@@ -304,10 +463,7 @@ void ComposedFilePicker::go(const std::string &text) {
     return;
   }
   if (!file_accepted(req_.accept, f->name(), f->type())) {
-    std::string kinds;
-    for (const std::string &a : req_.accept)
-      kinds += (kinds.empty() ? "" : ", ") + a;
-    error_ = f->name() + " is not one of: " + kinds;
+    error_ = f->name() + " is not one of: " + kinds_text(req_.accept);
     return;
   }
   finish({std::move(f)});
@@ -323,17 +479,16 @@ void ComposedFilePicker::go_browser(const std::string &text) {
   // A folder listed here enters it; anything else is opened, the page answering later.
   for (const Entry &e : entries_)
     if (e.dir && (e.name == text || (text == ".." && e.name == ".."))) {
-      browser_dir_ = path;
-      field_.clear();
-      list();
+      enter(dir_, path, text);
       return;
     }
+  if (req_.save) {
+    save_browser(path, text);
+    return;
+  }
   const std::string name = path.substr(path.find_last_of('/') + 1);
   if (!file_accepted(req_.accept, name, guess_mime_type(name))) {
-    std::string kinds;
-    for (const std::string &a : req_.accept)
-      kinds += (kinds.empty() ? "" : ", ") + a;
-    error_ = name + " is not one of: " + kinds;
+    error_ = name + " is not one of: " + kinds_text(req_.accept);
     return;
   }
   waiting_ = true;
@@ -402,7 +557,8 @@ void ComposedFilePicker::upload() {
 void ComposedFilePicker::emit(Backend &b) {
   if (!active_)
     return;
-  const std::string title = req_.title.empty() ? std::string("Open file") : req_.title;
+  const bool save = req_.save;
+  const std::string title = !req_.title.empty() ? req_.title : save ? "Save as" : "Open file";
   Size size;
   size.w = {Unit::Percent, 90.0f};
   size.h = {Unit::Percent, 80.0f};
@@ -413,7 +569,7 @@ void ComposedFilePicker::emit(Backend &b) {
   b.push_id(window_id_.c_str());
   const bool shown = b.begin_window(title.c_str(), window_id_.c_str(), size, -1.0f, &open);
   // What the user did is acted on after the window is drawn, so nothing it draws changes midway.
-  enum class Act { none, go, pick_entry, upload, cancel } act = Act::none;
+  enum class Act { none, go, pick_entry, upload, download, replace, keep, cancel } act = Act::none;
   std::string go_text;
   if (shown) {
     if (opts_.browser)
@@ -432,11 +588,20 @@ void ComposedFilePicker::emit(Backend &b) {
       act = Act::go;
       go_text = e.value;
     } else if (e.changed || e.committed) {
-      field_ = e.value;
+      field_ = name_ = e.value;
+      if (e.changed)
+        confirm_.clear(); // another name: the question is over
     }
     if (!error_.empty()) {
       const float red[3] = {0.9f, 0.35f, 0.3f};
       b.text_line_colored(error_.c_str(), red);
+    }
+    if (!confirm_.empty()) {
+      const float amber[3] = {0.95f, 0.7f, 0.25f};
+      b.text_line_colored(
+          (confirm_.substr(confirm_.find_last_of("/\\") + 1) + " is there already. Replace it?")
+              .c_str(),
+          amber);
     }
     b.separator();
     std::vector<std::string> labels;
@@ -451,15 +616,26 @@ void ComposedFilePicker::emit(Backend &b) {
       const IndexEdit pick = b.radio("##entries", selected_, labels, false);
       if (pick.changed && pick.index >= 0 && pick.index < static_cast<int>(entries_.size())) {
         selected_ = pick.index;
-        field_ = entries_[static_cast<std::size_t>(selected_)].name;
+        const Entry &chosen = entries_[static_cast<std::size_t>(selected_)];
+        field_ = chosen.name;
+        if (!chosen.dir)
+          name_ = chosen.name;
+        confirm_.clear();
       }
     }
     if (hidden_ > 0)
       b.text_line(("(" + std::to_string(hidden_) + " more not listed: type a name)").c_str());
     b.separator();
-    std::vector<std::pair<const char *, Act>> buttons{{"Open", Act::pick_entry}};
-    if (opts_.browser)
-      buttons.push_back({"From this computer...", Act::upload});
+    std::vector<std::pair<const char *, Act>> buttons;
+    if (!confirm_.empty()) {
+      buttons = {{"Replace", Act::replace}, {"Keep it", Act::keep}};
+    } else {
+      buttons = {{save ? "Save" : "Open", Act::pick_entry}};
+      if (save && opts_.download)
+        buttons.push_back({"Download", Act::download});
+      else if (!save && opts_.browser)
+        buttons.push_back({"From this computer...", Act::upload});
+    }
     buttons.push_back({"Cancel", Act::cancel});
     Layout row;
     row.kind = LayoutKind::Horizontal;
@@ -483,14 +659,23 @@ void ComposedFilePicker::emit(Backend &b) {
   }
   if (waiting_)
     return; // the page is answering: Open and the rest wait for it
-  if (act == Act::go)
+  if (act == Act::go) {
+    if (save)
+      field_ = go_text;
     go(go_text);
-  else if (act == Act::pick_entry)
-    go(!field_.empty() || selected_ < 0 || selected_ >= static_cast<int>(entries_.size())
+  } else if (act == Act::pick_entry) {
+    go(save || !field_.empty() || selected_ < 0 || selected_ >= static_cast<int>(entries_.size())
            ? field_
            : entries_[static_cast<std::size_t>(selected_)].name);
-  else if (act == Act::upload)
+  } else if (act == Act::upload) {
     upload();
+  } else if (act == Act::download) {
+    download();
+  } else if (act == Act::replace) {
+    replace();
+  } else if (act == Act::keep) {
+    confirm_.clear();
+  }
 }
 
 } // namespace ariadne

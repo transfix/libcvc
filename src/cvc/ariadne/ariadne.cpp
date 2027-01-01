@@ -9698,6 +9698,7 @@ void Runtime::Impl::mirror_apps() {
     mirrored_name = root.app_name;
     // ARIADNE_SHELL.md 4.7 (SH19c) the outermost document is not mounted
     write<std::string>(app, resolve_bind(prefix, "ariadne.mounted"), "0");
+    write<std::string>(app, resolve_bind(prefix, "ariadne.libcvc"), libcvc_version());
     mirrored_mounted_ = true;
   }
   if (frame_apps.empty() && mirrored_apps.empty())
@@ -11787,7 +11788,8 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       values[1] = se::make_dict(std::move(cleaned));
     }
   if ((verb == "data-save" || verb == "data-save-files") && values.size() > 1)
-    if (const auto *name = std::get_if<std::string>(&values[1].v))
+    if (const auto *name = std::get_if<std::string>(&values[1].v);
+        name && !sandbox_file_handle(*name)) // a place the user picked, checked above
       values[1] = se::value_t(sandbox_clean_file_name(*name));
   // The top-level mount's grants as they are now, for every call from its process (4.3).
   if (const std::optional<SandboxCallGate::Refusal> no =
@@ -13917,6 +13919,7 @@ void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &wrapper) {
   // ARIADNE_SHELL.md 4.7 (SH19c) it is mounted: ariadne.mounted, before its init: reads it.
   write<std::string>(app, resolve_bind(sub, "ariadne.mounted"), "1");
+  write<std::string>(app, resolve_bind(sub, "ariadne.libcvc"), libcvc_version());
   // Its keys: bindings' defaults too, where nothing has rebound them yet (keys.h): its keys live at
   // <sub>.keys.<id>, its own, as the document's live at keys.<id>.
   if (wrapper.grants)
@@ -18143,6 +18146,17 @@ cvc::state_exec::value_t file_dict(const std::string &handle, const FileSource &
   });
 }
 
+// The same for a place to save one: it has no size.
+cvc::state_exec::value_t target_dict(const std::string &handle, const FileTarget &t) {
+  namespace se = cvc::state_exec;
+  return se::make_dict({
+      {"handle", se::value_t(handle)},
+      {"name", se::value_t(t.name())},
+      {"size", se::value_t(static_cast<int64_t>(0))},
+      {"type", se::value_t(t.type())},
+  });
+}
+
 std::string trimmed(const std::string &s) {
   const std::size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
   return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
@@ -18198,9 +18212,14 @@ FilePickRequest file_pick_request(std::span<const cvc::state_exec::value_t> args
       req.title = text(v, "title");
     } else if (key == "dir") {
       req.dir = text(v, "dir");
+    } else if (key == "save" && verb == "file-dialog") {
+      req.save = v.is_truthy();
+    } else if (key == "name" && verb == "file-dialog") {
+      req.name = text(v, "name");
     } else {
-      throw se::dsl_error("ValueError",
-                          verb + ": no option '" + key + "' (accept, multiple, title, dir)");
+      throw se::dsl_error("ValueError", verb + ": no option '" + key +
+                                            "' (accept, multiple, title, dir" +
+                                            (verb == "file-dialog" ? ", save, name)" : ")"));
     }
   }
   return req;
@@ -18321,12 +18340,29 @@ cvc::state_exec::value_t picked_list(cvc::app &app,
   return se::make_list(std::move(out));
 }
 
+// What (file-dialog) returns for the place picked to save at: a list of its dict, or an empty one.
+// Only programs of the principal that asked may write there.
+cvc::state_exec::value_t picked_target(cvc::app &app, const std::string &scope,
+                                       std::shared_ptr<FileTarget> to) {
+  namespace se = cvc::state_exec;
+  if (!to)
+    return se::make_list({});
+  const std::string handle =
+      picked_files(app).add_target(to, scope_principal(app, scope).principal);
+  if (handle.empty())
+    throw std::runtime_error("file-dialog: the app holds " +
+                             std::to_string(PickedFiles::kMaxFiles) +
+                             " files already; (file-forget H) some first");
+  return se::make_list({target_dict(handle, *to)});
+}
+
 // §5.32 where a file dialog for programs in `scope` lists: within the document's file access. A
 // local document's is anywhere (opts.root ""), and in a browser page its private files; a
 // sandboxed one's is its own files (sandbox_files_root), and "" with `why` set when it has none.
 FilePickerOptions file_dialog_options(cvc::app &app, const std::string &scope, std::string *why) {
   FilePickerOptions opts;
   opts.id_prefix = "ariadne.file_dialog";
+  opts.download = browser_download_target("file") != nullptr;
   const ScopePrincipal who = scope_principal(app, scope);
   if (who.local()) {
     opts.browser = true; // falls back to the disk where the page has no private files
@@ -18452,13 +18488,17 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
           return work;
         },
         io);
-  // (file-info H): {handle name size type} of a file the app holds, or nil.
-  se::builtins::register_fn(env, "file-info",
-                            [app_ptr](std::span<const se::value_t> args) -> se::value_t {
-                              const std::string h = handle_arg("file-info", args);
-                              const std::shared_ptr<FileSource> f = picked_files(*app_ptr).find(h);
-                              return f ? file_dict(h, *f) : se::value_t();
-                            });
+  // (file-info H): {handle name size type} of a file the app holds, or of a place to save one that
+  // this program's document was given (size 0), or nil.
+  se::builtins::register_fn(
+      env, "file-info", [app_ptr, scope](std::span<const se::value_t> args) -> se::value_t {
+        const std::string h = handle_arg("file-info", args);
+        if (const std::shared_ptr<FileSource> f = picked_files(*app_ptr).find(h))
+          return file_dict(h, *f);
+        const std::shared_ptr<FileTarget> t =
+            picked_files(*app_ptr).find_target(h, scope_principal(*app_ptr, scope).principal);
+        return t ? target_dict(h, *t) : se::value_t();
+      });
   // §5.32 (message-box TEXT [OPTS]) / (message-box-async ...): a message box over the document,
   // modal (every other window takes no input meanwhile). The program parks until the user presses
   // a button, and gets its label, or closes the box, and gets "". With `input` its text field
@@ -18532,8 +18572,9 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
   // listing within the document's file access (file_dialog_options): a local document's disk, or
   // in a browser page its private files and the page's picker; a sandboxed one's own files. It
   // never shows the system's dialog (that is file-pick's). file-pick's options and answer: a list
-  // of {handle name size type}, empty when the user cancelled. Bound where there is a backend:
-  // (has? "file-dialog").
+  // of {handle name size type}, empty when the user cancelled. With `save` it asks for a place to
+  // save a file, starting with `name`, and the handle is one (data-save PATH H) writes. Bound where
+  // there is a backend: (has? "file-dialog").
   if (backend)
     se::register_async_fn(
         env, host, "file-dialog",
@@ -18547,9 +18588,9 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
               throw std::runtime_error("file-dialog: the document is gone");
             auto cancelled = std::make_shared<std::atomic<bool>>(false);
             auto settled = std::make_shared<std::atomic<bool>>(false);
-            FilePickDone done = [app_ptr, fin, call,
-                                 settled](std::vector<std::shared_ptr<FileSource>> files,
-                                          std::string error) {
+            // The answer, by `value_of`: the files picked, or the place to save at.
+            const auto answer = [fin, call, settled](const std::string &error,
+                                                     const std::function<se::value_t()> &value_of) {
               if (settled->exchange(true) || call->cancel_requested())
                 return;
               se::value_t value;
@@ -18557,15 +18598,24 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
               try {
                 if (!error.empty())
                   throw std::runtime_error("file-dialog: " + error);
-                value = picked_list(*app_ptr, files, "file-dialog");
+                value = value_of();
               } catch (...) {
                 failure = std::current_exception();
               }
               if (call->settle(std::move(value), failure))
                 fin.finish(call);
             };
+            FilePickDone done = [app_ptr, answer](std::vector<std::shared_ptr<FileSource>> files,
+                                                  std::string error) {
+              answer(error, [&] { return picked_list(*app_ptr, files, "file-dialog"); });
+            };
+            FileSaveDone save_done = [app_ptr, answer, scope](std::shared_ptr<FileTarget> to,
+                                                              std::string error) {
+              answer(error, [&] { return picked_target(*app_ptr, scope, to); });
+            };
             call->on_cancel([cancelled] { cancelled->store(true); });
-            std::function<void()> open = [app_ptr, weak_dialogs, ref, req, scope, cancelled, done] {
+            std::function<void()> open = [app_ptr, weak_dialogs, ref, req, scope, cancelled, done,
+                                          save_done] {
               if (cancelled->load())
                 return;
               const std::shared_ptr<DialogHub> hub = weak_dialogs.lock();
@@ -18581,7 +18631,10 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
                 return;
               }
               auto picker = std::make_unique<ComposedFilePicker>();
-              picker->open(req, done, opts);
+              if (req.save)
+                picker->open_save(req, save_done, opts);
+              else
+                picker->open(req, done, opts);
               hub->stack.push_back({std::move(picker), cancelled, std::string()});
             };
             if (group)
@@ -18733,6 +18786,9 @@ void Runtime::Impl::emit_dialog_widget(const Widget &w) {
   req.accept = w.options;
   req.title = w.label;
   req.dir = w.dialog.dir;
+  req.save = w.dialog.save;
+  if (req.save)
+    req.name = is_expr(w.dialog.name) ? eval_text(w.dialog.name) : w.dialog.name;
   std::string why;
   const FilePickerOptions opts = file_dialog_options(app, scope, &why);
   if (!why.empty()) {
@@ -18741,20 +18797,35 @@ void Runtime::Impl::emit_dialog_widget(const Widget &w) {
     return;
   }
   auto picker = std::make_unique<ComposedFilePicker>();
-  picker->open(
-      req,
-      [this, answer](std::vector<std::shared_ptr<FileSource>> files, const std::string &error) {
-        std::string handle;
-        if (error.empty() && !files.empty() && files.front()) {
-          handle = picked_files(app).add(files.front());
-          if (handle.empty())
-            warn_once("ari: a file_dialog's file was not kept: the app holds " +
-                      std::to_string(PickedFiles::kMaxFiles) +
-                      " files already; (file-forget H) some first");
-        }
-        answer(handle);
-      },
-      opts);
+  const auto held = [this, answer](const std::string &handle) {
+    if (handle.empty())
+      warn_once("ari: a file_dialog's file was not kept: the app holds " +
+                std::to_string(PickedFiles::kMaxFiles) +
+                " files already; (file-forget H) some first");
+    answer(handle);
+  };
+  if (req.save)
+    picker->open_save(
+        req,
+        [this, answer, held, scope](std::shared_ptr<FileTarget> to, const std::string &error) {
+          if (!error.empty() || !to)
+            answer(std::string());
+          else
+            held(
+                picked_files(app).add_target(std::move(to), scope_principal(app, scope).principal));
+        },
+        opts);
+  else
+    picker->open(
+        req,
+        [this, answer, held](std::vector<std::shared_ptr<FileSource>> files,
+                             const std::string &error) {
+          if (!error.empty() || files.empty() || !files.front())
+            answer(std::string());
+          else
+            held(picked_files(app).add(files.front()));
+        },
+        opts);
   h.stack.push_back({std::move(picker), nullptr, owner});
 }
 

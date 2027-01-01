@@ -390,6 +390,17 @@ void decode_contours(DataDecode &d) {
   }
   if (main.empty())
     main = basename(d.files.front().path);
+  // A .ser has no contours of its own: alone, it would read as an empty stack.
+  if (extension(main) == ".ser") {
+    const std::string stem = main.substr(0, main.size() - 3); // "name."
+    const bool section = std::any_of(files.begin(), files.end(), [&](const auto &f) {
+      return f.first.size() > stem.size() && f.first.compare(0, stem.size(), stem) == 0 &&
+             f.first.find_first_not_of("0123456789", stem.size()) == std::string::npos;
+    });
+    if (!section)
+      fail(main + ": a series' contours are in the section files beside it (" + stem + "1, " +
+           stem + "2, ...), and none came with it; open a .zip of them all");
+  }
   std::shared_ptr<const cvc::contour_stack> stack;
   if (cvc::can_read_contours_from_memory(d.app, main)) { // .ser, .config, .contour, .cvcc
     stack = std::make_shared<const cvc::contour_stack>(
@@ -716,12 +727,20 @@ std::string read_whole(const std::string &path) {
   return ss.str();
 }
 
+// A program's text, as state-data-set stores it: the value itself. Null for anything else.
+const std::string *program_text(const boost::any &payload) {
+  const auto *v = boost::any_cast<cvc::state_exec::value_t>(&payload);
+  return v ? std::get_if<std::string>(&v->v) : nullptr;
+}
+
 std::string encode_bytes(const DataEncode &e) {
   if (const auto *b = boost::any_cast<DataBytes>(&e.payload))
     return *b ? **b : std::string();
   if (const auto *s = boost::any_cast<std::string>(&e.payload))
     return *s;
-  fail("bytes: the data are not bytes");
+  if (const std::string *s = program_text(e.payload))
+    return *s;
+  fail("bytes: the data are neither bytes nor text");
 }
 
 std::string encode_volume(const DataEncode &e) {
@@ -1386,13 +1405,14 @@ std::string default_data_encoder(const boost::any &payload) {
     return "dock_results";
   if (held<cvc::mol::dock_input>(payload))
     return "dock_input";
-  if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload))
+  if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload) ||
+      program_text(payload))
     return "bytes";
   return std::string();
 }
 
-void data_save(cvc::app &app, const std::string &path, const std::string &file,
-               const std::string &as, const std::string &base) {
+std::string data_encode(cvc::app &app, const std::string &path, const std::string &file,
+                        const std::string &as) {
   if (file.empty())
     fail("no file to save " + path + " as");
   cvc::state *n = cvc::state::instance(app).findThroughLinks(path);
@@ -1409,7 +1429,12 @@ void data_save(cvc::app &app, const std::string &path, const std::string &file,
       known += (known.empty() ? "" : ", ") + k;
     fail("no encoder as: " + name + " (known: " + known + ")");
   }
-  write_saved(encoder(DataEncode{app, payload, file}), file, base);
+  return encoder(DataEncode{app, payload, file});
+}
+
+void data_save(cvc::app &app, const std::string &path, const std::string &file,
+               const std::string &as, const std::string &base) {
+  write_saved(data_encode(app, path, file, as), file, base);
 }
 
 DataSaved data_save_files(cvc::app &app, const std::string &path, const std::string &target,
@@ -2167,6 +2192,26 @@ bool data_store_key(const std::string &name) {
   return std::any_of(std::begin(own), std::end(own), [&](const char *k) { return name == k; });
 }
 
+namespace {
+
+// A payload as a dataset holds it: a mesh or a volume passed by value (a scene node's published
+// result, an output of a C++ verb) goes behind a shared pointer to const, as the decoders store one
+// and the scene, the encoders and the tools read one. Its arrays are shared, not copied. Anything
+// else is as it came.
+boost::any as_dataset_holds(const boost::any &p) {
+  if (const auto *g = boost::any_cast<cvc::geometry>(&p))
+    return std::shared_ptr<const cvc::geometry>(std::make_shared<cvc::geometry>(*g));
+  if (const auto *g = boost::any_cast<std::shared_ptr<cvc::geometry>>(&p))
+    return std::shared_ptr<const cvc::geometry>(*g);
+  if (const auto *v = boost::any_cast<cvc::volume>(&p))
+    return std::shared_ptr<const cvc::volume>(std::make_shared<cvc::volume>(*v));
+  if (const auto *v = boost::any_cast<std::shared_ptr<cvc::volume>>(&p))
+    return std::shared_ptr<const cvc::volume>(*v);
+  return p;
+}
+
+} // namespace
+
 std::string DataStore::set_output(const std::string &path, const std::string &item,
                                   const boost::any &payload) {
   if (item.empty() || item.find(cvc::state::SEPARATOR) != std::string::npos)
@@ -2186,7 +2231,7 @@ std::string DataStore::set_output(const std::string &path, const std::string &it
   cvc::state &out = cvc::state::instance(a)(join(node, item));
   if (out.value().empty())
     out.value(item);
-  out.data(payload);
+  out.data(as_dataset_holds(payload));
   const int rev = read_or<int>(a, join(node, "rev"), 0);
   cvc::state::instance(a)(join(node, "rev")).value(rev + 1);
   return node;

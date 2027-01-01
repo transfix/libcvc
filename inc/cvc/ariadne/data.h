@@ -229,6 +229,12 @@ std::vector<std::string> data_encoders(cvc::app &app);
 // The built-in encoder a payload takes when no `as` names one (by its type), or "".
 std::string default_data_encoder(const boost::any &payload);
 
+// What data_save writes: the bytes of `file` (its name picks a format by extension, and is all that
+// is read of it), for a host that puts them somewhere itself, a place the user picked
+// (FileTarget, files.h). Throws as data_save does.
+std::string data_encode(cvc::app &app, const std::string &path, const std::string &file,
+                        const std::string &as = std::string());
+
 // Save what the state node at `path` (an absolute state path, followed through links) holds on its
 // data channel as `file`, through the encoder `as` (empty: default_data_encoder). A relative file
 // is the document's directory's (`base`; empty, the working directory's). A document whose

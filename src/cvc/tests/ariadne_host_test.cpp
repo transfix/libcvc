@@ -20,6 +20,7 @@
 #include <cvc/ariadne/tvision_backend.h> // §5.20 the desktop has rich text too
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h> // pool_options: the app's pool (S2b.6)
+#include <cvc/geometry/geometry.h> // data-put's mesh
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>      // async_kernel, async_call
 #include <cvc/state/state_exec/async_scheduler.h> // policy (--exec-policy)
@@ -1080,6 +1081,27 @@ TEST(AriadneHostVerbs, DataPutPutsADataObjectAsADatasetsOutput) {
     EXPECT_NE(how, "") << bad;
   }
   EXPECT_EQ(val(app, node + ".rev"), std::to_string(rev + 1));
+  // A mesh or a volume by value, or behind a pointer that is not const, is held as a decoder's
+  // output is: a shared pointer to const.
+  cvc::state::instance(app)("ui.docs.dp.work.plain").data(boost::any(filtered_v));
+  cvc::geometry g(app);
+  g.points().push_back({1.0, 2.0, 3.0});
+  const auto loose = std::make_shared<cvc::geometry>(g);
+  cvc::state::instance(app)("ui.docs.dp.work.loose").data(boost::any(loose));
+  how = "running";
+  art.run_program(R"((begin (data-put "vol" "plain" (state-data-get "work.plain"))
+                            (data-put "vol" "points" (state-data-get "work.loose"))))",
+                  [&](const std::string &h) { how = h; });
+  EXPECT_TRUE(drain_until(art, [&] { return how != "running"; }));
+  EXPECT_EQ(how, "");
+  const boost::any plain = cvc::state::instance(app)(node + ".plain").data();
+  const auto *pv = boost::any_cast<std::shared_ptr<const cvc::volume>>(&plain);
+  ASSERT_NE(pv, nullptr);
+  EXPECT_EQ((**pv)(1, 1, 1), 2.0);
+  const boost::any points = cvc::state::instance(app)(node + ".points").data();
+  const auto *pg = boost::any_cast<std::shared_ptr<const cvc::geometry>>(&points);
+  ASSERT_NE(pg, nullptr);
+  EXPECT_EQ(pg->get(), loose.get()) << "the same mesh, not a copy";
 }
 
 // A document named by its cvc:// URI (`arigl run cvc://components/nicotina/feed.ari`, a package's

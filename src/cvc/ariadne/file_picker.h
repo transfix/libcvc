@@ -9,6 +9,9 @@
 //   - (file-dialog) and `file_dialog:` (§5.32) everywhere: a listing within the document's file
 //     access (FilePickerOptions::root), and in a browser page the origin's private files (OPFS)
 //     with a button for the page's own picker, whose file is kept there.
+// Either asks for a file to read, or (file-dialog, FilePickRequest::save) for a place to save one:
+// then the name field starts with the request's name, Save in place of Open answers with the place,
+// and a file that is there already is replaced only once the user says so.
 // Internal to the Runtime (ariadne.cpp); not installed.
 
 #include "dialogs.h"
@@ -30,6 +33,9 @@ struct FilePickerOptions {
   // The folder it may not leave, absolute ("" = anywhere): its listing has no ".." there, and a
   // name or a path typed that lands outside it is refused. "~" is the home folder only without one.
   std::string root;
+  // Saving: a button for the page's own download beside Save (browser_download_target), where there
+  // is a page.
+  bool download = false;
   // A browser page's private files (browser_files_available) in place of the disk, and a button
   // for the page's own picker (browser_pick_files) whose file is kept among them.
   bool browser = false;
@@ -44,6 +50,9 @@ public:
   // starts: absolute, or relative to the working folder (to the root's folder, with a root, and in
   // a browser to its private files' top).
   void open(const FilePickRequest &req, FilePickDone done, FilePickerOptions opts = {});
+  // The same for a place to save a file at, `req.name` the name it starts with: `done` gets it, or
+  // null when the user cancels.
+  void open_save(FilePickRequest req, FileSaveDone done, FilePickerOptions opts = {});
   bool active() const override { return active_; }
   // Close it without answering (the program that asked is gone).
   void close() override;
@@ -64,11 +73,22 @@ private:
     bool dir = false;
     std::uint64_t size = 0;
   };
+  void start(const FilePickRequest &req, FilePickerOptions opts);
   void list();                      // read the folder into entries_
   void go(const std::string &text); // Open: a folder enters it, a file picks it
   void go_browser(const std::string &text);
   void upload(); // the page's own picker: its file, kept among the private files
-  void finish(std::vector<std::shared_ptr<FileSource>> picked);
+  // Saving: the place named `text`, asked about first when a file is there (confirm_).
+  void save_disk(const std::filesystem::path &p, const std::string &text);
+  void save_browser(const std::string &path, const std::string &text);
+  void download();
+  void replace(); // the user said so
+  // A file name as it is saved: `accept`'s first extension added to one without any, or "" with
+  // error_ set when it names no file, or a kind `accept` does not take.
+  std::string save_name(const std::string &name);
+  void enter(std::filesystem::path dir, std::string browser_dir, const std::string &text);
+  void finish(std::vector<std::shared_ptr<FileSource>> picked,
+              std::shared_ptr<FileTarget> target = nullptr);
   void fill(std::vector<Entry> dirs, std::vector<Entry> files, bool at_top);
   bool inside_root(const std::filesystem::path &p) const;
 
@@ -78,6 +98,7 @@ private:
   bool fresh_ = false; // its first frame: raise the window and focus the name field
   FilePickRequest req_;
   FilePickDone done_;
+  FileSaveDone save_done_;
   FilePickerOptions opts_;
   std::filesystem::path dir_;  // on disk
   std::filesystem::path root_; // on disk: opts_.root, canonical
@@ -87,6 +108,9 @@ private:
   std::string field_;          // the name field's text
   int selected_ = -1;          // the entry chosen in the list
   std::string error_;          // why the last Open did nothing
+  std::string name_;           // saving: the file name, kept as the user walks the folders
+  std::string confirm_;        // saving: the place (as path_utf8, or a private file's path) where a
+                               // file is already, while the dialog asks whether to replace it
   bool waiting_ = false;       // in a browser: a listing, an open or a copy is out
   // A browser's answers come later, from its event loop: each holds this opening's token, and one
   // whose opening is over (closed, answered, opened again) does nothing.

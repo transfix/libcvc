@@ -9,7 +9,10 @@
 // names a FileSource the app keeps (PickedFiles, one per app), good across ticks and programs
 // until (file-forget H) or the app's end.
 //
-// Who asks the user, in this order:
+// The same for a place to save a file ((file-dialog (dict "save" #t ...)), §5.32): the handle names
+// a FileTarget, and (data-save PATH H) writes the file there.
+//
+// Who asks the user for a file, in this order:
 //   - the backend's own picker, where it has one (Backend::pick_files): arigl's is the system's
 //     file dialog, through SDL;
 //   - in a browser build, the page's <input type=file> (browser_pick_files), whatever draws the
@@ -59,6 +62,27 @@ std::shared_ptr<FileSource> local_file_source(const std::string &path,
 std::shared_ptr<FileSource> memory_file_source(std::string name, std::string bytes,
                                                std::string type = std::string());
 
+// A place the user picked to save a file at: its name, and its bytes, written whole. A handle to
+// one reads nothing, and says nothing of where it is.
+class FileTarget {
+public:
+  virtual ~FileTarget() = default;
+  virtual std::string name() const = 0; // the file's name, without its folder
+  virtual std::string type() const = 0; // a MIME type, by its name
+  // Write `bytes` as the file, replacing what it held (the user said so when it was there already).
+  // `done` is called once, with why it was not written ("": it was). Good for more than one write:
+  // a program saves there again without asking.
+  using WriteDone = std::function<void(std::string error)>;
+  virtual void write(std::string bytes, WriteDone done) = 0;
+  // Whether write() answers after it returns (a browser's private files).
+  virtual bool writes_async() const { return false; }
+  // Where it is on disk, for the app's own checks, never a program's; "" in a browser's files.
+  virtual std::string path() const { return std::string(); }
+};
+
+// A file on disk to write, new or there already.
+std::shared_ptr<FileTarget> local_file_target(const std::string &path);
+
 // A path's text as UTF-8, and a path from UTF-8 text (std::filesystem's own text is not UTF-8 on
 // Windows, and C++20's u8string is a std::u8string).
 std::string path_utf8(const std::filesystem::path &p);
@@ -79,6 +103,10 @@ struct FilePickRequest {
   bool multiple = false; // the user may pick more than one
   std::string title;     // the picker's title; "" = "Open file", or a system dialog's own
   std::string dir;       // the folder it starts in; "" = the working one, or a system dialog's own
+  // A place to save a file in place of one to read (the Runtime's own dialog, §5.32): `name` is the
+  // name it starts with, and `accept`'s first extension goes on a name typed without one.
+  bool save = false;
+  std::string name;
 };
 
 // Whether a file named `name` of MIME type `type` is one `accept` takes; an empty `accept` takes
@@ -93,6 +121,9 @@ std::vector<std::string> accepted_extensions(const std::vector<std::string> &acc
 // could not ask.
 using FilePickDone =
     std::function<void(std::vector<std::shared_ptr<FileSource>> picked, std::string error)>;
+// What a dialog that asks for a place to save answers with: it, or null when the user cancelled (or
+// `error`, why it could not ask).
+using FileSaveDone = std::function<void(std::shared_ptr<FileTarget> picked, std::string error)>;
 
 // The page's <input type=file>, in a browser build: true when the browser was asked, and then
 // `done` is called once, later, on the main thread, when the user picks or cancels. A browser
@@ -121,8 +152,14 @@ bool browser_open_file(const std::string &path, FilePickDone done);
 // its own name, replacing one there: the copy, or none and `error`. False for any other file.
 bool browser_keep_file(const std::shared_ptr<FileSource> &file, const std::string &dir,
                        FilePickDone done);
+// A file among them to write, at `path` ("a/b.off", in a folder that is there): write() answers
+// later, from the page's event loop. Null where there are none.
+std::shared_ptr<FileTarget> browser_file_target(const std::string &path);
+// A file the page downloads as `name`, each time it is written. Null where there is no page.
+std::shared_ptr<FileTarget> browser_download_target(const std::string &name);
 
-// The files an app's programs hold handles to (app.slot<PickedFiles>(), picked_files(app)).
+// The files an app's programs hold handles to (app.slot<PickedFiles>(), picked_files(app)), and the
+// places they may save one at. Both number their handles from one count, and count together.
 class PickedFiles {
 public:
   static constexpr const char *app_slot = "cvc.ariadne.picked_files";
@@ -132,13 +169,25 @@ public:
   std::string add(std::shared_ptr<FileSource> file);
   // The file `handle` names, or null.
   std::shared_ptr<FileSource> find(const std::string &handle) const;
-  // Let go of `handle`; true when it named a file.
+  // A new handle for `target`, a place the user picked for a program of `principal`
+  // (ScopePrincipal::principal, "" a local document's): "" when the app holds kMaxFiles already.
+  std::string add_target(std::shared_ptr<FileTarget> target, std::string principal);
+  // The place `handle` names, for a program of `principal`, or null: another document's programs
+  // cannot write where the user let this one.
+  std::shared_ptr<FileTarget> find_target(const std::string &handle,
+                                          const std::string &principal) const;
+  // Let go of `handle`; true when it named a file, or a place to save one.
   bool forget(const std::string &handle);
   std::size_t size() const;
 
 private:
   mutable std::mutex m_;
+  struct Target {
+    std::shared_ptr<FileTarget> to;
+    std::string principal;
+  };
   std::map<std::string, std::shared_ptr<FileSource>> files_;
+  std::map<std::string, Target> targets_;
   std::uint64_t next_ = 1;
 };
 
