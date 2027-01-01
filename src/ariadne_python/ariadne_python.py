@@ -1,4 +1,4 @@
-"""The scripting hosts' document side (ARIADNE.md §9.6): a document's ``python:`` block.
+"""The scripting hosts' document side (ARIADNE.md 9.6): a document's ``python:`` block.
 
 The engine (python_engine.cpp) compiles this into the host and imports it as ``_ariadne_python``
 once the interpreter is up. For each document with a ``python:`` block, ``load_document`` runs the
@@ -139,9 +139,21 @@ def host_streams(on):
         if on and not isinstance(stream, _HostStream):
             setattr(sys, name, _HostStream(fd, stream))
         elif not on and isinstance(stream, _HostStream):
+            try:
+                stream.flush()
+                stream.host.finish()
+            except (OSError, ValueError):  # its reader left, or the program closed it
+                pass
+            setattr(sys, name, stream.original)
+
+
+def flush_host_streams():
+    """Give the host what sys.stdout and sys.stderr hold of a line with no newline: the engine
+    calls it as the host's loop ends, while the host still takes it."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, _HostStream) and not stream.closed:
             stream.flush()
             stream.host.finish()
-            setattr(sys, name, stream.original)
 
 
 class _MatplotlibDefault:

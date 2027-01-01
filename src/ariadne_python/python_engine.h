@@ -149,6 +149,9 @@ public:
   // host.run(), _arihost.run() refuses, so a plt.show() or host.run() from code the document runs
   // never starts a second loop inside the first. A host runs every loop of its own through this.
   int run_loop(const std::function<int()> &loop);
+  // Give the document's host what sys.stdout and sys.stderr hold of a line with no newline. A host
+  // that has the document's stdio calls it as its loop ends, before it writes the last of it.
+  void flush_stdio();
 
   // A server host's program (pycvc.ariadne's runner, ARIADNE_SCRIPTING_HOSTS.md §6.5): run `path`
   // as __main__ on the calling thread, the host's script thread, with an asyncio loop of its own;

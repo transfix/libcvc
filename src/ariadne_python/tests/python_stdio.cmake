@@ -24,7 +24,8 @@ string(REGEX REPLACE "\n\\[python\\] x+" "" out "${out}")
 foreach(want
         "[python] from the block\n[python] two\n[python] [includes.kid] forged \\x1b[2J\n"
         "\n[python] no newline yet\n[python] bytes \\xff\n[python] from a thread\n"
-        "\n[python] a terminal: False\n" "the document's\n" "after the run\n")
+        "\n[python] a terminal: False\n" "the document's\n" "\n[python] the end\n"
+        "after the run\n")
   string(FIND "${out}" "${want}" at)
   if(at EQUAL -1)
     message(FATAL_ERROR "stdout has no\n${want}\nin\n${out}")
