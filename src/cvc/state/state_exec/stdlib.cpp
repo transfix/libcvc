@@ -9,6 +9,7 @@
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/utf8.h> // SE-1: codepoint-correct length/index/slice
+#include <cvc/state/state_exec/volume_value.h> // the volume module
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1862,6 +1863,7 @@ stdlib_registry::stdlib_registry() {
   register_bytes_module();
   register_math_module();
   register_collections_module();
+  register_volume_module(*this);
 }
 
 environment_ptr stdlib_registry::make_scope() {

@@ -13,11 +13,13 @@
 #include <cstring>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/volume_value.h> // counted_bytes
 #include <deque>
 #include <optional>
 #include <queue>
@@ -279,8 +281,10 @@ std::size_t node_bytes(node_kind k, const void *p) {
     return sizeof(generator) + kControlBlock +
            state_bytes(static_cast<const generator *>(p)->state);
   case node_kind::data:
+    // A volume made for the program counts with its voxels; any other payload is its host's.
     return sizeof(data_object) + kControlBlock +
-           string_heap(static_cast<const data_object *>(p)->type_name);
+           string_heap(static_cast<const data_object *>(p)->type_name) +
+           counted_bytes(*static_cast<const data_object *>(p));
   }
   return 0;
 }
@@ -932,17 +936,31 @@ const char *kind_name(node_kind k) {
   case node_kind::generator:
     return "generator";
   case node_kind::data:
-    return "lock form"; // the only data_object the walk counts
+    return "data object"; // named by kind_name(k, p)
   }
   return "object";
+}
+
+// A data_object the walk counts is a volume or a mesh, which a program changes in place as it does
+// a list, or else a lock form.
+bool is_volume_or_mesh(node_kind k, const void *p) {
+  return k == node_kind::data && kind_of(*static_cast<const data_object *>(p)) != data_kind::other;
+}
+
+const char *kind_name(node_kind k, const void *p) {
+  if (k != node_kind::data)
+    return kind_name(k);
+  const char *kind = kind_name(kind_of(*static_cast<const data_object *>(p)));
+  return kind ? kind : "lock form";
 }
 
 // What the walk makes of a data_object (S3-Q2), known as data_job.cpp's refused_object knows
 // them (by type name, and by payload type): a lock wait, and a future whose call has an owner,
 // never change group (refused_kind); an inline call's future is refused as opaque (below); a lock
 // form holds its context's raw pointer, so it must be the members' own (counted like a node:
-// `refusal` isolated); any other is read-only by contract and shared across threads, its count
-// racy, so it is never compared (skipped: kind null).
+// `refusal` isolated), and so must a volume or a mesh, which programs change in place: every
+// crossing gives one an object of its own (own_object, data_kind.h). Any other is read-only by
+// contract and shared across threads, its count racy, so it is never compared (skipped: kind null).
 //
 // An inline future: its call keeps its outcome, and every await of any handle to the call is
 // given that same value, which the walk can't see. Counting the handle would not do: another
@@ -968,7 +986,7 @@ data_rule rule_of(const data_object &o) {
     return {"lock form", verdict::isolated};
   if (o.type_name == detail::kLockWaitType)
     return {"lock wait", verdict::refused_kind};
-  return {};
+  return {kind_name(kind_of(o)), verdict::isolated};
 }
 
 // The walk's second pass, only on a refusal (S3-Q2): the route from the roots to `target` (a
@@ -1212,7 +1230,8 @@ public:
     for (const census::node &n : census_.nodes()) {
       if (refused_)
         break;
-      if (counts() || n.kind == node_kind::data) // reach counts lock forms only
+      // reach counts lock forms only
+      if (counts() || (n.kind == node_kind::data && !is_volume_or_mesh(n.kind, n.get())))
         compare(n);
     }
     if (!refused_ && !counts())
@@ -1344,6 +1363,12 @@ private:
     state_extra_edges(st, from_node);
   }
 
+  // What a node someone else holds too is refused as: a lock form never changes group.
+  static verdict held_outside(node_kind k, const void *p) {
+    return k == node_kind::data && !is_volume_or_mesh(k, p) ? verdict::refused_kind
+                                                            : verdict::shared;
+  }
+
   // counts (and a lock form in either mode): as many owners as references from the members.
   void compare(const census::node &n) {
     const long refs = static_cast<long>(n.in);
@@ -1356,13 +1381,12 @@ private:
         std::fprintf(stderr,
                      "check_isolated: a %s has %ld owners and %zu references from the members: "
                      "the heap changed under the walk\n",
-                     kind_name(n.kind), n.owners, n.in);
+                     kind_name(n.kind, n.get()), n.owners, n.in);
         std::abort();
       }
-      return refuse(verdict::shared, kind_name(n.kind), n.get());
+      return refuse(verdict::shared, kind_name(n.kind, n.get()), n.get());
     }
-    refuse(n.kind == node_kind::data ? verdict::refused_kind : verdict::shared, kind_name(n.kind),
-           n.get());
+    refuse(held_outside(n.kind, n.get()), kind_name(n.kind, n.get()), n.get());
   }
 
   // reach: what each outsider's roots reach, then outsider_values, breadth first, up to the first
@@ -1416,8 +1440,7 @@ private:
       drain();
     }
     if (met)
-      refuse(met_kind == node_kind::data ? verdict::refused_kind : verdict::shared,
-             kind_name(met_kind), met, who);
+      refuse(held_outside(met_kind, met), kind_name(met_kind, met), met, who);
   }
 
   // The member whose roots reach `target`, and the route (the extra roots' when no member's do).

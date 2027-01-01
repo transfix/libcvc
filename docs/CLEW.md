@@ -234,6 +234,7 @@ The text inside an item has the classic errors: an unclosed `(` or string, for i
 | a list element | `row[0] <- 1` | `(<- row[0] 1)` | the element (`set-nth`): `row[0]` is `(at row 0)` |
 | a dict entry | `cfg["w"] <- 640` | `(<- cfg["w"] 640)` | the entry (`set-attr`) |
 | a cell of a list of lists | `raster[x, y] <- 0xFF` | `(<- raster[x, y] 0xFF)` | `raster[x][y]`: `(at raster x y)` |
+| a voxel | `v[x, y, z] <- 1.0` | `(<- v[x, y, z] 1.0)` | the voxel, in this program's volume ([Volumes](#volumes)) |
 | `(nth xs i)`, `(get-attr d k)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the same, by its long name |
 
 A string is a value, not a place: `"ui.page" <- 2` is a `TypeError` that names `@ui.page`
@@ -320,8 +321,8 @@ mask <- ~(<< 1 0o4)
 ```
 
 - `x[i]` is `(at x i)`: a list's element at an int index or a dict's entry at a string key,
-  whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. The `[` touches what it indexes:
-  `row [0]` is an error.
+  whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. A volume takes its three at once,
+  `v[x, y, z]` ([Volumes](#volumes)). The `[` touches what it indexes: `row [0]` is an error.
 - Each index, and the inside of `{ }`, reads as a clew line: one item is that item, several are
   a call. So `row[+ i 1]` is `(at row (+ i 1))`, and `{f x}` is `(f x)` wherever a value goes.
 - `0xFF`, `0o17` and `0b1010` are integers; a hex one is a 64-bit pattern, so
@@ -332,6 +333,32 @@ mask <- ~(<< 1 0o4)
   In parentheses they are prefix calls, like every call: `(<< x 4)`, `(| a b)`. On a line and in
   `[ ]` and `{ }` they are infix ([Operators](#operators)). `~x` is `(~ x)`.
 - A comment inside `[ ]` or `{ }` is read, but converting the file refuses it: move it out.
+
+## Volumes
+
+A volume is a value: `v[x, y, z]` reads a voxel and `v[x, y, z] <- 1.0` writes one, so a filter can
+be a program. `x` varies fastest. This one averages each voxel with its neighbours along x:
+
+```clew
+defun blur-x (v)
+  out <- volume.copy v
+  d <- volume.dims v
+  for z (range d[2])
+    for y (range d[1])
+      for x (range 1 {d[0] - 1})
+        out[x, y, z] <- {v[x - 1, y, z] + v[x, y, z] + v[x + 1, y, z]} / 3
+  out
+```
+
+- A write changes the program's own volume, for every name that holds it, as `set-nth` changes a
+  list. A volume read from the state tree is copied on the first write, so the stored one changes
+  only when the program stores its own back: `state-data-set @ct v`.
+- A volume of floats reads floats and takes an int or a float. A volume of integers reads ints and
+  takes only an int in its range: `v[0, 0, 0] <- 300` in a volume of `unsigned char` is a
+  `ValueError`, neither clamped nor wrapped.
+- An index outside the volume is an `IndexError`.
+- `volume.new`, `volume.sample`, `volume.sub` and the rest of `volume.*` are in the guide's
+  [standard library](STATE_EXEC_DEVELOPER_GUIDE.md#module-volume-14-functions).
 
 The grammar's [Indexing and groups](STATE_EXEC_GRAMMAR.md#indexing-and-groups) section has the
 exact rules.

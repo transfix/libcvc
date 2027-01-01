@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cvc/state/state_exec/data_kind.h> // own_object
 #include <cvc/state/state_exec/value_cbor.h>
 #include <limits>
 #include <memory>
@@ -86,7 +87,7 @@ void encode(std::string &out, const se::value_t &v, int depth, const cbor_option
   } else if (const se::data_object_ptr *obj = std::get_if<se::data_object_ptr>(&x);
              obj && *obj && o.handles) {
     head(out, 6, kCborHandleTag);
-    head(out, 0, o.handles->put(*obj));
+    head(out, 0, o.handles->put(se::own_object(*obj))); // the other side's, not the program's
   } else {
     throw std::invalid_argument("cbor: a " + v.type_name() +
                                 " doesn't cross (only data does, and a host object as a handle)");
@@ -168,7 +169,7 @@ private:
     if (!obj)
       throw std::invalid_argument("cbor: handle " + std::to_string(h) +
                                   " names nothing (it was dropped, or never given)");
-    return se::value_t(std::move(obj));
+    return se::value_t(se::own_object(obj));
   }
 
   std::size_t left() const { return data_.size() - at_; }

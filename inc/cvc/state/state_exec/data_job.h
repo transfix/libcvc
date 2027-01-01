@@ -108,6 +108,10 @@ protected:
 /// Whether walking `v` visits any nodes: it is a non-empty list or dict.
 bool is_compound(const value_t &v);
 
+/// Whether a program can change `v` in place, so another thread must be given a copy
+/// (make_copy_job): a non-empty list or dict, a volume or a mesh (own_object, data_kind.h).
+bool needs_own_copy(const value_t &v);
+
 /// values_equal(a, b), as a bool value.
 std::unique_ptr<data_job> make_equal_job(value_t a, value_t b);
 
@@ -133,7 +137,9 @@ std::unique_ptr<data_job> make_concat_job(std::vector<value_t> parts, std::strin
 ///   or at a built-in class (shared), one per class per copy. Methods, natives and class-level
 ///   fields are left behind. A class whose `__name__` is not a string, whose `__super__` is a dict
 ///   that is not a class, or whose chain loops, is refused as an object instance.
-/// Built-in exception class dicts (read-only) and ordinary data_objects are shared in every mode.
+/// Built-in exception class dicts (read-only) and ordinary data_objects are shared in every mode. A
+/// volume or a mesh gets an object of its own, which shares its payload until one of them is
+/// written (own_object, data_kind.h); the tree's (`store`) counts as no program's memory.
 /// An instance is known by its shape: a dict whose first key is `__class__`, holding a dict whose
 /// first key is `__name__` and which is not a built-in class.
 enum class copy_mode { share, isolate, store };

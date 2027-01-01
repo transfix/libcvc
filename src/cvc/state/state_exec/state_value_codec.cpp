@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/data_kind.h> // a volume or a mesh held twice
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h> // detail::range_step (MC.5)
@@ -301,6 +302,17 @@ private:
         return;
       }
       throw std::runtime_error(subject_ + ": a generator can't be written" + where());
+    }
+    // A volume or a mesh, which a program changes in place, held twice is one after a restore too.
+    if (const auto *obj = std::get_if<data_object_ptr>(&v.v);
+        obj && *obj && kind_of(**obj) != data_kind::other) {
+      if (const auto it = written_.find(obj->get()); it != written_.end()) {
+        shared_ref(node, it->second);
+        return;
+      }
+      written_.emplace(obj->get(), written{&node, v, std::nullopt});
+      encode_leaf(node, v);
+      return;
     }
     const void *c = container_of(v);
     if (!c) {
@@ -676,10 +688,10 @@ private:
       begin_closure(*src, out, root);
     } else if (type == "class_ctor" || type == "class_inherited") {
       begin_class_native(*src, out, root, type == "class_ctor");
-    } else if (type == "range") {
+    } else if (type == "range" || type == "data_object") {
       out = decode_leaf(*src, type);
       if (const std::optional<std::size_t> id = shared_id(*src, root))
-        shared_[root][*id] = out; // held twice: one generator (MC.5)
+        shared_[root][*id] = out; // held twice: one generator (MC.5), one volume or mesh
     } else {
       out = decode_leaf(*src, type);
     }

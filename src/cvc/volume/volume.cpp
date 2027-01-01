@@ -157,9 +157,14 @@ double volume::interpolate(double obj_x, double obj_y, double obj_z) const {
                                   boundingBox().maxx % boundingBox().maxy % boundingBox().maxz %
                                   obj_x % obj_y % obj_z));
 
-  resXIndex = uint64((obj_x - XMin()) / XSpan());
-  resYIndex = uint64((obj_y - YMin()) / YSpan());
-  resZIndex = uint64((obj_z - ZMin()) / ZSpan());
+  // An axis one voxel thick, or a box flat on it, has a span of 0: its first voxel is the value all
+  // along it.
+  const auto cell = [](double from_min, double span) {
+    return span == 0.0 ? uint64(0) : uint64(from_min / span);
+  };
+  resXIndex = cell(obj_x - XMin(), XSpan());
+  resYIndex = cell(obj_y - YMin(), YSpan());
+  resZIndex = cell(obj_z - ZMin(), ZSpan());
 
   // find index to get eight voxel values
   ValIndex[0] = resZIndex * voxel_dimensions()[0] * voxel_dimensions()[1] +
@@ -204,6 +209,12 @@ double volume::interpolate(double obj_x, double obj_y, double obj_z) const {
   xRes = XSpan();
   yRes = YSpan();
   zRes = ZSpan();
+  if (xRes == 0.0)
+    xPosition = 0.0, xRes = 1.0;
+  if (yRes == 0.0)
+    yPosition = 0.0, yRes = 1.0;
+  if (zRes == 0.0)
+    zPosition = 0.0, zRes = 1.0;
 
   return getTriVal(val, xPosition, yPosition, zPosition, xRes, yRes, zRes);
 }

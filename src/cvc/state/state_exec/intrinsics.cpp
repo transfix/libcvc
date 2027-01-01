@@ -35,6 +35,7 @@
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8: state-info, state-set-typed
 #include <cvc/state/state_exec/stdio_pump.h>    // IO-2: default_stdio_policy
 #include <cvc/state/state_exec/value_cbor.h>    // msg-send: a value that is data, as CBOR
+#include <cvc/state/state_exec/volume_value.h>  // volume.new, volume.from-list
 #include <cvc/state/state_json.h>
 #include <iostream>
 #include <limits>
@@ -3013,6 +3014,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
   detail::register_lock_intrinsics(env, ctx);
+
+  // Volumes a program makes: volume.new, volume.from-list (volume_value.h)
+  register_volume_makers(env, ctx);
 
   // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
   detail::register_snapshot_intrinsics(env, ctx);
