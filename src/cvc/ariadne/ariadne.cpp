@@ -6838,7 +6838,10 @@ void Runtime::Impl::emit_node(const Widget &w) {
     std::string overlay;
     if (!w.overlay.empty())
       overlay = is_expr(w.overlay) ? eval_text(w.overlay) : read_string(app, resolve(w.overlay));
-    b.plot_lines(label, values, w.lo, w.hi, overlay, w.plot_height);
+    // Its title: an expression worked out each frame on the read lane, as a menu item's label is
+    // (under repeat: its {i} filled in first), else as written. The title as written stays its id.
+    const std::string title = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+    b.plot_lines(title.c_str(), values, w.lo, w.hi, overlay, w.plot_height, label);
     break;
   }
 
@@ -6847,6 +6850,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      b,
                      [this](const std::string &bind) { return resolve(bind); },
                      [this](const std::string &expr) { return eval_text(expr); },
+                     [this](const std::string &expr) { return eval_text_or_literal(expr); },
                      [this](const std::string &event) { enqueue(event); },
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,

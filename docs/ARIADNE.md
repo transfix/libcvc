@@ -692,7 +692,9 @@ window plots the history `avatar_panel` publishes). The core draws it on the can
 so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
 with its label after it, a terminal with colour a picture under its label. The value nearest the
 pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
-sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`). Its
+title (the widget's key) is computed as a chart's is (below): plain text, or an expression worked
+out each frame, `{i}` filled in first under `repeat:`.
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -715,6 +717,25 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   height: 160                  # px (the default)
 ```
 
+- **The title** (the widget's key) is plain text, or an expression (text that starts with `(`)
+  worked out each frame on the read lane in the chart's scope, as a menu's title (§5.25) and a
+  menu item's label (§6.8, the shell's Apps menu) are: a state path is `(state-get "path")`. Under
+  `repeat:` its `{i}` is filled in first, so a chart per row titles itself with its row's data:
+
+  ```yaml
+  - chart: '(state-get "hosts.{i}.name")'   # a chart per host, titled with its name
+    bind: hosts.{i}.rx
+    repeat: (int (state-get "hosts.n"))
+  - plot: '(string.join (list (state-get "hosts.{i}.name") "tx") " ")'
+    bind: hosts.{i}.tx
+    repeat: (int (state-get "hosts.n"))
+  ```
+
+  One that does not compute (plain text that only starts with `(`, `(beta) Loss`) is shown as
+  written, with no warning. The title as written stays the chart's identity, so what it reads never
+  resets its legend's hidden series or its parse cache, and a press under way keeps its chart (a
+  backend keys a chart's or a plot's canvas on `CanvasSpec::id`, not its label). libcvc 4.0.24 and
+  earlier show an expression title as written.
 - **A series** is a subtree with `y` and any of `x`, `lo` and `hi` (a band about the line, one value
   for each y), `label` and `style`, or a key holding comma-separated numbers (its y; its x is 0, 1,
   2, ...). Each series has its own x, so a loss logged every 10 steps and a held-out loss every 100

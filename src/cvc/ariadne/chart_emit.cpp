@@ -468,7 +468,8 @@ void chart_text_form(Backend &bk, const char *label, const ChartSpec &spec) {
 }
 
 void emit_chart(ChartContext &ctx, const Widget &w) {
-  // The instance: the paths it reads (resolved, so a module mounted twice has two) and its label.
+  // The instance: the paths it reads (resolved, so a module mounted twice has two) and its label as
+  // written (a computed title's text is not in it, so what the title reads never resets the chart).
   const std::string base = w.bind.empty() ? std::string() : ctx.resolve(w.bind);
   std::string key = base + "#" + w.label;
   for (const ChartSeriesBind &sb : w.chart_series)
@@ -547,7 +548,10 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
     spec.cursor = spec.has_cursor ? c : 0.0;
   }
 
-  const ChartEvent e = ctx.backend.chart(w.label.c_str(), spec);
+  // Its title: an expression worked out each frame on the read lane, as a menu item's label is
+  // (under repeat: its {i} filled in first), else as written.
+  const std::string title = is_expr(w.label) && ctx.eval_title ? ctx.eval_title(w.label) : w.label;
+  const ChartEvent e = ctx.backend.chart(title.c_str(), spec);
   if (e.picked && !w.pick.empty() && std::isfinite(e.x)) {
     write<std::string>(ctx.app, ctx.resolve(w.pick), format_number(e.x));
     if (!w.on.empty()) // after the write, so its handler reads the picked x

@@ -5043,6 +5043,85 @@ TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
   EXPECT_EQ(body, kTimeChartBody);
 }
 
+// A chart and a plot per host under repeat:, each titled with an expression ({i} filled in first)
+// worked out each frame (docs/ARIADNE.md §4), on a terminal without colour: each chart's heading
+// is its host's name, each plot's label its name and "tx". FTXUI's window body, then tvision's.
+namespace {
+Widget host_charts() {
+  Widget c = chart(R"((state-get "hosts.{i}.name"))", "", {{"hosts.{i}.rx", "rx", ""}});
+  c.repeat = "2";
+  Widget p = plot(R"((string.join (list (state-get "hosts.{i}.name") "tx") " "))", "hosts.{i}.tx");
+  p.repeat = "2";
+  return group({std::move(c), std::move(p)});
+}
+void seed_host_charts(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  s("hosts.0.name").value("web01");
+  s("hosts.0.rx").value("1,2,3");
+  s("hosts.0.tx").value("1,3");
+  s("hosts.1.name").value("web02");
+  s("hosts.1.rx").value("4,5");
+  s("hosts.1.tx").value("2,4");
+}
+const std::vector<std::string> kHostChartsBody = {
+    "web01 (x 0..2)",          "rx: [_               =              #] 3 (1..3)",
+    "web02 (x 0..1)",          "rx: [_                              #] 5 (4..5)",
+    "web01 tx: [ #] 3 (1..3)", "web02 tx: [ #] 4 (2..4)",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartAndPlotTitlesAreComputed) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Hosts", {host_charts()})}), text_charts());
+  seed_host_charts(t.app);
+  t.width = 60;
+  t.height = 10;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kHostChartsBody) << t.screen;
+  // A new name is the next frame's title.
+  cvc::state::instance(t.app)("hosts.1.name").value("web03");
+  t.draw();
+  EXPECT_NE(t.screen.find("web03 (x 0..1)"), std::string::npos) << t.screen;
+  EXPECT_NE(t.screen.find("web03 tx:"), std::string::npos) << t.screen;
+  EXPECT_EQ(t.screen.find("web02"), std::string::npos) << t.screen;
+}
+
+TEST(AriadneTvision, ChartAndPlotTitlesAreComputed) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_host_charts(app);
+  rt.set_root(group({window("Hosts", {host_charts()})}));
+  be.render_to_string(rt, 60, 12);
+  const TermRows rows = be.render_window("Hosts", 58, 8);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kHostChartsBody);
+}
+
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
 // group a "[title]" line (a "reset all" while a key under it can be reset), each key its editor
 // labelled with its path under the root, a reset beside a changed one. The golden is the

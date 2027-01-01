@@ -1374,7 +1374,7 @@
       "description": "A read-only line graph of bind's comma-separated numbers.",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
-        "plot": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "plot": {"$ref": "#/$defs/label", "description": "The title: plain text, or an expression (text that starts with '(') computed each frame, its {i} filled in under repeat:."},
         "bind": {
           "$ref": "#/$defs/string",
           "description": "The state key the widget reads and writes (relative to the document's prefix; a leading / is app-root-absolute), or for a read-only widget an expression."
@@ -1395,7 +1395,7 @@
       "description": "Read-only curves: a plot subtree and/or series:.",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
-        "chart": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "chart": {"$ref": "#/$defs/label", "description": "The title: plain text, or an expression (text that starts with '(') computed each frame, its {i} filled in under repeat:."},
         "bind": {
           "$ref": "#/$defs/string",
           "description": "The state key the widget reads and writes (relative to the document's prefix; a leading / is app-root-absolute), or for a read-only widget an expression."

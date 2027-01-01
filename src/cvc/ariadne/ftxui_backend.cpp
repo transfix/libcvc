@@ -6182,7 +6182,10 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   Impl &m = *m_;
   if (spec.terminal == CanvasTerminal::Text || image_mode() == ImageMode::Mono)
     return Backend::canvas(label, spec);
-  const std::string id = m.uid(std::string("cv|") + (label ? label : ""));
+  // Its id (its press, its box from the last layout, its picture): spec.id where its label is
+  // computed (a chart's or a plot's title), so a title that changes keeps them.
+  const std::string id =
+      m.uid("cv|" + (spec.id.empty() ? std::string(label ? label : "") : spec.id));
   const float cpw = static_cast<float>(m.opt.cell_px_w), rpx = m.canvas_row_px();
   int cols = std::max(1, static_cast<int>(std::lround(spec.w / cpw)));
   int rows = std::max(1, static_cast<int>(std::lround(spec.h / rpx)));

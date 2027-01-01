@@ -3609,6 +3609,8 @@ first. An item that is not a finite number is skipped.
   numbers.
 - `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
   in px, 60 by default; one not above 0 warns and is 60.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - A missing `bind:` warns.
 - The core draws it on the canvas's primitives (Backend::canvas), the line's width less its label;
   the value nearest the pointer is read out. A backend that draws no picture shows a text
@@ -3623,6 +3625,10 @@ first. An item that is not a finite number is skipped.
 Read-only curves: several series, each with its own x, with bands, gaps, markers, a log y axis
 and a play-head.
 
+- **Its title** may be an expression (text that starts with `(`), computed each frame in its scope
+  as a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as
+  written. The title as written, not its text, names the chart: what it reads never resets the
+  series its legend hides.
 - **Series** come from the subtree at `bind:` (`<bind>.s.<i>.{label, x, y, lo, hi, style}`, and
   markers at `<bind>.m.<j>.{x, label, kind}`) and then from each `series:` entry: a key, or
   `{bind, label, style}`. A series is a subtree with `y` and any of `x`, `lo` and `hi` (a band),
