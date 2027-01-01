@@ -512,18 +512,26 @@ TEST(ProcSpawn, AWaitCopyPacesTheProgram) {
   EXPECT_EQ(d.said(fast), "300000");
 }
 
-// One into any other channel never holds it up: what does not fit is dropped there, and counted.
+// One into any other channel never holds it up: what does not fit is dropped there, and counted by
+// a channel with a policy. One without keeps 1024 messages.
 TEST(ProcSpawn, ADropCopyNeverStallsTheProgram) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
   ari::ProcHostConfig c = any_echo();
-  c.limits.channel_capacity = 1024; // so a chunk is 1 KiB, and 2000 of them pass the log's 1024
+  c.limits.channel_capacity = 1024; // so a chunk is 1 KiB at most, and 2000 or more are written
   Doc d(c);
+  d.art->load(write_doc("drop.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                    "channels:\n"
+                                    "  - {channel: few, capacity: 8KiB, full: drop}\n"
+                                    "root:\n  - text: drop\n")
+                  .string());
   EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"out\" \"2048000\") (dict \"stdio\" (dict "
-                  "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"log\"))))))))"
+                  "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"log\") (dict \"to\" "
+                  "\"few\"))))))))"
                   " (let ((n (read-size (get-attr p \"stdout\"))))"
-                  "  (str-concat (str n) \" \" (exit-of p)"
-                  "   (if (<= (stat \"log\" \"queued\") 1024) \" bounded\" \" over\")"
-                  "   (if (> (stat \"log\" \"dropped\") 0) \" dropped\" \" all\"))))"),
-            "2048000 0 - ended bounded dropped");
+                  "  (str-concat (str n) \" \" (exit-of p) \" \" (str (stat \"log\" \"queued\"))"
+                  "   (if (> (stat \"few\" \"dropped\") 0) \" dropped\" \" all\"))))"),
+            "2048000 0 - ended 1024 dropped");
 }
 
 // stderr's own channel drops past its capacity; a copy does not lose what it dropped.
