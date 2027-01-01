@@ -5,6 +5,7 @@
 // TooltipSpec on the widget; each frame the Runtime resolves it into TooltipOptions (colours from
 // their keys and expressions, the picture published) for Backend::set_tooltip_styled.
 #include <cvc/ariadne/color_value.h> // ItemColor
+#include <cvc/ariadne/widget_font.h> // WidgetFont: its font, in `font:`'s forms
 #include <string>
 
 namespace cvc {
@@ -23,13 +24,12 @@ struct TooltipExtent {
 
 // How a backend draws one tooltip. Every field left at its default is the theme's look (the
 // tooltip's fill the `raised` role, its text `text`, its border `border`, its padding the
-// `window_padding` metric, its font `ui`), as a tooltip with no options is drawn.
+// `window_padding` metric, its font the one around the widget, `ui` at the top), as a tooltip with
+// no options is drawn.
 struct TooltipOptions {
   TooltipExtent width, height;         // that wide / that tall
   TooltipExtent max_width, max_height; // no wider / no taller
-  std::string font_family;             // "" the UI's (drawn once fonts load at run time, TH7)
-  float font_size = 0.0f;              // px, 0 the UI's
-  int font_weight = 0;                 // 100 to 900, 0 the UI's (TH7, as the family)
+  WidgetFont font;                     // as §10.2 `font:`; each part unset the widget's font's
   ItemColor color;                     // the text's
   ItemColor background;                // the fill
   ItemColor border;                    // the border's colour
@@ -43,10 +43,9 @@ struct TooltipOptions {
 
   // Whether any option is set: false, and the tooltip is drawn as one with no options.
   bool any() const {
-    return width.set() || height.set() || max_width.set() || max_height.set() ||
-           !font_family.empty() || font_size > 0.0f || font_weight > 0 || color.set ||
-           background.set || border.set || no_border || pad_x >= 0.0f || pad_y >= 0.0f ||
-           !image.empty();
+    return width.set() || height.set() || max_width.set() || max_height.set() || font.any() ||
+           color.set || background.set || border.set || no_border || pad_x >= 0.0f ||
+           pad_y >= 0.0f || !image.empty();
   }
 };
 

@@ -442,6 +442,10 @@ void state_transport_ipc::accept_loop() {
 
 bool state_transport_ipc::connect_to_peer(const std::string &path,
                                           std::chrono::milliseconds timeout) {
+  // Not before start(), as state_transport_grpc: a reader runs while _running holds, so one
+  // spawned before it would end at once, and stop() (gated on _running) would never join it.
+  if (!_running.load())
+    return false;
   if (path.size() >= sizeof(sockaddr_un{}.sun_path))
     return false;
 
