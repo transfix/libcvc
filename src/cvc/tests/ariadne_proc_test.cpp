@@ -14,6 +14,7 @@
 // beside this test, instead of cat or sh, so they run the same on every platform.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <cvc/core/process.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
@@ -51,6 +53,8 @@ namespace fs = std::filesystem;
 namespace pr = cvc::process;
 
 namespace {
+
+using namespace std::chrono_literals;
 
 fs::path proc_echo() {
 #if defined(_WIN32)
@@ -109,6 +113,34 @@ const std::vector<std::string> &tricky_args() {
 }
 
 std::string path_list(const fs::path &dir) { return pr::path_utf8(dir); }
+
+// Whether process `pid` ends within `limit`.
+bool ends_within(long long pid, std::chrono::milliseconds limit) {
+  const auto until = std::chrono::steady_clock::now() + limit;
+  for (;;) {
+    bool gone = false;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+    if (h)
+      CloseHandle(h);
+#else
+    gone = ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH;
+#if defined(__linux__)
+    if (!gone) { // killed but not yet reaped by whoever adopted it: a zombie has ended too
+      std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+      std::string line;
+      std::getline(stat, line);
+      const std::size_t paren = line.rfind(')');
+      gone = paren != std::string::npos && paren + 2 < line.size() && line[paren + 2] == 'Z';
+    }
+#endif
+#endif
+    if (gone || std::chrono::steady_clock::now() >= until)
+      return gone;
+    std::this_thread::sleep_for(20ms);
+  }
+}
 
 } // namespace
 
@@ -531,29 +563,8 @@ TEST(ProcRun, WhatItStartedEndsWithIt) {
   ASSERT_NE(at, std::string::npos) << r.err;
   const long sleeper = std::stol(r.err.substr(at + 8));
   ASSERT_GT(sleeper, 0);
-  bool gone = false;
   // Up to 10 s, still well short of its 20: it is killed at once, then reaped by its new parent.
-  for (int i = 0; i < 500 && !gone; ++i) {
-#if defined(_WIN32)
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper));
-    gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-    if (h)
-      CloseHandle(h);
-#else
-    gone = ::kill(static_cast<pid_t>(sleeper), 0) != 0 && errno == ESRCH;
-#if defined(__linux__)
-    if (!gone) { // killed but not yet reaped by whoever adopted it: a zombie has ended too
-      std::ifstream stat("/proc/" + std::to_string(sleeper) + "/stat");
-      std::string line;
-      std::getline(stat, line);
-      const std::size_t paren = line.rfind(')');
-      gone = paren != std::string::npos && paren + 2 < line.size() && line[paren + 2] == 'Z';
-    }
-#endif
-#endif
-    if (!gone)
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  const bool gone = ends_within(sleeper, 10s);
   EXPECT_TRUE(gone) << "the sleeper " << sleeper << " outlived the run";
 }
 
@@ -603,8 +614,6 @@ TEST(ProcRun, ABatchFileIsRefused) {
 
 namespace {
 
-using namespace std::chrono_literals;
-
 // What a Stream told its owner, in the order it came. `credit` is granted for each descriptor at
 // the start and again as output arrives, so 0 grants nothing until a test does.
 class Recorder {
@@ -624,8 +633,11 @@ public:
         order_ += fd == 1 ? 'o' : 'e';
       }
       cv_.notify_all();
+      if (in_output_)
+        in_output_();
       if (credit_ > 0)
-        stream()->grant(fd, bytes.size());
+        if (pr::Stream *s = stream())
+          s->grant(fd, bytes.size());
     };
     h.output_end = [this](int fd) {
       std::lock_guard<std::mutex> lock(m_);
@@ -670,10 +682,14 @@ public:
     return true;
   }
 
-  // The Stream, for a handler that may run before start() has returned it.
+  ~Recorder() { destroy(); }
+
+  // The Stream, for a handler that may run before start() has returned it; nullptr once destroy()
+  // has begun. One that a handler got before that is good until the handler returns: the Stream's
+  // destructor waits for it.
   pr::Stream *stream() {
     std::unique_lock<std::mutex> lock(m_);
-    cv_.wait(lock, [this] { return stream_ != nullptr; });
+    cv_.wait(lock, [this] { return stream_ != nullptr || gone_; });
     return stream_.get();
   }
 
@@ -708,8 +724,19 @@ public:
   std::string broken() {
     return with([](Recorder &r) { return r.broken_; });
   }
-  void destroy() { stream_.reset(); }
+  // Not stream_.reset(): that empties stream_ and then destroys the Stream, which waits for a
+  // handler that would wait in stream() for ever.
+  void destroy() {
+    std::unique_ptr<pr::Stream> s;
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      s = std::move(stream_);
+      gone_ = true;
+    }
+    cv_.notify_all();
+  }
 
+  std::function<void()> in_output_; // called in the output handler, before it grants more
   std::string error;
   std::string got_[3];
   bool ended_[3] = {false, false, false};
@@ -723,7 +750,8 @@ private:
   std::size_t credit_;
   std::mutex m_;
   std::condition_variable cv_;
-  std::unique_ptr<pr::Stream> stream_; // last: its threads use the rest
+  bool gone_ = false; // destroy()
+  std::unique_ptr<pr::Stream> stream_;
 };
 
 pr::StreamRequest stream_request(std::vector<std::string> args) {
@@ -824,8 +852,14 @@ TEST(ProcStream, WithoutCreditNothingIsReadAndTheProgramBlocks) {
 // something else holds open must not count the time spent waiting for credit.
 TEST(ProcStream, ExitWhileUncreditedKeepsItsOutput) {
   Recorder r(0);
+  const auto started = std::chrono::steady_clock::now();
   ASSERT_TRUE(r.start(stream_request({"out", "30000", "err", "20000", "exit", "3"}))) << r.error;
+  // It ends with its output unread, however slowly this machine runs it. Then a hold of more than
+  // the 2 s after which a pipe that brings nothing is given up.
+  ASSERT_TRUE(ends_within(r.stream()->pid(), 60s));
   EXPECT_FALSE(r.wait([](const Recorder &x) { return x.exits_ > 0 || !x.order_.empty(); }, 3500ms));
+  const double read_at =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   for (int i = 0; i < 6; ++i)
     r.stream()->grant(1, 5000);
   ASSERT_TRUE(r.wait([](const Recorder &x) { return x.got_[1].size() >= 30000; }));
@@ -835,7 +869,7 @@ TEST(ProcStream, ExitWhileUncreditedKeepsItsOutput) {
   EXPECT_EQ(r.out().size(), 30000u);
   EXPECT_EQ(r.err().size(), 20000u);
   EXPECT_EQ(r.exit().code, 3);
-  EXPECT_LT(r.exit().ms, 3000); // its own time, not its reader's
+  EXPECT_LT(r.exit().ms, read_at - 2000); // its own time, not its reader's
 }
 
 TEST(ProcStream, InputIsWrittenInOrderAndItsCloseIsTheEnd) {
@@ -1119,6 +1153,40 @@ TEST(ProcStream, DestroyedWhileItRunsItIsStoppedAndNoHandlerRunsAfter) {
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(r.order(), order);
     EXPECT_EQ(r.broken(), "");
+  }
+}
+
+// ... and in the middle of a handler, which may still call it: the destructor waits for that one.
+TEST(ProcStream, DestroyedWhileAHandlerRunsItWaitsForIt) {
+  Recorder r;
+  std::atomic<bool> inside{false}, left{false};
+  r.in_output_ = [&] {
+    inside = true;
+    std::this_thread::sleep_for(300ms);
+    left = true;
+  };
+  ASSERT_TRUE(r.start(stream_request({"print", "one", "sleep", "30000"}))) << r.error;
+  while (!inside)
+    std::this_thread::sleep_for(1ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  r.destroy();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+  EXPECT_TRUE(left);
+  EXPECT_EQ(r.exits_, 1);
+  EXPECT_TRUE(r.exit_.stopped);
+  EXPECT_EQ(r.broken(), "");
+}
+
+// Its outputs close as it is destroyed. A program that ends of that was stopped all the same.
+TEST(ProcStream, DestroyedWhileItWritesItWasStopped) {
+  for (int i = 0; i < 40; ++i) {
+    SCOPED_TRACE(i);
+    Recorder r(0);
+    ASSERT_TRUE(r.start(stream_request({"out", "4000000"}))) << r.error;
+    std::this_thread::sleep_for(10ms); // it fills its pipe, and waits
+    r.destroy();
+    ASSERT_EQ(r.exits_, 1);
+    ASSERT_TRUE(r.exit_.stopped) << r.exit_.code << " " << r.exit_.signal;
   }
 }
 
