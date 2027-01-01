@@ -124,7 +124,6 @@ std::string num(double v, const char *fmt = "%.6g") {
 
 std::string json_num(double v) { return std::isfinite(v) ? num(v, "%.9g") : "null"; }
 
-constexpr const char *const measure_names[] = {"voltages", "dgu_currents", "all_currents"};
 
 void json_rows(std::ostringstream &o, const std::vector<vecd> &rows) {
   o << "[";
@@ -139,12 +138,21 @@ void json_rows(std::ostringstream &o, const std::vector<vecd> &rows) {
 
 } // namespace
 
-const char *to_string(lab_measure m) { return measure_names[static_cast<int>(m)]; }
+const char *to_string(lab_measure m) {
+  switch (m) {
+  case lab_measure::dgu_currents:
+    return "dgu_currents";
+  case lab_measure::all_currents:
+    return "all_currents";
+  default:
+    return "voltages";
+  }
+}
 
 lab_measure lab_measure_from_string(const std::string &s) {
-  for (int i = 0; i < 3; ++i)
-    if (s == measure_names[i])
-      return static_cast<lab_measure>(i);
+  for (lab_measure m : {lab_measure::voltages, lab_measure::dgu_currents, lab_measure::all_currents})
+    if (s == to_string(m))
+      return m;
   throw std::invalid_argument("cvc::ph: unknown measurement '" + s +
                               "' (voltages, dgu_currents, all_currents)");
 }
