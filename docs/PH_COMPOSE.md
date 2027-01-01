@@ -680,14 +680,178 @@ Without parts of the model (the same pushes):
 
 Not here:
 
-- the paper's command selection (Table 12): it needs a locomotion policy that takes velocity
-  commands, and libcvc's Go2 has only the stance servo;
+- the paper's command selection (Table 12): that is the Go2 lab below, on the stand-in trot;
 - a learned body-plus-legs law (Phase 4's training on MuJoCo rollouts, or Shubham's checkpoints);
 - MuJoCo's inerters, the feet's rolling and torsional friction, and contact between the robot's
   own links;
 - pycvc bindings for the floating base and the study;
 - the `⊗ I_d` lift of the dense coupling for multi-DOF blocks. The floating base does not need it:
   it couples its legs exactly inside one block.
+
+## The Go2 lab: command selection
+
+`cvc/ph/go2_lab.h` is the paper's single-decision command selection (Section 4.5, Appendix L.2,
+Table 12) at one decision point, natively, with MuJoCo as the truth. It is the microgrid lab's
+loop on the Go2, with the push study's model under a locomotion controller. A run
+(`run_go2_lab`, a `go2_lab_scenario`):
+
+1. **The truth.** MuJoCo's Go2 (`legged_robot`) trots under the stand-in
+   (`go2_gait_controller`, docs/MUJOCO.md, "The Go2 lab") on its nominal command, (0.5, 0, 0).
+   At the start of control step 75 its body's velocity changes by the push (2 m/s sideways by
+   default), as in the push study. At the start of step 76 the lab decides, once.
+2. **The estimate.** MuJoCo's state at the decision plus seeded noise: encoders 2 mrad, joint
+   rates 0.05 rad/s, the base's rotation 0.01 rad and spin 0.02 rad/s per axis, its velocity
+   0.05 m/s per axis, its height 0.5 mm. The height's is small because a Go2's estimator takes
+   it from the legs on the floor: at 2 mm, the draws pushed the stance feet so far into the
+   stiff floor that their books left up to 3 J in a control step. Four draws for the bounds each add
+   fresh noise at 2 sigma to the estimate.
+3. **The candidates.** Appendix L.2's nine labels, scaled into the stand-in's range
+   (`go2_lab_library`): nominal, hold (0, 0, 0), forward (0.5, 0, 0), backward (-0.4, 0, 0),
+   left (0, 0.3, 0), right (0, -0.3, 0), turn-left and turn-right (yaw rate +-0.75 rad/s), and
+   default stance (the servos hold the stand pose, with no gait). As in the paper, nominal and
+   forward are one command. So, here, are hold and backward over the hold: the stand-in ramps
+   its command at 1 m/s^2, and in 0.48 s the ramp down from 0.5 m/s does not reach 0.
+4. **The forecast**, per candidate and per start (the estimate, then each draw): the push study's
+   floating Go2 on its feet and, unless `fast`, its 42 body points, with the gait's joints (no
+   viscous damping; the Menagerie's armature and dry friction). A clone of the controller as it
+   was at the decision, on the candidate's command, is re-run every control step on the predicted
+   observation. Its targets are servoed every 2 ms MuJoCo step as MuJoCo's position actuators
+   servo them (kp 100, kd 3; the target held to the joint's range and the torque to the
+   actuator's), at four model steps per MuJoCo step. It covers the hold (24 control steps) and
+   keeps, per control step, the base's pose and velocity, the joints, each leg's hip, thigh, knee
+   and foot for drawing, H, and the step's own books (`step_ledger`).
+5. **Cards and the ranking.** `make_card` over the forecast's control steps
+   (`go2_lab_card_spec`: min_height, max_tilt, energy_growth, end_speed, actuator_work,
+   dissipation, ledger_residual), bounded by the largest |card(draw) - card(estimate)|, and
+   `rank_candidates` as the microgrid lab ranks: a candidate is feasible when the failure
+   predicate holds off (min_height >= 0.18 m, max_tilt <= 0.85 rad), and the score is max_tilt.
+   That is the predicate's own quantity: after a lateral push the robot fails by rolling, and
+   its height follows the roll, so the largest roll or pitch over the hold is how near a command
+   comes to failing. The energy readouts are on the card, not in the score.
+6. **Execution.** Every candidate is executed in MuJoCo from the decision's snapshot, held for
+   the hold, then the nominal command to step 140: the forced branches, and Panel B's oracle. The
+   choice is executed once more on the robot that ran the run-up, and gives its forced branch's
+   bits (`replayed`). On abstain the robot still has to be driven: the lab executes the lowest
+   score not rejected (uncertified), or the nominal continuation when every candidate is
+   rejected.
+7. **The checks.** Each candidate's actual card over the hold (the same `make_card` over
+   MuJoCo's control steps), every certified order and feasibility verdict against it, the
+   choice's regret, the forecast against MuJoCo (joints, base height, tilt, position, the books),
+   and Table 12's rows for this scenario: the survival of the executed branch, of the nominal
+   continuation, of a fixed command (right, the paper's best fixed one) and of the oracle.
+   Survival counts the control steps before the failure predicate first holds at a step's end
+   (checked from step 20 on), 140 when it never does.
+
+`go2_lab_report` prints it. `go2_lab_json` gives one JSON object with every trajectory in it,
+columnar (605 kB for the default scenario). The presets (`go2_lab_preset`) are below. The forecasts and
+the branches run on `threads` workers; each task owns its model or its MuJoCo robot, so the
+results are the same bits for any count (`ph_go2_lab_test` checks 1 against 3).
+
+How this differs from the paper. Its policy is a frozen RL policy in Isaac Lab; here it is the
+hand-written stand-in trot. Its forecast is a learned body-plus-legs runtime with a
+support-conditioned damping correction, over eight steps; here the physics is known (go2.xml,
+MuJoCo's documented contact parameters) and the forecast covers the whole hold. Its choice comes
+from a pairwise selector trained on eight development scenarios; here it is the certified
+ranking's fixed score, with bounds sampled over the estimate's noise, which are evidence, not a
+proof. Its Table 12 averages 20 held-out scenarios (seeds, both signs, two frictions); a lab run
+is one scenario.
+
+**Choosing the default.** Survival of every forced branch in MuJoCo alone (control steps of
+140), pushed at step 75 along y while trotting on (0.5, 0, 0):
+
+| push (m/s) | nominal | hold | forward | backward | left | right | turn-left | turn-right | stance |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| +1.00 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 140 |
+| +1.25 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 123 |
+| +1.50 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 140 | 100 |
+| +1.75 | 106 | 140 | 106 | 140 | 140 | 111 | 140 | 140 | 92 |
+| +2.00 | 94 | 140 | 94 | 140 | 140 | 94 | 140 | 94 | 88 |
+| +2.50 | 85 | 85 | 85 | 85 | 86 | 85 | 86 | 85 | 85 |
+| -1.00 | 98 | 98 | 98 | 98 | 98 | 140 | 101 | 97 | 140 |
+| -1.50 | 103 | 140 | 103 | 140 | 140 | 140 | 140 | 140 | 89 |
+| -1.75 | 140 | 109 | 140 | 109 | 110 | 140 | 112 | 105 | 86 |
+| -2.00 | 100 | 98 | 100 | 98 | 98 | 99 | 98 | 99 | 84 |
+
+The default is +2 m/s: the nominal command and three others fall inside the hold, four
+recover, and stepping into the push (left) is the least tilted. To the right the boundary is
+ragged: whether the catch step lands depends on which trot pair is down when the push comes, as
+in docs/MUJOCO.md's push table (-1 m/s fells most branches, -1.5 m/s few). Standing (nominal
+(0, 0, 0)) the commands hardly differ, since the trot starts only once the push wakes it: from
+1.75 m/s every branch falls, within 13 steps of the others. On (0.3, 0, 0) one to three recover
+and most failures come after the hold. Pushed from the front (-2 m/s along x), nominal, forward,
+turn-right and default stance recover and the rest fall at steps 103 to 129. The floor's friction
+is go2.xml's (the feet's 0.8): `mujoco_robot` has no option for it yet, so the paper's
+low-friction terrain is not here.
+
+**Measured** (`cvc ph lab go2`; MuJoCo 4.0.0, seed 1). The default scenario, with the body
+points: the ranking is inconclusive, and it chooses left, which recovers; MuJoCo's best is left
+too, so the regret is 0. Every certificate holds: 8 orders and 5 feasibility verdicts.
+
+| candidate | predicted max tilt (rad) | verdict | MuJoCo's max tilt | survival | joints (mrad) | base height (mm) | tilt (mrad) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nominal, forward | 0.804 +- 0.365 | unresolved | 1.016 | 94 | 26.7 | 9.8 | 112 |
+| hold, backward | 0.587 +- 0.205 | admitted | 0.803 | 140 | 52.6 | 11.0 | 126 |
+| left | 0.482 +- 0.134 | admitted, chosen | 0.587 | 140 | 45.1 | 10.6 | 114 |
+| right | 0.691 +- 0.240 | unresolved | 1.000 | 94 | 54.5 | 11.8 | 145 |
+| turn-left | 0.516 +- 0.154 | admitted | 0.692 | 140 | 39.8 | 12.6 | 118 |
+| turn-right | 0.774 +- 0.360 | unresolved | 1.026 | 94 | 28.2 | 12.1 | 131 |
+| default stance | 2.211 +- 0.186 | rejected | 2.008 | 88 | 9.0 | 7.7 | 101 |
+
+The last three columns are the forecast from the estimate against MuJoCo's branch over the hold
+(RMSE). Table 12's rows here: executed 140, nominal continuation 94, fixed (right) 94, oracle 140.
+
+- **The forecast's error.** It follows the joints to 27 to 55 mrad on the stepping branches,
+  five to ten times the push study's. The trot's feet land and lift every 0.18 s, and the model
+  leaves out MuJoCo's contact inerters and the feet's rolling and torsional friction. Trotting
+  unpushed from the exact state, it is 26 mrad over the hold, with the base 25 mm ahead of
+  MuJoCo's at the end; against a MuJoCo Go2 whose feet have no rolling or torsional friction
+  (condim 3), 18 mrad and 11 mm. After the push the model rolls the robot less than MuJoCo does.
+  From the exact state, its largest tilt is 0.08 to 0.27 rad below MuJoCo's on every stepping
+  branch (left 0.51 against 0.59, right 0.73 against 1.00) and 0.13 rad above on default stance.
+  The order survives: the noise-free forecast ranks the nine as MuJoCo does but for nominal and
+  turn-right, 0.01 rad apart in MuJoCo. So the forecast predicts none of the stepping branches
+  that fall at step 94 to fail inside the hold; the bounds leave them unresolved instead.
+- **The bounds.** They sample the estimate's noise, not the model's error, and no card's
+  bound covers MuJoCo's value ("a bound missed the truth"). At the default noise they are wide
+  enough that every certificate holds anyway. Over seeds 1 to 8 (feet only): 48 certified
+  orders and 18 feasibility verdicts, none wrong; four of the eight abstain (a draw at 2 sigma
+  falls), and the executed branch recovers in all eight. With three draws, right is admitted on
+  seed 1 and falls; with two, hold and backward are also rejected on seed 6 and recover. At half
+  the default noise, four draws admit right on seed 1. No order went wrong in any of these: the
+  model's bias is much the same for every candidate, while a limit is absolute.
+- **The books.** The forecast's close to 0.0015 J over the hold with no step unsolved; MuJoCo's
+  (its Euler step) to 0.08 J. On the stepping branches, what the contacts take out agrees to 0.1
+  to 3.8 J of 18 to 28 J, and the servos' work is 1.7 to 5.7 J below MuJoCo's.
+- **Speed**, on a shared 32-core machine at load 60, 8 threads: 29 s with the body points (45
+  forecasts, 4.7 s each; the nine branches 1.7 s in all), 14 s on feet only (`fast`, 1.8 s
+  each). The body points matter only once the robot is down, on default stance here.
+
+The presets, each on feet only (`ph_go2_lab_test`):
+
+| preset | push | recover | ranking | executed (survival) | nominal | fixed | oracle | certificates |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lateral | +2 m/s, y | 4 of 9 | inconclusive | left (140) | 94 | 94 | 140 | 8/8, 5/5 |
+| lateral-mild | +1.75 m/s, y | 5 | inconclusive | left (140) | 106 | 111 | 140 | 8/8, 9/9 |
+| opposite | -1.75 m/s, y | 3 | inconclusive | right (140) | 140 | 140 | 140 | 8/8, 7/7 |
+| frontal | -2 m/s, x | 4 | certified | default stance (140) | 140 | 106 | 140 | 12/12, 2/2 |
+| hard | +2.5 m/s, y | 0 | abstain | nominal (85) | 85 | 85 | 86 | 8/8, 9/9 |
+
+In lateral-mild the failures come after the hold, with the nominal command back, and the hold's
+tilt still ranks a recovering command first. In hard every forecast meets the failure predicate
+inside the hold, every candidate is rejected, and none of the nine recovers in MuJoCo. That is
+the library's limit the paper reports: "the supplied alternatives did not provide a recovery
+future".
+
+Not here:
+
+- a trained Go2 policy in place of the stand-in (the lab builds `go2_gait_controller`; a
+  `legged_policy_controller` would go in the same place), and replanning after the hold;
+- low-friction terrain (no floor friction option in `mujoco_robot` yet);
+- the model's missing contact terms above, or a bound on the model's own error (sampled_bounds'
+  alternative laws, or a margin measured on development scenarios);
+- the paper's early warning (Table 11) and its scenario set: a run is one scenario;
+- pycvc bindings. The Ariadne app that draws the futures is built apart, on `go2_lab_json` and
+  `go2_lab_result`.
 
 ## Files
 
@@ -790,6 +954,9 @@ cvc ph leg leg.json [--leg FL|FR|RL|RR] [--load 20] [--stiffness 2e4] [--contact
     [--clearance 0.02] [--dt 5e-4] [--order inputs_with_coupling]
 cvc ph lab microgrid [--seed 1] [--preset honest|certifying] [--noise 0.005] [--measure voltages|dgu_currents|all_currents] \
     [--current-noise 0.005] [--noise-floor 0.002] [--peak-limit 0.5] [--sigmas 2] [--json [--paths]]
+cvc ph lab go2 <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--preset lateral] [--push 2] \
+    [--sign 1|-1] [--axis y|x] [--draws 4] [--seed 1] [--threads 0] [--fast] [--json] \
+    [--substeps 4] [--no-dry-friction] [--no-body-contacts]
 cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.5,1,1.5,2.25,3] \
     [--axis y|x] [--forecast 0.48] [--substeps 4] [--no-dry-friction] [--no-body-contacts]
 ```
@@ -810,6 +977,11 @@ cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.
   default 0.005), `--measure` what else is measured and `--current-noise` its noise (A),
   `--json` prints one JSON object (`--paths`: with the network, the history and the futures). It
   exits 1 when the truth contradicts a certificate.
+- `lab go2` runs the Go2 lab ("The Go2 lab: command selection") from `--preset` (lateral,
+  lateral-mild, opposite, frontal or hard), with `--push`, `--sign`, `--axis`, `--draws` and
+  `--seed` over it. `--threads` defaults to the hardware's. `--fast` leaves out the body points.
+  It prints the report, or one JSON object with `--json`, and exits 1 when MuJoCo contradicts a
+  certificate. It needs a libcvc built with MuJoCo.
 - `go2-push` runs the Go2 push study ("The Go2 push study") for each push: one JSON line each on
   stdout, a line of summary each on stderr. It needs a libcvc built with MuJoCo.
 
