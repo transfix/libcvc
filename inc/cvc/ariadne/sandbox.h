@@ -87,6 +87,10 @@ std::string sandbox_files_root(const ScopePrincipal &who);
 std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &uri,
                                 const std::string &base);
 
+// Where `who` may write, in the same form: a file:<dir> principal's own files; "" for none (any
+// other sandboxed document, whose files were fetched) and for a local principal.
+std::string sandbox_write_root(const ScopePrincipal &who);
+
 // Why a program running as `who` may not write `file` (a relative path against `base`, the
 // writing document's directory; data-save, data-save-files): "" when it may. A sandboxed `file:`
 // document writes only within its own directory, and any other sandboxed document nowhere. A

@@ -1045,7 +1045,7 @@ TEST(AriadneSaveDialog, ASandboxedDocumentSavesOnlyAmongItsFilesAndWhereItWasLet
       picked_files(d.app).add_target(local_file_target(path_utf8(outside)), "local");
   ScopePrincipal p;
   p.principal = "file:" + path_utf8(d.dir.path / "mod");
-  p.host_verbs = {"file-dialog", "data-save"};
+  p.host_verbs = {"file-dialog", "data-save", "file-forget"};
   ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
   d.text_at("ui.doc.work.note", "note");
   // A place the user picked for another document is none of this one's.
@@ -1054,9 +1054,15 @@ TEST(AriadneSaveDialog, ASandboxedDocumentSavesOnlyAmongItsFilesAndWhereItWasLet
   // Nor is one outside its files, had it been given one.
   const std::string out =
       picked_files(d.app).add_target(local_file_target(path_utf8(outside)), p.principal);
-  EXPECT_NE(d.run("(data-save \"work.note\" " + lit(out) + ")").find("outside its own directory"),
-            std::string::npos);
+  const std::string why = d.run("(data-save \"work.note\" " + lit(out) + ")");
+  EXPECT_NE(why.find("'outside.txt' is outside the files"), std::string::npos) << why;
+  EXPECT_EQ(why.find(path_utf8(outside.parent_path())), why.find(p.principal.substr(5)))
+      << "it names no folder but its own principal's: " << why;
   EXPECT_FALSE(fs::exists(outside));
+  // Nor does it let go of the other document's place.
+  EXPECT_EQ(d.run("(state-set \"gone\" (if (file-forget " + lit(local) + ") \"yes\" \"no\"))"), "");
+  EXPECT_EQ(d.val("gone"), "no");
+  EXPECT_NE(picked_files(d.app).find_target(local, "local"), nullptr);
   d.begin("(begin (set r (file-dialog (dict \"save\" #t \"name\" \"a.txt\"))) "
           "(state-set \"saved\" (if (data-save \"work.note\" (nth r 0)) \"yes\" \"no\")))");
   ASSERT_TRUE(d.mb.shows("Save as"));
@@ -1069,6 +1075,64 @@ TEST(AriadneSaveDialog, ASandboxedDocumentSavesOnlyAmongItsFilesAndWhereItWasLet
   EXPECT_EQ(d.val("saved"), "yes");
   EXPECT_EQ(d.read("mod/b.txt"), "note");
   EXPECT_FALSE(fs::exists(outside));
+}
+
+// A document whose files were fetched has no folder of its own to write in: it is told so as the
+// dialog would open, and no place is asked for.
+TEST(AriadneSaveDialog, ARemoteDocumentIsNotAskedForAPlaceItMayNotWrite) {
+  SaveDoc d("remote");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.dir.write("cache/main.txt", "fetched");
+  ScopePrincipal p;
+  p.principal = "remote:https://apps.example.org";
+  p.files_root = path_utf8(d.dir.path / "cache");
+  p.host_verbs = {"file-dialog", "data-save"};
+  ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
+  d.text_at("ui.doc.work.note", "note");
+  d.begin("(file-dialog (dict \"save\" #t \"name\" \"a.txt\"))");
+  EXPECT_FALSE(d.mb.shows("Save as"));
+  const std::string why = d.end();
+  EXPECT_NE(why.find("no directory of its own to save in"), std::string::npos) << why;
+  EXPECT_EQ(why.find("cache"), std::string::npos) << why;
+}
+
+// A save goes into a new file that takes the old one's place once it is whole, so one that fails
+// part way leaves the old file: another name for the old file still reads what it held.
+TEST(AriadneSaveDialog, ASaveReplacesTheFileOnceItIsWhole) {
+  const TempDir dir("whole");
+  dir.write("a.txt", "old");
+  std::error_code ec;
+  fs::create_hard_link(dir.path / "a.txt", dir.path / "was.txt", ec);
+  const bool linked = !ec;
+  const auto save = [&](const fs::path &at, const std::string &bytes) {
+    std::string why = "not answered";
+    local_file_target(path_utf8(at))->write(bytes, [&](std::string e) { why = std::move(e); });
+    return why;
+  };
+  EXPECT_EQ(save(dir.path / "a.txt", "new"), "");
+  EXPECT_EQ(read_all(path_utf8(dir.path / "a.txt")), "new");
+  if (linked) {
+    EXPECT_EQ(read_all(path_utf8(dir.path / "was.txt")), "old");
+  }
+  EXPECT_EQ(save(dir.path / "b.txt", "first"), "");
+  EXPECT_EQ(read_all(path_utf8(dir.path / "b.txt")), "first");
+  EXPECT_NE(save(dir.path / "none" / "c.txt", "x"), "") << "a folder that is not there";
+  // A file that may not be written stays as it is.
+  fs::permissions(dir.path / "b.txt",
+                  fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                  fs::perm_options::remove, ec);
+  if (!std::ofstream(dir.path / "b.txt", std::ios::app)) { // root writes it all the same
+    EXPECT_NE(save(dir.path / "b.txt", "second"), "");
+    EXPECT_EQ(read_all(path_utf8(dir.path / "b.txt")), "first");
+  }
+  fs::permissions(dir.path / "b.txt", fs::perms::owner_write, fs::perm_options::add, ec);
+  int files = 0;
+  for (const auto &e : fs::directory_iterator(dir.path)) {
+    EXPECT_EQ(path_utf8(e.path().filename()).find(".saving-"), std::string::npos);
+    ++files;
+  }
+  EXPECT_EQ(files, linked ? 3 : 2);
 }
 
 TEST(AriadneSaveDialog, AProgramWaitsForAPlaceThatAnswersLater) {

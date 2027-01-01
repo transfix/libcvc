@@ -218,6 +218,10 @@ std::string sandbox_files_root(const ScopePrincipal &who) {
   return canonical_path(resolve_file_path(root, std::string())).string();
 }
 
+std::string sandbox_write_root(const ScopePrincipal &who) {
+  return starts_with(who.principal, "file:") ? sandbox_files_root(who) : std::string();
+}
+
 std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &uri,
                                 const std::string &base) {
   if (who.local())
@@ -255,7 +259,7 @@ std::string sandbox_write_refusal(const ScopePrincipal &who, const std::string &
   if (who.local())
     return std::string();
   const std::string by = " (a sandboxed document, " + who.principal + "; ARIADNE_SHELL.md 4.12)";
-  const std::string root = starts_with(who.principal, "file:") ? sandbox_files_root(who) : "";
+  const std::string root = sandbox_write_root(who);
   if (root.empty())
     return "'" + file + "': it has no directory of its own to write in" + by;
   const std::filesystem::path p = canonical_path(resolve_file_path(file, base));

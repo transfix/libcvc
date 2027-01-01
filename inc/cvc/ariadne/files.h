@@ -178,6 +178,9 @@ public:
                                           const std::string &principal) const;
   // Let go of `handle`; true when it named a file, or a place to save one.
   bool forget(const std::string &handle);
+  // The same for a program of `principal`, which another document's place to save is not its to
+  // let go of: false, and it stays.
+  bool forget(const std::string &handle, const std::string &principal);
   std::size_t size() const;
 
 private:

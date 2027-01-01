@@ -18359,8 +18359,10 @@ cvc::state_exec::value_t picked_target(cvc::app &app, const std::string &scope,
 
 // §5.32 where a file dialog for programs in `scope` lists: within the document's file access. A
 // local document's is anywhere (opts.root ""), and in a browser page its private files; a
-// sandboxed one's is its own files (sandbox_files_root), and "" with `why` set when it has none.
-FilePickerOptions file_dialog_options(cvc::app &app, const std::string &scope, std::string *why) {
+// sandboxed one's is its own files (sandbox_files_root; to `save`, those it may write,
+// sandbox_write_root), and "" with `why` set when it has none.
+FilePickerOptions file_dialog_options(cvc::app &app, const std::string &scope, bool save,
+                                      std::string *why) {
   FilePickerOptions opts;
   opts.id_prefix = "ariadne.file_dialog";
   opts.download = browser_download_target("file") != nullptr;
@@ -18369,9 +18371,10 @@ FilePickerOptions file_dialog_options(cvc::app &app, const std::string &scope, s
     opts.browser = true; // falls back to the disk where the page has no private files
     return opts;
   }
-  opts.root = sandbox_files_root(who);
+  opts.root = save ? sandbox_write_root(who) : sandbox_files_root(who);
   if (opts.root.empty() && why)
-    *why = "a document from " + who.principal + " has no files it may read";
+    *why = "a document from " + who.principal +
+           (save ? " has no directory of its own to save in" : " has no files it may read");
   return opts;
 }
 
@@ -18626,7 +18629,7 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
                 return;
               }
               std::string why;
-              const FilePickerOptions opts = file_dialog_options(*app_ptr, scope, &why);
+              const FilePickerOptions opts = file_dialog_options(*app_ptr, scope, req.save, &why);
               if (!why.empty()) {
                 done({}, why);
                 return;
@@ -18646,10 +18649,13 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
           return work;
         },
         io);
-  // (file-forget H): let go of a picked file; #t when the app held it.
+  // (file-forget H): let go of a picked file, or of a place to save that this document's programs
+  // were given; #t when the app held it.
   se::builtins::register_fn(
-      env, "file-forget", [app_ptr](std::span<const se::value_t> args) -> se::value_t {
-        return se::value_t(picked_files(*app_ptr).forget(handle_arg("file-forget", args)));
+      env, "file-forget", [app_ptr, scope](std::span<const se::value_t> args) -> se::value_t {
+        const std::string handle = handle_arg("file-forget", args);
+        return se::value_t(
+            picked_files(*app_ptr).forget(handle, scope_principal(*app_ptr, scope).principal));
       });
   // §5.29 (save-url URL [OPTS]) / (save-url-async ...): save what URL names to a file the user
   // keeps, as a context menu's Save image... does. The program parks until it is saved, the user
@@ -18791,7 +18797,7 @@ void Runtime::Impl::emit_dialog_widget(const Widget &w) {
   if (req.save)
     req.name = is_expr(w.dialog.name) ? eval_text(w.dialog.name) : w.dialog.name;
   std::string why;
-  const FilePickerOptions opts = file_dialog_options(app, scope, &why);
+  const FilePickerOptions opts = file_dialog_options(app, scope, req.save, &why);
   if (!why.empty()) {
     warn_once("ari: file_dialog '" + w.label + "': " + why);
     answer(std::string());

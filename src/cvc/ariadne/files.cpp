@@ -146,6 +146,53 @@ private:
   std::string type_;
 };
 
+// Write `bytes` at `path`: "" or why not. They go into a new file beside it, which then takes its
+// place, so a write that fails part way (a full disk) leaves what was there. A link is written
+// through, and a file keeps its permissions. What no file can take the place of (a device), and a
+// file in a folder that takes no new one, are written in place.
+std::string write_whole(const std::filesystem::path &path, const std::string &bytes) {
+  namespace fs = std::filesystem;
+  const auto put = [&bytes](const fs::path &at) {
+    std::ofstream out(at, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return static_cast<bool>(out);
+  };
+  const std::string no = "can't write it there";
+  std::error_code ec;
+  fs::path target = path;
+  if (fs::is_symlink(path, ec))
+    if (const fs::path at = fs::canonical(path, ec); !ec)
+      target = at;
+  const fs::file_status was = fs::status(target, ec);
+  if (fs::exists(was) && !fs::is_regular_file(was))
+    return !fs::is_directory(was) && put(target) ? std::string() : no;
+  // A file that may not be written is not replaced either.
+  if (fs::exists(was) && !std::ofstream(target, std::ios::binary | std::ios::app))
+    return no;
+  // A name no other save in this folder is using.
+  fs::path part;
+  for (int i = 0; i < 100 && part.empty(); ++i) {
+    fs::path p = target;
+    p += ".saving-" + std::to_string(i);
+    if (!fs::exists(fs::symlink_status(p, ec)))
+      part = std::move(p);
+  }
+  if (part.empty() || !std::ofstream(part, std::ios::binary))
+    return put(target) ? std::string() : no;
+  const bool written = put(part);
+  if (written && fs::exists(was))
+    fs::permissions(part, was.permissions(), ec);
+  ec.clear();
+  if (written)
+    fs::rename(part, target, ec);
+  if (written && !ec)
+    return std::string();
+  std::error_code gone;
+  fs::remove(part, gone);
+  return ec ? no + ": " + ec.message() : no;
+}
+
 // A file on disk to write.
 class LocalTarget : public FileTarget {
 public:
@@ -155,10 +202,8 @@ public:
   std::string type() const override { return type_; }
   std::string path() const override { return path_utf8(path_); }
   void write(std::string bytes, WriteDone done) override {
-    std::ofstream out(path_, std::ios::binary | std::ios::trunc);
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    out.close();
-    done(out ? std::string() : name_ + ": can't write it there");
+    const std::string why = write_whole(path_, bytes);
+    done(why.empty() ? std::string() : name_ + ": " + why);
   }
 
 private:
@@ -307,6 +352,14 @@ std::shared_ptr<FileSource> PickedFiles::find(const std::string &handle) const {
 
 bool PickedFiles::forget(const std::string &handle) {
   std::lock_guard<std::mutex> lock(m_);
+  return files_.erase(handle) + targets_.erase(handle) != 0;
+}
+
+bool PickedFiles::forget(const std::string &handle, const std::string &principal) {
+  std::lock_guard<std::mutex> lock(m_);
+  if (const auto it = targets_.find(handle);
+      it != targets_.end() && it->second.principal != principal)
+    return false;
   return files_.erase(handle) + targets_.erase(handle) != 0;
 }
 
@@ -576,7 +629,8 @@ EM_JS(int, cvc_opfs_keep, (int id, const char *dir, void *ctx), {
 
 // Write a private file whole, in a folder that is there. The bytes are copied before this returns
 // (slice, so they leave a threaded build's shared heap too). What was there stays until the new
-// file is complete: createWritable writes a copy, which close() puts in its place.
+// file is complete: createWritable writes a copy, which close() puts in its place. A new file whose
+// write fails goes again, rather than stay there empty.
 EM_JS(int, cvc_opfs_write, (const char *path, const unsigned char *bytes, double n, void *ctx), {
   var reg = Module.cvcFiles = Module.cvcFiles || {next: 1, op: 1, files: {}, ops: {}};
   var op = reg.op++;
@@ -589,8 +643,14 @@ EM_JS(int, cvc_opfs_write, (const char *path, const unsigned char *bytes, double
       return walk(n, i + 1);
     });
   };
+  var made = null;
   navigator.storage.getDirectory().then(function(root) { return walk(root, 0); }).then(function(d) {
-    return d.getFileHandle(name, {create: true});
+    return d.getFileHandle(name).catch(function() {
+      return d.getFileHandle(name, {create: true}).then(function(h) {
+        made = d;
+        return h;
+      });
+    });
   }).then(function(h) {
     if (typeof h.createWritable !== 'function') throw new Error('this browser cannot write them');
     return h.createWritable();
@@ -598,6 +658,7 @@ EM_JS(int, cvc_opfs_write, (const char *path, const unsigned char *bytes, double
     return w.write(data).then(function() { return w.close(); });
   }).catch(function(e) {
     st.error = String((e && e.message) || e) || 'the file could not be written';
+    return made ? made.removeEntry(name).catch(function() {}) : null;
   }).then(function() {
     st.done = true;
     _cvc_files_settled(ctx, op);

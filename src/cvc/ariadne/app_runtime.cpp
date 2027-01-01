@@ -1150,7 +1150,8 @@ void AppRuntime::ensure_intrinsics() {
         se::async_host &save_host = ictx.host ? *ictx.host : app->exec_async_host();
         se::builtins::register_fn(
             env, "data-save",
-            [app, text, key, writable, target, base, &save_host](se::call_args a) -> se::value_t {
+            [app, text, key, prefix, writable, target, base,
+             &save_host](se::call_args a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError", "data-save: expected PATH FILE [AS], got " +
                                                      std::to_string(a.size()) + " args");
@@ -1169,8 +1170,14 @@ void AppRuntime::ensure_intrinsics() {
                 }
                 return se::value_t(true);
               }
-              if (!to->path().empty())
-                writable(to->path(), "data-save"); // where a sandboxed one may write now
+              // Where a sandboxed one may write now. The refusal names the file, never its path,
+              // which the program was not told.
+              if (const ScopePrincipal who = scope_principal(*app, prefix);
+                  !to->path().empty() && !sandbox_write_refusal(who, to->path(), base).empty())
+                throw se::dsl_error("PermissionError",
+                                    "data-save: '" + to->name() +
+                                        "' is outside the files this document may write (" +
+                                        who.principal + "; ARIADNE_SHELL.md 4.12)");
               std::string bytes;
               try {
                 bytes = data_encode(*app, path, to->name(), as);
