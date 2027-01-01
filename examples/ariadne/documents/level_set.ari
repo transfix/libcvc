@@ -1,0 +1,150 @@
+# level_set.ari — VolumeRover2's level-set segmentation as an Ariadne document (Tools > MSLevelSet,
+# HOLevelSet and MultiPhase Segmentation; cvc::level_set_segmentation, docs/roadmap/
+# VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V6): VolRover's own Visible Human CT
+# (examples/data/fem/vh4.rawiv, a torso, 128^3 bytes) split into tissue and air, no seeds given.
+#
+# Starting balls all over the volume grow, merge and move until each side of the boundary holds like
+# values. The run starts by itself, as a job beside the frame, and the phases draw over the slices
+# as they move: the component (cvc://components/volume/level_set.ari) puts the labels in the
+# dataset `regions` after each step, and the grid's `labels:` draws them there. At the end the
+# boundary itself, the level-set function's surface at 0, shows in the window on the right.
+#
+# In the Level-set window, set mode to multiphase with 2 functions for four phases (bone, soft
+# tissue, fat, air, or near it), or higher_order for its smoother curvature, and press Run.
+#
+#   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/level_set.ari
+#   arigl test --component-path src/cvc/ariadne examples/ariadne/documents/level_set.ari
+
+meta:
+  name: Level-set segmentation (Ariadne)
+  author: cvc
+  min_libcvc: 4.0.24
+
+requires:
+  - gl.scene                       # a scene renderer realizes the scene: block (arigl; not ari)
+
+import:
+  - cvc://components/volume/volume_grid.ari
+  - cvc://components/volume/level_set.ari
+
+# The app holds the data: the CT, and a dataset of the document's own for what a run makes.
+data:
+  ct: ../../data/fem/vh4.rawiv
+
+init: |
+  (data-new "regions")
+  (level-set-seed "ls")
+  (state-set "ls.params.delta_t" "0.1")      ; ten times the default: 8 steps settle this CT,
+  (state-set "ls.params.iterations" "8")     ; which takes 60 at the default's 0.01
+
+# The first run once the CT is in, the labels and the result as they come, the main view from a
+# little further out than the scene's own bounds, and the boundary's view framed on the CT's box
+# once it has something to draw (a view is framed once, when it is first shown).
+on_tick: |
+  (if (and (= (state-get "data.ct.status") "ready") (!= (state-get "demo.started") "1"))
+      (begin (state-set "demo.started" "1")
+             (level-set-run "ls" "ct")))
+  (level-set-step "ls" "regions")
+  (if (!= (state-get "demo.opened") "1")
+      (begin (state-set "viewers.main.camera.frame" "-40 -40 -40 168 168 168")
+             (state-set "demo.opened" "1"))
+      nil)
+  (if (and (!= (state-get "demo.framed") "1") (!= (or (state-get "ls.info.list") "") ""))
+      (begin (state-set "viewers.boundary_3d.camera.frame" "0 0 0 127 127 127")
+             (state-set "demo.framed" "1"))
+      nil)
+
+keys:
+  grid_next:
+    label: Next plane
+    key: [PageUp]
+    on: (state-set "graphics.root.children.grid.grid.request" "step 1")
+  grid_previous:
+    label: Previous plane
+    key: [PageDown]
+    on: (state-set "graphics.root.children.grid.grid.request" "step -1")
+
+menubar:
+  - menu: Sim
+    items:
+      - menu_item: Quit
+        on: quit
+
+windows:
+  - include: level_set
+    args: { data: ct, job: ls }
+    pos: [8, 8]
+    size: [360, 620]
+  # The boundary alone: a view showing the isosurface's volume node.
+  - window: Boundary
+    id: boundary
+    pos: [376, 8]
+    size: [330, 360]
+    children:
+      - type: viewport
+        view: boundary_3d
+        show: [boundary]
+        chrome: false
+        clear_color: [0.04, 0.045, 0.06]
+        width: 310
+        height: 310
+        zoom: 0.8
+        caption: "phi = 0, the boundary   drag: orbit   wheel: zoom"
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  main_view: { hide: [boundary] }  # the grid; the boundary is in its own window
+  nodes:
+    - node: grid
+      type: volume_grid
+      source: { data: ct }
+      labels: { data: regions }
+      view: xy
+      slice: { z: 100 }
+      segment: { opacity: 0.5 }
+      transfer_function:
+        domain: [0, 160]
+        color: [[0, 0, 0, 0], [0.4, 0.45, 0.42, 0.4], [1, 1, 0.98, 0.94]]
+    # The boundary: the level-set function (positive inside) at 0.
+    - node: boundary
+      type: volren
+      tags: [boundary]
+      source: { data: regions, item: phi }
+      volren:
+        ambient: 0.3
+        steps: 384
+        isosurfaces:
+          - { value: 0.0, color: [0.86, 0.74, 0.66], opacity: 1.0, shininess: 24 }
+        lights:
+          - { color: [1.0, 1.0, 1.0], direction: [-0.35, -0.55, 0.75] }   # towards the light
+  lights:
+    - rig: three_point
+      key: { intensity: 1.6, azimuth: -38, elevation: 52 }
+
+# arigl test (docs/ARIADNE.md §13): the run ends, its phases are the CT's tissue and air, and the
+# grid draws its labels. A test is an action, capped at 5000 steps, so each wait checks one key a
+# pass and sleeps half a second.
+tests:
+  tissue_and_air: |
+    (while (not (or (string.starts-with (or (state-get "ls.status") "") "done")
+                    (string.starts-with (or (state-get "ls.status") "") "failed")))
+      (sleep 0.5))
+    (assert (string.starts-with (state-get "ls.status") "done") (state-get "ls.status"))
+    (while (= (or (state-get "ls.info.list") "") "") (sleep 0.5))
+    (assert (= (state-get "ls.info.mode") "two_phase") "the mode")
+    (assert (= (state-get "ls.info.iterations") "8") "the document's iterations")
+    (assert (= (state-get "ls.info.phases") "2") "two phases")
+    (assert (!= (state-get "ls.live") "0") "labels while it ran")
+    (set r (state-data-get "ls.result"))
+    (set counts (get-attr r "counts"))
+    (set means (get-attr r "means"))
+    (assert (= (+ (nth counts 0) (nth counts 1)) 2097152) "every voxel has a phase")
+    (assert (and (> (nth counts 1) 450000) (< (nth counts 1) 490000))
+            (str-concat "settled, near 471000 voxels of tissue: " (state-get "ls.info.list")))
+    (assert (> (math.abs (- (nth means 0) (nth means 1))) 30)
+            (str-concat "tissue is not air: " (state-get "ls.info.list")))
+  the_grid_draws_them: |
+    (while (= (or (state-get "ls.info.list") "") "") (sleep 0.5))
+    (assert (!= (or (state-get "graphics.root.children.grid.grid.source.labels") "") "")
+            "the grid follows the dataset")

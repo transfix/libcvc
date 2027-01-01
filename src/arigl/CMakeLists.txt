@@ -240,8 +240,9 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 
   # `arigl test` end to end (arigl_test_command_test.cpp, docs/ARIADNE.md §13): the built arigl, run
   # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP,
-  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation, and the HLS
-  # demo's own tests (examples/ariadne/documents/hls_surface.ari). Each run renders
+  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation, and the HLS and
+  # level-set demos' own tests (examples/ariadne/documents/hls_surface.ari, level_set.ari). Each
+  # run renders
   # offscreen, so it takes the GL-context lock; it skips where nothing renders unless
   # CVC_REQUIRE_RENDER is set.
   if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
@@ -266,9 +267,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     gtest_discover_tests(arigl_test_command_test
                          PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:arigl>"
                                     RESOURCE_LOCK cvcgl_gl_context)
-    # The HLS demo's tests: run here (docs/ARIADNE.md §13, CMake/AriDocumentTests.cmake).
+    # The two demos' tests: run here (docs/ARIADNE.md §13, CMake/AriDocumentTests.cmake).
     include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/AriDocumentTests.cmake")
     ari_document_tests_cover(../../examples/ariadne/documents/hls_surface.ari
+                             ../../examples/ariadne/documents/level_set.ari
                              BY arigl_test_command_test)
   endif()
 
