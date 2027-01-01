@@ -785,11 +785,18 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
-the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
-unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
-with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
-the module may call.
+channels outside its own that the module may use. `name: target` lets the module send and receive
+on `target`. `name: {to: target, mode: <mode>}` says which:
+
+- `rw`: send and receive.
+- `ro`, its other name `recv`, or no mode: receive only.
+- `send`: send only.
+
+Any other mode warns and means `ro`. Modes compare without regard to case. A verb a grant does not
+allow fails with a `PermissionError`, and sends, takes and counts nothing: `msg-send` on a
+receive-only grant, `msg-recv` and `msg-pending` on a send-only one, and `msg-close` on either.
+`msg-stats` works on all. A grant whose name or target is `stdin`, `stdout` or `stderr` warns and
+is skipped. A mount's `functions:` names the document's functions the module may call.
 
 ### 7.4 Isolation
 

@@ -3198,14 +3198,14 @@
         },
         "channels": {
           "type": "object",
-          "description": "Channels granted to the module, as link: (a map with no mode is read-only).",
+          "description": "Channels granted to the module, as link: (a map with no mode is read-only). mode: ro or recv lets it receive only, send lets it send only, rw both.",
           "patternProperties": {
             "^.*$": {
               "anyOf": [
                 {"$ref": "#/$defs/string"},
                 {
                   "type": "object",
-                  "properties": {"to": {"$ref": "#/$defs/string"}, "mode": {"enum": ["ro", "rw"]}},
+                  "properties": {"to": {"$ref": "#/$defs/string"}, "mode": {"enum": ["ro", "recv", "send", "rw"]}},
                   "required": ["to"],
                   "patternProperties": {"^x-": true},
                   "additionalProperties": false

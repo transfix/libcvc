@@ -5390,14 +5390,16 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   // channel its parent exposes; it LOWERS into a transparent-link hole under the reserved
   // `channels.` subtree, so wire_holes plants it and intrinsics.cpp's resolve_channel follows it (a
   // granted channel resolves to the parent's key). Value form `local: parent` (rw); map form
-  // `local: { to: parent, mode: ro|rw }`. Fail-closed on mode, like link: (no mode: ro).
+  // `local: { to: parent, mode: ro|recv|send|rw }`. Fail-closed on mode, like link: (no mode: ro).
+  // `recv` is ro; `send` (IO-4) lets the child send and not receive, so what the parent writes on
+  // the channel stays the parent's.
   if (const YAML::Node ch = n["channels"]; ch && ch.IsMap()) {
     for (const auto &kv : ch) {
       if (!kv.first.IsScalar())
         continue;
       const std::string local = kv.first.Scalar();
       std::string target;
-      bool writable = true;
+      bool writable = true, send_only = false;
       if (const YAML::Node v = kv.second; v.IsScalar()) {
         target = v.Scalar();
       } else if (v.IsMap()) {
@@ -5406,9 +5408,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
         std::transform(mode.begin(), mode.end(), mode.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         writable = (mode == "rw");
-        if (mode != "rw" && mode != "ro")
+        send_only = (mode == "send");
+        if (!writable && !send_only && mode != "ro" && mode != "recv")
           ctx.warn("ari: load '" + uri + "': channel grant '" + local + "' has unknown mode '" +
-                   mode + "' — treated as read-only");
+                   mode + "' (ro, recv, send or rw) — treated as read-only");
       }
       if (local.empty() || target.empty()) {
         ctx.warn("ari: load '" + uri + "': channel grant '" + local + "' needs a target — skipped");
@@ -5419,10 +5422,20 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
                  "' must not start with '/' (it would escape the mount) — skipped");
         continue;
       }
+      // IO-4: a document's stdin, stdout and stderr are bound per process, before any grant is
+      // looked at, so a grant of one (or under one's name) would do nothing, or hand the module the
+      // stream without the direction and the token that stdio: asks for.
+      if (cvc::state_exec::is_stdio_name(local) || cvc::state_exec::is_stdio_name(target)) {
+        ctx.warn("ari: load '" + uri + "': channel grant '" + local +
+                 "' names stdin, stdout or stderr, which channels: does not grant — skipped (use "
+                 "stdio: on the load:)");
+        continue;
+      }
       LinkHole h;
       h.name = "channels." + local;    // planted inside the mount's own channels. subtree
       h.target = "channels." + target; // resolved against the PARENT scope by wire_holes
       h.writable = writable;
+      h.send_only = send_only;
       w.links.push_back(std::move(h));
     }
   }

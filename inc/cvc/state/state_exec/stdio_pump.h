@@ -37,6 +37,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cvc::state_exec {
@@ -51,6 +52,10 @@ channel_flow_policy default_stdio_policy(stdio_name n) noexcept;
 /// The bytes a stdio message carries: a string's or bytes' own, and any other value as it prints
 /// (to_string); a msg-send envelope's (a dict with a `payload`) its payload's.
 std::string stdio_payload(const value_t &msg);
+
+/// Whose stdin, stdout or stderr the scheduler key `key` is, as resolve_channel_key makes it: its
+/// document's root, "" for the app root's own. None for any other key.
+std::optional<std::string_view> stdio_key_root(std::string_view key) noexcept;
 
 /// The scope a stdio message was sent from: its sender's root path ("" for a program with no
 /// root), which the runtime adds to the envelope of a send on a bound stdio name, or on any

@@ -1441,6 +1441,27 @@ void check_future_owner(const intrinsics_context *ctx, const detail::awaitable &
     throw dsl_error("RuntimeError", kForeignFutureError, "async");
 }
 
+// IO-4 (ARIADNE_STDIO.md 5.5): refuse the scheduler key `key`, which the program named as `named`,
+// when it is the stdin, stdout or stderr of a document outside the program's own subtree. What a
+// module has of its loader's streams is what the loader's stdio: bound for it (stdio_binding.h),
+// with its direction and, for stdin, its token. A program at the app root reaches every key.
+void enforce_own_stdio(const intrinsics_context *ctx, const std::string &key,
+                       const std::string &named, const char *verb) {
+  if (!ctx || ctx->root_path.empty())
+    return;
+  const std::optional<std::string_view> whose = stdio_key_root(key);
+  if (!whose)
+    return;
+  const std::string &root = ctx->root_path;
+  if (*whose == root || (whose->size() > root.size() && whose->starts_with(root) &&
+                         (*whose)[root.size()] == cvc::state::SEPARATOR[0]))
+    return;
+  throw dsl_error("PermissionError",
+                  std::string(verb) + ": the channel '" + named +
+                      "' is another document's stdin, stdout or stderr, which only the stdio: of "
+                      "the document that loads this one passes on (ARIADNE.md 8.5)");
+}
+
 // (await f [seconds]): an async call's future returns its value or raises its exception once it
 // finishes (at once if it has); a channel future, the value its producer delivers; anything
 // else, itself, after a frame. With seconds, a future that hasn't finished by then raises
@@ -1496,6 +1517,7 @@ value_t intrinsic_await(intrinsics_context *ctx, call_args args) {
   // enclosing expression.
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
     enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "await");
+    enforce_own_stdio(ctx, *fchan, *fchan, "await");
     if (stepping && can_await(args.context())) {
       if (proc && !proc->inbox.empty()) {
         value_t msg = std::move(proc->inbox.front());
@@ -1547,6 +1569,7 @@ value_t intrinsic_await_all(intrinsics_context *ctx, call_args args) {
       if (!chan)
         continue;
       enforce_sandbox_channel(ctx, *chan, /*resolved=*/true, "await-all");
+      enforce_own_stdio(ctx, *chan, *chan, "await-all");
       if (!parkable)
         throw dsl_error("RuntimeError", "await-all: can't wait for a channel future here");
       detail::await_request r{*chan, "await-all", nil_value(), /*retry=*/true, i};
@@ -1993,14 +2016,32 @@ value_t intrinsic_state_sweep(intrinsics_context *ctx, std::span<const value_t> 
 // following — a §12 mount plants a transparent link at <root_path>.channels.<name> (wire_holes), so
 // a sender and a granted receiver resolve to ONE absolute key via the SAME resolveLink() state uses
 // (no parallel registry, no async_scheduler change). Every msg-* intrinsic resolves once at entry.
-// `granted_read_only`, when given, says whether the key came through a grant the mount made
-// read-only (`mode: ro`, the map form's default, so the link is not writable): the document may
-// receive on such a channel, never send on it (msg-send refuses).
-std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
-                            bool *granted_read_only = nullptr) {
-  if (granted_read_only)
-    *granted_read_only = false;
-  const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
+// The direction a grant gives (`mode:`, IO-4) comes with the key: `use_mode`, full for a channel of
+// the document's own. Another document's stdin, stdout or stderr is refused here, whatever named it
+// (enforce_own_stdio).
+enum class channel_use {
+  full,         // its own, a global, or a grant with mode: rw
+  receive_only, // mode: ro or recv, and the map form's default: msg-recv and msg-pending
+  send_only     // mode: send: msg-send, and msg-stats
+};
+struct channel_ref {
+  std::string key;
+  channel_use use = channel_use::full;
+};
+
+// The use the grant link `n` gives, as wire_holes plants one: transparent, writable (rw) or not
+// (ro); or, for mode: send, opaque and marked writable, so that no state read or write goes through
+// it. None for a node that is no grant, an opaque link of any other making among them.
+std::optional<channel_use> grant_use(const cvc::state &n) {
+  if (!n.isLink() || n.linkTarget().empty())
+    return std::nullopt;
+  if (n.linkMode() == cvc::state::link_mode::transparent)
+    return n.linkWritable() ? channel_use::full : channel_use::receive_only;
+  return n.linkWritable() ? std::optional(channel_use::send_only) : std::nullopt;
+}
+
+channel_ref resolve_channel(intrinsics_context *ctx, const std::string &channel, const char *verb) {
+  std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
   // IO-1: `<key>#send` is where a sender parked on a full channel waits (channel_flow.h): the
   // scheduler's own, so no program may send, receive, count or close on it.
   if (detail::is_send_wait_key(key))
@@ -2013,29 +2054,41 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
       !(!channel.empty() && channel.front() == '/')) {
     const std::string rel = std::string("channels") + cvc::state::SEPARATOR + channel;
     if (const state_ptr n = find_node(ctx, rel)) {
-      // A grant is a transparent link whose TARGET PATH is the shared channel key. Read the target
-      // string directly (linkTarget), NOT resolveLink: a channel is a scheduler key, not a state
-      // value, so the target node need not exist (resolveLink would report it "broken"). The stored
-      // target is app-root-relative, exactly what the sender's own resolve produces — so a granted
-      // receiver and the sender agree on one key. Single hop (the §12 mount-grant model).
-      if (n->isLink() && n->linkMode() == cvc::state::link_mode::transparent) {
-        const std::string tgt = n->linkTarget();
-        if (!tgt.empty()) {
-          if (granted_read_only)
-            *granted_read_only = !n->linkWritable(); // wire_holes: setLinkWritable(rw)
-          return tgt; // granted: resolve to the parent/shared channel key
-        }
+      // A grant is a link whose TARGET PATH is the shared channel key. Read the target string
+      // directly (linkTarget), NOT resolveLink: a channel is a scheduler key, not a state value, so
+      // the target node need not exist (resolveLink would report it "broken"). The stored target is
+      // app-root-relative, exactly what the sender's own resolve produces — so a granted receiver
+      // and the sender agree on one key. Single hop (the §12 mount-grant model).
+      if (const std::optional<channel_use> use = grant_use(*n)) {
+        channel_ref granted{n->linkTarget(), *use}; // the parent's (or shared) channel key
+        enforce_own_stdio(ctx, granted.key, channel, verb);
+        return granted;
       }
     }
   }
-  return key;
+  enforce_own_stdio(ctx, key, channel, verb);
+  return {std::move(key)};
+}
+
+// Refuse `verb` on `channel`, a name this document was granted in the other direction only:
+// `wants` is what the verb does to it, "receive on it".
+void require_use(const channel_ref &ref, channel_use needs, const std::string &channel,
+                 const char *verb, const char *wants) {
+  if (ref.use == channel_use::full || ref.use == needs)
+    return;
+  const bool sends = ref.use == channel_use::send_only;
+  throw dsl_error("PermissionError",
+                  std::string(verb) + ": the channel '" + channel + "' was granted " +
+                      (sends ? "send-only (mode: send)" : "read-only (mode: ro)") +
+                      ": this document may " + (sends ? "send" : "receive") + " on it, not " +
+                      wants);
 }
 
 // §12 channel enforcement (runtime backstop). When the host installed a strict channel_policy on
 // this context, a msg-* on an undeclared channel is refused — the completeness layer for DYNAMIC
 // channel names the load-time lint can't see. Allowed: a '#'-runtime channel; a declared channel; a
-// declared app-root-global (for a '/'-ref); or a channel granted via a planted transparent-link
-// (a §12 mount grant). Otherwise throw (the action lane catches it fail-safe and warns once). A
+// declared app-root-global (for a '/'-ref); or a channel granted via a planted link (a §12 mount
+// grant, grant_use). Otherwise throw (the action lane catches it fail-safe and warns once). A
 // no-op unless enforce is set (warn/off leave it false — the load lint handled those at load).
 void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel, const char *verb) {
   enforce_sandbox_channel(ctx, channel, /*resolved=*/false, verb);
@@ -2055,12 +2108,10 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
   }
   if (std::find(p.declared.begin(), p.declared.end(), channel) != p.declared.end())
     return;        // a declared channel
-  if (ctx->root) { // or a channel granted via a planted transparent-link (a §12 mount grant)
+  if (ctx->root) { // or a channel granted via a planted link (a §12 mount grant)
     const std::string rel = std::string("channels") + cvc::state::SEPARATOR + channel;
-    if (const state_ptr n = find_node(ctx, rel))
-      if (n->isLink() && n->linkMode() == cvc::state::link_mode::transparent &&
-          !n->linkTarget().empty())
-        return;
+    if (const state_ptr n = find_node(ctx, rel); n && grant_use(*n))
+      return;
   }
   throw std::runtime_error("channel policy: undeclared channel '" + channel +
                            "' (add it to the channels: block, or relax lint.channels)");
@@ -2466,12 +2517,9 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   enforce_channel_policy(ctx, path, "msg-send");
   // A channel the mount granted read-only is the document's to receive on, not to send on: refused
   // before anything is sent on either bus or counted (ARIADNE.md §8).
-  bool granted_read_only = false;
-  const std::string key = resolve_channel(ctx, path, &granted_read_only);
-  if (granted_read_only)
-    throw dsl_error("PermissionError", "msg-send: the channel '" + path +
-                                           "' was granted read-only (mode: ro): this document "
-                                           "may receive on it, not send on it");
+  const channel_ref to = resolve_channel(ctx, path, "msg-send");
+  require_use(to, channel_use::send_only, path, "msg-send", "send on it");
+  const std::string &key = to.key;
   const sent_payload sent = payload_to_send(args);
   const std::string &payload = sent.bytes();
   const std::string &content_type = sent.content_type;
@@ -2621,6 +2669,7 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   std::string ch;
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
     enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "msg-recv");
+    enforce_own_stdio(ctx, *fchan, *fchan, "msg-recv");
     ch = *fchan;
   } else {
     const std::string &raw = as_string(args[0], "msg-recv");
@@ -2635,7 +2684,9 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
       ch = slot->key;
     } else {
       enforce_channel_policy(ctx, raw, "msg-recv");
-      ch = resolve_channel(ctx, raw);
+      channel_ref from = resolve_channel(ctx, raw, "msg-recv");
+      require_use(from, channel_use::receive_only, raw, "msg-recv", "receive on it");
+      ch = std::move(from.key);
     }
   }
 
@@ -2665,9 +2716,10 @@ value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> 
     use_slot(ctx, *hold, which);
     return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(slot->key)));
   }
-  enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
-  const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
-  return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
+  enforce_channel_policy(ctx, raw, "msg-pending"); // §12 runtime enforcement (strict → throw)
+  const channel_ref ch = resolve_channel(ctx, raw, "msg-pending"); // §12 chroot-scoped key
+  require_use(ch, channel_use::receive_only, raw, "msg-pending", "count what waits on it");
+  return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch.key)));
 }
 
 // (msg-close ch [code [reason]]) (IO-1, channel_flow.h): end the channel with room-stream-close's
@@ -2686,7 +2738,6 @@ value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> ar
   const stdio_slot *slot = bound_name(ctx, raw, which, hold);
   if (slot && slot->k == stdio_slot::kind::null)
     return value_t(false); // nothing to close
-  bool granted_read_only = false;
   std::string key;
   if (slot) {
     if (slot->read_only) // spawn-opts gave it a read-only grant as stdin: no more than its owner
@@ -2694,16 +2745,20 @@ value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> ar
                       "msg-close: this process's " + raw +
                           " is a channel granted read-only (mode: ro): it may be received on, "
                           "not closed");
+    if (slot->granted) // IO-4: its giver's stream, which goes on without this process
+      throw dsl_error("PermissionError",
+                      "msg-close: this process's " + raw +
+                          " is a channel another document gave it to use (stdio:, or a grant with "
+                          "mode: send), which only that document may close");
     use_slot(ctx, *hold, which);
     key = slot->key;
   } else {
     enforce_channel_policy(ctx, raw, "msg-close");
-    key = resolve_channel(ctx, raw, &granted_read_only);
+    channel_ref ends = resolve_channel(ctx, raw, "msg-close");
+    if (ends.use != channel_use::full)
+      require_use(ends, channel_use::full, raw, "msg-close", "close it");
+    key = std::move(ends.key);
   }
-  if (granted_read_only)
-    throw dsl_error("PermissionError", "msg-close: the channel '" + raw +
-                                           "' was granted read-only (mode: ro): this document "
-                                           "may receive on it, not close it");
   if (key.find('#') != std::string::npos)
     throw dsl_error("ValueError", "msg-close: '" + raw +
                                       "' is a runtime channel (it has a '#'), which can't be "
@@ -2739,7 +2794,7 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
     key = slot->key;
   } else {
     enforce_channel_policy(ctx, raw, "msg-stats");
-    key = resolve_channel(ctx, raw);
+    key = resolve_channel(ctx, raw, "msg-stats").key; // a grant in either direction
   }
   declare_flow(ctx, key);
   const channel_stats st = ctx->sched->get_channel_stats(key);
@@ -2868,14 +2923,19 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
                                           "': a runtime channel (it has a '#') is the "
                                           "runtime's, never a child's stdio");
       enforce_channel_policy(ctx, *name, who);
-      bool granted_read_only = false;
-      std::string key = resolve_channel(ctx, *name, &granted_read_only);
-      if (granted_read_only && writes(n))
-        throw dsl_error("PermissionError", where + " can't be '" + *name +
-                                               "': it was granted read-only (mode: ro), so the "
-                                               "caller may receive on it, never send on it");
-      // A read-only grant may be stdin, and stays read-only there: the child can't close it.
-      slot = stdio_slot::channel(std::move(key), /*host_owned=*/false, granted_read_only);
+      channel_ref on = resolve_channel(ctx, *name, who);
+      const bool receives = on.use == channel_use::receive_only;
+      const bool sends = on.use == channel_use::send_only;
+      if (writes(n) ? receives : sends)
+        throw dsl_error("PermissionError",
+                        where + " can't be '" + *name + "': it was granted " +
+                            (sends ? "send-only (mode: send), so the caller may send on it, never "
+                                     "receive on it"
+                                   : "read-only (mode: ro), so the caller may receive on it, never "
+                                     "send on it"));
+      // A grant in one direction may be the name that goes that way, and the child, as its caller,
+      // can't close it.
+      slot = stdio_slot::channel(std::move(on.key), /*host_owned=*/false, receives, sends);
     }
   if (!changed)
     return parent; // the same binding: its slots' first uses are recorded once
@@ -3237,6 +3297,11 @@ std::string copy_target_refusal(const channel_policy &policy, const std::string 
   p.own_hash = policy.own_hash;
   intrinsics_context ctx;
   ctx.channels = &p;
+  // IO-4: a '/' name can spell another document's stdin, stdout or stderr. The document's own has
+  // its bare name, so a global one is never needed.
+  if (!channel.empty() && channel.front() == '/' &&
+      stdio_key_root(std::string_view(channel).substr(1)))
+    return "'" + channel + "' is a document's stdin, stdout or stderr, which no tee: copies to";
   try {
     enforce_sandbox_channel(&ctx, channel, /*resolved=*/false, "tee");
   } catch (const std::exception &e) {
