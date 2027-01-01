@@ -754,6 +754,43 @@ TEST(ModuleStdio, ABadValueLeavesTheStreamTheModulesOwn) {
   }
 }
 
+// IO-4c: what an application prints to streams of its own is kept beside what the host does with
+// it, its newest 200 lines, and named by the module inside it that wrote it. What its stdio: gives
+// it of the document's is not its log's.
+TEST(ModuleStdio, AnApplicationsLogKeepsItsNewestLines) {
+  REQUIRE_HOST();
+  Doc d("app_log");
+  Ears ears;
+  d.art.set_stdio(ears.stdio());
+  d.write("panel.ari", "init: (msg-send \"stderr\" \"from the panel\\n\")\n" + std::string(kRoot));
+  d.write("app.ari", "init: (msg-send \"stdout\" \"one\\ntwo\\x1b\")\n"
+                     "root:\n  - load: panel.ari\n    as: panel\n");
+  d.write("loud.ari", "init: |\n  " + print_rows(0, 250) + "\n" + kRoot);
+  d.load("root:\n  - mounts: apps\n  - mounts: given\n    stdio: {stdout: inherit}\n");
+  const auto uri = [&](const std::string &file) { return (d.dir / file).generic_string(); };
+  cvc::state::instance(d.app)("ui.docs.io.apps.notes.uri").value(uri("app.ari"));
+  cvc::state::instance(d.app)("ui.docs.io.apps.loud.uri").value(uri("loud.ari"));
+  cvc::state::instance(d.app)("ui.docs.io.given.told.uri").value(uri("app.ari"));
+  const auto log = [&](const char *app) {
+    return d.art.runtime().app_log(std::string("ui.docs.io.includes.") + app);
+  };
+  ASSERT_TRUE(d.until([&] {
+    return log("notes").lines.size() == 3 && !log("loud").lines.empty() && log("told").lines.size();
+  })) << testing::PrintToString(log("notes").lines)
+      << testing::PrintToString(log("told").lines) << log("loud").lines.size() << d.warnings();
+  std::vector<std::string> lines = log("notes").lines;
+  std::sort(lines.begin(), lines.end());
+  EXPECT_EQ(lines,
+            (std::vector<std::string>{"[includes.panel] from the panel", "one", "two\\x1b"}));
+  EXPECT_LE(log("loud").lines.size(), 200u);
+  EXPECT_GT(log("loud").dropped, 0u) << "250 lines in less than two seconds, at 100 a second";
+  EXPECT_EQ(log("told").lines, (std::vector<std::string>{"[includes.panel] from the panel"}))
+      << "its stdout is the document's";
+  EXPECT_TRUE(log("nobody").lines.empty());
+  cvc::state::instance(d.app)("ui.docs.io.apps").removeChild("notes");
+  EXPECT_TRUE(d.until([&] { return log("notes").lines.empty(); })) << "closed, its log goes";
+}
+
 // The host's ends change under a running program: what it wrote before goes to the old ones, what
 // it writes next to the new, and with none it prints to stdout again.
 TEST(DocumentStdio, ARunningProgramFollowsAChangeOfItsHostsEnds) {
@@ -1777,8 +1814,8 @@ TEST(Headless, RawIsTheOutermostDocumentsAlone) {
                  once("(begin (msg-send \"stdout\" \"\\x1b]2;box\\x07\") (state-set \"done\" 1))") +
                      kRoot);
     h.doc->load(once("(msg-send \"stdout\" \"\\x1b[32mmine\\n\")") +
-                "on_key: (state-set \"k\" 1)\nroot:\n  - load: kid.ari\n    as: kid\n  - mounts: "
-                "apps\n");
+                "on_key: (state-set \"k\" 1)\nroot:\n  - load: kid.ari\n    as: kid\n"
+                "    stdio: {stdout: inherit}\n  - mounts: apps\n");
     cvc::state::instance(h.doc->app)("ui.docs.io.apps.box.uri")
         .value((h.doc->dir / "box.ari").generic_string());
     h.options.frame = [&] {
@@ -1794,8 +1831,11 @@ TEST(Headless, RawIsTheOutermostDocumentsAlone) {
     EXPECT_NE(h.got.find("[includes.kid] \\x1b[31mkid\n[includes.kid] [x] forged\n"),
               std::string::npos)
         << h.got;
-    EXPECT_NE(h.got.find("[includes.box] \\x1b]2;box\\x07\n"), std::string::npos) << h.got;
     EXPECT_EQ(std::count(h.got.begin(), h.got.end(), '\x1b'), 1) << h.got;
+    // An application's own, as every module's is without stdio:, a log beside that output.
+    EXPECT_EQ(h.got.find("box"), std::string::npos) << h.got;
+    EXPECT_NE(h.said.find("[includes.box] \\x1b]2;box\\x07\n"), std::string::npos) << h.said;
+    EXPECT_EQ(h.said.find('\x1b'), std::string::npos) << h.said;
   }
 }
 

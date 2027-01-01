@@ -156,9 +156,10 @@ TEST(AriHeadless, StdoutIsTheDocumentsAndWarningsGoToStderr) {
   EXPECT_EQ(r.err.find('\x1b'), std::string::npos) << r.err;
 }
 
-// A mounted module's lines carry its name, from its init:'s first to the last of far more than
-// its stdout holds, and nothing it writes can shed the label or claim to be the document's.
-TEST(AriHeadless, AMountsOutputIsLabelledAndNoneOfItIsLost) {
+// A mounted module's output is its own (`stdio: own`, the default), a log on ari's stderr: no line
+// of it is in the document's. Each carries its name, from its init:'s first to the last of far more
+// than its stdout holds, and nothing it writes can shed the label or claim to be the document's.
+TEST(AriHeadless, AMountsOutputIsALogAndNoneOfItIsLost) {
   REQUIRE_ARI();
   TempDir dir;
   dir.write("kid.ari",
@@ -180,9 +181,35 @@ TEST(AriHeadless, AMountsOutputIsLabelledAndNoneOfItIsLost) {
   for (int i = 0; i < 3000; ++i)
     expect += "[includes.kid] " + std::to_string(i) +
               "-01234567890123456789012345678901234567890123456789\n";
-  EXPECT_TRUE(r.out == expect) << r.out.size() << " bytes, not " << expect.size() << ": "
-                               << r.out.substr(0, 300);
+  EXPECT_EQ(r.out, "");
+  EXPECT_NE(r.err.find(expect), std::string::npos)
+      << r.err.size() << " bytes, and not the " << expect.size() << " of: " << r.err.substr(0, 300);
   EXPECT_NE(r.err.find("[includes.kid] done\n"), std::string::npos) << r.err;
+}
+
+// The document's stdout is what it prints and what it lets a module print there, in a pipeline too.
+TEST(AriHeadless, OnlyAModuleGivenItWritesTheDocumentsStdout) {
+  REQUIRE_ARI();
+  TempDir dir;
+  dir.write("kid.ari", doc("init: |\n  (begin (msg-send \"stdout\" \"a line\\n\")\n"
+                           "    (msg-send \"stderr\" \"a word\\n\") (state-set \"done\" 1))\n"));
+  const auto r =
+      run(headless(dir.write("top.ari", doc("init: (msg-send \"stdout\" \"mine\\n\")\n"
+                                            "on_tick: (if (state-exists \"includes.quiet.done\") "
+                                            "(quit) nil)\n"
+                                            "root:\n  - load: kid.ari\n    as: own\n"
+                                            "  - load: kid.ari\n    as: given\n"
+                                            "    stdio: { stdout: inherit }\n"
+                                            "  - load: kid.ari\n    as: quiet\n"
+                                            "    stdio: { stdout: null, stderr: null }\n"))));
+  EXPECT_EQ(r.code, 0) << r.signal << r.err;
+  EXPECT_EQ(r.out.find("mine\n") == 0 ? r.out.substr(5) : r.out.substr(0, r.out.size() - 5),
+            "[includes.given] a line\n")
+      << r.out;
+  for (const char *line :
+       {"[includes.own] a line\n", "[includes.own] a word\n", "[includes.given] a word\n"})
+    EXPECT_NE(r.err.find(line), std::string::npos) << line << "not in\n" << r.err;
+  EXPECT_EQ((r.out + r.err).find("includes.quiet"), std::string::npos) << r.out << r.err;
 }
 
 // S3: --stdio-raw lets the outermost document's own control characters reach a terminal, and no
@@ -207,8 +234,9 @@ TEST(AriHeadless, StdioRawNeverCoversASandboxedDocument) {
       flags.push_back("--stdio-raw");
     const auto r = run(headless(top, flags));
     EXPECT_EQ(r.code, 0) << r.signal << r.err;
-    EXPECT_EQ(r.out, "\x1b[1mmine\n"
-                     "[includes.box] \\x1b[2J\\x1b]52;c;aGk=\\x07\n");
+    EXPECT_EQ(r.out, "\x1b[1mmine\n");
+    EXPECT_NE(r.err.find("[includes.box] \\x1b[2J\\x1b]52;c;aGk=\\x07\n"), std::string::npos)
+        << r.err;
   }
 }
 

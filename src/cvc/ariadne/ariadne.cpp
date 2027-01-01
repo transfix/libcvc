@@ -21649,6 +21649,8 @@ std::optional<cvc::state_exec::stdio_sink> Runtime::stdio_sink_for(const std::st
   return m_->stdio_host_.sink(scope, m_->mount_of(scope));
 }
 
+Runtime::AppLog Runtime::app_log(const std::string &) const { return {}; } // IO-4c, next
+
 void Runtime::stop_ticks() {
   Impl &m = *m_;
   m.ticks_stopped_ = true;
