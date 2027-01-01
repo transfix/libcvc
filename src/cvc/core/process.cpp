@@ -10,6 +10,10 @@
 // have nothing) and close_range (the BSDs have closefrom; macOS and Haiku a loop). What it adds:
 // the program's own path and arguments, its output read and capped, a timeout, and SIGTERM before
 // SIGKILL. Which call each POSIX system takes: docs/roadmap/ARIADNE_STDIO.md 6.5.1.
+//
+// launch() is that start, once for each platform. run() waits for its program on the caller's
+// thread; a Stream does on a thread of its own, and hands over what the program writes against the
+// credit its owner gives.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -19,6 +23,7 @@
 #include <cstring>
 #include <cvc/core/process.h>
 #include <stdexcept>
+#include <system_error>
 
 #if defined(__EMSCRIPTEN__) || defined(__wasi__)
 // No processes to find or start (the browser; wasip1 has no process API).
@@ -26,20 +31,27 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <condition_variable>
+#include <deque>
 #include <initializer_list>
+#include <mutex>
 #include <thread>
 #include <windows.h>
 #else
 #include <cerrno>
 #include <climits>
+#include <condition_variable>
 #include <csignal>
+#include <deque>
 #include <fcntl.h>
+#include <mutex>
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
@@ -495,6 +507,23 @@ void keep(std::string &into, bool &truncated, const char *data, std::size_t n, s
   }
 }
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+// What launch() starts: a RunRequest's or a StreamRequest's program and streams.
+struct Launch {
+  const fs::path &program;
+  const std::vector<std::string> &args;
+  const std::vector<std::pair<std::string, std::string>> &env;
+  const fs::path &cwd;
+  StdioMode in = StdioMode::pipe, out = StdioMode::pipe, err = StdioMode::pipe;
+  bool close_by_listing = false;
+  unsigned long pipe_size = 0; // Windows: each pipe's buffer; 0: the system's (4 KiB)
+};
+
+// How long a pipe may stay open, bringing nothing, once its program and its group have ended:
+// something that left the group holds it.
+constexpr double kHeldPipeSeconds = 2;
+#endif
+
 } // namespace
 
 #if defined(__EMSCRIPTEN__) || defined(__wasi__)
@@ -621,61 +650,78 @@ void join_all(std::initializer_list<std::pair<std::thread *, std::atomic<bool> *
       t->join();
 }
 
-} // namespace
+// A program launch() started: our ends of its pipes (null for the null device), its process and the
+// job that holds it and what it starts.
+struct Child {
+  HANDLE process = nullptr, job = nullptr;
+  HANDLE in = nullptr, out = nullptr, err = nullptr;
+  DWORD pid = 0;
+  steady::time_point started;
+};
 
-bool can_run() { return true; }
+void close_child(Child &c) {
+  for (HANDLE *h : {&c.in, &c.out, &c.err, &c.job, &c.process})
+    close_handle(*h);
+}
 
-RunResult run(const RunRequest &req, const std::function<bool()> &stop,
-              const std::function<void(long long)> &on_start) {
-  RunResult r;
-  if (!req.program.is_absolute()) {
-    r.error = "the program must be an absolute path";
-    return r;
+// Start `what`'s program; false, with `error` saying why, when it does not start.
+bool launch(const Launch &what, Child &c, std::string &error) {
+  if (!what.program.is_absolute()) {
+    error = "the program must be an absolute path";
+    return false;
   }
-  if (is_windows_batch_file(req.program)) {
-    r.error = path_utf8(req.program) +
-              ": a batch file is run by cmd.exe, which parses its arguments again; refused";
-    return r;
+  if (is_windows_batch_file(what.program)) {
+    error = path_utf8(what.program) +
+            ": a batch file is run by cmd.exe, which parses its arguments again; refused";
+    return false;
   }
   std::wstring cmd;
   try {
     // UTF-8 throughout, argv[0] too (path::string() would be the ANSI code page's).
-    cmd = widen(windows_command_line(path_utf8(req.program), req.args));
+    cmd = widen(windows_command_line(path_utf8(what.program), what.args));
   } catch (const std::invalid_argument &e) {
-    r.error = e.what();
-    return r;
+    error = e.what();
+    return false;
   }
   if (cmd.size() >= 32767) {
-    r.error = "its command line is longer than Windows takes (32,767 characters)";
-    return r;
+    error = "its command line is longer than Windows takes (32,767 characters)";
+    return false;
   }
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-  HANDLE child_in = nullptr, to_child = nullptr, from_out = nullptr, child_out = nullptr,
-         from_err = nullptr, child_err = nullptr, job = nullptr;
-  const auto cleanup = [&] {
-    for (HANDLE *h : {&child_in, &to_child, &from_out, &child_out, &from_err, &child_err, &job})
+  HANDLE child_in = nullptr, child_out = nullptr, child_err = nullptr;
+  const auto fail = [&](std::string why) {
+    error = std::move(why);
+    for (HANDLE *h : {&child_in, &child_out, &child_err})
       close_handle(*h);
+    close_child(c);
+    return false;
   };
-  if (!CreatePipe(&child_in, &to_child, &sa, 0) || !CreatePipe(&from_out, &child_out, &sa, 0) ||
-      !CreatePipe(&from_err, &child_err, &sa, 0)) {
-    r.error = "its pipes: " + win_error(GetLastError());
-    cleanup();
-    return r;
-  }
+  // Each its own handle, NUL's too, so the handle list below names none twice.
+  const auto null_device = [&sa](DWORD access) {
+    const HANDLE h = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, nullptr);
+    return h == INVALID_HANDLE_VALUE ? nullptr : h;
+  };
+  const DWORD size = what.pipe_size;
+  if (!(what.in == StdioMode::null ? (child_in = null_device(GENERIC_READ)) != nullptr
+                                   : CreatePipe(&child_in, &c.in, &sa, size) != FALSE) ||
+      !(what.out == StdioMode::null ? (child_out = null_device(GENERIC_WRITE)) != nullptr
+                                    : CreatePipe(&c.out, &child_out, &sa, size) != FALSE) ||
+      !(what.err == StdioMode::null ? (child_err = null_device(GENERIC_WRITE)) != nullptr
+                                    : CreatePipe(&c.err, &child_err, &sa, size) != FALSE))
+    return fail("its pipes: " + win_error(GetLastError()));
   // Our ends are never inherited; the child's are, but only through the handle list below.
-  for (HANDLE h : {to_child, from_out, from_err})
-    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+  for (HANDLE h : {c.in, c.out, c.err})
+    if (h)
+      SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
   // The job: it ends the program and everything it started when its handle closes (this process
   // exits, whatever way), and an unhandled exception ends it at once, with no error report.
-  job = CreateJobObjectW(nullptr, nullptr);
+  c.job = CreateJobObjectW(nullptr, nullptr);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
   li.BasicLimitInformation.LimitFlags =
       JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-  if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li))) {
-    r.error = "its job object: " + win_error(GetLastError());
-    cleanup();
-    return r;
-  }
+  if (!c.job || !SetInformationJobObject(c.job, JobObjectExtendedLimitInformation, &li, sizeof(li)))
+    return fail("its job object: " + win_error(GetLastError()));
   HANDLE handles[] = {child_in, child_out, child_err};
   SIZE_T attr_size = 0;
   InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
@@ -683,11 +729,8 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   auto *attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
   if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) ||
       !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
-                                 sizeof(handles), nullptr, nullptr)) {
-    r.error = win_error(GetLastError());
-    cleanup();
-    return r;
-  }
+                                 sizeof(handles), nullptr, nullptr))
+    return fail(win_error(GetLastError()));
   STARTUPINFOEXW si{};
   si.StartupInfo.cb = sizeof(si);
   si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -695,9 +738,9 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   si.StartupInfo.hStdOutput = child_out;
   si.StartupInfo.hStdError = child_err;
   si.lpAttributeList = attrs;
-  std::wstring env = env_block(req.env);
-  const std::wstring program = req.program.wstring();
-  const std::wstring dir = req.cwd.wstring();
+  std::wstring env = env_block(what.env);
+  const std::wstring program = what.program.wstring();
+  const std::wstring dir = what.cwd.wstring();
   // No window and no console of the caller's: a console program gets a hidden console of its own
   // (CREATE_NO_WINDOW), and a Ctrl-C at the caller's console does not reach it.
   const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW |
@@ -710,33 +753,44 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   DeleteProcThreadAttributeList(attrs);
   for (HANDLE *h : {&child_in, &child_out, &child_err})
     close_handle(*h);
-  if (!ok) {
-    r.error = win_error(create_error);
-    cleanup();
-    return r;
-  }
-  if (!AssignProcessToJobObject(job, pi.hProcess)) {
-    r.error = "its job object: " + win_error(GetLastError());
+  if (!ok)
+    return fail(win_error(create_error));
+  c.process = pi.hProcess;
+  c.pid = pi.dwProcessId;
+  if (!AssignProcessToJobObject(c.job, pi.hProcess)) {
+    const DWORD e = GetLastError();
     TerminateProcess(pi.hProcess, 1);
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    cleanup();
-    return r;
+    return fail("its job object: " + win_error(e));
   }
-  const steady::time_point t0 = steady::now();
+  c.started = steady::now();
   ResumeThread(pi.hThread);
   CloseHandle(pi.hThread);
+  return true;
+}
+
+} // namespace
+
+bool can_run() { return true; }
+
+RunResult run(const RunRequest &req, const std::function<bool()> &stop,
+              const std::function<void(long long)> &on_start) {
+  RunResult r;
+  Child c;
+  if (!launch({req.program, req.args, req.env, req.cwd}, c, r.error))
+    return r;
+  const steady::time_point t0 = c.started;
   r.started = true;
-  r.pid = static_cast<long long>(pi.dwProcessId);
+  r.pid = static_cast<long long>(c.pid);
   if (on_start)
     on_start(r.pid);
 
   Reader out, err;
-  out.pipe = from_out;
+  out.pipe = c.out;
   out.into = &r.out;
   out.truncated = &r.out_truncated;
   out.cap = req.max_output;
-  err.pipe = from_err;
+  err.pipe = c.err;
   err.into = &r.err;
   err.truncated = &r.err_truncated;
   err.cap = req.max_output;
@@ -748,35 +802,35 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     while (at < req.input.size()) {
       DWORD put = 0;
       const DWORD want = static_cast<DWORD>(std::min<std::size_t>(req.input.size() - at, 1u << 16));
-      if (!WriteFile(to_child, req.input.data() + at, want, &put, nullptr))
+      if (!WriteFile(c.in, req.input.data() + at, want, &put, nullptr))
         break; // it closed its stdin, or ended
       at += put;
     }
-    close_handle(to_child); // its EOF
+    close_handle(c.in); // its EOF
     writer_done = true;
   });
 
   bool killed = false;
   for (;;) {
-    if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0)
+    if (WaitForSingleObject(c.process, 20) == WAIT_OBJECT_0)
       break;
     const bool over = req.timeout > 0 && ms_since(t0) >= req.timeout * 1000;
     const bool asked = stop && stop();
     if (over || asked) {
       r.timed_out = over && !asked;
       r.stopped = asked;
-      TerminateJobObject(job, 1);
+      TerminateJobObject(c.job, 1);
       killed = true;
-      WaitForSingleObject(pi.hProcess, INFINITE);
+      WaitForSingleObject(c.process, INFINITE);
       break;
     }
   }
   r.ms = ms_since(t0);
   DWORD code = 0;
-  GetExitCodeProcess(pi.hProcess, &code);
+  GetExitCodeProcess(c.process, &code);
   // What it started and left running ends with it (S14), which also closes their copies of its
   // pipes, so the readers see the end.
-  TerminateJobObject(job, 1);
+  TerminateJobObject(c.job, 1);
   join_all({{&out.thread, &out.done}, {&err.thread, &err.done}, {&writer, &writer_done}}, 2000);
   if (killed) {
     r.code = -1;
@@ -784,8 +838,7 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   } else {
     r.code = static_cast<long long>(code);
   }
-  CloseHandle(pi.hProcess);
-  cleanup();
+  close_child(c);
   return r;
 }
 
@@ -965,24 +1018,58 @@ bool exited_unreaped(pid_t pid) {
 constexpr int kResetSignals[] = {SIGPIPE, SIGINT,  SIGQUIT, SIGTERM, SIGHUP,  SIGCHLD,
                                  SIGUSR1, SIGUSR2, SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU};
 
-} // namespace
+// SIGPIPE, from a write to a program that stopped reading, held in this thread's mask while this
+// lives and taken back at its end: a host need not ignore it (docs/roadmap/ARIADNE_STDIO.md 10).
+class HoldSigpipe {
+public:
+  HoldSigpipe() {
+    sigemptyset(&pipe_set_);
+    sigaddset(&pipe_set_, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set_, &old_mask_);
+    was_pending_ = pending();
+  }
+  ~HoldSigpipe() {
+    if (!was_pending_ && pending()) {
+      int taken = 0;
+      sigwait(&pipe_set_, &taken); // ours: it is pending, so this returns at once
+    }
+    pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
+  }
+  HoldSigpipe(const HoldSigpipe &) = delete;
+  HoldSigpipe &operator=(const HoldSigpipe &) = delete;
 
-bool can_run() { return true; }
+private:
+  static bool pending() {
+    sigset_t set;
+    sigemptyset(&set);
+    sigpending(&set);
+    return sigismember(&set, SIGPIPE) == 1;
+  }
+  sigset_t pipe_set_, old_mask_;
+  bool was_pending_ = false;
+};
 
-RunResult run(const RunRequest &req, const std::function<bool()> &stop,
-              const std::function<void(long long)> &on_start) {
-  RunResult r;
-  if (!req.program.is_absolute()) {
-    r.error = "the program must be an absolute path";
-    return r;
+// A program launch() started: our ends of its pipes (-1 for the null device).
+struct Child {
+  pid_t pid = -1;
+  int in = -1, out = -1, err = -1;
+  steady::time_point started;
+};
+
+// Start `what`'s program; false, with `error` saying why, when it does not start. The caller holds
+// SIGPIPE (HoldSigpipe), and on Linux its thread outlives the program, which ends with it.
+bool launch(const Launch &what, Child &c, std::string &error) {
+  if (!what.program.is_absolute()) {
+    error = "the program must be an absolute path";
+    return false;
   }
   // Everything the child needs, made before the fork: after it, only async-signal-safe calls.
   std::vector<std::string> args;
-  args.push_back(req.program.string());
-  for (const std::string &a : req.args) {
+  args.push_back(what.program.string());
+  for (const std::string &a : what.args) {
     if (a.find('\0') != std::string::npos) {
-      r.error = "an argument may hold no NUL";
-      return r;
+      error = "an argument may hold no NUL";
+      return false;
     }
     args.push_back(a);
   }
@@ -991,7 +1078,7 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     argv.push_back(a.data());
   argv.push_back(nullptr);
   std::vector<std::string> envs;
-  for (const auto &[k, v] : req.env)
+  for (const auto &[k, v] : what.env)
     if (!k.empty() && k.find('=') == std::string::npos && k.find('\0') == std::string::npos &&
         v.find('\0') == std::string::npos)
       envs.push_back(k + "=" + v);
@@ -999,8 +1086,8 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   for (std::string &e : envs)
     envp.push_back(e.data());
   envp.push_back(nullptr);
-  const std::string program = req.program.string();
-  const std::string dir = req.cwd.string();
+  const std::string program = what.program.string();
+  const std::string dir = what.cwd.string();
   // Where the child closes by a loop (no close_range or closefrom): to the descriptor limit. On
   // macOS that is often unbounded, so there the loop stops at 65536, and an fd of this process's
   // above it that is not close-on-exec would reach the program (ARIADNE_STDIO.md 6.5.1). On Linux
@@ -1016,7 +1103,7 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     max_fd = 65536;
 #endif
 #if defined(__linux__)
-  const bool skip_close_range = req.close_by_listing;
+  const bool skip_close_range = what.close_by_listing;
 #endif
 
   int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, report[2] = {-1, -1};
@@ -1026,45 +1113,43 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
       close_fd(p[1]);
     }
   };
-  if (!make_pipe(in) || !make_pipe(out) || !make_pipe(err) || !make_pipe(report)) {
-    r.error = std::string("its pipes: ") + std::strerror(errno);
+  const auto open_end = [](StdioMode mode, int fds[2], int child, int flags) {
+    if (mode == StdioMode::pipe)
+      return make_pipe(fds);
+    fds[child] = ::open("/dev/null", flags | O_CLOEXEC);
+    return fds[child] >= 0;
+  };
+  if (!open_end(what.in, in, 0, O_RDONLY) || !open_end(what.out, out, 1, O_WRONLY) ||
+      !open_end(what.err, err, 1, O_WRONLY) || !make_pipe(report)) {
+    error = std::string("its pipes: ") + std::strerror(errno);
     close_all();
-    return r;
+    return false;
   }
   in[0] = high_fd(in[0]);
   out[1] = high_fd(out[1]);
   err[1] = high_fd(err[1]);
   report[1] = high_fd(report[1]); // stays close-on-exec: an exec that works closes it
   if (in[0] < 0 || out[1] < 0 || err[1] < 0 || report[1] < 0) {
-    r.error = std::string("its pipes: ") + std::strerror(errno);
+    error = std::string("its pipes: ") + std::strerror(errno);
     close_all();
-    return r;
+    return false;
   }
 #if defined(__NetBSD__) && !defined(F_SETNOSIGPIPE)
-#error "NetBSD sends a pipe write's SIGPIPE to the whole process: run() needs F_SETNOSIGPIPE"
+#error "NetBSD sends a pipe write's SIGPIPE to the whole process: launch() needs F_SETNOSIGPIPE"
 #endif
 #if defined(F_SETNOSIGPIPE)
   // macOS, NetBSD: no SIGPIPE when it stops reading. NetBSD sends a pipe write's SIGPIPE to the
   // whole process, not the writing thread, so the thread's mask below doesn't hold it there; this
   // does. (FreeBSD has no F_SETNOSIGPIPE; there, as on Linux, the mask holds it.)
-  fcntl(in[1], F_SETNOSIGPIPE, 1);
+  if (in[1] >= 0)
+    fcntl(in[1], F_SETNOSIGPIPE, 1);
 #endif
-
-  // SIGPIPE, from a write to a program that stopped reading, is held in this thread's mask while
-  // it runs and taken back below: a host need not ignore it (docs/roadmap/ARIADNE_STDIO.md 10).
-  sigset_t pipe_set, old_mask, pending;
-  sigemptyset(&pipe_set);
-  sigaddset(&pipe_set, SIGPIPE);
-  pthread_sigmask(SIG_BLOCK, &pipe_set, &old_mask);
-  sigemptyset(&pending);
-  sigpending(&pending);
-  const bool pipe_was_pending = sigismember(&pending, SIGPIPE) == 1;
 
   const pid_t parent = getpid();
   const pid_t pid = fork();
   if (pid == 0) {
 #if defined(__linux__)
-    // It dies with the thread that forked it, which waits for it below.
+    // It dies with the thread that forked it, which waits for it (run's caller, a Stream's own).
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     if (getppid() != parent)
       _exit(127);
@@ -1131,20 +1216,10 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   close_fd(out[1]);
   close_fd(err[1]);
   close_fd(report[1]);
-  const auto restore_mask = [&] {
-    sigemptyset(&pending);
-    sigpending(&pending);
-    if (!pipe_was_pending && sigismember(&pending, SIGPIPE) == 1) {
-      int taken = 0;
-      sigwait(&pipe_set, &taken); // ours: it is pending, so this returns at once
-    }
-    pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
-  };
   if (pid < 0) {
-    r.error = std::string("fork: ") + std::strerror(fork_errno);
+    error = std::string("fork: ") + std::strerror(fork_errno);
     close_all();
-    restore_mask();
-    return r;
+    return false;
   }
   // The report pipe: closed by the exec (it worked), or the reason it did not.
   {
@@ -1164,27 +1239,71 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     if (got == sizeof buf) {
       int e = 0;
       std::memcpy(&e, buf + 1, sizeof e);
-      r.error =
+      error =
           (buf[0] == 'd' ? "its working folder " + dir + ": " : program + ": ") + std::strerror(e);
       int st = 0;
       while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
       }
       close_all();
-      restore_mask();
-      return r;
+      return false;
     }
   }
-  const steady::time_point t0 = steady::now();
+  c.pid = pid;
+  c.in = in[1];
+  c.out = out[0];
+  c.err = err[0];
+  c.started = steady::now();
+  // Only our ends: the program keeps its own blocking.
+  set_nonblock(c.in);
+  set_nonblock(c.out);
+  set_nonblock(c.err);
+  return true;
+}
+
+// How `pid`, which has ended, ended: its code (-1 for a signal), its signal's name, or why
+// neither is known. It reaps it.
+void reap(pid_t pid, long long &code, std::string &signal, std::string &error) {
+  int st = 0;
+  pid_t reaped = -1;
+  do {
+    reaped = waitpid(pid, &st, 0);
+  } while (reaped < 0 && errno == EINTR);
+  if (reaped != pid) {
+    // ECHILD: the kernel reaped it already (this process ignores SIGCHLD, or set SA_NOCLDWAIT) or
+    // another thread did. Its exit status is gone; never report it as a clean exit.
+    code = -1;
+    error = "its exit status was lost: this process does not wait for its children (SIGCHLD "
+            "ignored, or another thread reaped it)";
+  } else if (WIFEXITED(st)) {
+    code = WEXITSTATUS(st);
+  } else if (WIFSIGNALED(st)) {
+    code = -1;
+    signal = signal_name(WTERMSIG(st));
+  }
+}
+
+} // namespace
+
+bool can_run() { return true; }
+
+RunResult run(const RunRequest &req, const std::function<bool()> &stop,
+              const std::function<void(long long)> &on_start) {
+  RunResult r;
+  const HoldSigpipe hold;
+  Child c;
+  if (!launch({req.program, req.args, req.env, req.cwd, StdioMode::pipe, StdioMode::pipe,
+               StdioMode::pipe, req.close_by_listing},
+              c, r.error))
+    return r;
+  const pid_t pid = c.pid;
+  const steady::time_point t0 = c.started;
   r.started = true;
   r.pid = pid;
   if (on_start)
     on_start(pid);
-  set_nonblock(in[1]);
-  set_nonblock(out[0]);
-  set_nonblock(err[0]);
   std::size_t written = 0;
   if (req.input.empty())
-    close_fd(in[1]);
+    close_fd(c.in);
 
   bool exited = false, termed = false, killed = false;
   steady::time_point term_at{}, exit_at{};
@@ -1193,19 +1312,19 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     struct pollfd fds[3];
     nfds_t n = 0;
     int out_i = -1, err_i = -1, in_i = -1;
-    if (out[0] >= 0) {
-      fds[n] = {out[0], POLLIN, 0};
+    if (c.out >= 0) {
+      fds[n] = {c.out, POLLIN, 0};
       out_i = static_cast<int>(n++);
     }
-    if (err[0] >= 0) {
-      fds[n] = {err[0], POLLIN, 0};
+    if (c.err >= 0) {
+      fds[n] = {c.err, POLLIN, 0};
       err_i = static_cast<int>(n++);
     }
-    if (in[1] >= 0) {
-      fds[n] = {in[1], POLLOUT, 0};
+    if (c.in >= 0) {
+      fds[n] = {c.in, POLLOUT, 0};
       in_i = static_cast<int>(n++);
     }
-    if (exited && out[0] < 0 && err[0] < 0)
+    if (exited && c.out < 0 && c.err < 0)
       break;
     if (n > 0) {
       const int rc = poll(fds, n, 20);
@@ -1231,11 +1350,11 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
         return;
       }
     };
-    drain(out_i, out[0], r.out, r.out_truncated);
-    drain(err_i, err[0], r.err, r.err_truncated);
+    drain(out_i, c.out, r.out, r.out_truncated);
+    drain(err_i, c.err, r.err, r.err_truncated);
     if (in_i >= 0 && (fds[in_i].revents & (POLLOUT | POLLERR | POLLHUP))) {
-      while (in[1] >= 0 && written < req.input.size()) {
-        const ssize_t put = ::write(in[1], req.input.data() + written,
+      while (c.in >= 0 && written < req.input.size()) {
+        const ssize_t put = ::write(c.in, req.input.data() + written,
                                     std::min<std::size_t>(req.input.size() - written, 65536));
         if (put > 0) {
           written += static_cast<std::size_t>(put);
@@ -1245,10 +1364,10 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
           continue;
         if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
           break;
-        close_fd(in[1]); // EPIPE: it stopped reading
+        close_fd(c.in); // EPIPE: it stopped reading
       }
       if (written >= req.input.size())
-        close_fd(in[1]); // all of it: its EOF
+        close_fd(c.in); // all of it: its EOF
     }
     if (!exited && exited_unreaped(pid)) {
       exited = true;
@@ -1257,13 +1376,13 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
       // What it started and left in its group ends with it (S14); that also closes their copies
       // of its pipes, so the reads above see the end.
       ::kill(-pid, SIGKILL);
-      close_fd(in[1]);
+      close_fd(c.in);
     }
     if (exited) {
       // Something that left its group (a daemon's setsid) may still hold a pipe: give it a moment.
-      if (std::chrono::duration<double>(steady::now() - exit_at).count() > 2) {
-        close_fd(out[0]);
-        close_fd(err[0]);
+      if (std::chrono::duration<double>(steady::now() - exit_at).count() > kHeldPipeSeconds) {
+        close_fd(c.out);
+        close_fd(c.err);
       }
       continue;
     }
@@ -1284,27 +1403,12 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
       ::kill(pid, SIGKILL);
     }
   }
-  int st = 0;
-  pid_t reaped = -1;
-  do {
-    reaped = waitpid(pid, &st, 0);
-  } while (reaped < 0 && errno == EINTR);
   if (r.ms == 0)
     r.ms = ms_since(t0);
-  if (reaped != pid) {
-    // ECHILD: the kernel reaped it already (this process ignores SIGCHLD, or set SA_NOCLDWAIT) or
-    // another thread did. Its exit status is gone; never report it as a clean exit.
-    r.code = -1;
-    r.error = "its exit status was lost: this process does not wait for its children (SIGCHLD "
-              "ignored, or another thread reaped it)";
-  } else if (WIFEXITED(st)) {
-    r.code = WEXITSTATUS(st);
-  } else if (WIFSIGNALED(st)) {
-    r.code = -1;
-    r.signal = signal_name(WTERMSIG(st));
-  }
-  close_all();
-  restore_mask();
+  reap(pid, r.code, r.signal, r.error);
+  close_fd(c.in);
+  close_fd(c.out);
+  close_fd(c.err);
   return r;
 }
 
@@ -1319,6 +1423,690 @@ bool spawn_detached(const std::vector<std::string> &argv) {
   return posix_spawn(&pid, args[0], nullptr, nullptr, args.data(), environ) == 0;
 }
 
+#endif
+
+// ---- a program with its streams open -----------------------------------------------------------
+
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+
+struct Stream::Impl {};
+Stream::Stream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Stream::~Stream() = default;
+std::unique_ptr<Stream> Stream::start(const StreamRequest &, StreamHandlers, std::string &error) {
+  error = "this build cannot run programs";
+  return nullptr;
+}
+long long Stream::pid() const { return 0; }
+void Stream::grant(int, std::size_t) {}
+void Stream::close_output(int) {}
+Stream::Write Stream::write(std::string) { return Write::closed; }
+void Stream::close_input() {}
+void Stream::stop() {}
+bool Stream::ended() const { return true; }
+
+#else
+
+// `main` starts the program, waits for its end and, on POSIX, moves its bytes; on Windows, where a
+// read or write of an anonymous pipe can only block, each pipe has a thread of its own beside it.
+// `m` guards what the owner's calls and those threads share, and is never held around a handler.
+struct Stream::Impl {
+  StreamRequest req;
+  StreamHandlers on;
+
+  mutable std::mutex m;
+  std::condition_variable cv; // start's answer; on Windows, credit and input too
+  bool answered = false;      // the program runs, or it could not start
+  bool running = false;
+  std::string error;
+  long long pid = 0;
+
+  struct Output {
+    bool open = false;    // it is a pipe, and output_end has not been called
+    bool closing = false; // close_output()
+    std::size_t credit = 0;
+  } out[2]; // stdout, stderr
+
+  // stdin: the messages write() took, the one being written first.
+  bool in_open = false;
+  bool in_closing = false; // close_input()
+  std::deque<std::string> input;
+  std::size_t input_bytes = 0;
+
+  bool stopping = false;
+  std::atomic<bool> ended{false};
+  std::thread main;
+
+  bool open_wake(std::string &why);
+  void wake(); // main has something to look at (and, on Windows, a pipe's thread)
+  void run_main();
+  void start_threads();
+  void join_threads();
+  ~Impl();
+
+  Output *output_of(int fd) { return fd == 1 ? &out[0] : fd == 2 ? &out[1] : nullptr; }
+
+  // Say how the start went; once it did, before any handler runs.
+  void answer(bool ok, std::string why, long long id) {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      answered = true;
+      running = ok;
+      error = std::move(why);
+      pid = id;
+      out[0].open = ok && req.out == StdioMode::pipe;
+      out[1].open = ok && req.err == StdioMode::pipe;
+      in_open = ok && req.in == StdioMode::pipe;
+    }
+    cv.notify_all();
+  }
+
+  // The program's stdin takes nothing more, and close_input() did not end it.
+  void end_input() {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      in_open = false;
+      input.clear();
+      input_bytes = 0;
+    }
+    if (on.input_end)
+      on.input_end();
+  }
+
+  // The message at the front has gone to the program.
+  void front_written() {
+    std::size_t n = 0;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      n = input.front().size();
+      input.pop_front();
+      input_bytes -= n;
+    }
+    if (on.input_written)
+      on.input_written(n);
+  }
+
+  // Descriptor `i` + 1's last call.
+  void end_output(int i) {
+    if (on.output_end)
+      on.output_end(i + 1);
+    std::lock_guard<std::mutex> lock(m);
+    out[i].open = false;
+  }
+
+#if defined(_WIN32)
+  HANDLE wake_event = nullptr; // auto-reset
+  Child c;                     // its handles are closed by ~Impl
+  bool exited = false;         // the program has ended (under m)
+  bool stopped = false;        // stop() ended it (under m)
+  struct Pipe {
+    std::thread thread;
+    HANDLE handle = nullptr;
+    bool busy = false; // in ReadFile or WriteFile, since `since` (under m)
+    steady::time_point since;
+    bool done = false; // its thread has nothing more to do (under m)
+  } reads[2], writes;
+
+  void read_pipe(int i);
+  void write_pipe();
+#else
+  int wake_pipe[2] = {-1, -1};
+#endif
+};
+
+Stream::Stream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+std::unique_ptr<Stream> Stream::start(const StreamRequest &req, StreamHandlers handlers,
+                                      std::string &error) {
+  auto impl = std::make_unique<Impl>();
+  impl->req = req;
+  impl->on = std::move(handlers);
+  if (impl->req.chunk == 0)
+    impl->req.chunk = kStreamChunk;
+  if (!impl->open_wake(error))
+    return nullptr;
+  try {
+    impl->start_threads();
+  } catch (const std::system_error &e) {
+    error = std::string("its threads: ") + e.what();
+    impl->answer(false, error, 0); // those that did start end
+    impl->join_threads();
+    return nullptr;
+  }
+  {
+    std::unique_lock<std::mutex> lock(impl->m);
+    impl->cv.wait(lock, [&] { return impl->answered; });
+    error = impl->error;
+  }
+  if (!impl->running) {
+    impl->join_threads();
+    return nullptr;
+  }
+  return std::unique_ptr<Stream>(new Stream(std::move(impl)));
+}
+
+Stream::~Stream() {
+  close_output(1);
+  close_output(2);
+  stop();
+  impl_->join_threads();
+}
+
+long long Stream::pid() const { return impl_->pid; }
+
+bool Stream::ended() const { return impl_->ended.load(); }
+
+void Stream::grant(int fd, std::size_t bytes) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->m);
+    Impl::Output *o = impl_->output_of(fd);
+    if (!o || !o->open || bytes == 0)
+      return;
+    o->credit += std::min(bytes, static_cast<std::size_t>(-1) - o->credit);
+  }
+  impl_->wake();
+}
+
+void Stream::close_output(int fd) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->m);
+    Impl::Output *o = impl_->output_of(fd);
+    if (!o || !o->open || o->closing)
+      return;
+    o->closing = true;
+  }
+  impl_->wake();
+}
+
+Stream::Write Stream::write(std::string bytes) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->m);
+    if (!impl_->in_open || impl_->in_closing)
+      return Write::closed;
+    if (!impl_->input.empty() && (impl_->input_bytes > impl_->req.input_room ||
+                                  bytes.size() > impl_->req.input_room - impl_->input_bytes))
+      return Write::full;
+    impl_->input_bytes += bytes.size();
+    impl_->input.push_back(std::move(bytes));
+  }
+  impl_->wake();
+  return Write::taken;
+}
+
+void Stream::close_input() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->m);
+    if (!impl_->in_open || impl_->in_closing)
+      return;
+    impl_->in_closing = true;
+  }
+  impl_->wake();
+}
+
+#if defined(_WIN32)
+
+bool Stream::Impl::open_wake(std::string &why) {
+  wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!wake_event)
+    why = "its event: " + win_error(GetLastError());
+  return wake_event != nullptr;
+}
+
+void Stream::Impl::wake() {
+  SetEvent(wake_event);
+  cv.notify_all();
+}
+
+void Stream::Impl::start_threads() {
+  // Those of the pipes first: main names them when it cancels what they are blocked in.
+  if (req.out == StdioMode::pipe)
+    reads[0].thread = std::thread([this] { read_pipe(0); });
+  if (req.err == StdioMode::pipe)
+    reads[1].thread = std::thread([this] { read_pipe(1); });
+  if (req.in == StdioMode::pipe)
+    writes.thread = std::thread([this] { write_pipe(); });
+  main = std::thread([this] { run_main(); });
+}
+
+void Stream::Impl::join_threads() {
+  for (std::thread *t : {&main, &reads[0].thread, &reads[1].thread, &writes.thread})
+    if (t->joinable())
+      t->join();
+}
+
+Stream::Impl::~Impl() {
+  close_child(c);
+  close_handle(wake_event);
+}
+
+// stdout (0) or stderr (1): one read at a time, each no larger than its credit.
+void Stream::Impl::read_pipe(int i) {
+  Pipe &p = reads[i];
+  Output &o = out[i];
+  {
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&] { return answered; });
+    if (!running)
+      return;
+  }
+  std::string buf;
+  for (;;) {
+    std::size_t want = 0;
+    {
+      std::unique_lock<std::mutex> lock(m);
+      cv.wait(lock, [&] { return o.closing || o.credit > 0; });
+      if (o.closing)
+        break;
+      want = std::min({o.credit, req.chunk, std::size_t{1} << 30});
+      p.busy = true;
+      p.since = steady::now();
+      if (exited)
+        SetEvent(wake_event); // main watches a read that waits once the program has ended
+    }
+    buf.resize(want);
+    DWORD got = 0;
+    const BOOL ok = ReadFile(p.handle, buf.data(), static_cast<DWORD>(want), &got, nullptr);
+    {
+      std::lock_guard<std::mutex> lock(m);
+      p.busy = false;
+      if (o.closing)
+        break;
+      o.credit -= got;
+    }
+    if (!ok)
+      break; // its end (ERROR_BROKEN_PIPE), or main gave it up
+    if (got == 0)
+      continue; // the program wrote nothing, which a pipe brings as a read of 0 bytes
+    buf.resize(got);
+    if (on.output)
+      on.output(i + 1, std::move(buf));
+    buf = std::string();
+  }
+  close_handle(p.handle); // close_output: the program's next write fails
+  end_output(i);
+  {
+    std::lock_guard<std::mutex> lock(m);
+    p.done = true;
+  }
+  SetEvent(wake_event);
+}
+
+void Stream::Impl::write_pipe() {
+  {
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&] { return answered; });
+    if (!running)
+      return;
+  }
+  bool failed = false;
+  for (;;) {
+    std::string *msg = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(m);
+      cv.wait(lock, [&] { return exited || in_closing || !input.empty(); });
+      if (input.empty() && in_closing) {
+        in_open = false; // all of it: the program's EOF
+        break;
+      }
+      if (exited) {
+        failed = true;
+        break;
+      }
+      msg = &input.front(); // stays where it is while others are added behind it
+      writes.busy = true;
+      writes.since = steady::now();
+    }
+    std::size_t at = 0;
+    while (at < msg->size()) {
+      const DWORD n = static_cast<DWORD>(std::min(msg->size() - at, kStreamChunk));
+      DWORD put = 0;
+      if (!WriteFile(writes.handle, msg->data() + at, n, &put, nullptr)) {
+        failed = true; // it closed its stdin (ERROR_NO_DATA, ERROR_BROKEN_PIPE), or ended
+        break;
+      }
+      at += put;
+    }
+    {
+      std::lock_guard<std::mutex> lock(m);
+      writes.busy = false;
+    }
+    if (failed)
+      break;
+    front_written();
+  }
+  close_handle(writes.handle);
+  if (failed)
+    end_input();
+  {
+    std::lock_guard<std::mutex> lock(m);
+    writes.done = true;
+  }
+  SetEvent(wake_event);
+}
+
+void Stream::Impl::run_main() {
+  std::string why;
+  const bool ok = launch({req.program, req.args, req.env, req.cwd, req.in, req.out, req.err,
+                          req.close_by_listing, static_cast<unsigned long>(kStreamChunk)},
+                         c, why);
+  // Each pipe is its thread's from here.
+  reads[0].handle = std::exchange(c.out, nullptr);
+  reads[1].handle = std::exchange(c.err, nullptr);
+  writes.handle = std::exchange(c.in, nullptr);
+  reads[0].done = req.out == StdioMode::null;
+  reads[1].done = req.err == StdioMode::null;
+  writes.done = req.in == StdioMode::null;
+  answer(ok, std::move(why), static_cast<long long>(c.pid));
+  if (!ok)
+    return;
+
+  StreamExit e;
+  steady::time_point exit_at{};
+  bool gone = false; // the program has ended
+  DWORD wait = INFINITE;
+  for (;;) {
+    HANDLE handles[] = {wake_event, c.process};
+    WaitForMultipleObjects(gone ? 1 : 2, handles, FALSE, wait);
+    if (!gone && WaitForSingleObject(c.process, 0) == WAIT_OBJECT_0) {
+      gone = true;
+      exit_at = steady::now();
+      e.ms = ms_since(c.started);
+      DWORD code = 0;
+      GetExitCodeProcess(c.process, &code);
+      {
+        std::lock_guard<std::mutex> lock(m);
+        exited = true;
+        e.stopped = stopped;
+      }
+      if (e.stopped)
+        e.signal = "SIGKILL";
+      else
+        e.code = static_cast<long long>(code);
+      // What it started and left running ends with it (S14), which also closes their copies of its
+      // pipes, so the reads see the end.
+      TerminateJobObject(c.job, 1);
+      cv.notify_all(); // the writer: there is nobody to write to
+    }
+    wait = INFINITE;
+    std::lock_guard<std::mutex> lock(m);
+    if (gone && reads[0].done && reads[1].done && writes.done)
+      break;
+    // A read or write its thread can't leave by itself is cancelled: a closed output's at once,
+    // and, once the program has ended, one that a process outside the job holds for 2 s. A thread
+    // about to enter it misses the cancel, so ask again until it has left. One that waits for
+    // credit is not busy: what the program wrote stays its owner's to read.
+    for (Pipe *p : {&reads[0], &reads[1], &writes}) {
+      if (!p->busy)
+        continue;
+      const bool closing = p != &writes && out[p - reads].closing;
+      const double held = std::min(ms_since(p->since), ms_since(exit_at));
+      if (closing || (gone && held > kHeldPipeSeconds * 1000)) {
+        CancelSynchronousIo(static_cast<HANDLE>(p->thread.native_handle()));
+        wait = std::min<DWORD>(wait, 5);
+      } else if (gone) {
+        wait = std::min<DWORD>(wait, 50);
+      }
+    }
+  }
+  if (on.exit)
+    on.exit(e);
+  ended = true;
+}
+
+void Stream::stop() {
+  std::lock_guard<std::mutex> lock(impl_->m);
+  if (impl_->stopping || !impl_->running || impl_->exited)
+    return;
+  impl_->stopping = true;
+  if (WaitForSingleObject(impl_->c.process, 0) == WAIT_OBJECT_0)
+    return; // it ended by itself, and main is about to say so
+  impl_->stopped = true;
+  TerminateJobObject(impl_->c.job, 1);
+}
+
+#else // POSIX
+
+namespace {
+
+// A descriptor that polls readable once `pid` has ended, on a Linux that has them (5.3), so its
+// thread need not wake to ask; -1 elsewhere, where it asks every 20 ms, as run() does.
+int open_pidfd(pid_t pid) {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+  return static_cast<int>(syscall(SYS_pidfd_open, pid, 0u)); // close-on-exec by itself
+#else
+  (void)pid;
+  return -1;
+#endif
+}
+
+} // namespace
+
+bool Stream::Impl::open_wake(std::string &why) {
+  if (!make_pipe(wake_pipe)) {
+    why = std::string("its pipes: ") + std::strerror(errno);
+    return false;
+  }
+  set_nonblock(wake_pipe[0]);
+  set_nonblock(wake_pipe[1]);
+  return true;
+}
+
+void Stream::Impl::wake() {
+  const char c = 0;
+  (void)!::write(wake_pipe[1], &c, 1); // full: main has a wake to come already
+}
+
+void Stream::Impl::start_threads() {
+  main = std::thread([this] { run_main(); });
+}
+
+void Stream::Impl::join_threads() {
+  if (main.joinable())
+    main.join();
+}
+
+Stream::Impl::~Impl() {
+  close_fd(wake_pipe[0]);
+  close_fd(wake_pipe[1]);
+}
+
+void Stream::Impl::run_main() {
+  const HoldSigpipe hold;
+  Child c;
+  std::string why;
+  const bool ok = launch(
+      {req.program, req.args, req.env, req.cwd, req.in, req.out, req.err, req.close_by_listing}, c,
+      why);
+  answer(ok, std::move(why), c.pid);
+  if (!ok)
+    return;
+
+  int *const outs[2] = {&c.out, &c.err};
+  int pidfd = open_pidfd(c.pid);
+  StreamExit e;
+  bool exited = false, termed = false, killed = false;
+  steady::time_point term_at{};
+  // Since when each output has had credit and brought nothing.
+  steady::time_point quiet_since[2];
+  bool had_credit[2] = {false, false};
+  std::size_t written = 0; // of the message at the front of `input`
+  std::string buf;
+  const auto over = [](steady::time_point since, double seconds) {
+    return ms_since(since) >= seconds * 1000;
+  };
+  // Milliseconds until then, for poll: rounded up, so it isn't asked again just before.
+  const auto left = [](steady::time_point since, double seconds) {
+    return static_cast<int>(std::clamp(seconds * 1000 - ms_since(since) + 1, 0.0, 60000.0));
+  };
+  for (;;) {
+    // What the owner asked for since the last time round.
+    bool stop_now = false, input_done = false, close_out[2] = {false, false};
+    std::size_t want[2] = {0, 0};
+    const std::string *msg = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      stop_now = stopping;
+      for (int i = 0; i < 2; ++i) {
+        if (*outs[i] < 0)
+          continue;
+        close_out[i] = out[i].closing;
+        want[i] = std::min(out[i].credit, req.chunk);
+      }
+      if (c.in >= 0) {
+        if (!input.empty())
+          msg = &input.front(); // stays where it is while others are added behind it
+        else if (in_closing) {
+          input_done = true;
+          in_open = false;
+        }
+      }
+    }
+    if (input_done)
+      close_fd(c.in); // all of it: the program's EOF
+    for (int i = 0; i < 2; ++i) {
+      if (close_out[i]) {
+        close_fd(*outs[i]); // the program's next write to it fails
+        want[i] = 0;
+        end_output(i);
+      }
+      if (want[i] > 0 && !had_credit[i])
+        quiet_since[i] = steady::now();
+      had_credit[i] = want[i] > 0;
+    }
+    if (stop_now && !termed && !exited && !exited_unreaped(c.pid)) {
+      termed = true;
+      term_at = steady::now();
+      ::kill(-c.pid, SIGTERM);
+      ::kill(c.pid, SIGTERM);
+    }
+    if (termed && !killed && !exited && over(term_at, req.kill_grace)) {
+      killed = true;
+      ::kill(-c.pid, SIGKILL);
+      ::kill(c.pid, SIGKILL);
+    }
+    if (exited && c.out < 0 && c.err < 0)
+      break;
+
+    // Wait for the owner, the program's end, an output there is credit for (one without is left
+    // out, since its hangup would end every poll), room in its stdin, or the next deadline.
+    struct pollfd fds[5];
+    nfds_t n = 0;
+    int out_at[2] = {-1, -1}, in_at = -1, pid_at = -1, wait = -1;
+    const auto within = [&wait](int ms) { wait = wait < 0 ? ms : std::min(wait, ms); };
+    fds[n++] = {wake_pipe[0], POLLIN, 0};
+    if (!exited) {
+      if (pidfd >= 0) {
+        pid_at = static_cast<int>(n);
+        fds[n++] = {pidfd, POLLIN, 0};
+      } else {
+        within(20);
+      }
+      if (termed && !killed)
+        within(left(term_at, req.kill_grace));
+    }
+    for (int i = 0; i < 2; ++i)
+      if (want[i] > 0) {
+        out_at[i] = static_cast<int>(n);
+        fds[n++] = {*outs[i], POLLIN, 0};
+        if (exited)
+          within(left(quiet_since[i], kHeldPipeSeconds));
+      }
+    if (c.in >= 0) {
+      in_at = static_cast<int>(n);
+      // With nothing to write, only its reader's end is waited for (POLLERR, POLLHUP).
+      fds[n++] = {c.in, static_cast<short>(msg ? POLLOUT : 0), 0};
+    }
+    if (poll(fds, n, wait) < 0) {
+      if (errno != EINTR)
+        usleep(20000); // no memory for it: ask again, but not in a hot loop
+      for (nfds_t k = 0; k < n; ++k)
+        fds[k].revents = 0;
+    }
+
+    if (fds[0].revents) {
+      char drop[256];
+      while (::read(wake_pipe[0], drop, sizeof drop) > 0) {
+      }
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (out_at[i] < 0)
+        continue;
+      if (!fds[out_at[i]].revents) {
+        if (exited && over(quiet_since[i], kHeldPipeSeconds)) {
+          close_fd(*outs[i]); // something that left its group holds it
+          end_output(i);
+        }
+        continue;
+      }
+      buf.resize(want[i]);
+      const ssize_t got = ::read(*outs[i], buf.data(), want[i]);
+      if (got > 0) {
+        {
+          std::lock_guard<std::mutex> lock(m);
+          out[i].credit -= static_cast<std::size_t>(got);
+        }
+        quiet_since[i] = steady::now();
+        buf.resize(static_cast<std::size_t>(got));
+        if (on.output)
+          on.output(i + 1, std::move(buf));
+        buf = std::string();
+      } else if (got == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        close_fd(*outs[i]); // its end
+        end_output(i);
+      }
+    }
+    if (in_at >= 0 && fds[in_at].revents) {
+      bool failed = !msg; // its reader has gone
+      while (msg && written < msg->size()) {
+        const ssize_t put = ::write(c.in, msg->data() + written, msg->size() - written);
+        if (put > 0) {
+          written += static_cast<std::size_t>(put);
+          continue;
+        }
+        if (put < 0 && errno == EINTR)
+          continue;
+        failed = !(put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)); // EPIPE
+        break;
+      }
+      if (failed) {
+        close_fd(c.in);
+        end_input();
+      } else if (written == msg->size()) {
+        written = 0;
+        front_written();
+      }
+    }
+    if (!exited && (pid_at < 0 || fds[pid_at].revents) && exited_unreaped(c.pid)) {
+      exited = true;
+      e.ms = ms_since(c.started);
+      e.stopped = termed;
+      // What it started and left in its group ends with it (S14); that also closes their copies of
+      // its pipes, so the reads see the end. Before the reap: until then the pid is its own.
+      ::kill(-c.pid, SIGKILL);
+      reap(c.pid, e.code, e.signal, e.error);
+      close_fd(pidfd);
+      quiet_since[0] = quiet_since[1] = steady::now();
+      if (c.in >= 0) {
+        close_fd(c.in);
+        end_input();
+      }
+    }
+  }
+  if (on.exit)
+    on.exit(e);
+  ended = true;
+}
+
+void Stream::stop() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->m);
+    if (impl_->stopping)
+      return;
+    impl_->stopping = true;
+  }
+  impl_->wake();
+}
+
+#endif // POSIX
 #endif
 
 } // namespace process

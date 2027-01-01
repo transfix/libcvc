@@ -13,9 +13,12 @@
 // arguments say, in order, then exits 0:
 //
 //   echo            copy stdin to stdout until EOF
+//   lines           copy stdin to stdout a line at a time, each written as soon as it is read
 //   count           read stdin to EOF and print how many bytes came
 //   out N / err N   write N bytes ('x') to stdout / stderr
 //   print TEXT      write TEXT (UTF-8, on Windows too) and a newline to stdout
+//   trickle N MS    write the lines "1" to "N" to stdout, sleeping MS milliseconds after each
+//   utf8-split      write a euro sign to stdout in two writes, 200 ms apart, then a newline
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
 //   argv-narrow     as argv, but as a C main() gets them: on Windows in the ANSI code page, which
 //                   Windows makes from the command line by best-fit conversion
@@ -31,6 +34,9 @@
 //                   this one's stdout), write "sleeper PID" and a newline to stderr, and don't wait
 //                   for it
 //   close-stdin     close stdin
+//   close-stdout    close stdout
+//   write-until-fails  write to stdout until a write fails, then write "write failed" and a
+//                   newline to stderr (on POSIX, SIGPIPE is ignored first)
 //   crash           abort
 //   exit CODE       exit with CODE now
 
@@ -134,6 +140,16 @@ int main(int argc, char **argv) {
       std::size_t n;
       while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0)
         write_all(stdout, buf, n);
+    } else if (op == "lines") {
+      std::string line;
+      for (int c = std::fgetc(stdin); c != EOF; c = std::fgetc(stdin)) {
+        line.push_back(static_cast<char>(c));
+        if (c == '\n') {
+          write_all(stdout, line.data(), line.size());
+          line.clear();
+        }
+      }
+      write_all(stdout, line.data(), line.size());
     } else if (op == "count") {
       char buf[65536];
       long long total = 0;
@@ -150,6 +166,18 @@ int main(int argc, char **argv) {
       const char *t = arg();
       std::printf("%s\n", t);
       std::fflush(stdout);
+    } else if (op == "trickle") {
+      const long long n = number(arg());
+      const long long ms = number(arg());
+      for (long long k = 1; k <= n; ++k) {
+        std::printf("%lld\n", k);
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      }
+    } else if (op == "utf8-split") {
+      write_all(stdout, "\xe2\x82", 2);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      write_all(stdout, "\xac\n", 2);
     } else if (op == "argv") {
       for (int k = i + 1; k < argc; ++k)
         write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
@@ -280,6 +308,20 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
       ::close(0);
 #endif
+    } else if (op == "close-stdout") {
+      std::fclose(stdout);
+#if !defined(_WIN32)
+      ::close(1);
+#endif
+    } else if (op == "write-until-fails") {
+#if !defined(_WIN32)
+      std::signal(SIGPIPE, SIG_IGN);
+#endif
+      const std::string chunk(65536, 'x');
+      while (std::fwrite(chunk.data(), 1, chunk.size(), stdout) == chunk.size() &&
+             std::fflush(stdout) == 0) {
+      }
+      write_all(stderr, "write failed\n", 13);
     } else if (op == "crash") {
       std::abort();
     } else if (op == "exit") {
