@@ -3765,7 +3765,8 @@ struct Runtime::Impl {
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
   // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
-  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  // resolved for this frame: its colours read, its picture published. None: the text alone. For
+  // the main window's canvas (main_canvas_w_), which has no item, at the pointer (§8.4).
   void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
@@ -4532,7 +4533,9 @@ struct Runtime::Impl {
   // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
   // over last frame, for the main view's right-click menu.
   Widget main_canvas_w_;
-  const Widget *main_canvas_from_ = nullptr;
+  // The block's own it was made from, held: a closed application's widget, freed, could give a
+  // new one its address, and so its tooltip and handlers, were the key a bare pointer.
+  std::shared_ptr<const Widget> main_canvas_from_;
   MainWindow main_canvas_look_;
   CanvasEmitted main_canvas_got_;
   // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
@@ -7440,9 +7443,17 @@ void Runtime::Impl::emit_node(const Widget &w) {
 // tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
 // loaded, and when it failed, there is no picture.
 void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  // §8.4 the main window's canvas is drawn behind the windows, not as an item: its tooltip goes at
+  // the pointer, which emit_canvas gives one only while main_canvas_event says is over it and over
+  // no window (in the application's scope, for one in front).
+  const bool at_pointer = &w == &main_canvas_w_;
   const TooltipSpec &sp = w.tooltip_spec;
   if (!sp.any()) {
-    if (!text.empty())
+    if (text.empty())
+      return;
+    if (at_pointer)
+      backend->set_main_window_tooltip(text.c_str(), nullptr);
+    else
       backend->set_tooltip(text.c_str());
     return;
   }
@@ -7456,7 +7467,8 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   colour(sp.color_src, o.color);
   colour(sp.background_src, o.background);
   colour(sp.border_src, o.border);
-  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) &&
+      (at_pointer || backend->item_shows_tooltip())) {
     const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
     const std::string name =
         sp.image_bind.empty()
@@ -7485,7 +7497,10 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   }
   if (text.empty() && o.image.empty())
     return;
-  backend->set_tooltip_styled(text.c_str(), o);
+  if (at_pointer)
+    backend->set_main_window_tooltip(text.c_str(), &o);
+  else
+    backend->set_tooltip_styled(text.c_str(), o);
 }
 
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
@@ -14736,7 +14751,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
   const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
   const Widget *own = spec ? spec->canvas.get() : nullptr;
   const MainWindow &look = d.look;
-  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_.get() ||
       look.canvas_bind != main_canvas_look_.canvas_bind ||
       look.canvas_has_view != main_canvas_look_.canvas_has_view ||
       look.canvas_fit != main_canvas_look_.canvas_fit ||
@@ -14758,7 +14773,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     }
     o.fit = look.canvas_fit;
     o.y_up = look.canvas_y_up;
-    main_canvas_from_ = own;
+    main_canvas_from_ = spec ? spec->canvas : nullptr;
     main_canvas_look_ = look;
   }
   const std::array<float, 4> area = backend->main_window_area();
@@ -14793,9 +14808,16 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     e.warning = std::move(warning);
     return e;
   };
+  // §8.4 its on_hover_end:, as a widget's: kept while the pointer is over it, run once it is not.
+  const auto note_hover = [&] {
+    if (main_canvas_got_.over && !main_canvas_w_.on_hover_end.empty())
+      hovered_now[ctx.instance] =
+          HoverEnd{main_canvas_w_.on_hover_end, current_prefix(), current_functions()};
+  };
   if (plan) { // 5.2 its list, its handlers and its pick: are the application's
     const ScopedTo in(*this, plan->scope, plan->functions);
     main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    note_hover();
     // Its pictures' load state is its own: its main_window.status, not the document's (in the
     // shell's tree, so a sandboxed one's reaches its process as the shell's write).
     const auto mirror = [&](const char *leaf, const std::string &v) {
@@ -14808,6 +14830,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     return;
   }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  note_hover();
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
 

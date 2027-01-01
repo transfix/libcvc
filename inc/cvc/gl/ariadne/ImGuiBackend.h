@@ -93,6 +93,9 @@ public:
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
   // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
   void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, at the pointer: the canvas is on the background draw list,
+  // no item, so none has to be hovered.
+  void set_main_window_tooltip(const char *text, const cvc::ariadne::TooltipOptions *o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -434,6 +437,8 @@ protected:
   virtual unsigned int canvas_texture(const char *name, int &W, int &H);
 
 private:
+  // §10.2 a tooltip with its options, shown now (set_tooltip_styled once its item is hovered).
+  void show_styled_tooltip(const char *text, const cvc::ariadne::TooltipOptions &o);
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
   struct FileDialog;
   std::shared_ptr<FileDialog> m_fileDialog;
@@ -649,6 +654,11 @@ private:
   // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
   // its own file for exactly that style, or null where it has none (or no such family is loaded).
   ImFont *family_face(const std::string &family, unsigned style) const;
+  // ARIADNE_SPEC.md 10.2 the face and size `f` asks for inside the scope `s`, which takes its
+  // family and style: a widget's `font:` (begin_font) or a tooltip's (set_tooltip_styled). The
+  // face is null where the family has none (the current font stands), and `size` 0 where `f`
+  // keeps the current size; else px before the UI's scale, as ImGui::PushFont takes it.
+  ImFont *scope_face(const cvc::ariadne::WidgetFont &f, FontScope &s, float &size) const;
   // What a rich text's and a canvas's runs draw in, by text_style bits (bold 1, italic 2), null
   // where a style has no file of its own: `own` the current font and its family's other faces,
   // `mono` the monospace font's, for code.
