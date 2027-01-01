@@ -1585,9 +1585,9 @@ std::unique_ptr<Stream> Stream::start(const StreamRequest &req, StreamHandlers h
 }
 
 Stream::~Stream() {
+  stop(); // first: a program that ends because its outputs close was stopped
   close_output(1);
   close_output(2);
-  stop();
   impl_->join_threads();
 }
 
@@ -1960,6 +1960,13 @@ void Stream::Impl::run_main() {
         }
       }
     }
+    // Before its pipes close, which may end it: it was stopped then all the same.
+    if (stop_now && !termed && !exited && !exited_unreaped(c.pid)) {
+      termed = true;
+      term_at = steady::now();
+      ::kill(-c.pid, SIGTERM);
+      ::kill(c.pid, SIGTERM);
+    }
     if (input_done)
       close_fd(c.in); // all of it: the program's EOF
     for (int i = 0; i < 2; ++i) {
@@ -1971,12 +1978,6 @@ void Stream::Impl::run_main() {
       if (want[i] > 0 && !had_credit[i])
         quiet_since[i] = steady::now();
       had_credit[i] = want[i] > 0;
-    }
-    if (stop_now && !termed && !exited && !exited_unreaped(c.pid)) {
-      termed = true;
-      term_at = steady::now();
-      ::kill(-c.pid, SIGTERM);
-      ::kill(c.pid, SIGTERM);
     }
     if (termed && !killed && !exited && over(term_at, req.kill_grace)) {
       killed = true;
