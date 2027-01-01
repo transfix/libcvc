@@ -452,6 +452,120 @@ TEST(ProcSpawn, IsCheckedAgainstTheHostsLinesAsProcRunIs) {
             "a\n");
 }
 
+// ── a tee ─────────────────────────────────────────────────────────────────────────────────────
+
+// Each message goes to the first and to every copy. The copies are this program's: what something
+// else sends on the same channel is not copied.
+TEST(ProcSpawn, ATeeCopiesWhatTheProgramWrites) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"print\" \"one\") (dict \"stdio\" (dict "
+                  "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"a\") (dict \"to\" "
+                  "\"b\"))))))))"
+                  " (let ((own (read-all (get-attr p \"stdout\"))))"
+                  "  (str-concat own (get-attr (msg-recv \"a\") \"payload\")"
+                  "   (get-attr (msg-recv \"b\") \"payload\") (exit-of p)"
+                  "   (if (stat \"a\" \"closed\") \" closed\" \" open\"))))"),
+            "one\none\none\n0 - ended open");
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"lines\") (dict \"stdio\" (dict \"stdout\" "
+                  "(dict \"tee\" (list (dict \"to\" \"c\") (dict \"to\" \"d\"))))))))"
+                  " (msg-send \"c\" \"mine\")"
+                  " (msg-send (get-attr p \"stdin\") \"its\\n\")"
+                  " (str-concat (get-attr (msg-recv \"d\") \"payload\") (get-attr (msg-recv "
+                  "\"c\") \"payload\") \" \" (get-attr (msg-recv \"c\") \"payload\")))"),
+            "its\nmine its\n");
+  // With no first place but a copy.
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"print\" \"x\") (dict \"stdio\" (dict "
+                  "\"stdout\" (dict \"tee\" (list \"null\" (dict \"to\" \"e\"))))))))"
+                  " (str-concat (str (get-attr p \"stdout\")) (exit-of p) (get-attr (msg-recv "
+                  "\"e\") \"payload\")))"),
+            "nil0 - endedx\n");
+}
+
+// A copy into a `wait` channel paces the program, as the slowest reader paces Unix tee: nothing is
+// lost on any of them, and nothing grows.
+TEST(ProcSpawn, AWaitCopyPacesTheProgram) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  Doc d(c);
+  d.art->load(write_doc("tee.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                   "channels:\n"
+                                   "  - {channel: slow, capacity: 8KiB, full: wait}\n"
+                                   "root:\n  - text: tee\n")
+                  .string());
+  const std::string fast =
+      d.start("(let ((p (proc-spawn (echo) (list \"out\" \"300000\") (dict \"stdio\" (dict "
+              "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"slow\"))))))))"
+              " (str (length (read-all (get-attr p \"stdout\")))))");
+  ASSERT_EQ(d.wait_for("(str (stat \"slow\" \"senders\"))", "1"), "1");
+  EXPECT_LE(std::stoll(d.run("(str (stat \"slow\" \"bytes\"))")), 8192);
+  EXPECT_EQ(d.at(fast).value(), "") << "the program waits for the slow one";
+  EXPECT_EQ(d.run("(let ((n 0)) (while (< n 300000) (set n (+ n (length (get-attr (msg-recv "
+                  "\"slow\") \"payload\"))))) n)"),
+            "300000");
+  EXPECT_EQ(d.said(fast), "300000");
+}
+
+// One into any other channel never holds it up: what does not fit is dropped there, and counted.
+TEST(ProcSpawn, ADropCopyNeverStallsTheProgram) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 1024; // so a chunk is 1 KiB, and 2000 of them pass the log's 1024
+  Doc d(c);
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"out\" \"2048000\") (dict \"stdio\" (dict "
+                  "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"log\"))))))))"
+                  " (let ((n (length (read-all (get-attr p \"stdout\")))))"
+                  "  (str-concat (str n) \" \" (exit-of p) (if (<= (stat \"log\" \"queued\") 1024) "
+                  "\" bounded\" \" over\"))))"),
+            "2048000 0 - ended bounded");
+}
+
+// stderr's own channel drops past its capacity; a copy does not lose what it dropped.
+TEST(ProcSpawn, ACopyGetsWhatADropFirstPlaceDropped) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 4096;
+  Doc d(c);
+  EXPECT_EQ(
+      d.run("(let ((p (proc-spawn (echo) (list \"err\" \"40000\") (dict \"stdio\" (dict "
+            "\"stderr\" (dict \"tee\" (list \"own\" (dict \"to\" \"errors\"))))))))"
+            " (let ((x (exit-of p)) (n 0))"
+            "  (while (> (msg-pending \"errors\") 0) (set n (+ n (length (get-attr (msg-recv "
+            "\"errors\") \"payload\")))))"
+            "  (str-concat (str n) \" \" (if (> (stat (get-attr p \"stderr\") \"dropped\") 0) "
+            "\"dropped\" \"kept\"))))"),
+      "40000 dropped");
+}
+
+TEST(ProcSpawn, ACopysEndIsItsOwn) {
+  Doc d;
+  EXPECT_EQ(d.run("(let ((p (proc-spawn (echo) (list \"lines\") (dict \"stdio\" (dict \"stdout\" "
+                  "(dict \"tee\" (list \"own\" (dict \"to\" \"a\"))))))))"
+                  " (msg-close \"a\")"
+                  " (msg-send (get-attr p \"stdin\") \"x\\n\")"
+                  " (let ((got (get-attr (msg-recv (get-attr p \"stdout\")) \"payload\")))"
+                  "  (msg-close (get-attr p \"stdin\"))"
+                  "  (str-concat got (read-all (get-attr p \"stdout\")) (exit-of p))))"),
+            "x\n0 - ended");
+}
+
+TEST(ProcSpawn, ABadTeeIsRefused) {
+  Doc d;
+  const auto refused = [&](const std::string &tee) {
+    return d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"x\") (dict \"stdio\" "
+                 "(dict \"stdout\" (dict \"tee\" " +
+                 tee + "))))))");
+  };
+  std::string nine = "(list \"own\"";
+  for (int i = 0; i < 9; ++i)
+    nine += " (dict \"to\" \"c" + std::to_string(i) + "\")";
+  EXPECT_TRUE(has(refused(nine + ")"), "ValueError: proc-spawn: stdout's tee has 9 copies"));
+  EXPECT_TRUE(has(refused("(list \"own\")"), "ValueError: proc-spawn: stdout's tee needs"));
+  EXPECT_TRUE(has(refused("(list \"own\" \"own\")"), "ValueError: proc-spawn: stdout's tee can't"));
+  EXPECT_TRUE(has(refused("(list (dict \"to\" \"a\") (dict \"to\" \"/ui.s.channels.a\"))"),
+                  "ValueError: proc-spawn: stdout's tee names"));
+  EXPECT_EQ(ari::proc_host_status(d.app).starts, 0u);
+}
+
 // ── its text ──────────────────────────────────────────────────────────────────────────────────
 
 TEST(ProcSpawn, ACharacterIsNeverSplitAndBinaryIsBytes) {

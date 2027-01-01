@@ -1460,6 +1460,25 @@ TYPED_TEST(ChannelFlow, ACancelledHostSendIsForgottenAndTheNextGoesOn) {
 
 // A host's send on a key with no policy keeps today's cap and makes no state (R8); on a `drop` one
 // it is dropped and counted, on a `refuse` one refused and counted. None of them waits.
+// A host's tee makes its copies itself: each is one hop, whatever the channel it goes to copies.
+TYPED_TEST(ChannelFlow, AHostsCopyIsNotCopiedOn) {
+  HostEnd host;
+  channel_flow_policy p{1, false, channel_full::wait};
+  p.copies = {this->key("log")};
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), p));
+  EXPECT_EQ(this->sched.host_send_copy(this->key("p"), host_text("a"), host.sent("a")).what,
+            sent_kind::taken);
+  EXPECT_EQ(this->sched.pending_message_count(this->key("log")), 0u) << "one hop";
+  ASSERT_EQ(this->sched.host_send_copy(this->key("p"), host_text("b"), host.sent("b")).what,
+            sent_kind::parked);
+  EXPECT_TRUE(this->sched.pop_pending_message(this->key("p")).has_value());
+  EXPECT_EQ(host.told, std::vector<std::string>{"taken:b"}) << "it waited its turn, as a send does";
+  EXPECT_EQ(this->sched.pending_message_count(this->key("log")), 0u) << "nor when it is admitted";
+  EXPECT_TRUE(this->sched.pop_pending_message(this->key("p")).has_value());
+  EXPECT_EQ(this->sched.host_send(this->key("p"), host_text("c"), nullptr).what, sent_kind::taken);
+  EXPECT_EQ(this->sched.pending_message_count(this->key("log")), 1u) << "a plain send is copied";
+}
+
 TYPED_TEST(ChannelFlow, AHostSendKeepsTheOtherRules) {
   HostEnd host;
   for (int i = 0; i < 1030; ++i)

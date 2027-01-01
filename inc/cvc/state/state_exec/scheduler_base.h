@@ -517,6 +517,15 @@ public:
     (void)done;
     return {};
   }
+  /// The same for a copy a host's own tee makes (proc-spawn's `{tee: [...]}`): one hop, as
+  /// channel_flow_policy::copies are, so a channel that copies on does not copy this one. Of a key
+  /// homed in another group it is sent there, where its own rule holds, and is `taken` here.
+  virtual host_send_result host_send_copy(const std::string &key, value_t msg, host_sent_fn done) {
+    (void)key;
+    (void)msg;
+    (void)done;
+    return {};
+  }
   /// Forget a parked send: its message is dropped and its `done` is never told. False when it is
   /// over already.
   virtual bool cancel_host_send(const std::string &key, std::uint64_t ticket) {
