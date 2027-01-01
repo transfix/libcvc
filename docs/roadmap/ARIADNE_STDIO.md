@@ -1226,7 +1226,21 @@ a `room-call`'s arguments. So under arisrv:
 
 - **Threads, not the loop**, as at the edge (5.4).
   - Each program has a reader for stdout and stderr, a writer for stdin, and a waiter.
-  - In IO-9b they post to the scheduler through `post_message`. In IO-9a they fill the reply.
+  - In IO-9a they fill the reply.
+  - In IO-9b they belong to a `cvc::process::Stream` (`cvc/core/process.h`), which knows no
+    scheduler and no channel: it calls its owner's handlers, and the owner posts to its scheduler.
+    - **Every queue in it is bounded, both ways (S5).** An output is read only against credit its
+      owner grants, so with none the pipe fills and the program blocks in its write. Input is taken
+      one message of any size, and more behind it up to 64 KiB. `input_written` says when a message
+      has reached the program, so the owner takes the next one from a channel only then: a full
+      pipe leaves the channel full, and its sender parked.
+    - **The order of the end.** Every byte a program wrote is handed over, however slowly the owner
+      grants credit, before that descriptor's `output_end`; and both of those come before `exit`.
+    - **`stop()` never waits**, so a scope that ends stops all its programs at once. Only the
+      destructor waits.
+    - POSIX: one thread for each program, which polls its pipes and is also what forked it (Linux's
+      parent-death signal fires when that thread ends). Windows: a blocking thread for each pipe
+      that is open and one for the process, since an anonymous pipe has no overlapped I/O.
 - **A table per app, as for `ws:N`** (`net_intrinsics.cpp:1569-1900`).
   - Handles are `proc:N`, at most 8 live per document (IO-P6).
   - A handle belongs to the calling document's scope. When the scope ends (a quit, an unmount, a
@@ -1451,7 +1465,7 @@ None of it has run on a BSD or Haiku host (6.6).
 
 **SIGPIPE.**
 - The hosts set `SIG_IGN`. That is process-wide, and it holds everywhere.
-- `run()` and IO-9b's writer threads also block SIGPIPE in their own thread and take back any that arrives.
+- `run()` and each IO-9b `Stream`'s thread also block SIGPIPE in their own mask and take back any that arrives.
 - That works where a pipe write signals only the writing thread: Linux, FreeBSD, OpenBSD and Haiku.
 - NetBSD signals the whole process, so another thread that has SIGPIPE unblocked would die of it. There, what protects the host is `F_SETNOSIGPIPE` (or `pipe2`'s `O_NOSIGPIPE`) on every write end the host owns.
 - NetBSD only defines `F_SETNOSIGPIPE` under its default `_NETBSD_SOURCE`, which any `_POSIX_C_SOURCE` turns off. So no libcvc file defines `_POSIX_C_SOURCE`, and the NetBSD build fails outright if `F_SETNOSIGPIPE` is missing.
@@ -1759,6 +1773,12 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
   - It touches no channel code.
   - On 2026-12-19 no open PR edited `cvc/core/process.*`, `sandbox.cpp` or `grants.*`.
     `host_cli.*` is in #1939, and `sandbox_programs.cpp` (IO-9c's) is in #1959.
+- **IO-9b is being built** (Joe's go, 2026-12-31), in five PRs that stack in this order:
+  - the streaming child in `cvc/core/process` (`Stream`), which needs only master;
+  - a channel's host ends: a send that waits its turn and a receive, on both schedulers;
+  - host handles: `(ps)`'s `os` column and the refusals for a live program;
+  - `proc-spawn` and `proc-kill`;
+  - `{tee: [...]}` on a program's stdout and stderr.
 
 **Work in flight this must not collide with:**
 
