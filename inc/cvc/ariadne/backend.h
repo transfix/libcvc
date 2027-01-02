@@ -601,11 +601,11 @@ struct CanvasSpec {
   // the media cache's), "" while it loads or when it failed.
   std::unordered_map<std::string, std::string> pictures;
   bool has_background = false;
-  Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
+  Backdrop background; // spec §10.2's, behind the shapes (fills the box)
   // canvas_geometry_hash of the prims: it moves when, and only when, what they draw changed (a
   // shape that follows a link moves it only when its value did). Compare it, never order it.
   std::uint64_t revision = 0;
-  bool interactive = false;   // a handler, pick: or pointer: wants the pointer
+  bool interactive = false; // a handler, pick: or pointer: wants the pointer
   CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
   int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
   // What reading and building it cost (counts, not times; for a backend's or a test's counters):
