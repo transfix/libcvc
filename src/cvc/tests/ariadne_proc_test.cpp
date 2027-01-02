@@ -9,17 +9,25 @@
 */
 
 // OS programs run to completion (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the spawn helper
-// (cvc::process::run) and the host's lines (cvc::process::ProcPolicy). They run proc_echo, built
+// (cvc::process::run) and the host's lines (cvc::process::ProcPolicy), and programs with their
+// streams open (IO-9b, cvc::process::Stream). They run proc_echo, built
 // beside this test, instead of cat or sh, so they run the same on every platform.
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cvc/core/proc_policy.h>
 #include <cvc/core/process.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -35,11 +43,11 @@
 #include <shellapi.h>
 #include <winioctl.h>
 #else
-#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -47,6 +55,8 @@ namespace fs = std::filesystem;
 namespace pr = cvc::process;
 
 namespace {
+
+using namespace std::chrono_literals;
 
 fs::path proc_echo() {
 #if defined(_WIN32)
@@ -105,6 +115,34 @@ const std::vector<std::string> &tricky_args() {
 }
 
 std::string path_list(const fs::path &dir) { return pr::path_utf8(dir); }
+
+// Whether process `pid` ends within `limit`.
+bool ends_within(long long pid, std::chrono::milliseconds limit) {
+  const auto until = std::chrono::steady_clock::now() + limit;
+  for (;;) {
+    bool gone = false;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+    if (h)
+      CloseHandle(h);
+#else
+    gone = ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH;
+#if defined(__linux__)
+    if (!gone) { // killed but not yet reaped by whoever adopted it: a zombie has ended too
+      std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+      std::string line;
+      std::getline(stat, line);
+      const std::size_t paren = line.rfind(')');
+      gone = paren != std::string::npos && paren + 2 < line.size() && line[paren + 2] == 'Z';
+    }
+#endif
+#endif
+    if (gone || std::chrono::steady_clock::now() >= until)
+      return gone;
+    std::this_thread::sleep_for(20ms);
+  }
+}
 
 } // namespace
 
@@ -527,29 +565,8 @@ TEST(ProcRun, WhatItStartedEndsWithIt) {
   ASSERT_NE(at, std::string::npos) << r.err;
   const long sleeper = std::stol(r.err.substr(at + 8));
   ASSERT_GT(sleeper, 0);
-  bool gone = false;
   // Up to 10 s, still well short of its 20: it is killed at once, then reaped by its new parent.
-  for (int i = 0; i < 500 && !gone; ++i) {
-#if defined(_WIN32)
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper));
-    gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-    if (h)
-      CloseHandle(h);
-#else
-    gone = ::kill(static_cast<pid_t>(sleeper), 0) != 0 && errno == ESRCH;
-#if defined(__linux__)
-    if (!gone) { // killed but not yet reaped by whoever adopted it: a zombie has ended too
-      std::ifstream stat("/proc/" + std::to_string(sleeper) + "/stat");
-      std::string line;
-      std::getline(stat, line);
-      const std::size_t paren = line.rfind(')');
-      gone = paren != std::string::npos && paren + 2 < line.size() && line[paren + 2] == 'Z';
-    }
-#endif
-#endif
-    if (!gone)
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  const bool gone = ends_within(sleeper, 10s);
   EXPECT_TRUE(gone) << "the sleeper " << sleeper << " outlived the run";
 }
 
@@ -594,6 +611,877 @@ TEST(ProcRun, ABatchFileIsRefused) {
   fs::remove(bat);
 }
 #endif
+
+// ---- a program with its streams open -----------------------------------------------------------
+
+namespace {
+
+// What a Stream told its owner, in the order it came. `credit` is granted for each descriptor at
+// the start and again as output arrives, so 0 grants nothing until a test does.
+class Recorder {
+public:
+  explicit Recorder(std::size_t credit = 1u << 20) : credit_(credit) {}
+
+  // Start `req` and grant the first credit. The Stream is this one's, and ends with it.
+  bool start(const pr::StreamRequest &req) {
+    pr::StreamHandlers h;
+    h.output = [this](int fd, std::string bytes) {
+      {
+        std::lock_guard<std::mutex> lock(m_);
+        if (bytes.empty() || ended_[fd] || exits_ > 0)
+          broken_ += "output after its end; ";
+        largest_ = std::max(largest_, bytes.size());
+        got_[fd] += bytes;
+        order_ += fd == 1 ? 'o' : 'e';
+      }
+      cv_.notify_all();
+      if (in_output_)
+        in_output_();
+      if (credit_ > 0)
+        if (pr::Stream *s = stream())
+          s->grant(fd, bytes.size());
+    };
+    h.output_end = [this](int fd) {
+      std::lock_guard<std::mutex> lock(m_);
+      if (ended_[fd] || exits_ > 0)
+        broken_ += "a second end; ";
+      ended_[fd] = true;
+      order_ += fd == 1 ? 'O' : 'E';
+      cv_.notify_all();
+    };
+    h.input_written = [this](std::size_t n) {
+      std::lock_guard<std::mutex> lock(m_);
+      written_ += n;
+      ++writes_;
+      cv_.notify_all();
+    };
+    h.input_end = [this] {
+      std::lock_guard<std::mutex> lock(m_);
+      if (exits_ > 0)
+        broken_ += "input_end after exit; ";
+      ++input_ends_;
+      cv_.notify_all();
+    };
+    h.gone = [this] {
+      std::lock_guard<std::mutex> lock(m_);
+      if (exits_ > 0)
+        broken_ += "gone after exit; ";
+      ++gones_;
+      cv_.notify_all();
+    };
+    h.exit = [this](const pr::StreamExit &e) {
+      std::lock_guard<std::mutex> lock(m_);
+      if (gones_ != 1)
+        broken_ += "exit without one gone; ";
+      exit_ = e;
+      ++exits_;
+      order_ += 'X';
+      cv_.notify_all();
+    };
+    std::unique_ptr<pr::Stream> s = pr::Stream::start(req, std::move(h), error);
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      stream_ = std::move(s);
+    }
+    cv_.notify_all();
+    if (!stream_)
+      return false;
+    if (credit_ > 0) {
+      stream_->grant(1, credit_);
+      stream_->grant(2, credit_);
+    }
+    return true;
+  }
+
+  ~Recorder() { destroy(); }
+
+  // The Stream, for a handler that may run before start() has returned it; nullptr once destroy()
+  // has begun. One that a handler got before that is good until the handler returns: the Stream's
+  // destructor waits for it.
+  pr::Stream *stream() {
+    std::unique_lock<std::mutex> lock(m_);
+    cv_.wait(lock, [this] { return stream_ != nullptr || gone_; });
+    return stream_.get();
+  }
+
+  template <class P> bool wait(P p, std::chrono::milliseconds limit = 30s) {
+    std::unique_lock<std::mutex> lock(m_);
+    return cv_.wait_for(lock, limit, [&] { return p(*this); });
+  }
+  bool wait_exit() {
+    return wait([](const Recorder &r) { return r.exits_ > 0; });
+  }
+  bool wait_out(const std::string &text) {
+    return wait([&](const Recorder &r) { return r.got_[1].find(text) != std::string::npos; });
+  }
+
+  // Read under the lock.
+  template <class F> auto with(F f) {
+    std::lock_guard<std::mutex> lock(m_);
+    return f(*this);
+  }
+  std::string out() {
+    return with([](Recorder &r) { return r.got_[1]; });
+  }
+  std::string err() {
+    return with([](Recorder &r) { return r.got_[2]; });
+  }
+  std::string order() {
+    return with([](Recorder &r) { return r.order_; });
+  }
+  pr::StreamExit exit() {
+    return with([](Recorder &r) { return r.exit_; });
+  }
+  std::string broken() {
+    return with([](Recorder &r) { return r.broken_; });
+  }
+  // Not stream_.reset(): that empties stream_ and then destroys the Stream, which waits for a
+  // handler that would wait in stream() for ever.
+  void destroy() {
+    std::unique_ptr<pr::Stream> s;
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      s = std::move(stream_);
+      gone_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  std::function<void()> in_output_; // called in the output handler, before it grants more
+  std::string error;
+  std::string got_[3];
+  bool ended_[3] = {false, false, false};
+  std::string order_; // o, e: output; O, E: its end; X: the exit
+  std::string broken_;
+  std::size_t largest_ = 0, written_ = 0;
+  int writes_ = 0, input_ends_ = 0, gones_ = 0, exits_ = 0;
+  pr::StreamExit exit_;
+
+private:
+  std::size_t credit_;
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool gone_ = false; // destroy()
+  std::unique_ptr<pr::Stream> stream_;
+};
+
+pr::StreamRequest stream_request(std::vector<std::string> args) {
+  pr::StreamRequest r;
+  r.program = proc_echo();
+  r.args = std::move(args);
+  return r;
+}
+
+} // namespace
+
+TEST(ProcStream, OutputArrivesWhileItRuns) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"print", "one", "lines"}))) << r.error;
+  EXPECT_GT(r.stream()->pid(), 0);
+  ASSERT_TRUE(r.wait_out("one\n"));
+  EXPECT_EQ(r.with([](Recorder &x) { return x.exits_; }), 0); // it waits for its stdin
+  EXPECT_FALSE(r.stream()->ended());
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_EQ(r.exit().signal, "");
+  EXPECT_FALSE(r.exit().stopped);
+  EXPECT_EQ(r.out(), "one\n");
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, LinesRoundTripOneAtATime) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"lines"}))) << r.error;
+  std::string all;
+  for (int i = 0; i < 20; ++i) {
+    const std::string line = "line " + std::to_string(i) + "\n";
+    all += line;
+    ASSERT_EQ(r.stream()->write(line), pr::Stream::Write::taken);
+    ASSERT_TRUE(r.wait([&](const Recorder &x) { return x.got_[1] == all; })) << i;
+  }
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_EQ(r.with([](Recorder &x) { return x.writes_; }), 20);
+  EXPECT_EQ(r.with([](Recorder &x) { return x.input_ends_; }), 0); // close_input() ended it
+}
+
+TEST(ProcStream, EachOutputEndsAtItsOwnPipesEnd) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"print", "a", "close-stdout", "lines", "err", "3"})))
+      << r.error;
+  // stdout has ended; the program runs on, and its stderr is open.
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.ended_[1]; }));
+  EXPECT_FALSE(r.with([](Recorder &x) { return x.ended_[2]; }));
+  EXPECT_EQ(r.out(), "a\n");
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.err(), "xxx");
+  EXPECT_EQ(r.order(), "oOeEX");
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, ExitComesOnceAfterBothOutputsEnded) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"out", "300000", "err", "300000", "exit", "7"}))) << r.error;
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, 7);
+  EXPECT_GT(r.exit().ms, 0);
+  EXPECT_EQ(r.out().size(), 300000u);
+  EXPECT_EQ(r.err().size(), 300000u);
+  const std::string order = r.order();
+  EXPECT_EQ(order.back(), 'X');
+  EXPECT_LT(order.find('O'), order.size() - 1);
+  EXPECT_LT(order.find('E'), order.size() - 1);
+  EXPECT_LE(r.with([](Recorder &x) { return x.largest_; }), pr::kStreamChunk);
+  r.destroy();
+  EXPECT_EQ(r.exits_, 1);
+  EXPECT_EQ(r.broken_, "");
+}
+
+// Credit bounds what is read, so the program blocks in its own write (S5).
+TEST(ProcStream, WithoutCreditNothingIsReadAndTheProgramBlocks) {
+  Recorder r(0);
+  ASSERT_TRUE(r.start(stream_request({"out", "4194304", "print", "end"}))) << r.error;
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(r.out().size(), 0u);
+  r.stream()->grant(1, 100000);
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.got_[1].size() >= 100000; }));
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(r.out().size(), 100000u); // exactly what was granted
+  EXPECT_EQ(r.with([](Recorder &x) { return x.exits_; }), 0);
+  r.stream()->grant(1, 8u << 20);
+  r.stream()->grant(2, 1);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out().size(), 4194304u + 4u);
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_EQ(r.broken(), "");
+}
+
+// What it wrote before it ended is kept however late its reader is: the 2 s given to a pipe that
+// something else holds open must not count the time spent waiting for credit.
+TEST(ProcStream, ExitWhileUncreditedKeepsItsOutput) {
+  Recorder r(0);
+  const auto started = std::chrono::steady_clock::now();
+  ASSERT_TRUE(r.start(stream_request({"out", "30000", "err", "20000", "exit", "3"}))) << r.error;
+  // It ends with its output unread, however slowly this machine runs it. Then a hold of more than
+  // the 2 s after which a pipe that brings nothing is given up.
+  ASSERT_TRUE(ends_within(r.stream()->pid(), 60s));
+  EXPECT_FALSE(r.wait([](const Recorder &x) { return x.exits_ > 0 || !x.order_.empty(); }, 3500ms));
+  const double read_at =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  for (int i = 0; i < 6; ++i)
+    r.stream()->grant(1, 5000);
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.got_[1].size() >= 30000; }));
+  r.stream()->grant(1, 1); // its end is read with credit, as its bytes are
+  r.stream()->grant(2, 20001);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out().size(), 30000u);
+  EXPECT_EQ(r.err().size(), 20000u);
+  EXPECT_EQ(r.exit().code, 3);
+  EXPECT_LT(r.exit().ms, read_at - 2000); // its own time, not its reader's
+}
+
+// Nothing of a program runs once it is gone, however long its output is unread: what counts the
+// programs that run must not wait for a reader.
+TEST(ProcStream, ItIsGoneWhileItsOutputIsUnread) {
+  Recorder r(0);
+  ASSERT_TRUE(r.start(stream_request({"out", "20000"}))) << r.error;
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.gones_ > 0; }));
+  EXPECT_TRUE(ends_within(r.stream()->pid(), 0ms));
+  EXPECT_EQ(r.order(), ""); // neither its output nor its end
+  r.stream()->grant(1, 1u << 20);
+  r.stream()->grant(2, 1);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out().size(), 20000u);
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, InputIsWrittenInOrderAndItsCloseIsTheEnd) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"echo"}))) << r.error;
+  std::string all;
+  for (int i = 0; i < 200; ++i) {
+    std::string piece(static_cast<std::size_t>(1 + i * 37), static_cast<char>('a' + i % 26));
+    all += piece;
+    for (;;) {
+      const int before = r.with([](Recorder &x) { return x.writes_; });
+      const auto w = r.stream()->write(piece);
+      if (w == pr::Stream::Write::taken)
+        break;
+      ASSERT_EQ(w, pr::Stream::Write::full);
+      ASSERT_TRUE(r.wait([&](const Recorder &x) { return x.writes_ > before; }));
+    }
+  }
+  r.stream()->close_input();
+  EXPECT_EQ(r.stream()->write("late"), pr::Stream::Write::closed);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), all);
+  EXPECT_EQ(r.with([](Recorder &x) { return x.written_; }), all.size());
+}
+
+// A program that doesn't read leaves write() full, and what is held bounded: this is what lets an
+// owner leave a message on its channel until there is room (S5).
+TEST(ProcStream, AFullPipeRefusesMoreInputUntilSomeIsRead) {
+  Recorder r;
+  pr::StreamRequest req = stream_request({"print", "up", "sleep", "1500", "count"});
+  req.input_room = 10000;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  const std::string piece(8000, 'y');
+  std::size_t taken = 0;
+  // Until it stays full for a while: the pipe takes some (64 KiB or so) first.
+  for (;;) {
+    const int before = r.with([](Recorder &x) { return x.writes_; });
+    const auto w = r.stream()->write(piece);
+    if (w == pr::Stream::Write::taken) {
+      taken += piece.size();
+      ASSERT_LT(taken, 4u << 20) << "nothing bounds what it holds";
+      continue;
+    }
+    ASSERT_EQ(w, pr::Stream::Write::full);
+    if (!r.wait([&](const Recorder &x) { return x.writes_ > before; }, 300ms))
+      break;
+  }
+  const std::size_t written = r.with([](Recorder &x) { return x.written_; });
+  EXPECT_LE(taken - written, req.input_room + piece.size());
+  EXPECT_GT(taken, written); // the one being written is not reported yet
+  // It reads now: room comes back, and all of it arrives.
+  ASSERT_TRUE(r.wait([&](const Recorder &x) { return x.written_ == taken; }));
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), "up\n" + std::to_string(taken) + "\n");
+}
+
+TEST(ProcStream, OneMessageOfAnySizeIsTakenWhenNothingWaits) {
+  Recorder r;
+  pr::StreamRequest req = stream_request({"count"});
+  req.input_room = 10;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  EXPECT_EQ(r.stream()->write(std::string(3u << 20, 'y')), pr::Stream::Write::taken);
+  EXPECT_EQ(r.stream()->write("more, past the room"), pr::Stream::Write::full);
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.writes_ == 1; }));
+  EXPECT_EQ(r.stream()->write(""), pr::Stream::Write::taken);
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.writes_ == 2; }));
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), std::to_string(3u << 20) + "\n");
+}
+
+TEST(ProcStream, AWriteAfterItClosedItsStdinIsTheInputsEnd) {
+#if !defined(_WIN32)
+  struct sigaction dfl = {}, old = {};
+  dfl.sa_handler = SIG_DFL; // a host that does not ignore SIGPIPE lives on
+  sigaction(SIGPIPE, &dfl, &old);
+#endif
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"close-stdin", "print", "closed", "sleep", "30000"})))
+      << r.error;
+  ASSERT_TRUE(r.wait_out("closed\n"));
+  (void)r.stream()->write("nobody reads this");
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.input_ends_ > 0; }));
+  EXPECT_EQ(r.stream()->write("nor this"), pr::Stream::Write::closed);
+  r.stream()->stop();
+  ASSERT_TRUE(r.wait_exit());
+  r.destroy();
+  EXPECT_EQ(r.input_ends_, 1);
+  EXPECT_EQ(r.broken_, "");
+#if !defined(_WIN32)
+  sigaction(SIGPIPE, &old, nullptr);
+#endif
+}
+
+TEST(ProcStream, ItsExitEndsAnOpenInput) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"print", "bye"}))) << r.error;
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.with([](Recorder &x) { return x.input_ends_; }), 1);
+  EXPECT_EQ(r.stream()->write("late"), pr::Stream::Write::closed);
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, StopEndsIt) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"print", "up", "sleep", "30000"}))) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  r.stream()->stop();
+  r.stream()->stop(); // again: nothing
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_TRUE(r.exit().stopped);
+  EXPECT_EQ(r.exit().code, -1);
+#if defined(_WIN32)
+  EXPECT_EQ(r.exit().signal, "SIGKILL");
+#else
+  EXPECT_EQ(r.exit().signal, "SIGTERM");
+#endif
+  EXPECT_LT(r.exit().ms, 20000);
+}
+
+#if !defined(_WIN32)
+TEST(ProcStream, OneThatIgnoresSigtermGetsSigkillAfterTheGrace) {
+  Recorder r;
+  pr::StreamRequest req = stream_request({"ignore-term", "print", "up", "sleep", "30000"});
+  req.kill_grace = 0.3;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  r.stream()->stop();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().signal, "SIGKILL");
+  EXPECT_TRUE(r.exit().stopped);
+  EXPECT_LT(r.exit().ms, 20000);
+}
+
+// A stop's SIGTERM goes to its whole group. A shell ends of it at once, and what the shell runs is
+// still at its cleanup: that has the rest of the grace, and no more than it needs.
+TEST(ProcStream, WhatAStoppedProgramStartedHasTheGraceToo) {
+  Recorder r;
+  pr::StreamRequest req =
+      stream_request({"hand-over", "on-term", "500", "print", "up", "sleep", "60000"});
+  req.kill_grace = 20;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  const auto t0 = std::chrono::steady_clock::now();
+  r.stream()->stop();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s); // its cleanup's time, not the grace
+  EXPECT_EQ(r.out(), "up\nsaved\n");
+  EXPECT_EQ(r.exit().signal, "SIGTERM");
+  EXPECT_TRUE(r.exit().stopped);
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, WhatAStoppedProgramStartedIsKilledAfterTheGrace) {
+  Recorder r;
+  pr::StreamRequest req =
+      stream_request({"hand-over", "ignore-term", "print", "up", "sleep", "60000", "print", "no"});
+  req.kill_grace = 0.5;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  r.stream()->stop();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), "up\n");
+  EXPECT_TRUE(r.exit().stopped);
+}
+
+// Nobody reads what the group still writes once both outputs are closed, and nothing else shows
+// whether it runs: it ends with the program, so an owner that goes waits for no grace.
+TEST(ProcStream, ClosedOutputsEndTheGraceOfWhatItStarted) {
+  Recorder r;
+  pr::StreamRequest req =
+      stream_request({"hand-over", "ignore-term", "print", "up", "sleep", "60000"});
+  req.kill_grace = 20;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  const auto t0 = std::chrono::steady_clock::now();
+  r.destroy();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+  EXPECT_EQ(r.exits_, 1);
+}
+
+// Some programs take a second SIGTERM as an order to skip their cleanup.
+TEST(ProcStream, AStopSendsOneSigterm) {
+  for (int i = 0; i < 20; ++i) {
+    SCOPED_TRACE(i);
+    Recorder r;
+    pr::StreamRequest req = stream_request({"count-term", "30"});
+    req.kill_grace = 20;
+    ASSERT_TRUE(r.start(req)) << r.error;
+    ASSERT_TRUE(r.wait_out("counting\n"));
+    r.stream()->stop();
+    ASSERT_TRUE(r.wait_exit());
+    ASSERT_EQ(r.out(), "counting\n1\n");
+    EXPECT_EQ(r.exit().code, 0);
+    EXPECT_TRUE(r.exit().stopped);
+  }
+}
+
+// What left its group is not stopped with it, and may hold its stdout and write to it for ever.
+// A stop, which then comes after the program's own end, still ends the stream.
+TEST(ProcStream, AStopEndsWhatSomethingOutsideItsGroupHolds) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"leave", "trickle", "600", "100"}))) << r.error;
+  const long long pid = r.stream()->pid();
+  ASSERT_TRUE(r.wait_out("3\n"));
+  ASSERT_TRUE(ends_within(pid, 30s));
+  EXPECT_FALSE(r.wait([](const Recorder &x) { return x.exits_ > 0; }, 2500ms)); // it writes on
+  const auto t0 = std::chrono::steady_clock::now();
+  r.stream()->stop();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 20s); // it would write for 60 s
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_FALSE(r.exit().stopped); // it had ended by itself
+  EXPECT_EQ(r.broken(), "");
+}
+
+// ... and what the program itself wrote is still its reader's.
+TEST(ProcStream, AStopAfterItsEndKeepsWhatItWrote) {
+  Recorder r(0);
+  ASSERT_TRUE(r.start(stream_request({"out", "20000", "leave", "trickle", "600", "100"})))
+      << r.error;
+  ASSERT_TRUE(ends_within(r.stream()->pid(), 30s));
+  r.stream()->stop();
+  EXPECT_FALSE(r.wait([](const Recorder &x) { return x.exits_ > 0; }, 500ms));
+  r.stream()->grant(1, 1u << 20);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out().substr(0, 20000), std::string(20000, 'x'));
+  EXPECT_EQ(r.broken(), "");
+}
+
+// Where its exit status is lost (this process ignores SIGCHLD, or another thread reaps it), its
+// number, and so its group's, may soon be another program's: a stop then waits for no grace before
+// it ends the group, though something outside it still holds an output.
+TEST(ProcStream, AStopWithALostExitStatusWaitsForNoGrace) {
+  for (const bool ignored : {true, false}) {
+    SCOPED_TRACE(ignored);
+    struct Ignore {
+      struct sigaction old = {};
+      bool on;
+      explicit Ignore(bool on_) : on(on_) {
+        struct sigaction ign = {};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        if (on)
+          sigaction(SIGCHLD, &ign, &old);
+      }
+      ~Ignore() {
+        if (on)
+          sigaction(SIGCHLD, &old, nullptr);
+      }
+    } const ignore(ignored);
+    Recorder r;
+    pr::StreamRequest req = stream_request({"hand-over", "leave", "trickle", "400", "100"});
+    req.kill_grace = 30;
+    ASSERT_TRUE(r.start(req)) << r.error;
+    const pid_t pid = static_cast<pid_t>(r.stream()->pid());
+    ASSERT_TRUE(r.wait_out("3\n"));
+    const auto t0 = std::chrono::steady_clock::now();
+    r.stream()->stop();
+    if (!ignored)
+      (void)::waitpid(pid, nullptr, 0);
+    ASSERT_TRUE(r.wait_exit());
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+    EXPECT_NE(r.exit().error.find("exit status was lost"), std::string::npos) << r.exit().error;
+    EXPECT_TRUE(r.exit().stopped);
+    EXPECT_EQ(r.broken(), "");
+  }
+}
+
+TEST(ProcStream, ASignalThatEndsItIsNamed) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"crash"}))) << r.error;
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, -1);
+  EXPECT_EQ(r.exit().signal, "SIGABRT");
+  EXPECT_FALSE(r.exit().stopped);
+}
+
+TEST(ProcStream, ItInheritsNoDescriptorButItsThree) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"fds"}))) << r.error;
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), "0\n");
+}
+#endif
+
+#if defined(_WIN32)
+// A program started on another thread with every inheritable handle of this process (an encoder for
+// a recording) must not get our end of a Stream's stdin: the Stream's program would then wait for
+// an end that comes when the other one exits. So no such end is inheritable, even for a moment.
+TEST(ProcStream, OurEndOfItsStdinIsNeverInheritable) {
+  // The write end of a pipe CreatePipe made is its client end. Inheritable is asked again at the
+  // end: the handle may have closed meanwhile, and its value be another's.
+  const auto inheritable_write_end = [](HANDLE h) {
+    const auto inheritable = [h] {
+      DWORD flags = 0;
+      return GetHandleInformation(h, &flags) && (flags & HANDLE_FLAG_INHERIT);
+    };
+    DWORD pipe = 0;
+    return inheritable() && GetFileType(h) == FILE_TYPE_PIPE &&
+           GetNamedPipeInfo(h, &pipe, nullptr, nullptr, nullptr) && !(pipe & PIPE_SERVER_END) &&
+           inheritable();
+  };
+  const auto handle = [](std::uintptr_t v) { return reinterpret_cast<HANDLE>(v); };
+  DWORD count = 0;
+  ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &count));
+  const std::uintptr_t top = 4 * (static_cast<std::uintptr_t>(count) + 200);
+  std::vector<std::uintptr_t> watched; // not this test's own stdout, which may be such a pipe
+  for (std::uintptr_t v = 4; v < top; v += 4)
+    if (!inheritable_write_end(handle(v)))
+      watched.push_back(v);
+  std::atomic<bool> done{false};
+  std::atomic<int> seen{0};
+  std::vector<std::thread> watchers;
+  for (int i = 0; i < 3; ++i)
+    watchers.emplace_back([&] {
+      while (!done)
+        for (const std::uintptr_t v : watched)
+          if (inheritable_write_end(handle(v)))
+            ++seen;
+    });
+  // A program that is not there: its pipes are made first, and nothing has to run.
+  pr::StreamRequest req = stream_request({});
+  req.program = proc_echo().parent_path() / "no-such-program.exe";
+  req.out = req.err = pr::StdioMode::null; // so no write end is the program's
+  int started = 0;
+  for (int i = 0; i < 3000; ++i)
+    started += Recorder().start(req);
+  done = true;
+  for (std::thread &t : watchers)
+    t.join();
+  EXPECT_EQ(started, 0);
+  EXPECT_EQ(seen, 0);
+}
+#endif
+
+// stop() does not wait: an owner ends many at once and waits for all of them within one grace.
+TEST(ProcStream, StoppingManyDoesNotWaitForEach) {
+  std::vector<std::unique_ptr<Recorder>> all;
+  for (int i = 0; i < 6; ++i) {
+    all.push_back(std::make_unique<Recorder>());
+    pr::StreamRequest req = stream_request({"ignore-term", "print", "up", "sleep", "30000"});
+    req.kill_grace = 3;
+    ASSERT_TRUE(all.back()->start(req)) << all.back()->error;
+  }
+  for (auto &r : all)
+    ASSERT_TRUE(r->wait_out("up\n"));
+  const auto t0 = std::chrono::steady_clock::now();
+  for (auto &r : all) {
+    r->stream()->stop(); // first, as process.h has it
+    r->stream()->close_output(1);
+    r->stream()->close_output(2);
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s); // less than one grace
+  for (auto &r : all)
+    ASSERT_TRUE(r->wait_exit());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 12s); // less than six
+  for (auto &r : all)
+    EXPECT_TRUE(r->exit().stopped);
+}
+
+// What a stopped program had written is its reader's still; its owner may also give it up.
+TEST(ProcStream, AStoppedProgramsOutputIsReadOrGivenUp) {
+  for (const bool read : {true, false}) {
+    SCOPED_TRACE(read);
+    Recorder r(0);
+    ASSERT_TRUE(r.start(stream_request({"out", "20000", "err", "1", "sleep", "30000"}))) << r.error;
+    r.stream()->grant(2, 1);
+    ASSERT_TRUE(r.wait([](const Recorder &x) { return x.got_[2] == "x"; }));
+    r.stream()->stop();
+    EXPECT_FALSE(r.wait([](const Recorder &x) { return x.exits_ > 0; }, 500ms));
+    if (read) {
+      r.stream()->grant(1, 1u << 20);
+      r.stream()->grant(2, 1);
+    } else {
+      r.stream()->close_output(1);
+      r.stream()->close_output(2);
+    }
+    ASSERT_TRUE(r.wait_exit());
+    EXPECT_EQ(r.out().size(), read ? 20000u : 0u);
+    EXPECT_TRUE(r.exit().stopped);
+    EXPECT_EQ(r.broken(), "");
+  }
+}
+
+TEST(ProcStream, CloseOutputFailsItsNextWrite) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"write-until-fails"}))) << r.error;
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.got_[1].size() > 100000; }));
+  r.stream()->close_output(1);
+  ASSERT_TRUE(r.wait_exit()); // it wrote on for ever otherwise
+  EXPECT_EQ(r.err(), "write failed\n");
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_FALSE(r.exit().stopped);
+  EXPECT_EQ(r.broken(), "");
+}
+
+TEST(ProcStream, CloseOutputEndsAReadThatWaits) {
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"print", "up", "lines"}))) << r.error;
+  ASSERT_TRUE(r.wait_out("up\n"));
+  std::this_thread::sleep_for(100ms); // its reader waits in the read, with credit
+  r.stream()->close_output(1);
+  ASSERT_TRUE(r.wait([](const Recorder &x) { return x.ended_[1]; }));
+  EXPECT_EQ(r.with([](Recorder &x) { return x.exits_; }), 0); // it runs on
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, 0);
+}
+
+TEST(ProcStream, WhatItStartedDoesNotHoldItsEnd) {
+  // The sleeper keeps stdout and would sleep 20 s: the group's stop, or the job's, ends it.
+  Recorder r;
+  ASSERT_TRUE(r.start(stream_request({"spawn-sleeper", "20000", "print", "parent"}))) << r.error;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+  EXPECT_EQ(r.exit().code, 0);
+  EXPECT_EQ(r.out(), "parent\n");
+}
+
+TEST(ProcStream, NullStreamsAreAnEndAndADrop) {
+  Recorder r;
+  pr::StreamRequest req = stream_request({"count", "err", "2", "out", "5"});
+  req.in = pr::StdioMode::null;
+  ASSERT_TRUE(r.start(req)) << r.error;
+  EXPECT_EQ(r.stream()->write("x"), pr::Stream::Write::closed);
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.out(), "0\nxxxxx");
+  EXPECT_EQ(r.err(), "xx");
+  EXPECT_EQ(r.with([](Recorder &x) { return x.input_ends_; }), 0); // it never had one
+
+  Recorder one;
+  req = stream_request({"out", "300000", "err", "3"});
+  req.out = pr::StdioMode::null;
+  ASSERT_TRUE(one.start(req)) << one.error;
+  one.stream()->close_output(1); // nothing to close
+  ASSERT_TRUE(one.wait_exit());
+  EXPECT_EQ(one.order(), "eEX");
+  EXPECT_EQ(one.err(), "xxx");
+
+  Recorder all;
+  req = stream_request({"count", "out", "300000", "err", "300000", "exit", "4"});
+  req.in = req.out = req.err = pr::StdioMode::null;
+  ASSERT_TRUE(all.start(req)) << all.error;
+  ASSERT_TRUE(all.wait_exit());
+  EXPECT_EQ(all.order(), "X");
+  EXPECT_EQ(all.exit().code, 4);
+}
+
+TEST(ProcStream, DestroyedWhileItRunsItIsStoppedAndNoHandlerRunsAfter) {
+  for (const std::size_t credit : {std::size_t{0}, std::size_t{1} << 20}) {
+    SCOPED_TRACE(credit);
+    Recorder r(credit);
+    ASSERT_TRUE(r.start(stream_request({"out", "4000000", "sleep", "30000"}))) << r.error;
+    (void)r.stream()->write(std::string(1u << 20, 'y')); // it never reads: the writer is blocked
+    const auto t0 = std::chrono::steady_clock::now();
+    r.destroy();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+    const std::string order = r.order();
+    EXPECT_EQ(r.exits_, 1);
+    EXPECT_TRUE(r.exit_.stopped);
+    EXPECT_EQ(order.back(), 'X');
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(r.order(), order);
+    EXPECT_EQ(r.broken(), "");
+  }
+}
+
+// ... and in the middle of a handler, which may still call it: the destructor waits for that one.
+TEST(ProcStream, DestroyedWhileAHandlerRunsItWaitsForIt) {
+  Recorder r;
+  std::atomic<bool> inside{false}, left{false};
+  r.in_output_ = [&] {
+    inside = true;
+    std::this_thread::sleep_for(300ms);
+    left = true;
+  };
+  ASSERT_TRUE(r.start(stream_request({"print", "one", "sleep", "30000"}))) << r.error;
+  while (!inside)
+    std::this_thread::sleep_for(1ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  r.destroy();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+  EXPECT_TRUE(left);
+  EXPECT_EQ(r.exits_, 1);
+  EXPECT_TRUE(r.exit_.stopped);
+  EXPECT_EQ(r.broken(), "");
+}
+
+// Its outputs close as it is destroyed. A program that ends of that was stopped all the same.
+TEST(ProcStream, DestroyedWhileItWritesItWasStopped) {
+  for (int i = 0; i < 40; ++i) {
+    SCOPED_TRACE(i);
+    Recorder r(0);
+    ASSERT_TRUE(r.start(stream_request({"out", "4000000"}))) << r.error;
+    std::this_thread::sleep_for(10ms); // it fills its pipe, and waits
+    r.destroy();
+    ASSERT_EQ(r.exits_, 1);
+    ASSERT_TRUE(r.exit_.stopped) << r.exit_.code << " " << r.exit_.signal;
+  }
+}
+
+// On Linux a program ends with the thread that forked it (PR_SET_PDEATHSIG), so that thread must
+// be the Stream's own.
+TEST(ProcStream, ItOutlivesTheThreadThatStartedIt) {
+  Recorder r;
+  bool started = false;
+  std::thread([&] { started = r.start(stream_request({"lines"})); }).join();
+  ASSERT_TRUE(started) << r.error;
+  std::this_thread::sleep_for(200ms);
+  ASSERT_EQ(r.stream()->write("still here\n"), pr::Stream::Write::taken);
+  ASSERT_TRUE(r.wait_out("still here\n"));
+  r.stream()->close_input();
+  ASSERT_TRUE(r.wait_exit());
+  EXPECT_EQ(r.exit().code, 0);
+}
+
+TEST(ProcStream, WhatCannotStartSaysWhy) {
+  const auto refused = [](pr::StreamRequest req) {
+    Recorder r;
+    EXPECT_FALSE(r.start(req));
+    EXPECT_FALSE(r.error.empty());
+    EXPECT_EQ(r.order(), ""); // no handler ran
+    return r.error;
+  };
+  pr::StreamRequest req = stream_request({});
+  req.program = proc_echo().parent_path() / "no-such-program";
+  refused(req);
+  req.program = "proc_echo"; // never looked up
+  refused(req);
+  req = stream_request({"print", "x"});
+  req.cwd = proc_echo().parent_path() / "no-such-folder";
+  refused(req);
+  req = stream_request({std::string("a\0b", 3)});
+  refused(req);
+#if defined(_WIN32)
+  req.program = proc_echo().parent_path() / "tool.BAT";
+  EXPECT_NE(refused(req).find("batch file"), std::string::npos);
+#endif
+}
+
+TEST(ProcStream, ItGetsItsFolderItsEnvironmentAndItsArguments) {
+  const fs::path dir = fs::canonical(fs::temp_directory_path());
+  Recorder r;
+  std::vector<std::string> args = {"cwd", "env", "PROC_TEST_VAR", "argv"};
+  args.insert(args.end(), tricky_args().begin(), tricky_args().end());
+  pr::StreamRequest req = stream_request(args);
+  req.cwd = dir;
+  req.env = {{"PROC_TEST_VAR", "seen"}};
+  ASSERT_TRUE(r.start(req)) << r.error;
+  ASSERT_TRUE(r.wait_exit());
+  const std::string out = r.out();
+  const std::size_t folder = out.find('\n');
+  ASSERT_NE(folder, std::string::npos);
+  std::error_code ec;
+  EXPECT_TRUE(fs::equivalent(pr::utf8_path(out.substr(0, folder)), dir, ec));
+  ASSERT_EQ(out.compare(folder + 1, 5, "seen\n"), 0) << out;
+  EXPECT_EQ(split_nul(out.substr(folder + 6)), tricky_args());
+}
+
+// Many at once, each fed and read by its own threads (what the sanitizers are for).
+TEST(ProcStream, ManyRunAtOnce) {
+  std::vector<std::unique_ptr<Recorder>> all;
+  for (int i = 0; i < 8; ++i) {
+    all.push_back(std::make_unique<Recorder>(std::size_t{1000} + static_cast<std::size_t>(i)));
+    ASSERT_TRUE(all.back()->start(stream_request({"echo"}))) << all.back()->error;
+  }
+  const std::string piece(50000, 'z');
+  for (int k = 0; k < 10; ++k)
+    for (auto &r : all) {
+      const int before = r->with([](Recorder &x) { return x.writes_; });
+      while (r->stream()->write(piece) == pr::Stream::Write::full)
+        ASSERT_TRUE(r->wait([&](const Recorder &x) { return x.writes_ > before; }));
+    }
+  for (auto &r : all)
+    r->stream()->close_input();
+  for (auto &r : all) {
+    ASSERT_TRUE(r->wait_exit());
+    EXPECT_EQ(r->out().size(), piece.size() * 10);
+    EXPECT_EQ(r->exit().code, 0);
+    EXPECT_EQ(r->broken(), "");
+  }
+}
 
 // ---- finding a program ------------------------------------------------------------------------
 

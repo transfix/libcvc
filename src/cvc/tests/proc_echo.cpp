@@ -13,9 +13,12 @@
 // arguments say, in order, then exits 0:
 //
 //   echo            copy stdin to stdout until EOF
+//   lines           copy stdin to stdout a line at a time, each written as soon as it is read
 //   count           read stdin to EOF and print how many bytes came
 //   out N / err N   write N bytes ('x') to stdout / stderr
 //   print TEXT      write TEXT (UTF-8, on Windows too) and a newline to stdout
+//   trickle N MS    write the lines "1" to "N" to stdout, sleeping MS milliseconds after each
+//   utf8-split      write a euro sign to stdout in two writes, 200 ms apart, then a newline
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
 //   argv-narrow     as argv, but as a C main() gets them: on Windows in the ANSI code page, which
 //                   Windows makes from the command line by best-fit conversion
@@ -27,10 +30,23 @@
 //                   limit), and a newline
 //   sleep MS        sleep MS milliseconds
 //   ignore-term     POSIX: ignore SIGTERM from here on
+//   on-term MS      POSIX: from here on SIGTERM makes it clean up: MS ms later it writes "saved"
+//                   and a newline to stdout, and exits 0
+//   count-term MS   POSIX: wait for a SIGTERM, without sleeping, then MS ms more, and write how
+//                   many came and a newline to stdout. It asks for the time all the while: under
+//                   ThreadSanitizer a handler runs at the program's next call, never in a loop
+//                   without one
+//   hand-over       POSIX: start a copy of itself that does the arguments after this one; this one
+//                   only waits, and SIGTERM ends it at once, as a shell that runs a program
+//   leave           POSIX: start a copy of itself that leaves the group (setsid) and does the
+//                   arguments after this one; once it has left, this one exits 0
 //   spawn-sleeper MS  start a copy of itself that sleeps MS ms and then writes "late" (it keeps
 //                   this one's stdout), write "sleeper PID" and a newline to stderr, and don't wait
 //                   for it
 //   close-stdin     close stdin
+//   close-stdout    close stdout
+//   write-until-fails  write to stdout until a write fails, then write "write failed" and a
+//                   newline to stderr (on POSIX, SIGPIPE is ignored first)
 //   crash           abort
 //   exit CODE       exit with CODE now
 
@@ -77,6 +93,16 @@ void write_n(std::FILE *f, long long n) {
 }
 
 long long number(const char *s) { return std::strtoll(s, nullptr, 10); }
+
+#if !defined(_WIN32)
+volatile std::sig_atomic_t terms = 0, cleanup_ms = 0;
+extern "C" void count_term(int) { terms = terms + 1; }
+extern "C" void clean_up(int) { // only what a signal handler may call
+  usleep(static_cast<useconds_t>(cleanup_ms) * 1000);
+  (void)!::write(1, "saved\n", 6);
+  _exit(0);
+}
+#endif
 
 #if defined(_WIN32)
 // UTF-16 text as UTF-8.
@@ -134,6 +160,16 @@ int main(int argc, char **argv) {
       std::size_t n;
       while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0)
         write_all(stdout, buf, n);
+    } else if (op == "lines") {
+      std::string line;
+      for (int c = std::fgetc(stdin); c != EOF; c = std::fgetc(stdin)) {
+        line.push_back(static_cast<char>(c));
+        if (c == '\n') {
+          write_all(stdout, line.data(), line.size());
+          line.clear();
+        }
+      }
+      write_all(stdout, line.data(), line.size());
     } else if (op == "count") {
       char buf[65536];
       long long total = 0;
@@ -150,6 +186,18 @@ int main(int argc, char **argv) {
       const char *t = arg();
       std::printf("%s\n", t);
       std::fflush(stdout);
+    } else if (op == "trickle") {
+      const long long n = number(arg());
+      const long long ms = number(arg());
+      for (long long k = 1; k <= n; ++k) {
+        std::printf("%lld\n", k);
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      }
+    } else if (op == "utf8-split") {
+      write_all(stdout, "\xe2\x82", 2);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      write_all(stdout, "\xac\n", 2);
     } else if (op == "argv") {
       for (int k = i + 1; k < argc; ++k)
         write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
@@ -240,6 +288,51 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
       std::signal(SIGTERM, SIG_IGN);
 #endif
+    } else if (op == "on-term") {
+      const long long ms = number(arg());
+#if defined(_WIN32)
+      (void)ms;
+#else
+      cleanup_ms = static_cast<std::sig_atomic_t>(ms);
+      std::signal(SIGTERM, clean_up);
+#endif
+    } else if (op == "count-term") {
+      const long long ms = number(arg());
+#if defined(_WIN32)
+      (void)ms;
+#else
+      std::signal(SIGTERM, count_term);
+      std::printf("counting\n");
+      std::fflush(stdout);
+      while (terms == 0)
+        (void)std::chrono::steady_clock::now();
+      const auto first = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - first < std::chrono::milliseconds(ms)) {
+      }
+      std::printf("%d\n", static_cast<int>(terms));
+      std::fflush(stdout);
+#endif
+    } else if (op == "hand-over") {
+#if !defined(_WIN32)
+      if (fork() != 0)
+        for (;;)
+          pause();
+#endif
+    } else if (op == "leave") {
+#if !defined(_WIN32)
+      int left[2];
+      if (pipe(left) != 0)
+        return 3;
+      if (fork() != 0) {
+        char c;
+        ::close(left[1]);
+        (void)!::read(left[0], &c, 1); // its end: the copy has closed it
+        _exit(0);
+      }
+      setsid();
+      ::close(left[0]);
+      ::close(left[1]);
+#endif
     } else if (op == "spawn-sleeper") {
       const std::string ms = arg();
 #if defined(_WIN32)
@@ -280,6 +373,20 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
       ::close(0);
 #endif
+    } else if (op == "close-stdout") {
+      std::fclose(stdout);
+#if !defined(_WIN32)
+      ::close(1);
+#endif
+    } else if (op == "write-until-fails") {
+#if !defined(_WIN32)
+      std::signal(SIGPIPE, SIG_IGN);
+#endif
+      const std::string chunk(65536, 'x');
+      while (std::fwrite(chunk.data(), 1, chunk.size(), stdout) == chunk.size() &&
+             std::fflush(stdout) == 0) {
+      }
+      write_all(stderr, "write failed\n", 13);
     } else if (op == "crash") {
       std::abort();
     } else if (op == "exit") {
