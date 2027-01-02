@@ -1182,7 +1182,10 @@ set_tests_properties(cvcgl_ariadne_realize PROPERTIES TIMEOUT 1200)
 
 # The water and the cloud_sky in a frame and units not theirs (ariadne/node_frame.h): a node's
 # transform, metres_per_unit and anchor (camera, tangent), checked by the numbers and by pictures
-# that must match their untransformed twins, under both poly-data mappers.
+# that must match their untransformed twins, under both poly-data mappers. 95 s in a Linux Release
+# job and 225 s in a Windows one (2026-12-30); on macOS CI, whose renderer is Apple's software one,
+# the whole set timed out at 900 s on every attempt and the clouds do not draw the same twice, so
+# there the test draws a short set and compares the sea alone.
 add_executable(cvcgl_ariadne_node_frame test/cvcgl_ariadne_node_frame.cpp)
 target_link_libraries(cvcgl_ariadne_node_frame PRIVATE cvcGL)
 add_test(NAME cvcgl_ariadne_node_frame COMMAND cvcgl_ariadne_node_frame)
