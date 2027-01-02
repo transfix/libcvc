@@ -730,7 +730,8 @@ public:
 %rename(legged_plant) cvc::physics::legged_plant;
 %feature("kwargs") cvc::physics::legged_plant::legged_plant;
 %pythonappend cvc::physics::legged_plant::legged_plant %{
-  self._world = world
+  # The merged __init__ takes *args, **kwargs: world is the tenth argument.
+  self._world = args[9] if len(args) > 9 else kwargs.get("world")
 %}
 
 namespace cvc {
