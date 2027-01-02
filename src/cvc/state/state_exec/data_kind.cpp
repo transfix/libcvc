@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <cvc/geometry/geometry.h>
 #include <cvc/state/state_exec/data_kind.h>
+#include <cvc/state/state_exec/mesh_value.h> // an array's name and length
 #include <cvc/volume/volume.h>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace cvc::state_exec {
 
@@ -47,7 +49,21 @@ data_kind kind_of(const data_object &obj) {
     return data_kind::volume;
   if (held<cvc::geometry>(obj.payload))
     return data_kind::mesh;
+  if (view_of(obj))
+    return data_kind::mesh_view;
   return data_kind::other;
+}
+
+const mesh_view *view_of(const data_object &obj) {
+  const auto *view = boost::any_cast<mesh_view>(&obj.payload);
+  return view && view->mesh && held<cvc::geometry>(view->mesh->payload) ? view : nullptr;
+}
+
+data_object_ptr make_view(data_object_ptr mesh, std::uint8_t array) {
+  auto obj = std::make_shared<data_object>();
+  obj->payload = mesh_view{std::move(mesh), array};
+  obj->type_name = "mesh-view";
+  return obj;
 }
 
 const char *kind_name(data_kind kind) {
@@ -56,6 +72,8 @@ const char *kind_name(data_kind kind) {
     return "volume";
   case data_kind::mesh:
     return "mesh";
+  case data_kind::mesh_view:
+    return "mesh-view";
   case data_kind::other:
     break;
   }
@@ -76,10 +94,15 @@ std::string data_object_text(const data_object &obj) {
     count_of(out, m->num_hexs(), "hex", "hexes");
     return out + '>';
   }
+  if (const mesh_view *view = view_of(obj))
+    return std::string("#<mesh-view ") + mesh_array_name(view->array) + ' ' +
+           std::to_string(mesh_view_length(*view)) + '>';
   return "<data_object:" + obj.type_name + ">";
 }
 
 data_object_ptr own_object(const data_object_ptr &obj) {
+  if (const mesh_view *view = obj ? view_of(*obj) : nullptr)
+    return make_view(own_object(view->mesh), view->array);
   return obj && kind_of(*obj) != data_kind::other ? std::make_shared<data_object>(*obj) : obj;
 }
 

@@ -169,6 +169,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/data_job.h
   ../../inc/cvc/state/state_exec/data_kind.h
   ../../inc/cvc/state/state_exec/volume_value.h
+  ../../inc/cvc/state/state_exec/mesh_value.h
   ../../inc/cvc/state/state_exec/heap.h
   ../../inc/cvc/state/state_exec/process.h
   ../../inc/cvc/state/state_exec/process_snapshot.h
@@ -510,6 +511,7 @@ set(SOURCE_FILES
   state/state_exec/data_job.cpp
   state/state_exec/data_kind.cpp
   state/state_exec/volume_value.cpp
+  state/state_exec/mesh_value.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
   state/state_exec/printer.cpp

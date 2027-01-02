@@ -476,6 +476,13 @@ const std::vector<classify_case> &classify_cases() {
       {"(<- (get-attr (d) (k)) (v))",
        {"(<- (get-attr (d) (k)) (v)) => code", "(get-attr (d) (k)) => syntax", "(d) => code",
         "(k) => code", "(v) => code"}},
+      // x[i][j] is the one place x[i, j]: its x[i] isn't called either.
+      {"(<- (at (at (x) (i)) (j)) (v))",
+       {"(<- (at (at (x) (i)) (j)) (v)) => code", "(at (at (x) (i)) (j)) => syntax",
+        "(at (x) (i)) => syntax", "(x) => code", "(i) => code", "(j) => code", "(v) => code"}},
+      {"(++ (at (nth (x) (i)) (j)))",
+       {"(++ (at (nth (x) (i)) (j))) => code", "(at (nth (x) (i)) (j)) => syntax",
+        "(nth (x) (i)) => code", "(x) => code", "(i) => code", "(j) => code"}},
       // Any other list is refused before anything is evaluated.
       {"(<- (f (a)) (v))",
        {"(<- (f (a)) (v)) => code", "(f (a)) => syntax", "(a) => syntax", "(v) => code"}},

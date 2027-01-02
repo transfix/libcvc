@@ -13,11 +13,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/state/state.h>
-#include <cvc/state/state_exec/data_kind.h> // a volume or a mesh held twice
+#include <cvc/state/state_exec/data_kind.h> // a volume or a mesh held twice, and a view
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h> // detail::range_step (MC.5)
 #include <cvc/state/state_exec/heap.h>      // track_captured_env
+#include <cvc/state/state_exec/mesh_value.h>
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/process_table.h> // detail::time_after
@@ -311,6 +312,13 @@ private:
         return;
       }
       written_.emplace(obj->get(), written{&node, v, std::nullopt});
+      if (const mesh_view *view = view_of(**obj)) {
+        // With its mesh, or a shared_ref to it. One level: a view is of a mesh, never of a view.
+        set_type(node, "mesh_view");
+        node("__array__").value(std::string(mesh_array_name(view->array)));
+        begin(node("__mesh__"), value_t(view->mesh), nest);
+        return;
+      }
       encode_leaf(node, v);
       return;
     }
@@ -641,6 +649,25 @@ private:
     return it->second;
   }
 
+  // The view of a mesh's array written at `node`, its mesh read or already read.
+  value_t mesh_view_at(cvc::state &node, cvc::state *root) {
+    const auto array =
+        has_child(node, "__array__") ? mesh_array_named(node("__array__").value()) : std::nullopt;
+    value_t mesh;
+    if (array && has_child(node, "__mesh__")) {
+      cvc::state &at = node("__mesh__");
+      if (const std::string type = get_type(at); type == "data_object" || type == "shared_ref")
+        begin(at, mesh, root);
+    }
+    const auto *obj = std::get_if<data_object_ptr>(&mesh.v);
+    if (!obj || !*obj)
+      throw std::runtime_error("decode_value: bad mesh_view");
+    data_object_ptr view = make_view(*obj, *array);
+    if (!view_of(*view))
+      view->payload = boost::any(); // the mesh came back without its payload, and so this
+    return value_t(std::move(view));
+  }
+
   // Read the value at `node` into `out`: a leaf now, anything with elements as an empty value
   // that a frame fills.
   void begin(cvc::state &node, value_t &out, cvc::state *root) {
@@ -688,6 +715,10 @@ private:
       begin_closure(*src, out, root);
     } else if (type == "class_ctor" || type == "class_inherited") {
       begin_class_native(*src, out, root, type == "class_ctor");
+    } else if (type == "mesh_view") {
+      out = mesh_view_at(*src, root);
+      if (const std::optional<std::size_t> id = shared_id(*src, root))
+        shared_[root][*id] = out;
     } else if (type == "range" || type == "data_object") {
       out = decode_leaf(*src, type);
       if (const std::optional<std::size_t> id = shared_id(*src, root))

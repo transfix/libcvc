@@ -29,6 +29,7 @@
 #include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
+#include <cvc/state/state_exec/mesh_value.h>
 #include <cvc/state/state_exec/parser.h> // detail::read_number_text, for state-incr
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -558,6 +559,8 @@ value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   auto obj = std::make_shared<data_object>();
   obj->payload = d;
   obj->type_name = payload_type_name(d);
+  if (view_of(*obj)) // parked as it was: its mesh is the tree's
+    obj = own_object(obj);
   return value_t(std::move(obj));
 }
 
@@ -3017,6 +3020,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
 
   // Volumes a program makes: volume.new, volume.from-list (volume_value.h)
   register_volume_makers(env, ctx);
+
+  // A mesh a program makes: mesh.new (mesh_value.h)
+  register_mesh_makers(env, ctx);
 
   // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
   detail::register_snapshot_intrinsics(env, ctx);

@@ -3730,6 +3730,16 @@ TEST_P(AssignFormsTest, AnIndexIsAPlace) {
   EXPECT_EQ(text_of("(begin (<- m (list (list 1 2) (list 3 4))) (<- m[1, 0] 0xFF) m)"),
             "((1 2) (255 4))");
   EXPECT_EQ(text_of("(begin (<- m (list (dict))) (<- m[0][\"w\"] 640) m[0, \"w\"])"), "640");
+  // x[i][j] is the place x[i, j]: one set-at, however deep, its parts evaluated left to right.
+  EXPECT_EQ(text_of("(begin (<- m (list (list 1 (list 2 3)) (dict))) (<- m[0][1][0] 9) "
+                    "(<- m[1][\"k\"] (list 5)) m[1][\"k\"][0]++ (list m[0] m[1, \"k\"]))"),
+            "((1 (9 3)) (6))");
+  EXPECT_EQ(text_of("(begin (<- seen (list)) (defun at-i (i) (append seen i) i) "
+                    "(<- m (list (list 0 0) (list 0 0))) (<- m[at-i 1][at-i 0] (at-i 7)) "
+                    "(list m seen))"),
+            "(((0 0) (7 0)) (1 0 7))");
+  EXPECT_ERROR("(begin (<- m (list (list 1))) (<- m[0][3] 1))", "IndexError", "index out of range");
+  EXPECT_ERROR("(<- @t.l[0][1] 1)", "TypeError", "would change a copy");
   EXPECT_EQ(text_of("(begin (<- l (list 0)) (<- l[0] 8))"), "8") << "<- returns the value";
   EXPECT_EQ(text_of("(begin (<- l (list 5 6)) (<- i 0) l[+ i 1])"), "6");
   EXPECT_EQ(text_of("(begin (<- l (list 1 2)) (<- (at l 0) 7) (at l 0))"), "7");

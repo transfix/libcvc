@@ -17,6 +17,7 @@
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/heap.h>
+#include <cvc/state/state_exec/mesh_value.h> // mesh_counted_bytes
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/volume_value.h> // counted_bytes
@@ -154,6 +155,8 @@ template <class F> void node_edges(node_kind k, const void *p, F &f) {
     break;
   }
   case node_kind::data:
+    if (const mesh_view *view = view_of(*static_cast<const data_object *>(p)))
+      f(node_kind::data, view->mesh);
     break;
   }
 }
@@ -281,10 +284,12 @@ std::size_t node_bytes(node_kind k, const void *p) {
     return sizeof(generator) + kControlBlock +
            state_bytes(static_cast<const generator *>(p)->state);
   case node_kind::data:
-    // A volume made for the program counts with its voxels; any other payload is its host's.
+    // A volume made for the program counts with its voxels, a mesh with its arrays; any other
+    // payload is its host's.
     return sizeof(data_object) + kControlBlock +
            string_heap(static_cast<const data_object *>(p)->type_name) +
-           counted_bytes(*static_cast<const data_object *>(p));
+           counted_bytes(*static_cast<const data_object *>(p)) +
+           mesh_counted_bytes(*static_cast<const data_object *>(p));
   }
   return 0;
 }
@@ -941,8 +946,8 @@ const char *kind_name(node_kind k) {
   return "object";
 }
 
-// A data_object the walk counts is a volume or a mesh, which a program changes in place as it does
-// a list, or else a lock form.
+// A data_object the walk counts is a volume, a mesh or a view of one, which a program changes in
+// place as it does a list, or else a lock form.
 bool is_volume_or_mesh(node_kind k, const void *p) {
   return k == node_kind::data && kind_of(*static_cast<const data_object *>(p)) != data_kind::other;
 }
@@ -958,9 +963,10 @@ const char *kind_name(node_kind k, const void *p) {
 // them (by type name, and by payload type): a lock wait, and a future whose call has an owner,
 // never change group (refused_kind); an inline call's future is refused as opaque (below); a lock
 // form holds its context's raw pointer, so it must be the members' own (counted like a node:
-// `refusal` isolated), and so must a volume or a mesh, which programs change in place: every
-// crossing gives one an object of its own (own_object, data_kind.h). Any other is read-only by
-// contract and shared across threads, its count racy, so it is never compared (skipped: kind null).
+// `refusal` isolated), and so must a volume, a mesh or a view of one, which programs change in
+// place: every crossing gives one an object of its own (own_object, data_kind.h). Any other is
+// read-only by contract and shared across threads, its count racy, so it is never compared
+// (skipped: kind null).
 //
 // An inline future: its call keeps its outcome, and every await of any handle to the call is
 // given that same value, which the walk can't see. Counting the handle would not do: another
@@ -994,9 +1000,10 @@ data_rule rule_of(const data_object &o) {
 // step labelled. A root is named by its field ("global_env", "frame 2 env", "inbox[0]",
 // "signal handler 'x'", "exit_exception", "extra_roots[1]"); then an env's binding or a dict's key
 // is ".name", a list's element "[i]", an env's outer ".(outer)", a closure's scope, body forms and
-// (begin ...) ".(env)", ".(body)[i]" and ".(body)", a generator's scope ".(global_env)" and its
-// state ".(state) " and a root's name: "global_env.acc[3]", "inbox[0].payload". The roots are
-// seeded in this order, which breaks ties between routes of one length: global_env, result,
+// (begin ...) ".(env)", ".(body)[i]" and ".(body)", a view's mesh ".(mesh)", a generator's scope
+// ".(global_env)" and its state ".(state) " and a root's name: "global_env.acc[3]",
+// "inbox[0].payload". The roots are seeded in this order, which breaks ties between routes of one
+// length: global_env, result,
 // root_expr, the frames, the macros, the inbox, exit_code, the signal handlers, the saved frames,
 // saved_result, the watch handlers, exit_exception, uncaught, converted, the script's forms. So a
 // scope that is both the global env and frame 0's is named through "global_env".
@@ -1065,8 +1072,9 @@ private:
       return;
     if (static_cast<const void *>(sp.get()) == target_)
       return hit(parent, label);
-    if (k == node_kind::data)
-      return; // a leaf
+    if constexpr (std::is_same_v<T, data_object>)
+      if (!view_of(*sp))
+        return; // a leaf
     if constexpr (std::is_same_v<T, ordered_map>)
       if (detail::is_builtin_class(*sp))
         return; // skipped, as by the walk
@@ -1168,6 +1176,8 @@ private:
       break;
     }
     case node_kind::data:
+      if (const mesh_view *view = view_of(*static_cast<const data_object *>(p)))
+        offer(node_kind::data, view->mesh, i, ".(mesh)");
       break;
     }
   }
@@ -1406,8 +1416,9 @@ private:
         met_kind = k;
         return;
       }
-      if (k == node_kind::data)
-        return;
+      if constexpr (std::is_same_v<T, data_object>)
+        if (!view_of(*sp))
+          return; // a leaf
       if constexpr (std::is_same_v<T, ordered_map>)
         if (detail::is_builtin_class(*sp))
           return;

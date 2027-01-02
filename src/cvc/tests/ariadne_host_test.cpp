@@ -1318,7 +1318,8 @@ TEST(AriadneHostVerbs, DataPutPutsADataObjectAsADatasetsOutput) {
   EXPECT_EQ(val(app, node + ".rev"), std::to_string(rev + 1));
   for (const char *bad : {R"((data-put "vol" "rev" (state-data-get "work.result")))",
                           R"((data-put "nope" "volume" (state-data-get "work.result")))",
-                          R"((data-put "vol" "volume" "text"))"}) {
+                          R"((data-put "vol" "volume" "text"))",
+                          R"((data-put "vol" "geometry" (at (mesh.new) "points")))"}) {
     how = "running";
     art.run_program(bad, [&](const std::string &h) { how = h; });
     EXPECT_TRUE(drain_until(art, [&] { return how != "running"; }));
@@ -2708,17 +2709,19 @@ TEST(AriadneLivePrints, ABoundChildsPrintGoesToItsChannelNotToThePrintQueue) {
 // IO-2 (6.1): the read lane has no stdio verbs: no print, eprint, read-line, (stdio) or spawn.
 // Every volume.* function (volume_value.h): none changes what the expression doesn't hold. A voxel
 // is written with set-at, which stays off.
-TEST(AriadneReadLane, HasTheVolumeFunctions) {
+TEST(AriadneReadLane, HasTheVolumeAndMeshFunctions) {
   const auto &lane = cvc::ariadne::read_lane_builtins();
   const auto has = [&](const std::string &name) {
     return std::any_of(lane.begin(), lane.end(), [&](const char *have) { return name == have; });
   };
-  const std::vector<std::string> fns = cvc::state_exec::stdlib_registry().list_functions("volume");
-  EXPECT_GE(fns.size(), 12u);
-  for (const std::string &name : fns)
-    EXPECT_TRUE(has(name)) << name;
-  EXPECT_TRUE(has("volume.new"));
-  EXPECT_TRUE(has("volume.from-list"));
+  for (const auto &[module, least] : {std::pair{"volume", 12u}, std::pair{"mesh", 7u}}) {
+    const std::vector<std::string> fns = cvc::state_exec::stdlib_registry().list_functions(module);
+    EXPECT_GE(fns.size(), least);
+    for (const std::string &name : fns)
+      EXPECT_TRUE(has(name)) << name;
+  }
+  for (const char *makes : {"volume.new", "volume.from-list", "mesh.new"})
+    EXPECT_TRUE(has(makes)) << makes;
   for (const char *writes : {"set-at", "incr-at", "fetch-incr-at", "<-"})
     EXPECT_FALSE(has(writes)) << writes;
 }
