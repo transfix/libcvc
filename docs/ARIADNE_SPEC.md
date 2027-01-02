@@ -5588,7 +5588,7 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 
 - `ari run --headless`: the outermost document's are the host process's own. Its `stdout` and
   `stderr` go out byte for byte, escaped toward a terminal unless `--stdio-raw`; its `stdin` gives a
-  line a message, newline kept, or chunks with `--stdin-bytes`, and is at its end when the input is.
+  line a message, its newline kept, or chunks with `--stdin-bytes`, and is at its end when the input is.
 - `arigl`'s window: as `ari run --headless`, never raw, and `stdin` is at its end when the host's is
   a terminal. When the reader of `stdout` or `stderr` leaves, the document goes on, and what it
   writes there is dropped: the channel stays open, and no `print` raises.

@@ -9660,7 +9660,8 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   `init:` not run again; what it runs as is the target's to decide from that URI, so a document
   from a file or the network stays sandboxed there, with no more than the target's slot grants.
   A program the shell started in it (an action) ends at the source with *did not complete here:
-  it moved to ari at &lt;to&gt;*, and runs on there.
+  it moved to ari at &lt;to&gt;*, and runs on there. What its programs print goes to the ari they
+  run in, at the target under the application's name there.
 - **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
   `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
   titles and in its application menu, as the badge above is shown. On Windows the shell confines

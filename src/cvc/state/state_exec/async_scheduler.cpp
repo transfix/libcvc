@@ -3352,9 +3352,9 @@ std::string async_scheduler::channel_wait_refusal(const process &p, bool by_verb
   // IO-2's own Q6 (b): a binding names keys of this host's edge, which a snapshot can't carry.
   // The verb takes one that names nothing else (only_host_edge), since its restore gives the
   // process a binding again, but not a read of the edge's stdin under way: that key may have no
-  // state yet, and a snapshot can't carry the wait.
-  if (p.stdio && p.stdio->any_bound() && !(host_stdio && p.stdio->host_edge())) {
-    if (!by_verb || !only_host_edge(*p.stdio))
+  // state yet, and a snapshot can't carry the wait. Nor does a host's own (host_stdio) take one.
+  if (p.stdio && p.stdio->any_bound()) {
+    if (!(host_stdio && p.stdio->host_edge()) && !(by_verb && only_host_edge(*p.stdio)))
       return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry "
              "it yet)";
     if (p.status == process_status::waiting && p.recv_path &&
@@ -3392,6 +3392,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.stdio)
+    proc->stdio = env.stdio;
   if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
     env.admit(*proc);
   const int pid = proc->pid;
@@ -3649,6 +3651,8 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
       p->keep_alive = envs[i].keep_alive; // a group's members share it, as they did
     if (envs[i].account)
       adopt_account(*p, envs[i].account); // and its frame account (SH17f)
+    if (envs[i].stdio)
+      p->stdio = envs[i].stdio;
     process &added = restore_at(std::move(p), at[i], /*ordered=*/true, envs[i].context);
     if (!is_finished(added.status))
       procs_.set_frozen(added, true); // restored frozen: the host thaws the family

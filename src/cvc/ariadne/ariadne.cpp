@@ -4327,7 +4327,8 @@ struct Runtime::Impl {
   void finish_move(const std::string &sub, MountSlot &slot);
   // `why` by value: it may be the move's own (MoveOut::why), which they destroy.
   void roll_back_move(const std::string &sub, MountSlot &slot, std::string why);
-  void take_back_stdio(MoveOut &m);
+  std::vector<std::string> let_go_stdio(const std::string &sub);
+  void take_back_stdio(std::vector<std::string> &scopes);
   void restart_move(const std::string &sub, MountSlot &slot, std::string why);
   bool move_holds(const std::string &scope) const;
   bool hold_for_move(const QueuedAction &action);
@@ -4360,6 +4361,7 @@ struct Runtime::Impl {
     std::vector<std::string> key_roots;
     std::unordered_map<std::string, std::size_t> carried;
     std::map<int, std::string> parked; // as MoveOut's
+    std::vector<std::string> stdio;    // as MoveOut's
     std::vector<QueuedAction> held;
     std::shared_ptr<AriKills> kills; // finished: a (kill pid) here for a moved pid
   };
@@ -12482,7 +12484,7 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
   // Frozen at this step boundary, all of them, and thawed again on any refusal below.
   std::vector<int> frozen;
   const auto thaw = [&] {
-    take_back_stdio(m);
+    take_back_stdio(m.stdio);
     for (const int pid : frozen)
       sched->thaw(pid);
     frozen.clear();
@@ -12521,17 +12523,7 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
       root.removeChild("__ari_move");
     } catch (const std::exception &) {
     }
-    // What they printed is written here first (IO-3). Their stdout and stderr are this host's and
-    // stay: in the new process print goes to that one's own.
-    for (auto it = stdio_.begin(); it != stdio_.end();)
-      if (path_under(it->first, sub)) {
-        write_out(it->second);
-        it->second.pump->release();
-        m.stdio.push_back(it->first);
-        it = stdio_.erase(it);
-      } else {
-        ++it;
-      }
+    m.stdio = let_go_stdio(sub); // in the new process print goes to that one's own
     se::family_options opts;
     opts.host_stdio = true;
     opts.key_roots = keys;
@@ -12713,18 +12705,41 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
     submit_action(a);
 }
 
-// A move that didn't happen: its programs' stdout and stderr are written here again (IO-3).
-void Runtime::Impl::take_back_stdio(MoveOut &m) {
-  for (const std::string &scope : m.stdio)
+// Before the snapshot of what runs at `sub` (IO-3): what it printed is written here, and its
+// stdin, stdout and stderr, which are this host's and stay, are let go. The scopes they were of,
+// for take_back_stdio.
+std::vector<std::string> Runtime::Impl::let_go_stdio(const std::string &sub) {
+  std::vector<std::string> scopes;
+  for (auto it = stdio_.begin(); it != stdio_.end();) {
+    if (!path_under(it->first, sub)) {
+      ++it;
+      continue;
+    }
+    write_out(it->second);
+    if (it->first == prefix)
+      stdin_unread_ = it->second.driver->take_unread();
+    it->second.pump->release();
+    scopes.push_back(it->first);
+    it = stdio_.erase(it);
+  }
+  return scopes;
+}
+
+// A move that didn't happen: its programs' stdout and stderr are written here again, under what
+// channels: says of them.
+void Runtime::Impl::take_back_stdio(std::vector<std::string> &scopes) {
+  if (scopes.empty())
+    return;
+  declare_flows(); // first: a key keeps the first policy declared for it
+  for (const std::string &scope : std::exchange(scopes, {}))
     ends_for(scope);
-  m.stdio.clear();
 }
 
 // The move ends without moving it: its family runs on here as it was, and whatever waited for the
 // move is started here.
 void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot, std::string why) {
   MoveOut &m = *slot.move;
-  take_back_stdio(m);
+  take_back_stdio(m.stdio);
   if (m.phase == MoveOut::Phase::sent && (group_ || used_scheduler_)) {
     cvc::state_exec::async_scheduler &sched = current_sched();
     for (const int pid : m.pids)
@@ -12757,7 +12772,7 @@ void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, std::s
     roll_back_move(sub, slot, std::move(why));
     return;
   }
-  take_back_stdio(m);
+  take_back_stdio(m.stdio);
   for (const int pid : m.pids)
     current_sched().thaw(pid);
   m.process->kill("closed: its move is tried again");
@@ -13049,6 +13064,7 @@ void Runtime::Impl::step_ari_move_out(const std::string &sub, AriMoveOut &m, boo
                                        {"why", se::value_t(woken)}}));
         if (past(m.first, kMoveTrySeconds))
           return give_up(woken);
+        take_back_stdio(m.stdio);
         for (const int pid : m.pids)
           current_sched().thaw(pid);
         std::vector<QueuedAction> held = std::move(m.held);
@@ -13160,6 +13176,7 @@ std::string Runtime::Impl::try_ari_move(const std::string &sub, AriMoveOut &m) {
   }
   std::vector<int> frozen;
   const auto thaw = [&] {
+    take_back_stdio(m.stdio);
     for (const int pid : frozen)
       sched->thaw(pid);
     frozen.clear();
@@ -13208,7 +13225,9 @@ std::string Runtime::Impl::try_ari_move(const std::string &sub, AriMoveOut &m) {
       tree.removeChild("__ari_move");
     } catch (const std::exception &) {
     }
+    m.stdio = let_go_stdio(sub); // there its programs get that ari's (adopt_family)
     se::family_options opts;
+    opts.host_stdio = true;
     opts.key_roots = keys;
     try {
       check = sched->snapshot_family(pids, tree(at), opts);
@@ -13459,6 +13478,7 @@ void Runtime::Impl::finish_ari_move(const std::string &sub, AriMoveOut &m,
 // move starts here.
 void Runtime::Impl::roll_back_ari_move(const std::string &sub, AriMoveOut &m,
                                        const std::string &why) {
+  take_back_stdio(m.stdio);
   if (m.phase == AriMoveOut::Phase::sent && (group_ || used_scheduler_))
     for (const int pid : m.pids)
       current_sched().thaw(pid);
@@ -13898,7 +13918,9 @@ void Runtime::Impl::adopt_family(const std::string &sub, MountSlot &slot) {
           }
           ac->script = "(moved here)";
           contexts[i] = ac;
-          return se::restore_env{ac->env, ac, &ac->ictx, ac->account};
+          se::restore_env made{ac->env, ac, &ac->ictx, ac->account};
+          made.stdio = stdio_for(mm.scope); // its ends here: no snapshot carries any (IO-3)
+          return made;
         },
         se::family_pids::remap);
   } catch (const std::exception &e) {
