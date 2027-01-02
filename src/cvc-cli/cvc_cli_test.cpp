@@ -75,6 +75,8 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define CVC_GETPID() ::getpid()
 #define CVC_POPEN(cmd, mode) popen(cmd, mode)
@@ -2328,6 +2330,295 @@ TEST_F(CvcCliTest, ExecWaitsForASleepingSender) {
   EXPECT_EQ(std::string::npos, r.output.find("cvc exec:")) << r.output;
 }
 
+// --- cvc exec on the stdio edge (IO-2d): the script's stdin, stdout and stderr are the command's
+
+namespace {
+// proc_echo (src/cvc/tests), built beside the tests, or empty where it isn't (a browser build).
+std::string proc_echo() {
+#if defined(CVC_PROC_ECHO)
+  return fs::exists(CVC_PROC_ECHO) ? std::string(CVC_PROC_ECHO) : std::string();
+#else
+  return {};
+#endif
+}
+
+std::string in_quotes(const std::string &p) { return "\"" + p + "\""; }
+
+std::string write_file(const std::string &p, const std::string &body) {
+  std::ofstream f(p, std::ios::binary);
+  f << body;
+  return p;
+}
+
+#if defined(_WIN32)
+// Run `cmdline` with a pseudoconsole (ConPTY) as its stdin, stdout and stderr, and give what the
+// console wrote: its rendering of the program's output, with control sequences of its own. Empty,
+// with `ok` false, where Windows has no pseudoconsole.
+std::string run_on_a_terminal(const std::string &cmdline, int &code, bool &ok) {
+  using hpcon = void *;
+  using create_fn = HRESULT(WINAPI *)(COORD, HANDLE, HANDLE, DWORD, hpcon *);
+  using close_fn = void(WINAPI *)(hpcon);
+  const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  const auto create = reinterpret_cast<create_fn>(
+      reinterpret_cast<void *>(GetProcAddress(k32, "CreatePseudoConsole")));
+  const auto close_pc = reinterpret_cast<close_fn>(
+      reinterpret_cast<void *>(GetProcAddress(k32, "ClosePseudoConsole")));
+  ok = false;
+  code = -1;
+  if (!create || !close_pc)
+    return {};
+  HANDLE in_r, in_w, out_r, out_w;
+  if (!CreatePipe(&in_r, &in_w, nullptr, 0))
+    return {};
+  if (!CreatePipe(&out_r, &out_w, nullptr, 0)) {
+    CloseHandle(in_r);
+    CloseHandle(in_w);
+    return {};
+  }
+  hpcon pc = nullptr;
+  const HRESULT made = create(COORD{200, 50}, in_r, out_w, 0, &pc);
+  CloseHandle(in_r); // the pseudoconsole holds its own
+  CloseHandle(out_w);
+  if (FAILED(made)) {
+    CloseHandle(in_w);
+    CloseHandle(out_r);
+    return {};
+  }
+  std::string out;
+  std::thread reader([&] {
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(out_r, buf, sizeof buf, &n, nullptr) && n > 0)
+      out.append(buf, n);
+  });
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof si;
+  // No handles of this process's (a test's are pipes): the child's are the pseudoconsole's.
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::vector<char> attrs(size);
+  si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
+  constexpr DWORD_PTR kPseudoconsole = 0x00020016; // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+  PROCESS_INFORMATION pi{};
+  std::wstring wide(cmdline.begin(), cmdline.end()); // ASCII: a build path and flags
+  if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size) &&
+      UpdateProcThreadAttribute(si.lpAttributeList, 0, kPseudoconsole, pc, sizeof pc, nullptr,
+                                nullptr) &&
+      CreateProcessW(nullptr, wide.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT,
+                     nullptr, nullptr, &si.StartupInfo, &pi)) {
+    ok = true;
+    if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0)
+      TerminateProcess(pi.hProcess, 99);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    code = static_cast<int>(exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+  DeleteProcThreadAttributeList(si.lpAttributeList);
+  close_pc(pc); // ends the output pipe once the reader has drained it
+  reader.join();
+  CloseHandle(out_r);
+  CloseHandle(in_w);
+  return out;
+}
+#else
+// Run `args` with a new pseudo-terminal as its stdout and stderr (stdin /dev/null), and give
+// what it wrote there (the terminal writes each LF as CR LF).
+std::string run_on_a_terminal(const std::vector<std::string> &args, int &code, bool &ok) {
+  ok = false;
+  code = -1;
+  const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0)
+    return {};
+  if (::grantpt(master) != 0 || ::unlockpt(master) != 0 || !::ptsname(master)) {
+    ::close(master);
+    return {};
+  }
+  const std::string slave = ::ptsname(master);
+  std::vector<char *> argv;
+  for (const std::string &a : args)
+    argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(master);
+    return {};
+  }
+  if (pid == 0) {
+    ::setsid();
+    const int t = ::open(slave.c_str(), O_RDWR);
+    const int null = ::open("/dev/null", O_RDONLY);
+    if (t < 0 || null < 0)
+      ::_exit(126);
+    ::dup2(null, 0);
+    ::dup2(t, 1);
+    ::dup2(t, 2);
+    ::execv(argv[0], argv.data());
+    ::_exit(127);
+  }
+  ok = true;
+  std::string out;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = ::read(master, buf, sizeof buf);
+    if (n > 0)
+      out.append(buf, static_cast<std::size_t>(n));
+    else if (n < 0 && errno == EINTR)
+      continue;
+    else
+      break; // EIO (Linux) or 0 once the program's end closed the terminal
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  ::close(master);
+  return out;
+}
+#endif
+} // namespace
+
+TEST_F(CvcCliTest, ExecReadsStdinALineAtATime) {
+  const std::string in = write_file(path("in.txt"), "first\nsecond\n");
+  const std::string s = write_file(path("cat.sx"), R"S((begin
+  (set l (read-line))
+  (while l (begin (msg-send "stdout" (str-concat "got " l "\n")) (set l (read-line))))
+  "end"))S");
+  auto r = cvc("exec -f " + sq(s) + " < " + sq(in));
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_EQ(r.output, "got first\ngot second\n\"end\"\n");
+}
+
+TEST_F(CvcCliTest, ExecStdinBytesGivesBytesAndLinesStrings) {
+  const std::string in = write_file(path("in.txt"), "abc\n");
+  const std::string s = write_file(path("type.sx"), "(type-of (read-line))");
+  auto bytes = cvc("exec --stdin bytes -f " + sq(s) + " < " + sq(in));
+  EXPECT_EQ(0, bytes.exit_code) << bytes.output;
+  EXPECT_EQ(bytes.output, "\"bytes\"\n");
+  auto lines = cvc("exec --stdin lines -f " + sq(s) + " < " + sq(in));
+  EXPECT_EQ(0, lines.exit_code) << lines.output;
+  EXPECT_EQ(lines.output, "\"string\"\n");
+  auto bad = cvc("exec --stdin words -e 1");
+  EXPECT_NE(0, bad.exit_code) << bad.output;
+  EXPECT_NE(std::string::npos, bad.output.find("--stdin takes lines or bytes, not words"))
+      << bad.output;
+}
+
+TEST_F(CvcCliTest, ExecWaitsForStdinUntilItEndsThenSaysWhatNothingCanWake) {
+  // The script reads stdin to its end, from a writer that starts late, while a child waits on a
+  // channel nothing sends to: the run waits for the input, then ends, and says the child.
+  if (proc_echo().empty())
+    GTEST_SKIP() << "no proc_echo";
+  const std::string s = write_file(path("read.sx"), R"S((begin
+  (spawn "(set m (msg-recv \"nobody\"))")
+  (set n 0)
+  (while (read-line) (set n (+ n 1)))
+  (str-concat "lines: " (str n))))S");
+  auto r = run_cmd(in_quotes(proc_echo()) + " sleep 300 print a print b | " + in_quotes(cvc_bin) +
+                   " exec -f " + sq(s));
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("\"lines: 2\"")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("waits for msg nobody, and nothing can wake it"))
+      << r.output;
+}
+
+TEST_F(CvcCliTest, ExecEndsAStuckScriptWhileStdinIsOpenAndUnused) {
+  // stdin stays open (its writer sleeps) but the script never asks for it: a wait on anything
+  // else that nothing can send to still ends the run, as #2113 made it.
+  if (proc_echo().empty())
+    GTEST_SKIP() << "no proc_echo";
+  const std::string s =
+      write_file(path("stuck.sx"), R"S((begin (print "before") (msg-recv "nobody")))S");
+  auto r =
+      run_cmd(in_quotes(proc_echo()) + " sleep 1500 | " + in_quotes(cvc_bin) + " exec -f " + sq(s));
+  EXPECT_EQ(1, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("\"before\"")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("waits for msg nobody, and nothing can wake it"))
+      << r.output;
+}
+
+TEST_F(CvcCliTest, ExecSaysFailedAndKilledChildrenAfterTheScriptsOutput) {
+  // 2000 lines of output, a child a step limit kills, and one that fails: the reports come after
+  // every line the script printed and after its result, as they come out of one pipe (2>&1).
+  const std::string s = write_file(path("kids.sx"), R"S((begin
+  (set i 0)
+  (while (< i 2000) (begin (print i) (set i (+ i 1))))
+  (spawn "(while #t 1)")
+  (set k (fork))
+  (if (= k 0) (error "child fails") (begin (sleep 0.1) "done"))))S");
+  auto r = cvc("exec --max-steps 1000000 -f " + sq(s));
+  EXPECT_EQ(0, r.exit_code) << r.output.substr(r.output.size() > 2000 ? r.output.size() - 2000 : 0);
+  const std::size_t last = r.output.find("\n1999\n");
+  const std::size_t result = r.output.find("\"done\"\n");
+  const std::size_t failed = r.output.find("failed: ");
+  const std::size_t killed = r.output.find("was killed: ");
+  ASSERT_NE(std::string::npos, last);
+  ASSERT_NE(std::string::npos, result) << r.output.substr(last);
+  ASSERT_NE(std::string::npos, failed) << r.output.substr(last);
+  ASSERT_NE(std::string::npos, killed) << r.output.substr(last);
+  EXPECT_LT(last, result);
+  EXPECT_LT(result, failed) << r.output.substr(last);
+  EXPECT_LT(result, killed) << r.output.substr(last);
+  EXPECT_NE(std::string::npos, r.output.find("child fails", failed)) << r.output.substr(last);
+}
+
+TEST_F(CvcCliTest, ExecLeavesStdinUntouchedWhenTheScriptNeverReadsIt) {
+  // Two commands share one stdin: a script that never reads takes none of it.
+  if (proc_echo().empty())
+    GTEST_SKIP() << "no proc_echo";
+  const std::string in = write_file(path("in.txt"), "keep me\n");
+#if defined(_WIN32)
+  const char *then = " & ";
+#else
+  const char *then = "; ";
+#endif
+  auto r = run_cmd("(" + in_quotes(cvc_bin) + " exec -e 41" + then + in_quotes(proc_echo()) +
+                   " echo) < " + sq(in));
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_EQ(r.output, "41\nkeep me\n");
+}
+
+TEST_F(CvcCliTest, ExecWritesControlsToAPipeAsTheyAreWithOrWithoutStdioRaw) {
+  const std::string s =
+      write_file(path("esc.sx"), R"S((begin (msg-send "stdout" "a\x1b[1mb\n") 0))S");
+  auto plain = cvc("exec -f " + sq(s));
+  EXPECT_EQ(0, plain.exit_code) << plain.output;
+  EXPECT_EQ(plain.output, "a\x1b[1mb\n0\n");
+  auto raw = cvc("exec --stdio-raw -f " + sq(s));
+  EXPECT_EQ(0, raw.exit_code) << raw.output;
+  EXPECT_EQ(raw.output, "a\x1b[1mb\n0\n");
+}
+
+TEST_F(CvcCliTest, ExecEscapesControlsToATerminalUnlessStdioRaw) {
+  const std::string s =
+      write_file(path("esc.sx"), R"S((begin (msg-send "stdout" "a\x1b[1mb\n") 0))S");
+  int code = 0;
+  bool ok = false;
+#if defined(_WIN32)
+  const std::string plain =
+      run_on_a_terminal(in_quotes(cvc_bin) + " exec -f " + in_quotes(s), code, ok);
+#else
+  const std::string plain = run_on_a_terminal({cvc_bin, "exec", "-f", s}, code, ok);
+#endif
+  if (!ok)
+    GTEST_SKIP() << "no pseudo-terminal here";
+  EXPECT_EQ(0, code) << plain;
+  EXPECT_NE(std::string::npos, plain.find("a\\x1b[1mb")) << "escaped toward a terminal: " << plain;
+#if defined(_WIN32)
+  const std::string raw =
+      run_on_a_terminal(in_quotes(cvc_bin) + " exec --stdio-raw -f " + in_quotes(s), code, ok);
+#else
+  const std::string raw = run_on_a_terminal({cvc_bin, "exec", "--stdio-raw", "-f", s}, code, ok);
+#endif
+  EXPECT_EQ(0, code) << raw;
+  EXPECT_EQ(std::string::npos, raw.find("\\x1b")) << "--stdio-raw: " << raw;
+#if !defined(_WIN32)
+  EXPECT_NE(std::string::npos, raw.find("a\x1b[1mb")) << "--stdio-raw: " << raw;
+#endif
+}
+
 // A script moves a busy child mid-run with snapshot and restore, and the moved child ends as one
 // left alone does: the same sum, after the same number of steps. Spawned children have the
 // intrinsics (msg-send) and share no scope with each other, so the second child can be taken.
@@ -2467,6 +2758,23 @@ TEST_F(CvcCliTest, ExecParseArgsHelpPrintsTheUsage) {
         << r.output;
     EXPECT_EQ(std::string::npos, r.output.find("hello,")) << r.output;
   }
+}
+
+// What the script wrote before parse-args ended the run comes first, then the usage or the errors:
+// they go through the same edge as the script's output.
+TEST_F(CvcCliTest, ExecParseArgsSaysItsPartAfterTheScriptsOutput) {
+  const std::string file = path("late_args.sx");
+  std::ofstream(file) << "(begin (print \"before\") (parse-args '(n int)) (print \"after\"))\n";
+  auto help = cvc("exec -f " + file + " --help");
+  EXPECT_EQ(0, help.exit_code) << help.output;
+  EXPECT_EQ(0u, help.output.find("\"before\"\nusage: cvc exec -f ")) << help.output;
+  auto bad = cvc("exec -f " + file + " --n many");
+  EXPECT_EQ(2, bad.exit_code) << bad.output;
+  EXPECT_EQ(0u, bad.output.find("\"before\"\ncvc exec: " + file +
+                                ": --n: 'many' is not an int\n"
+                                "\nusage: cvc exec -f "))
+      << bad.output;
+  EXPECT_EQ(std::string::npos, (help.output + bad.output).find("after\"")) << bad.output;
 }
 
 // An argument that doesn't match is an error: the errors and the usage on stderr, exit status 2,

@@ -877,7 +877,7 @@ struct stdio_loop {
 } // namespace
 
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
-                             stdio_run_stats *stats) {
+                             stdio_run_stats *stats, const std::function<bool()> &may_end) {
   constexpr std::uint64_t kSliceSteps = 20000;
   constexpr double kIdleWait = 0.05;
   // The edge's threads wake this loop by posting a query that ends the run it is in (or the next
@@ -929,11 +929,17 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     // A wake since the pass looked (the slice may have taken its query) is work for the pump.
     if (t > 0 || moved || ws->posted.load())
       continue;
-    // Nothing moved: wait in the scheduler for a post (the edge's wake, a kernel's, a lock
-    // grant's), the next sleeper's deadline, or 50 ms, whichever is first. Only a process a post
-    // woke can run inside the wait and fill stdout there; the 50 ms bound its stall.
+    // Nothing moved, and no sleeper or timed wait has a deadline to come: only processes waiting
+    // with no time limit are left, which only the edge or another thread's post can wake. The
+    // host may end the run here (may_end), and stdout and stderr are drained below as at any end.
+    const auto next = sched.next_deadline();
+    if (!next && may_end && may_end())
+      break;
+    // Wait in the scheduler for a post (the edge's wake, a kernel's, a lock grant's), the next
+    // sleeper's deadline, or 50 ms, whichever is first. Only a process a post woke can run inside
+    // the wait and fill stdout there; the 50 ms bound its stall.
     double wait = kIdleWait;
-    if (const auto next = sched.next_deadline())
+    if (next)
       wait = std::clamp(
           std::chrono::duration<double>(*next - std::chrono::steady_clock::now()).count(), 0.0,
           kIdleWait);
