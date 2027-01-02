@@ -3655,16 +3655,16 @@ std::size_t async_scheduler::moved_away(std::span<const int> pids, const std::st
   return written;
 }
 
-std::size_t async_scheduler::release_accounts(std::span<const int> pids) {
+std::size_t
+async_scheduler::release_accounts(std::span<const std::shared_ptr<frame_account>> accounts) {
   verify_pump_owner(*this, "async_scheduler::release_accounts");
-  const std::unordered_set<int> family(pids.begin(), pids.end());
   std::unordered_set<const frame_account *> going;
-  for (const int pid : pids)
-    if (const auto it = procs_.all().find(pid); it != procs_.all().end() && it->second->account)
-      going.insert(it->second->account.get());
-  // One a live process outside the family holds is still this scheduler's to reset.
+  for (const std::shared_ptr<frame_account> &a : accounts)
+    if (a)
+      going.insert(a.get());
+  // One a live process here holds is still this scheduler's to reset; a finished one holds none.
   for (const auto &[pid, qp] : procs_.all())
-    if (qp->account && !family.count(pid) && !is_finished(qp->status))
+    if (qp->account && !is_finished(qp->status))
       going.erase(qp->account.get());
   std::size_t released = 0;
   std::erase_if(accounts_, [&](const std::weak_ptr<frame_account> &w) {

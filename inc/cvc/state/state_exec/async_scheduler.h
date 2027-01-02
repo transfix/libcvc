@@ -803,13 +803,15 @@ public:
   /// returns how many entries were written, 0 without one.
   std::size_t moved_away(std::span<const int> pids, const std::string &place,
                          const std::unordered_map<int, int> &pid_map = {});
-  /// SH17f the family `pids` moved, and its frame accounts are charged where it went: each account
-  /// that one of them holds, and no other live process here does, leaves this scheduler's (as
-  /// AD-9's adopt takes a moving process's), so wake_awaiting's new frame no longer resets what
-  /// its new place reports into it (the host's copy of a mount's budget). A process started here on
-  /// it later notes it again. Call it before the copies are reaped; returns how many left.
-  /// Scheduler thread.
-  std::size_t release_accounts(std::span<const int> pids);
+  /// SH17f an application moved, and its frame accounts are charged where it went: each of
+  /// `accounts` that no live process here holds leaves this scheduler's, so wake_awaiting's new
+  /// frame no longer resets what its new place reports into it (the host's copy of a mount's
+  /// budget). It need not have been held as it moved: an idle mount's account stays noted after its
+  /// last process is reaped. One a live process here still holds stays, as it is charged here too
+  /// (AD-9's adopt refuses a move instead when another process shares the account: check_account).
+  /// A process started here on one later notes it again. Call it once the copies here are killed;
+  /// returns how many left. Scheduler thread.
+  std::size_t release_accounts(std::span<const std::shared_ptr<frame_account>> accounts);
 
   /// S2b (S2-Q8): the local half as scheduler_base's, plus the directory's: a pid in another group
   /// of the caller's (non-empty) owner is posted there.

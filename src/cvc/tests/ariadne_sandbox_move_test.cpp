@@ -23,7 +23,8 @@
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
 //     shell's (kill pid) for a moved pid reaches it there;
 //   - a moved application's members are on its mount's budget there (4.11), as an opened one's are:
-//     its resident's heap is measured by that budget's cap, and its steps are charged to it;
+//     its resident's heap is measured by that budget's cap, and its steps are charged to it, an idle
+//     one's (nothing running as it moved) too;
 //   - a main window look a moved application sets, with a credential its principal holds, is
 //     fetched as its principal, as an unmoved one's is (ARIADNE_SHELL_SH18b.md 9.2);
 //   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
@@ -724,26 +725,29 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
 }
 
 namespace {
+// The steps its mount's budget was charged in the last frame, as measure_mounts and the Budgets
+// window read them.
+std::uint64_t charged(Shell &s) {
+  for (const ca::Runtime::MountState &m : s.rt().mounts())
+    if (m.scope == s.sub)
+      return m.steps;
+  return 0;
+}
+
 // kMeasured's resident is on its mount's budget where it runs (4.11): with no max_memory of its
 // own, its heap is measured by that budget's cap (its data steps go on), and its steps are charged
-// to it and read back here, where measure_mounts and the Budgets window read them.
+// to it and read back here.
 void expect_on_its_budget(Shell &s, const std::string &where) {
   SCOPED_TRACE(where);
   const auto ticks = [&] { return std::atoi(s.get("ticks").c_str()); };
   const auto data_steps = [&] { return std::atoll(s.get("ds").c_str()); };
-  const auto charged = [&] {
-    for (const ca::Runtime::MountState &m : s.rt().mounts())
-      if (m.scope == s.sub)
-        return m.steps;
-    return std::uint64_t{0};
-  };
   const int t = ticks();
   ASSERT_TRUE(s.pump_until([&] { return ticks() > t + 3; })) << "its resident ticks";
   EXPECT_EQ(s.get("mm"), "0") << "no cap of its own: only its budget's measures it";
   const long long ds = data_steps();
   EXPECT_TRUE(s.pump_until([&] { return data_steps() > ds; }, 30000))
       << "its heap is measured: its data steps stay at " << ds;
-  EXPECT_TRUE(s.pump_until([&] { return charged() > 0; }, 30000))
+  EXPECT_TRUE(s.pump_until([&] { return charged(s) > 0; }, 30000))
       << "its steps are charged to its mount's budget";
 }
 } // namespace
@@ -772,6 +776,23 @@ TEST_F(Move, AnApplicationOpenedInItsOwnProcessIsOnItsMountsBudget) {
   ASSERT_TRUE(s.open(kMeasured)) << s.status();
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000));
   expect_on_its_budget(s, "opened in its own process");
+}
+
+// One with nothing running as it moves (no resident; a program of it ran here and ended) is on its
+// budget there too: its account, noted here by that program, goes from the shell's scheduler
+// though no program of it held it as it moved, so no frame here resets what its process reports.
+TEST_F(Move, AnIdleApplicationMovedIsOnItsMountsBudget) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  EXPECT_EQ(s.run("(begin (set i 0) (while (< i 1000) (set i (+ i 1))) i)"), "")
+      << "a program of it ran here, on its budget";
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const std::shared_ptr<Ending> busy = s.start("(begin (set i 0) (while t (set i (+ i 1))))");
+  EXPECT_TRUE(s.pump_until([&] { return charged(s) > 0; }, 30000))
+      << "its steps there are charged to its mount's budget (" << busy->how << ")";
 }
 
 // SH17d-5 an application moved out paints its rasters there, as one started in its own process

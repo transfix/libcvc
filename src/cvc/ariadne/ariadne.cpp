@@ -12366,9 +12366,6 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
     se::async_scheduler &sched = current_sched();
     const std::set<int> family(m.pids.begin(), m.pids.end());
     sched.moved_away(m.pids, place);
-    // Its budgets are reset there from now, as an opened application's are: a new frame here would
-    // zero the readings its process sends back into them (4.11), before they are read.
-    sched.release_accounts(m.pids);
     // Its bookkeeping here: an action's caller now waits on its end there (the link's pending), a
     // resident is its process's to restart, a child its process's to reap.
     for (auto it = live_actions_.begin(); it != live_actions_.end();) {
@@ -12406,6 +12403,17 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
                     "' did not cross: " + e.what());
         }
       }
+  }
+  // Its budgets are reset there from now, as an opened application's are: a new frame here would
+  // zero the readings its process sends back into them (4.11) before they are read. Each mount's
+  // account under it goes, held by a program of it as it moved or not (an idle application's, an
+  // idle nested mount's), now that its copies here are gone.
+  if (group_ || used_scheduler_) {
+    std::vector<std::shared_ptr<se::frame_account>> accounts;
+    for (const auto &[s, other] : mount_slots_)
+      if (other.account && path_under(s, sub))
+        accounts.push_back(other.account);
+    current_sched().release_accounts(accounts);
   }
   slot.process = m.process;
   slot.processes = m.processes;
