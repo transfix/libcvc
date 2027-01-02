@@ -7325,6 +7325,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   file or the network that runs in the shell's process, in a shell that starts sandbox processes.
   It moves the running application to a process of its own, its programs with it (§6.8, *In a
   process of its own*).
+- **Move to ari at ADDR** (SH17h), beside it, is there when ari was started with `--move-to ADDR`,
+  for an application that runs in the shell's process. It moves the running application to that
+  other ari (§6.8, *Moving one to another ari*). The Windows menu ends with it too, for the whole
+  document, while no application is open in it.
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -9567,7 +9571,85 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
-  A move the setting began and gave up on is not tried again until `own` goes off and on.
+  A move the setting began and gave up on is not tried again until `own` goes off and on. The new
+  process computes the SHA-256 checksum of what came and compares it with the shell's before it
+  restores anything: on a mismatch it refuses the move (*checksum mismatch: sent
+  sha256:&lt;12 hex&gt;, got sha256:&lt;12 hex&gt;*), and the application runs on in the shell.
+- **Moving one to another ari** (SH17h, [ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
+  4.15). An application running in the shell's process moves to another `ari` that is already
+  running, on this machine, another one, or in a browser page, its programs with it as above. The
+  other ari must opt in, and the sender must prove itself to it:
+
+  ```sh
+  # the target: a shell, accepting moves on a loopback port (it makes the token file)
+  ari run --accept-moves 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+  # the source: the same token file; its applications' menus get Move to ari at 127.0.0.1:7781
+  ari run --move-to 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+  ```
+
+  The target makes the token file when there is none: 256 random bits (OpenSSL's, else the
+  system's) in hex, in a file only the user may read from the moment it exists (mode 0600; on
+  Windows an access list of its own for the user and SYSTEM). Either ari refuses a token or key
+  file that other users may read (*the file '…' is open to other users; it must be owner-only
+  (chmod 600)*). For another machine, bind the target to an address the source reaches, or tunnel
+  the loopback port over SSH. Through a relay (the only way for a browser page), both join it
+  with `--relay URL`; the target gives `--accept-moves relay:NAME` and the source `--move-to
+  relay:NAME`.
+  Instead of a shared token, the target can trust keys: `--move-trust KEY` (64 hex digits, or a
+  file of them, one a line) on the target, and `--move-key SPEC` on the source (`device`, the
+  default for `ari move-key`, or `env:VAR` or a file holding a 32-byte seed in hex). `ari
+  move-key` prints the public key to give the target, and ari prints its own (*move key …*) when
+  it starts with one. A browser page proves itself by its device key: its config's
+  `"device_identity": true` keeps one in the browser's storage. The `ari.html` page that moves its
+  applications to a native ari named `desk`, and the one that takes them:
+
+  ```json
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--move-to", "relay:desk",
+             "--move-key", "device"],
+   "device_identity": true}
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--accept-moves", "relay:page",
+             "--move-trust", "<the native ari's move key>"],
+   "device_identity": true}
+  ```
+
+  Both ends of a relay stream must agree on encrypting it. An ari with a device key, built with
+  libsodium, opens and takes only end-to-end encrypted streams; one built without it opens and
+  takes only plain ones. A page has a device key only with `"device_identity": true`. So against
+  a native ari built with libsodium the page needs it, and against one built without, the page
+  must leave it out and prove itself another way (`--move-key env:VAR` or `--move-token
+  env:VAR`, with the value in the config's `env`). Otherwise the stream is refused before the
+  move starts (*this host cannot open an end-to-end encrypted stream (no device key)*, or *this
+  host takes only end-to-end encrypted streams*), and the application runs on at the source.
+  Both ari open the moved application from the same URI, so a page's applications come from
+  links: `https://` on the page's own origin (another origin needs CORS), or `http://` on
+  localhost for a test. A page opens a link with `--net`; a native ari needs `--net` or
+  `--net-allow ORIGIN` too, or it refuses the move (*this host's network is off*).
+
+  The move starts from the menu, or with `(app-move AS [TO])` from the shell's programs;
+  `(document-move [TO])` moves the whole document at the top into the target's shell, and ari
+  quits once the target runs it. Both print what happens on stderr: the source *moving
+  &lt;name&gt; to ari at &lt;to&gt;: sent N bytes, checksum sha256:&lt;12 hex&gt;*, the target
+  *move from &lt;from&gt;: checksum sha256:&lt;12 hex&gt; matches (N bytes)* and *&lt;name&gt;
+  moved here from &lt;from&gt; and runs as '&lt;id&gt;'*, the source *&lt;name&gt; moved to ari at
+  &lt;to&gt; (checksum sha256:&lt;12 hex&gt; matched there)*. On a mismatch the target refuses it
+  and restores nothing (*refused moving &lt;name&gt; here from &lt;from&gt;: checksum mismatch:
+  …*), and the application runs on at the source (*&lt;name&gt; was not moved to ari at
+  &lt;to&gt;: it refused it: checksum mismatch: …*). So it does when the proof does not check,
+  when the target does not accept moves, and when it does not answer in 15 s. The checksum is
+  sealed to the proof (the token's HMAC, or the key's signature), so bytes changed on the way
+  cannot come with a checksum of their own. Over a TCP port ari encrypts nothing it sends (relay
+  streams are encrypted end to end only between two ari with device keys, as above): between
+  machines, tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. For testing on one
+  machine or a LAN you trust, `--move-insecure` on both ari moves with no token or key. The target
+  then takes a move from anyone who reaches it. Both warn at start (*warning: --move-insecure:
+  anyone who reaches ADDR can move a program here to run …*) and on each move (*… may move an
+  application here with no proof of who it is*). The checksum is still checked. A target without
+  the flag refuses such a move (*it was not started with --move-insecure*). The target opens
+  the document from the same URI in a slot of its own shell, with the moved state and its
+  `init:` not run again; what it runs as is the target's to decide from that URI, so a document
+  from a file or the network stays sandboxed there, with no more than the target's slot grants.
+  A program the shell started in it (an action) ends at the source with *did not complete here:
+  it moved to ari at &lt;to&gt;*, and runs on there.
 - **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
   `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
