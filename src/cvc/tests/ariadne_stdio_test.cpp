@@ -219,7 +219,7 @@ TEST(DocumentStdio, InitsReadLineIsAtItsEnd) {
   EXPECT_LT(std::chrono::steady_clock::now() - from, 4s) << "init: waited for a line";
   EXPECT_EQ(d.val("init"), "nil") << d.warnings();
   EXPECT_FALSE(d.art.init_failed()) << d.warnings();
-  EXPECT_TRUE(d.until([&] { return d.val("got") == "first\n"; })) << d.val("got") << d.warnings();
+  EXPECT_TRUE(d.until([&] { return d.val("got") == "first"; })) << d.val("got") << d.warnings();
   in.close_w();
   d.art.clear_stdio();
 }
@@ -336,7 +336,7 @@ TEST(DocumentStdio, StdinIsTheDocumentsAlone) {
   ASSERT_TRUE(d.until([&] { return !d.val("includes.kid.got").empty(); })) << d.warnings();
   EXPECT_EQ(d.val("includes.kid.got"), "nil");
   d.art.run_program("(state-set \"got\" (read-line))");
-  EXPECT_TRUE(d.until([&] { return d.val("got") == "for the document\n"; })) << d.warnings();
+  EXPECT_TRUE(d.until([&] { return d.val("got") == "for the document"; })) << d.warnings();
   in.close_w();
   d.art.clear_stdio();
 }
@@ -468,7 +468,7 @@ TEST(DocumentStdio, AProgramInFlightOverAReloadKeepsItsEnds) {
   EXPECT_TRUE(eventually(
       [&] {
         d.frame();
-        return d.val("got") == "late\n";
+        return d.val("got") == "late";
       },
       10s))
       << "'" << d.val("got") << "' " << d.warnings();
@@ -565,7 +565,7 @@ TEST(DocumentStdio, AReloadKeepsTheLinesReadAheadForTheDocument) {
   Doc d("reload_stdin");
   d.art.set_stdio(edge_stdio(edge));
   d.load(once("(state-set \"got\" (read-line))") + kRoot);
-  ASSERT_TRUE(d.until([&] { return d.val("got") == "one\n"; })) << d.warnings();
+  ASSERT_TRUE(d.until([&] { return d.val("got") == "one"; })) << d.warnings();
   d.write("kid.ari", once("(begin (print \"kid\") (state-set \"done\" 1))") + kRoot);
   d.load("root:\n  - load: kid.ari\n    as: kid\n");
   ASSERT_TRUE(d.until([&] { return d.val("includes.kid.done") == "1"; })) << d.warnings();
@@ -573,7 +573,7 @@ TEST(DocumentStdio, AReloadKeepsTheLinesReadAheadForTheDocument) {
   EXPECT_TRUE(eventually(
       [&] {
         d.frame();
-        return d.val("next") == "two\n";
+        return d.val("next") == "two";
       },
       10s))
       << "'" << d.val("next") << "' " << d.warnings();
@@ -915,9 +915,10 @@ struct Headless {
 // cat: each stdin message back out, until the input ends.
 const std::string kCat = "on_tick: |\n"
                          "  (begin\n"
-                         "    (set m (read-line))\n"
+                         "    (set m (msg-recv \"stdin\"))\n"
                          "    (while (not (is-null m))\n"
-                         "      (begin (msg-send \"stdout\" m) (set m (read-line))))\n"
+                         "      (begin (msg-send \"stdout\" (get-attr m \"payload\"))\n"
+                         "        (set m (msg-recv \"stdin\"))))\n"
                          "    (quit))\n" +
                          std::string(kRoot);
 
@@ -1104,7 +1105,7 @@ TEST(Headless, AProgramSomethingWillWakeHoldsTheRun) {
     end_after(h, 20);
     EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
     late.join();
-    EXPECT_EQ(h.got, "a line\n");
+    EXPECT_EQ(h.got, "a line");
   }
   {
     Headless h("woken_by_a_job");
@@ -1455,7 +1456,7 @@ TEST(Headless, AnOnTickThatQuitIsNotRunAgain) {
   h.read_all();
   EXPECT_EQ(h.run().status, 0) << h.doc->warnings();
   late.join();
-  EXPECT_EQ(h.got, "a\n");
+  EXPECT_EQ(h.got, "a");
 }
 
 TEST(Headless, OnTickRunsAtTheFrameRate) {

@@ -221,8 +221,14 @@ public:
     std::string meta; // the application's
     std::string tag;
   };
-  // The oldest offer not taken yet; false when none is waiting.
+  // The oldest offer not taken yet; false when none is waiting. An offer whose tag is reserved
+  // (reserve_tag) is left for the host.
   bool take_offer(offer &out);
+  // The oldest offer with TAG not taken yet (the host's own streams: an ari move's, ari_move.h).
+  bool take_offer(offer &out, std::string_view tag);
+  // Offers tagged TAG are the host's from now on: take_offer(out) leaves them, so a program's
+  // on-room-stream never sees one.
+  void reserve_tag(const std::string &tag);
   // Grant H's first WINDOW bytes. False, with ERROR, when H is not an offer this host took, or
   // has ended or been accepted.
   bool accept(const std::string &h, std::uint64_t window, std::string &error);

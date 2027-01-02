@@ -635,7 +635,26 @@ TYPED_TEST(StdioBinding, ReadLineGivesThePayload) {
   this->sched.deliver_to_receivers(kIn, line_msg(kIn, "a\n"));
   const int pid = this->start("(read-line)", edge_binding());
   this->run();
-  EXPECT_EQ(this->text(pid), "a\n");
+  EXPECT_EQ(this->text(pid), "a");
+}
+
+// read-line gives a line without its line end: one trailing "\n", and a "\r" before it (Joe,
+// 2026-12-30; ARIADNE_STDIO.md 5.2). A lone "\r", a second "\n" and bytes (stdin read in chunks)
+// stay as they are, and msg-recv on stdin gives the exact payload. It once kept the "\n".
+TYPED_TEST(StdioBinding, ReadLineDropsTheLineEndAndMsgRecvKeepsIt) {
+  for (const char *line : {"a\r\n", "b", "c\n\n", "\n", "d\r", "e\n"})
+    this->sched.deliver_to_receivers(kIn, line_msg(kIn, line));
+  value_t chunk = line_msg(kIn, "");
+  for (auto &[k, v] : **std::get_if<dict_ptr>(&chunk.v))
+    if (k == "payload")
+      v = value_t(bytes_value{"f\n"});
+  this->sched.deliver_to_receivers(kIn, chunk);
+  const int pid = this->start(R"S((json-encode (list (read-line) (read-line) (read-line)
+    (read-line) (read-line) (get-attr (msg-recv "stdin") "payload")
+    (let ((b (read-line))) (list (type-of b) (bytes.length b))))))S",
+                              edge_binding());
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["a","b","c\n","","d\r","e\n",["bytes",2]])");
 }
 
 TYPED_TEST(StdioBinding, ATopLevelReadLineParksUntilALineComes) {
@@ -646,9 +665,9 @@ TYPED_TEST(StdioBinding, ATopLevelReadLineParksUntilALineComes) {
   EXPECT_EQ(this->waiting_on(pid), "msg " + kIn) << "as msg-recv's receive shows";
   EXPECT_EQ(this->sched.get_channel_stats(kIn).receivers, 1u);
   EXPECT_TRUE(b->used(stdio_name::in)) << "an edge starts its reader now";
-  this->sched.deliver_to_receivers(kIn, line_msg(kIn, "b\n"));
+  this->sched.deliver_to_receivers(kIn, line_msg(kIn, "b\r\n"));
   this->run();
-  EXPECT_EQ(this->text(pid), "b\n");
+  EXPECT_EQ(this->text(pid), "b") << "a parked read-line drops the line end too";
 }
 
 TYPED_TEST(StdioBinding, ANestedReadLineParksAndGivesThePayload) {
@@ -657,7 +676,7 @@ TYPED_TEST(StdioBinding, ANestedReadLineParksAndGivesThePayload) {
   ASSERT_EQ(this->status(pid), process_status::waiting);
   this->sched.deliver_to_receivers(kIn, line_msg(kIn, "c\n"));
   this->run();
-  EXPECT_EQ(this->text(pid), "got c\n");
+  EXPECT_EQ(this->text(pid), "got c");
 }
 
 TYPED_TEST(StdioBinding, ReadLineGivesNilAfterADoneClose) {
@@ -667,7 +686,7 @@ TYPED_TEST(StdioBinding, ReadLineGivesNilAfterADoneClose) {
       this->start(R"S((json-encode (list (read-line) (read-line))))S", edge_binding());
   const int parked = this->start(R"S((json-encode (list (read-line))))S", edge_binding());
   this->run();
-  EXPECT_EQ(this->text(drained), R"(["x\n",null])");
+  EXPECT_EQ(this->text(drained), R"(["x",null])");
   EXPECT_EQ(this->text(parked), "[null]");
 }
 
@@ -1221,7 +1240,7 @@ TYPED_TEST(StdioPump, ALineReachesAWaitingReadLineAndEndStdinEndsIt) {
   EXPECT_TRUE(pump.end_stdin());
   EXPECT_FALSE(pump.end_stdin()) << "once";
   this->run();
-  EXPECT_EQ(this->text(pid), R"(["one\n","two",null])");
+  EXPECT_EQ(this->text(pid), R"(["one","two",null])");
 }
 
 TYPED_TEST(StdioPump, DrainTakesUpToItsBoundAndAdmitsAParkedPrint) {

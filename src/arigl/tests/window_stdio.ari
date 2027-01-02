@@ -6,8 +6,9 @@ init: (print "from init" 1)
 on_tick: |
   (if (= (state-get "includes.kid.done") "1")
       (begin
-        (set m (read-line))
-        (while (not (is-null m)) (begin (msg-send "stdout" m) (set m (read-line))))
+        (set m (msg-recv "stdin"))
+        (while (not (is-null m))
+          (begin (msg-send "stdout" (get-attr m "payload")) (set m (msg-recv "stdin"))))
         (eprint "an error")
         (quit 3))
       #f)

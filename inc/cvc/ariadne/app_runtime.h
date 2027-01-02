@@ -47,13 +47,6 @@ class ScriptEngine; // a scripting host's language engine (script_engine.h)
 class ScriptLane;
 struct world_rules; // what a world's avatars move under (world_rules.h)
 
-// docs/ARIADNE.md §13: whether a load warning says only that this host lacks an entry the
-// document (or one of its modules) listed as optional in requires: ("optional requirement NAME
-// is not available on this host"; a leading "ari: " is allowed). `ari test` and `arigl test`
-// report such a warning as a note and do not fail the document on it: the document said it copes,
-// and (has? NAME) tells its programs.
-bool is_optional_requirement_warning(std::string_view warning);
-
 class AppRuntime {
 public:
   // Build a Runtime over `app`'s state at `prefix`. `scene` is the optional 3D-scene

@@ -1830,6 +1830,10 @@ void encode_process_impl(value_writer &w, cvc::state &node, const process &proc)
   used("message_bytes").value(std::to_string(proc.message_bytes));
   used("heap_bytes").value(std::to_string(proc.heap_bytes));
   used("heap_measurements").value(std::to_string(proc.heap_measurements));
+  // The steps and the allocation since its last measurement, which decide when the next is due:
+  // restored, it measures at the step it would have, and takes the data steps it would have.
+  used("heap_steps").value(std::to_string(proc.heap_steps));
+  used("heap_alloc_bytes").value(std::to_string(proc.heap_alloc_bytes));
   used("async_calls").value(std::to_string(proc.async_calls));
   used("async_time").value(number_text(proc.async_time));
   used("async_cpu_time").value(number_text(proc.async_cpu_time));
@@ -1994,6 +1998,8 @@ process_ptr decode_process_impl(part_reader &p, cvc::state &node) {
     proc->message_bytes = child_u64(used, "message_bytes");
     proc->heap_bytes = child_u64(used, "heap_bytes");
     proc->heap_measurements = child_u64(used, "heap_measurements");
+    proc->heap_steps = child_u64(used, "heap_steps"); // 0 in an older snapshot, as it was
+    proc->heap_alloc_bytes = child_u64(used, "heap_alloc_bytes");
     proc->async_calls = child_u64(used, "async_calls");
     proc->async_time = child_double(used, "async_time");
     proc->async_cpu_time = child_double(used, "async_cpu_time");

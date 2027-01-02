@@ -139,7 +139,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       # as written, and a --proc-env value holding '""' arrives as given. An argument that reads
       # as a --proc-* flag only in the ANSI code page (U+FF0D as '-'), a value that two
       # arguments read the same in it (both '??'), or one that it splits in two (U+3000 as a
-      # space) stops the host.
+      # space) stops the host. Each comes before -e: after the script a word is the script's
+      # (script_args.h), and no flag of cvc exec's.
       file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _here)
       file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_proc_cmd_$<CONFIG>.bat"
            CONTENT "@\"$<TARGET_FILE_DIR:cvc-cli>\"\\$<TARGET_FILE_NAME:cvc-cli> exec --proc-allow \"${_echo} env {word}\" --proc-env \"CVC_PROC_MSG=say \"\"hi there\"\"\" -e \"(str-concat \"\"got:\"\" (get-attr (proc-run \"\"${_echo}\"\" (list \"\"env\"\" \"\"CVC_PROC_MSG\"\")) \"\"stdout\"\"))\"\r\n")
@@ -162,7 +163,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       set(_acp "${CMAKE_MATCH_1}")
       if(_acp MATCHES "^(874|125[0-8])$")
         add_test(NAME cvc_exec_proc_flag_only_in_the_code_page
-                 COMMAND cvc-cli exec -e "(+ 1 2)" "－－proc-allow-any")
+                 COMMAND cvc-cli exec "－－proc-allow-any" -e "(+ 1 2)")
         set_tests_properties(cvc_exec_proc_flag_only_in_the_code_page PROPERTIES
           PASS_REGULAR_EXPRESSION "reads as the flag '--proc-allow-any' only in the ANSI code page")
         add_test(NAME cvc_exec_proc_env_read_two_ways
@@ -173,9 +174,9 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       endif()
       if(_acp MATCHES "^(1250|1252|1254)$")
         # U+3000 inside one argument, unquoted: the C runtime splits it there, so a flag would be
-        # text the caller passed as part of the expression.
+        # text the caller passed as part of another option's value.
         add_test(NAME cvc_exec_proc_split_in_the_code_page
-                 COMMAND cvc-cli exec -e "x　--proc-allow-any")
+                 COMMAND cvc-cli exec --name "x　--proc-allow-any" -e "(+ 1 2)")
         set_tests_properties(cvc_exec_proc_split_in_the_code_page PROPERTIES
           PASS_REGULAR_EXPRESSION "which the C runtime read as")
       endif()

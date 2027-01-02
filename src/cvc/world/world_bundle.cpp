@@ -451,6 +451,19 @@ city_bundle_files city_bundle_bytes(app &ctx, const world_geometry &world,
                                  {"max_x", jnum(info.region->max_x)},
                                  {"max_y", jnum(info.region->max_y)}},
                                 "  ")});
+  if (info.geo) {
+    const city_bundle_geo &g = *info.geo;
+    if (g.epsg <= 0)
+      throw std::invalid_argument("city_bundle_bytes: geo has no EPSG code");
+    m.push_back({"geo", jobj({{"crs", jstr("EPSG:" + std::to_string(g.epsg))},
+                              {"origin", jobj({{"easting", jnum(g.origin_easting)},
+                                               {"northing", jnum(g.origin_northing)}})},
+                              {"bbox", jobj({{"south", jnum(g.south)},
+                                             {"west", jnum(g.west)},
+                                             {"north", jnum(g.north)},
+                                             {"east", jnum(g.east)}})}},
+                             "  ")});
+  }
   if (!info.generator.name.empty()) {
     const city_bundle_generator &gen = info.generator;
     const std::string params = gen.params.empty() ? "{}" : gen.params;
@@ -661,6 +674,20 @@ city_bundle load_city_bundle_v2(app &ctx, const city_bundle_reader &read, const 
     if (m.get_child_optional("region"))
       out.region = city_bundle_region{jget(m, "region.min_x"), jget(m, "region.min_y"),
                                       jget(m, "region.max_x"), jget(m, "region.max_y")};
+    if (const auto g = m.get_child_optional("geo")) {
+      const std::string crs = g->get<std::string>("crs", "");
+      if (crs.rfind("EPSG:", 0) != 0)
+        throw std::runtime_error("world.json: geo.crs is not an EPSG code");
+      city_bundle_geo geo;
+      geo.epsg = std::stoi(crs.substr(5));
+      geo.origin_easting = jget(*g, "origin.easting");
+      geo.origin_northing = jget(*g, "origin.northing");
+      geo.south = jget(*g, "bbox.south");
+      geo.west = jget(*g, "bbox.west");
+      geo.north = jget(*g, "bbox.north");
+      geo.east = jget(*g, "bbox.east");
+      out.geo = geo;
+    }
     if (const auto g = m.get_child_optional("generator")) {
       out.generator.name = g->get<std::string>("name", "");
       out.generator.version = g->get<std::string>("version", "");

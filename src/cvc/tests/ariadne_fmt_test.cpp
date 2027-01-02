@@ -120,6 +120,20 @@ std::string handlers(const LoadResult &r) {
   return s;
 }
 
+// The steps of each scripted test the loader read (a clew one's code already read into
+// s-expressions): a run: step's program and a wait:'s expression as the forms they read as, and
+// every other step as it is written.
+std::string steps(const LoadResult &r) {
+  std::string s;
+  for (const auto &[name, script] : r.test_inputs)
+    for (const InputStep &st : script.steps) {
+      const bool code = st.kind == InputStep::Kind::Run ||
+                        (st.kind == InputStep::Kind::Wait && st.until == InputStep::Until::Expr);
+      s += name + "> " + (code ? forms_or_why(st.source) : st.text + "\n");
+    }
+  return s;
+}
+
 // Where `a` and `b` first differ: the line, and each one's text of it and the next two.
 std::string first_difference(const std::string &a, const std::string &b) {
   std::istringstream x(a), y(b);
@@ -264,6 +278,85 @@ TEST(AriFmt, AClewTagIsConvertedAndDropped) {
             "dsl: clew\n"
             "root:\n"
             "  - button: { text: go, on: !clew   state-set \"a\" 1 }\n");
+}
+
+// The code in a document's tests is converted both ways, as its program blocks are: the run: of a
+// test written as a map, and a scripted test's run: steps and wait: expressions, a wait: written as
+// an expression, a wait: on a path ((ref "p") prints as @p) and an until:. A step's other fields
+// (a key, typed text, a target, a frame count, a timeout) stay as written. The clew loads as the
+// same steps, and a wait: read from clew is named as written.
+TEST(AriFmt, ATestsCodeConvertsBothWays) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = "meta: { name: steps, min_libcvc: \"0.0.0\" }\n"
+                          "init: (state-set \"p.n\" 1)\n"
+                          "root:\n"
+                          "  - text: probe\n"
+                          "tests:\n"
+                          "  steps:\n"
+                          "    - key: Tab\n"
+                          "    - type: (not code)\n"
+                          "    - click: {text: \"(not code)\", timeout: 2}\n"
+                          "    - wait: 2\n"
+                          "    - wait: (= (state-get \"p.n\") 1)\n"
+                          "    - wait: (ref \"p.n\")\n"
+                          "    - wait: {until: (> (state-get \"p.n\") 0), timeout: 1}\n"
+                          "    - wait: {text: \"(not code)\"}\n"
+                          "    - run: (assert (= (state-get \"p.n\") 1) \"one\")\n"
+                          "    - run: |\n"
+                          "        (state-set \"p.n\" 2)\n"
+                          "        (assert (= (state-get \"p.n\") 2))\n"
+                          "  map: {run: (assert (= 1 1)), max_steps: 100}\n";
+  const std::string clew = formatted(doc, fmt_to::clew);
+  EXPECT_EQ(clew, "meta: { name: steps, min_libcvc: \"0.0.0\" }\n"
+                  "dsl: clew\n"
+                  "init: state-set \"p.n\" 1\n"
+                  "root:\n"
+                  "  - text: probe\n"
+                  "tests:\n"
+                  "  steps:\n"
+                  "    - key: Tab\n"
+                  "    - type: (not code)\n"
+                  "    - click: {text: \"(not code)\", timeout: 2}\n"
+                  "    - wait: 2\n"
+                  "    - wait: = (state-get \"p.n\") 1\n"
+                  "    - wait: '@p.n'\n"
+                  "    - wait: {until: (state-get \"p.n\") > 0, timeout: 1}\n"
+                  "    - wait: {text: \"(not code)\"}\n"
+                  "    - run: assert (= (state-get \"p.n\") 1) \"one\"\n"
+                  "    - run: |\n"
+                  "        state-set \"p.n\" 2\n"
+                  "        assert (= (state-get \"p.n\") 2)\n"
+                  "  map: {run: assert (= 1 1), max_steps: 100}\n");
+  // Back, it is the original formatted: (ref "p.n") is written @p.n, which a wait: takes too.
+  const std::string back = formatted(clew, fmt_to::sexp);
+  EXPECT_EQ(back, formatted(doc));
+  EXPECT_NE(back.find("    - wait: '@p.n'\n"), std::string::npos) << back;
+  EXPECT_FALSE(fmt(clew).changed);
+  EXPECT_FALSE(fmt(back).changed);
+  // Each loads as the same steps and the same test map, without a warning.
+  cvc::app a, b, c;
+  const LoadResult was = load_string(a, doc), now = load_string(b, clew),
+                   then = load_string(c, back);
+  for (const LoadResult *r : {&was, &now, &then}) {
+    ASSERT_TRUE(r->ok) << r->error;
+    EXPECT_TRUE(r->warnings.empty()) << r->warnings.front();
+    ASSERT_EQ(r->test_inputs.count("steps"), 1u);
+    ASSERT_EQ(r->test_inputs.at("steps").steps.size(), 10u);
+    ASSERT_EQ(r->tests.size(), 2u);
+  }
+  EXPECT_EQ(steps(now), steps(was));
+  EXPECT_EQ(steps(then), steps(was));
+  EXPECT_EQ(forms(now.tests[1].program, se::text_dialect::sexp),
+            forms(was.tests[1].program, se::text_dialect::sexp));
+  EXPECT_EQ(now.tests[1].max_steps, 100u);
+  // A wait: read from clew is named in a report as written.
+  const std::vector<InputStep> &st = now.test_inputs.at("steps").steps;
+  EXPECT_EQ(st[4].source, "(= (state-get \"p.n\") 1)");
+  EXPECT_EQ(st[4].text, "wait: = (state-get \"p.n\") 1");
+  EXPECT_EQ(st[5].source, "@p.n");
+  EXPECT_EQ(st[6].text, "wait: {until: (state-get \"p.n\") > 0, timeout: 1}");
+  EXPECT_EQ(st[3].text, "wait: 2");
+  EXPECT_EQ(was.test_inputs.at("steps").steps[4].text, "wait: (= (state-get \"p.n\") 1)");
 }
 
 // dsl: sexp becomes dsl: clew where it is; with no meta:, dsl: clew goes before the first key; a
@@ -443,7 +536,8 @@ TEST(AriFmt, TheCommand) {
 }
 
 // Every .ari in the repository: converted to clew, it loads as the same programs (its program
-// blocks, and the handlers and predicates of its widgets, keys and scene nodes), and so does the
+// blocks, the handlers and predicates of its widgets, keys and scene nodes, and the steps of its
+// scripted tests), and so does the
 // clew converted back. One conversion each way settles the text: converted back and to clew again,
 // it is the same clew, but for a one-line program that fits in clew and not as s-expressions,
 // which comes back a literal block and stays one, so the text is settled a round later. Formatting
@@ -480,6 +574,7 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
       s += forms(*t, se::text_dialect::sexp) + "--\n";
     for (const TestSpec &t : r.tests)
       s += t.name + ": " + forms(t.program, se::text_dialect::sexp);
+    s += steps(r);
     for (const FunctionDef &f : r.functions)
       s += f.name + "= " + forms(f.source, se::text_dialect::sexp);
     return s;
