@@ -3469,6 +3469,10 @@ struct Runtime::Impl {
   // links to `target` resolved against the mount's PARENT scope (leading '/' = app root).
   void wire_holes(const std::string &parent_prefix, const std::string &sub_prefix,
                   const std::vector<LinkHole> &links);
+  // Tear down the holes in every mount at or under `under` ("" all of them). The walk plants them
+  // afresh, from the tree it draws, as it next meets each mount: called where that tree is another
+  // one (a reload of the document or of a mounts: entry's) and where a mounts: entry closes.
+  void clear_holes(const std::string &under);
 
   // §12 load: sub-prefixes whose mounted fragment's init: has already run. Init is a ONE-SHOT
   // seed, so unlike wired_mounts this is NOT cleared on a reconcile — the fragment's init runs
@@ -8875,16 +8879,7 @@ void Runtime::Impl::render() {
     // fragment re-mounted at the same sub-prefix cannot inherit a grant the new manifest omits
     // (clearLink turns the hole back into a plain, sandboxed local node). Re-wiring happens as
     // this same frame walks the new tree, so there is no window where a stale grant is live.
-    cvc::state &root_state = cvc::state::instance(app);
-    for (const std::string &hole : planted_holes) {
-      try {
-        if (cvc::state *n = root_state.findDescendant(hole))
-          n->clearLink();
-      } catch (const std::exception &) {
-      }
-    }
-    planted_holes.clear();
-    wired_mounts.clear();
+    clear_holes(std::string());
     clear_settings_holes(std::string()); // ARIADNE_SHELL.md 4.8 planted afresh as the walk meets
                                          // each mount
     data_bound_.clear(); // the new tree's load:s bind theirs as they first draw
@@ -10992,6 +10987,7 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
     DataStore::of(app)->set_base(e->first, std::string());
     e = mount_bases_.erase(e);
   }
+  clear_holes(sub);          // §12 what its modules were granted: another text may open here
   clear_settings_holes(sub); // 4.8 what it reached of the shared settings
   for (auto e = badges_.begin(); e != badges_.end();) // 4.12 (SH14) its badge
     e = path_under(e->first, sub) ? badges_.erase(e) : std::next(e);
@@ -13871,7 +13867,12 @@ bool Runtime::Impl::reconcile_mounts_once() {
     return true;
   }
   bool changed = false;
+  std::vector<std::string> reread; // the applications parsed again in this pass
   for (const Want &x : want) {
+    // A slot in the tree one of them had went with that tree: the next pass plans the new one's.
+    if (std::any_of(reread.begin(), reread.end(),
+                    [&](const std::string &sub) { return path_under(x.scope, sub); }))
+      continue;
     const auto it = mount_slots_.find(x.sub);
     if (it == mount_slots_.end()) {
       MountSlot slot;
@@ -13941,6 +13942,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
       s.sources = std::move(r.sources);
       s.canonical = r.canonical;
       s.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
+      reread.push_back(x.sub);
+      clear_holes(x.sub); // §12 the old text's grants: this frame's walk plants the new one's
       if (!s.wrapper->app_name.empty())
         s.name = s.wrapper->app_name;
       // 4.5, 4.6 what it holds now, and its command line as the new text has it; its origins also
@@ -14368,6 +14371,22 @@ void Runtime::Impl::sync_settings_holes(const std::string &parent, const std::st
     settings_holes_.erase(sub);
   else
     settings_holes_[sub] = std::move(want);
+}
+
+void Runtime::Impl::clear_holes(const std::string &under) {
+  cvc::state &root = cvc::state::instance(app);
+  const auto in = [&](const std::string &path) { return under.empty() || path_under(path, under); };
+  std::erase_if(planted_holes, [&](const std::string &hole) {
+    if (!in(hole))
+      return false;
+    try {
+      if (cvc::state *n = root.findDescendant(hole))
+        n->clearLink();
+    } catch (const std::exception &) {
+    }
+    return true;
+  });
+  std::erase_if(wired_mounts, in);
 }
 
 void Runtime::Impl::clear_settings_holes(const std::string &under) {
