@@ -958,7 +958,7 @@ bool stdio_edge::queue(stdio_name n, std::string_view bytes, bool escape) {
 bool stdio_edge::writer_detached() const {
 #if CVC_STDIO_EDGE_THREADS
   std::lock_guard<std::mutex> lock(s_->m);
-  return s_->writer_detached;
+  return s_->writer_detached && !s_->writer_done;
 #else
   return false;
 #endif

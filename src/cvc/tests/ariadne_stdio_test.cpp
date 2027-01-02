@@ -789,6 +789,8 @@ TEST(LiveWarningsStdio, AStderrFloodToAFullPipeNeverStallsTheFrame) {
   EXPECT_FALSE(live.flush(0.05)) << "the pipe took 2 MB";
   live.use_edge(nullptr);
   EXPECT_FALSE(edge.finish(100ms));
+  err.close_r(); // ends the write the edge left behind, before its descriptor is closed
+  EXPECT_TRUE(eventually([&] { return !edge.writer_detached(); }));
 }
 
 namespace {
@@ -882,6 +884,11 @@ struct Headless {
     join();
   }
   void feed(std::string bytes) { feeder.emplace(in, std::move(bytes)); }
+  // The reader leaves, which ends a write the edge left behind: before its descriptor is closed.
+  void end_write() {
+    out.close_r();
+    EXPECT_TRUE(eventually([&] { return !edge->writer_detached(); }));
+  }
   void read_all() {
     reads = std::thread([this] { got = slurp(out.r); });
     hears = std::thread([this] { said = slurp(err.r); });
@@ -1259,7 +1266,7 @@ TEST(Headless, WhatItsHostGivesLastDoesNotHoldTheExit) {
     if (!reads) {
       const HeadlessExit how = run_headless(h.doc->art, h.options);
       EXPECT_FALSE(how.written);
-      h.out.close_r(); // ends the write the edge left behind
+      h.end_write();
     } else {
       EXPECT_TRUE(h.run().written);
       const std::string last = "[beside] " + std::string(4000, 'y') + "\n";
@@ -1380,7 +1387,7 @@ TEST(Headless, TheExitGivesUpOnAReaderThatStopped) {
   EXPECT_LT(std::chrono::steady_clock::now() - from, 20s);
   EXPECT_EQ(how.status, 2) << h.doc->warnings();
   EXPECT_FALSE(how.written);
-  h.out.close_r(); // ends the write the edge left behind
+  h.end_write();
 }
 
 // on_tick: is paced by the frame rate, whatever else goes on.

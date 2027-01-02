@@ -3346,7 +3346,7 @@ bool async_scheduler::snapshot(int pid, cvc::state &node, bool by_verb) const {
 }
 
 std::string async_scheduler::channel_wait_refusal(const process &p, bool by_verb,
-                                                 bool host_stdio) const {
+                                                  bool host_stdio) const {
   // IO-2's own Q6 (b): a binding names keys of this host's edge, which a snapshot can't carry.
   // The verb takes one that names nothing else (only_host_edge), since its restore gives the
   // process a binding again, but not a read of the edge's stdin under way: that key may have no

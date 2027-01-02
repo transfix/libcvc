@@ -923,10 +923,10 @@ bool has_widget_type(cvc::app &app, const std::string &type);
 // 4.11/4.12): past it the script is stopped, as its programs would be. `cov_text`, when not empty,
 // is the script's own text, which document coverage counts the run against when `script` has its
 // scope's functions ahead of it (FunctionScope::prelude).
-// `out`, when set, is where the script's stdout and stderr go (DocumentStdio::sink's for its scope):
-// print, eprint and (msg-send "stdout" ...) of it and its children, as they come; its stdin is at
-// its end. The time a full sink makes it wait isn't the script's. Without one, print writes to
-// stdout.
+// `out`, when set, is where the script's stdout and stderr go (DocumentStdio::sink's for its
+// scope): print, eprint and (msg-send "stdout" ...) of it and its children, as they come; its stdin
+// is at its end. The time a full sink makes it wait isn't the script's. Without one, print writes
+// to stdout.
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},

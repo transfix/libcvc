@@ -214,7 +214,7 @@ public:
   /// that write may still arrive). Once: a later finish or shutdown does nothing. set_wake's
   /// callback is never called again once this returns.
   bool finish(std::chrono::milliseconds limit);
-  /// Whether finish left the writer in a write it couldn't end (tests).
+  /// Whether finish left the writer in a write it couldn't end, and which hasn't ended since.
   bool writer_detached() const;
   /// Whether finish gave up while a write to `n` waited for a reader that had stopped reading, or
   /// to the other output where the two are one pipe or file (2>&1).

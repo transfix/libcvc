@@ -112,6 +112,7 @@
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
 #include <cvc/media/voice_mixer.h> // the mix the output's device pulls
 #include <cvc/net/browser.h>
+#include <cvc/state/state_exec/builtins.h> // fd_is_terminal
 #include <filesystem> // --shell: the shell document and its catalog
 #include <random>     // std::random_device — the conference node id's per-launch suffix
 #include <set>
@@ -150,7 +151,6 @@
 #include <cvc/state/state.h>              // cvc::state::instance — conference media state keys
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // load_device_seed, state_device_signer
-#include <cvc/state/state_exec/builtins.h> // fd_is_terminal
 #include <cvc/state/state_identity.h>   // default_device_id, valid_room_token
 #if CVC_ENABLE_WS
 #include <cvc/state/state_transport_ws.h>
