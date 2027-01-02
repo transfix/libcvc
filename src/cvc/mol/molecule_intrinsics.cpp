@@ -16,9 +16,11 @@
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
+#include <cvc/mol/pockets.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
+#include <cvc/mol/surface_function.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -448,6 +450,56 @@ job_op molecule_surface_op(sliced_threading threading) {
   return op;
 }
 
+job_op molecule_pockets_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::pocket_params, mol::pocket_result>(
+      "mol.pockets", 1,
+      [](const job_call &c, const mol::pocket_params &p) {
+        return mol::pockets_job(c.app(), c.input_as<geometry>(0), p);
+      },
+      [](mol::pocket_result &&r) {
+        const auto triangles = static_cast<std::int64_t>(r.mesh.num_tris());
+        std::vector<se::value_t> box;
+        for (double v : r.box)
+          box.emplace_back(v);
+        return se::make_dict({{"mesh", object(std::move(r.mesh), "cvc::geometry")},
+                              {"shell", object(std::move(r.shell), "cvc::geometry")},
+                              {"field", object(std::shared_ptr<const volume>(
+                                                   std::make_shared<volume>(std::move(r.field))),
+                                               "cvc::volume")},
+                              {"triangles", se::value_t(triangles)},
+                              {"area", se::value_t(r.area)},
+                              {"volume", se::value_t(r.volume)},
+                              {"isovalue", se::value_t(r.isovalue)},
+                              {"clipped", se::value_t(r.clipped)},
+                              {"box", se::make_list(std::move(box))}});
+      },
+      [](const job_call &c, const mol::pocket_params &) { return subject_of(c, "a surface"); });
+  op.threading = threading;
+  return op;
+}
+
+job_op molecule_surface_function_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::surface_function_params, mol::surface_function_result>(
+      "mol.surface-function", 2,
+      [](const job_call &c, const mol::surface_function_params &p) {
+        return mol::surface_function_job(c.app(), *c.input_as<mol::molecule>(0),
+                                         c.input_as<geometry>(1), p);
+      },
+      [](mol::surface_function_result &&r) {
+        return se::make_dict({{"surface", object(std::move(r.surface), "cvc::geometry")},
+                              {"min", se::value_t(r.min)},
+                              {"max", se::value_t(r.max)},
+                              {"low", se::value_t(r.low)},
+                              {"high", se::value_t(r.high)},
+                              {"flat", se::value_t(static_cast<std::int64_t>(r.flat))}});
+      },
+      [](const job_call &c, const mol::surface_function_params &) {
+        return subject_of(c, "a molecule");
+      });
+  op.threading = threading;
+  return op;
+}
+
 // mol.skin's and mol.populate's points: a data object (what mol.f2d takes), and their counts.
 std::vector<std::pair<std::string, se::value_t>> points_entries(mol::f2d_points &&p) {
   std::int64_t skin = 0;
@@ -663,6 +715,8 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
   register_job_op(env, ictx, app, molecule_colored_blur_op());
   register_job_op(env, ictx, app, molecule_ses_op());
   register_job_op(env, ictx, app, molecule_surface_op());
+  register_job_op(env, ictx, app, molecule_pockets_op());
+  register_job_op(env, ictx, app, molecule_surface_function_op());
   register_job_op(env, ictx, app, molecule_skin_op());
   register_job_op(env, ictx, app, molecule_populate_op());
   register_job_op(env, ictx, app, molecule_view_op());

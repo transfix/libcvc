@@ -6632,6 +6632,8 @@ around it trimmed: `"1"`, `"true"`, `"yes"`, `"on"` or `"#t"`; `"0"`, `"false"`,
 | `mol.colored-blur` | molecule | `{density red green blue}` |
 | `mol.ses` | molecule | a volume: the solvent-excluded surface's distance field |
 | `mol.surface` | volume | `{mesh triangles area volume isovalue}` |
+| `mol.pockets` | geometry | `{mesh shell field triangles area volume isovalue clipped box}` |
+| `mol.surface-function` | molecule, geometry | `{surface min max low high flat}` |
 | `mol.skin` | molecule, geometry | `{points interior skin}` |
 | `mol.populate` | molecule | `{points interior skin boundary dims}` |
 | `mol.view` | molecule | `{spheres sticks cartoon atoms bonds residues}` |
@@ -6666,6 +6668,39 @@ around it trimmed: `"1"`, `"true"`, `"yes"`, `"on"` or `"#t"`; `"0"`, `"false"`,
   `mesh` is a geometry, its triangles facing out, and is empty with `mesh` 0; `triangles` is its
   triangle count. `area` (Å²) and `volume` (Å³, where the field is at least `isovalue`) are the
   field's, the same with or without a mesh.
+- `mol.pockets`' input is a geometry, the surface to close (`mol.surface`'s `mesh`), as a data
+  object or a state path. Params: `dims` ((65 65 65); three, each at least 2), `distance` (4 Å;
+  above 0), `isovalue` (0; finite), `scale` (2; at least 1), `box` (as `mol.blur`'s, in place of the
+  surface's scaled bounds), `mesh` (true), `texmol_quirks` (false). The surface is grown by
+  `distance` and shrunk back by it, so a cleft too narrow for a ball of that radius to back out of
+  is bridged (`scale` is a floor: the grid grows until it holds the closing, as TexMol's own
+  distance transform did): `field` is the closing's field outside the molecule, `mesh` its isosurface at
+  `isovalue` (the pockets, facing out; empty with `mesh` 0), `shell` the dilation's edge, `volume`
+  (Å³) what the pockets hold and `area` (Å²) their surfaces'. A surface with no cleft at all has no
+  pockets. `clipped` is true where the shell reached the grid's faces, so the closing was cut off
+  there; `box` is the grid's bounds. Needs a host built with both the distance fields and the
+  isosurfacer, else a `RuntimeError`. `texmol_quirks` is TexMol's own chain, which is not this
+  closing: it wants clearance from the molecule and `distance` + 1.5 Å of depth inside the
+  dilation's edge, so its surfaces stand off the molecule and a narrower pocket goes unreported. Its
+  field holds whole Ångströms only, because the minimum it took was an integer one, so the 1.5 it
+  contours is really 2 Å of clearance ([`pockets.h`](../inc/cvc/mol/pockets.h) says more).
+- `mol.surface-function` takes two inputs, a molecule and a geometry (a surface of it, usually
+  `mol.surface`'s `mesh`), each a data object or a state path. Params: `value`
+  (`charge_density`, or `charge_average`, `mean_curvature`, `gaussian_curvature`, `k1`, `k2`),
+  `blobbiness` (-2.3442), `cutoff` (1e-3; above 0), `distance` (12.5 Å; above 0), `colormap`
+  (empty, for none; or one of `mol.view`'s), `range` (two, the colour's ends, in place of the
+  values'), `robust` (false), `normals` (false), `curvatures` (false). The value is computed at every
+  vertex from the atoms' own sum of Gaussians -- the charges summed by that density or averaged
+  within `distance`, or a curvature of the function's level set through the vertex -- and comes back
+  as `surface`, a copy of the input with the values in its function channel, coloured by `colormap`
+  over [`low`, `high`]; `min` and `max` are the values' range and `flat` is how many vertices no
+  atom reached (they are 0, and keep the normal they came with). `normals` writes the level set's
+  normal at each vertex and `curvatures` its two principal curvatures, whatever `value` asked for.
+  The curvatures' sign is TexMol's: the normal is ∇φ, which points into the molecule, so a ball of
+  radius R has a mean curvature of −1/R and the numbers run negative outside a convex surface.
+  [`surface_function.h`](../inc/cvc/mol/surface_function.h) holds what TexMol's Curvatures and
+  ColorSurfaceByFunction did, and what differs: its per-atom cutoff was 1e-20, and it coloured a
+  positive charge blue.
 - `mol.skin`'s surface is a geometry with a normal for each vertex, or faces to make them from
   (`mol.surface`'s `mesh`). Params: `probe_radius` (1.1 Å; at least 0), `band_width` (0.6 Å; at
   least 0), `clash_distance` (1.1 Å; above 0). `points` holds the atoms' centres, then each vertex

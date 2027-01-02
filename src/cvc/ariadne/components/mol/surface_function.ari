@@ -1,0 +1,194 @@
+# surface_function.ari — a REUSABLE Ariadne component: a number at every point of a molecular
+# surface, and the colours for it (cvc::mol::surface_function; docs/roadmap/
+# TEXMOL-F2DOCK-ARISRV-ROADMAP.md §8's T6). TexMol's Curvatures and ColorSurfaceByFunction, and its
+# ConstructCurvaturesDialog, which is what this window is.
+#
+# It views a molecule and a surface the app put on the state tree (data.<source>.molecule, and
+# data.<source>.<item>: the mesh cvc://components/mol/surface.ari leaves as a dataset's output
+# `surface`, or any geometry the app loaded) and never loads a file: opening one is the app's job.
+# Run values that surface beside the frame as one job (mol.surface-function-start) whose progress is
+# in the window. Stop ends the job at its next step. When it is done, (mol-surface-function-step)
+# puts the valued surface beside the original on the same tree, the result dataset's output
+# `valued_surface` (data-put), where a scene node draws it:
+#     - node: valued                                 # the surface, coloured by the value
+#       source: { data: mol, item: valued_surface }
+# The values themselves ride on that geometry's scalar channel, so a node can also colour it its own
+# way; Colormap empty leaves the vertices uncoloured and the numbers alone.
+#
+# WHAT THE NUMBER IS (Value): charge_density, the charges' Gaussians summed (TexMol's mode 0);
+# charge_average, the mean charge within Distance (its mode 1); or the surface's curvature where it
+# is those Gaussians' level set -- mean_curvature, gaussian_curvature, k1 or k2. A PDB file's
+# charges come from the residue-atom table, a PQR file's from the file itself.
+#
+# The numbers are under <job>.info.*: min and max (the values'), low and high (what the colours' ends
+# stand for, which Range or Robust may move) and flat -- points no atom reaches, whose value is 0
+# and whose colour is whatever 0 is in [low, high].
+#
+# The parameters are the op's table, in PP1's generated panel, seeded from the table
+# (params.defaults) the first time: <job>.params.* surface_function_params'
+# (cvc/mol/surface_function.h, cvc://components/params/mol_surface_function_panel.ari).
+#
+# Import the file for its unit and its functions:
+#   surface_function   the window
+#       args: source (molecule)  the dataset holding the molecule and the surface (data.<source>)
+#             item (surface)     its output with the surface to value
+#             result (molecule)  the dataset the valued surface goes in, as its output
+#                                `valued_surface`: beside the surface by default
+#             job (mol_surface_function)  the state prefix of the job's keys: busy, stoppable,
+#                                status, progress, phase, pid, result (cvc/core/job_keys.h), and
+#                                params.*, info.*
+#             title (Surface function), id (mol_surface_function)
+#   (mol-surface-function-step JOB RESULT)   call from on_tick: seeds JOB's parameters once, and
+#                                once the job is done puts the valued surface in the dataset RESULT
+#                                and its numbers under JOB.info.{min, max, low, high, flat}, `max`
+#                                last -- Run clears them all, so its arrival is how to tell a
+#                                finished run from the one before it
+#   (mol-surface-function-run JOB SOURCE ITEM)   the Run button: starts the valuing of
+#                                data.SOURCE.ITEM with JOB's parameters; returns the task's pid
+#   (mol-surface-function-defaults JOB)   the Defaults button: the table's defaults back
+#
+# Use it:
+#     import:
+#       - cvc://components/mol/surface.ari
+#       - cvc://components/mol/surface_function.ari
+#     data:
+#       mol: 1grl.pqr
+#     on_tick: |
+#       (mol-surface-step "mol_surface" "mol")
+#       (mol-surface-function-step "mol_surface_function" "mol")
+#     windows:
+#       - include: surface
+#         args: { source: mol, result: mol }
+#       - include: surface_function
+#         args: { source: mol, item: surface, result: mol }
+#     scene:
+#       nodes:
+#         - { node: valued, source: { data: mol, item: valued_surface } }
+
+import:
+  - cvc://components/params/mol_surface_function_panel.ari
+
+functions: |
+  ; The table's fields, in its order (cvc::param_table<cvc::mol::surface_function_params>).
+  (defun mol-surface-function-fields ()
+    (list "value" "blobbiness" "cutoff" "distance" "colormap" "range" "robust" "normals"
+          "curvatures"))
+  ; A table's default as the text its panel's widget keeps: a bool as 1 or 0, a list as [a, b], a
+  ; name as it is, a number as its shortest text.
+  (defun mol-surface-function-text (v)
+    (if (= (type-of v) "bool")
+      (if v "1" "0")
+      (if (is-list v)
+        (begin
+          (set s "")
+          (for e v (set s (if (= s "") (str e) (str-concat s ", " (str e)))))
+          (str-concat "[" s "]"))
+        (if (is-string v) v (str v)))))
+  ; The table's defaults in JOB's parameters.
+  (defun mol-surface-function-defaults (job)
+    (set d (params.defaults "mol.surface-function"))
+    (for k (mol-surface-function-fields)
+      (state-set (str-concat job ".params." k) (mol-surface-function-text (get-attr d k)))))
+  ; JOB's parameters seeded the first time (JOB.seeded says it was: a panel's widget writes its own
+  ; default to its key when shown, so no parameter's key can say it).
+  (defun mol-surface-function-seed (job)
+    (if (= (or (state-get (str-concat job ".seeded")) "") "")
+        (begin (mol-surface-function-defaults job) (state-set (str-concat job ".seeded") "1"))
+        nil))
+  ; JOB.params.* as the dict the op takes.
+  (defun mol-surface-function-dict (job)
+    (set p (dict))
+    (for k (mol-surface-function-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    p)
+  ; Start the valuing of data.SOURCE.ITEM with JOB's parameters: its keys under JOB, its pid
+  ; returned. The molecule is data.SOURCE's own.
+  (defun mol-surface-function-run (job source item)
+    (mol-surface-function-seed job)
+    ; Every number of the last run goes, so the window never shows one run's figures while the next
+    ; is working, and `max` (written last below) is an honest "this run is in" sentinel.
+    (for k (list "min" "max" "low" "high" "flat")
+      (state-set (str-concat job ".info." k) ""))
+    (mol.surface-function-start (str-concat "data." source ".molecule")
+                                (str-concat "data." source "." item)
+                                (mol-surface-function-dict job) job))
+  ; A number rounded to TENTHS: 1234.5678 -> 1234.6 (for 10).
+  (defun mol-surface-function-round (x tenths)
+    (/ (math.round (* tenths x)) (float tenths)))
+  ; From on_tick: once the run JOB last started is done, its valued surface goes in the dataset
+  ; RESULT as the output `valued_surface`, and its numbers under JOB.info.*. JOB.stored names the
+  ; last run taken in, so each is taken once.
+  (defun mol-surface-function-step (job result)
+    (mol-surface-function-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        ; No result: it failed, or was stopped, and its status says which.
+        (if r
+          (begin
+            (data-put result "valued_surface" (get-attr r "surface"))
+            (state-set (str-concat job ".info.flat") (str (get-attr r "flat")))
+            (state-set (str-concat job ".info.low")
+                       (str (mol-surface-function-round (get-attr r "low") 1000)))
+            (state-set (str-concat job ".info.high")
+                       (str (mol-surface-function-round (get-attr r "high") 1000)))
+            (state-set (str-concat job ".info.min")
+                       (str (mol-surface-function-round (get-attr r "min") 1000)))
+            ; Last, so anything waiting on the run (the tests, another document) can watch one key:
+            ; once info.max is there, the output and the other numbers are too.
+            (state-set (str-concat job ".info.max")
+                       (str (mol-surface-function-round (get-attr r "max") 1000))))
+          nil))
+      nil))
+
+units:
+  surface_function:
+    args: { source: molecule, item: surface, result: molecule, job: mol_surface_function, title: Surface function, id: mol_surface_function }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the molecule and the surface come from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "lowest"
+        bind: "{job}.info.min"
+        tooltip: "the smallest value on the surface"
+      - text: "highest"
+        bind: "{job}.info.max"
+        tooltip: "the largest value on the surface"
+      - text: "colours from"
+        bind: "{job}.info.low"
+        tooltip: "the value the colormap's low end stands for (Range or Robust may move it)"
+      - text: "colours to"
+        bind: "{job}.info.high"
+      - text: "without a value"
+        bind: "{job}.info.flat"
+        tooltip: "points no atom reaches, or where the level set has no normal: their value is 0"
+      - separator
+      - include: mol_surface_function_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (mol-surface-function-run "{job}" "{source}" "{item}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (!= (state-get "data.{source}.status") "ready"))
+            tooltip: "value the surface with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the job at its next step; the surface from the last run stays"
+          - button: Defaults
+            on: (mol-surface-function-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults"

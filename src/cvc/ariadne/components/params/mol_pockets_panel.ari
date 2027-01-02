@@ -1,0 +1,81 @@
+# mol_pockets_panel.ari — GENERATED from cvc::param_table<cvc::mol::pocket_params> (inc/cvc/mol/pockets.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_pockets_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_pockets_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_pockets)
+#   title  the window's title (default Pockets by closing)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_pockets_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_pockets_panel.ari
+#     windows:
+#       - include: mol_pockets_panel
+#         args: { keys: mol_pockets }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_pockets_params:
+    args: { keys: "mol_pockets" }
+    type: group
+    children:
+      - input_text: "Dims"
+        bind: "{keys}.dims"
+        def: "[65, 65, 65]"
+        tooltip: "dims: the grid's points along x, y and z (TexMol ran 65 and 129) (2 .. ); a list, as [1, 2.5]"
+      - slider_float: "Distance"
+        bind: "{keys}.distance"
+        lo: 0
+        hi: 40
+        range: key
+        fmt: "%g"
+        def: 4
+        tooltip: "distance: the closing's radius: every cleft too narrow for a ball of it to back out of becomes a pocket; TexMol's own default was 40 Å, which closes over a whole protein, so this port's is 4 (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Isovalue"
+        bind: "{keys}.isovalue"
+        lo: -1
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "isovalue: the pocket field's value on the surfaces drawn: 0 is the pockets themselves, more grows them; the table sets no range, so the slider's is a guess"
+      - slider_float: "Scale"
+        bind: "{keys}.scale"
+        lo: 1
+        hi: 20
+        range: key
+        fmt: "%g"
+        def: 2
+        tooltip: "scale: the grid's side as a multiple of the surface's largest extent, about its centre: a floor, grown until the box holds the closing (2.2 * 1.1 * distance past the surface, which is TexMol's own rule); ignored where box is given (1 .. ); the table sets no other end, so the slider's is a guess"
+      - input_text: "Box"
+        bind: "{keys}.box"
+        def: "[]"
+        tooltip: "box: the grid's box: min x, y, z then max x, y, z; empty, it comes from scale; a list, as [1, 2.5]"
+      - checkbox: "Mesh"
+        bind: "{keys}.mesh"
+        def: true
+        tooltip: "mesh: extract the pocket surfaces' triangles; off, only their area and the volume they hold (the shell is contoured either way, so both builds need the isosurfacer)"
+      - checkbox: "Texmol quirks"
+        bind: "{keys}.texmol_quirks"
+        def: false
+        tooltip: "texmol_quirks: TexMol's own chain, which is not this closing: min(V1, V2 - distance) in whole Ångströms (its minimum took ints), contoured at 1.5 through a 256-level copy of each field and its own contourer -- 2 Å of clearance from the molecule, since the whole numbers leave nothing between 1.5 and 2, and distance + 1.5 Å of depth"
+
+  mol_pockets_panel:
+    args: { keys: "mol_pockets", title: "Pockets by closing", id: mol_pockets_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_pockets_params
+        args: { keys: "{keys}" }
+      - slot: after

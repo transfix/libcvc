@@ -16,6 +16,7 @@ void register_rawiv_io(app &ctx);
 void register_rawv_io(app &ctx);
 void register_mrc_io(app &ctx);
 void register_vtk_io(app &ctx);
+void register_dx_io(app &ctx);
 void register_spider_io(app &ctx);
 void register_null_io(app &ctx);
 

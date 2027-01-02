@@ -225,7 +225,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/pockets.h
   ../../inc/cvc/mol/surface.h
+  ../../inc/cvc/mol/surface_function.h
   ../../inc/cvc/mol/skin.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
@@ -447,8 +449,10 @@ set(SOURCE_FILES
   mol/groups.cpp
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
+  mol/pockets.cpp
   mol/ses.cpp
   mol/surface.cpp
+  mol/surface_function.cpp
   mol/skin.cpp
   mol/torsions.cpp
   mol/view.cpp
@@ -475,6 +479,7 @@ set(SOURCE_FILES
   model/model.cpp
   model/model_file_io.cpp
   model/assimp_io.cpp
+  volume/dx_io.cpp
   volume/mrc_io.cpp
   volume/null_io.cpp
   geometry/off_io.cpp

@@ -1,0 +1,91 @@
+# mol_surface_function_panel.ari — GENERATED from cvc::param_table<cvc::mol::surface_function_params> (inc/cvc/mol/surface_function.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_surface_function_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_surface_function_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_surface_function)
+#   title  the window's title (default Charge and curvature on a surface)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_surface_function_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_surface_function_panel.ari
+#     windows:
+#       - include: mol_surface_function_panel
+#         args: { keys: mol_surface_function }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_surface_function_params:
+    args: { keys: "mol_surface_function" }
+    type: group
+    children:
+      - combo: "Value"
+        bind: "{keys}.value"
+        options: ["Charge density", "Charge average", "Mean curvature", "Gaussian curvature", "K1", "K2"]
+        values: ["charge_density", "charge_average", "mean_curvature", "gaussian_curvature", "k1", "k2"]
+        def: "charge_density"
+        tooltip: "value: the number at each point: charge_density, charge_average, mean_curvature, gaussian_curvature, k1 or k2"
+      - slider_float: "Blobbiness"
+        bind: "{keys}.blobbiness"
+        lo: -23.442
+        hi: 0
+        range: key
+        fmt: "%g"
+        def: -2.3442
+        tooltip: "blobbiness: B in exp(B (r^2/R^2 - 1)), negative; nearer 0 blurs more (blur's own) ( .. 0); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Cutoff"
+        bind: "{keys}.cutoff"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.001
+        tooltip: "cutoff: a curvature sums an atom out to where its blob has fallen to this; TexMol's was 1e-20, which reaches much further for no change a float can hold (0 .. 1)"
+      - slider_float: "Distance"
+        bind: "{keys}.distance"
+        lo: 0
+        hi: 125
+        range: key
+        fmt: "%g"
+        def: 12.5
+        tooltip: "distance: how far either charge value looks for atoms (TexMol's distanceCutoff, which cut its density as well as its average); the curvatures use cutoff instead (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - input_text: "Colormap"
+        bind: "{keys}.colormap"
+        def: ""
+        tooltip: "colormap: colour the surface by the values: viridis, magma, plasma, inferno, turbo, jet, parula or gray; empty for no colours"
+      - input_text: "Range"
+        bind: "{keys}.range"
+        def: "[]"
+        tooltip: "range: the colours' low and high value, instead of the values' own bounds; a list, as [1, 2.5]"
+      - checkbox: "Robust"
+        bind: "{keys}.robust"
+        def: false
+        tooltip: "robust: colour from the 2nd to the 98th percentile, so outliers do not take the map"
+      - checkbox: "Normals"
+        bind: "{keys}.normals"
+        def: false
+        tooltip: "normals: also write the molecule's own normals (grad phi, normalised) onto the surface"
+      - checkbox: "Curvatures"
+        bind: "{keys}.curvatures"
+        def: false
+        tooltip: "curvatures: also write (k1, k2) into the surface's curvature channel"
+
+  mol_surface_function_panel:
+    args: { keys: "mol_surface_function", title: "Charge and curvature on a surface", id: mol_surface_function_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_surface_function_params
+        args: { keys: "{keys}" }
+      - slot: after

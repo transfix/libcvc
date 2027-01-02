@@ -47,9 +47,11 @@
 #include <cvc/mol/groups.h>
 #include <sstream>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/pockets.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
+#include <cvc/mol/surface_function.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 
@@ -140,6 +142,25 @@ namespace std {
 %ignore cvc::mol::ses_job;
 %ignore cvc::mol::sphere_patch_distance;
 %ignore cvc::mol::ses_region;
+%ignore cvc::mol::pocket_stepper;
+%ignore cvc::mol::pockets;
+%ignore cvc::mol::pockets_job;
+// Copies Python owns (the %extend below): a member's own getter points into the result, so
+// pockets(...).mesh would outlive the result it came from. `box` is a copy through %naturalvar
+// with the other vectors, further down.
+%ignore cvc::mol::pocket_result::mesh;
+%ignore cvc::mol::pocket_result::shell;
+%ignore cvc::mol::pocket_result::field;
+%nodefaultctor cvc::mol::pocket_result;
+%feature("valuewrapper") cvc::mol::pocket_result;
+%ignore cvc::mol::surface_function_stepper;
+%ignore cvc::mol::surface_function;
+%ignore cvc::mol::surface_function_job;
+// A copy Python owns (the %extend below): the member's own getter points into the result, so
+// surface_function(...).surface would outlive it. `values` is a copy through %naturalvar.
+%ignore cvc::mol::surface_function_result::surface;
+%nodefaultctor cvc::mol::surface_function_result;
+%feature("valuewrapper") cvc::mol::surface_function_result;
 %ignore cvc::mol::surface_stepper;
 %ignore cvc::mol::surface;
 %ignore cvc::mol::surface_job;
@@ -212,6 +233,11 @@ namespace std {
 %naturalvar cvc::mol::populated_skin::points;
 %naturalvar cvc::mol::populated_skin::box;
 %naturalvar cvc::mol::populate_params::dims;
+%naturalvar cvc::mol::pocket_params::dims;
+%naturalvar cvc::mol::pocket_params::box;
+%naturalvar cvc::mol::pocket_result::box;
+%naturalvar cvc::mol::surface_function_params::range;
+%naturalvar cvc::mol::surface_function_result::values;
 
 // Docking: the handlers, the streams and the app's own readers (given below with an app), the
 // fixed-size arrays and the key lists (given as lists and dicts by the %extend below).
@@ -278,6 +304,8 @@ PYCVC_MOL_LONG(cvc::mol::torsions)
 %include "cvc/mol/view.h"
 %include "cvc/mol/ses.h"
 %include "cvc/mol/surface.h"
+%include "cvc/mol/pockets.h"
+%include "cvc/mol/surface_function.h"
 %include "cvc/mol/f2d.h"
 %include "cvc/mol/dock.h"
 %include "cvc/mol/skin.h"
@@ -287,6 +315,8 @@ PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
 PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
 PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
 PYCVC_PARAM_TABLE(surface_params, cvc::mol::surface_params)
+PYCVC_PARAM_TABLE(pocket_params, cvc::mol::pocket_params)
+PYCVC_PARAM_TABLE(surface_function_params, cvc::mol::surface_function_params)
 PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
 PYCVC_PARAM_TABLE(dock_params, cvc::mol::dock_params)
 PYCVC_PARAM_TABLE(skin_params, cvc::mol::skin_params)
@@ -531,6 +561,26 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
   %}
 }
 
+%extend cvc::mol::pocket_result {
+  cvc::geometry mesh_copy() const { return $self->mesh; }
+  cvc::geometry shell_copy() const { return $self->shell; }
+  cvc::volume field_copy() const { return $self->field; }
+  %pythoncode %{
+    mesh = property(mesh_copy, doc="The pockets' surfaces, facing out (none with mesh=False).")
+    shell = property(shell_copy, doc="The dilation's edge, the closing's middle step.")
+    field = property(field_copy, doc="max(V2 + distance, -V1): at most 0 on the pockets.")
+  %}
+}
+
+%extend cvc::mol::surface_function_result {
+  cvc::geometry surface_copy() const { return $self->surface; }
+  %pythoncode %{
+    surface = property(surface_copy,
+                       doc="The surface given, with the values on its scalar channel and any "
+                           "colours, normals and curvatures.")
+  %}
+}
+
 %extend cvc::mol::populated_skin {
   // which: 0 the grid's points along x, y, z; 1 the boundary cells; 2 the skin's cells.
   std::vector<double> _numbers(int which) const {
@@ -611,6 +661,8 @@ PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
 PYCVC_MOL_LONG(_ses)
 PYCVC_MOL_LONG(_surface)
+PYCVC_MOL_LONG(_pockets)
+PYCVC_MOL_LONG(_surface_function)
 PYCVC_MOL_LONG(_skin_points)
 PYCVC_MOL_LONG(_populate_skin)
 PYCVC_MOL_FILE(_make_f2d)
@@ -681,6 +733,21 @@ cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
 cvc::mol::molecular_surface _surface(const cvc::volume &field,
                                      const cvc::mol::surface_params &p) {
   return cvc::mol::surface(field, p);
+}
+cvc::mol::pocket_result _pockets(std::shared_ptr<cvc::app> app,
+                                 const cvc::geometry &surface,
+                                 const cvc::mol::pocket_params &p) {
+  if (!app)
+    throw std::invalid_argument("pockets: app is None");
+  return cvc::mol::pockets(*app, surface, p);
+}
+cvc::mol::surface_function_result _surface_function(std::shared_ptr<cvc::app> app,
+                                                    const cvc::mol::molecule &m,
+                                                    const cvc::geometry &surface,
+                                                    const cvc::mol::surface_function_params &p) {
+  if (!app)
+    throw std::invalid_argument("surface_function: app is None");
+  return cvc::mol::surface_function(*app, m, std::make_shared<const cvc::geometry>(surface), p);
 }
 cvc::mol::f2d_points _skin_points(const cvc::mol::molecule &m, const cvc::geometry &surface,
                                   const cvc::mol::skin_params &p) {
@@ -853,6 +920,38 @@ def surface(field, params=None, **keywords):
     default isovalue 1.4 (the probe's); a blur's is at isovalue=1.0. mesh=True needs a build with
     isosurfacing (surface_meshing_available())."""
     return _surface(field, _params_from(surface_params, params, keywords, "surface"))
+
+
+def pockets(app, surface, params=None, **keywords):
+    """A molecule's pockets, by morphological closing of its surface (cvc::mol::pockets, TexMol's
+    Pocket): a pocket_result, its mesh (their surfaces, facing out; empty with mesh=False), field,
+    shell, area (A^2), volume (A^3, what the pockets hold), isovalue, box and clipped. The surface
+    is grown by distance and shrunk back by it, so every cleft too narrow for a ball of that radius
+    to back out of is bridged, and what the closing adds to the molecule is a pocket: a ball has
+    none. pockets(app, surface(ses(app, m)).mesh, distance=4.0) or with a pocket_params. Needs a
+    build with the distance fields and the isosurfacer (pockets_available()). texmol_quirks=True
+    is TexMol's own chain, which is not this closing: it asks for clearance from the molecule and
+    distance + 1.5 A of depth inside the dilation's edge, over a field of whole Angstroms (its
+    minimum took ints), which makes the clearance 2 A (see cvc/mol/pockets.h)."""
+    return _pockets(app, surface, _params_from(pocket_params, params, keywords, "pockets"))
+
+
+def surface_function(app, m, surface, params=None, **keywords):
+    """A number at every point of a molecular surface, and the colours for it
+    (cvc::mol::surface_function, TexMol's Curvatures and ColorSurfaceByFunction). Gives a
+    surface_function_result: surface (the one given, with the values on its scalar channel and any
+    colours, normals and curvatures), values, min, max, low, high and flat. value= picks the number:
+    "charge_density" (the default), "charge_average", "mean_curvature", "gaussian_curvature", "k1"
+    or "k2". colormap= also colours the vertices. This is the molecule's curvature, not the mesh's
+    (cvc::mesh_ops::compute_curvature fits a quadric to the triangles), signed as TexMol signed it:
+    the normal is grad phi, which points into the molecule, so a ball of radius R has a mean
+    curvature of -1/R. A PDB file's charges come
+    from the residue-atom table, a PQR file's from the file. surface_function(app, m,
+    surface(ses(app, m)).mesh, value="mean_curvature", colormap="turbo") or with a
+    surface_function_params."""
+    return _surface_function(app, m, surface,
+                             _params_from(surface_function_params, params, keywords,
+                                          "surface_function"))
 
 
 def skin_points(molecule, surface, params=None, **keywords):

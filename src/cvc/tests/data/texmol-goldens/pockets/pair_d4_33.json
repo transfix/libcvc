@@ -1,0 +1,33 @@
+{
+  "library": "TexMol Pocket (Pocket.cpp, constructPockets) over DistanceTransform (SignDistanceFunction_v2) and MultiContour (Contouring)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "pair_d4_33",
+  "input": "pockets/pair.surface.raw",
+  "input_sha256": "07960f00f2401bc0bb7e522a4b6203deeddd56c15fc9811d2ebe8d723120ebde",
+  "input_points": 324,
+  "input_triangles": 640,
+  "dims": [
+    33,
+    33,
+    33
+  ],
+  "distance": 4.0,
+  "field_sha256": "a5d8751f87351f461b4a348ef998a3e958a3c932073986663975465dff9e703e",
+  "v1_sha256": null,
+  "grid_sha256": "5d675c268531b79f7bf65659fc3db904b4ad68e67ff512c7ee1916c0c707aebe",
+  "counts_sha256": "c3bf57c4d25cf156934a12fab9c9bf6fe4d6a5ca0f5fd7a40a95957d58a7308e",
+  "debug_files": [
+    "pair_d4_33.counts.txt",
+    "pair_d4_33.f32",
+    "pair_d4_33.grid.txt",
+    "pair_d4_33.v1.f32",
+    "pair_d4_33_ms.raw",
+    "pair_d4_33_ms.rawiv",
+    "pair_d4_33_pks.raw",
+    "pair_d4_33_pks.rawiv",
+    "pair_d4_33_shell.raw",
+    "v2.rawiv"
+  ],
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

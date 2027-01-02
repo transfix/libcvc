@@ -1,0 +1,21 @@
+# component_run.ari — surface_function_test's document: the surface_function component
+# (cvc://components/mol/surface_function.ari) over a molecule and a surface the app makes (the test's
+# generator: two charged atoms and a sphere of points around them), its job under `sf`. The test
+# clicks Run once the data is ready; on_tick puts the valued surface beside it.
+
+meta:
+  name: surface function component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mol/surface_function.ari
+
+data:
+  mol:
+    generate: mol_surface_function_test_data
+
+on_tick: (mol-surface-function-step "sf" "mol")
+
+windows:
+  - include: surface_function
+    args: { source: mol, item: surface, result: mol, job: sf, title: Surface function }

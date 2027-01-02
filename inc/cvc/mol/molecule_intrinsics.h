@@ -40,6 +40,26 @@
 //                                    state path holding one; params surface_params' fields
 //                                    (isovalue, default 1.4, an SES's probe; a blur's surface is
 //                                    at 1; mesh, which needs a build with isosurfacing)
+//   (mol.pockets surface [params])   the pockets a closing of that surface adds (cvc/mol/pockets.h,
+//                                    TexMol's Pocket): a dict, mesh and shell (cvc::geometry: the
+//                                    pockets' surfaces and the dilation's edge), field (the
+//                                    cvc::volume they are an isosurface of), triangles, area (Å²),
+//                                    volume (Å³, what the pockets hold), isovalue, clipped (the
+//                                    shell reached the grid's faces) and box; surface a
+//                                    cvc::geometry (mol.surface's mesh) or a state path holding
+//                                    one; params pocket_params' fields (dims, distance, isovalue,
+//                                    scale, box, mesh, texmol_quirks)
+//   (mol.surface-function m surface [params])
+//                                    a number at every point of that surface, and the colours for
+//                                    it (cvc/mol/surface_function.h, TexMol's Curvatures and
+//                                    ColorSurfaceByFunction): a dict, surface (a cvc::geometry: the
+//                                    one given, with the values on its scalar channel and any
+//                                    colours, normals and curvatures), min and max (the values'),
+//                                    low and high (what the colours' ends stand for) and flat (the
+//                                    points without a value); surface a cvc::geometry or a state
+//                                    path holding one; params surface_function_params' fields
+//                                    (value, blobbiness, cutoff, distance, colormap, range,
+//                                    robust, normals, curvatures)
 //   (mol.skin m surface [params])    a receptor's skin points from its surface (cvc/mol/skin.h,
 //                                    TexMol's SkinGenerator): a dict, points (a
 //                                    cvc::mol::f2d_points: the atoms' centres, then each vertex
@@ -84,8 +104,8 @@
 // `r` is a run's results: a data object holding a cvc::mol::dock_results (a document's
 // data.<name>.poses, from a .out) or a state path naming the node whose data channel does.
 //
-// mol.torsions, mol.blur, mol.colored-blur, mol.ses, mol.surface, mol.skin, mol.populate and
-// mol.view are jobs, each in
+// mol.torsions, mol.blur, mol.colored-blur, mol.ses, mol.surface, mol.pockets,
+// mol.surface-function, mol.skin, mol.populate and mol.view are jobs, each in
 // cvc/core/job_intrinsics.h's three forms:
 // `(op ...)` waits, `(op-async ...)` gives a future, `(op-start ... target)` the task's pid at
 // once, the task publishing its keys under `target` and its result at `target.result` (the form for
@@ -115,6 +135,8 @@ job_op molecule_blur_op(sliced_threading threading = sliced_threading::automatic
 job_op molecule_colored_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_ses_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_surface_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_pockets_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_surface_function_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_skin_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_populate_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_view_op(sliced_threading threading = sliced_threading::automatic);

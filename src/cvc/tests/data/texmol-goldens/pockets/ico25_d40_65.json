@@ -1,0 +1,33 @@
+{
+  "library": "TexMol Pocket (Pocket.cpp, constructPockets) over DistanceTransform (SignDistanceFunction_v2) and MultiContour (Contouring)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "ico25_d40_65",
+  "input": "pockets/ico25.surface.raw",
+  "input_sha256": "b4a7268924b474fe0ece316111ff53537acf1469dcedadab44696e94fbdb14a4",
+  "input_points": 162,
+  "input_triangles": 320,
+  "dims": [
+    65,
+    65,
+    65
+  ],
+  "distance": 40.0,
+  "field_sha256": "9316cf7d04cf60a0aa53257b33d7adfbecd3aa804c7eac0f23979c6306349447",
+  "v1_sha256": "13bbc4da6812e444f00a08fabcead36efd0ce2ceffd1310358e0188cf8a8f241",
+  "grid_sha256": "3012506c45c96ce7131e29ecf3c27a748c32a7add417064ffd46ae06a5ba822b",
+  "counts_sha256": "0131808a296ef9de7572e74e2ffafa308f3afdb9c0816d18699f2e10c55f0839",
+  "debug_files": [
+    "ico25_d40_65.counts.txt",
+    "ico25_d40_65.f32",
+    "ico25_d40_65.grid.txt",
+    "ico25_d40_65.v1.f32",
+    "ico25_d40_65_ms.raw",
+    "ico25_d40_65_ms.rawiv",
+    "ico25_d40_65_pks.raw",
+    "ico25_d40_65_pks.rawiv",
+    "ico25_d40_65_shell.raw",
+    "v2.rawiv"
+  ],
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

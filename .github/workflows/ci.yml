@@ -1594,8 +1594,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: ${{ env.ARTIFACT_DAYS }}
 
-  # cvc::mol's T1 goldens (tools/texmol-goldens/README.md): build TexMol's PDB parser and GOABlur
-  # from transfix/TexMol at the pinned sha, run them on PDB entry 1GRL, and require the committed
+  # cvc::mol's legacy goldens (tools/texmol-goldens/README.md): build TexMol's own libraries -- the
+  # PDB parser, GOABlur, the SES and skin surfacers, F2Dock's grids, HLS, Pocket's closing and the
+  # curvatures -- from transfix/TexMol at the pinned sha, run them, and require the committed
   # goldens to come out again. Nothing built here is linked into libcvc. When they differ, the
   # goldens this run made are uploaded. Only when the tool, the goldens or this file changed.
   texmol-goldens:
@@ -1633,7 +1634,7 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "goldens or their tool changed: $run"
 
-      - name: Build TexMol's parser and GOABlur and check the goldens
+      - name: Build TexMol's own libraries and check the goldens
         if: steps.paths.outputs.run == 'true'
         run: |
           python3 tools/texmol-goldens/make_goldens.py --check --work "$RUNNER_TEMP/texmol-goldens"
@@ -1649,6 +1650,9 @@ jobs:
             ${{ runner.temp }}/texmol-goldens/check-ses
             ${{ runner.temp }}/texmol-goldens/check-f2d
             ${{ runner.temp }}/texmol-goldens/check-skin
+            ${{ runner.temp }}/texmol-goldens/check-hls
+            ${{ runner.temp }}/texmol-goldens/check-pockets
+            ${{ runner.temp }}/texmol-goldens/check-curvature
           if-no-files-found: ignore
           retention-days: ${{ env.ARTIFACT_DAYS }}
 
