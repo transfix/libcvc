@@ -26,8 +26,10 @@ namespace ph {
 
 namespace {
 
-// The four-DGU chain's lines, built on each call: a namespace-scope vector would be process-wide state.
-std::vector<line_spec> chain_lines() { return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}}; }
+// The four-DGU chain's lines, built per call (a namespace-scope vector is process-wide state).
+std::vector<line_spec> chain_lines() {
+  return {{0, 1, 0.3, 0.8}, {1, 2, 0.4, 0.8}, {2, 3, 0.5, 0.8}};
+}
 
 double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
 
@@ -200,8 +202,8 @@ microgrid_lab_result run_microgrid_lab(const microgrid_lab_scenario &sc) {
         {"loss", summary::total_loss, {}},
         {"work", summary::total_work, {}}};
     r.spec = spec;
-    const std::map<std::string, vecd> supplied = {{"dgu4", added},
-                                                  {"line" + std::to_string(chain_lines().size()), {0.0}}};
+    const std::map<std::string, vecd> supplied = {
+        {"dgu4", added}, {"line" + std::to_string(chain_lines().size()), {0.0}}};
     lab_candidate c;
     c.name = "bus" + std::to_string(bus);
 
