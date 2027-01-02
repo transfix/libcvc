@@ -3222,7 +3222,9 @@ tooltip:
   overrides one.
 - **On a terminal**, a size is cells at the nominal 8 by 16 px a cell (§10.5), and padding is
   whole cells, rounded. `color:` and `background:` replace the inverse video; with neither, the
-  tooltip stays inverse. A `border:` that is a colour draws a frame. The picture is drawn in half
+  tooltip stays inverse. Under `terminal: theme` (§8.4, `appearance:`) it is the theme's `text` on
+  its `raised` instead, and a colour replaces that one of the two. A `border:` that is a colour
+  draws a frame. The picture is drawn in half
   blocks above the text, on at most half the tooltip's rows, or all of them with no text. tvision
   draws a tooltip with options on the rows above its status line, never in the line.
 - A key the reader does not know warns. A size, colour or padding it cannot read warns, and that

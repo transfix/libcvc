@@ -1,0 +1,72 @@
+ File \e[7m Windows                                                                                               ℹ\e[1m\e[27m\e[39m\e[49m3\e[22m\e[7m\e[39m\e[49m  ⚠\e[1m\e[27m\e[39m\e[49m2\e[22m\e[7m\e[39m\e[49m  ✖\e[1m\e[27m\e[39m\e[49m1\e[22m\e[7m\e[39m\e[49m \e[27m
+╭──────╮                                          ╭ In a terminal [↑][x]───────────────────────────────╮                
+│\e[7m Open \e[27m│arance [↑][x]──────────────────╮          │a link and a code run: see \e[4mthe guide\e[24m or type ari run│                
+╰──────╯: slate                        │          │\e[2m[ A disabled button ]                               \e[22m│                
+  │Variant: dark                       │          ╰────────────────────────────────────────────────────╯                
+  ├────────────────────────────────────┤                                                                                
+  │Surfaces                            │                                                                                
+  │\e[39m\e[49mbackground: #0f1419                 \e[39m\e[49m│                                                                                
+  │\e[39m\e[49msurface: #171e26                    \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mraised: #252d35                     \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mtitle: #252d35                      \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mtitle_active: #3d5771               \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mborder: #66748a                     \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mcontrol: #242b33                    \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mselection: #324c66                  \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mcode: #242b33                       \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mscrim: #12181e                      \e[39m\e[49m│                                                                                
+  ├────────────────────────────────────┤                                                                                
+  │Text and accents                    │                                                                                
+  │\e[39m\e[49mtext: #d9e1ea                       \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mmuted: #9aa7b5                      \e[39m\e[49m│                                                                                
+  │\e[39m\e[49maccent: #6aaef0                     \e[39m\e[49m│                                                                                
+  │on_accent: #000000                  │                                                                                
+  │\e[39m\e[49mfocus: #6aaef0                      \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mlink: #6aaef0                       \e[39m\e[49m│                                                                                
+  ├────────────────────────────────────┤                                                                                
+  │Status                              │                                                                                
+  │\e[39m\e[49minfo: #6aaef0                       \e[39m\e[49m│                                                                                
+  │\e[39m\e[49msuccess: #6cc581                    \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mwarning: #dea143                    \e[39m\e[49m│                                                                                
+  │\e[39m\e[49merror: #f58c81                      \e[39m\e[49m│                                                                                
+  │on_info: #000000                    │                                                                                
+  │on_success: #000000                 │                                                                                
+  │on_warning: #000000                 │                                                                                
+  │on_error: #000000                   │                                                                                
+  ├────────────────────────────────────┤                                                                                
+  │The chart's slots                   │                                                                                
+  │\e[39m\e[49mc0: #3987e5                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc1: #d95926                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc2: #199e70                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc3: #c98500                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc4: #d55181                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc5: #008300                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc6: #9085e9                         \e[39m\e[49m│                                                                                
+  │\e[39m\e[49mc7: #e66767                         \e[39m\e[49m│                                                                                
+  ├────────────────────────────────────┤                                                                                
+  │Controls                            │                                                                                
+  │[ A button ]                        │                                                                                
+  │[x] A checkbox                      │                                                                                
+  │A slider ████████             0.400 │                                                                                
+  │A field: []                         │                                                                                
+  │A choice: < One >                   │                                                                                
+  │Options:                            │                                                                                
+  │  (*) one                           │                                                                                
+  │  ( ) two                           │                                                                                
+  │  ( ) three                         │                                                                                
+  │Progress: [########------------] 40%│                                                                                
+  ├────────────────────────────────────┤                                                                                
+  │Contrast (section 9)                │                                                                                
+  │text on surface: 12.73              │                                                                                
+  │muted on surface: 6.85              │                                                                                
+  │link on surface: 7.14               │                                                                                
+  │text on selection: 6.74             │                                                                                
+  │on_accent on accent: 8.93           │                                                                                
+  │focus against surface: 7.14         │                                                                                
+  ╰────────────────────────────────────╯                                                                                
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

@@ -455,8 +455,89 @@ UiColor ui_term_shown(const TermColor &c, bool foreground, bool on_dark) {
   return on_dark ? kBlack : kWhite;
 }
 
+UiTerminalColors ui_term_palette(const UiLook &look) {
+  if (look.terminal.has_palette)
+    return look.terminal;
+  UiTerminalColors t = look.terminal;
+  const std::array<UiColor, kUiRoleCount> o = ui_opaque_roles(look.roles);
+  const UiColor text = o[idx(UiRole::text)], surface = o[idx(UiRole::surface)];
+  const bool text_lighter = ui_luminance(text) > ui_luminance(surface);
+  const UiColor dark = text_lighter ? surface : text, light = text_lighter ? text : surface;
+  const auto opaque = [](UiColor c) {
+    c.a = 255;
+    return c;
+  };
+  t.foreground = text;
+  t.background = surface;
+  t.cursor = o[idx(UiRole::accent)];
+  t.palette[0] = dark;
+  t.palette[8] = opaque(ui_mix(dark, light, 0.35));
+  t.palette[7] = opaque(ui_mix(dark, light, 0.8));
+  t.palette[15] = light;
+  t.palette[1] = o[idx(UiRole::error)];
+  t.palette[2] = o[idx(UiRole::success)];
+  t.palette[3] = o[idx(UiRole::warning)];
+  t.palette[4] = o[idx(UiRole::info)];
+  t.palette[5] = xterm_color(5);
+  t.palette[6] = o[idx(UiRole::link)];
+  for (int i = 1; i <= 6; ++i)
+    t.palette[static_cast<std::size_t>(i + 8)] =
+        opaque(ui_mix(t.palette[static_cast<std::size_t>(i)], light, 0.25));
+  return t;
+}
+
+std::string ui_page_look_json(const UiLook &look) {
+  std::string j = std::string("{\"variant\":\"") + ui_variant_name(look.variant) + "\"";
+  if (look.native && !look.terminal.has_palette)
+    return j + ",\"native\":true}";
+  const auto opaque = [](UiColor c) {
+    c.a = 255;
+    return c.hex();
+  };
+  const auto put = [&j](bool first, const char *key, const std::string &hex) {
+    j += std::string(first ? "" : ",") + "\"" + key + "\":\"" + hex + "\"";
+  };
+  const UiTerminalColors t = ui_term_palette(look);
+  const std::array<UiColor, kUiRoleCount> o = ui_opaque_roles(look.roles);
+  const auto role = [&o, &opaque](UiRole r) { return opaque(o[idx(r)]); };
+  j += ",\"theme\":{";
+  put(true, "foreground", opaque(t.foreground));
+  put(false, "background", opaque(t.background));
+  put(false, "cursor", opaque(t.cursor));
+  put(false, "cursorAccent", opaque(t.background));
+  put(false, "selectionBackground", role(UiRole::selection));
+  put(false, "selectionForeground", role(UiRole::text));
+  const char *const kNames[16] = {"black",       "red",           "green",       "yellow",
+                                  "blue",        "magenta",       "cyan",        "white",
+                                  "brightBlack", "brightRed",     "brightGreen", "brightYellow",
+                                  "brightBlue",  "brightMagenta", "brightCyan",  "brightWhite"};
+  for (std::size_t i = 0; i < 16; ++i)
+    put(false, kNames[i], opaque(t.palette[i]));
+  j += "},\"css\":{";
+  put(true, "--bg", role(UiRole::background));
+  put(false, "--fg", role(UiRole::text));
+  put(false, "--dim", role(UiRole::muted));
+  put(false, "--line", role(UiRole::border));
+  put(false, "--accent", role(UiRole::accent));
+  put(false, "--bad", role(UiRole::error));
+  return j + "}}";
+}
+
 TermPair ui_term_pair(const UiLook &look, UiRole fg, UiRole bg, TermDepth d) {
   TermPair p{ui_term_color(look, fg, d), ui_term_color(look, bg, d), false};
+  // One side the terminal's own and the other a set colour: the own side as its nearest of the
+  // 16 (or 256), so the pair is the one section 9 measured whatever the terminal's own colours
+  // are: a dark variant's bright white text stays on black on a light terminal.
+  const bool own_fg = p.fg.kind == TermColor::Kind::terminal,
+             own_bg = p.bg.kind == TermColor::Kind::terminal;
+  if (own_fg != own_bg && d != TermDepth::mono) {
+    const UiColor rgb = ui_opaque_roles(look.roles)[idx(own_fg ? fg : bg)];
+    (own_fg ? p.fg : p.bg) = d == TermDepth::truecolor
+                                 ? TermColor{TermColor::Kind::rgb, 0, rgb}
+                                 : TermColor{TermColor::Kind::index,
+                                             nearest_xterm(rgb, d == TermDepth::c16 ? 16 : 256),
+                                             {}};
+  }
   const bool dark = look.variant == UiVariant::dark;
   if (ui_term_shown(p.fg, true, dark) == ui_term_shown(p.bg, false, dark))
     p = TermPair{TermColor{}, TermColor{}, true};
@@ -815,8 +896,9 @@ UiTheme default_ui_theme() {
   t.native = true;
   t.default_variant = UiVariant::dark;
   // What FTXUI draws today (ftxui_backend.cpp): links cyan, code runs on grey 23, a lit card on
-  // dark grey, the tray's tones blue, yellow and red with white or black on them; every other role
-  // in the terminal's own colours, and the chart's slots their nearest of the 16.
+  // dark grey, the tray's tones blue, yellow and red with bright white (FTXUI's White, 15) or
+  // black on them; every other role in the terminal's own colours, and the chart's slots their
+  // nearest of the 16.
   std::map<UiRole, TermColor> ansi;
   const auto index = [](int i) { return TermColor{TermColor::Kind::index, i, {}}; };
   for (UiRole r : {UiRole::title, UiRole::title_active, UiRole::muted, UiRole::border,
@@ -829,9 +911,9 @@ UiTheme default_ui_theme() {
   ansi[UiRole::info] = index(4);
   ansi[UiRole::warning] = index(3);
   ansi[UiRole::error] = index(1);
-  ansi[UiRole::on_info] = index(7);
+  ansi[UiRole::on_info] = index(15);
   ansi[UiRole::on_warning] = index(0);
-  ansi[UiRole::on_error] = index(7);
+  ansi[UiRole::on_error] = index(15);
   const auto put = [](UiThemeVariant &v, UiRole r, unsigned hex, std::uint8_t a = 255) {
     v.colors[idx(r)] = rgb(hex, a);
   };

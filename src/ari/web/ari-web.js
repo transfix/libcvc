@@ -10,6 +10,10 @@
 //             frame, one write at a time: the next once xterm.js has drawn the last.
 //   resize -> _ftxui_on_resize(cols, rows), FTXUI's hook for the terminal size, and
 //             _tvision_set_screen_size(cols, rows), tvision's, whichever the module exports.
+//   look   <- Module.ariadneLook(json) when the document's look changes (docs/roadmap/
+//             ARIADNE_THEMES.md 5.3): the terminal's colours (xterm.js's theme) and the page's
+//             variables (ari-web.css) follow it; ariadneWeb.look keeps the last. A native theme
+//             with no palette of its own (`default`) puts the page's own back.
 //
 // A warning while the document runs (a program that failed, an on_tick: or on_key: program that
 // stopped or was given up) comes as Module.ariadneWarning(text) as it happens: the header shows the
@@ -70,12 +74,15 @@
     return;
   }
 
+  // The terminal's own colours, until a look gives others (Module.ariadneLook).
+  const PAGE_THEME = { background: '#0f1115' };
+  const PAGE_VARS = ['--bg', '--fg', '--dim', '--line', '--accent', '--bad'];
   const term = new Terminal({
     fontFamily: '"DejaVu Sans Mono", Menlo, Consolas, "Liberation Mono", monospace',
     fontSize: 14,
     scrollback: 0,
     macOptionIsMeta: true,
-    theme: { background: '#0f1115' },
+    theme: Object.assign({}, PAGE_THEME),
     allowProposedApi: true, // term.unicode (character widths, below)
   });
   const fit = new FitAddon.FitAddon();
@@ -327,6 +334,29 @@
     ariadneRunning() {
       state.state = 'running';
       setStatus('running');
+    },
+    // The document's look (cvc/ariadne/ftxui_backend.cpp, ui_page_look_json): the terminal's
+    // colours and the page's variables; the page's own for a native theme without a palette.
+    ariadneLook(json) {
+      let look;
+      try {
+        look = JSON.parse(json);
+      } catch (e) {
+        console.warn(LABEL + ': a look that is not JSON:', e);
+        return;
+      }
+      state.look = look;
+      const root = document.documentElement.style;
+      if (look.native || !look.theme) {
+        term.options.theme = Object.assign({}, PAGE_THEME);
+        for (const k of PAGE_VARS) root.removeProperty(k);
+        root.removeProperty('color-scheme');
+        return;
+      }
+      term.options.theme = Object.assign({}, look.theme);
+      for (const [k, v] of Object.entries(look.css || {}))
+        if (PAGE_VARS.includes(k)) root.setProperty(k, v);
+      root.setProperty('color-scheme', look.variant === 'light' ? 'light' : 'dark');
     },
     // A warning while it runs: the header shows the latest, its full text on hover.
     ariadneWarning(text) {

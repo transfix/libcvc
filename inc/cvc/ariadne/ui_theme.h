@@ -345,6 +345,7 @@ struct UiLook {
   bool scale_chosen = false; // a `scale` leaf gave it (Q1); else the host's own size stands
   std::array<TermColor, kUiRoleCount> ansi{}; // each role at 16 colours (section 3.8)
   UiTerminalColors terminal;
+  bool terminal_theme = false; // `terminal: theme` (Q3), else `own`; set by the runtime (5.4)
   UiColor ink, paper; // section 3.9 (paper transparent when the theme gives none)
   std::map<std::string, std::string> main_window;
   std::map<std::string, UiColor> imgui;
@@ -385,8 +386,25 @@ TermColor ui_term_color(const UiLook &look, UiRole role, TermDepth d);
 // white (#e5e5e5) on black (`on_dark`), or else black on white.
 UiColor ui_term_shown(const TermColor &c, bool foreground, bool on_dark);
 
+// 5.3 the palette of a terminal whose own colours the shell sets (ari.html's xterm.js): the
+// variant's `terminal.palette` when it gives one (has_palette), else one made from the roles:
+// foreground `text`, background `surface`, cursor `accent`; black and white the darker and the
+// lighter of `text` and `surface`, bright black and white between them (35 % and 80 % of the
+// way), red `error`, green `success`, yellow `warning`, blue `info`, cyan `link`, magenta xterm's;
+// each bright colour a quarter of the way to the lighter end. Every colour opaque (composited as
+// it is seen, ui_opaque_roles). has_palette says which it is.
+UiTerminalColors ui_term_palette(const UiLook &look);
+
+// 5.3 the page's terminal and its CSS variables, as ari-web.js's Module.ariadneLook takes them:
+// {"variant", "native"} for a native theme that gives no palette (`default`: the page keeps its
+// own terminal colours and styles), else {"variant", "theme": xterm.js's ITheme from
+// ui_term_palette, "css": the page's variables (--bg, --fg, --dim, --line, --accent, --bad)}.
+std::string ui_page_look_json(const UiLook &look);
+
 // A foreground role over a background role at depth `d`: the two colours, or, when they become
-// one at that depth, the terminal's own colours, inverse (section 5.4).
+// one at that depth, the terminal's own colours, inverse (section 5.4). Where one is the
+// terminal's own and the other is not, the own one is drawn as its nearest at the depth, so the
+// pair reads on a terminal whose own colours are not the variant's (a light one under `dark`).
 struct TermPair {
   TermColor fg, bg;
   bool inverse = false;

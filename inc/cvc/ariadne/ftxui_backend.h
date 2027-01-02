@@ -347,6 +347,14 @@ public:
   // on cells cleared to the terminal's own colours. It takes no input. A terminal's frame is a
   // repaint, at most RunOptions::fps a second.
   void draw_frame_rate(const std::string &text) override;
+  // docs/roadmap/ARIADNE_THEMES.md 5.4 the look in a terminal: under `terminal: own` its few fixed
+  // colours (links, code runs, the tray's tones, the notice, a lit card) from the variant's `ansi`,
+  // under `terminal: theme` the roles at the terminal's depth; the frame styles under both. In the
+  // browser (ari.html) the page's terminal takes its palette too (5.3).
+  void apply_ui_look(const UiLook &look) override;
+  // 5.1: every colour at truecolour, the nearest of 256, the variant's 16, none in mono; the frame
+  // styles; the terminal's font; the system's mode from the host (OSC 11), but in mono.
+  UiLookSupport ui_look_support() const override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;
@@ -571,6 +579,12 @@ public:
     // few seconds (LiveWarnings::notice, host_warnings.h). The tvision desktop shows it in its
     // status line.
     std::function<std::string()> notice;
+
+    // docs/roadmap/ARIADNE_THEMES.md 4.4 the system's dark or light, asked every iteration:
+    // "dark", "light", or "" when the host cannot tell (the runtime keeps what it had). A look
+    // under `mode: system` follows it. ari asks the terminal once, at the start (OSC 11, then
+    // $COLORFGBG, term_appearance.h), and in the browser the page's prefers-color-scheme.
+    std::function<std::string()> system_appearance;
   };
 
   // Why run() returned.

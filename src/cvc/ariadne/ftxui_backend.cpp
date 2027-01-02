@@ -34,6 +34,7 @@
 #include <cstdlib> // getenv: TERM
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/appearance.h> // UiLookSupport (ARIADNE_THEMES.md 5.1)
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/input.h> // InputEvent::Kind, for forwarding pointer events
@@ -54,6 +55,7 @@
 #ifdef CVC_ARIADNE_FTXUI
 #include <cvc/ariadne/canvas.h>          // CV3 a canvas's raster and texts
 #include <cvc/ariadne/rich_text.h>       // §5.20 layout_rich_text
+#include <cvc/ariadne/ui_theme.h>        // ARIADNE_THEMES.md 5.4 the look in a terminal
 #include <cvc/core/text.h>               // §5.20 a rich text's cells, by grapheme cluster
 #include <ftxui/component/component.hpp> // Renderer, CatchEvent
 #include <ftxui/component/event.hpp>
@@ -66,6 +68,19 @@
 #include <ftxui/screen/terminal.hpp>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h> // emscripten_sleep: the run loop yields to the browser (Asyncify)
+// clang-format off
+// docs/roadmap/ARIADNE_THEMES.md 5.3 the page around the terminal (ari.html, ari_tvision.html;
+// src/ari/web/ari-web.js): its xterm.js theme and its CSS variables, as JSON, to the page's
+// Module.ariadneLook; under node, to a global ariadneLook when one is defined (the CI check's
+// stand-in for the page, src/ari/tests/look-shim.cjs).
+EM_JS(void, ari_page_look, (const char *json), {
+  var hook = typeof Module !== 'undefined' && Module.ariadneLook;
+  if (typeof hook !== 'function' && typeof globalThis !== 'undefined')
+    hook = globalThis.ariadneLook;
+  if (typeof hook === 'function')
+    hook(UTF8ToString(json));
+});
+// clang-format on
 #endif
 #endif
 
@@ -166,6 +181,141 @@ std::uint8_t to_u8(float v) {
 fx::Color rgb_color(const float rgb[3]) {
   return fx::Color::RGB(to_u8(rgb[0]), to_u8(rgb[1]), to_u8(rgb[2]));
 }
+
+// ---- the look (docs/roadmap/ARIADNE_THEMES.md 5.4) ----------------------------------------------
+
+// The depth FTXUI draws at now: what the terminal has, or what a headless draw set
+// (Options::palette).
+TermDepth term_depth() {
+  switch (fx::Terminal::ColorSupport()) {
+  case fx::Terminal::Color::Palette1:
+    return TermDepth::mono;
+  case fx::Terminal::Color::Palette16:
+    return TermDepth::c16;
+  case fx::Terminal::Color::Palette256:
+    return TermDepth::c256;
+  case fx::Terminal::Color::TrueColor:
+    break;
+  }
+  return TermDepth::truecolor;
+}
+
+// A terminal colour as FTXUI draws it: an index made as the fixed colours always were (FTXUI takes
+// one past 15 to its nearest of the 16 on a 16-colour terminal, as it did for them), RGB as itself,
+// the terminal's own as Default.
+fx::Color fx_color(const TermColor &c) {
+  switch (c.kind) {
+  case TermColor::Kind::index:
+    return c.index < 16 ? fx::Color(static_cast<fx::Color::Palette16>(c.index))
+                        : fx::Color(static_cast<fx::Color::Palette256>(c.index));
+  case TermColor::Kind::rgb:
+    return fx::Color::RGB(c.rgb.r, c.rgb.g, c.rgb.b);
+  case TermColor::Kind::terminal:
+    break;
+  }
+  return fx::Color::Default;
+}
+
+// 3.8 a frame style by name; `fallback` for "" (the theme gives none) and anything else.
+fx::BorderStyle frame_style(const std::string &s, fx::BorderStyle fallback) {
+  return s == "rounded"  ? fx::ROUNDED
+         : s == "light"  ? fx::LIGHT
+         : s == "heavy"  ? fx::HEAVY
+         : s == "double" ? fx::DOUBLE
+                         : fallback;
+}
+
+// The look as this terminal draws it, at one depth. Under `terminal: own` (the default) the
+// terminal's own colours, focus and selection inverse, and the few fixed colours (links, code
+// runs, the tray's tones, the failure notice, a lit card) the variant's `ansi`; `default`'s are
+// the colours this backend always drew, so its output is what it was, byte for byte. Under
+// `terminal: theme` it paints with the roles at the depth (ui_term_color): a window's body
+// `surface` behind `text`, menus and the bar `raised`, the focused item `focus` behind `on_accent`
+// in place of inverse, selection `selection`, frames `border`, a title `title` or `title_active`;
+// a pair whose two colours become one at the depth is the terminal's own, inverse (ui_term_pair).
+// Mono colours nothing either way. The frame styles are the theme's under both.
+struct TermLook {
+  UiLook look;
+  TermDepth depth = TermDepth::truecolor;
+  bool theme = false; // painting: terminal: theme, at a depth with colour
+  // Frames and seams in `border`: only where a body's text is a set colour. FTXUI blends a
+  // decorator's colour over what is beneath, and the terminal's own (Default) blends to nothing,
+  // so a body whose text is the terminal's own (a theme whose 16 leave `text` to the terminal)
+  // would show its frame's colour in all its text.
+  bool framed = false;
+  fx::BorderStyle frame = fx::ROUNDED, frame_focused = fx::HEAVY;
+
+  TermLook() : TermLook(resolve_ui_look(default_ui_theme(), UiMode::dark, {}, {}), term_depth()) {}
+  TermLook(const UiLook &l, TermDepth d)
+      : look(l), depth(d), theme(l.terminal_theme && d != TermDepth::mono),
+        framed(theme && ui_term_pair(l, UiRole::text, UiRole::surface, d).fg.kind !=
+                            TermColor::Kind::terminal),
+        frame(frame_style(l.terminal.frame, fx::ROUNDED)),
+        frame_focused(frame_style(l.terminal.frame_focused, fx::HEAVY)) {}
+
+  // A role's `ansi` colour, as `own` draws the fixed colours.
+  fx::Color own(UiRole r) const { return fx_color(look.ansi[static_cast<std::size_t>(r)]); }
+  // A role at this depth, as `theme` paints.
+  fx::Color role(UiRole r) const { return fx_color(ui_term_color(look, r, depth)); }
+  // A fixed colour: the role under `theme`, its `ansi` under `own`.
+  fx::Color fixed(UiRole r) const { return theme ? role(r) : own(r); }
+  // A code run inside a code run's grey (a lit card's, once): a step lighter. Under `own` an index
+  // of xterm's greys a step up, grey 37 for `default`'s grey 23 as always.
+  fx::Color code_inner() const {
+    const TermColor &c = look.ansi[static_cast<std::size_t>(UiRole::code)];
+    if (!theme) {
+      if (c.kind != TermColor::Kind::index || c.index == 237)
+        return fx::Color(fx::Color::Palette256::Grey37);
+      return fx_color(TermColor{
+          TermColor::Kind::index,
+          nearest_xterm(ui_mix(xterm_color(c.index), UiColor{255, 255, 255, 255}, 0.2), 256),
+          {}});
+    }
+    UiLook l = look;
+    l.roles[static_cast<std::size_t>(UiRole::code)] =
+        ui_mix(look.role(UiRole::code), look.role(UiRole::text), 0.25);
+    return fx_color(ui_term_color(l, UiRole::code, depth));
+  }
+  // `fg` over `bg` under `theme`, inverse where the two become one at this depth.
+  fx::Decorator pair(UiRole fg, UiRole bg) const {
+    const TermPair p = ui_term_pair(look, fg, bg, depth);
+    if (p.inverse)
+      return fx::inverted;
+    return fx::color(fx_color(p.fg)) | fx::bgcolor(fx_color(p.bg));
+  }
+  fx::Decorator painted(UiRole fg, UiRole bg, fx::Decorator own) const {
+    return theme ? pair(fg, bg) : own;
+  }
+  // The focused item, and a selected one (text, a row, a node): inverse under `own`.
+  fx::Decorator focused() const { return painted(UiRole::on_accent, UiRole::focus, fx::inverted); }
+  fx::Decorator selected() const { return painted(UiRole::text, UiRole::selection, fx::inverted); }
+  // The menu bar (inverse under `own`), and the open menu's title in it (not inverse).
+  fx::Decorator bar() const { return painted(UiRole::text, UiRole::raised, fx::inverted); }
+  fx::Decorator bar_open() const { return painted(UiRole::on_accent, UiRole::focus, fx::nothing); }
+  // The tooltip line (inverse under `own`), a menu's items, a window's body, an input's field.
+  fx::Decorator tip() const { return painted(UiRole::text, UiRole::raised, fx::inverted); }
+  // Whether tip() is two colours, not inverse video: a tooltip's own colour is drawn over them.
+  bool tip_painted() const {
+    return theme && !ui_term_pair(look, UiRole::text, UiRole::raised, depth).inverse;
+  }
+  fx::Decorator menu() const { return painted(UiRole::text, UiRole::raised, fx::nothing); }
+  fx::Decorator body() const { return painted(UiRole::text, UiRole::surface, fx::nothing); }
+  // A frame's lines and seams, and a window's title.
+  fx::Decorator edge() const {
+    return framed ? fx::Decorator(fx::color(role(UiRole::border))) : fx::Decorator(fx::nothing);
+  }
+  fx::Decorator title(bool active) const {
+    return painted(UiRole::text, active ? UiRole::title_active : UiRole::title, fx::nothing);
+  }
+  // Text on a frame (a window's buttons): `text` under `theme`, not the frame's `border`.
+  fx::Decorator on_frame() const {
+    return framed ? fx::Decorator(fx::color(role(UiRole::text))) : fx::Decorator(fx::nothing);
+  }
+  // Dim text (a disabled item, a hint): `muted` under `theme`.
+  fx::Decorator dim() const {
+    return theme ? fx::Decorator(fx::color(role(UiRole::muted))) : fx::Decorator(fx::dim);
+  }
+};
 
 // Place `e` with its top-left at cell (x, y) of a dbox layer.
 fx::Element place(fx::Element e, int x, int y) {
@@ -376,7 +526,10 @@ std::vector<std::string> ftxui_cells(const std::string &g, int w) {
 // How a rich text's cells look, from the walk's focus and pointer.
 struct RichLook {
   std::vector<int> links; // per link: 0 as it is, 1 under the pointer, 2 with keyboard focus
-  bool colour = true;     // the terminal has colour: links in cyan, code on grey
+  bool colour = true;     // the terminal has colour: links and code runs in the look's
+  fx::Color link = fx::Color::Cyan;                          // the look's link (TermLook::fixed)
+  fx::Color code = fx::Color(fx::Color::Palette256::Grey23); // a code run's box
+  fx::Color code_inner = fx::Color(fx::Color::Palette256::Grey37); // one inside a grey cell
   bool tint = false;      // the text's colour: (not its links')
   fx::Color tint_color;
   bool wrap = true;
@@ -503,17 +656,15 @@ private:
     if (run->style & text_style::italic)
       c.italic = true;
     if ((run->style & text_style::code) && look_.colour) {
-      // A grey box, a lighter one where the cell is already grey (a lit card around it).
-      const fx::Color box(fx::Color::Palette256::Grey23);
-      c.background_color =
-          c.background_color == box ? fx::Color(fx::Color::Palette256::Grey37) : box;
+      // The look's code box, a lighter one where the cell already is it.
+      c.background_color = c.background_color == look_.code ? look_.code_inner : look_.code;
     }
     if (run->link >= 0) {
       const std::size_t k = static_cast<std::size_t>(run->link);
       const int st = k < look_.links.size() ? look_.links[k] : 0;
       c.underlined = true;
       if (look_.colour)
-        c.foreground_color = fx::Color::Cyan;
+        c.foreground_color = look_.link;
       if (st == 1)
         c.bold = true;
       if (st == 2)
@@ -1116,6 +1267,20 @@ private:
 struct FtxuiBackend::Impl {
   Options opt;
 
+  // ARIADNE_THEMES.md 5.4 the look applied (apply_ui_look; default's dark until one is), as drawn
+  // at the depth of the draw under way: built again when either changes.
+  UiLook ui_look = TermLook().look;
+  TermLook term_look_{ui_look, TermDepth::truecolor};
+  bool term_look_stale = true;
+  const TermLook &tl() {
+    const TermDepth d = term_depth();
+    if (term_look_stale || term_look_.depth != d) {
+      term_look_ = TermLook(ui_look, d);
+      term_look_stale = false;
+    }
+    return term_look_;
+  }
+
   // ---- one walk --------------------------------------------------------------------------------
 
   // A container being filled during the walk.
@@ -1455,9 +1620,9 @@ struct FtxuiBackend::Impl {
 
   // T's [start, stop) as a focused field draws it: the selection inverted, else the cursor's cell
   // (when the cursor is on it); `shown` masks a password's text.
-  static fx::Element edit_row(const std::string &t, std::size_t start, std::size_t stop,
-                              std::size_t cursor, const Edit *ed,
-                              const std::function<std::string(const std::string &)> &shown) {
+  fx::Element edit_row(const std::string &t, std::size_t start, std::size_t stop,
+                       std::size_t cursor, const Edit *ed,
+                       const std::function<std::string(const std::string &)> &shown) {
     const auto text = [&](std::size_t a, std::size_t b) {
       const std::string s = t.substr(a, b - a);
       return fx::text(shown ? shown(s) : s);
@@ -1467,8 +1632,8 @@ struct FtxuiBackend::Impl {
                         hi = std::clamp(ed->hi(), start, stop);
       // A line break inside the selection: the line's end is a selected cell.
       const bool nl = ed->lo() <= stop && ed->hi() > stop && stop < t.size();
-      return fx::hbox({text(start, lo), text(lo, hi) | fx::inverted,
-                       nl ? fx::text(" ") | fx::inverted : fx::text(""), text(hi, stop)});
+      return fx::hbox({text(start, lo), text(lo, hi) | tl().selected(),
+                       nl ? fx::text(" ") | tl().selected() : fx::text(""), text(hi, stop)});
     }
     if (cursor < start || cursor > stop)
       return text(start, stop);
@@ -1845,7 +2010,7 @@ struct FtxuiBackend::Impl {
         walk.focus_order.push_back(id);
     }
     if (is_disabled())
-      el = el | fx::dim;
+      el = el | tl().dim();
     if (it.focusable && focused == id)
       el = el | fx::focus; // a scrolled window keeps its focused widget in view
     add(el | fx::reflect(boxes[id]));
@@ -3046,9 +3211,9 @@ struct FtxuiBackend::Impl {
     const auto add = [&](int i, const std::string &text, bool enabled) {
       fx::Element row = fx::text(" " + text + " ");
       if (!enabled)
-        row = row | fx::dim;
+        row = row | tl().dim();
       else if (i == ctx.hi)
-        row = row | fx::inverted;
+        row = row | tl().focused();
       if (enabled)
         row = row | fx::reflect(boxes["ctx|" + std::to_string(i)]);
       rows.push_back(std::move(row));
@@ -3075,14 +3240,15 @@ struct FtxuiBackend::Impl {
           indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, !r.disabled);
     }
     if (rows.empty())
-      rows.push_back(fx::text(" (empty) ") | fx::dim);
+      rows.push_back(fx::text(" (empty) ") | tl().dim());
     const int n = static_cast<int>(rows.size());
     const auto bh = body_h.find(ctx.win);
     const int room_h = opt.hosted && bh != body_h.end() ? bh->second : term_h;
     const int x = std::clamp(ctx.x, 0, std::max(0, term_w - w));
     const int y = ctx.y + n + 2 > room_h ? std::max(0, room_h - n - 2) : std::max(0, ctx.y);
-    fx::Element list =
-        place(isolated(fx::vbox(std::move(rows)) | fx::border | fx::clear_under), x, y);
+    fx::Element list = place(isolated(fx::vbox(std::move(rows)) | tl().menu() | fx::border |
+                                      tl().edge() | tl().menu() | fx::clear_under),
+                             x, y);
     if (!opt.hosted)
       popups.push_back(std::move(list));
     else if (ctx.win.empty())
@@ -3819,7 +3985,7 @@ void FtxuiBackend::end_main_menu_bar() {
   m.walk.bar_cols = f.bar_cols;
   m.walk.bar_tray_cols += f.tray_cols;
   f.items = m.walk.bar_menus;
-  f.items.push_back(fx::filler() | fx::inverted);
+  f.items.push_back(fx::filler() | m.tl().bar());
   f.items.insert(f.items.end(), m.walk.bar_tray.begin(), m.walk.bar_tray.end());
   // Over a picture behind the widgets the bar is its own: inverted over the image's colours its
   // titles would take them (the same colour on both sides of a cell, often).
@@ -3855,8 +4021,8 @@ bool FtxuiBackend::begin_menu(const char *label) {
     m.top().bar_cols += fx::string_width(label) + 2 + fx::string_width(mark); // the tray's room
     const bool open = m.open_menu == mid; // is what the titles leave
     fx::Element t = fx::text(std::string(" ") + label + mark + " ");
-    if (!open)
-      t = t | fx::inverted; // the bar is inverted; the open menu's title stands out by NOT being
+    t = t | (open ? m.tl().bar_open() : m.tl().bar()); // the open menu's title stands out: under
+                                                       // `own` by NOT being inverted, as the bar is
     m.add(t | fx::reflect(m.boxes[mid]));
     if (!open)
       return false;
@@ -3886,7 +4052,7 @@ bool FtxuiBackend::begin_menu(const char *label) {
     const bool open = m.open_subs.size() > depth && m.open_subs[depth] == id;
     fx::Element el = fx::text(std::string(" ") + label + mark + " \xE2\x96\xB8 "); // U+25B8
     if (m.has_focus(id) || open)
-      el = el | fx::inverted;
+      el = el | m.tl().focused();
     m.leaf(id, true, el);
     m.walk.subs.insert(id);
     if (!open)
@@ -3932,7 +4098,8 @@ void FtxuiBackend::end_menu() {
     m.cur_menu = f.title;
     --m.sub_depth;
     fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
-                     fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
+                     m.tl().menu() | fx::border | m.tl().edge() | m.tl().menu() |
+                     fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
     const fx::Box &row = m.boxes[f.id];
     m.walk.sub_popups.push_back(
         place(isolated(std::move(dd)), row.x_max + 1, std::max(0, row.y_min - 1)));
@@ -3941,7 +4108,8 @@ void FtxuiBackend::end_menu() {
   if (f.type == Impl::Frame::Type::Menu) {
     m.cur_menu.clear();
     fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
-                     fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
+                     m.tl().menu() | fx::border | m.tl().edge() | m.tl().menu() |
+                     fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
     const fx::Box &title = m.boxes[f.id];
     m.popups.push_back(place(isolated(std::move(dd)), title.x_min, title.y_max + 1));
     m.flush_sub_popups();
@@ -3959,20 +4127,21 @@ void FtxuiBackend::end_menu() {
 namespace {
 // A tray icon in the bar: its glyph inverted like the bar (not while its menu is open), and its
 // badge in the tone's colour.
-fx::Element tray_element(const Backend::TrayIcon &t, bool open) {
+fx::Element tray_element(const TermLook &tl, const Backend::TrayIcon &t, bool open) {
   fx::Element glyph = fx::text(" " + t.glyph);
   fx::Element after = fx::text(" ");
-  if (!open) {
-    glyph = glyph | fx::inverted;
-    after = after | fx::inverted;
-  }
+  glyph = glyph | (open ? tl.bar_open() : tl.bar());
+  after = after | (open ? tl.bar_open() : tl.bar());
   if (t.badge.empty())
     return fx::hbox({glyph, after});
-  const fx::Color bg = t.tone >= 2   ? fx::Color::Red
-                       : t.tone == 1 ? fx::Color::Yellow
-                                     : fx::Color::Blue;
-  const fx::Color fg = t.tone == 1 ? fx::Color::Black : fx::Color::White;
-  return fx::hbox({glyph, fx::text(t.badge) | fx::bold | fx::bgcolor(bg) | fx::color(fg), after});
+  // The badge in its tone: error, warning or info, and the colour on it.
+  const UiRole tone = t.tone >= 2 ? UiRole::error : t.tone == 1 ? UiRole::warning : UiRole::info;
+  const UiRole on = t.tone >= 2   ? UiRole::on_error
+                    : t.tone == 1 ? UiRole::on_warning
+                                  : UiRole::on_info;
+  return fx::hbox(
+      {glyph, fx::text(t.badge) | fx::bold | fx::bgcolor(tl.fixed(tone)) | fx::color(tl.fixed(on)),
+       after});
 }
 
 int tray_cols(const Backend::TrayIcon &t) {
@@ -4020,7 +4189,7 @@ bool FtxuiBackend::tray_button(const TrayIcon &icon) {
         HostedTrayIcon{id, icon.glyph, icon.badge, icon.tooltip, icon.tone, false, {}});
     return m.activated(id);
   }
-  m.leaf(id, false, tray_element(icon, false));
+  m.leaf(id, false, tray_element(m.tl(), icon, false));
   return m.activated(id);
 }
 
@@ -4042,7 +4211,7 @@ bool FtxuiBackend::begin_tray_menu(const TrayIcon &icon) {
   }
   m.walk.menu_titles.push_back(mid); // F10 and Left / Right reach it as they reach the menus
   const bool open = m.open_menu == mid;
-  m.add(tray_element(icon, open) | fx::reflect(m.boxes[mid]));
+  m.add(tray_element(m.tl(), icon, open) | fx::reflect(m.boxes[mid]));
   if (!open)
     return false;
   m.stack.push_back(std::move(f));
@@ -4061,7 +4230,8 @@ void FtxuiBackend::end_tray_menu() {
   // The dropdown hangs left from the icon's right edge: at the bar's right end, a menu drawn from
   // the icon's left edge would run off the screen.
   fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
-                   fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
+                   m.tl().menu() | fx::border | m.tl().edge() | m.tl().menu() |
+                   fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
   dd->ComputeRequirement();
   const int w = dd->requirement().min_x;
   const fx::Box &title = m.boxes[f.id];
@@ -4109,10 +4279,10 @@ bool FtxuiBackend::menu_item_with(const char *label, const MenuItemLook &look) {
   fx::Element el = shortcut.empty()
                        ? fx::text(std::string(" ") + label + " ")
                        : fx::hbox({fx::text(std::string(" ") + label + "  "), fx::filler(),
-                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | fx::dim
+                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | m.tl().dim()
                                                           : fx::text(shortcut + " ")});
   if (m.has_focus(id))
-    el = el | fx::inverted;
+    el = el | m.tl().focused();
   m.leaf(id, true, el);
   m.leaf_menu(Impl::Menu::Text, label, /*menu_item=*/true); // §5.28 a notification's entry
   if (hit && !m.cur_menu.empty())
@@ -4148,7 +4318,7 @@ BoolEdit FtxuiBackend::menu_item_toggle(const char *label, bool current) {
   }
   fx::Element el = fx::text(std::string(e.value ? " [x] " : " [ ] ") + label + " ");
   if (m.has_focus(id))
-    el = el | fx::inverted;
+    el = el | m.tl().focused();
   m.leaf(id, true, el);
   if (m.opt.hosted && !m.cur_menu.empty())
     m.hosted_add(HostedMenuItem{id, label, true, e.value, false});
@@ -4486,25 +4656,28 @@ void FtxuiBackend::end_window() {
   else if (win_h)
     body = body | fx::yframe | fx::flex; // scrolls to keep the focused widget in view
   body = body | fx::reflect(m.boxes["wview|" + f.id]);
-  fx::Elements bar{fx::text(" " + f.title + " ") | (holds_focus ? fx::bold : fx::nothing),
+  fx::Elements bar{fx::text(" " + f.title + " ") | (holds_focus ? fx::bold : fx::nothing) |
+                       m.tl().title(holds_focus),
                    fx::filler()};
   if (f.maximizable) {
     const bool uni = unicode_glyphs();
     // [U+2191] to maximize, [U+2195] to restore (tvision's zoom box); [^] / [=] without them.
     const char *mark =
         w.maximized ? (uni ? "[\xE2\x86\x95]" : "[=]") : (uni ? "[\xE2\x86\x91]" : "[^]");
-    bar.push_back(fx::text(mark) | fx::reflect(m.boxes["winmax|" + f.id]));
+    bar.push_back(fx::text(mark) | m.tl().on_frame() | fx::reflect(m.boxes["winmax|" + f.id]));
     m.walk.maximizable.insert(f.id);
   }
   if (f.p_open) {
-    bar.push_back(fx::text("[x]") | fx::reflect(m.boxes["winx|" + f.id]));
+    bar.push_back(fx::text("[x]") | m.tl().on_frame() | fx::reflect(m.boxes["winx|" + f.id]));
     m.walk.closable.insert(f.id);
   }
   if (f.resizable)
     m.walk.resizable.insert(f.id);
   m.walk.bounds[f.id] = Impl::Walk::Bounds{min_w, max_w, min_h, max_h};
-  fx::Element el =
-      fx::window(fx::hbox(std::move(bar)), body, holds_focus ? fx::HEAVY : fx::ROUNDED);
+  const TermLook &tl = m.tl();
+  fx::Element el = fx::window(fx::hbox(std::move(bar)), body | tl.body(),
+                              holds_focus ? tl.frame_focused : tl.frame) |
+                   tl.edge() | tl.body();
   if (win_w) {
     el = el | fx::size(fx::WIDTH, fx::EQUAL, win_w);
   } else {
@@ -4681,11 +4854,13 @@ void FtxuiBackend::end_grid() {
     cells.push_back(std::move(cell));
   }
   // An authored border colour tints the frames and seams, never the cell content.
+  // Without one, the look's (`border` under `terminal: theme`).
   const fx::Decorator tint =
-      L.has_border_color ? fx::color(rgb_color(L.border_color)) : fx::Decorator(fx::nothing);
-  const fx::Decorator frame = L.has_border_color
-                                  ? fx::borderStyled(fx::ROUNDED, rgb_color(L.border_color))
-                                  : fx::borderStyled(fx::ROUNDED);
+      L.has_border_color ? fx::color(rgb_color(L.border_color)) : m.tl().edge();
+  const fx::Decorator frame =
+      L.has_border_color ? fx::borderStyled(fx::ROUNDED, rgb_color(L.border_color))
+      : m.tl().framed    ? fx::borderStyled(fx::ROUNDED, m.tl().role(UiRole::border))
+                         : fx::borderStyled(fx::ROUNDED);
   // A seam the mouse can drag: tagged so route_mouse finds it, and drawn bold while held.
   auto seam = [&](fx::Element e, const std::string &sizes, int index, bool rows,
                   const std::string &box_key) {
@@ -4835,7 +5010,7 @@ void FtxuiBackend::end_grid() {
       const int i = r * cols + c;
       fx::Element cell = i < n ? cells[static_cast<std::size_t>(i)] : fx::emptyElement();
       if (lit)
-        cell = cell | fx::inverted;
+        cell = cell | m.tl().selected();
       if (fill_w && least[static_cast<std::size_t>(c)] > 0) {
         const int w = least[static_cast<std::size_t>(c)];
         cell = fill_cell(std::move(cell), w, w);
@@ -5118,7 +5293,8 @@ void FtxuiBackend::end_item_group() {
     fx::Element gutter = fx::separatorCharacter(mark) | (focused ? fx::bold : fx::nothing);
     el = el | fx::xflex;
     if (lit && image_mode() != ImageMode::Mono)
-      el = el | fx::bgcolor(fx::Color::GrayDark); // behind the text: a picture's cells keep theirs
+      el = el | fx::bgcolor(m.tl().fixed(UiRole::selection)); // behind the text: a picture's
+                                                              // cells keep theirs
     el = fx::hbox({gutter, el});
   }
   if (focused)
@@ -5225,6 +5401,10 @@ RichTextEvent FtxuiBackend::rich_text(const std::vector<TextRun> &runs, const Ri
   RichTextEvent ev;
   RichLook look;
   look.colour = image_mode() != ImageMode::Mono;
+  const TermLook &tl = m.tl();
+  look.link = tl.fixed(UiRole::link);
+  look.code = tl.fixed(UiRole::code);
+  look.code_inner = tl.code_inner();
   look.wrap = o.wrap;
   look.max_lines = o.max_lines;
   look.max_cols = o.max_width > 0.0f ? std::max(1, m.px_to_cols(o.max_width)) : 0;
@@ -5324,7 +5504,7 @@ bool FtxuiBackend::table_header(const std::string &label, int dir, bool sortable
   const bool hit = sortable && m.activated(id);
   fx::Element el = text_block(table_header_text(label, dir, unicode_glyphs())) | fx::bold;
   if (sortable && m.has_focus(id))
-    el = el | fx::inverted;
+    el = el | m.tl().focused();
   m.leaf(id, sortable, el);
   return hit;
 }
@@ -5494,14 +5674,14 @@ TreeEvent FtxuiBackend::tree(const char *label, const char *id, const TreeView &
                                   : (blocks ? "\xE2\x96\xB8 " : "+ "); // U+25B8
     fx::Element text = fx::text(node.label.empty() ? std::string("(unnamed)") : node.label);
     if (node.selected && view.select)
-      text = text | fx::inverted;
+      text = text | m.tl().selected();
     fx::Element line = fx::hbox({fx::text(gutter) | (focused ? fx::bold : fx::nothing),
                                  fx::text(std::string(static_cast<std::size_t>(depth) * 2, ' ')),
                                  fx::text(mk), text});
     m.leaf(nid, true, line);
   }
   if (n == 0 && !view.empty.empty())
-    m.add(fx::text(view.empty) | fx::dim);
+    m.add(fx::text(view.empty) | m.tl().dim());
   Impl::Frame f = m.pop();
   fx::Element body = f.items.empty() ? fx::emptyElement() : fx::vbox(std::move(f.items));
   if (view.rows > 0)
@@ -5520,7 +5700,7 @@ bool FtxuiBackend::button_with(const char *label, const ButtonLook &look) {
   fx::Element el = look.selected ? fx::text(std::string("[>") + label + "<]") | fx::bold
                                  : fx::text(std::string("[ ") + label + " ]");
   if (m.has_focus(id))
-    el = el | fx::inverted;
+    el = el | m.tl().focused();
   m.leaf(id, true, el);
   return hit;
 }
@@ -5536,7 +5716,7 @@ BoolEdit FtxuiBackend::checkbox(const char *label, bool current) {
   }
   fx::Element box = fx::text(e.value ? "[x]" : "[ ]");
   if (m.has_focus(id))
-    box = box | fx::inverted;
+    box = box | m.tl().focused();
   m.leaf(id, true, fx::hbox({box, fx::text(std::string(" ") + label)}));
   return e;
 }
@@ -5606,7 +5786,7 @@ IntEdit FtxuiBackend::slider_int(const char *label, const char *key, int current
   const float p = hi > lo ? std::clamp(float(v - lo) / float(hi - lo), 0.f, 1.f) : 0.f;
   fx::Element name = fx::text(std::string(label) + " ");
   if (m.has_focus(id))
-    name = name | fx::inverted;
+    name = name | m.tl().focused();
   m.leaf(id, true,
          fx::hbox({name,
                    fx::gauge(p) | fx::size(fx::WIDTH, fx::EQUAL, kGaugeWidth) |
@@ -5656,7 +5836,7 @@ DoubleEdit FtxuiBackend::slider_double(const char *label, const char *key, doubl
   std::snprintf(buf, sizeof(buf), fmt && *fmt ? fmt : "%.3f", v);
   fx::Element name = fx::text(std::string(label) + " ");
   if (m.has_focus(id))
-    name = name | fx::inverted;
+    name = name | m.tl().focused();
   m.leaf(id, true,
          fx::hbox({name,
                    fx::gauge(p) | fx::size(fx::WIDTH, fx::EQUAL, kGaugeWidth) |
@@ -5694,14 +5874,14 @@ IndexEdit FtxuiBackend::combo(const char *label, int current_index,
   }
   fx::Element value = fx::text("< " + (shown >= 0 ? options[shown] : std::string()) + " >");
   if (m.has_focus(id))
-    value = value | fx::inverted;
+    value = value | m.tl().focused();
   m.leaf(id, true, fx::hbox({fx::text(std::string(label) + ": "), value}));
   if (m.open_combo == id && n > 0) {
     fx::Elements rows;
     for (int i = 0; i < n; ++i) {
       fx::Element row = fx::text(" " + options[static_cast<std::size_t>(i)] + " ");
       if (i == m.combo_hi)
-        row = row | fx::inverted;
+        row = row | m.tl().focused();
       rows.push_back(row | fx::reflect(m.boxes["combo|" + id + "#" + std::to_string(i)]));
     }
     const fx::Box &anchor = m.boxes[id];
@@ -5762,7 +5942,7 @@ IndexEdit FtxuiBackend::radio_colored(const char *label, int current_index,
     if (const std::size_t k = static_cast<std::size_t>(i); k < colors.size() && colors[k].set)
       o = o | fx::color(rgb_color(colors[k].rgb)); // §5.26 the option's own colour
     if (f && i == shown)
-      o = o | fx::inverted;
+      o = o | m.tl().focused();
     o = o | fx::reflect(opt_box(i));
     if (row) {
       opts.push_back(fx::text(i == 0 ? "" : "  "));
@@ -5779,7 +5959,7 @@ IndexEdit FtxuiBackend::radio_colored(const char *label, int current_index,
   }
   fx::Element caption = fx::text(shown_label + ":" + (row ? " " : ""));
   if (f && n == 0)
-    caption = caption | fx::inverted;
+    caption = caption | m.tl().focused();
   m.leaf(id, true,
          row ? fx::hbox({caption, fx::hbox(std::move(opts))})
              : fx::vbox({caption, fx::vbox(std::move(opts))}));
@@ -5867,7 +6047,7 @@ StringEdit FtxuiBackend::input_text(const char *label, const char *key, const st
   if (m.has_focus(id)) {
     const Impl::Edit *ed = it != m.edits.end() ? &it->second : nullptr;
     const std::string &t = ed ? ed->text : e.value;
-    row.push_back(Impl::edit_row(t, 0, t.size(), ed ? ed->cursor : t.size(), ed, shown));
+    row.push_back(m.edit_row(t, 0, t.size(), ed ? ed->cursor : t.size(), ed, shown));
   } else {
     row.push_back(fx::text(shown(e.value)));
   }
@@ -5997,7 +6177,7 @@ MessageEdit FtxuiBackend::message_input(const char *label, const char *key,
   for (;;) {
     const std::size_t nl = t.find('\n', start);
     const std::size_t stop = nl == std::string::npos ? t.size() : nl;
-    const fx::Element row = focused ? Impl::edit_row(t, start, stop, cursor, ed, nullptr)
+    const fx::Element row = focused ? m.edit_row(t, start, stop, cursor, ed, nullptr)
                                     : fx::text(t.substr(start, stop - start));
     lines.push_back(row);
     if (nl == std::string::npos)
@@ -6005,7 +6185,7 @@ MessageEdit FtxuiBackend::message_input(const char *label, const char *key,
     start = nl + 1;
   }
   if (t.empty() && !focused && !opts.hint.empty())
-    lines.back() = fx::text(opts.hint) | fx::dim;
+    lines.back() = fx::text(opts.hint) | m.tl().dim();
   const std::string caption = std::string(label) + ": [";
   fx::Elements right(lines.size(), fx::text(" "));
   right.back() = fx::text("]");
@@ -6122,12 +6302,14 @@ TextViewEvent FtxuiBackend::text_view(const char *label, const char *key, const 
                                                                    : " ";
     shown.push_back(
         fx::hbox({fx::text(i < n ? v.rows[static_cast<std::size_t>(i)] : std::string()) | fx::flex,
-                  fx::text(gutter) | fx::dim}));
+                  fx::text(gutter) | m.tl().dim()}));
   }
   fx::Element body = fx::vbox(std::move(shown)) | fx::flex;
   v.label_rows = 0;
   if (label && *label && std::string(label).rfind("##", 0) != 0) {
-    body = fx::vbox({fx::text(label) | (m.has_focus(id) ? fx::inverted : fx::nothing), body});
+    body = fx::vbox(
+        {fx::text(label) | (m.has_focus(id) ? m.tl().focused() : fx::Decorator(fx::nothing)),
+         body});
     v.label_rows = 1;
   }
   m.leaf(id, true, body);
@@ -6163,7 +6345,7 @@ ColorEdit FtxuiBackend::color(const char *label, const float rgb[3]) {
     std::snprintf(buf, sizeof(buf), "%c %.2f", kChan[i], e.rgb[i]);
     fx::Element c = fx::text(buf);
     if (f && i == chan)
-      c = c | fx::inverted;
+      c = c | m.tl().focused();
     row.push_back(c);
     row.push_back(fx::text(" "));
   }
@@ -6435,6 +6617,36 @@ void FtxuiBackend::set_image(const std::string &name, const cvc::image &img) {
 
 void FtxuiBackend::clear_image(const std::string &name) { m_->images.erase(name); }
 
+// ---- the look (docs/roadmap/ARIADNE_THEMES.md 5.3, 5.4) ----------------------------------------
+
+void FtxuiBackend::apply_ui_look(const UiLook &look) {
+  m_->ui_look = look;
+  m_->term_look_stale = true;
+#ifdef __EMSCRIPTEN__
+  ari_page_look(ui_page_look_json(look).c_str());
+#endif
+}
+
+UiLookSupport FtxuiBackend::ui_look_support() const {
+  UiLookSupport s;
+  s.metrics = UiLookSupport::Metrics::frames;
+  switch (term_depth()) {
+  case TermDepth::truecolor:
+    s.colors = UiLookSupport::Colors::all;
+    break;
+  case TermDepth::c256:
+    s.colors = UiLookSupport::Colors::c256;
+    break;
+  case TermDepth::c16:
+    s.colors = UiLookSupport::Colors::ansi;
+    break;
+  case TermDepth::mono:
+    break;
+  }
+  s.system_mode = s.colors != UiLookSupport::Colors::none;
+  return s;
+}
+
 void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   Impl &s = *m_;
   s.main_bg.clear();
@@ -6578,13 +6790,14 @@ void picture_cells(double aspect, double cell, int cols, int &c, int &r) {
 } // namespace
 
 // §10.2 the tooltip's block. With no options: its text wrapped to the columns less a cell of margin
-// each side, inverse, on at most `max_rows` rows, the last ending in an ellipsis when it needs more
-// (as since the wrap). With options, sizes are cells at the nominal cell (Options::cell_px_w x
-// cell_px_h): width: and height: that many, max_width: and max_height: no more, a percent of the
-// screen's; never more than `cols` x `max_rows`. Padding is whole cells (the theme's: a cell each
-// side, none above and below, as with no options); border: a colour draws a frame in it. color:
-// and background: replace the inverse video. The picture is half blocks above the text, on at most
-// half the rows (all of them with no text), no larger than its own pixels at its scale.
+// each side, inverse (`terminal: theme`: TermLook::tip), on at most `max_rows` rows, the last
+// ending in an ellipsis when it needs more (as since the wrap). With options, sizes are cells at
+// the nominal cell (Options::cell_px_w x cell_px_h): width: and height: that many, max_width: and
+// max_height: no more, a percent of the screen's; never more than `cols` x `max_rows`. Padding is
+// whole cells (the theme's: a cell each side, none above and below, as with no options); border: a
+// colour draws a frame in it. color: and background: replace the inverse video, or under `terminal:
+// theme` the theme's own two. The picture is half blocks above the text, on at most half the rows
+// (all of them with no text), no larger than its own pixels at its scale.
 fx::Element FtxuiBackend::Impl::tooltip_block(int cols, int screen_rows, int max_rows, int &h) {
   cols = std::max(1, cols);
   max_rows = std::max(1, max_rows);
@@ -6596,7 +6809,7 @@ fx::Element FtxuiBackend::Impl::tooltip_block(int cols, int screen_rows, int max
     for (const std::string &r : rows)
       lines.push_back(fx::text(" " + r + " "));
     h = static_cast<int>(rows.size());
-    return fx::vbox(std::move(lines)) | fx::inverted;
+    return fx::vbox(std::move(lines)) | tl().tip();
   }
   const TooltipOptions &o = tooltip_opts;
   const float cw = static_cast<float>(std::max(1, opt.cell_px_w));
@@ -6683,8 +6896,12 @@ fx::Element FtxuiBackend::Impl::tooltip_block(int cols, int screen_rows, int max
       body = body | fx::color(rgb_color(o.color.rgb));
     if (o.background.set)
       body = body | fx::bgcolor(rgb_color(o.background.rgb));
+    // ARIADNE_THEMES.md 5.4 under `terminal: theme` the side they leave out is the theme's: it
+    // goes outside them, since FTXUI draws an element's own colours over those around it.
+    if (tl().tip_painted())
+      body = body | tl().tip();
   } else {
-    body = body | fx::inverted;
+    body = body | tl().tip();
   }
   if (frame)
     body = body | fx::borderStyled(fx::LIGHT, rgb_color(o.border.rgb));
@@ -7451,8 +7668,9 @@ FtxuiBackend::run_loop(Runtime &rt, const RunOptions &opts, const std::function<
     if (notice.empty())
       return m.root;
     // Wrapped, so a narrow terminal still shows what failed.
-    fx::Element bar = fx::paragraph(notice) | fx::bold | fx::color(fx::Color::Black) |
-                      fx::bgcolor(fx::Color::Yellow);
+    fx::Element bar = fx::paragraph(notice) | fx::bold |
+                      fx::color(m.tl().fixed(UiRole::on_warning)) |
+                      fx::bgcolor(m.tl().fixed(UiRole::warning));
     return fx::dbox({m.root, fx::vbox({fx::filler(), std::move(bar)})});
   });
   fx::Component app = fx::CatchEvent(renderer, [&](fx::Event e) {
@@ -7515,6 +7733,9 @@ FtxuiBackend::run_loop(Runtime &rt, const RunOptions &opts, const std::function<
           result = RunExit{sig, true};
           screen.Exit();
         }
+    if (opts.system_appearance) // 4.4 a look under mode: system follows the host's word
+      if (const std::string s = opts.system_appearance(); !s.empty())
+        rt.set_system_appearance(s);
     if (drain)
       drain(); // queued actions run here, off the walk (§7.2)
     if (const std::string copy = m.clipboard_out; !copy.empty()) { // (clipboard-set ...): OSC 52
@@ -7782,6 +8003,8 @@ void FtxuiBackend::clear_image(const std::string &) {}
 void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
 std::array<float, 4> FtxuiBackend::main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
 void FtxuiBackend::draw_frame_rate(const std::string &) {}
+void FtxuiBackend::apply_ui_look(const UiLook &) {}
+UiLookSupport FtxuiBackend::ui_look_support() const { return {}; }
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }

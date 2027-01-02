@@ -1,0 +1,72 @@
+\e[30m\e[48;5;220m File \e[97m\e[40m Windows                                                                                               ℹ\e[1m\e[30m\e[48;5;117m3\e[22m\e[97m\e[40m  ⚠\e[1m\e[30m\e[48;5;221m2\e[22m\e[97m\e[40m  ✖\e[1m\e[30m\e[48;5;210m1\e[22m\e[97m\e[40m \e[39m\e[49m
+\e[97m\e[40m╭──────╮\e[39m\e[49m                                          \e[97m\e[40m┏ In a terminal [↑][x]━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\e[39m\e[49m                
+\e[97m\e[40m│\e[30m\e[48;5;220m Open \e[97m\e[40m│arance [↑][x]━━━━━━━━━━━━━━━━━━┓\e[39m\e[49m          \e[97m\e[40m┃a link and a code run: see \e[4m\e[38;5;220m\e[40mthe guide\e[24m\e[97m\e[40m or type \e[97m\e[48;5;232mari run\e[97m\e[40m┃\e[39m\e[49m                
+\e[97m\e[40m╰──────╯: high_contrast                ┃\e[39m\e[49m          \e[97m\e[40m┃\e[38;5;252m\e[40m[ A disabled button ]                               \e[97m\e[40m┃\e[39m\e[49m                
+  \e[97m\e[40m┃Variant: dark                       ┃\e[39m\e[49m          \e[97m\e[40m┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\e[39m\e[49m                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Surfaces                            ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mbackground: #000000                 \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16msurface: #000000                    \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mraised: #000000                     \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mtitle: #000000                      \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;235mtitle_active: #3a3000               \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[40mborder: #ffffff                     \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mcontrol: #020202                    \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;235mselection: #3a3000                  \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mcode: #020202                       \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[48;5;16mscrim: #000000                      \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Text and accents                    ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;231m\e[40mtext: #ffffff                       \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;252m\e[40mmuted: #d0d0d0                      \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;220m\e[40maccent: #ffd700                     \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;16m\e[48;5;220mon_accent: #000000                  \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;220m\e[40mfocus: #ffd700                      \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;220m\e[40mlink: #ffd700                       \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Status                              ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;117m\e[40minfo: #87c8ff                       \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;114m\e[40msuccess: #7ce07c                    \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;221m\e[40mwarning: #ffd75f                    \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;210m\e[40merror: #ff8a8a                      \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;16m\e[48;5;117mon_info: #000000                    \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;16m\e[48;5;114mon_success: #000000                 \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;16m\e[48;5;221mon_warning: #000000                 \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;16m\e[48;5;210mon_error: #000000                   \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃The chart's slots                   ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;68m\e[40mc0: #3987e5                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;166m\e[40mc1: #d95926                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;35m\e[40mc2: #199e70                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;172m\e[40mc3: #c98500                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;168m\e[40mc4: #d55181                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;28m\e[40mc5: #008300                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;104m\e[40mc6: #9085e9                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃\e[38;5;167m\e[40mc7: #e66767                         \e[97m\e[40m┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Controls                            ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃[ A button ]                        ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃[x] A checkbox                      ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃A slider ████████             0.400 ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃A field: []                         ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃A choice: < One >                   ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Options:                            ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃  (*) one                           ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃  ( ) two                           ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃  ( ) three                         ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Progress: [########------------] 40%┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┠────────────────────────────────────┨\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃Contrast (section 9)                ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃text on surface: 21.00              ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃muted on surface: 13.62             ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃link on surface: 14.97              ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃text on selection: 13.10            ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃on_accent on accent: 14.97          ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┃focus against surface: 14.97        ┃\e[39m\e[49m                                                                                
+  \e[97m\e[40m┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\e[39m\e[49m                                                                                
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

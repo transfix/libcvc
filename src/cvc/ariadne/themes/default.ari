@@ -45,8 +45,8 @@ theme:
         ansi: { title: default, title_active: default, muted: default, border: default,
                 control: default, accent: default, on_accent: default, selection: bright_black,
                 focus: default, link: cyan, info: blue, success: default, warning: yellow,
-                error: red, on_info: white, on_success: default, on_warning: black,
-                on_error: white, code: "237", scrim: default }
+                error: red, on_info: bright_white, on_success: default, on_warning: black,
+                on_error: bright_white, code: "237", scrim: default }
     light:
       colors:
         background: "#e0e0e0"

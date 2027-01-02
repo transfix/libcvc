@@ -95,6 +95,7 @@
 #include <cvc/ariadne/loader.h> // ari validate, ari schema
 #include <cvc/ariadne/proc_host.h> // --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/stream/stream_view.h>
+#include <cvc/ariadne/term_appearance.h> // ARIADNE_THEMES.md 4.4 the terminal's dark or light
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/uri.h>          // ari validate: the cvc:// component library
 #include <cvc/ariadne/web_document.h> // the browser page's document, named by URL
@@ -122,6 +123,22 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+// clang-format off
+// docs/roadmap/ARIADNE_THEMES.md 4.4 the page's prefers-color-scheme (ari.html): 1 dark, 2 light, 0
+// when the browser cannot tell (or under node). The query is made once and read each iteration
+// (it follows the system).
+EM_JS(int, ari_page_prefers_dark, (), {
+  if (typeof window === 'undefined' || !window.matchMedia)
+    return 0;
+  if (!Module.ariDarkQuery)
+    Module.ariDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  return Module.ariDarkQuery.matches ? 1 : 2;
+});
+// clang-format on
+#endif
 
 namespace {
 
@@ -1325,6 +1342,17 @@ int main(int argc, char **argv) {
     if (o.fps > 0)
       run.fps = o.fps;
     run.mouse = o.mouse;
+    // ARIADNE_THEMES.md 4.4 the system's dark or light, for a look under mode: system: the
+    // terminal's background (OSC 11), else $COLORFGBG, asked once before the loop owns the
+    // terminal; in the browser the page's prefers-color-scheme, read each iteration.
+#ifdef __EMSCRIPTEN__
+    run.system_appearance = [] {
+      const int dark = ari_page_prefers_dark();
+      return std::string(dark == 1 ? "dark" : dark == 2 ? "light" : "");
+    };
+#else
+    run.system_appearance = [system = ari::terminal_system_appearance()] { return system; };
+#endif
     // The OS's signals go to this app while the terminal is the loop's (host_signals.h).
     std::optional<ari::signal_route> signalRoute;
     run.on_start = [&] { signalRoute.emplace(app, ari::signal_route::mode::trap); };

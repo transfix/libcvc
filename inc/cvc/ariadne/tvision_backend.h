@@ -21,7 +21,10 @@
 // resize, the mouse on frames) plus the FTXUI backend's inside a window (Tab, arrows, Enter /
 // Space, text entry, ...). Ctrl-C is SIGINT for the document's on_signal:, as in the FTXUI loop.
 
+#include <array>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/ui_theme.h> // UiLook: the desktop's palette (ARIADNE_THEMES.md 5.5)
+#include <utility>
 
 namespace cvc {
 namespace ariadne {
@@ -48,6 +51,23 @@ public:
   // Whether this build has the tvision backend.
   static bool available();
 
+  // docs/roadmap/ARIADNE_THEMES.md 5.5 the look: the window bodies take it as FtxuiBackend does (at
+  // full colour), and under `terminal: theme` the desktop's application palette (the menu bar and
+  // menus, the frames, the status line, dialogs) comes from its roles. On a mono terminal tvision's
+  // own monochrome palette, and the bodies keep the terminal's colours.
+  void apply_ui_look(const UiLook &look) override;
+  // 5.1: every colour (tvision draws the nearest the terminal has); no metrics (tvision's frames);
+  // the terminal's font; the system's mode from the host.
+  UiLookSupport ui_look_support() const override;
+  // The roles (foreground, background) of each of tvision's application palette entries under
+  // `terminal: theme` (cpAppColor's 135, tvision/app.h: the desktop, the menus and status line,
+  // the window kinds, the dialog kinds, the help window), entry i at [i - 1].
+  using PaletteRoles = std::array<std::pair<UiRole, UiRole>, 135>;
+  static PaletteRoles app_palette_roles();
+  // The look last applied, and how many have been: the desktop redraws when the count moves.
+  const UiLook &ui_look() const { return look_; }
+  long ui_look_serial() const { return look_serial_; }
+
 protected:
   // §5.28 a context menu's Copy is TClipboard::setText; its Paste TClipboard::requestText, whose
   // text tvision delivers as a paste of keys to the focused window, so to the field.
@@ -58,6 +78,9 @@ private:
   RunExit run_desktop(Runtime &rt, const RunOptions &opts, const std::function<void()> &drain,
                       const std::function<bool()> &should_close,
                       const std::function<void(const TermEvent &)> &unhandled);
+
+  UiLook look_;
+  long look_serial_ = 0;
 };
 
 } // namespace ariadne

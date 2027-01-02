@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib> // getenv, setenv: TERM for the conformance golden
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/appearance.h> // TH4 the built-in themes alone (UiThemeFolders)
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/grants.h>        // ARIADNE_SHELL.md 4.5 a mount's grants (MountGrants)
@@ -3087,6 +3088,35 @@ TEST(AriadneTvision, IsTheHostedFtxuiBackend) {
   EXPECT_EQ(row_text(rows, 0).substr(0, 5), "[ ] A");
 }
 
+// docs/roadmap/ARIADNE_THEMES.md 5.5: tvision's application palette under `terminal: theme`, its
+// 135 entries (cpAppColor's layout) from the roles, in tvision's groups' order.
+TEST(AriadneTvision, TheApplicationPaletteFromTheRoles) {
+  using R = UiRole;
+  const TvisionBackend::PaletteRoles p = TvisionBackend::app_palette_roles();
+  const auto at = [&p](int i) { return p[static_cast<std::size_t>(i - 1)]; };
+  const auto pair = [](R fg, R bg) { return std::make_pair(fg, bg); };
+  EXPECT_EQ(at(1), pair(R::text, R::background));  // the desktop
+  EXPECT_EQ(at(2), pair(R::text, R::raised));      // a menu item, the status line
+  EXPECT_EQ(at(3), pair(R::muted, R::raised));     // disabled
+  EXPECT_EQ(at(5), pair(R::on_accent, R::accent)); // the selected item
+  for (const int w : {8, 16, 24, 128}) {           // the window kinds and the help window
+    EXPECT_EQ(at(w), pair(R::muted, R::title)) << w;
+    EXPECT_EQ(at(w + 1), pair(R::text, R::title_active)) << w;
+    EXPECT_EQ(at(w + 5), pair(R::text, R::surface)) << w; // a window's text
+  }
+  for (const int d : {32, 64, 96}) {                          // the dialog kinds
+    EXPECT_EQ(at(d + 5), pair(R::text, R::surface)) << d;     // static text
+    EXPECT_EQ(at(d + 9), pair(R::on_accent, R::accent)) << d; // a button
+    EXPECT_EQ(at(d + 11), pair(R::on_accent, R::focus)) << d; // the focused button
+    EXPECT_EQ(at(d + 18), pair(R::text, R::control)) << d;    // an input line
+    EXPECT_EQ(at(d + 26), pair(R::on_accent, R::focus)) << d; // the focused list item
+    EXPECT_EQ(at(d + 27), pair(R::text, R::selection)) << d;  // a selected one
+  }
+  EXPECT_EQ(at(134), pair(R::link, R::surface)); // a help keyword
+  for (std::size_t i = 0; i < p.size(); ++i)     // every entry set: no colour on itself
+    EXPECT_NE(p[i].first, p[i].second) << "entry " << i + 1;
+}
+
 namespace {
 
 // §5.26 the escape sequences right before `needle` in an ANSI screen: the colours its first cell
@@ -5778,6 +5808,136 @@ TEST(AriadneTvision, RichTextConformance) {
   EXPECT_EQ(take(1), "/user/ada");
   EXPECT_EQ(take(1), "/tag/mill");
   EXPECT_EQ(take(1), "retry");
+}
+
+// docs/roadmap/ARIADNE_THEMES.md 5.4: a tooltip under `terminal: theme` is `text` on `raised`, and
+// one whose options (§10.2) set one colour keeps the theme's other, so its text is never on a
+// background the terminal picks. Under `own` it is as before: inverse, or its colours alone.
+TEST(AriadneFtxui, ATooltipTakesTheThemesColours) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options opts;
+  opts.palette = FtxuiBackend::Options::Palette::Rgb24;
+  UiLook look = resolve_ui_look(default_ui_theme(), UiMode::dark, {}, {});
+  const auto rgb = [&](UiRole r) {
+    const UiColor c = look.role(r);
+    return "2;" + std::to_string(c.r) + ";" + std::to_string(c.g) + ";" + std::to_string(c.b);
+  };
+  // The cell of the tooltip's first letter: a cell of padding before it.
+  const auto letter = [&](bool theme, const TooltipOptions *o) {
+    Widget c = checkbox("Tip", "tip");
+    c.tooltip = "Words";
+    if (o)
+      c.tooltip_spec.look = *o;
+    Term t(group({window("Edge", {c})}), opts);
+    look.terminal_theme = theme;
+    t.be.apply_ui_look(look);
+    t.key("Tab");
+    t.draw();
+    const TermRows rows = t.be.render_tooltip(80, 12);
+    if (rows.empty() || rows[0].size() < 2)
+      return TermCell{};
+    return rows[0][1];
+  };
+  TooltipOptions yellow, blue;
+  yellow.color = ItemColor{true, {1.0f, 1.0f, 0.0f}};
+  blue.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+
+  TermCell c = letter(true, nullptr);
+  EXPECT_EQ(c.ch, "W");
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;" + rgb(UiRole::text)), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;" + rgb(UiRole::raised)), std::string::npos) << c.bg;
+  c = letter(true, &yellow);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;2;255;255;0"), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;" + rgb(UiRole::raised)), std::string::npos) << c.bg;
+  c = letter(true, &blue);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;" + rgb(UiRole::text)), std::string::npos) << c.fg;
+  EXPECT_NE(c.bg.find("48;2;0;0;255"), std::string::npos) << c.bg;
+
+  c = letter(false, nullptr);
+  EXPECT_EQ(c.ch, "W");
+  EXPECT_TRUE(c.inverted);
+  c = letter(false, &yellow);
+  EXPECT_FALSE(c.inverted);
+  EXPECT_NE(c.fg.find("38;2;255;255;0"), std::string::npos) << c.fg;
+  EXPECT_EQ(c.bg.find("48;2;"), std::string::npos) << "the terminal's own: " << c.bg;
+}
+
+// docs/roadmap/ARIADNE_THEMES.md TH4 (5.4): the appearance gallery as a terminal draws it, colours
+// and all (src/ari/tests/appearance_terminal.ari), with a control focused by Tab and the File menu
+// open, at truecolour, 256, 16 and mono: `default` under `terminal: own`, which is today's look
+// (its goldens were written before TH4, which leaves them as they are, byte for byte), and
+// `high_contrast` and `slate` under `terminal: theme`. Each frame is compared whole with its
+// golden in src/ari/tests/appearance_terminal/ (ESC written as \e; CVC_UPDATE_GOLDEN=1 writes
+// them).
+TEST(AriadneFtxui, AppearanceInATerminal) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const ScopedTerm term("xterm-256color");
+  using P = FtxuiBackend::Options::Palette;
+  const std::filesystem::path doc = conformance_dir() / "appearance_terminal.ari";
+  const std::filesystem::path dir = conformance_dir() / "appearance_terminal";
+  const char *update = std::getenv("CVC_UPDATE_GOLDEN");
+  const bool write = update && std::string(update) == "1";
+  struct Look {
+    const char *theme, *terminal;
+  };
+  struct Depth {
+    P palette;
+    const char *name;
+  };
+  for (const Look &l :
+       {Look{"default", "own"}, Look{"high_contrast", "theme"}, Look{"slate", "theme"}})
+    for (const Depth &d : {Depth{P::Rgb24, "truecolour"}, Depth{P::Colors256, "256"},
+                           Depth{P::Colors16, "16"}, Depth{P::Mono, "mono"}}) {
+      const std::string name = std::string(l.theme) + "." + l.terminal + "." + d.name;
+      SCOPED_TRACE(name);
+      cvc::app app;
+      // the document's `appearance: { bind: look }`, under its runtime's prefix
+      cvc::state::instance(app)("ui.docs.tterm.look.theme").value(l.theme);
+      cvc::state::instance(app)("ui.docs.tterm.look.terminal").value(l.terminal);
+      FtxuiBackend::Options o;
+      o.palette = d.palette;
+      FtxuiBackend be(o);
+      AppRuntime art(app, "ui.docs.tterm");
+      art.add_component_path((conformance_dir() / ".." / ".." / "cvc" / "ariadne").string());
+      art.runtime().set_ui_theme_folders(UiThemeFolders{}); // the built-ins alone
+      art.set_backend(be);
+      const auto warns = art.load(doc.string());
+      EXPECT_TRUE(warns.empty()) << ::testing::PrintToString(warns);
+      art.drain();
+      be.render_to_string(art.runtime(), 120, 72, /*ansi=*/true); // the look's first frame
+      art.drain();
+      be.feed(art.runtime(), TermEvent::key_event("Tab")); // a control focused
+      art.drain();
+      const std::string plain = be.render_to_string(art.runtime(), 120, 72);
+      int fx = 0, fy = 0;
+      ASSERT_TRUE(find_cell(plain, "File", fx, fy)) << plain;
+      be.feed(art.runtime(), TermEvent::mouse_event(TermEvent::Mouse::Press, fx, fy));
+      be.feed(art.runtime(), TermEvent::mouse_event(TermEvent::Mouse::Release, fx, fy));
+      art.drain();
+      std::string got;
+      for (const char c : be.render_to_string(art.runtime(), 120, 72, /*ansi=*/true)) {
+        if (c == '\x1b')
+          got += "\\e";
+        else if (c != '\r')
+          got += c;
+      }
+      const std::filesystem::path golden = dir / (name + ".txt");
+      if (write) {
+        std::filesystem::create_directories(dir);
+        std::ofstream(golden, std::ios::binary) << got;
+        continue;
+      }
+      std::ifstream in(golden, std::ios::binary);
+      ASSERT_TRUE(in) << golden.string();
+      std::string want((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      want.erase(std::remove(want.begin(), want.end(), '\r'), want.end());
+      EXPECT_EQ(got, want) << "the frame differs from " << golden.string() << ":\n" << got;
+    }
 }
 
 TEST(AriadneFtxui, RichTextALinkInTheLinesCutAwayIsNoStop) {

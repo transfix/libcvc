@@ -16385,6 +16385,7 @@ void Runtime::Impl::update_appearance() {
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
   look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
+  look.terminal_theme = c.terminal_theme;  // TH4: a terminal paints with the look, or keeps its own
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame
