@@ -12,7 +12,9 @@ extension, from a library path of several directories that flags, the environmen
 state setting give. A library kept elsewhere is still imported by a path relative to the importer.
 Sections 6.2 and 6.3 now say so, and LIB-Q17 to LIB-Q19 asked about the details. The same day he
 answered LIB-Q19: a document names its own directories with `library_path:`, and the working
-directory is never searched. Section 12's other questions are open.*
+directory is never searched. He kept two uses of it, neither a search: a relative `--lib-path` or
+`CVC_ARIADNE_LIB_PATH` entry is made absolute against it once, at start (6.3), and a relative path
+in text with no file resolves against it (6.2). Section 12's other questions are open.*
 
 ## 0. What is asked
 
@@ -560,7 +562,9 @@ import units "cvcpkg://cvc/units@2.1.0+cvc.1/units.clew"
   `import:` block.
 - A relative path resolves against the file the form is written in: the script's or the
   library's, or, for a document's program, the document's. Text with no file (`cvc exec -e`,
-  `(eval (parse ...))`) resolves against the working directory, as `load_string` does.
+  `(eval (parse ...))`) resolves against the working directory, as `load_string` does. That is a
+  path its writer gave, not a search of the library path, so LIB-Q19 leaves it (decided by Joe,
+  2027-01-01).
 - A library imports its own siblings best by path (`import routes "routes"`), which holds wherever
   the library is installed, and other packages' libraries by name.
 
@@ -583,10 +587,11 @@ import units "cvcpkg://cvc/units@2.1.0+cvc.1/units.clew"
 
   The host writes each directory as an absolute path. A relative `--lib-path` or
   `CVC_ARIADNE_LIB_PATH` entry is made absolute once, at start, against the working directory, as
-  any command-line path is: whoever started the host named it. One that does not exist is kept,
-  and skipped when searched. An entry written later must be absolute too. A relative one is
-  skipped when searched, and `ari lib path` flags it, so no lookup depends on the directory a host
-  was started in (LIB-Q19).
+  any command-line path is: whoever started the host named it (decided by Joe, 2027-01-01). So
+  `cvc exec --lib-path lib` means `./lib`. One that does not exist is kept, and skipped when
+  searched. An entry written later must be absolute too. A relative one is skipped when searched,
+  and `ari lib path` flags it, so no lookup depends on the directory a host was started in
+  (LIB-Q19).
 - **Read at each lookup, so it is live.** The resolver reads the node each time it looks a name
   up: at load for a document's `import:` and a script's head, and when a run-time import runs.
   A change takes effect at the next import, as a change to `sys.data.cvcpkg.registry` does at the
@@ -1081,7 +1086,7 @@ LIB-1 fixes the two new values.
 | **LIB-Q16** | Where this is tracked | (a) state-exec-lang, where this design is recorded; (b) the same, with LIB-7's and LIB-8's cvcpkg parts also in the cvcpkg workstream | **(b)** |
 | **LIB-Q17** | A name, or a path without its extension, that more than one file could answer | (a) the path as written and with `.clew`, `.sx` and `.ari`: within one directory exactly one may exist, or the import refuses, and the first directory of the path that has one wins; (b) a fixed order, `.clew` first, the first found wins; (c) `.clew` only | **(a)**: a name then means one file, and a second dialect's copy beside it is an error, not a silent choice (6.3) |
 | **LIB-Q18** | Which file a directory's name finds | (a) `cvc/geo/geo.clew`, named as its directory is; (b) `cvc/geo/main.clew` (Racket's `main.rkt`; Python's `__init__.py` and Node's `index.js` are the same idea); (c) no directory form: `cvc.geo` is `cvc/geo.clew` only | **(a)**: a package's libraries stay in its own directory (6.8), and every file is named for its library |
-| **LIB-Q19** | What adds directories to the path besides flags, the environment and the state tree | (a) a document's `library_path:`, relative to it and searched first for its own import graph, and never the working directory; (b) the working directory's `lib/`, last, as `cvc://` searches `.` last; (c) the outermost document's or script's own directory, first (Python's script directory) | **Decided 2027-01-01: (a).** Joe: "use the document library_path key, not the working directory". A project names its directories once, in the document, and no import changes with the directory a host starts in; Python added `-P` to undo (c) (6.3) |
+| **LIB-Q19** | What adds directories to the path besides flags, the environment and the state tree | (a) a document's `library_path:`, relative to it and searched first for its own import graph, and never the working directory; (b) the working directory's `lib/`, last, as `cvc://` searches `.` last; (c) the outermost document's or script's own directory, first (Python's script directory) | **Decided 2027-01-01: (a).** Joe: "use the document library_path key, not the working directory". He kept two uses of the working directory that are not searches: a relative `--lib-path` or `CVC_ARIADNE_LIB_PATH` entry made absolute at start (6.3), and a relative path in text with no file (6.2). A project names its directories once, in the document, and no import changes with the directory a host starts in; Python added `-P` to undo (c) (6.3) |
 
 ## 13. Phases
 
