@@ -236,6 +236,7 @@ add_executable(state_exec_unicode_test state_exec_unicode_test.cpp)
 add_executable(state_exec_stdlib_test state_exec_stdlib_test.cpp)
 add_executable(state_exec_heap_test state_exec_heap_test.cpp)
 add_executable(state_exec_volume_test state_exec_volume_test.cpp)
+add_executable(state_exec_mesh_test state_exec_mesh_test.cpp)
 add_executable(state_exec_grammar_test state_exec_grammar_test.cpp)
 add_executable(state_exec_corpus_test state_exec_corpus_test.cpp)
 add_executable(state_exec_coverage_test state_exec_coverage_test.cpp
@@ -975,6 +976,7 @@ list(APPEND TEST_TARGETS
   state_exec_stdlib_test
   state_exec_heap_test
   state_exec_volume_test
+  state_exec_mesh_test
   state_exec_grammar_test
   state_exec_corpus_test
   state_exec_coverage_test
@@ -2937,6 +2939,12 @@ target_link_libraries(state_exec_volume_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(state_exec_mesh_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(state_exec_grammar_test
   PRIVATE
     cvc
@@ -3918,6 +3926,7 @@ target_compile_features(state_exec_unicode_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_stdlib_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_heap_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_volume_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_mesh_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_grammar_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_corpus_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coverage_test PRIVATE cxx_std_20)
@@ -4671,6 +4680,7 @@ cvc_discover_tests(state_exec_unicode_test)
 cvc_discover_tests(state_exec_stdlib_test)
 cvc_discover_tests(state_exec_heap_test)
 cvc_discover_tests(state_exec_volume_test)
+cvc_discover_tests(state_exec_mesh_test)
 cvc_discover_tests(state_exec_grammar_test)
 cvc_discover_tests(state_exec_corpus_test)
 cvc_discover_tests(state_exec_coverage_test)

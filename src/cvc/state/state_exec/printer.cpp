@@ -298,6 +298,8 @@ const char *no_text_kind(const value_t &v) {
       return "a volume";
     case data_kind::mesh:
       return "a mesh";
+    case data_kind::mesh_view:
+      return "a view of a mesh";
     case data_kind::other:
       break;
     }

@@ -79,6 +79,11 @@ bool is_place_form(const value_t &v) {
   return (head->name == "nth" || head->name == "get-attr") && l->size() == 3;
 }
 
+bool is_at(const std::vector<value_t> &l) {
+  const symbol *head = l.empty() ? nullptr : symbol_of(l[0]);
+  return head && head->name == "at";
+}
+
 // "catch" or "finally" for a try clause, else "" (exceptions.cpp's clause_head).
 std::string_view clause_head(const value_t &v) {
   const auto *l = list_of(v);
@@ -168,6 +173,8 @@ classified_program classify_program(std::span<const value_t> forms) {
     case place::place_form:
       for (std::size_t i = 1; i < n; ++i)
         at[i] = place::code;
+      if (n > 1 && is_at(e) && is_place_form(e[1]) && is_at(*list_of(e[1])))
+        at[1] = place::place_form; // x[i] in x[i][j], a place as x[i, j] is
       break;
     case place::method:
       for (std::size_t i = 2; i < n; ++i)

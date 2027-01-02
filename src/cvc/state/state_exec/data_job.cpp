@@ -246,6 +246,12 @@ private:
 
 // -- equal -------------------------------------------------------------------
 
+// Each m["points"] makes a view: two are equal when they are of the same array of the same mesh.
+bool same_view(const data_object &a, const data_object &b) {
+  const mesh_view *x = view_of(a), *y = view_of(b);
+  return x && y && x->mesh == y->mesh && x->array == y->array;
+}
+
 struct ptr_pair_hash {
   std::size_t operator()(const std::pair<const void *, const void *> &p) const noexcept {
     return std::hash<const void *>()(p.first) * 1000003u ^ std::hash<const void *>()(p.second);
@@ -350,9 +356,11 @@ private:
             return true;
           } else if constexpr (std::is_same_v<T, native_fn>)
             return false; // functions are never equal
+          else if constexpr (std::is_same_v<T, data_object_ptr>)
+            return arg_a == arg_b || (arg_a && arg_b && same_view(*arg_a, *arg_b));
           else
-            // bool, numbers, strings, symbols and bytes by value; closures, data objects and
-            // generators by identity
+            // bool, numbers, strings, symbols and bytes by value; closures, data objects (but for
+            // two views of one array, above) and generators by identity
             return arg_a == arg_b;
         },
         x.v);
@@ -493,15 +501,19 @@ private:
   }
 
   // The copy's object for `obj`: one of its own for a volume or a mesh, however often it is
-  // reached; any other is shared under its read-only contract.
+  // reached, and for a view one of the copy's mesh; any other is shared under its read-only
+  // contract.
   value_t object_of(const data_object_ptr &obj) {
     if (auto found = memo_.find(obj.get()); found != memo_.end())
       return found->second.copy;
-    data_object_ptr own = own_object(obj);
+    const mesh_view *view = view_of(*obj);
+    data_object_ptr own =
+        view ? make_view(std::get<data_object_ptr>(object_of(view->mesh).v), view->array)
+             : own_object(obj);
     if (own == obj)
       return value_t{obj};
     if (mode_ == copy_mode::store)
-      own->counted = false; // the tree's: what a program reads back is not its own memory
+      own->counted = 0; // the tree's: what a program reads back is not its own memory
     value_t out{std::move(own)};
     memo_.emplace(obj.get(), memo_entry{obj, out});
     return out;

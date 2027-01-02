@@ -11,13 +11,13 @@
 // Volumes as values a program reads and writes. See cvc/state/state_exec/volume_value.h.
 
 #include "assign_forms.h" // detail::add_number
+#include "host_value.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <cvc/state/state.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/data_kind.h>
@@ -40,22 +40,14 @@ namespace cvc::state_exec {
 
 namespace {
 
+using detail::app_of;
+using detail::expect_args;
+using detail::fail;
+using detail::floats;
+using detail::number_of;
+using detail::refused_text;
+using detail::walk_job;
 using volume_ptr = std::shared_ptr<const cvc::volume>;
-
-[[noreturn]] void fail(const char *cls, const char *who, const std::string &what) {
-  throw dsl_error(cls, std::string(who) + ": " + what);
-}
-
-void expect_args(std::span<const value_t> args, std::size_t least, std::size_t most,
-                 const char *who) {
-  if (args.size() >= least && args.size() <= most)
-    return;
-  const std::string n =
-      least == most ? std::to_string(least) : std::to_string(least) + " to " + std::to_string(most);
-  fail("TypeError", who,
-       "expected " + n + (most == 1 ? " argument" : " arguments") + ", got " +
-           std::to_string(args.size()));
-}
 
 // The volume `obj` holds, const or not (data_kind.h); null when it holds none. While what this
 // returns lives, the volume has another holder, so it isn't written in place (writable).
@@ -146,16 +138,6 @@ struct voxel_bytes {
   std::size_t size = 0;
 };
 
-// "300", "the float 1", "nil", "a string": what a refused value is, for the message. A whole float
-// prints as its digits, as an int does.
-std::string refused_text(const value_t &v) {
-  if (v.is_nil() || std::holds_alternative<std::int64_t>(v.v))
-    return to_string(v);
-  if (std::holds_alternative<double>(v.v))
-    return "the float " + to_string(v);
-  return "a " + v.type_name();
-}
-
 // `v` as a voxel of type `type`. An integer type takes an int in its range and nothing else, a
 // float type an int or a float, rounded to the nearest it holds.
 voxel_bytes to_voxel(cvc::data_type type, const value_t &v, const char *who) {
@@ -217,46 +199,7 @@ std::uint64_t voxel_offset(const cvc::volume &v, std::span<const value_t> index,
              (static_cast<std::uint64_t>(at[1]) + dims[1] * static_cast<std::uint64_t>(at[2]));
 }
 
-// -- sliced work ---------------------------------------------------------------------------------
-
-// Work over `units` voxels or values, in order, a slice at a time: a node per kDataNodeBytes bytes
-// walked, `unit_bytes` of them a unit. A deadline check comes every kPartNodes nodes at most.
-class walk_job : public data_job {
-public:
-  bool step(std::size_t budget) override {
-    std::size_t used = 0;
-    while (at_ < units_) {
-      if (budget != 0 && used >= budget)
-        return false;
-      const std::size_t nodes = budget == 0 ? kPartNodes : std::min(kPartNodes, budget - used);
-      const std::uint64_t n = std::min<std::uint64_t>(units_ - at_, nodes * per_node_);
-      eval_deadline_check(ctx_, who_);
-      part(at_, n);
-      at_ += n;
-      const std::size_t walked = static_cast<std::size_t>((n + per_node_ - 1) / per_node_);
-      used += walked;
-      nodes_ += walked;
-    }
-    return true;
-  }
-
-protected:
-  walk_job(std::uint64_t units, std::size_t unit_bytes, const char *who)
-      : units_(units), per_node_(std::max<std::size_t>(1, kDataNodeBytes / unit_bytes)), who_(who) {
-  }
-
-  // Units [at, at + n).
-  virtual void part(std::uint64_t at, std::uint64_t n) = 0;
-
-  const char *who() const { return who_; }
-
-private:
-  static constexpr std::size_t kPartNodes = 256; // 64 KiB of voxels
-  std::uint64_t units_;
-  std::uint64_t per_node_;
-  std::uint64_t at_ = 0;
-  const char *who_;
-};
+// -- making ------------------------------------------------------------------------------------
 
 // What a new volume is, apart from its voxels.
 struct volume_shape {
@@ -280,7 +223,7 @@ value_t made_value(std::shared_ptr<cvc::volume> v) {
   auto obj = std::make_shared<data_object>();
   obj->payload = volume_ptr(std::move(v));
   obj->type_name = payload_type_name(obj->payload);
-  obj->counted = true;
+  obj->counted = 1;
   return value_t(std::move(obj));
 }
 
@@ -386,7 +329,7 @@ value_t with_own_volume(exec_context *ctx, const data_object_ptr &obj, const cha
         const auto take = [&obj](const value_t &v) {
           data_object &copy = *std::get<data_object_ptr>(v.v);
           obj->payload = std::exchange(copy.payload, boost::any());
-          obj->counted = true;
+          obj->counted = 1;
         };
         const bool same = held(*obj) == from;
         from.reset();
@@ -428,14 +371,6 @@ std::array<std::int64_t, 3> three_ints(const value_t &v, const char *who, const 
     out[i] = *n;
   }
   return out;
-}
-
-std::optional<double> number_of(const value_t &v) {
-  if (const auto *n = std::get_if<std::int64_t>(&v.v))
-    return static_cast<double>(*n);
-  if (const auto *d = std::get_if<double>(&v.v))
-    return *d;
-  return std::nullopt;
 }
 
 // The dimensions of a volume to make: as ari.volume_new takes them (the WASM ABI's), each from 1
@@ -486,14 +421,6 @@ cvc::bounding_box box_of(const value_t &v, const char *who) {
            "a box's far corner is not before its near one: " + to_string(l[i]) + " is past " +
                to_string(l[i + 3]));
   return cvc::bounding_box(b[0], b[1], b[2], b[3], b[4], b[5]);
-}
-
-value_t floats(std::initializer_list<double> xs) {
-  std::vector<value_t> out;
-  out.reserve(xs.size());
-  for (const double x : xs)
-    out.emplace_back(x);
-  return make_list(std::move(out));
 }
 
 // -- the functions -------------------------------------------------------------------------------
@@ -608,7 +535,7 @@ value_t volume_fill(call_args args) {
     // A box set meanwhile, by a process that shares the volume, stays.
     writable(*filled)->boundingBox(peek(*obj).boundingBox());
     obj->payload = std::exchange(filled->payload, boost::any());
-    obj->counted = true;
+    obj->counted = 1;
     return value_t(obj);
   });
 }
@@ -717,12 +644,6 @@ value_t volume_to_list(call_args args) {
                             : static_cast<std::size_t>(n) * sizeof(value_t),
                    who);
   return run_data_job(args.context(), std::make_unique<to_list_job>(v, who));
-}
-
-cvc::app &app_of(const intrinsics_context *ctx, const char *who) {
-  if (!ctx || !ctx->root)
-    throw std::runtime_error(std::string(who) + ": no state tree here");
-  return ctx->root->context();
 }
 
 // (volume.new dims type [box]): zeroed.

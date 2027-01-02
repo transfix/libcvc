@@ -249,6 +249,19 @@ public:
   uvs_ptr_t uvs_ptr() const { return _uvs; }
   tangents_ptr_t tangents_ptr() const { return _tangents; }
 
+  // For a caller that writes one container at a time (state_exec/mesh_value.h).
+  // How many hold the container `at`: this geometry, those that share it, and what *_ptr() gave.
+  long holders(ARRAY_TYPE at) const;
+  // Whether this geometry alone holds it, so a write goes in place. True comes after every read
+  // its last other holder made, on whatever thread that was.
+  bool is_unique(ARRAY_TYPE at) const;
+  // Puts an empty container in its place. Whoever shares the old one keeps it, and nothing is
+  // copied, where a write through points() would first copy a shared container whole.
+  void drop(ARRAY_TYPE at);
+  // A plain geometry over the same containers, without the computed extents. So, unlike the copy
+  // constructor, it may run while another thread calls extents() on this one, which stores them.
+  geometry share() const;
+
   point_t min_point() const;
   point_t max_point() const;
   bounding_box extents() const;
@@ -331,6 +344,8 @@ public:
 protected:
   void init_ptrs();
   void calc_extents() const;
+  // f(p) for `p`, the pointer `g` holds its container `at` by.
+  template <class G, class F> static auto with_array(G &g, ARRAY_TYPE at, F &&f);
   virtual void pre_write(ARRAY_TYPE at);
 
   void read_raw(const std::string &filename);

@@ -38,6 +38,7 @@
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message
 #include <cvc/state/state_exec/builtins.h>        // register_fn
+#include <cvc/state/state_exec/data_kind.h>       // view_of
 #include <cvc/state/state_exec/exceptions.h>      // dsl_error ((quit code) checks its code)
 #include <cvc/state/state_exec/exec_group.h>      // an isolated document's group (idle, wait_idle)
 #include <cvc/state/state_exec/intrinsics.h>      // intrinsics_context, resolve_channel_key
@@ -1080,6 +1081,9 @@ void AppRuntime::ensure_intrinsics() {
               if (!obj || !*obj)
                 throw se::dsl_error("TypeError",
                                     "data-put: VALUE is a data object, not " + a[2].type_name());
+              if (se::view_of(**obj)) // the program's own mesh is in it
+                throw se::dsl_error("TypeError",
+                                    "data-put: VALUE is a whole mesh, not a view of its array");
               try {
                 return se::value_t(live("data-put")
                                        ->set_output(entry(name(a, "data-put")),

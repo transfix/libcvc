@@ -149,7 +149,7 @@ TEST(StdlibSharedScopeTest, EachDefaultEnvironmentLinksItsOwnScope) {
 
   // Every function of every module is in it.
   const stdlib_registry reg;
-  for (const std::string &module : {"string", "bytes", "math", "collections", "volume"})
+  for (const std::string &module : {"string", "bytes", "math", "collections", "volume", "mesh"})
     for (const std::string &fn : reg.list_functions(module))
       EXPECT_NE(scope->lookup(fn), nullptr) << fn;
 }

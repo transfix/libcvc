@@ -48,9 +48,10 @@ struct symbol {
 struct data_object {
   boost::any payload;
   std::string type_name;
-  /// The payload is a volume made for the program that holds this object, voxels and all
-  /// (volume_value.h): it may be written in place, and it counts as the program's memory.
-  bool counted = false;
+  /// What of the payload was made for the program that holds this object: it may be written in
+  /// place, and it counts as the program's memory. Not 0 for a volume, voxels and all
+  /// (volume_value.h); a bit for each such array of a mesh (mesh_value.h).
+  std::uint32_t counted = 0;
   bool is_type(const std::string &t) const { return type_name == t; }
 };
 using data_object_ptr = std::shared_ptr<data_object>;

@@ -12,6 +12,7 @@
 #include <cvc/state/state_exec/types.h>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace cvc::state_exec {
 class exec_context;
@@ -40,6 +41,12 @@ struct assign_plan {
   /// one path.
   const char *callee = nullptr;
   std::span<const value_t> operands;
+  /// What `operands` is of for x[i][j], (at (at x i) j): x, i and j, as x[i, j] has them. So one
+  /// call writes in x, where (at x i) may give a copy (a mesh's point, mesh_value.h).
+  std::vector<value_t> chained;
+
+  assign_plan() = default;
+  assign_plan(assign_plan &&) = default; // `operands` stays good: a move keeps the elements
 };
 
 /// The plan for (<- args...). Throws a TypeError for a malformed form, and for a place it

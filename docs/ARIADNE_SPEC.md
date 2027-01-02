@@ -4701,7 +4701,8 @@ column.
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
 | `"volume"` | a grid of voxels: a `data:` block's, `state-data-get`'s, or one the program made (`volume.new`, §11.4) |
-| `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
+| `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, one a verb made, or one the program made (`mesh.new`, §11.4) |
+| `"mesh-view"` | one array of a mesh, `m["points"]` (§11.4) |
 | `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
 - Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included. Nil is not
@@ -4709,8 +4710,9 @@ column.
 - The symbols `nil` and `t` always evaluate to nil and true. A program cannot rebind them.
 - A list or a dict is held by reference. `append`, `set-nth`, `del-nth`, `set-attr` and
   `del-attr` change it in place, and every holder sees the change. So is a volume, which
-  `v[x, y, z] <-`, `volume.set-box` and `volume.fill` change (§11.4). Every other built-in leaves
-  its arguments as they were.
+  `v[x, y, z] <-`, `volume.set-box` and `volume.fill` change, and a mesh, which
+  `m["points"][i] <-`, `mesh.add`, `mesh.fill`, `mesh.compute-normals` and `mesh.merge` change
+  (§11.4). Every other built-in leaves its arguments as they were.
 
 **The printed form** of a value is what `print` writes, what `str` gives for anything but a string
 (which is itself), and what `state-set` stores for a list or a dict.
@@ -4782,9 +4784,9 @@ program can catch with `try`.
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
-standard-library function (§11.4) except `math.random`. The `volume` functions there change only a
-volume the expression itself holds, never a stored one; `set-at`, and so `v[x, y, z] <-`, is not on
-the read lane.
+standard-library function (§11.4) except `math.random`. The `volume` and `mesh` functions there
+change only a volume or a mesh the expression itself holds, never a stored one; `set-at`, and so
+`v[x, y, z] <-`, is not on the read lane.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
 call parks the program until the work is done and returns its value; the program resumes in a
@@ -5042,7 +5044,7 @@ keep the built-in.
 | `(append l x)` | adds `x` to the end of `l` in place, as one element; gives `l` |
 | `(slice l start [end])` | a new list of the elements from `start` up to `end` (the length by default); each index clamped to `0..length` |
 | `(del-nth l i)` | removes element `i` of `l` in place; gives it; out of range is an `IndexError` |
-| `(length x)` | a list's elements, a string's code points, or a dict's entries |
+| `(length x)` | a list's elements, a string's code points, a dict's entries, or those of a mesh's array (`m["points"]`) |
 
 #### Dicts
 
@@ -5057,8 +5059,8 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`). A volume takes three ints, `v[x, y, z]`: a voxel |
-| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does, or the voxel `v[x, y, z]` of a volume (§11.4); gives `v`. `(<- x[i… k] v)` calls it |
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`). A volume takes three ints, `v[x, y, z]`: a voxel. A mesh takes an array's name, then an entry's index and a number's: `m["points"]`, `m["points"][i]`, `m["points"][i, 0]` |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does, or the voxel `v[x, y, z]` of a volume, or what `m["points"…]` names in a mesh (§11.4); gives `v`. `(<- x[i… k] v)` calls it |
 
 - An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
   (an int key in a dict, a string index in a list, two ints in a volume, indexing a number) a
@@ -5232,7 +5234,8 @@ The built-in classes:
 ### 11.4 The standard library
 
 **Registered:** `stdlib.cpp`, a frozen scope behind every default environment, in every program
-of every host (`volume.new` and `volume.from-list` by `register_intrinsics`, as §11.5's verbs are).
+of every host (`volume.new`, `volume.from-list` and `mesh.new` by `register_intrinsics`, as §11.5's
+verbs are).
 **Lanes:** the action lane has every function; the read lane has every one but
 `math.random`.
 
@@ -5360,6 +5363,35 @@ Indices and lengths count code points.
 - A volume's bytes are held to the allocation limit (§11.1) when it is made or copied, and count
   toward the program's memory limit while the program holds it. One a program only reads counts
   toward neither.
+
+#### `mesh`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `mesh.new` | | an empty mesh |
+| `mesh.add` | m name entry | adds `entry` to the array `name`; gives its index |
+| `mesh.count` | m name | how many entries the array has |
+| `mesh.fill` | m name entry | gives `entry` to every point, or for `materials` to every face; gives `m`. Not for `points` or the elements |
+| `mesh.copy` | m | an independent mesh |
+| `mesh.compute-normals` | m | sets `normals`: at each point the unit vector of the sum of its faces' normals, a triangle's weighted by its area and a quad's by half of its; `(0 0 1)` at a point of no face. Gives `m` |
+| `mesh.extents` | m | the box of the points, `(x0 y0 z0 x1 y1 z1)`; no points is a `ValueError` |
+| `mesh.merge` | m other… | adds every array of the others to `m`'s; gives `m` |
+
+- The arrays: `points`, `normals` and `colors` (3 floats an entry), `tangents` (4), `uvs` and
+  `curvatures` (2), `functions` (a float) and `boundary` (a bool) have an entry a point. `lines`,
+  `tris`, `quads`, `tets` and `hexs` have one an element, of 2, 3, 4, 4 and 8 points' indices.
+  `materials` has one a face, the triangles and then the quads: an int from 0 to 65535. Any other
+  name is a `ValueError`.
+- `m["points"]` is a view: it shows later writes, and a write through it is one to the mesh.
+  `m["points"][i]` is a copy of the entry, a list but for `functions`, `boundary` and `materials`.
+- `m["points"][i] <- e` and `m["points"][i, 0] <- x` (or `m["points"][i][0] <- x`) write an entry
+  or a number of it, and `m["points"] <- xs` the whole array, from a list of entries. A float takes
+  an int or a float, and an element's index an int that names a point of the mesh; anything else is
+  a `ValueError`, never converted. `points` can't get shorter while the mesh has elements.
+- `mesh.merge` needs each array of the points to have an entry for every point in every mesh, or
+  none in any; otherwise it is a `ValueError`. A mesh without `materials` counts as material 0.
+- A change is the program's own, as with a volume: an array something else holds too is copied
+  first, and only that array. Memory is counted as a volume's is, by the array.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 

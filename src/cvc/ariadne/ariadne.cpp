@@ -1045,11 +1045,12 @@ constexpr const char *kReadLaneBuiltins[] = {
     "collections.flatten", "collections.sort", "collections.sort-by", "collections.reverse",
     "collections.range", "collections.unique", "collections.dict-keys", "collections.dict-values",
     "collections.dict-merge",
-    // volumes: none changes anything but a volume the expression itself holds (v[x, y, z] <- needs
-    // set-at, which is not here), and what walks one is sliced, under the allocation limit
+    // volumes and meshes: none changes anything but one the expression itself holds (v[x, y, z] <-
+    // needs set-at, which is not here), and what walks one is sliced, under the allocation limit
     "volume.new", "volume.from-list", "volume.dims", "volume.type", "volume.box", "volume.set-box",
     "volume.spacing", "volume.min", "volume.max", "volume.copy", "volume.fill", "volume.sample",
-    "volume.sub", "volume.to-list"};
+    "volume.sub", "volume.to-list", "mesh.new", "mesh.count", "mesh.add", "mesh.fill", "mesh.copy",
+    "mesh.compute-normals", "mesh.extents", "mesh.merge"};
 } // namespace
 
 std::span<const char *const> read_lane_builtins() { return kReadLaneBuiltins; }

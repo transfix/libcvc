@@ -44,6 +44,8 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 // #define CVC_GEOMETRY_CORRECT_INDEX_START
 
@@ -716,6 +718,89 @@ void geometry::pre_write(ARRAY_TYPE at) {
     make_unique(_face_materials);
     break;
   }
+}
+
+template <class G, class F> auto geometry::with_array(G &g, ARRAY_TYPE at, F &&f) {
+  switch (at) {
+  case POINTS:
+    return f(g._points);
+  case BOUNDARY:
+    return f(g._boundary);
+  case NORMALS:
+    return f(g._normals);
+  case COLORS:
+    return f(g._colors);
+  case CURVATURES:
+    return f(g._curvatures);
+  case FUNCTIONS:
+    return f(g._functions);
+  case LINES:
+    return f(g._lines);
+  case TRIS:
+    return f(g._tris);
+  case QUADS:
+    return f(g._quads);
+  case TETS:
+    return f(g._tets);
+  case HEXS:
+    return f(g._hexs);
+  case UVS:
+    return f(g._uvs);
+  case TANGENTS:
+    return f(g._tangents);
+  case FACE_MATERIALS:
+    return f(g._face_materials);
+  }
+  throw std::invalid_argument("geometry: no such array");
+}
+
+long geometry::holders(ARRAY_TYPE at) const {
+  return with_array(*this, at, [](const auto &p) { return static_cast<long>(p.use_count()); });
+}
+
+bool geometry::is_unique(ARRAY_TYPE at) const {
+  return with_array(*this, at, [](const auto &p) {
+    if (p.use_count() != 1)
+      return false;
+    // A count orders nothing, and the last other holder may have been reading on another thread.
+    // Dropping a reference of our own does: it comes after that holder's drop.
+    std::decay_t<decltype(p)>(p).reset();
+    return true;
+  });
+}
+
+void geometry::drop(ARRAY_TYPE at) {
+  with_array(*this, at, [&](auto &p) {
+    auto old = std::exchange(
+        p, std::decay_t<decltype(p)>(new typename std::decay_t<decltype(p)>::element_type));
+    try {
+      pre_write(at); // nothing to copy now; a height_field refuses what follows its grid
+    } catch (...) {
+      p = std::move(old);
+      throw;
+    }
+  });
+}
+
+geometry geometry::share() const {
+  geometry g;
+  g._points = _points;
+  g._boundary = _boundary;
+  g._normals = _normals;
+  g._colors = _colors;
+  g._uvs = _uvs;
+  g._tangents = _tangents;
+  g._curvatures = _curvatures;
+  g._functions = _functions;
+  g._lines = _lines;
+  g._tris = _tris;
+  g._quads = _quads;
+  g._tets = _tets;
+  g._hexs = _hexs;
+  g._face_materials = _face_materials;
+  g._geom_type = _geom_type;
+  g._ctx = _ctx;
+  return g;
 }
 
 // 01/12/2014 - Joe R. -- calling read_geometry now.

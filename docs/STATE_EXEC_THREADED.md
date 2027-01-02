@@ -785,8 +785,10 @@ clone:
 - lists and dicts are deep-copied, keeping their sharing and cycles, as the share mode's copy
   does;
 - an ordinary `data_object` is shared, under its read-only contract. A volume or a mesh, which a
-  program can write to (`v[x, y, z] <- 1`, volume_value.h), gets an object of its own that shares the
-  payload; whichever side writes first copies the payload before it does (`own_object`);
+  program can write to (`v[x, y, z] <- 1`, volume_value.h; `m["points"][i] <- p`, mesh_value.h),
+  gets an object of its own that shares the payload; whichever side writes first copies the payload
+  (of a mesh, the array it writes) before it does (`own_object`). A view of a mesh's array
+  (`m["points"]`) goes with the copy's mesh, so the two stay one;
 - a built-in exception class dict is shared, in both modes: it is read-only (5 item 1). So a
   built-in exception's instance is copied and keeps its class. A restored exception's built-in
   class is the built-in dict again (the codec relinks it), so it is shared too;

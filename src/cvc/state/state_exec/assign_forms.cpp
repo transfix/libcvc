@@ -78,6 +78,24 @@ void check_container(const value_t &place, const value_t &container, const char 
   }
 }
 
+// The operands of a place, `l` without its head: for x[i][j], those of x[i, j].
+void set_operands(assign_plan &plan, const std::vector<value_t> &l) {
+  plan.operands = std::span<const value_t>(l.data() + 1, l.size() - 1);
+  const auto inner = [](const std::vector<value_t> &at) {
+    const std::vector<value_t> *in = list_of(at[1]);
+    return in && head_of(*in) == "at" && in->size() >= 3 ? in : nullptr;
+  };
+  if (head_of(l) != "at" || !inner(l))
+    return;
+  std::vector<const std::vector<value_t> *> levels; // the outermost first
+  for (const std::vector<value_t> *at = &l; at; at = inner(*at))
+    levels.push_back(at);
+  plan.chained.push_back((*levels.back())[1]);
+  for (auto at = levels.rbegin(); at != levels.rend(); ++at)
+    plan.chained.insert(plan.chained.end(), (*at)->begin() + 2, (*at)->end());
+  plan.operands = plan.chained;
+}
+
 } // namespace
 
 assign_plan plan_assign(std::span<const value_t> args) {
@@ -116,7 +134,7 @@ assign_plan plan_assign(std::span<const value_t> args) {
   } else {
     bad_place(place);
   }
-  plan.operands = operands;
+  set_operands(plan, *l);
   return plan;
 }
 
@@ -153,7 +171,7 @@ assign_plan plan_step(std::span<const value_t> args, const char *form, bool post
   } else {
     bad_place(place, form);
   }
-  plan.operands = operands;
+  set_operands(plan, *l);
   return plan;
 }
 

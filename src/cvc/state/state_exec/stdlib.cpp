@@ -7,8 +7,9 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h> // the sliced work of the materializers
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/mesh_value.h> // the mesh module
 #include <cvc/state/state_exec/stdlib.h>
-#include <cvc/state/state_exec/utf8.h> // SE-1: codepoint-correct length/index/slice
+#include <cvc/state/state_exec/utf8.h>         // SE-1: codepoint-correct length/index/slice
 #include <cvc/state/state_exec/volume_value.h> // the volume module
 #include <memory>
 #include <mutex>
@@ -1864,6 +1865,7 @@ stdlib_registry::stdlib_registry() {
   register_math_module();
   register_collections_module();
   register_volume_module(*this);
+  register_mesh_module(*this);
 }
 
 environment_ptr stdlib_registry::make_scope() {

@@ -533,7 +533,17 @@ value_t copy_envelope(const value_t &v) {
     } else if (const data_object_ptr *o = std::get_if<data_object_ptr>(&src.v); o && *o) {
       if (auto it = made.find(o->get()); it != made.end())
         return it->second;
-      return made.emplace(o->get(), value_t(own_object(*o))).first->second;
+      const mesh_view *view = view_of(**o);
+      if (!view)
+        return made.emplace(o->get(), value_t(own_object(*o))).first->second;
+      // A view goes with the envelope's one copy of its mesh.
+      auto mesh = made.find(view->mesh.get());
+      if (mesh == made.end())
+        mesh = made.emplace(view->mesh.get(), value_t(own_object(view->mesh))).first;
+      return made
+          .emplace(o->get(),
+                   value_t(make_view(std::get<data_object_ptr>(mesh->second.v), view->array)))
+          .first->second;
     } else {
       return src;
     }

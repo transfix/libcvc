@@ -246,6 +246,7 @@ The text inside an item has the classic errors: an unclosed `(` or string, for i
 | a dict entry | `cfg["w"] <- 640` | `(<- cfg["w"] 640)` | the entry (`set-attr`) |
 | a cell of a list of lists | `raster[x, y] <- 0xFF` | `(<- raster[x, y] 0xFF)` | `raster[x][y]`: `(at raster x y)` |
 | a voxel | `v[x, y, z] <- 1.0` | `(<- v[x, y, z] 1.0)` | the voxel, in this program's volume ([Volumes](#volumes)) |
+| a mesh's point | `m["points"][i] <- (list 0 0 1)` | `(<- m["points"][i] (list 0 0 1))` | the point, or an entry of another array, in this program's mesh ([Meshes](#meshes)) |
 | `(nth xs i)`, `(get-attr d k)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the same, by its long name |
 
 A string is a value, not a place: `"ui.page" <- 2` is a `TypeError` that names `@ui.page`
@@ -333,7 +334,8 @@ mask <- ~(<< 1 0o4)
 
 - `x[i]` is `(at x i)`: a list's element at an int index or a dict's entry at a string key,
   whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. A volume takes its three at once,
-  `v[x, y, z]` ([Volumes](#volumes)). The `[` touches what it indexes: `row [0]` is an error.
+  `v[x, y, z]` ([Volumes](#volumes)), and a mesh the name of an array first, `m["points"][i]`
+  ([Meshes](#meshes)). The `[` touches what it indexes: `row [0]` is an error.
 - Each index, and the inside of `{ }`, reads as a clew line: one item is that item, several are
   a call. So `row[+ i 1]` is `(at row (+ i 1))`, and `{f x}` is `(f x)` wherever a value goes.
 - `0xFF`, `0o17` and `0b1010` are integers; a hex one is a 64-bit pattern, so
@@ -363,13 +365,44 @@ defun blur-x (v)
 
 - A write changes the program's own volume, for every name that holds it, as `set-nth` changes a
   list. A volume read from the state tree is copied on the first write, so the stored one changes
-  only when the program stores its own back: `state-data-set @ct v`.
+  only when the program stores its own back: `state-data-set @ct v`. In an `.ari` document, a
+  dataset's volume (`@data.ct.volume`) is put back with `data-put "ct" "volume" v`: `data.ct` is a
+  read-only link, and what `state-data-set` writes under one is never read.
 - A volume of floats reads floats and takes an int or a float. A volume of integers reads ints and
   takes only an int in its range: `v[0, 0, 0] <- 300` in a volume of `unsigned char` is a
   `ValueError`, neither clamped nor wrapped.
 - An index outside the volume is an `IndexError`.
 - `volume.new`, `volume.sample`, `volume.sub` and the rest of `volume.*` are in the guide's
   [standard library](STATE_EXEC_DEVELOPER_GUIDE.md#module-volume-14-functions).
+
+## Meshes
+
+A mesh is a value too. `m["points"]` is its points, `m["points"][i]` one of them, `(x y z)`, and
+`m["points"][i, 0]` its x; `<-` writes each. This moves every point along its normal:
+
+```clew
+defun puff (m d)
+  mesh.compute-normals m
+  p <- m["points"]
+  n <- m["normals"]
+  for i (range (length p))
+    for k (range 3)
+      p[i, k] <- p[i, k] + n[i, k] * d
+  m
+```
+
+- The arrays are `points`, `normals`, `colors`, `tangents`, `uvs`, `curvatures`, `functions` and
+  `boundary`, with an entry a point; `lines`, `tris`, `quads`, `tets` and `hexs`, whose entries are
+  the indices of points; and `materials`, with an entry a face.
+- `p <- m["points"]` copies nothing: `p` is a view, and a write through either shows in the other.
+  One point is a list of its own: `q <- p[0]` and then `q[0] <- 9` changes only `q`. To write one
+  number of a point, name it in one place: `p[0, 0] <- 9`, or `p[0][0] <- 9`.
+- `mesh.add m "tris" (list 0 1 2)` adds an entry, and `m["colors"] <- xs` replaces them all.
+- An element names only points the mesh has: `mesh.add m "tris" (list 0 1 99)` in a smaller mesh is
+  a `ValueError`. So add the points first.
+- A write changes the program's own mesh, as it does a volume, and copies only the array written.
+- `mesh.new`, `mesh.fill`, `mesh.merge` and the rest of `mesh.*` are in the guide's
+  [standard library](STATE_EXEC_DEVELOPER_GUIDE.md#module-mesh-8-functions).
 
 The grammar's [Indexing and groups](STATE_EXEC_GRAMMAR.md#indexing-and-groups) section has the
 exact rules.

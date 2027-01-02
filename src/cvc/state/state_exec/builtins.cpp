@@ -17,9 +17,11 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h> // view_of
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/heap.h>
+#include <cvc/state/state_exec/mesh_value.h>
 #include <cvc/state/state_exec/parser.h> // detail::read_token: int and float read text
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/utf8.h> // SE-1: (length "...") counts codepoints for a string
@@ -772,7 +774,11 @@ value_t builtin_length(std::span<const value_t> args) {
     return value_t{static_cast<int64_t>(utf8::count(*s))}; // SE-1 (A6): codepoints, not bytes
   if (auto *dp = std::get_if<dict_ptr>(&args[0].v))
     return value_t{static_cast<int64_t>((*dp)->size())};
-  throw dsl_error("TypeError", "length: expected list, string, or dict");
+  if (const auto *obj = std::get_if<data_object_ptr>(&args[0].v); obj && *obj)
+    if (const mesh_view *view = view_of(**obj))
+      return value_t{static_cast<int64_t>(mesh_view_length(*view))};
+  throw dsl_error("TypeError",
+                  "length: expected list, string, dict, or a mesh's array (m[\"points\"])");
 }
 
 value_t builtin_append(call_args args) {
@@ -969,9 +975,19 @@ value_t builtin_join(call_args args) {
 
 [[noreturn]] void refuse_index(const value_t &c, const char *name) {
   throw dsl_error("TypeError", std::string(name) + ": can't index " + c.type_name() +
-                                   ": a list takes an int index, a dict a string key and a volume "
-                                   "three ints");
+                                   ": a list takes an int index, a dict a string key, a volume "
+                                   "three ints and a mesh the name of one of its arrays");
 }
+
+// A volume, a mesh or a view of one, which takes the rest of the indices at once: a volume's are
+// its x, y and z, a mesh's an array, an entry and a number of it.
+struct host_value {
+  const data_object_ptr *volume;
+  const data_object_ptr *mesh;
+  explicit host_value(const value_t &v)
+      : volume(as_volume(v)), mesh(volume ? nullptr : as_mesh(v)) {}
+  explicit operator bool() const { return volume || mesh; }
+};
 
 // c[k]: a list's element at an int index (as nth), or a dict's entry at a string key (as
 // get-attr).
@@ -995,41 +1011,43 @@ const value_t &index_one(const value_t &c, const value_t &k, const char *name) {
   refuse_index(c, name);
 }
 
-// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave. A volume
-// takes the rest at once: they are its x, y and z.
+// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave, and a
+// host_value the rest at once.
 value_t builtin_at(std::span<const value_t> args) {
   expect_min(args, 2, "at");
   const value_t *c = &args[0];
   for (std::size_t i = 1; i < args.size(); ++i) {
-    if (const data_object_ptr *v = as_volume(*c))
-      return volume_at(*v, args.subspan(i), "at");
+    if (const host_value h(*c); h)
+      return h.volume ? volume_at(*h.volume, args.subspan(i), "at")
+                      : mesh_at(*h.mesh, args.subspan(i), "at");
     c = &index_one(*c, args[i], "at");
   }
   return *c;
 }
 
 // What (set-at x i ... k v) and (incr-at x i ... delta) write in: the container the indices but
-// the last reach and that last one, or the first volume on the way and the indices from there.
+// the last reach and that last one, or the first host_value on the way and the indices from there.
 struct index_target {
   const value_t *in;
   std::span<const value_t> index;
 };
 index_target target_of(const value_t &x, std::span<const value_t> index, const char *name) {
   const value_t *c = &x;
-  for (; !as_volume(*c) && index.size() > 1; index = index.subspan(1))
+  for (; !host_value(*c) && index.size() > 1; index = index.subspan(1))
     c = &index_one(*c, index.front(), name);
   return {c, index};
 }
 
 // (set-at x i ... k v): the container x[i]... (as at reaches it) gets v at k, as set-nth sets a
-// list's element and set-attr a dict's entry, or a volume v at its x, y, z; returns v.
+// list's element and set-attr a dict's entry, or a host_value v where its indices say; returns v.
 // (<- (at x i ... k) v) calls it.
 value_t builtin_set_at(call_args args) {
   const std::span<const value_t> a = args;
   expect_min(a, 3, "set-at");
   const index_target to = target_of(a[0], a.subspan(1, a.size() - 2), "set-at");
-  if (const data_object_ptr *v = as_volume(*to.in))
-    return volume_set_at(args.context(), *v, to.index, a.back(), "set-at");
+  if (const host_value h(*to.in); h)
+    return h.volume ? volume_set_at(args.context(), *h.volume, to.index, a.back(), "set-at")
+                    : mesh_set_at(args.context(), *h.mesh, to.index, a.back(), "set-at");
   const std::array<value_t, 3> last{*to.in, to.index.front(), a.back()};
   if (std::holds_alternative<list_ptr>(to.in->v))
     return builtin_set_nth(call_args(std::span<const value_t>(last), args.context()));
@@ -1046,8 +1064,10 @@ value_t builtin_set_at(call_args args) {
 static value_t add_at(call_args args, const char *who, bool fetch) {
   const std::span<const value_t> a = args;
   expect_min(a, 3, who);
-  if (const index_target to = target_of(a[0], a.subspan(1, a.size() - 2), who); as_volume(*to.in))
-    return volume_add_at(args.context(), *as_volume(*to.in), to.index, a.back(), who, fetch);
+  const index_target to = target_of(a[0], a.subspan(1, a.size() - 2), who);
+  if (const host_value h(*to.in); h)
+    return h.volume ? volume_add_at(args.context(), *h.volume, to.index, a.back(), who, fetch)
+                    : mesh_add_at(args.context(), *h.mesh, to.index, a.back(), who, fetch);
   const value_t old = builtin_at(a.first(a.size() - 1));
   const value_t sum = detail::add_number(old, a.back(), who);
   std::vector<value_t> set(a.begin(), a.end() - 1);

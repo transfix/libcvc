@@ -16,6 +16,7 @@
 #include <cvc/core/exception.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/geometry_file_io.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/geometry/mesh_ops.h>
 #include <cvc/geometry/project_verts.h>
 #include <cvc/utility/algorithm.h>
@@ -3953,6 +3954,55 @@ TEST(GeometryWeek1Test, AuxiliaryDataSupport) {
   EXPECT_DOUBLE_EQ(geom.curvatures()[5][0], 0.5);
   EXPECT_DOUBLE_EQ(geom.curvatures()[5][1], 1.0);
   EXPECT_DOUBLE_EQ(geom.functions()[5], 7.5);
+}
+
+// What one holder of a shared container asks before it writes (state_exec/mesh_value.h).
+TEST(GeometrySharingTest, EachContainerIsSharedApart) {
+  cvc::app app;
+  geometry a(app);
+  a.points().push_back(geometry::point_t{{1.0, 2.0, 3.0}});
+  a.colors().push_back(geometry::color_t{{1.0, 0.0, 0.0}});
+  a.set_geometry_type(geometry::VOLUME_TET);
+  EXPECT_TRUE(a.is_unique(geometry::POINTS));
+  const geometry b = a.share();
+  EXPECT_EQ(b.get_geometry_type(), geometry::VOLUME_TET);
+  EXPECT_EQ(&b.ctx(), &app);
+  EXPECT_EQ(&b.const_points(), &a.const_points());
+  EXPECT_EQ(a.holders(geometry::POINTS), 2);
+  EXPECT_FALSE(a.is_unique(geometry::POINTS));
+  a.points()[0][0] = 9.0; // copied first
+  EXPECT_EQ(b.const_points()[0][0], 1.0);
+  EXPECT_TRUE(a.is_unique(geometry::POINTS));
+  EXPECT_TRUE(b.is_unique(geometry::POINTS));
+  EXPECT_FALSE(a.is_unique(geometry::COLORS));
+}
+
+TEST(GeometrySharingTest, EveryContainerCanBeAskedAbout) {
+  geometry a;
+  const geometry b = a.share();
+  for (int at = geometry::POINTS; at <= geometry::FACE_MATERIALS; ++at)
+    EXPECT_EQ(a.holders(static_cast<geometry::ARRAY_TYPE>(at)), 2) << at;
+  for (int at = geometry::POINTS; at <= geometry::FACE_MATERIALS; ++at) {
+    a.drop(static_cast<geometry::ARRAY_TYPE>(at));
+    EXPECT_TRUE(a.is_unique(static_cast<geometry::ARRAY_TYPE>(at))) << at;
+  }
+}
+
+TEST(GeometrySharingTest, DropLeavesTheOtherHoldersTheirs) {
+  geometry a;
+  a.points().push_back(geometry::point_t{{1.0, 2.0, 3.0}});
+  EXPECT_EQ(a.max_point()[0], 1.0);
+  const geometry b = a.share();
+  a.drop(geometry::POINTS);
+  EXPECT_EQ(a.num_points(), 0u);
+  EXPECT_EQ(b.num_points(), 1u);
+  a.points().push_back(geometry::point_t{{5.0, 5.0, 5.0}});
+  EXPECT_EQ(a.max_point()[0], 5.0) << "the extents are found again";
+  // A height field's mesh follows its grid: refused, and left as it was.
+  height_field h(3, 3, 0.0, 0.0, 1.0, 1.0);
+  const std::uint64_t points = h.num_points();
+  EXPECT_THROW(h.drop(geometry::POINTS), cvc::read_only_error);
+  EXPECT_EQ(h.num_points(), points);
 }
 
 TEST(GeometryWeek1Test, GeometryTypeTracking) {

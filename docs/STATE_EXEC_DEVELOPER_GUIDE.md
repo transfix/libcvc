@@ -170,8 +170,12 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 | `(ref seg ...)` | `(<- (ref "t" "row" i) 0)` | `(state-put "t.row.<i>" 0)` |
 | `x[i, ...]`, `(at x i ...)` | `(<- row[0] 1)`, `(<- cfg["w"] 640)` | `(set-at row 0 1)`: `set-nth` on a list, `set-attr` on a dict |
 | `v[x, y, z]` | `(<- v[0, 0, 0] 1.5)` | `(set-at v 0 0 0 1.5)`: a voxel of a volume ([below](#module-volume-14-functions)) |
+| `m["points"][i]`, `m["points"][i, 0]` | `(<- m["points"][0] (list 1 2 3))` | `(set-at m "points" 0 (list 1 2 3))`: an entry of a mesh's array, or a number of it; `(<- m["points"] xs)` is the whole array ([below](#module-mesh-8-functions)) |
 | `(nth xs i)` | `(<- (nth row 0) 1)` | `(set-nth row 0 1)` |
 | `(get-attr d k)` | `(<- (get-attr cfg "w") 640)` | `(set-attr cfg "w" 640)` |
+
+`x[i][j]` is the place `x[i, j]`: `(<- x[i][j] v)` is `(set-at x i j v)`, which writes in `x` itself
+even where reading `x[i]` gives a copy, as a mesh's point.
 
 A string is not a place: `(<- "ui.page" 2)` is a `TypeError` that says to write `@ui.page`
 (Joe, 2026-12-20; until then it wrote the node).
@@ -282,7 +286,7 @@ there as `set-at` does and returns it; `fetch-incr-at` returns the number that w
 **OOP:** `send` (method dispatch), `apply`
 **Errors:** `error`, `assert` ([Exceptions](#exceptions))
 **Hashing and secure randomness:** `sha256`, `sha256-hex`, `random-token` (below)
-**Stdlib:** `string.*`, `bytes.*`, `math.*`, `collections.*`, `volume.*`, always loaded ([§11](#11-standard-library))
+**Stdlib:** `string.*`, `bytes.*`, `math.*`, `collections.*`, `volume.*`, `mesh.*`, always loaded ([§11](#11-standard-library))
 
 `apply`, `send` and `collections.map`/`filter`/`reduce` call a native function or a DSL
 function alike. A DSL function runs as the program's own frames on the same evaluator
@@ -1780,7 +1784,8 @@ one scheduler, on the thread holding its token, between steps. In `counts` mode 
 refuses anything the members reach that something outside them holds: every list, dict, unfrozen
 environment, closure and generator must have exactly as many owners as the members' references to
 it. In `reach` mode (Stage M's family snapshot) it refuses only what one of the `outsiders`
-reaches too. A volume or a mesh, which a program can write to, counts as a list does. It skips
+reaches too. A volume or a mesh, which a program can write to, counts as a list does, and a view of
+a mesh's array as a list that holds the mesh. It skips
 frozen scopes, the built-in class dicts and every other read-only `data_object`, and
 refuses data work, a release backlog, an `on_complete`, a future with an owner, an inline call's
 future (whose outcome every await of the call shares) and a lock wait outright. The report's
@@ -2465,8 +2470,9 @@ what is stored, so a program never shares a list or dict with the tree (docs/STA
 - **Copied:** anything else, as an isolating copy. Lists and dicts are copied, keeping their
   sharing and cycles, so a list changed after it was stored no longer changes what
   `state-data-get` returns. A volume or a mesh gets an object of its own that shares the voxels or
-  points; a program's first write to its volume copies them, so the stored one never changes
-  ([Module: `volume`](#module-volume-14-functions)). Any other `data_object` is shared, under its
+  points; a program's first write to its own copies them, so the stored one never changes
+  ([`volume`](#module-volume-14-functions), [`mesh`](#module-mesh-8-functions)). A view of a mesh's
+  array is stored with a mesh of its own. Any other `data_object` is shared, under its
   read-only contract. A built-in exception's instance is copied, and its class dict shared, since
   it is read-only (above): an exception read back with `state-data-get` can be stored again, and
   so can one restored from a snapshot and one that passed through Python (a Python function's
@@ -4408,8 +4414,9 @@ coord.set_resource_policy(policy);
 
 ## 11. Standard Library
 
-Five modules of native functions sit beside the builtins: `string`, `bytes`, `math`,
-`collections` and `volume`. Every environment made by `builtins::make_default_environment()` reaches them,
+Six modules of native functions sit beside the builtins: `string`, `bytes`, `math`,
+`collections`, `volume` and `mesh`. Every environment made by
+`builtins::make_default_environment()` reaches them,
 so every host does without an import step:
 
 - the sync and async schedulers' default environment (`cvc exec`, `app::exec_scheduler()`);
@@ -4468,6 +4475,8 @@ checks as soon as it has counted, before it builds anything. The checked functio
 - `collections.range`, `collections.zip`, `collections.flatten`, `collections.dict-merge`;
 - `volume.new`, `volume.from-list`, `volume.fill`, `volume.sub`, `volume.to-list`, and the first
   write to a volume the program shares, which copies it;
+- `mesh.add`, `mesh.fill`, `mesh.compute-normals`, `mesh.merge`, `m["colors"] <- xs`, and the first
+  write to an array of a mesh the program shares, which copies that array;
 - the builtins `str-concat` and `collect`.
 
 The limit for a step is the tighter of two values:
@@ -4501,7 +4510,9 @@ These functions do their work as a data job (`data_job.h`; "Deep data on the exe
 `string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, `bytes.from-list`,
 `bytes.to-list`, every `collections.*`
 function, what walks a volume's voxels (`volume.new`, `from-list`, `fill`, `min`, `max`, `sub`,
-`to-list`, and the copy a first write makes), and the intrinsics `state-json` and `state-from-json`.
+`to-list`, and the copy a first write makes), what walks a mesh's arrays (`mesh.fill`,
+`compute-normals`, `extents`, `merge`, `m["colors"] <- xs`, and the copy a first write makes), and
+the intrinsics `state-json` and `state-from-json`.
 
 `state-json` and `state-from-json` run `cvc::state`'s own writer and reader
 (`cvc/state/state_json.h`), the code behind `json()`, `json(j)`, `save()` and `restore()`, so
@@ -4712,6 +4723,10 @@ stores its own:
 (state-data-set "ct" v)    ;; and now it is v's
 ```
 
+A node under a read-only link is the exception: reads go through the link and writes do not, so the
+stored volume stays as it was and nothing is raised. An `.ari` document's `data.<name>` is one: put
+a dataset's volume back with `(data-put "ct" "volume" v)`.
+
 | Function | Arguments | Result |
 |----------|-----------|--------|
 | `volume.new` | dims type [box] | a volume of zeros. `dims` is `(nx ny nz)`, each from 1 to 2^20 and at most 2^40 voxels in all; `box` is `(x0 y0 z0 x1 y1 z1)`, a unit cube around the origin by default |
@@ -4751,6 +4766,83 @@ stores its own:
 
 `volume.new` and `volume.from-list` need an app, so `register_intrinsics` registers them; the rest
 are in every default environment. The C++ side is `volume_value.h`.
+
+### Module: `mesh` (8 functions)
+
+A mesh (`(type-of m)` is `"mesh"`) is a set of arrays, each indexed by its name: `m["points"][i]`
+is point `i`, a list `(x y z)`, `m["points"][i, 0]` its x, and `<-` writes either. So a geometry
+algorithm can be written in the language ([CLEW.md](CLEW.md#meshes) has one).
+
+| Array | One entry | There is one for |
+|-------|-----------|------------------|
+| `points` | `(x y z)`, floats | each point |
+| `normals`, `colors` | 3 floats | each point |
+| `tangents` | 4 floats | each point |
+| `uvs`, `curvatures` | 2 floats | each point |
+| `functions` | a float | each point |
+| `boundary` | a bool | each point |
+| `lines`, `tris`, `quads`, `tets`, `hexs` | 2, 3, 4, 4 or 8 ints, each a point's index | each element |
+| `materials` | an int from 0 to 65535 | each face: the triangles, then the quads |
+
+Any other name is a `ValueError` that lists these. An array may be empty or of another length than
+the points: nothing but `mesh.merge` asks that they agree.
+
+**Views.** `m["points"]` is a view of the array, of type `"mesh-view"`, and copies nothing. It
+shows every later write to the mesh, and a write through it is one to the mesh. `(length
+m["points"])` counts it. Two views are `=` when they are of the same array of the same mesh.
+
+**Entries.** `m["points"][i]` is a new list, so changing that list leaves the mesh as it was:
+after `(<- q m["points"][i])`, `(<- q[0] 1)` changes only `q`. `(<- m["points"][i][0] 1)` is
+`(<- m["points"][i, 0] 1)`, and writes the mesh. An index past the end is an `IndexError`.
+- A float takes an int or a float, as a voxel of a float volume does. An element's index takes an
+  int that names a point the mesh has, so add the points first. Anything else is a `ValueError`:
+  nothing is clamped or converted.
+- `(<- m["colors"] xs)` replaces the whole array by the entries of the list `xs`; `(list)` empties
+  it. `points` can't get shorter while the mesh has elements, which name them.
+- A mesh a host made is not checked: its elements may name points it hasn't got. Reading one gives
+  the index as it is.
+
+**Writes are the program's own**, as a volume's are ([above](#module-volume-14-functions)). What is
+copied on the first write is the array written: moving the points of a mesh read from state copies
+neither its triangles nor its colors.
+
+| Function | Arguments | Result |
+|----------|-----------|--------|
+| `mesh.new` | | an empty mesh |
+| `mesh.add` | m name entry | adds `entry` at the end of the array; gives its index |
+| `mesh.count` | m name | how many entries the array has, as `(length m[name])` |
+| `mesh.fill` | m name entry | gives every point `entry`, or for `materials` every face; gives `m`. `points` and the elements can't be filled |
+| `mesh.copy` | m | an independent mesh: a write to either leaves the other as it was |
+| `mesh.compute-normals` | m | sets `normals`: at each point, the unit vector of the sum of its faces' normals, a triangle's weighted by its area and a quad's by half of its, as C++'s `geometry::compute_normals` does. `(0 0 1)` at a point of no face. Gives `m` |
+| `mesh.extents` | m | the box of the points, `(x0 y0 z0 x1 y1 z1)`, found by reading all of them on each call. No points is a `ValueError` |
+| `mesh.merge` | m other ... | adds every array of the others to `m`'s; gives `m` |
+
+```lisp
+(set m (mesh.new))
+(for p (list (list 0 0 0) (list 1 0 0) (list 0 1 0)) (mesh.add m "points" p))
+(mesh.add m "tris" (list 0 1 2))
+(mesh.fill m "colors" (list 1 0 0))
+(at (mesh.compute-normals m) "normals" 0)   ;; => (0 0 1)
+(state-data-set "scene.tri" m)
+```
+
+- **`mesh.merge`** moves the others' elements to name the points where they now are. Each array of
+  the points (`colors`, say) needs an entry for every point in every mesh, or none in any: otherwise
+  it is a `ValueError` that names the array, since one side's colors would land on the other's
+  points. `mesh.fill` the array first, or empty it. A mesh without `materials` counts as material 0.
+- **What a viewer draws** is by the mesh's kind of element. A mesh whose elements the program
+  writes becomes a triangle, quad, tet or hex mesh when those are the ones it has.
+- **Memory.** An array made or copied is checked against the allocation limit first (above). The
+  ones a program made, or copied by writing to them, count in its measured heap (§7), so against
+  `max_memory`; the ones it only reads do not. `mesh.add` makes room ahead, for up to twice the
+  entries, so a loop of them copies each entry a few times at most.
+- **Time.** An entry read or written in place costs what `nth` and `set-nth` do. What walks an array
+  is sliced (above), a node per 256 bytes, and a node an entry for `m["colors"] <- xs`.
+- `(= a b)` on two meshes asks whether they are the same one. Forks, snapshots and other scheduler
+  groups treat a mesh as they do a volume, and a view goes with its mesh.
+
+`mesh.new` needs an app, so `register_intrinsics` registers it; the rest are in every default
+environment. The C++ side is `mesh_value.h`.
 
 ---
 
@@ -4990,6 +5082,7 @@ which is `ref`: after `(state-set "count" 1)`, `@count` is `"1"`, not `1`.
 │  builtins.h      → +,-,*,/,list,dict,str,...                   │
 │  stdlib.h        → string.*,bytes.*,math.*,collections.*       │
 │  volume_value.h  → volume.*, v[x, y, z]                        │
+│  mesh_value.h    → mesh.*, m["points"][i]                      │
 ├─────────────────────────────────────────────────────────────────┤
 │  evaluator.h              → sync recursive (local only)        │
 │  stackless_evaluator.h    → sync stackless (serializable)      │
