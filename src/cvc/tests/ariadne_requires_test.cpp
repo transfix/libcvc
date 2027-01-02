@@ -300,6 +300,40 @@ TEST(AriadneRequires, AMissingRequirementFailsTheLoadNamingEveryOne) {
   }
 }
 
+// Every host plays an arena:, except in a relay's server document: requiring it there fails the
+// load.
+TEST(AriadneRequires, AnArenaHoldsExceptInARelaysDocument) {
+  EXPECT_TRUE(is_capability_token("arena"));
+  HostFacts f;
+  f.arena = false;
+  EXPECT_FALSE(capability_holds("arena", f));
+  f.arena = true;
+  EXPECT_TRUE(capability_holds("arena", f));
+
+  REQUIRE_YAML();
+  const fs::path doc = write_doc("arena", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                          "requires: [arena]\n"
+                                          "arena: { kind: bricks@1 }\n"
+                                          "root:\n"
+                                          "  - text: hi\n");
+  {
+    cvc::app app;
+    AppRuntime art(app, "ui.req");
+    EXPECT_NO_THROW(art.load(doc.string()));
+    EXPECT_TRUE(art.runtime().has("arena"));
+  }
+  cvc::app app;
+  AppRuntime art(app, "ui.req");
+  art.runtime().set_relay_document(true);
+  EXPECT_FALSE(art.runtime().has("arena"));
+  try {
+    art.load(doc.string());
+    FAIL() << "the load should have failed";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("arena"), std::string::npos) << e.what();
+  }
+}
+
 // A host extension's load hook sees the parsed document before its requires: is checked, so a
 // function it registers there (a scripting host's python: exports) satisfies requires: and the
 // scan of what init: calls; and a stock host names the scripting hosts for a document that needs

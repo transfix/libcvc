@@ -18,6 +18,7 @@
 namespace cvc {
 namespace ariadne {
 
+struct arena_spec;
 struct MainWindowSpec; // main_window.h
 
 struct MountScene {
@@ -38,6 +39,9 @@ struct MountScene {
   Value world;
   bool has_world = false;
   std::string dir;
+  // Its arena: block. Null: none, or refused. It needs no scene: AppRuntime plays it, or the
+  // application's own process does (arena_host.h, sandbox_programs.h).
+  std::shared_ptr<const arena_spec> arena;
   // Its requires: lists gl.scene as optional: on a host that draws no scene it opens without its
   // scene, and the warning that entry gets already says so (no second one: AppRuntime).
   bool scene_optional = false;

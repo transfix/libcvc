@@ -165,8 +165,15 @@ public:
   // The first gamepad plugged in (null: none, the Controls window waits for a button, or the
   // host's window has not the system's focus): the walking user's, and the document's, at
   // ariadne.input.pad (Runtime::post_pad's slot 0). Called every frame, before frame()'s drain
-  // (the input pump), after the gamepad's update().
+  // (the input pump), after the gamepad's update(). The document always gets it, the walking user
+  // as walk_gamepad() says.
   void set_gamepad(SdlGamepad *pad);
+  // The gamepad for whoever walks, here or in a room of the host's: the one last set, or null
+  // while the document's own arena reads the user's input (Runtime::outer_arena_reads) and, after
+  // that, until set_gamepad finds nothing on it past half way: a button held over from the game
+  // does not act twice. It is as the last drain left it, so a host whose walker reads before the
+  // drain asks just before that.
+  SdlGamepad *walk_gamepad() const;
 
   // --- the parts a host composes with ---
   cvc::ariadne::AppRuntime &app_runtime(); // e.g. set_document_args before load()
@@ -222,6 +229,8 @@ private:
   // OW7f: who walks (set_local_walk), and the default rules `always` walks under.
   const cvc::ariadne::world_rules *walk_rules() const;
   local_walk localWalk_ = local_walk::document;
+  SdlGamepad *pad_ = nullptr; // set_gamepad
+  bool padHeldOver_ = false;  // the arena read it, and nobody has let go of it since
   mutable std::shared_ptr<const cvc::ariadne::world_rules> defaultRules_;
   bool inFrame_ = false; // inside frame() or render(): neither may be entered again
   bool fixedClock_ = false;

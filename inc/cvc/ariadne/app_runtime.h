@@ -41,6 +41,8 @@ namespace cvc {
 class app;
 namespace ariadne {
 
+class arena_host; // a document's game (arena_host.h)
+struct arena_spec;
 class Backend;
 struct LoadResult;  // the loaded document (loader.h)
 class ScriptEngine; // a scripting host's language engine (script_engine.h)
@@ -473,6 +475,29 @@ public:
   // for a document with no scene.
   void pause_world(bool paused);
 
+  // A document's arena: block (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4, 6.10): this runtime plays
+  // the outermost document's, and each mounted document's that runs in this process, one frame a
+  // drain; one that runs in a process of its own is played there. Each starts once its document's
+  // state: and init: have run and its hand-made levels are there, and starts again when its
+  // document does. A reload keeps the games of the mounts: entries; the outermost document's starts
+  // again at each load() and set_root(), and so does a load:'s, read again with the document that
+  // loads it (though its state: and init: do not run again). None runs in a relay's server
+  // document, nor beside a world to walk (avatar_rules): a warning says so. One that cannot start,
+  // or that throws in a frame, is over with a warning, until its document starts again or its
+  // application moves to another process.
+  //
+  // The game at `scope`, a mount's sub-prefix or the outermost document's own (prefix()). Null:
+  // none runs here for it.
+  const arena_host *arena(const std::string &scope) const;
+  // For a host whose user may walk in the document's world, now or later (cvcGL's local_user):
+  // they are "you" in the room `local`, as the outermost document's player is. Kept, the room is
+  // theirs also while they are not in it, and that game takes the one named after its scope.
+  // Before load().
+  void keep_local_room(bool keep) { localRoomKept_ = keep; }
+  // The seconds a drain counts for them (Runtime::set_frame_step): below 0, the default, the real
+  // time since the last one.
+  void set_frame_step(double seconds) { rt_.set_frame_step(seconds); }
+
 private:
   void ensure_intrinsics(); // lazily install the verbs' providers (rt_.add_program_intrinsics)
   // ARIADNE_THEMES.md 3.1 (Q15): when the file at `path` is a theme document, the appearance
@@ -570,6 +595,24 @@ private:
   void stop_mount_holons();
   std::vector<world_worker::frame_lock> mountLocks_;
   void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
+  // The arenas, by scope: the outermost document's at the prefix, given by load() and set_root()
+  // (take_arena), and the mounts', from the list sync_mount_scenes takes (sync_arenas). One is
+  // dropped, and made again after it, when its block, its document's run or its process is another
+  // (Runtime::SceneMount).
+  struct PlayedArena {
+    std::shared_ptr<const arena_spec> spec;
+    std::uint64_t serial = 0, place = 0;
+    bool settled = false;             // started or refused; else its levels are waited for
+    bool sent = false;                // its own process plays it
+    std::unique_ptr<arena_host> host; // else it is played here
+  };
+  std::map<std::string, PlayedArena> arenas_;
+  bool hadArena_ = false; // this document had one: its <prefix>.arena is not the next one's
+  bool localRoomKept_ = false; // keep_local_room
+  void take_arena(Widget &root, const std::function<void(std::string)> &warn);
+  void sync_arenas(const std::vector<Runtime::SceneMount> *mounts); // null: as they were
+  void play_arenas();                                               // each drain, after the worlds
+  void arena_warning(const std::string &scope, const std::string &text);
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application (Runtime::front_scope) whose
   // scene the adapter draws in the main view (SceneAdapter::show_front), "" none. Its
   // <sub>.ariadne.scene is "main" while it is there, which hides its scene window.
@@ -633,8 +676,9 @@ private:
   // replace whatever an earlier document left at the same keys.<id> (they share the prefix), ""
   // for one with no key; a reload keeps the user's keys, and the host's are only seeded.
   void seed_keys(const std::vector<KeyBinding> &own, bool new_document);
-  // Bind them, and the host's, and add the Controls window.
-  void add_keys(Widget &root, std::vector<KeyBinding> keys);
+  // Bind them, and the host's, and those of the document's arena, and add the Controls window.
+  // `title` names the document, for its arena's heading there ("" none).
+  void add_keys(Widget &root, std::vector<KeyBinding> keys, const std::string &title);
   std::string docPath_; // the document load() last loaded, to tell a reload from a new one
   std::vector<std::string> docArgv_;         // the document's command line (set_document_args)
   std::string invocation_;

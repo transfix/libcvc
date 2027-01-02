@@ -184,6 +184,17 @@ root:
       - text: "boxed"
 )";
 
+// One with a game that four bots play.
+const char *const kGame = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [arena]
+arena: { kind: bricks@1, bots: [1, 2, 3, 4], draw: { bind: board } }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
 // One with init: and an on_tick: resident, which writes its pid each tick.
 const char *const kTicking = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
 state: { ticks: 0, inits: 0 }
@@ -627,6 +638,23 @@ TEST_F(Move, GivenUpAfterASecondWithTheReason) {
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
   EXPECT_EQ(r->how, "") << "its family ran on here";
   EXPECT_EQ(s.get("released"), "1");
+}
+
+// The game it plays here is not in its state, so a move would lose it: the same game goes on here.
+TEST_F(Move, RefusedWhileItPlaysAnArena) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open(kGame)) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return s.art->arena(s.sub) != nullptr; }));
+  const ca::arena_host *const game = s.art->arena(s.sub);
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+  const std::string why = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(why, "it plays an arena, which a move does not carry yet")) << why;
+  s.pump_for(100ms);
+  EXPECT_EQ(s.art->arena(s.sub), game) << "the same game goes on";
+  EXPECT_EQ(s.status(), "open");
+  EXPECT_FALSE(s.process());
 }
 
 // Its process refuses the family: the process goes, and the family runs on here as it was.

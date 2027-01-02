@@ -1205,9 +1205,13 @@ int main(int argc, char **argv) {
       // The frames are drawn back to back, so the frame clock (a spinner's) reads frame / fps, as
       // if `ari run` had drawn them: reproducible, and it moves from one frame to the next.
       const double fps = o.fps > 0 ? o.fps : 20.0;
-      for (int f = 0; f < std::max(1, o.frames); ++f) {
+      const auto drain_frame = [&](int f) { // and an arena plays 1 / fps of its game in each
         rt.runtime().set_frame_clock(f / fps);
+        rt.set_frame_step(1.0 / fps);
         rt.drain();
+      };
+      for (int f = 0; f < std::max(1, o.frames); ++f) {
+        drain_frame(f);
         frame = backend->render_to_string(rt.runtime(), width, o.height, o.ansi);
         if (rt.should_close()) // (quit code): the frame it quit on
           break;
@@ -1215,6 +1219,7 @@ int main(int argc, char **argv) {
       // The frame shows what the requests brought back, and the pictures it draws.
       const double settle = o.settle > 0 ? o.settle : ari::kDefaultSettleSeconds;
       const auto settle_frame = [&] {
+        rt.set_frame_step(0.0); // however many drains that takes, they are one frame
         if ((o.net.enabled || rt.runtime().media_stale()) && !rt.should_close())
           rt.settle_and_render(
               [&] { rt.drain(); },
@@ -1234,8 +1239,7 @@ int main(int argc, char **argv) {
         int x = -1, y = -1;
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(settle);
         for (;;) {
-          rt.runtime().set_frame_clock(next_frame++ / fps);
-          rt.drain();
+          drain_frame(next_frame++);
           const std::string plain = backend->render_to_string(rt.runtime(), width, o.height, false);
           if (find_drawn(plain, text, x, y) || std::chrono::steady_clock::now() >= until) {
             if (x < 0)
@@ -1258,8 +1262,7 @@ int main(int argc, char **argv) {
         backend->feed(rt.runtime(),
                       ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Release, at, y));
         for (int i = 0; i < 3 && !rt.should_close(); ++i) {
-          rt.runtime().set_frame_clock(next_frame++ / fps);
-          rt.drain();
+          drain_frame(next_frame++);
           frame = backend->render_to_string(rt.runtime(), width, o.height, o.ansi);
         }
         settle_frame();
@@ -1281,8 +1284,7 @@ int main(int argc, char **argv) {
         };
         ari::InputPlayer player(std::move(script), std::move(ih));
         for (;;) {
-          rt.runtime().set_frame_clock(next_frame++ / fps);
-          rt.drain();
+          drain_frame(next_frame++);
           backend->render_to_string(rt.runtime(), width, o.height, false);
           if (rt.should_close() || player.advance() != ari::InputPlayer::State::Running)
             break;
@@ -1290,8 +1292,7 @@ int main(int argc, char **argv) {
         }
         const bool failed = player.state() == ari::InputPlayer::State::Failed;
         if (!failed && !rt.should_close()) { // the frame that shows what the last step did
-          rt.runtime().set_frame_clock(next_frame++ / fps);
-          rt.drain();
+          drain_frame(next_frame++);
           backend->render_to_string(rt.runtime(), width, o.height, false);
         }
         frame = o.ansi ? backend->render_to_string(rt.runtime(), width, o.height, true)

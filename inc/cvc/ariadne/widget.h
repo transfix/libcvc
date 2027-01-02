@@ -353,6 +353,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct arena_spec;     // a document's arena: block (arena_spec.h)
 struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
@@ -884,6 +885,9 @@ struct WidgetNode {
   // datasets at the sub-prefix as it opens, and a host with a scene realizes its scene there. Only
   // on a mount wrapper whose fragment has any of them; null otherwise.
   std::shared_ptr<const MountScene> mount_scene;
+  // The outermost document's arena: block, on its root widget (a mounted document's is on its
+  // MountScene). Null: none, or refused. AppRuntime plays it (arena_host.h).
+  std::shared_ptr<const arena_spec> arena;
 
   // Kind::Mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): `bind` is the state key whose children are
   // the mounts (<bind>.<as>.uri, .args.<name>, ...), and this the rest of the slot (MountsSpec,

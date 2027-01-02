@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/appearance.h> // appearance: (ARIADNE_THEMES.md 4.1)
+#include <cvc/ariadne/arena_spec.h> // arena: (ARIADNE_SPEC.md 8.6)
 #include <cvc/ariadne/ariadne.h>    // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
@@ -123,7 +124,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl",          "theme",         "appearance"};
+    "saved",        "app_menus", "dsl",          "theme",         "appearance",    "arena"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -2315,6 +2316,21 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
       &warns);
   for (std::string &w : warns)
     ctx.warn(w);
+  return spec;
+}
+
+// ARIADNE_SPEC.md 8.6 `arena:` a game that a native kernel plays in the document's scope, `n` read
+// by the core's own parser (arena_spec.h). Null, saying why, when this build cannot play it: the
+// document runs without it. `where` names the fragment that has the block ("" for the document).
+CVC_ARI_NOINLINE std::shared_ptr<const arena_spec> parse_arena(Ctx &ctx, const YAML::Node &n,
+                                                               const std::string &where) {
+  auto spec = std::make_shared<arena_spec>();
+  std::vector<std::string> warnings;
+  const bool plays = parse_arena_spec(to_value(n), *spec, warnings);
+  for (const std::string &w : warnings)
+    ctx.warn("ari: " + where + w);
+  if (!plays)
+    return nullptr;
   return spec;
 }
 
@@ -4641,6 +4657,11 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     if (sub.IsMap()) // and its functions (§6.6), import-vs-import warning like units
       add_functions(ctx, parse_functions(ctx, sub["functions"], "import '" + uri + "': "),
                     /*warn=*/true, "import '" + uri + "': ");
+    // A library is no document that runs: a game it declares would be missed without a word.
+    if (sub.IsMap() && sub["arena"])
+      ctx.warn("ari: import '" + uri +
+               "': its arena: is ignored — a game is played only for a document that runs: the "
+               "one with the block, or one a load: or a mounts: entry mounts");
   }
 }
 
@@ -5647,9 +5668,9 @@ void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommand
 }
 
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
-// `sub`: its scene:, scenes:, data: and assets:, its main_window: when it shows a canvas, and the
-// load: node's view: and in_background: (its keys: are its grants', finish_mount). Null when the
-// fragment has none of them.
+// `sub`: its scene:, scenes:, data:, assets: and arena:, its main_window: when it shows a canvas,
+// and the load: node's view: and in_background: (its keys: are its grants', finish_mount). Null
+// when it has no scene, no dataset, no arena that this build plays and no main canvas.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
                                                                const YAML::Node &frag, Ctx &sub,
@@ -5661,6 +5682,15 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
   if (frag.IsMap() && frag["world"] && ctx.app && find_ari_block(*ctx.app, "world")) {
     ms->world = to_value(frag["world"]);
     ms->has_world = true;
+  }
+  if (frag.IsMap() && frag["arena"])
+    ms->arena = parse_arena(ctx, frag["arena"], "load '" + uri + "': ");
+  // An arena alone has no scene for the rules of a world: to act on. Kept, they would have the
+  // Runtime treat the fragment as one whose world runs, and hold that world's keys back from the
+  // application's own process.
+  if (ms->arena && !ms->has_scene()) {
+    ms->world = Value{};
+    ms->has_world = false;
   }
   ms->dir = sub.base_dir;
   resolve_mount_arg_data(ctx, uri, cl, ms->data);
@@ -5684,7 +5714,7 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
   // own keys).
   if (mounted_main_canvas(frag))
     ms->main_window = parse_main_window(sub, frag["main_window"]);
-  if (!ms->has_scene() && ms->data.empty() && !ms->main_window)
+  if (!ms->has_scene() && ms->data.empty() && !ms->arena && !ms->main_window)
     return nullptr;
   return ms;
 }
@@ -8480,6 +8510,9 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     // docs/roadmap/ARIADNE_THEMES.md 4.1 its look, read by the Runtime when it changes
     if (doc["appearance"])
       r.root.appearance = parse_appearance(ctx, doc["appearance"]);
+    // ARIADNE_SPEC.md 8.6 its game, which AppRuntime plays (arena_host.h)
+    if (doc["arena"])
+      r.root.arena = parse_arena(ctx, doc["arena"], "");
     // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
     // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
     // document the block is ignored. dsl: is no block (a theme has no programs for it, and

@@ -12,7 +12,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <cvc/ariadne/ariadne.h> // register_widget_type (customs gate tests)
+#include <cvc/ariadne/arena_spec.h>    // a document's arena:
+#include <cvc/ariadne/ariadne.h>       // register_widget_type (customs gate tests)
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
@@ -11157,4 +11158,267 @@ windows:
   }
   EXPECT_TRUE(lib_warned);
   EXPECT_TRUE(frag_warned);
+}
+
+// ── ARIADNE_SPEC.md 8.6 arena: ─────────────────────────────────────────────────────────────────
+
+// A document's block is on its root, its numbers read from their text (the seed is one that no
+// double holds), and a valid one warns of nothing, the schema check included.
+TEST(AriadneArena, ADocumentsBlockIsOnItsRoot) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+requires: [arena]
+arena:
+  kind: bricks@1
+  plant: kinematic
+  hz: 240
+  seats: 2
+  start: attract
+  levels: { generator: bricks_levels@1, seed: 9007199254740993 }
+  rules: { lives: 5, ball_speed: 12.5 }
+  bots: [3]
+  controls: { group: Wall }
+  draw:
+    bind: game
+    shapes: { score: points, banner: "" }
+    frames: { brick: [5, 4, 3, 2, 1, 0], steel: 12 }
+root:
+  - text: hi
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  ASSERT_NE(r.root.arena, nullptr);
+  const arena_spec &a = *r.root.arena;
+  EXPECT_EQ(a.game.kernel, "bricks@1");
+  EXPECT_EQ(a.game.rules.hz, 240);
+  EXPECT_EQ(a.game.rules.seats, 2u);
+  EXPECT_TRUE(a.attract);
+  EXPECT_EQ(a.game.rules.seed, 9007199254740993u);
+  EXPECT_EQ(a.game.rules.lives, 5u);
+  EXPECT_EQ(a.game.rules.ball_speed, 12.5);
+  EXPECT_EQ(a.game.rules.bots, 1u << 2) << "seat 3";
+  EXPECT_EQ(a.levels_key, "");
+  EXPECT_EQ(a.group, "Wall");
+  EXPECT_EQ(a.draw.bind, "game");
+  EXPECT_EQ(a.draw.score, "points");
+  EXPECT_EQ(a.draw.banner, "");
+  EXPECT_EQ(a.draw.lives, "lives") << "left out: its default";
+  EXPECT_EQ(a.draw.frames.brick[0], 5);
+  EXPECT_EQ(a.draw.frames.steel, 12);
+  // As it was written, for an application's own process.
+  ASSERT_NE(a.block.find("levels"), nullptr);
+  EXPECT_EQ(a.block.find("levels")->str("seed"), "9007199254740993");
+
+  EXPECT_EQ(fresh_load("meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - text: hi\n").root.arena,
+            nullptr);
+}
+
+// A kernel this build does not have is one warning, which names the ones it has, whatever else the
+// block says; the document runs without an arena.
+TEST(AriadneArena, AnUnknownKernelIsOneWarningAndNoArena) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+arena: { kind: tiles@3, seats: 9, rules: { gravity: 1 } }
+root:
+  - text: hi
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::vector<std::string> own = loader_warnings(r);
+  ASSERT_EQ(own.size(), 1u) << ::testing::PrintToString(own);
+  EXPECT_EQ(own[0].rfind("ari: arena.kind: ", 0), 0u) << own[0];
+  EXPECT_NE(own[0].find("tiles@3"), std::string::npos) << own[0];
+  EXPECT_NE(own[0].find("bricks@1"), std::string::npos) << own[0];
+  EXPECT_EQ(r.root.arena, nullptr);
+  EXPECT_NE(find(r.root, Kind::Text, "hi"), nullptr);
+
+  // Alone, it is the only warning: the schema leaves the names a build has to the loader.
+  const LoadResult alone = fresh_load("meta: { min_libcvc: \"0.0.0\" }\n"
+                                      "arena: { kind: tiles@3 }\nroot:\n  - text: hi\n");
+  EXPECT_EQ(alone.warnings.size(), 1u) << ::testing::PrintToString(alone.warnings);
+  EXPECT_EQ(alone.root.arena, nullptr);
+}
+
+// So is any other value the kernel or the scope refuses: one warning of its key, and no arena.
+TEST(AriadneArena, ARefusedValueIsOneWarningAndNoArena) {
+  SKIP_WITHOUT_YAML();
+  const struct {
+    const char *block, *at;
+  } refused[] = {
+      {"{ plant: jolt }", "ari: arena.plant: "},
+      {"{ hz: 100 }", "ari: arena.hz: "},
+      {"{ seats: 5 }", "ari: arena.seats: "},
+      {"{ start: later }", "ari: arena.start: "},
+      {"{ rules: { lives: 9 } }", "ari: arena.rules: lives: "},
+      {"{ rules: { unstick_s: 0 } }", "ari: arena.rules.unstick_s: "},
+      {"{ rules: { split_cos: 0.9, split_sin: 0.3 } }", "ari: arena.rules.split_cos: "},
+      {"{ seats: 1, bots: [1] }", "ari: arena.bots: "},
+      {"{ levels: { generator: bricks_levels@2 } }", "ari: arena.levels.generator: "},
+      {"{ levels: { rows: /mine } }", "ari: arena.levels.rows: "},
+      {"{ draw: { bind: ariadne.input } }", "ari: arena.draw.bind: "},
+  };
+  for (const auto &x : refused) {
+    const LoadResult r =
+        fresh_load("meta: { min_libcvc: \"0.0.0\" }\narena: " + std::string(x.block) +
+                   "\nroot:\n  - text: hi\n");
+    ASSERT_TRUE(r.ok) << x.block << ": " << r.error;
+    ASSERT_EQ(r.warnings.size(), 1u) << x.block << ": " << ::testing::PrintToString(r.warnings);
+    EXPECT_EQ(r.warnings[0].rfind(x.at, 0), 0u) << x.block << ": " << r.warnings[0];
+    EXPECT_EQ(r.root.arena, nullptr) << x.block;
+  }
+}
+
+// A key the block does not have warns, and the rest of the block still counts.
+TEST(AriadneArena, AMisspeltKeyWarnsAndTheArenaStays) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+arena: { kind: bricks@1, hz: 60, sets: 2 }
+root:
+  - text: hi
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::vector<std::string> own = loader_warnings(r);
+  ASSERT_EQ(own.size(), 1u) << ::testing::PrintToString(own);
+  EXPECT_NE(own[0].find("'sets'"), std::string::npos) << own[0];
+  EXPECT_TRUE(has_schema_issue(r, "/arena"));
+  ASSERT_NE(r.root.arena, nullptr);
+  EXPECT_EQ(r.root.arena->game.rules.hz, 60);
+}
+
+// A fragment's arena goes with its mount, a load:'s and a mounts: entry's alike, with nothing else
+// there to carry: no scene, and so no world, though the fragment has rules for one.
+TEST(AriadneArena, AFragmentsGoesWithItsMountAndNeedsNoScene) {
+  SKIP_WITHOUT_YAML();
+  const std::string frag = write_temp_ari("arena_frag.ari", R"(
+meta: { name: Wall, min_libcvc: "0.0.0" }
+arena: { kind: bricks@1, seats: 1, draw: { bind: game } }
+world: { avatars: {} }
+root:
+  - text: field
+)");
+  write_temp_ari("arena_scene_frag.ari", R"(
+meta: { name: Lab, min_libcvc: "0.0.0" }
+arena: { kind: bricks@1 }
+world: { avatars: {} }
+scene:
+  nodes:
+    - { node: box, source: { box: { size: [1, 1, 1] } } }
+)");
+  const std::string main = write_temp_ari("arena_main.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+root:
+  - load: arena_frag.ari
+    as: wall
+  - load: arena_scene_frag.ari
+    as: lab
+)");
+  cvc::app app;
+  register_ari_block(app, "world", [](const Value &, LoadResult &) {}); // a host that reads world:
+  const LoadResult r = load_file(app, main);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_FALSE(has_warning(r, "arena")) << ::testing::PrintToString(r.warnings);
+  EXPECT_EQ(r.root.arena, nullptr) << "the fragment's is its own, not the document's";
+  const Widget *wall = find_scope(r.root, "includes.wall");
+  ASSERT_NE(wall, nullptr);
+  ASSERT_NE(wall->mount_scene, nullptr);
+  ASSERT_NE(wall->mount_scene->arena, nullptr);
+  EXPECT_EQ(wall->mount_scene->arena->game.rules.seats, 1u);
+  EXPECT_EQ(wall->mount_scene->arena->draw.bind, "game");
+  EXPECT_FALSE(wall->mount_scene->has_scene());
+  EXPECT_FALSE(wall->mount_scene->has_world) << "no scene, no world to run";
+  EXPECT_EQ(find(*wall, Kind::Window), nullptr) << "no scene window";
+  // Beside a scene, the world is that scene's, as it is without an arena.
+  const Widget *lab = find_scope(r.root, "includes.lab");
+  ASSERT_NE(lab, nullptr);
+  ASSERT_NE(lab->mount_scene, nullptr);
+  EXPECT_NE(lab->mount_scene->arena, nullptr);
+  EXPECT_TRUE(lab->mount_scene->has_scene());
+  EXPECT_TRUE(lab->mount_scene->has_world);
+
+  MountRequest rq;
+  rq.uri = "arena_frag.ari";
+  rq.as = "w";
+  rq.base_dir = std::filesystem::path(frag).parent_path().string();
+  const MountResult m = load_mount(app, rq);
+  ASSERT_TRUE(m.ok) << m.error;
+  EXPECT_FALSE(m.has_scene);
+  ASSERT_NE(m.wrapper.mount_scene, nullptr);
+  ASSERT_NE(m.wrapper.mount_scene->arena, nullptr);
+  EXPECT_EQ(m.wrapper.mount_scene->arena->game.rules.seats, 1u);
+  EXPECT_FALSE(m.wrapper.mount_scene->has_world);
+}
+
+// A fragment's arena that this build cannot play is one warning, which names the fragment, and the
+// fragment is mounted without it.
+TEST(AriadneArena, AFragmentsUnknownKernelIsOneWarning) {
+  SKIP_WITHOUT_YAML();
+  const std::string frag = write_temp_ari("arena_bad_frag.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+arena: { kind: tiles@3 }
+root:
+  - text: field
+)");
+  const auto expect_one = [](const std::vector<std::string> &warnings) {
+    ASSERT_EQ(warnings.size(), 1u) << ::testing::PrintToString(warnings);
+    EXPECT_EQ(warnings[0].rfind("ari: load 'arena_bad_frag.ari': arena.kind: ", 0), 0u)
+        << warnings[0];
+    EXPECT_NE(warnings[0].find("bricks@1"), std::string::npos) << warnings[0];
+  };
+  const LoadResult r = fresh_load_file(write_temp_ari(
+      "arena_bad_main.ari",
+      "meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - load: arena_bad_frag.ari\n    as: wall\n"));
+  ASSERT_TRUE(r.ok) << r.error;
+  expect_one(r.warnings);
+  const Widget *wall = find_scope(r.root, "includes.wall");
+  ASSERT_NE(wall, nullptr);
+  EXPECT_EQ(wall->mount_scene, nullptr);
+  EXPECT_NE(find(*wall, Kind::Text, "field"), nullptr);
+
+  cvc::app app;
+  MountRequest rq;
+  rq.uri = "arena_bad_frag.ari";
+  rq.as = "w";
+  rq.base_dir = std::filesystem::path(frag).parent_path().string();
+  const MountResult m = load_mount(app, rq);
+  ASSERT_TRUE(m.ok) << m.error;
+  expect_one(m.warnings);
+  EXPECT_EQ(m.wrapper.mount_scene, nullptr);
+}
+
+// An imported library's arena is never played: one warning, however many documents import it.
+TEST(AriadneArena, AnImportedLibrarysIsIgnoredAndSaysSoOnce) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("arena_lib.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+arena: { kind: bricks@1 }
+units:
+  card: { text: a card }
+)");
+  write_temp_ari("arena_lib2.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+import: [arena_lib.ari]
+)");
+  const LoadResult r = fresh_load_file(write_temp_ari("arena_import_main.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+import: [arena_lib.ari, arena_lib2.ari]
+root:
+  - include: card
+)"));
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.warnings.size(), 1u) << ::testing::PrintToString(r.warnings);
+  EXPECT_EQ(r.warnings[0].rfind("ari: import 'arena_lib.ari': its arena: is ignored", 0), 0u)
+      << r.warnings[0];
+  EXPECT_EQ(r.root.arena, nullptr);
+  EXPECT_NE(find(r.root, Kind::Text, "a card"), nullptr);
+}
+
+// The loader reads arena: itself: no app's parser takes its place.
+TEST(AriadneArena, IsABuiltinBlock) {
+  cvc::app app;
+  register_ari_block(app, "arena", [](const Value &, LoadResult &) {});
+  EXPECT_FALSE(has_ari_block(app, "arena"));
+  const std::vector<std::string> blocks = builtin_ari_blocks();
+  EXPECT_EQ(std::count(blocks.begin(), blocks.end(), "arena"), 1);
 }

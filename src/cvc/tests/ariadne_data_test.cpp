@@ -9,6 +9,7 @@
 // gzip, zstd and zip from memory; the store's sources (a directory, an archive file, cvcpkg through
 // a canned registry), its decoders, links and lazy loads; and the loader's data: block.
 
+#include <algorithm>
 #include <atomic>
 #include <boost/any.hpp>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/arena.h> // the levels generate: bricks_levels makes
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/scene_geometry.h> // resolve_node_file: cvcpkg:// scene files
@@ -50,6 +52,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1048,6 +1051,127 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
   cvc::state *answer = cvc::state::instance(app).findThroughLinks("data.m.answer");
   ASSERT_NE(answer, nullptr);
   EXPECT_EQ(answer->value(), "42");
+}
+
+namespace {
+// The dataset data.NAME, made by bricks_levels from PARAMS (JSON), and an item of it.
+std::string make_levels(cvc::app &app, const std::string &name, const std::string &params) {
+  DataSpec spec;
+  spec.name = name;
+  spec.generate = "bricks_levels";
+  spec.params = params;
+  auto store = DataStore::of(app);
+  store->bind("", spec);
+  store->wait("data." + name, 30);
+  return cvc::ariadne::data_status(app, "data." + name);
+}
+std::string item_of(cvc::app &app, const std::string &name, const std::string &item) {
+  cvc::state *n = cvc::state::instance(app).findThroughLinks("data." + name + "." + item);
+  return n ? n->value() : std::string("(none)");
+}
+// A made level's rows as arena.h reads them.
+std::string rows_read(const std::string &text) {
+  std::vector<std::string_view> rows;
+  for (std::size_t from = 0; from <= text.size();) {
+    const std::size_t to = std::min(text.find(',', from), text.size());
+    rows.push_back(std::string_view(text).substr(from, to - from));
+    from = to + 1;
+  }
+  cvc::ariadne::arena::level l;
+  std::string why;
+  return cvc::ariadne::arena::parse_level_rows(rows, l, &why)
+             ? cvc::ariadne::arena::level_rows_text(l)
+             : why;
+}
+} // namespace
+
+// bricks_levels makes the levels an arena plays: the pinned digests of the example's seed (which is
+// the default one), the rows as an arena's levels: {rows:} reads them, and the same in two apps.
+TEST(AriadneData, BricksLevelsAreTheArenasInTwoApps) {
+  namespace arena = cvc::ariadne::arena;
+  EXPECT_EQ(arena::kExampleSeed, 7301u);
+  cvc::app one, two;
+  EXPECT_TRUE(cvc::ariadne::has_data_generator(one, "bricks_levels"));
+  ASSERT_EQ(make_levels(one, "m", R"({"seed": 7301, "count": 2})"), "ready")
+      << item_of(one, "m", "error");
+  ASSERT_EQ(make_levels(two, "m", R"({"count": 2})"), "ready") << item_of(two, "m", "error");
+  for (cvc::app *app : {&one, &two}) {
+    EXPECT_EQ(item_of(*app, "m", "1.digest"),
+              "6eba073629c378b2d14bbe79e03a996a869ced28081738c517a63f0df7f3b5a7");
+    EXPECT_EQ(item_of(*app, "m", "2.digest"),
+              "0286dc9883a25ffe38aac7a149598aa3b8c9967ea507572ef6518972eb5266a9");
+    EXPECT_EQ(item_of(*app, "m", "1.rows"), ".....22.....,.....22.....,....2222....,....2222....,"
+                                            "..11111111..,..*111111*..,.1111111111.,.1111111111.");
+    EXPECT_EQ(rows_read(item_of(*app, "m", "2.rows")),
+              arena::level_rows_text(arena::generate_level(arena::rules(), 2)));
+    EXPECT_EQ(item_of(*app, "m", "3.rows"), "(none)");
+  }
+}
+
+// `first` is the first level's own number, which names it too, and `count` how many there are.
+TEST(AriadneData, BricksLevelsFirstAndCount) {
+  cvc::app app;
+  ASSERT_EQ(make_levels(app, "m", R"({"first": 2, "count": 2})"), "ready")
+      << item_of(app, "m", "error");
+  EXPECT_EQ(item_of(app, "m", "1.rows"), "(none)");
+  EXPECT_EQ(item_of(app, "m", "2.digest"),
+            "0286dc9883a25ffe38aac7a149598aa3b8c9967ea507572ef6518972eb5266a9");
+  EXPECT_NE(item_of(app, "m", "3.digest"), "(none)");
+  EXPECT_EQ(item_of(app, "m", "4.digest"), "(none)");
+  // No params: level 1 alone. An x- key is anyone's.
+  ASSERT_EQ(make_levels(app, "bare", ""), "ready") << item_of(app, "bare", "error");
+  EXPECT_EQ(item_of(app, "bare", "1.digest"),
+            "6eba073629c378b2d14bbe79e03a996a869ced28081738c517a63f0df7f3b5a7");
+  EXPECT_EQ(item_of(app, "bare", "2.digest"), "(none)");
+  EXPECT_EQ(make_levels(app, "noted", R"({"x-note": "hi"})"), "ready");
+  // A seed no double holds is not the one next to it.
+  cvc::ariadne::arena::rules r;
+  r.seed = 18446744073709551615u;
+  ASSERT_EQ(make_levels(app, "far", R"({"seed": 18446744073709551615})"), "ready")
+      << item_of(app, "far", "error");
+  EXPECT_EQ(item_of(app, "far", "1.digest"), cvc::ariadne::arena::generate_level(r, 1).digest);
+}
+
+// Params it does not take fail the dataset, naming the one.
+TEST(AriadneData, BricksLevelsRefusesParamsItDoesNotTake) {
+  cvc::app app;
+  const struct {
+    const char *params, *says;
+  } refused[] = {
+      {R"({"count": 0})", "count:"},   {R"({"count": 65})", "count:"},
+      {R"({"first": 0})", "first:"},   {R"({"first": 4294967295, "count": 2})", "first:"},
+      {R"({"seed": -1})", "seed:"},    {R"({"seed": 1.5})", "seed:"},
+      {R"({"count": [1]})", "count:"}, {R"({"levels": 2})", "'levels'"},
+      {R"([1, 2])", "bricks_levels"},  {R"(7)", "bricks_levels"},
+  };
+  int n = 0;
+  for (const auto &x : refused) {
+    const std::string name = "m" + std::to_string(++n);
+    EXPECT_EQ(make_levels(app, name, x.params), "error") << x.params;
+    EXPECT_NE(item_of(app, name, "error").find(x.says), std::string::npos)
+        << x.params << ": " << item_of(app, name, "error");
+    EXPECT_EQ(item_of(app, name, "1.rows"), "(none)") << x.params;
+  }
+}
+
+// A data: block names it as any generator, its params as the loader keeps them.
+TEST(AriadneData, BricksLevelsFromADataBlock) {
+  if (!cvc::ariadne::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  const cvc::ariadne::LoadResult r = cvc::ariadne::load_string(app, R"(
+meta: { min_libcvc: "0.0.0" }
+data:
+  walls: { generate: bricks_levels, params: { seed: 7301, first: 2, count: 1 } }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  ASSERT_EQ(r.data.size(), 1u);
+  auto store = DataStore::of(app);
+  store->bind("", r.data[0]);
+  ASSERT_TRUE(store->wait("data.walls", 30)) << item_of(app, "walls", "error");
+  EXPECT_EQ(item_of(app, "walls", "2.digest"),
+            "0286dc9883a25ffe38aac7a149598aa3b8c9967ea507572ef6518972eb5266a9");
 }
 
 // A generated dataset is its caller's: the generator reads what its params name relative to the

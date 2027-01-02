@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>                              // std::getenv: CVC_ARIGL_LOD
 #include <cvc/ariadne/ariadne.h>                // Runtime::document_scope()
 #include <cvc/ariadne/bind.h>                   // sync_scene_visibility
@@ -902,6 +903,8 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
   // declared before app_rt_, so the Runtime it points at is destroyed first.
   app_rt_.set_backend(backend_);
   backend_.install(app_rt_.runtime(), *overlay_);
+  // The user may walk at any time (set_local_walk), in local_user::kRoom: no game plays there.
+  app_rt_.keep_local_room(true);
 #ifdef __EMSCRIPTEN__
   // docs/roadmap/ARIADNE_THEMES.md 5.3: the page follows the look (its loading screen and error
   // lines), and the page's prefers-color-scheme is the system's mode (frame()).
@@ -1208,6 +1211,7 @@ void AriRuntime::frame(double dt_seconds) {
   pollSystemAppearance();
   cam_->update(moveDt);
   static_cast<GlSceneAdapter *>(scene_.get())->set_tick_dt(fixedClock_ ? dt_seconds : -1.0);
+  app_rt_.set_frame_step(fixedClock_ ? dt_seconds : -1.0); // the documents' arenas
   if (fixedClock_) { // the UI's frame clock (a spinner) advances by dt too
     app_rt_.runtime().set_frame_clock(fixedSeconds_);
     fixedSeconds_ += dt_seconds;
@@ -1268,8 +1272,20 @@ const local_user *AriRuntime::local_walker() const {
 }
 
 void AriRuntime::set_gamepad(SdlGamepad *pad) {
-  static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(pad);
-  app_rt_.runtime().post_pad(0, pad ? pad->held() : std::map<std::string, double>());
+  const std::map<std::string, double> held = pad ? pad->held() : std::map<std::string, double>();
+  if (app_rt_.runtime().outer_arena_reads())
+    padHeldOver_ = true;
+  else if (pad && std::none_of(held.begin(), held.end(),
+                               [](const auto &input) { return std::fabs(input.second) > 0.5; }))
+    padHeldOver_ = false; // past half way is down, as control_resolver has it
+  pad_ = pad;
+  static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(walk_gamepad());
+  app_rt_.runtime().post_pad(0, held);
+}
+
+SdlGamepad *AriRuntime::walk_gamepad() const {
+  const bool plays = const_cast<ari::AppRuntime &>(app_rt_).runtime().outer_arena_reads();
+  return plays || padHeldOver_ ? nullptr : pad_;
 }
 
 void AriRuntime::render() {

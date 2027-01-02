@@ -195,8 +195,10 @@ std::vector<std::string> data_decoders(cvc::app &app);
 // its outputs itself, and no decoder runs (cvcGL's sdf: a mesh's signed distance field, as
 // `volume`). Throws std::exception to fail the load. Every app starts with
 // generated_world (scene_generated_world.h: the world as a version 2 bundle, and the world itself
-// as `generated`) and real_place (real_place_dataset.h: a real place, fetched from public data and
-// built as a version 2 bundle). Thread-safe, per app, as the decoders are.
+// as `generated`), real_place (real_place_dataset.h: a real place, fetched from public data and
+// built as a version 2 bundle) and bricks_levels (an arena's generated levels, arena.h, as
+// `<n>.rows` and `<n>.digest`: params `seed`, `first` and `count`). Thread-safe, per app, as the
+// decoders are.
 using DataGenerator = std::function<std::vector<cvc::archive::file>(DataDecode &)>;
 void register_data_generator(cvc::app &app, const std::string &name, DataGenerator generator);
 bool has_data_generator(cvc::app &app, const std::string &name);

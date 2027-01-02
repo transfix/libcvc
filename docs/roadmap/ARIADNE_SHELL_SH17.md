@@ -481,7 +481,7 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
   changes. In process, a context keeps the grants it was built with.
 - A withdrawn verb refuses at its next call. In process, it refuses in programs started after the
   change.
-- Ticks the sandbox process has not taken yet are coalesced (4.8).
+- Ticks the sandbox process has not taken yet are coalesced for its programs (4.8).
 - `state-cas`, `state-incr` and `state-swap` are atomic within the sandbox process's replica only.
   A write the shell makes to the same key (a widget edit) can interleave. The shell's copy keeps
   the last write it applies (4.5).
@@ -936,10 +936,12 @@ makes `confined()` true on a platform once the confinement above is applied and 
 **Steps and time.**
 
 - The sandbox process keeps SH1's frame account for its mount and charges it as the shell does now.
-- Each frame, the shell sends `tick {frame}`. On each tick the sandbox process starts a new frame
-  on its accounts (`wake_awaiting`), so `(await)` and the per-frame budget behave as in process.
+- Each frame, the shell sends `tick {frame, dt}` (`dt` since CV10 BK3b: the seconds a game there
+  plays). On each tick the sandbox process starts a new frame on its accounts (`wake_awaiting`), so
+  `(await)` and the per-frame budget behave as in process.
 - The sandbox process does not wait for ticks to run: it pumps whenever input arrives (4.10).
-- The shell never waits for it. Ticks it has not yet taken are coalesced into the latest.
+- The shell never waits for it. Ticks it has not yet taken wake its programs once, as the latest
+  would; a game there (CV10 BK3b) plays each one's `dt`, in order, before the programs it wakes.
 - Because the sandbox process has its own CPU, a busy one cannot hold up the shell's frame at all.
   The budget now keeps the machine fair, and an OS CPU cap backs it: the job's rate control on
   Windows, `cpu.max` on Linux.
@@ -1188,6 +1190,10 @@ sandboxed applications are running in process.
      activation tied to the host thread.
    - Not eligible either: a family that shares an object with a process outside it, such as a
      value the shell posted to its channel. The isolation walk (MC.6) checks this.
+   - Nor an application that plays a game (an `arena:` of its own or of a fragment it loads). The
+     game is no program of the family and is not in the state, so the move would lose it. One that
+     has not started (its levels still load) does not stop the move, and waits while the family is
+     frozen: it starts where the application ends up.
    - Eligible: a process parked on a channel, a sleep or the frame. MC.3 carries its wait.
 
    If any of these fails, the shell thaws them all and tries again next frame. After a second it
@@ -1272,7 +1278,8 @@ it, and that the target opens the document itself.
 6. **The whole document.** `(document-move)`, or the document's own menu item, moves the
    document at the top of the source into the target's shell as an application. Its key, pointer
    and signal residents stay at the source, which quits once the target says it runs it. Its
-   `argv` crosses as the entry's argv; what the source mirrored under `ariadne.` does not.
+   `argv` crosses as the entry's argv; what the source mirrored under `ariadne.` does not. A game
+   anywhere in the document (4.14, step 3) holds it back.
 
 The source starts a move from the application's menu (*Move to ari at ADDR*, when it was started
 with `--move-to`), or with `(app-move AS [TO])` from the shell's programs.

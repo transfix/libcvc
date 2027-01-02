@@ -393,7 +393,8 @@
           "patternProperties": {"^x-": true},
           "additionalProperties": false
         },
-        "world": {"$ref": "#/$defs/world_block"}
+        "world": {"$ref": "#/$defs/world_block"},
+        "arena": {"$ref": "#/$defs/arena"}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
@@ -664,6 +665,272 @@
           "additionalProperties": false
         }
       },
+      "additionalProperties": false
+    },
+    "arena": {
+      "type": "object",
+      "description": "A 2D game that a native kernel plays in the document's scope, drawn through a canvas's shapes (docs/ARIADNE_SPEC.md 8.6, docs/ARIADNE.md 5.34). List arena in requires:.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/string",
+          "description": "The kernel, name@version: bricks@1 (the default). A build without the one named warns, and the document runs without the game."
+        },
+        "plant": {
+          "$ref": "#/$defs/string",
+          "description": "What moves the balls: kinematic (the default), the kernel's own."
+        },
+        "hz": {"type": "integer", "description": "Steps a second: 60, 120 (the default) or 240."},
+        "seats": {
+          "type": "integer",
+          "description": "The seats of the game, 1 to 4 (default 4); one of fewer has the highest numbers."
+        },
+        "start": {
+          "$ref": "#/$defs/string",
+          "description": "play (the default): the user has a seat at once. attract: bots play until the user's first launch."
+        },
+        "levels": {
+          "type": "object",
+          "description": "Where the levels come from.",
+          "properties": {
+            "generator": {
+              "$ref": "#/$defs/string",
+              "description": "The generator, name@version: bricks_levels@1 (the default)."
+            },
+            "seed": {
+              "type": ["number", "string"],
+              "description": "The generator's seed, a whole number from 0 (default 7301)."
+            },
+            "rows": {
+              "$ref": "#/$defs/string",
+              "description": "In place of a generator: the state key, in the document's scope, of hand-made levels, at most 1000. Level n is KEY.<n>.rows, from 1 (or 0) without a gap: 8 rows from the top, of 12 cells each, as one text joined by commas (at most 1024 characters) or a list. A cell is . (empty), 1, 2 or 3 (its hits), # (never breaks) or * (splits the ball)."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "rules": {
+          "type": "object",
+          "description": "The kernel's numbers, by name; each one left out keeps its default.",
+          "properties": {
+            "lives": {
+              "type": "integer",
+              "description": "The lives a game starts with, 1 to 5 (default 3)."
+            },
+            "paddle_w": {
+              "type": "number",
+              "description": "A paddle's width, above 0; it and the goalie's are narrower than the field's 24 units, and wide enough for the balls it holds (default 3)."
+            },
+            "goalie_scale": {
+              "type": "number",
+              "description": "The bottom lane's paddle is this many times as wide (default 1.25)."
+            },
+            "ball_r": {
+              "type": "number",
+              "description": "A ball's radius, above 0 and at most half a brick's width and height (default 0.25)."
+            },
+            "brick_w": {
+              "type": "number",
+              "description": "A brick's width, above 0; the grid is 12 wide, in a field of 24 units (default 2)."
+            },
+            "brick_h": {
+              "type": "number",
+              "description": "A brick's height, above 0; the grid is 8 high and hangs from y = 28, a ball clear of the lanes, whose band ends at y = 8.5 (default 0.75)."
+            },
+            "ball_speed": {
+              "type": "number",
+              "description": "The speed of a ball served at level 1, units a second, from ball_min to ball_max (default 11)."
+            },
+            "ball_min": {
+              "type": "number",
+              "description": "The slowest a ball flies, above 0 (default 9)."
+            },
+            "ball_max": {"type": "number", "description": "The fastest a ball flies (default 20)."},
+            "paddle_speed": {
+              "type": "number",
+              "description": "A paddle's speed at a full steer, units a second, above 0 (default 16)."
+            },
+            "angle_k": {
+              "type": "number",
+              "description": "The steepest bounce off a paddle's end: the tangent of its angle from upright, above 0 (default 1.7320508, 60 degrees)."
+            },
+            "min_vy_share": {
+              "type": "number",
+              "description": "The least share of a ball's speed that goes up or down, above 0 and below 1 (default 0.2588190, a flight 15 degrees over the level)."
+            },
+            "serve_balls": {
+              "type": "integer",
+              "description": "The balls each seat gets with a serve: 1 (the default) or 2."
+            },
+            "autolaunch_s": {
+              "type": "number",
+              "description": "Seconds a held ball waits before it launches by itself; 0: never (default 4)."
+            },
+            "hold_s": {
+              "type": "number",
+              "description": "Seconds the seat of a player who left stays theirs, a bot in it, 0 or more (default 20). For a relay's game."
+            },
+            "stall_s": {
+              "type": "number",
+              "description": "Seconds a relay waits for a player's input before a bot takes over (default 2). For a relay's game: one played alone waits for ever."
+            },
+            "unstick_s": {
+              "type": "number",
+              "description": "Seconds a ball may fly without touching a paddle or a brick that breaks before its next wall turns it, above 0 (default 10)."
+            },
+            "unstick_cos": {
+              "type": "number",
+              "description": "The cosine of that turn, above 0; with unstick_sin one angle's, to about three decimals (default 0.9659258, 15 degrees)."
+            },
+            "unstick_sin": {
+              "type": "number",
+              "description": "And its sine, 0 or more (default 0.2588190)."
+            },
+            "split_cos": {
+              "type": "number",
+              "description": "The cosine of the turn that parts the balls of a split, above 0; with split_sin one angle's, to about three decimals (default 0.9396926, 20 degrees)."
+            },
+            "split_sin": {
+              "type": "number",
+              "description": "And its sine, 0 or more (default 0.3420201)."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "bots": {
+          "type": ["array", "integer"],
+          "items": {"type": "integer"},
+          "maxItems": 4,
+          "description": "The seats a built-in player has for the whole game, 1 to 4, never the user's (default none)."
+        },
+        "controls": {
+          "type": "object",
+          "description": "The game's rows in the Controls window: left, right, launch and pause.",
+          "properties": {
+            "group": {
+              "$ref": "#/$defs/string",
+              "description": "Their heading (default Player 1, after the document's name when it has one). What the user picks is at arena.controls, which saved: may list."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "draw": {
+          "type": "object",
+          "description": "The canvas shapes the game writes: their at, frames, alphas, w, h, visible and text. Everything else of a shape is the document's. Without a bind: nothing is drawn, and the game writes arena.status alone.",
+          "properties": {
+            "bind": {
+              "$ref": "#/$defs/string",
+              "description": "The canvas's subtree, in the document's scope: a canvas:'s bind:."
+            },
+            "shapes": {
+              "type": "object",
+              "description": "The names of its shapes. An empty one: the game does not write it.",
+              "properties": {
+                "balls": {
+                  "type": ["string", "null"],
+                  "description": "The sprites batch of the balls: at, frames, w and h (default balls)."
+                },
+                "paddles": {
+                  "type": ["string", "null"],
+                  "description": "The batch of the paddles over the goalie's lane: at, frames, alphas, w and h (default paddles)."
+                },
+                "goalie": {
+                  "type": ["string", "null"],
+                  "description": "The batch of the bottom lane's wider paddle, written the same way (default goalie)."
+                },
+                "bricks": {
+                  "type": ["string", "null"],
+                  "description": "The batch of the 96 bricks, row by row from the top: at, frames, alphas (0 for an empty cell), w and h (default bricks)."
+                },
+                "lanes": {
+                  "type": ["string", "null"],
+                  "description": "The lines of the lanes: this name followed by 1 to 4, from the bottom; visible (default lane)."
+                },
+                "tags": {
+                  "type": ["string", "null"],
+                  "description": "The texts of whose each lane is: this name followed by 1 to 4, from the bottom; text (default tag)."
+                },
+                "score": {
+                  "type": ["string", "null"],
+                  "description": "The text of the score (default score)."
+                },
+                "lives": {
+                  "type": ["string", "null"],
+                  "description": "The text of the lives left (default lives)."
+                },
+                "level": {
+                  "type": ["string", "null"],
+                  "description": "The text of the level's number (default level)."
+                },
+                "banner": {
+                  "type": ["string", "null"],
+                  "description": "The text of what the user should know now, Paused and the like, empty while nothing is to say (default banner)."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            },
+            "frames": {
+              "type": "object",
+              "description": "The frames of the batches' sheets, numbered from 0.",
+              "properties": {
+                "brick": {
+                  "type": "array",
+                  "items": {"type": "integer"},
+                  "description": "Six frames of the bricks' sheet: a whole brick of 1 hit in its two tones, then of 2, then of 3 (default [0, 1, 2, 3, 4, 5])."
+                },
+                "cracked": {
+                  "type": "array",
+                  "items": {"type": "integer"},
+                  "description": "Two: a brick that lost 1 hit, and one that lost 2 (default [6, 7])."
+                },
+                "steel": {
+                  "type": "integer",
+                  "description": "A brick that never breaks (default 8)."
+                },
+                "split": {
+                  "type": "integer",
+                  "description": "A brick that lets two more balls out (default 9)."
+                },
+                "paddle": {
+                  "type": "integer",
+                  "description": "The first of the paddles' four frames, one a seat, 1 to 4 (default 0)."
+                },
+                "flash": {
+                  "type": "integer",
+                  "description": "The first of the four of a paddle just hit (default 4)."
+                },
+                "goalie": {
+                  "type": "integer",
+                  "description": "The first of the goalie's four, one a seat (default 0)."
+                },
+                "rescue": {
+                  "type": "integer",
+                  "description": "The first of the goalie's four while it has a rescue to spend (default 4)."
+                },
+                "ball": {
+                  "type": "integer",
+                  "description": "The first of the balls' four, one a seat: its last toucher's (default 0)."
+                },
+                "neutral": {
+                  "type": "integer",
+                  "description": "A ball no seat has touched (default 4)."
+                },
+                "fast": {
+                  "type": "integer",
+                  "description": "Added to a ball's frame while it is fast (default 8)."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "flag": {
@@ -6756,6 +7023,10 @@
           "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/p_real_place"}}}
         },
         {
+          "if": {"required": ["generate"], "properties": {"generate": {"const": "bricks_levels"}}},
+          "then": {"properties": {"params": {"$ref": "#/$defs/p_bricks_levels"}}}
+        },
+        {
           "if": {"required": ["generate"], "properties": {"generate": {"const": "sdf"}}},
           "then": {"properties": {"params": {"$ref": "#/$defs/p_sdf"}}}
         },
@@ -6764,7 +7035,7 @@
           "then": {"properties": {"params": {"$ref": "#/$defs/p_mesh"}}}
         },
         {
-          "if": {"properties": {"generate": {"not": {"enum": ["generated_world", "real_place", "sdf", "mesh"]}}}},
+          "if": {"properties": {"generate": {"not": {"enum": ["generated_world", "real_place", "bricks_levels", "sdf", "mesh"]}}}},
           "then": {}
         }
       ]
@@ -6859,6 +7130,23 @@
         }
       },
       "required": ["bbox"],
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "p_bricks_levels": {
+      "type": "object",
+      "description": "generate: bricks_levels's params: levels an arena's generator makes, as rows of text (data.cpp). Level n is <n>.rows and <n>.digest under the dataset; an arena's levels: {rows: data.<name>} plays them.",
+      "properties": {
+        "seed": {
+          "type": ["number", "string"],
+          "description": "The generator's seed, a whole number from 0 (default 7301, an arena's)."
+        },
+        "first": {
+          "type": "integer",
+          "description": "The first level's number, from 1 (the default)."
+        },
+        "count": {"type": "integer", "description": "How many levels, 1 (the default) to 64."}
+      },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
     },

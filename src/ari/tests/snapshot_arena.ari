@@ -1,0 +1,21 @@
+# snapshot_arena.ari: `ari snapshot` of a document with an arena. Each of its frames plays 1 / fps of
+# the game, however long the machine takes over it, so the game stands at the same score in every
+# run: the ctest ari_snapshot_arena draws 100 frames at 5 a second, 20 s of it. A bot plays alone.
+
+meta: { name: Arena probe, min_libcvc: "0.0.0" }
+
+requires: [arena]
+
+arena:
+  kind: bricks@1
+  seats: 1
+  bots: [4]
+  rules: { autolaunch_s: 0.1 }
+
+windows:
+  - window: Game
+    children:
+      - text: Score
+        bind: arena.status.score
+      - text: Level
+        bind: arena.status.level

@@ -2817,6 +2817,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     std::string exit_signal;
     ari::host_signals &osSignals = ari::signals_of(app); // trapped while signalRoute (below) lives
     rt.set_input_pump([&] {
+      // The room's controls read the gamepad in pump_conf, before this frame's hand-over below: the
+      // last frame's, or none if its drain left the user's input to the document's arena.
+      conf.gamepad(rt.walk_gamepad());
+#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
+      if (world_conf)
+        world_conf->gamepad(rt.walk_gamepad());
+#endif
       pump_conf(); // push this frame's room-tree writes (room-join + roster) to the relay
       touch.update();
       if (!sdl.attached())
@@ -2845,8 +2852,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         rt.post_input(ev);
       }
       // The gamepad: its new presses for the Controls window's gamepad Change, and itself for the
-      // room's controls and the document (ariadne.input.pad), unless that Change is waiting for
-      // one or the window has not the focus.
+      // user walking in the world (OW7f), the room's controls (above, the next frame) and the
+      // document (ariadne.input.pad), unless that Change is waiting for one or the window has not
+      // the focus.
       pad.update();
       for (const std::string &input : pad.pressed())
         rt.app_runtime().runtime().post_pad_press(input);
@@ -2854,12 +2862,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
           pad.connected() && window_focused && !rt.app_runtime().runtime().key_capture_pending()
               ? &pad
               : nullptr;
-      conf.gamepad(active_pad);
-#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
-      if (world_conf)
-        world_conf->gamepad(active_pad);
-#endif
-      rt.set_gamepad(active_pad); // the user walking in the world (OW7f), and the document
+      rt.set_gamepad(active_pad);
       for (std::string sig = osSignals.take_trapped(); !sig.empty(); sig = osSignals.take_trapped())
         if (!rt.post_signal(sig, "os")) { // no on_signal: the host's default is to stop
           exit_signal = sig;

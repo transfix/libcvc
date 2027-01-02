@@ -48,6 +48,7 @@ struct HostFacts {
   bool browser = false;          // open-url can open the user's browser here
   bool relay = false;            // the document is a relay's server document (server_document.h)
   bool saved_mounted = false;    // a mounted application's saved: keys are kept across runs
+  bool arena = false;            // an arena: block runs here (AppRuntime; not on a relay yet)
 };
 
 // One capability token and what it means.

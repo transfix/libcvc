@@ -13,7 +13,9 @@
 //   - closing the application in front lets the main view go;
 //   - (ARIADNE_SHELL_SH20.md F7) the main view's camera takes keys only while the main view has the
 //     keyboard focus, with arigl's key gate: not while b's window has it, again after a press on
-//     the main view, and not while a message box shows.
+//     the main view, and not while a message box shows;
+//   - (ARIADNE_CANVAS_CV10.md 5.4) nor while the document's own arena reads them: A moves the
+//     paddle, and not the camera, which lets go of an A it had from before the game.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
@@ -21,6 +23,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/arena_host.h>
+#include <cvc/ariadne/arena_world.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/input.h>
 #include <cvc/core/app.h>
@@ -161,6 +166,96 @@ bool same(const Pose &a, const Pose &b) {
   return true;
 }
 
+#ifdef CVC_ENABLE_IMGUI
+// ARIADNE_CANVAS_CV10.md 5.4 the outermost document's arena on the main view: A is the paddle's and
+// not the camera's, whose own key it is too. The document has no window, so the main view keeps the
+// focus and ImGui wants no key: what stops the camera is the arena.
+void arena_keys(const fs::path &dir) {
+  std::ofstream(dir / "tier.ari") << R"(meta: { name: Tier, min_libcvc: "0.0.0" }
+scene: { chrome: false }
+arena:
+  kind: bricks@1
+  rules: { autolaunch_s: 0 }
+  draw: { bind: game }
+)";
+  Host g("tier");
+  if (!g.ui->enabled())
+    return; // main() says so
+  cvc::gl::ariadne::AriRuntime rt(*g.view, *g.cam, *g.ui);
+  rt.set_fixed_clock(true); // the game counts each frame's kDt
+  for (const std::string &w : rt.load((dir / "tier.ari").string()))
+    check(false, "the document with an arena loads without warnings", w);
+  g.cam->attach(g.iren);
+  cvc::ariadne::Runtime &core = rt.app_runtime().runtime();
+  g.ui->setKeyGate([&core] { return !core.main_view_has_keys(); }); // arigl's
+
+  // A key as arigl's window sends it: to VTK's interactor (the overlay, then the camera), and to
+  // the document.
+  const auto to_camera = [&g](bool down) {
+    g.iren->SetKeyEventInformation(0, 0, 'a', 1, "a");
+    g.iren->InvokeEvent(down ? vtkCommand::KeyPressEvent : vtkCommand::KeyReleaseEvent);
+  };
+  const auto to_document = [&rt](bool down) {
+    cvc::ariadne::InputEvent e;
+    e.kind = down ? cvc::ariadne::InputEvent::Kind::KeyDown : cvc::ariadne::InputEvent::Kind::KeyUp;
+    e.key = "A";
+    rt.post_input(e);
+  };
+  const auto view = [&g] {
+    Pose p;
+    double up[3];
+    g.cam->getPose(p.pos, p.focal, up);
+    return p;
+  };
+  // The game, asked for each time: one that stops goes.
+  const auto reads = [&rt] {
+    const cvc::ariadne::arena_host *h = rt.app_runtime().arena("tier");
+    return h && h->reads_input();
+  };
+  const auto paddle = [&rt] { // seat 4's, yours, which starts at 12; -1 without a game
+    const cvc::ariadne::arena_host *h = rt.app_runtime().arena("tier");
+    return h && h->game() ? h->game()->state().seats[3].x : -1.0;
+  };
+
+  to_camera(true);
+  check(g.cam->keyHeld("a"), "before the game's first frame A reaches the camera");
+  rt.step(kDt);
+  check(reads(), "the first frame starts the game, which reads the keys");
+  to_camera(true); // the key's repeat: the overlay asks the gate as an event comes
+  check(!g.cam->keyHeld("a"), "the camera lets go of the A it had");
+  to_camera(false);
+  rt.step(kDt);
+  check(!g.ui->imguiContext()->IO.WantCaptureKeyboard, "ImGui does not want the keyboard");
+
+  const Pose still = view();
+  const double from = paddle();
+  to_camera(true);
+  to_document(true);
+  bool held = false;
+  for (int i = 0; i < 15; ++i) {
+    held = held || g.cam->keyHeld("a");
+    rt.step(kDt);
+  }
+  const double to = paddle();
+  check(to > 0.0 && to < from - 1.0, "A moves the paddle",
+        std::to_string(from) + " -> " + std::to_string(to));
+  check(!held && same(still, view()), "and not the camera");
+  to_document(false);
+  to_camera(false);
+
+  // The window without the focus: the game reads nothing, and the same A is the camera's.
+  core.post_focus_lost();
+  rt.step(kDt);
+  check(paddle() > 0.0 && !reads(), "the game reads no key behind another window");
+  to_camera(true);
+  check(g.cam->keyHeld("a"), "A reaches the camera again");
+  rt.step(kDt);
+  check(!same(still, view()), "and moves it");
+  to_camera(false);
+  g.ui->setKeyGate({});
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -174,6 +269,9 @@ int main() {
   std::ofstream(dir / "shell.ari") << kShellDoc;
   std::ofstream(dir / "a.ari") << app_doc("Red", "0.8, 0.1, 0.1");
   std::ofstream(dir / "b.ari") << app_doc("Blue", "0.1, 0.1, 0.8");
+
+  if (cvc::gl::ariadne::AriRuntime::have_yaml())
+    arena_keys(dir);
 
   Host h("shell");
   if (!h.ui->enabled()) {

@@ -1316,8 +1316,9 @@ Joe's rule: a Tierwall the user puts in front (*Show in the main view*, *Allow*,
 without the user takes them only under F2's conditions, and otherwise asks for attention until a
 press on the main view gives them (F2, F3). Its section 5.4 cites the rest: held keys follow the
 focus (F7), Escape held keeps Tierwall's focus in its windows (F4), `post_focus_lost` lets each
-application's keys go (F6), and its arena host reads `ariadne.focused` in its own scope, the same
-standalone and mounted (F8).
+application's keys go (F6), and its arena host reads `ariadne.input.on` in its own scope, the same
+standalone and mounted, which the Runtime works out from the focus and more (ARIADNE_CANVAS_CV10.md,
+*As built, BK3b*).
 
 ## 8. Resolved in review
 

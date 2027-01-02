@@ -754,7 +754,8 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
                    src/cvc/tests/relay_stream_e2ee_test.cpp src/cvc/tests/call_frame_test.cpp \
-                   src/cvc/tests/arena_world_test.cpp \
+                   src/cvc/tests/arena_world_test.cpp src/cvc/tests/arena_host_test.cpp \
+                   src/cvc/tests/arena_player_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -820,7 +821,7 @@ jobs:
           grep -q "cvc::state: device keys ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
           cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test \
-            arena_world_test -j"$(nproc)"
+            arena_world_test arena_host_test arena_player_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -871,6 +872,21 @@ jobs:
             echo "::error::arena_world_test skipped in the wasm build"
             exit 1
           fi
+
+      # The same document, section 15 (BK3b): a document's arena played alone, and its player's
+      # keys and gamepad, as a page runs them.
+      - name: A document's arena, played alone (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          for t in arena_player_test arena_host_test; do
+            out=$("$node" "build-wasm/bin/$t.js" --gtest_color=no) || { echo "$out"; exit 1; }
+            echo "$out"
+            if grep -q "SKIPPED" <<<"$out"; then
+              echo "::error::$t skipped in the wasm build"
+              exit 1
+            fi
+          done
 
       # docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage,
       # across a reload. A reload is two node processes on one --localstorage-file (node's Web
@@ -3511,6 +3527,7 @@ jobs:
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
               arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
               arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
+              arena_host_test: OK ] ArenaHostTwo.OnTwoThreads
               stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
               stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
@@ -3586,6 +3603,7 @@ jobs:
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
               arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
               arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
+              arena_host_test: OK ] ArenaHostTwo.OnTwoThreads
           # clang's TSan (S1-Q9), with the runner's preinstalled clang. clang links its TSan
           # runtime into each executable, and run.sh preloads the shared one, libclang_rt.tsan,
           # into the interpreter. Its lines are Stage 1a's, 1b's, 2a's and 2b's only, and of
@@ -3651,7 +3669,7 @@ jobs:
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
         volume_grid_contour_intrinsics_test volume_filter_test hls_surface_test
-        hls_surface_intrinsics_test arena_world_test
+        hls_surface_intrinsics_test arena_world_test arena_host_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py
