@@ -4089,6 +4089,61 @@ TEST(RestoreEnv, RestoreWithChargesTheAccountGivenUntilItsProcessEnds) {
   EXPECT_EQ(to.sched.accounts_seen(), 0u);
 }
 
+// SH17f an application that moved takes its frame accounts with it: release_accounts takes each
+// account given that no live process here holds out of the scheduler's, so the next frame here
+// leaves what its new place reports into it as it is. It need not be held as it moves: an idle one
+// (its last process reaped) goes, and so does one held only by a process that ended. One a live
+// process here holds stays and is reset, and a process started here on a released one notes it
+// again.
+TEST(RestoreEnv, AMovedApplicationsAccountsLeaveTheScheduler) {
+  cvc::app app;
+  async_world w(app);
+  const auto start = [&](const std::shared_ptr<frame_account> &a, const char *script) {
+    execute_options opts;
+    opts.env = environment::extend(w.env);
+    opts.account = a;
+    return w.sched.execute(std::string(script), opts);
+  };
+  const char *const waits = "(begin (msg-recv \"fam.go\") 1)";
+  const char *const ends = "(begin 1)";
+  auto moved = std::make_shared<frame_account>(); // its family's, whose copies here are killed
+  auto kept = std::make_shared<frame_account>();  // a live process here holds it too
+  auto idle = std::make_shared<frame_account>();  // its last process was reaped before the move
+  auto ended = std::make_shared<frame_account>(); // held by a process that ended, not yet reaped
+  const int a = start(moved, waits), b = start(moved, waits), c = start(kept, waits);
+  const int d = start(kept, waits), e = start(idle, ends), f = start(ended, ends);
+  const auto ready = [&] {
+    return w.waiting(a) && w.waiting(b) && w.waiting(c) && w.waiting(d) && w.ended(e) && w.ended(f);
+  };
+  ASSERT_TRUE(w.pump_until(ready)) << w.describe(a) << "; " << w.describe(e);
+  w.sched.reap(e);
+  ASSERT_EQ(w.sched.accounts_seen(), 4u);
+  EXPECT_EQ(w.sched.release_accounts({}), 0u) << "none given, none go";
+  EXPECT_EQ(w.sched.accounts_seen(), 4u);
+  for (const int pid : {a, b, c}) { // its copies here
+    w.sched.kill(pid);
+    w.sched.reap(pid);
+  }
+  const std::vector<std::shared_ptr<frame_account>> its{moved, kept, idle, ended};
+  EXPECT_EQ(w.sched.release_accounts(its), 3u) << "d, live here, still holds the kept one";
+  EXPECT_EQ(w.sched.accounts_seen(), 1u);
+  moved->steps.store(7);
+  kept->steps.store(9);
+  w.sched.wake_awaiting();
+  EXPECT_EQ(moved->steps.load(), 7u) << "released: no new frame here";
+  EXPECT_EQ(moved->frames.load(), 0u);
+  EXPECT_EQ(idle->frames.load(), 0u);
+  EXPECT_EQ(ended->frames.load(), 0u);
+  EXPECT_EQ(kept->last_steps.load(), 9u) << "kept: this frame's use became the last frame's";
+  const int g = start(moved, waits);
+  EXPECT_EQ(w.sched.accounts_seen(), 2u) << "started here on it again, it is noted again";
+  for (const int pid : {d, f, g}) {
+    w.sched.kill(pid);
+    w.sched.reap(pid);
+  }
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
 // ===========================================================================
 // Moved-away pids (MC.8).
 // ===========================================================================
