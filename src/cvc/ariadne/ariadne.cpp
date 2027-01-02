@@ -13862,7 +13862,12 @@ bool Runtime::Impl::reconcile_mounts_once() {
     return true;
   }
   bool changed = false;
+  std::vector<std::string> reread; // the applications parsed again in this pass
   for (const Want &x : want) {
+    // A slot in the tree one of them had went with that tree: the next pass plans the new one's.
+    if (std::any_of(reread.begin(), reread.end(),
+                    [&](const std::string &sub) { return path_under(x.scope, sub); }))
+      continue;
     const auto it = mount_slots_.find(x.sub);
     if (it == mount_slots_.end()) {
       MountSlot slot;
@@ -13932,6 +13937,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
       s.sources = std::move(r.sources);
       s.canonical = r.canonical;
       s.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
+      reread.push_back(x.sub);
       clear_holes(x.sub); // §12 the old text's grants: this frame's walk plants the new one's
       if (!s.wrapper->app_name.empty())
         s.name = s.wrapper->app_name;

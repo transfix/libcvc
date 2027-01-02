@@ -2198,3 +2198,23 @@ TEST(AriadneAppGrants, AnApplicationInsideTheReloadedOneGrantsAfresh) {
   EXPECT_EQ(s.link_of("o.includes.i.includes.kid.shared"), "");
   EXPECT_EQ(s.reads("o.includes.i.includes.kid"), "");
 }
+
+// ... and it opens again as the outer one's new text has its slot: an allow: that narrowed there
+// refuses it, where the slot the old text had would have let it in.
+TEST(AriadneAppGrants, AnApplicationInsideTheReloadedOneOpensByTheNewTextsSlot) {
+  GivingShell s("ariadne_app_grants_inside_slot");
+  const auto outer = [](const std::string &allow) {
+    return "meta: { name: Outer, min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: sub\n" + allow;
+  };
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  const fs::path inner = write_doc(s.dir, "inner.ari", giving("kid.ari", kToA));
+  write_doc(s.dir, "outer.ari", outer(""));
+  ASSERT_TRUE(s.open("o", "outer.ari")) << peek(s.app, "ui.shell.apps.o.error");
+  put(s.app, s.at("o.sub.i.uri"), inner.generic_string());
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.drew("Kid: first"); }));
+  s.rewrite("outer.ari", outer("    allow: [elsewhere/]\n"));
+  s.reload_in_one_frame();
+  EXPECT_EQ(peek(s.app, s.at("o.sub.i.status")), "refused");
+  EXPECT_NE(peek(s.app, s.at("o.sub.i.error")).find("allow:"), std::string::npos);
+  EXPECT_FALSE(s.be.drew("Kid: first"));
+}
