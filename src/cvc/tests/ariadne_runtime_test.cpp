@@ -22188,6 +22188,12 @@ void register_held_generator(cvc::app &app, const std::string &name,
   });
 }
 
+// Whether a dataset's status says it has not landed yet: "fetching" until its load's worker starts
+// making it, "generating" after (which one init: sees depends on that thread).
+bool still_loading(const std::string &status) {
+  return status == "fetching" || status == "generating";
+}
+
 // What a document's init: and on_ready: saw of its dataset m, and how many times on_ready: ran.
 const char *const kReadyBody = R"(init: (state-set "at_init" (data-status "m"))
 on_ready: |
@@ -22222,7 +22228,8 @@ TEST(AriadneOnReady, TheDocumentsRunsOnceItsDataHasLanded) {
   for (const std::string &w : art.load(doc.string()))
     ADD_FAILURE() << w;
   Runtime &rt = art.runtime();
-  EXPECT_EQ(peek(app, "ui.docs.r.at_init"), "generating") << "init: ran before it landed";
+  EXPECT_TRUE(still_loading(peek(app, "ui.docs.r.at_init")))
+      << "init: ran before it landed: " << peek(app, "ui.docs.r.at_init");
   for (int i = 0; i < 5; ++i) {
     rt.render();
     rt.drain();
@@ -22321,7 +22328,8 @@ root:
   ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "ui.shell.includes.w.at_init").empty(); }))
       << "status " << sval(app, "ui.shell.apps.w.status") << ": "
       << sval(app, "ui.shell.apps.w.error");
-  EXPECT_EQ(peek(app, "ui.shell.includes.w.at_init"), "generating");
+  EXPECT_TRUE(still_loading(peek(app, "ui.shell.includes.w.at_init")))
+      << peek(app, "ui.shell.includes.w.at_init");
   for (int i = 0; i < 5; ++i) {
     rt.render();
     rt.drain();
