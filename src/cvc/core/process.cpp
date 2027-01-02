@@ -1005,16 +1005,20 @@ std::string signal_name(int s) {
 }
 
 // Whether `pid` has ended, without reaping it (so its pid, and its group's, stay its own until
-// the group has been stopped).
-bool exited_unreaped(pid_t pid) {
+// the group has been stopped). `lost`, when given, is set where it is not ours to reap any more, as
+// where this process ignores SIGCHLD or another thread reaped it: its pid may be another's soon.
+bool exited_unreaped(pid_t pid, bool *lost = nullptr) {
   siginfo_t info;
   std::memset(&info, 0, sizeof info);
   for (;;) {
     const int rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
     if (rc == 0)
       return info.si_pid == pid;
-    if (errno != EINTR)
-      return true; // ECHILD: nothing to wait for
+    if (errno != EINTR) { // ECHILD: nothing to wait for
+      if (lost)
+        *lost = true;
+      return true;
+    }
   }
 }
 
@@ -2012,9 +2016,14 @@ void Stream::Impl::run_main() {
     // its pipes, so the reads see the end. When it was stopped, they got its SIGTERM too and may
     // still be at their cleanup (a shell ends of it at once, what it runs does not): they have the
     // rest of its grace, for as long as one of them holds an output. Until the reap its pid, and
-    // so the group's, is nobody else's.
+    // so the group's, is nobody else's. Where that reap was not ours they have no such grace: an
+    // empty group's number is free then, and the SIGKILL must not come late. So it is asked again
+    // each time round.
+    bool lost = false;
+    if (exited && !swept)
+      (void)exited_unreaped(c.pid, &lost);
     if (exited && !swept &&
-        (!termed || killed || over(term_at, req.kill_grace) ||
+        (!termed || killed || lost || over(term_at, req.kill_grace) ||
          !(has_writer(c.out) || has_writer(c.err)))) {
       swept = true;
       ::kill(-c.pid, SIGKILL);

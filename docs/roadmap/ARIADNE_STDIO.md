@@ -1243,7 +1243,8 @@ a `room-call`'s arguments. So under arisrv:
     - **A stop's grace is the whole group's (POSIX).** What the program started has it too when the
       program itself ends sooner, as a shell does, for as long as one of them holds one of its
       outputs. With none held nothing shows whether they run, so the group gets its SIGKILL at the
-      program's end.
+      program's end. So it does where its exit status is lost, since its number may soon be
+      another program's.
     - **Something that left the group** (a daemon's `setsid`) may hold an output for ever. An output
       that is quiet for 2 s after the program's end is given up; after a stop, each ends once what
       it held is read.

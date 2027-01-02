@@ -161,13 +161,13 @@ struct RunResult {
 // Its stdin gets `req.input`, then EOF. Its stdout and stderr are read as it runs, so it never
 // blocks on a full pipe; past max_output each is drained and dropped, and *_truncated set.
 // `stop`, when given, is asked about every 20 ms: once it says true, or the timeout passes, the
-// program is stopped (POSIX: SIGTERM to its group, SIGKILL kill_grace seconds later; Windows: its
-// job terminated at once). `on_start`, when given, is called once with its pid, as soon as it
-// runs. Thread-safe: each call is its own; it blocks the calling thread until the program and
-// what it started have ended. On Linux the program dies with the thread that called this
-// (PR_SET_PDEATHSIG names a thread), which waits for it anyway. On POSIX it reaps its own child:
-// where this process ignores SIGCHLD (or another thread reaps it first), the exit status is lost,
-// and `error` says so.
+// program is stopped (POSIX: SIGTERM to its group, and SIGKILL to it once the program itself has
+// ended, kill_grace seconds later at most; Windows: its job terminated at once). `on_start`, when
+// given, is called once with its pid, as soon as it runs. Thread-safe: each call is its own; it
+// blocks the calling thread until the program and what it started have ended. On Linux the program
+// dies with the thread that called this (PR_SET_PDEATHSIG names a thread), which waits for it
+// anyway. On POSIX it reaps its own child: where this process ignores SIGCHLD (or another thread
+// reaps it first), the exit status is lost, and `error` says so.
 RunResult run(const RunRequest &req, const std::function<bool()> &stop = {},
               const std::function<void(long long pid)> &on_start = {});
 
@@ -208,7 +208,7 @@ struct StreamExit {
 // What a Stream tells its owner. Each is called on a thread of the Stream's own, never while the
 // Stream holds a lock, so it may call any of the Stream's functions but its destructor. Any may be
 // empty. The calls for one descriptor come in order; on Windows, those for stdout, for stderr and
-// for stdin may come at the same time, from different threads.
+// for stdin, and `gone`, may come at the same time, from different threads.
 struct StreamHandlers {
   // The program wrote `bytes` to `fd` (1 or 2): at most StreamRequest::chunk of them, and never
   // more than grant() gave for that descriptor.
@@ -258,9 +258,11 @@ public:
   // the program runs or could not (its exec's answer). Handlers may be called before it returns.
   static std::unique_ptr<Stream> start(const StreamRequest &req, StreamHandlers handlers,
                                        std::string &error);
-  // Close both outputs, stop() and wait for the program's end: at most kill_grace on POSIX, for a
+  // stop(), close both outputs and wait for the program's end: at most kill_grace on POSIX, for a
   // program that ignores SIGTERM. No handler runs once it returns. An owner that must not wait
-  // calls close_output(1), close_output(2) and stop() itself, and destroys the Stream once ended().
+  // calls stop(), close_output(1) and close_output(2) itself, and destroys the Stream once ended().
+  // stop() comes first: a program whose output closes may end of that, before a stop that comes
+  // later, which then neither asks it to clean up nor counts it as stopped.
   ~Stream();
   Stream(const Stream &) = delete;
   Stream &operator=(const Stream &) = delete;
@@ -286,8 +288,9 @@ public:
   // Stop it, without waiting: SIGTERM to its group and SIGKILL kill_grace seconds later on POSIX;
   // on Windows its job is terminated at once. On POSIX, what it started has that grace too when
   // the program itself ends sooner, for as long as one of them holds one of its outputs: with none
-  // held the group gets its SIGKILL at the program's end. Its outputs still end as they would
-  // (above), and a stop after its end bounds them too. Once: a second does nothing.
+  // held (both closed, or the null device), or where its exit status is lost (run()), the group
+  // gets its SIGKILL at the program's end. Its outputs still end as they would (above), and a stop
+  // after its end bounds them too. Once: a second does nothing.
   void stop();
   // Whether `exit` has been called and returned: its destructor then has nothing to wait for.
   bool ended() const;
