@@ -71,6 +71,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
+  ../../inc/cvc/state/state_tls_identity.h
   ../../inc/cvc/state/state_distributed_metrics.h
   ../../inc/cvc/state/state_delegation_manager.h
   ../../inc/cvc/state/state_distributed_admin.h
@@ -626,6 +627,7 @@ set(SOURCE_FILES
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
+  state/state_tls_identity.cpp
   state/state_distributed_metrics.cpp
   state/state_delegation_manager.cpp
   state/state_distributed_admin.cpp
@@ -1941,6 +1943,7 @@ if(_cvc_frame_messages)
     list(APPEND SOURCE_FILES
       state/state_transport_grpc.cpp
       state/state_stream_transport_grpc.cpp
+      state/grpc_server_tls.cpp
       ariadne/stream/stream_bridge.cpp
       ariadne/stream/stream_relay.cpp
       ariadne/conference/room_media_intrinsics.cpp
@@ -2017,6 +2020,8 @@ list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
 list(APPEND SOURCE_FILES ariadne/proc_host.cpp)
+# A script's command line under cvc exec: its argv and (parse-args ...) (script_args.h)
+list(APPEND SOURCE_FILES ariadne/script_args.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
@@ -2168,6 +2173,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/net_intrinsics.h
   ../../inc/cvc/ariadne/net_host.h
   ../../inc/cvc/ariadne/proc_host.h
+  ../../inc/cvc/ariadne/script_args.h
   ../../inc/cvc/ariadne/files.h
   ../../inc/cvc/ariadne/data.h
   ../../inc/cvc/ariadne/world_model_packages.h
@@ -2575,6 +2581,10 @@ endif()
 if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
   set_property(SOURCE net/net_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS CVC_NET_HAVE_TLS=1)
   set_property(GLOBAL PROPERTY CVC_NET_HAVE_TLS ON) # net_engine_test's TLS cases
+  # state_tls_identity (arisrv's --tls-cert reload) loads a new pair into an SSL_CTX, as gRPC
+  # will, before it is taken.
+  set_property(SOURCE state/state_tls_identity.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                                                                   CVC_TLS_IDENTITY_SSL=1)
   target_link_libraries(cvc PRIVATE OpenSSL::SSL)
   list(APPEND CVC_PRIVATE_LINK_PACKAGES OpenSSL)
   message(STATUS "cvc::net: connection engine TLS ENABLED (OpenSSL ${OPENSSL_VERSION})")

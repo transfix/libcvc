@@ -2895,10 +2895,12 @@ path: `print` writes to stdout, `eprint` to stderr, `(read-line)` gives nil, and
 `stdin`, `stdout` and `stderr` are ordinary channels. A binding points each name at a scheduler
 key (a channel slot), at `null`, or leaves it on today's path (a host slot). Through a channel
 slot `print` sends its line, newline included, as one `text/plain` envelope; `eprint` to
-`stderr`'s; `read-line` receives on `stdin`'s and gives the payload; and the `msg-*` verbs
-resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
-receive-only through a bound name. `spawn`, `spawn-isolated`, `fork` and `restore` copy the
-caller's binding;
+`stderr`'s; `read-line` receives on `stdin`'s and gives the payload without its line end (a
+trailing `\n`, and a `\r` before it: `detail::strip_line_end`, on the parked path too through
+`await_request::line`), where `msg-recv` gives the exact bytes; and the `msg-*` verbs resolve
+the name to the key before the chroot. `stdout` and `stderr` are send-only and
+`stdin` receive-only through a bound name. `spawn`, `spawn-isolated`, `fork` and `restore` copy
+the caller's binding;
 `(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
 gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
 
@@ -2942,6 +2944,36 @@ Order is kept within one name, not across them: with `2>&1`, an `eprint` can com
 the `print` made just before it.
 
 A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
+
+### A Script's Command Line (`argv` and `parse-args`)
+
+A host that runs a script as a command gives it its words with
+[`script_args.h`](../inc/cvc/ariadne/script_args.h). `publish_script_argv(app, args)` publishes
+`args.argv` read-only at `argv`, as a document's are (`@argv` joined by spaces,
+`(state-data-get "argv")` the list). `bind_parse_args(app, env, sched, args)` binds
+`(parse-args [description] entry...)`, which reads each entry `(name [type] key value ...)` into
+the `ArgSpec`s of an `args:` block, checks them with the loader's own rules (`check_arg_name`,
+`arg_type_named`, `check_arg_rules` in [`doc_args.h`](../inc/cvc/ariadne/doc_args.h)), parses
+`args.argv` with `parse_document_args`, and publishes the values as `publish_document_args`
+does, giving them as a dict. On `--help` or words it does not accept, it sets `args.exit` (the
+help flag, what is wrong, and the usage `format_document_usage` writes for `args.invocation`),
+kills every process on the scheduler, itself last, and gives nil: the host's run ends, and the
+host prints the usage and exits 0, or says what is wrong and exits 2. `cvc exec` does this
+([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments"):
+
+```cpp
+cvc::ariadne::ScriptArgs args;
+args.invocation = "cvc exec -f " + file;
+args.argv.assign(argv + script_args_at, argv + argc);   // the words after -f FILE
+cvc::ariadne::publish_script_argv(app, args);
+cvc::ariadne::bind_parse_args(app, opts.env, sched, args);
+// ... run the script ...
+if (args.exit)
+  return args.exit->help ? (std::cout << args.exit->usage, 0) : 2;
+```
+
+Everything is the `app`'s state tree and the `ScriptArgs` the host owns, so two apps each run a
+command line of their own.
 
 ### Sleeping
 

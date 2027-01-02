@@ -937,6 +937,9 @@ passed an `argv`, gets no `link:` hole at `args` or `argv` or under either: such
 is skipped. None of this is the mount's own `args:` key, whose values are substituted into the
 fragment's text before it is parsed (§4.4). **Guide:** §5.6.
 
+A script that `cvc exec` runs has no document, so no `args:` block: it gets its words at `argv`,
+and declares the same command line with `parse-args` (§11.8).
+
 #### `lint:`
 
 **Schema:** `$defs/document/properties/lint`. **When:** load step 5, applied in step 11.
@@ -3609,6 +3612,8 @@ first. An item that is not a finite number is skipped.
   numbers.
 - `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
   in px, 60 by default; one not above 0 warns and is 60.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - A missing `bind:` warns.
 - The core draws it on the canvas's primitives (Backend::canvas), the line's width less its label;
   the value nearest the pointer is read out. A backend that draws no picture shows a text
@@ -3623,6 +3628,10 @@ first. An item that is not a finite number is skipped.
 Read-only curves: several series, each with its own x, with bands, gaps, markers, a log y axis
 and a play-head.
 
+- **Its title** may be an expression (text that starts with `(`), computed each frame in its scope
+  as a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as
+  written. The title as written, not its text, names the chart: what it reads never resets the
+  series its legend hides.
 - **Series** come from the subtree at `bind:` (`<bind>.s.<i>.{label, x, y, lo, hi, style}`, and
   markers at `<bind>.m.<j>.{x, label, kind}`) and then from each `series:` entry: a key, or
   `{bind, label, style}`. A series is a subtree with `y` and any of `x`, `lo` and `hi` (a band),
@@ -3638,6 +3647,27 @@ and a play-head.
   expression read each frame whose value is one of those. With it every x is Unix seconds, ticked
   on a time step in that zone and read out as a time; without it x is plain numbers. A value that
   is not a scalar warns and is ignored.
+- **`x_span:`** is an x window: a number above 0 (one that is not warns and is ignored), or a key
+  or an expression read each frame. The x axis then spans exactly the last `x_span` ending at the
+  newest x of any series, whatever the data's extent, and only what lies in it is drawn, read out
+  or picked; y fits it. A line crossing an edge is drawn to the edge. A value that is not a number
+  above 0 shows everything.
+- **`x_view:`** is a key holding the window's view: `<x_view>.span`, a number above 0, wins over
+  `x_span:`; `<x_view>.hi`, a number, is the window's right edge in place of the newest x.
+- **`x_zoom:`** (a flag, default false): the wheel over the plot zooms the window's span by 1.25 a
+  notch, about the pointer's x (keeping the right edge on the newest x while the window follows
+  it), between a thousandth of the data's x extent and all of it; a drag pans it, holding it still
+  until its right edge reaches the newest x; a double-click follows the newest x again. The view
+  is written to `<x_view>.span` and `<x_view>.hi` (empty while following), or kept by the runtime
+  for the chart without `x_view:`. The wheel over a chart with `x_zoom` does not scroll its
+  window.
+- **`overview:`** (a flag, default false) makes the chart a range selector: the whole x extent
+  (series uncut; no y axis, legend, markers or cursor; `height:` 48 by default) under a brush over
+  the window. A drag on the brush moves it, a drag on an edge (within 6 px) resizes it, a press
+  elsewhere centres it there first, and a double-click follows the newest x; the brush stays within
+  the data's extent, at least a thousandth of it wide, and the view is written as `x_zoom:`
+  writes it. One without `x_view:` warns. Its text form is a line: the brush's range of the
+  data's.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
@@ -3648,9 +3678,9 @@ and a play-head.
   word not known, and a marker kind not known each warn once.
 - The core lays the chart out and draws it on the canvas's primitives (Backend::canvas): the
   legend on top a canvas of its own above the chart's, the line's width. A backend that draws no
-  picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
-  per series on the shared axes with its newest value and range, then a line per marker and for
-  the cursor.
+  picture shows a heading with the x range (the time range, with `x_time:`; the window's, with
+  one), a 32-column sparkline per series on the shared axes with its newest value and range, then
+  a line per marker and for the cursor.
 
 **Guide:** §4.
 
@@ -5542,7 +5572,7 @@ document's own processes have none yet.
 
 | Call | Result |
 |---|---|
-| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(read-line)` | the next `stdin` message's payload without its line end, waiting for one; nil at `stdin`'s end, or with no binding |
 | `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
 | `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
 | `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
@@ -5560,6 +5590,9 @@ document's own processes have none yet.
   `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
   line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
   `code` and `reason`, a program already waiting there included.
+- `read-line`'s line end is one trailing `\n` and a `\r` before it: `"a\r\n"` reads as `"a"`, and
+  `"\n"` as `""`, which is true in a condition. A lone `\r` stays, and so does bytes (a `stdin`
+  read in chunks). `msg-recv` on `stdin` gives the exact payload.
 - `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
   and where a program cannot wait with nothing queued (a generator's body).
 - Through a bound name `msg-send` on `stdout` or `stderr` takes the data it takes on a channel,
@@ -6788,6 +6821,28 @@ document declares that it needs one with `requires:` (§11.9).
   document gives them.
 - libcvc registers these bare names: `quit`, with `register_quit` (§11.7); `sim.step`,
   `sim.restart` and `http_cache.clear`, on every AppRuntime.
+
+**`cvc exec`** ([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments") is a host of a script with no
+document. Every word after `-f FILE` or `-e EXPR` is the script's: it publishes them, read-only,
+as `args:` publishes a document's (§8.1), the list at `argv` (`@argv` gives them joined by
+spaces, `(state-data-get "argv")` the list), and binds one verb (`script_args.h`):
+
+| Call | Result |
+|---|---|
+| `(parse-args [description] entry…)` | the script's typed arguments, a dict of name to value; each also published at `args.<name>` |
+
+- An entry is a list `(name [type] key value …)`: the name and the keys of an `args:` entry
+  (§8.1), a symbol or a string each. `type` is `string` (the default), `bool`, `int` or `float`;
+  the keys are `default`, `help`, `required` and `positional`, `default` a string, a bool or a
+  number. An entry a malformed `args:` block would refuse is a `ValueError` with the loader's
+  reason (`parse-args: args.n: default 's' is not an int`), a value of the wrong type a
+  `TypeError`, and nothing is parsed.
+- The words are parsed as a document's `argv` is: `--name value`, `--name=value`, a bare `--name`
+  (or `--no-name`) for a bool, the positionals in order, and `--` before words that start with
+  `-`. With `--help` or `-h`, the script's run ends there, and `cvc exec` prints the usage (the
+  description, then each argument's line) on stdout and exits 0. With words the entries do not
+  accept, the run ends there, and `cvc exec` says what is wrong and prints the usage on stderr and
+  exits 2. Ending the run kills every process it started.
 
 `script-step`, `script-reply`, `script-callee`, `script-arguments`, `script-awaited`,
 `script-finish` and `script-lock` (`script_engine.cpp`) drive a scripting host's engine, and
