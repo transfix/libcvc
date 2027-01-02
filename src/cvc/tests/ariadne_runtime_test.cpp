@@ -15865,6 +15865,8 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   st("ui.doc.rig.name").value(std::string("left"));
   cvc::state::instance(other)("ui.doc.rig.gain").value(3);
   st("ui.doc.insp.every").value("0"); // follow every tick
+  // The default cap (0.1 s) is a frame's: with a sanitizer, on a busy machine, Find runs past it.
+  st("ariadne.limits.action_max_time").value(30.0);
   rt.set_tick_program("(state-inspector-step \"insp\")");
   rt.set_root(std::move(r.root));
   rt2.set_root(std::move(r2.root));
