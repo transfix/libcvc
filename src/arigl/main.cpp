@@ -204,6 +204,10 @@ EM_ASYNC_JS(void, arigl_wait_frame, (), {
       Module.cvcNetworkInput = wake;
   });
 });
+// Whether the page is out of sight (a background tab, a minimized window): its frames draw nothing.
+EM_JS(int, arigl_page_hidden, (), {
+  return typeof document !== 'undefined' && document.hidden ? 1 : 0;
+});
 // The page's loading screen's yield while a document loads (cvc/ariadne/web_loading.h): back once
 // the page has drawn its next frame, so the status it was just given is on the screen (a timer
 // after the animation frame: resumed in the animation frame itself, the load would run on before
@@ -2889,7 +2893,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
 #ifdef __EMSCRIPTEN__
       // Browser: one frame, then yield to the event loop (Asyncify) until the next animation
       // frame (arigl_wait_frame): the display paces the loop. FrameYield::App above keeps VTK from
-      // yielding twice.
+      // yielding twice. A hidden page's frames run its document, its links and its voices, and
+      // draw nothing (AriRuntime::set_seen): nobody sees them, and the draw is most of a frame.
+      // A document's first frame draws all the same: it compiles the scene's shaders, and the
+      // page's loading screen comes down once it is drawn, so a page loaded hidden runs as one
+      // loaded in front and is ready to be seen.
+      rt.set_seen(!drawn || !arigl_page_hidden());
       {
         const cvc::ariadne::conference::media_output::frame_scope frame(page_audio.get());
         rt.step(1.0 / fps);

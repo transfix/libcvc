@@ -110,7 +110,13 @@ public:
   // The draw: view.render(), which fires the widget-tree walk (rt.render()) through the overlay
   // callback. NEVER call the Runtime's render() directly.
   void render();
-  void step(double dt_seconds); // frame(dt) then render()
+  void step(double dt_seconds); // frame(dt) then render(), while the view is seen (set_seen)
+  // Whether anyone can see the view. A host whose window is out of sight (a browser page in a
+  // background tab) says so: step() then runs frame() and draws nothing, and the adaptive quality
+  // loop sits out those frames (their pace is the host's, not the scene's cost). Seen again, the
+  // first frame's time is not counted either. Seen by default.
+  void set_seen(bool seen);
+  bool seen() const { return seen_; }
   // Whether frame() or render() is running: what calls in now is a host handler, verb or function
   // of that frame, which may not start a loop of its own.
   bool in_frame() const { return inFrame_; }
@@ -225,6 +231,7 @@ private:
   mutable std::shared_ptr<const cvc::ariadne::world_rules> defaultRules_;
   bool inFrame_ = false; // inside frame() or render(): neither may be entered again
   bool fixedClock_ = false;
+  bool seen_ = true;          // set_seen: out of sight, step() draws nothing
   double fixedSeconds_ = 0.0; // the fixed clock's reading for the next frame
   // The wall time of the last frame (seconds on a steady clock; < 0 before the first): without the
   // fixed clock the camera and the views move by the time that has really passed (frameDt).

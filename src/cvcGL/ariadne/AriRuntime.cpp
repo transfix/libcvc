@@ -1204,7 +1204,7 @@ void AriRuntime::frame(double dt_seconds) {
   adapter->start_local_user(walk_rules());
   const bool timed = !fixedClock_ && lastFrameAt_ >= 0.0; // a wall time since the last frame
   const double moveDt = frameDt(dt_seconds); // the camera's and the views' time step
-  if (timed)
+  if (timed && seen_)
     tickQuality(moveDt);
   view_->processUIEvents(); // VTK interactor -> ImGui (widget input + camera nav)
   if (inputPump_)
@@ -1283,7 +1283,16 @@ void AriRuntime::render() {
 
 void AriRuntime::step(double dt_seconds) {
   frame(dt_seconds);
-  render();
+  if (seen_)
+    render();
+}
+
+void AriRuntime::set_seen(bool seen) {
+  if (seen == seen_)
+    return;
+  seen_ = seen;
+  if (seen)
+    lastFrameAt_ = -1.0; // the next frame's time since the last one was spent out of sight
 }
 
 bool AriRuntime::should_close() const { return app_rt_.should_close() || view_->windowClosed(); }
