@@ -594,6 +594,31 @@ TEST(ProcSpawn, ACopysEndIsItsOwn) {
             "x\n0 - ended");
 }
 
+// A full copy that nobody reads holds the program up, as a full first place does, until it is
+// stopped: then the rest goes past that copy's room, and its exit follows.
+TEST(ProcSpawn, ProcKillEndsAProgramWhoseCopyNobodyReads) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  c.limits.max_live = 1;
+  Doc d(c);
+  ASSERT_TRUE(d.app.exec_scheduler().declare_channel("ui.s.channels.slow",
+                                                     {4096, true, se::channel_full::wait}));
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"out\" \"20000\") (dict \"stdio\" (dict "
+                  "\"stdout\" (dict \"tee\" (list \"own\" (dict \"to\" \"slow\")))))) \"handle\")"),
+            "proc:1");
+  ASSERT_EQ(d.wait_for("(str (stat \"slow\" \"senders\"))", "1"), "1");
+  const std::string waits = d.start("(exit-of (dict \"exit\" \"proc.1.exit\"))");
+  d.run("(proc-kill \"proc:1\")"); // running, or ended with its output waiting
+  const std::string exit = d.said(waits);
+  EXPECT_TRUE(has(exit, " ended") || has(exit, " stopped")) << exit;
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended")
+      << "its place is free";
+  // Each place got the same, past the copy's 4096.
+  const std::string own = d.run("(str (length (read-all \"proc.1.stdout\")))");
+  EXPECT_GT(std::stoll(own), 4096);
+  EXPECT_EQ(d.run("(str (stat \"slow\" \"bytes\"))"), own);
+}
+
 TEST(ProcSpawn, ABadTeeIsRefused) {
   Doc d;
   const auto refused = [&](const std::string &tee) {
