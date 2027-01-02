@@ -723,15 +723,12 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
       << "restarted there, with a pid from its own range";
 }
 
-// Moved, its members are on its mount's budget there (4.11), as an opened application's are: the
-// budget goes before the adopt, so each is restored on its mount's account. Its resident, with no
-// max_memory of its own, has its heap measured by that account's cap (its data steps go on), and
-// its steps are charged to it and read back here, where measure_mounts and the Budgets window
-// read them. Before, the budget went only once the move finished: nothing restored was on it.
-TEST_F(Move, AMovedApplicationIsOnItsMountsBudget) {
-  Shell s(dir);
-  s.load();
-  ASSERT_TRUE(s.open(kMeasured)) << s.status();
+namespace {
+// kMeasured's resident is on its mount's budget where it runs (4.11): with no max_memory of its
+// own, its heap is measured by that budget's cap (its data steps go on), and its steps are charged
+// to it and read back here, where measure_mounts and the Budgets window read them.
+void expect_on_its_budget(Shell &s, const std::string &where) {
+  SCOPED_TRACE(where);
   const auto ticks = [&] { return std::atoi(s.get("ticks").c_str()); };
   const auto data_steps = [&] { return std::atoll(s.get("ds").c_str()); };
   const auto charged = [&] {
@@ -740,18 +737,41 @@ TEST_F(Move, AMovedApplicationIsOnItsMountsBudget) {
         return m.steps;
     return std::uint64_t{0};
   };
-  ASSERT_TRUE(s.pump_until([&] { return ticks() > 5; }));
+  const int t = ticks();
+  ASSERT_TRUE(s.pump_until([&] { return ticks() > t + 3; })) << "its resident ticks";
   EXPECT_EQ(s.get("mm"), "0") << "no cap of its own: only its budget's measures it";
+  const long long ds = data_steps();
+  EXPECT_TRUE(s.pump_until([&] { return data_steps() > ds; }, 30000))
+      << "its heap is measured: its data steps stay at " << ds;
+  EXPECT_TRUE(s.pump_until([&] { return charged() > 0; }, 30000))
+      << "its steps are charged to its mount's budget";
+}
+} // namespace
+
+// Moved, its members are on its mount's budget there, as they were in the shell's process and as
+// an application opened there is (the control below): the budget goes before the adopt, so each
+// is restored on its mount's account, and the shell's scheduler lets that account go, so no frame
+// here resets what its process reports into it. Before, the budget went only once the move
+// finished: nothing restored was on it, and its resident's data steps stayed flat.
+TEST_F(Move, AMovedApplicationIsOnItsMountsBudget) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open(kMeasured)) << s.status();
+  expect_on_its_budget(s, "in the shell's process");
   cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
-  const int t = ticks();
-  ASSERT_TRUE(s.pump_until([&] { return ticks() > t + 3; })) << "its resident ticks there";
-  const long long ds = data_steps();
-  EXPECT_TRUE(s.pump_until([&] { return data_steps() > ds; }, 30000))
-      << "its heap is measured there: its data steps stay at " << ds;
-  EXPECT_TRUE(s.pump_until([&] { return charged() > 0; }, 30000))
-      << "its steps are charged to its mount's budget";
+  expect_on_its_budget(s, "moved to its own process");
+}
+
+// The control: the same application opened straight in its own process is on its budget there.
+TEST_F(Move, AnApplicationOpenedInItsOwnProcessIsOnItsMountsBudget) {
+  Shell s(dir);
+  s.load();
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.open(kMeasured)) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000));
+  expect_on_its_budget(s, "opened in its own process");
 }
 
 // SH17d-5 an application moved out paints its rasters there, as one started in its own process
