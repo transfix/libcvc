@@ -1442,7 +1442,15 @@ the loader only *captures*. The host wires them:
   they walk your avatar). H or Home resets the view to the one the scene opened with, framing
   what the scene draws now (`CameraController::resetView`; a write to the camera's `home` key
   does it from a button). The wheel's zoom glides
-  to where its notches put it (`settings.zoom_tau`, 0.15 s; 0 zooms at once on each notch). In drag to look, a click on the floor turns your avatar to
+  to where its notches put it (`settings.zoom_tau`, 0.15 s; 0 zooms at once on each notch). A
+  notch scales the orbit distance, or the map's or the slice's scale, by `settings.zoom_step`
+  (0.9, a tenth in; a notch back divides by it). A document may set it from 0.5 to a billionth
+  short of 1, a value past either end taken as that end: an orbit about a planet's middle, low
+  over its ground, takes notches of a few parts in a million. A notch during a glide moves its
+  goal by the step as it is then, and a glide ends a hundredth of a notch from its goal (at most
+  1e-3 in the log of the zoom), so a document can size each notch to where the eye is and the
+  glide still does the whole zoom: the earth writes it each tick for a share of the eye's height
+  over the ground. A document checks for it with `(has? "camera.zoom_step")` (§5.7). In drag to look, a click on the floor turns your avatar to
   face it and a drag on the floor keeps it facing the point under the pointer, a mouse's or a
   finger's (`CameraController::setPrimaryDragSteers`); the right button, or two fingers, turns
   the view. In conference mode under mouse look the avatar faces where the camera aims,
@@ -4862,6 +4870,7 @@ entry's warning already says so. An entry is one of:
   |---|---|
   | `gl.scene` | a scene adapter realizes `scene:` (arigl in a window or `--terminal`, the cvcGL hosts) |
   | `gl.scene.shaders` | the scene runs the document's GLSL (a node's `shader:` block); arigl in a window or `--terminal` |
+  | `camera.zoom_step` | the viewer camera takes `settings.zoom_step`, what a wheel notch scales its zoom by (§5.3); every host with a scene |
   | `scene.physics` | a scene's `physics:` and its nodes' `body:`s run, drawn or not: every host, headless ones too, in a build with Jolt. A document that needs the world but no picture lists this, not `gl.scene` |
   | `gl.ui.shaders` | the UI draws GLSL itself (`shader_canvas`): a GL window, never a terminal |
   | `gl.shaders` | both `gl.scene.shaders` and `gl.ui.shaders` |

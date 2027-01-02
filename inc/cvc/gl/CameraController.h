@@ -324,6 +324,16 @@ public:
   void setZoomSmoothing(double tauSeconds);
   double zoomSmoothing() const;
   bool zooming() const;
+  // What a wheel notch scales the zoom by: the orbit distance, or the parallel scale in Map and
+  // Slice (a notch back divides by it; Fly's wheel sets its speed instead). Default 0.9, a tenth
+  // in. Kept within 0.5 and 1 - 1e-9 (an orbit about a planet's middle, low over its ground, takes
+  // notches of parts in a million); a value that is not a number is ignored. A notch during a
+  // glide moves its goal by the step as it is then, so a document can size each notch to where the
+  // eye is; the glide ends a hundredth of a notch from its goal (at most 1e-3 in the log of the
+  // zoom), so a small notch glides as a large one does. State "settings.zoom_step"; a document asks
+  // for it with (has? "camera.zoom_step").
+  void setZoomStep(double ratio);
+  double zoomStep() const;
   // Vertical field of view in degrees for this controller's camera (each viewport
   // carries its own lens). 0 (default) leaves the VTK default untouched; a value
   // is applied in perspective modes (not Map). State "settings.field_of_view".

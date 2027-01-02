@@ -116,10 +116,12 @@ TEST(AriadneRequires, CapabilityTokensReadTheHostFacts) {
 
   HostFacts f;
   EXPECT_FALSE(capability_holds("gl.scene", f));
+  EXPECT_FALSE(capability_holds("camera.zoom_step", f)); // no scene, so no viewer camera
   f.scene = true;
   f.caps.terminal = true;
   f.caps.kitty = true;
   EXPECT_TRUE(capability_holds("gl.scene", f));
+  EXPECT_TRUE(capability_holds("camera.zoom_step", f));
   EXPECT_TRUE(capability_holds("term", f));
   EXPECT_TRUE(capability_holds("term.kitty", f));
   EXPECT_FALSE(capability_holds("term.sixel", f));
