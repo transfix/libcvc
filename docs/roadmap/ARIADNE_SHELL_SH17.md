@@ -1190,6 +1190,8 @@ sandboxed applications are running in process.
      activation tied to the host thread.
    - Not eligible either: a family that shares an object with a process outside it, such as a
      value the shell posted to its channel. The isolation walk (MC.6) checks this.
+   - Nor an application that plays a game (an `arena:` of its own or of a fragment it loads). The
+     game is no program of the family and is not in the state, so the move would lose it.
    - Eligible: a process parked on a channel, a sleep or the frame. MC.3 carries its wait.
 
    If any of these fails, the shell thaws them all and tries again next frame. After a second it
@@ -1274,7 +1276,8 @@ it, and that the target opens the document itself.
 6. **The whole document.** `(document-move)`, or the document's own menu item, moves the
    document at the top of the source into the target's shell as an application. Its key, pointer
    and signal residents stay at the source, which quits once the target says it runs it. Its
-   `argv` crosses as the entry's argv; what the source mirrored under `ariadne.` does not.
+   `argv` crosses as the entry's argv; what the source mirrored under `ariadne.` does not. A game
+   anywhere in the document (4.14, step 3) holds it back.
 
 The source starts a move from the application's menu (*Move to ari at ADDR*, when it was started
 with `--move-to`), or with `(app-move AS [TO])` from the shell's programs.

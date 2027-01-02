@@ -4257,6 +4257,10 @@ struct Runtime::Impl {
   void roll_back_move(const std::string &sub, MountSlot &slot, std::string why);
   void restart_move(const std::string &sub, MountSlot &slot, std::string why);
   bool move_holds(const std::string &scope) const;
+  // Why a game played here keeps the application at `sub` from moving, or the whole `document`; ""
+  // if none does. The game (its arena:'s, or a load:'s in it) is no program of its family and is
+  // not in its state, so a move would lose it.
+  std::string arena_holds_move(const std::string &sub, bool document) const;
   bool hold_for_move(const QueuedAction &action);
   void feed_move_replica(const std::string &sub, MountSlot &slot);
   std::int64_t move_ids_ = 0;
@@ -12380,6 +12384,14 @@ void Runtime::Impl::step_moves() {
   }
 }
 
+std::string Runtime::Impl::arena_holds_move(const std::string &sub, bool document) const {
+  for (const std::string &s : arena_scopes_)
+    if (document || path_under(s, sub))
+      return "it plays an arena" + (s == sub ? std::string() : " (" + s + ")") +
+             ", which a move does not carry yet";
+  return std::string();
+}
+
 // One try, on the host thread between pumps: "" when the snapshot went, else why not (the family
 // thawed again, as it was).
 std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
@@ -12396,11 +12408,8 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
   const auto mine = [&](const se::process_info &p) {
     return p.owner == owner_ && !se::is_finished(p.status) && path_under(p.scope, rel);
   };
-  // A game it plays here (its arena:'s, or a load:'s in it) is no program's and not in its state.
-  for (const std::string &s : arena_scopes_)
-    if (s != prefix && path_under(s, sub))
-      return "it plays an arena" + (s == sub ? std::string() : " (" + s + ")") +
-             ", which a move does not carry yet";
+  if (const std::string game = arena_holds_move(sub, false); !game.empty())
+    return game;
   // One scheduler holds the family: a program of it in an action or spawn group (S3d, S3b) waits.
   for (const auto &g : action_groups_)
     for (const se::process_info &p : g->group->sched().list_processes())
@@ -13040,6 +13049,8 @@ std::string Runtime::Impl::try_ari_move(const std::string &sub, AriMoveOut &m) {
   const std::shared_ptr<MoveHost> host = move_host(app);
   if (!host)
     return "this ari's move host went";
+  if (const std::string game = arena_holds_move(sub, m.document); !game.empty())
+    return game;
   const std::string rel = se::process_scope(sub, prefix);
   const auto absolute = [&](const std::string &scope) {
     return scope.empty()          ? prefix

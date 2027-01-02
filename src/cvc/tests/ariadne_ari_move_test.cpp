@@ -21,6 +21,7 @@
 //     one that never answers rolls it back after kAriMoveAckSeconds;
 //   - a document from a file stays sandboxed there (its principal, what it is refused);
 //   - the whole document moves into a shell there, and this ari quits;
+//   - an application or a document that plays an arena is not moved, and its game goes on here;
 //   - a move is off by default: no move host, no Move to ari at, and (app-move) says why;
 //   - ari_move.h on its own: its frames, its HMAC, and the handshake both ways.
 
@@ -33,6 +34,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/conference/relay_session.h>
+#include <cvc/ariadne/input.h>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
@@ -182,6 +184,29 @@ root:
     id: main
     children:
       - text: "boxed"
+)";
+
+// Two with a game that four bots play: in itself, and in the fragment kGameFragment that it loads,
+// outside a window: NoteBackend draws none, and a load: starts as it is first drawn.
+const char *const kGame = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [arena]
+arena: { kind: bricks@1, bots: [1, 2, 3, 4], draw: { bind: board } }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+const char *const kGameFragment = R"(meta: { name: Game, min_libcvc: "0.0.0" }
+requires: [arena]
+arena: { kind: bricks@1, bots: [1, 2, 3, 4], draw: { bind: board } }
+root:
+  - text: "a game"
+)";
+const char *const kLoadsGame = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+root:
+  - load: ./game.ari
+    as: game
 )";
 
 // 400 frames of work, each a step past an (await): its result and its own step count at its end.
@@ -557,6 +582,80 @@ TEST_F(AriMove, TheWholeDocumentMovesIntoAShellThere) {
       {&dst}, [&] { return std::atoi(dst.get("includes.ticker.ticks").c_str()) >= there + 5; }));
   EXPECT_EQ(dst.get("includes.ticker.inits"), "1");
   EXPECT_NE(posted(src.app, "runs in ari at " + dst.accepting()), "");
+}
+
+// A key that goes down while the whole document is frozen for its move is not written to it then,
+// and is once it runs on here: the move was not answered.
+TEST_F(AriMove, AKeyPressedWhileTheDocumentsMoveWaitsIsWrittenOnceItRunsOnHere) {
+  ca::MoveHost::Options t = accepting_opts();
+  t.test = "ignore";
+  Ari dst(dir / "dst");
+  ASSERT_EQ(dst.host(std::move(t)), "");
+  dst.load();
+  Ari src(dir / "src", "ui.docs.ari");
+  ASSERT_EQ(src.host(sending_opts(dst.accepting())), "");
+  src.load(kTicking, "ticker.ari");
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return std::atoi(src.get("ticks").c_str()) >= 5; }));
+  src.run_own("(document-move)");
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return !posted(src.app, ": sent ").empty(); }, 30000));
+  ca::InputEvent down;
+  down.kind = ca::InputEvent::Kind::KeyDown;
+  down.key = "D";
+  src.rt().post_input(down);
+  pump_for({&src, &dst}, 100ms);
+  EXPECT_FALSE(contains(src.get("ariadne.input.keys"), "D")) << "it is frozen";
+  ASSERT_TRUE(
+      pump_until({&src, &dst}, [&] { return !posted(src.app, "was not moved").empty(); }, 60000));
+  EXPECT_TRUE(pump_until(
+      {&src}, [&] { return src.get("ariadne.input.keys") == R"(["D"])"; }, 10000))
+      << src.get("ariadne.input.keys");
+}
+
+// The game an application plays is not in its state, so a move would lose it: it is refused, saying
+// why, and the same game goes on here.
+TEST_F(AriMove, AnApplicationThatPlaysAnArenaIsNotMoved) {
+  Pair p(dir);
+  ASSERT_TRUE(p.src.open(kGame)) << p.src.status();
+  const std::string sub = p.src.prefix + ".includes.boxed";
+  ASSERT_TRUE(pump_until({&p.src, &p.dst}, [&] { return p.src.art->arena(sub) != nullptr; }));
+  const ca::arena_host *const game = p.src.art->arena(sub);
+  p.src.run_own("(app-move \"boxed\")");
+  ASSERT_TRUE(pump_until(
+      {&p.src, &p.dst}, [&] { return !posted(p.src.app, "was not moved").empty(); }, 30000));
+  const std::string why = posted(p.src.app, "was not moved");
+  EXPECT_TRUE(contains(why, "it plays an arena, which a move does not carry yet")) << why;
+  pump_for({&p.src, &p.dst}, 100ms);
+  EXPECT_EQ(p.src.art->arena(sub), game) << "the same game goes on";
+  EXPECT_EQ(p.src.status(), "open");
+  EXPECT_EQ(p.dst.get("apps.boxed.uri"), "") << "nothing opened there";
+}
+
+// Nor is the whole document, whether the game is its own or a fragment's that it loads.
+TEST_F(AriMove, ADocumentThatPlaysAnArenaIsNotMoved) {
+  for (const bool loaded : {false, true}) {
+    SCOPED_TRACE(loaded ? "a fragment's game" : "its own game");
+    const fs::path here = dir / (loaded ? "loaded" : "own");
+    Ari dst(here / "dst");
+    ASSERT_EQ(dst.host(accepting_opts()), "");
+    dst.load();
+    Ari src(here / "src", "ui.docs.ari");
+    ASSERT_EQ(src.host(sending_opts(dst.accepting())), "");
+    write_doc(src.dir, "game.ari", kGameFragment);
+    src.load(loaded ? kLoadsGame : kGame, "player.ari");
+    const std::string scope = src.prefix + (loaded ? ".includes.game" : "");
+    ASSERT_TRUE(pump_until({&src, &dst}, [&] { return src.art->arena(scope) != nullptr; }, 30000));
+    const ca::arena_host *const game = src.art->arena(scope);
+    src.run_own("(document-move)");
+    ASSERT_TRUE(
+        pump_until({&src, &dst}, [&] { return !posted(src.app, "was not moved").empty(); }, 30000));
+    const std::string why = posted(src.app, "was not moved");
+    EXPECT_TRUE(contains(why, "it plays an arena")) << why;
+    EXPECT_EQ(contains(why, "(" + scope + ")"), loaded) << why;
+    pump_for({&src, &dst}, 100ms);
+    EXPECT_EQ(src.art->arena(scope), game) << "the same game goes on";
+    EXPECT_FALSE(src.quit);
+    EXPECT_EQ(dst.status("player"), "") << "nothing opened there";
+  }
 }
 
 // Off by default: with no move host there is no Move to ari at, and (app-move) says why.

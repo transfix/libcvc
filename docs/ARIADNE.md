@@ -9675,7 +9675,8 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   with something outside the application (one the shell posted both to it and to a channel of its
   own, say). So does data it stored on a node of its own with `state-data-set` (bytes, a value or
   an object instance), which a move does not carry yet: the reason names the node, and deleting
-  it lets the move go. The shell tries each frame
+  it lets the move go. So does a game it plays (its `arena:`'s, or that of a fragment it loads),
+  which is not in its state: the move would lose it. The shell tries each frame
   for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
@@ -9685,8 +9686,9 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   sha256:&lt;12 hex&gt;, got sha256:&lt;12 hex&gt;*), and the application runs on in the shell.
 - **Moving one to another ari** (SH17h, [ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
   4.15). An application running in the shell's process moves to another `ari` that is already
-  running, on this machine, another one, or in a browser page, its programs with it as above. The
-  other ari must opt in, and the sender must prove itself to it:
+  running, on this machine, another one, or in a browser page, its programs with it as above. What
+  holds a move out back holds this one back too; for the whole document, a game anywhere in it
+  does. The other ari must opt in, and the sender must prove itself to it:
 
   ```sh
   # the target: a shell, accepting moves on a loopback port (it makes the token file)
@@ -14679,8 +14681,9 @@ ari::register_custom_schema(app, ari::CustomSchemaKind::Widget, "gauge", R"({
   subset (§14.4).
 - **A data generator** (`CustomSchemaKind::Generator`, `register_data_generator`): `properties`
   are the `params:` a `data:` entry with `generate: <name>` takes, with `x-` keys, closed as a
-  type's are. The bundled ones have theirs (`p_generated_world`, `p_sdf`, `p_mesh`, which
-  `data_generate` dispatches to); any other generator's params stay open.
+  type's are. The bundled ones have theirs (`p_generated_world`, `p_real_place`,
+  `p_bricks_levels`, `p_sdf`, `p_mesh`, which `data_generate` dispatches to); any other
+  generator's params stay open.
 - **A block**: the schema is the whole block's, used as it is; close its maps yourself.
 - A schema for a type or generator libcvc bundles (`viewport`, `water`, `sdf`, ...) replaces the
   bundled entry: a host that replaces the handler, realizer or generator describes the keys its

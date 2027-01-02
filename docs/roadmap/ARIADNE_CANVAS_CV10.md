@@ -2056,7 +2056,8 @@ unless another file is named:
 - *An application in its own process:* `{k: arena, scope, block, levels}` starts or replaces its
   game, or ends it when it has no block, and `{k: tick, frame, dt}` plays one frame of it, before
   the programs that the tick wakes. Ticks that come together are each played. Moving a running
-  application with a game to another process is refused.
+  application with a game to another process, or to another ari (SH17h), is refused, and so is
+  moving a whole document with one.
 - *The camera and the walker* get neither the keys nor the gamepad while the outermost document's
   arena reads them (`Runtime::outer_arena_reads`, `AriRuntime::walk_gamepad`). A key or a button
   held as the arena starts reading counts for the game only once let go, and a button held as it
