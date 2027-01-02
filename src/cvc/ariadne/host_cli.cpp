@@ -68,9 +68,16 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--relay",
                                        "--relay-room",
                                        "--relay-ca",
-                                       "--relay-credential"};
+                                       "--relay-credential",
+                                       "--accept-moves",
+                                       "--move-to",
+                                       "--move-token",
+                                       "--move-key",
+                                       "--move-trust",
+                                       "--move-name"};
 constexpr const char *kBoolFlags[] = {
-    "--no-mouse", "--ansi", "--net", "--no-browser", "--no-saved-settings", kProcAllowAnyFlag};
+    "--no-mouse",          "--ansi",          "--net",          "--no-browser",
+    "--no-saved-settings", "--move-insecure", kProcAllowAnyFlag};
 
 bool is_general_flag(const std::string &a) {
   const std::string name = a.substr(0, a.find('='));
@@ -143,6 +150,8 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.net.oidc.no_browser = true;
   } else if (a == "--no-saved-settings") {
     o.saved_settings = false;
+  } else if (a == "--move-insecure") {
+    o.move_insecure = true;
   } else if (a == kProcAllowAnyFlag) {
     o.proc.allow_any = true; // a flag only: never a policy line (proc_host.h)
   } else if (!is_general_flag(a)) {
@@ -273,6 +282,18 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.relay_ca = value;
   } else if (a == "--relay-credential") {
     o.relay_credential = value;
+  } else if (a == "--accept-moves") {
+    o.accept_moves = value;
+  } else if (a == "--move-to") {
+    o.move_to = value;
+  } else if (a == "--move-token") {
+    o.move_token = value;
+  } else if (a == "--move-key") {
+    o.move_key = value;
+  } else if (a == "--move-trust") {
+    o.move_trust.push_back(value);
+  } else if (a == "--move-name") {
+    o.move_name = value;
   } else if (a == "--image") {
     const std::size_t at = value.find('=');
     if (at == std::string::npos || at == 0 || at + 1 == value.size()) {
@@ -423,8 +444,10 @@ HostOptions parse_host_args(int argc, const char *const *argv,
     o.doc = positional.front();
     o.doc_args.assign(positional.begin() + 1, positional.end());
   }
-  // info describes the host and schema prints the .ari schema: neither takes a document.
-  if (o.doc.empty() && !o.help && o.command != "info" && o.command != "schema")
+  // info describes the host, schema prints the .ari schema and move-key a move key (SH17h): none
+  // takes a document.
+  if (o.doc.empty() && !o.help && o.command != "info" && o.command != "schema" &&
+      o.command != "move-key")
     o.error = "no document given";
   return o;
 }
@@ -519,7 +542,26 @@ std::string host_flags_help() {
          "  --relay-room NAME      the relay's room (default: the block's, else standup)\n" +
          relay_ca +
          "  --relay-credential N   present the host's credential N (an OIDC sign-in's) to the\n"
-         "                         relay instead of CVC_ARIADNE_ROOM_TOKEN\n";
+         "                         relay instead of CVC_ARIADNE_ROOM_TOKEN\n"
+         "  --accept-moves ADDR    take running applications other ari move here (off by\n"
+         "                         default): HOST:PORT listens there (127.0.0.1:7781),\n"
+         "                         relay:NAME answers as NAME in the --relay room; needs\n"
+         "                         --move-token or --move-trust\n"
+         "  --move-to ADDR         where Move to ari at (an application's menu) and (app-move)\n"
+         "                         send one: HOST:PORT, or relay:NAME through the --relay room\n"
+         "  --move-token SPEC      the token both ari share: FILE, file:FILE or env:NAME; an\n"
+         "                         accepting ari writes a new FILE (owner-only) when there is\n"
+         "                         none. Proved by HMAC-SHA256; it never crosses\n"
+         "  --move-key SPEC        this ari's Ed25519 seed for moves (device, FILE or env:NAME);\n"
+         "                         ari move-key prints its public key\n"
+         "  --move-trust KEY       a sender's public key (hex), or a FILE of them, an accepting\n"
+         "                         ari takes moves from (repeatable)\n"
+         "  --move-name NAME       what this ari calls itself to the other (relay:NAME's NAME\n"
+         "                         is the accepting ari's)\n"
+         "  --move-insecure        moves with no proof of who sent them, for testing on one\n"
+         "                         machine or a trusted LAN: an accepting ari takes a move\n"
+         "                         from anyone who reaches it, and a sending one needs no\n"
+         "                         token or key. The checksum is still checked\n";
 }
 
 std::string misplaced_flag_note(const std::string &runtime,

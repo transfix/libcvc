@@ -319,6 +319,8 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
   // Each widget's, menu's, key's and scene node's handlers and predicates, as the loader reads
   // them.
   for_each_clew_handler(root, [&](const YAML::Node &t) { add(t, true); });
+  // The code in each test: a test map's run:, a step's run: and a wait's expression.
+  for_each_clew_test_field(root, [&](const YAML::Node &t) { add(t, true); });
   {
     std::set<std::size_t> walked;
     std::vector<YAML::Node> todo{root};
@@ -716,10 +718,11 @@ int fmt_command(const std::vector<std::string> &args, const std::string &program
         "\n"
         "Writes the programs of each .ari document again, in place: the program blocks\n"
         "(functions, init, on_tick, on_key, on_pointer, on_signal, each test of tests:),\n"
-        "the handlers and predicates of its widgets, menus, keys and scene nodes (on,\n"
-        "on_click, visible_when, ...), and each text tagged !clew. Their ; comments are\n"
-        "kept, and nothing else in the file changes. Without --to each is written in the\n"
-        "dialect it is in.\n"
+        "the code in its tests (a test map's run:, a step's run: and a wait:'s\n"
+        "expression), the handlers and predicates of its widgets, menus, keys and scene\n"
+        "nodes (on, on_click, visible_when, ...), and each text tagged !clew. Their ;\n"
+        "comments are kept, and nothing else in the file changes. Without --to each is\n"
+        "written in the dialect it is in.\n"
         "\n"
         "  --to clew   write the programs in clew, and add dsl: clew\n"
         "  --to sexp   write every program in s-expressions: dsl: clew and !clew tags go\n"

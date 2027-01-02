@@ -591,6 +591,10 @@ struct Ctx {
   // ACV-4 coverage: what the load records, shared by its Ctxs. Null with coverage off: then the
   // loader records nothing.
   CovLoad *cov = nullptr;
+
+  // docs/CLEW.md the code in a document's tests that read_clew_fields read from clew, each node
+  // with its text as written, so a failed step is named as it is written (parse_tests).
+  std::vector<std::pair<YAML::Node, std::string>> clew_test_code;
 };
 
 // §12.5: record a resolved FILE canonical for hot-reload watching — skip a state/http canonical
@@ -2075,12 +2079,31 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   } else if (v) {
     ctx.warn("ari: chart '" + label + "' x_time: must be utc, local, a flag or a key — ignored");
   }
+  // x_span: the width of an x window ending at the newest x: a number, or a state path / computed
+  // expression read each frame. x_view: a key holding a view of it (span, hi).
+  if (const YAML::Node v = n["x_span"]; v && v.IsScalar()) {
+    double span = 0.0;
+    if (number_into(v, span) && !(span > 0.0 && std::isfinite(span)))
+      ctx.warn("ari: chart '" + label + "' x_span: must be > 0 — ignored");
+    else
+      w.x_span = v.Scalar();
+  } else if (v) {
+    ctx.warn("ari: chart '" + label + "' x_span: must be a number or a key — ignored");
+  }
+  w.x_view = str(n, "x_view");
+  w.x_zoom = flag(n, "x_zoom", false); // the wheel zooms the window, a drag pans it
+  // overview: a range selector, a strip of the whole extent with a brush on the x_view's window.
+  w.overview = flag(n, "overview", false);
+  if (w.overview && w.x_view.empty())
+    ctx.warn("ari: chart '" + label + "' overview: has no x_view: — it moves no other chart");
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
-  const double height = num(n, "height", 160.0);
+  const double dflt_height = w.overview ? 48.0 : 160.0;
+  const double height = num(n, "height", dflt_height);
   if (!(height > 0.0))
-    ctx.warn("ari: chart '" + label + "' height must be > 0 — 160");
-  w.plot_height = height > 0.0 ? height : 160.0;
+    ctx.warn("ari: chart '" + label + "' height must be > 0 — " +
+             std::to_string(static_cast<int>(dflt_height)));
+  w.plot_height = height > 0.0 ? height : dflt_height;
   w.on = action(n); // optional: fired after a pick's write
 }
 
@@ -4074,16 +4097,28 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewProgramBlocks; each test of tests:) and of its widgets', menus', keys' and
-// scene nodes' handlers and predicates (for_each_clew_handler). A !clew on a map or a list warns
-// and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor
-// clew.
+// program blocks (kClewProgramBlocks; each test of tests:), of its widgets', menus', keys' and
+// scene nodes' handlers and predicates (for_each_clew_handler), and the code in its tests: a test
+// map's run:, a step's run: and a wait's expression (for_each_clew_test_field). Every other step
+// field (a key, typed text, a target, a number) is read as written. A !clew on a map or a list
+// warns and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp
+// nor clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
   const auto at = [&file](const YAML::Mark &m) {
     return (file.empty() ? std::string("<string>") : file) + ":" + std::to_string(m.line + 1) +
            ":" + std::to_string(m.column + 1);
   };
+  // The code in the tests that is read from clew below, by a !clew tag or the document's
+  // dsl: clew, as written: a failed step is named so (parse_tests).
+  if (root.IsMap()) {
+    const YAML::Node dsl = root["dsl"];
+    const bool doc_clew = dsl && dsl.IsScalar() && dsl.Scalar() == "clew";
+    for_each_clew_test_field(root, [&](const YAML::Node &t) {
+      if (doc_clew || t.Tag() == "!clew")
+        ctx.clew_test_code.emplace_back(t, t.Scalar());
+    });
+  }
   // Every text tagged !clew: a loop over a list, as drop_repeated_keys walks (§6.7). Each node is
   // read once, by its place in the text: an alias shares its anchor's node.
   std::set<int> walked;
@@ -4158,13 +4193,15 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
     }
   }
   bool ok = true;
-  for_each_clew_handler(root, [&](YAML::Node t) {
+  const auto read_one = [&](YAML::Node t) {
     if (!ok || t.Tag() == "!clew") // a text tagged !clew was read above
       return;
     if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
       return;
     ok = read_clew_field(ctx, t, file, error);
-  });
+  };
+  for_each_clew_handler(root, read_one);
+  for_each_clew_test_field(root, read_one);
   return ok;
 }
 
@@ -7603,6 +7640,36 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
   return out;
 }
 
+// docs/CLEW.md the wait: steps of `script`, parsed from `steps`, whose expression read_clew_fields
+// read from clew: each is named in a report by its clew, as it is written (InputStep::text), not by
+// the s-expressions it reads as.
+void name_steps_as_written(const Ctx &ctx, const YAML::Node &steps, InputScript &script) {
+  const auto written = [&ctx](const YAML::Node &n) -> const std::string * {
+    for (const auto &[node, text] : ctx.clew_test_code)
+      if (node.is(n))
+        return &text;
+    return nullptr;
+  };
+  std::size_t i = 0;
+  for (const YAML::Node &step : steps) {
+    if (i >= script.steps.size())
+      break;
+    InputStep &s = script.steps[i++]; // parse_step makes one InputStep of each step
+    if (s.kind != InputStep::Kind::Wait)
+      continue;
+    const YAML::Node v = step.begin()->second;
+    const YAML::Node expr = v.IsMap() ? v["until"] : v;
+    const std::string *clew = expr ? written(expr) : nullptr;
+    if (!clew)
+      continue;
+    YAML::Node as_written = YAML::Clone(step);
+    YAML::Node text = v.IsMap() ? as_written["wait"]["until"] : as_written["wait"];
+    text = *clew;
+    text.SetTag(""); // a !clew tag would be written !<!clew>
+    s.text = input_step_text(as_written);
+  }
+}
+
 // §13 a document's `tests:` block: a map of name -> program that `ari test` runs (the loader only
 // captures them), into `out`. A test is a program, or {run: program, max_steps: N}, N the step
 // cap it runs under in place of the run's (0: none), or a list of input steps: a scripted input
@@ -7627,6 +7694,8 @@ void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
         ctx.warn("ari: tests: '" + spec.name + "' " + error + " — ignored");
         continue;
       }
+      if (!ctx.clew_test_code.empty())
+        name_steps_as_written(ctx, v, script);
       inputs[spec.name] = std::move(script); // its program stays empty: the script plays instead
       out.push_back(std::move(spec));
       continue;
@@ -7671,19 +7740,11 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     error = "ari: args: must be a map of name -> {type:, default:, help:, required:, positional:}";
     return out;
   }
-  bool optional_positional = false;
   for (const auto &kv : a) {
     ArgSpec spec;
     spec.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-    if (!valid_arg_name(spec.name)) {
-      error = "ari: args: '" + spec.name +
-              "' is not a valid argument name (a letter, then letters, digits, '-' or '_'; "
-              "'help' is reserved)";
-      return out;
-    }
-    if (std::any_of(out.begin(), out.end(),
-                    [&](const ArgSpec &x) { return x.name == spec.name; })) {
-      error = "ari: args: '" + spec.name + "' is declared more than once";
+    if (std::string why = check_arg_name(spec.name, out); !why.empty()) {
+      error = "ari: args: " + why;
       return out;
     }
     const YAML::Node &e = kv.second;
@@ -7712,41 +7773,18 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
       error = "ari: args." + spec.name + ": must be a type name or a map";
       return out;
     }
-    if (type == "string")
-      spec.type = ArgSpec::Type::String;
-    else if (type == "bool")
-      spec.type = ArgSpec::Type::Boolean;
-    else if (type == "int")
-      spec.type = ArgSpec::Type::Int;
-    else if (type == "float")
-      spec.type = ArgSpec::Type::Float;
-    else {
+    if (!arg_type_named(type, spec.type)) {
       error =
           "ari: args." + spec.name + ": unknown type '" + type + "' (string, bool, int or float)";
       return out;
     }
-    if (spec.has_default) {
-      std::string canonical;
-      if (!canonical_arg_value(spec.type, spec.default_value, canonical)) {
-        error = "ari: args." + spec.name + ": default '" + spec.default_value + "' is not " +
-                (spec.type == ArgSpec::Type::Int ? "an " : "a ") + arg_type_name(spec.type);
-        return out;
-      }
-      spec.default_value = canonical;
-      if (spec.required)
-        ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
-    }
-    if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Boolean) {
-        error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
-        return out;
-      }
-      const bool optional = !spec.required || spec.has_default;
-      if (!optional && optional_positional) {
-        error = "ari: args." + spec.name + ": a required positional cannot follow an optional one";
-        return out;
-      }
-      optional_positional = optional_positional || optional;
+    std::string note;
+    const std::string why = check_arg_rules(spec, out, note);
+    if (!note.empty())
+      ctx.warn("ari: args." + spec.name + ": " + note);
+    if (!why.empty()) {
+      error = "ari: args." + spec.name + ": " + why;
+      return out;
     }
     out.push_back(std::move(spec));
   }

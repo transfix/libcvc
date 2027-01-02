@@ -54,6 +54,21 @@ bool canonical_arg_value(ArgSpec::Type type, const std::string &in, std::string 
 // A valid argument name: a letter, then letters, digits, '-' or '_'. Not "help".
 bool valid_arg_name(const std::string &name);
 
+// The type an args: entry names: "string", "bool", "int" or "float". False for any other name.
+bool arg_type_named(const std::string &name, ArgSpec::Type &out);
+
+// The checks an args: block makes of each entry in turn, shared by the loader (a document's
+// args:) and parse-args (a script's, script_args.h). Each gives "" when the entry passes, else
+// why not, for the caller to prefix with where it is.
+// check_arg_name: whether `name` may name the entry declared after `before` ("'x' is not a valid
+// argument name (...)", "'x' is declared more than once").
+std::string check_arg_name(const std::string &name, const std::vector<ArgSpec> &before);
+// check_arg_rules, once the entry's name and type are known: its default must be of its type, and
+// is made canonical here; a positional can't be a bool, and a required positional can't follow an
+// optional one. A default on a required argument passes, but `note` says that required then does
+// nothing ("" otherwise); it is set before a positional rule fails.
+std::string check_arg_rules(ArgSpec &spec, const std::vector<ArgSpec> &before, std::string &note);
+
 struct DocumentArgs {
   bool help = false;               // --help / -h was given
   std::vector<std::string> errors; // one line each; empty = argv matches the spec

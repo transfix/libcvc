@@ -61,6 +61,16 @@
 //   --relay-ca FILE       ... a grpcs:// relay's CA certificate (default: gRPC's roots)
 //   --relay-credential N  ... present the host's credential N (an OIDC sign-in's, say) instead
 //                         of CVC_ARIADNE_ROOM_TOKEN, read again at every (re)join
+//   --accept-moves ADDR   take running applications other ari move here (ari_move.h; off by
+//                         default): HOST:PORT listens there, relay:NAME answers by NAME in the
+//                         --relay room; needs --move-token or --move-trust
+//   --move-to ADDR        where this ari's Move to ari at (and a verb without TO) moves one
+//   --move-token SPEC     the token both ends share (FILE, file:FILE or env:NAME; an accepting
+//                         ari makes FILE, 0600, when it is not there); it never crosses
+//   --move-key SPEC       this ari's Ed25519 seed (device, FILE or env:NAME) to prove who it is
+//   --move-trust KEY      a sender's public key, or a FILE of them, an accepting ari takes
+//                         moves from (repeatable)
+//   --move-name NAME      what this ari calls itself to the other (default: ari@HOST PID)
 //
 // boost::program_options reads them: --flag VALUE and --flag=VALUE both work, and an unknown flag
 // or one missing its value is an error.
@@ -135,6 +145,12 @@ struct HostOptions {
   std::vector<std::string> python_path; // --python-path DIR: a scripting host's sys.path entries
   std::string relay, relay_room, relay_ca; // --relay URL, --relay-room NAME, --relay-ca FILE
   std::string relay_credential;            // --relay-credential NAME
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) moving a running application between two ari: --accept-moves
+  // ADDR, --move-to ADDR, --move-token SPEC, --move-key SPEC, --move-trust KEY|FILE (each, in
+  // order) and --move-name NAME (ari_move.h's MoveHost::Options, read by the runtime).
+  std::string accept_moves, move_to, move_token, move_key, move_name;
+  std::vector<std::string> move_trust;
+  bool move_insecure = false; // --move-insecure: moves with no proof of who sent them (testing)
   std::vector<std::string> extra_flags; // the runtime's own flags that were given
   bool help = false;                    // -h / --help, or `help` as the command
   std::string error;                    // a usage error: print it with the usage and exit 2

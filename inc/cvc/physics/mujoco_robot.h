@@ -108,6 +108,9 @@ struct mujoco_robot_options {
   // z = 0: the start is taken from the ground there. Ignored with a terrain.
   double floor_height = 0.0;
   double timestep = 0.0; // s; 0 keeps the model's (the Go2's is 0.002)
+  // MuJoCo's integrator: "euler", "rk4", "implicit" or "implicitfast"; empty keeps the model's
+  // (the Go2's is Euler). The books are kept for all but RK4 (mujoco_books).
+  std::string integrator;
   // MuJoCo's energies (mjENBL_ENERGY), for energy() and books().
   bool energy = true;
   // The start: the keyframe's joint angles (empty: the model's qpos0), with the floating base at
@@ -440,11 +443,25 @@ public:
   vec3 body_com(int b) const;
   vec3 geom_position(int g) const;
 
+  // --- the state as a model sees it --------------------------------------------------------
+  // For checking a model of the robot against MuJoCo (cvc::ph's floating base, floating.h), with
+  // set_state (below) to put a state in.
+  // MuJoCo's generalized accelerations (nv) at the current state, commands and pushes
+  // (mj_forward: nothing steps): with the constraints (qacc: contacts, joint limits, dry friction)
+  // or without them (qacc_smooth: the bodies and joints alone, a robot in free flight).
+  std::vector<double> accelerations(bool constraints = true) const;
+  // The joint-space inertia at the current state (nv x nv, row-major; mj_fullM), in MuJoCo's
+  // coordinates (a free joint's linear part in world axes, its angular part in body axes).
+  std::vector<double> mass_matrix() const;
+
   // --- the last step -------------------------------------------------------------------------
   // What each actuator applied (N m), and the contacts that acted: empty before the first step
   // and after restore().
   std::vector<double> actuator_forces() const;
   std::vector<mujoco_contact> contacts() const;
+  // The generalized constraint forces that acted over it (qfrc_constraint, nv): contacts, joint
+  // limits and joint friction. Empty before the first step.
+  std::vector<double> constraint_forces() const;
 
   // --- energy --------------------------------------------------------------------------------
   // MuJoCo's own energies of the current state, and the work books. Throw std::logic_error when
@@ -468,9 +485,11 @@ public:
   void move_base(const vec3 &by, double turn);
   // The robot's coordinates and velocities (nq() and nv() of them, in qpos() and qvel()'s order;
   // QVEL empty: at rest) set as they are, the slots kept, no step taken: a pose for its kinematics
-  // (link, body_position, bounds), such as a client's stand-in for another's robot. The books take
-  // it as no work, as move_base. Throws cvc::physics_error for the wrong counts or values that are
-  // not finite.
+  // (link, body_position, bounds), such as a client's stand-in for another's robot, or a state to
+  // check a model against (the commands and pushes kept; the last step's readouts,
+  // actuator_forces(), contacts() and constraint_forces(), cleared). The free joint's rotation is
+  // normalized. The books take it as no work, as move_base. Throws cvc::physics_error for the
+  // wrong counts or values that are not finite.
   void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel = {});
   // Where the floating base's coordinates are in qpos() (7: its position, then its rotation w, x,
   // y, z) and its velocities in qvel() (6: linear, world, then angular, body axes); -1 without a

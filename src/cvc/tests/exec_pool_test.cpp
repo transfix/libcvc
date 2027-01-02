@@ -1976,7 +1976,9 @@ TEST(ExecPoolContinuous, AQueuedCallbackDoesNotFreezeABusyGroup) {
 }
 
 // S-m1 (R2b): a host's exec_group::execute on an idle attached group, outside with_group, runs
-// under the pool's with_group (exec_group.h): the program runs.
+// under the pool's with_group (exec_group.h): the program runs. It waits for the process to
+// finish, not only for (fin): a pump ends on pump_seconds, and under tsan one can end between
+// (fin) and the program's last `i`, so a detach at (fin) left it unfinished.
 TEST(ExecPoolContinuous, AnExecuteOutsideWithGroupRuns) {
   cvc::app app;
   share_locks(app);
@@ -1993,7 +1995,7 @@ TEST(ExecPoolContinuous, AnExecuteOutsideWithGroupRuns) {
   execute_options eo;
   eo.env = env_with_fin(fin);
   const int pid = g.execute(counting_then_fin(10), eo);
-  const bool ran = drive(pool, [&] { return fin.load(); }, 10.0);
+  const bool ran = drive(pool, [&] { return fin.load() && finished_held(pool, g, pid); }, 10.0);
   pool.detach(g);
   ASSERT_TRUE(ran) << "a submission outside with_group never ran (" << count.n.load() << " pumps)";
   EXPECT_EQ(result_of(g, pid), "10");

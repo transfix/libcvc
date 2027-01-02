@@ -24,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -395,6 +396,7 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
   std::chrono::milliseconds key_wait{kStreamKeyWaitMs}, offer_wait{kStreamOfferWaitMs};
   std::unordered_map<std::string, std::shared_ptr<stream>> streams; // by id
   std::deque<std::string> offers;                                   // ids not taken yet
+  std::set<std::string, std::less<>> reserved; // tags only take_offer(out, tag) takes (the host's)
   std::deque<std::string> ended;                                    // ids, oldest first
   std::map<std::uint64_t, std::pair<std::string, std::shared_ptr<watcher>>> watchers;
   std::uint64_t next_watch = 1;
@@ -985,12 +987,17 @@ std::uint64_t room_stream_client::room_for(const std::string &h) const {
 
 bool room_stream_client::take_offer(offer &out) {
   std::lock_guard<std::mutex> lk(_impl->mu);
-  while (!_impl->offers.empty()) {
-    const std::string id = _impl->offers.front();
-    _impl->offers.pop_front();
-    const auto s = _impl->find(id);
-    if (!s || s->now != impl::phase::offered)
-      continue; // the relay refused it meanwhile (no first credit in time)
+  for (auto it = _impl->offers.begin(); it != _impl->offers.end();) {
+    const auto s = _impl->find(*it);
+    if (!s || s->now != impl::phase::offered) {
+      it = _impl->offers.erase(it); // the relay refused it meanwhile (no first credit in time)
+      continue;
+    }
+    if (_impl->reserved.count(s->tag)) {
+      ++it; // the host's: left for take_offer(out, tag)
+      continue;
+    }
+    _impl->offers.erase(it);
     out.handle = s->handle;
     out.from_pid = s->peer;
     out.meta = s->meta;
@@ -998,6 +1005,33 @@ bool room_stream_client::take_offer(offer &out) {
     return true;
   }
   return false;
+}
+
+bool room_stream_client::take_offer(offer &out, std::string_view tag) {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  for (auto it = _impl->offers.begin(); it != _impl->offers.end();) {
+    const auto s = _impl->find(*it);
+    if (!s || s->now != impl::phase::offered) {
+      it = _impl->offers.erase(it);
+      continue;
+    }
+    if (s->tag != tag) {
+      ++it;
+      continue;
+    }
+    _impl->offers.erase(it);
+    out.handle = s->handle;
+    out.from_pid = s->peer;
+    out.meta = s->meta;
+    out.tag = s->tag;
+    return true;
+  }
+  return false;
+}
+
+void room_stream_client::reserve_tag(const std::string &tag) {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  _impl->reserved.insert(tag);
 }
 
 bool room_stream_client::accept(const std::string &h, std::uint64_t window, std::string &error) {

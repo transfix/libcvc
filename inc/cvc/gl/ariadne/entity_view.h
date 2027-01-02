@@ -189,6 +189,9 @@ public:
   void set_goals(const std::vector<entity_goal> &goals);
 
   entity_view_stats stats() const;
+  // The groups its layers draw under, each still alive: each bodies layer's (its rungs, and the
+  // implicit layer's node implicit_id()) and each overlay layer's (its meshes). Appended to OUT.
+  void groups(std::vector<std::shared_ptr<GraphicsNode>> &out) const;
 
   struct impl;
 
@@ -214,6 +217,9 @@ bool entity_drawn_as_node(const RealizedScene &realized, std::uint64_t id);
 // Whether who is drawn as their own node changed in the last update_entity_view.
 bool entity_nodes_changed(const RealizedScene &realized);
 entity_view_stats entity_view_stats_of(const RealizedScene &realized);
+// The groups a scene's entity view draws under (entity_view::groups), appended to OUT.
+void entity_view_groups_of(const RealizedScene &realized,
+                           std::vector<std::shared_ptr<GraphicsNode>> &out);
 
 } // namespace ariadne
 } // namespace gl

@@ -265,7 +265,13 @@ struct await_request {
   /// on the channel (a msg-send envelope's "payload"): nil stays nil, a dict gives the field (nil
   /// when it has none), anything else is given as it is.
   std::string project;
+  /// IO-2 (read-line): with `project`, the field loses its line end (strip_line_end).
+  bool line = false;
 };
+
+/// IO-2 (read-line): `v` without its line end when it is a string that has one: a trailing "\n",
+/// and a "\r" before it. Bytes (a stdin read in chunks) and anything else stay as they are.
+void strip_line_end(value_t &v);
 
 /// {"__awaited__": v}: what a retried call's `slot` became (await_request::slot).
 value_t awaited_value(value_t v);
