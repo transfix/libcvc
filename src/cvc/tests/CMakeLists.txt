@@ -253,6 +253,7 @@ add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
                                           state_exec_function_spawn_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
+add_executable(stdio_edge_test stdio_edge_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -369,6 +370,8 @@ else()
   set_source_files_properties(ph_train_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 add_executable(ph_mech_test ph_mech_test.cpp)
+add_executable(ph_floating_test ph_floating_test.cpp)
+add_executable(ph_go2_push_test ph_go2_push_test.cpp)
 add_executable(ph_convoy_test ph_convoy_test.cpp)
 add_executable(ph_se2_test ph_se2_test.cpp)
 add_executable(ph_se2_train_test ph_se2_train_test.cpp)
@@ -449,6 +452,10 @@ target_compile_definitions(ariadne_scene_world_test
   PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# ph_floating_test checks the floating Go2 against MuJoCo's free-joint Go2 when it has it.
+target_compile_definitions(ph_floating_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# ph_go2_push_test runs the Go2 push study on MuJoCo's Go2 when it has it.
+target_compile_definitions(ph_go2_push_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
 add_executable(world_geometry_test world_geometry_test.cpp)
 add_executable(nav_world_planes_test nav_world_planes_test.cpp)
@@ -780,6 +787,8 @@ set(TEST_TARGETS
   ph_query_test
   ph_train_test
   ph_mech_test
+  ph_floating_test
+  ph_go2_push_test
   ph_convoy_test
   ph_se2_test
   ph_se2_train_test
@@ -972,6 +981,7 @@ list(APPEND TEST_TARGETS
   state_exec_intrinsics_test
   state_exec_channel_flow_test
   state_exec_stdio_test
+  stdio_edge_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -1368,6 +1378,10 @@ target_link_libraries(ariadne_requires_test
     GTest::gtest
     GTest::gtest_main
 )
+# CVC_REQUIRE_WSS: relay.wss must hold, rather than only agree with the transport.
+if(CVC_REQUIRE_WSS AND CVC_ENABLE_WS AND NOT EMSCRIPTEN)
+  target_compile_definitions(ariadne_requires_test PRIVATE CVC_REQUIRE_WSS=1)
+endif()
 
 # Ariadne's registries are each app's own (P0a step 2): two apps, order, apps on threads.
 target_link_libraries(ariadne_registries_test
@@ -1445,6 +1459,13 @@ target_link_libraries(net_http_client_test
     GTest::gtest
     GTest::gtest_main
 )
+# Its own-CA cases serve https with a certificate made as they run (local_https_server.h, OpenSSL);
+# without libssl they are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_http_client_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_http_client_test PRIVATE CVC_HTTP_TEST_TLS=1)
+endif()
 
 target_link_libraries(ariadne_data_test
   PRIVATE
@@ -1506,8 +1527,11 @@ if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
   target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
-  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it. A copy of it
+  # runs from a prefix whose lib/ links libcvc's directory.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_compile_definitions(ariadne_sandbox_process_test PRIVATE
+                             CVC_TEST_LIBCVC_DIR="$<TARGET_FILE_DIR:cvc>")
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
@@ -2983,6 +3007,12 @@ target_link_libraries(state_exec_stdio_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(stdio_edge_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
@@ -3335,6 +3365,18 @@ target_link_libraries(ph_mech_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(ph_floating_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(ph_go2_push_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(ph_se2_test
   PRIVATE
@@ -3600,6 +3642,31 @@ if(TARGET state_transport_grpc_test)
   list(APPEND TEST_TARGETS state_transport_grpc_test)
 endif()
 
+# arisrv's --tls-cert reload (state_tls_identity.h): which pairs the identity takes, and both gRPC
+# planes serving a replaced pair to new handshakes while open connections keep theirs. Its
+# certificates are OpenSSL's, made as it runs.
+if(CVC_ENABLE_GRPC)
+  find_package(OpenSSL QUIET COMPONENTS Crypto)
+  if(TARGET OpenSSL::Crypto)
+    add_executable(state_tls_identity_test state_tls_identity_test.cpp)
+    target_link_libraries(state_tls_identity_test
+      PRIVATE
+        cvc
+        OpenSSL::Crypto
+        GTest::gtest
+        GTest::gtest_main
+    )
+    target_compile_features(state_tls_identity_test PRIVATE cxx_std_17)
+    # The library loads a pair into an SSL context where it has libssl (src/cvc/CMakeLists.txt):
+    # its case runs where the same find_package finds it.
+    find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+    if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+      target_compile_definitions(state_tls_identity_test PRIVATE CVC_TLS_TEST_SSL=1)
+    endif()
+    list(APPEND TEST_TARGETS state_tls_identity_test)
+  endif()
+endif()
+
 if(TARGET state_transport_ws_test)
   target_link_libraries(state_transport_ws_test
     PRIVATE
@@ -3608,6 +3675,21 @@ if(TARGET state_transport_ws_test)
       GTest::gtest_main
   )
   target_compile_features(state_transport_ws_test PRIVATE cxx_std_17)
+  # Its wss:// cases end TLS in front of the relay with OpenSSL, under a certificate made as they
+  # run (local_https_server.h). Without libssl they are left out; without libcvc's wss:// (libcurl)
+  # they skip. With CVC_REQUIRE_WSS (CI's lanes) they fail rather than skip, and a configure that
+  # would leave them out stops.
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+    target_link_libraries(state_transport_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_WS_TEST_TLS=1)
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(FATAL_ERROR "CVC_REQUIRE_WSS: state_transport_ws_test's wss:// cases need OpenSSL's "
+                        "libssl, which this configure did not find")
+  endif()
+  if(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_REQUIRE_WSS=1)
+  endif()
   list(APPEND TEST_TARGETS state_transport_ws_test)
 endif()
 
@@ -3818,6 +3900,7 @@ target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_stdio_test PRIVATE cxx_std_20)
+target_compile_features(stdio_edge_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -3888,6 +3971,8 @@ target_compile_features(ph_microgrid_test PRIVATE cxx_std_17)
 target_compile_features(ph_query_test PRIVATE cxx_std_17)
 target_compile_features(ph_train_test PRIVATE cxx_std_17)
 target_compile_features(ph_mech_test PRIVATE cxx_std_17)
+target_compile_features(ph_floating_test PRIVATE cxx_std_17)
+target_compile_features(ph_go2_push_test PRIVATE cxx_std_17)
 target_compile_features(ph_convoy_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_train_test PRIVATE cxx_std_17)
@@ -4600,6 +4685,7 @@ cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
 cvc_discover_tests(state_exec_channel_flow_test)
 cvc_discover_tests(state_exec_stdio_test)
+cvc_discover_tests(stdio_edge_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)
@@ -4684,6 +4770,10 @@ cvc_discover_tests(ph_query_test PROPERTIES TIMEOUT 1200)
 # A short training run through the tape (a few seconds in Release).
 cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
 cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)
+# The MuJoCo rollouts are RK4 at 50 us (a few seconds in Release).
+cvc_discover_tests(ph_floating_test PROPERTIES TIMEOUT 1200)
+# Two pushes, each 0.48 s of forecast at 0.5 ms (about 8 s in Release), and the standing Go2.
+cvc_discover_tests(ph_go2_push_test PROPERTIES TIMEOUT 1200)
 # The convoy's two full runs (the composite against the formation; the follow laws on a step and
 # a stop) take ~95 s each in a Debug build, and a PR's Debug ctest gives a test without a TIMEOUT
 # of its own 300 s (ci.yml), which a busy runner misses: both timed out on #1288's run on
@@ -4730,8 +4820,39 @@ endif()
 if(TARGET state_transport_grpc_test)
   cvc_discover_tests(state_transport_grpc_test)
 endif()
+if(TARGET state_tls_identity_test)
+  cvc_discover_tests(state_tls_identity_test)
+endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+# A libcurl whose TLS can't take a CA from memory (transfix/libcvc#2098): with the system's GnuTLS
+# libcurl in place of the build's (with_gnutls_curl.py; Linux, through LD_LIBRARY_PATH), a wss://
+# dial and an https request with a CA of their own fail, saying why, and never verify against the
+# default roots instead. A machine without that libcurl skips, unless CVC_REQUIRE_WSS (CI's
+# lanes, on Ubuntu, where git's libcurl3t64-gnutls is it).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(Python3_EXECUTABLE)
+    set(_gnutls_tests)
+    set(_with_gnutls "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/with_gnutls_curl.py")
+    if(CVC_REQUIRE_WSS)
+      list(APPEND _with_gnutls --require) # no GnuTLS libcurl fails the run
+    endif()
+    if(TARGET state_transport_ws_test)
+      add_test(NAME state_transport_ws_gnutls_ca
+               COMMAND ${_with_gnutls} $<TARGET_FILE:state_transport_ws_test>
+                       --gtest_filter=*CantTakeIt*)
+      list(APPEND _gnutls_tests state_transport_ws_gnutls_ca)
+    endif()
+    add_test(NAME net_http_client_gnutls_ca
+             COMMAND ${_with_gnutls} $<TARGET_FILE:net_http_client_test> --gtest_filter=*CantTakeIt*)
+    list(APPEND _gnutls_tests net_http_client_gnutls_ca)
+    set_tests_properties(${_gnutls_tests} PROPERTIES TIMEOUT 120
+                         SKIP_REGULAR_EXPRESSION "no GnuTLS libcurl on this machine")
+  endif()
 endif()
 if(TARGET call_rooms_relay_test)
   cvc_discover_tests(call_rooms_relay_test)

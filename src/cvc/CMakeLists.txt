@@ -71,6 +71,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
+  ../../inc/cvc/state/state_tls_identity.h
   ../../inc/cvc/state/state_distributed_metrics.h
   ../../inc/cvc/state/state_delegation_manager.h
   ../../inc/cvc/state/state_distributed_admin.h
@@ -119,6 +120,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/plant_log_scene.h
   ../../inc/cvc/physics/jolt_rollout.h
   ../../inc/cvc/physics/mujoco_robot.h
+  ../../inc/cvc/physics/mujoco_contact.h
   ../../inc/cvc/physics/walk_policy.h
   ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/physics/getup_policy.h
@@ -275,6 +277,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/nav/vehicle_plant.h
   ../../inc/cvc/ph/ad.h
   ../../inc/cvc/ph/compose.h
+  ../../inc/cvc/ph/floating.h
+  ../../inc/cvc/ph/go2_push.h
   ../../inc/cvc/ph/mat3.h
   ../../inc/cvc/ph/mechanical.h
   ../../inc/cvc/ph/microgrid.h
@@ -521,6 +525,7 @@ set(SOURCE_FILES
   state/state_exec/channel_flow.cpp
   state/state_exec/stdio_binding.cpp
   state/state_exec/fd_terminal.cpp
+  state/state_exec/stdio_edge.cpp
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp
@@ -578,6 +583,7 @@ set(SOURCE_FILES
   physics/plant_log_scene.cpp
   physics/jolt_rollout.cpp
   physics/mujoco_robot.cpp
+  physics/mujoco_contact.cpp
   # The G1's walking policy (docs/MUJOCO.md, "Walking"): its weights (unitree_rl_gym, BSD-3-Clause,
   # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
   physics/walk_policy.cpp
@@ -622,6 +628,7 @@ set(SOURCE_FILES
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
+  state/state_tls_identity.cpp
   state/state_distributed_metrics.cpp
   state/state_delegation_manager.cpp
   state/state_distributed_admin.cpp
@@ -714,6 +721,8 @@ set(SOURCE_FILES
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
+  ph/floating.cpp
+  ph/go2_push.cpp
   ph/mechanical.cpp
   ph/microgrid.cpp
   ph/query.cpp
@@ -1081,6 +1090,7 @@ option(CVC_ENABLE_GRPC "Enable gRPC-based state_transport (Phase 3e)" OFF)
 # (protobuf) + Boost.Beast (native) — independent of CVC_ENABLE_GRPC. OFF by default so a build with
 # no protobuf in its deps is unaffected; the wasm/conference builds turn it ON.
 option(CVC_ENABLE_WS "Enable WebSocket-based state_transport (wasm interop)" OFF)
+option(CVC_REQUIRE_WSS "With CVC_ENABLE_WS natively: the wss:// tests fail where they would skip, and configure stops without libcurl 7.77+ (CI's lanes)" OFF)
 # A sandboxed Ariadne document (a file: or remote: one) in an OS process of its own, ari-sandbox,
 # which talks to the shell over a private pipe carrying the state transport's protobuf Frame
 # (state_transport_pipe; docs/roadmap/ARIADNE_SHELL_SH17.md 4.10, SH17b; Joe, 2026-12-01: "Keep
@@ -1930,6 +1940,7 @@ if(_cvc_frame_messages)
     list(APPEND SOURCE_FILES
       state/state_transport_grpc.cpp
       state/state_stream_transport_grpc.cpp
+      state/grpc_server_tls.cpp
       ariadne/stream/stream_bridge.cpp
       ariadne/stream/stream_relay.cpp
       ariadne/conference/room_media_intrinsics.cpp
@@ -1996,7 +2007,7 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_socket_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_people.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/world_people.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/chart_draw.cpp ariadne/heatmap_emit.cpp ariadne/canvas_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_socket_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_people.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/world_people.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/chart_draw.cpp ariadne/heatmap_emit.cpp ariadne/heatmap_draw.cpp ariadne/tf_editor_draw.cpp ariadne/canvas_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
 # A renderer with no cvcGL (an Unreal backend): a viewer's camera from its keys (camera_rig.h) and the
 # scene as a retained neutral node tree (scene_mirror.h) that a SceneAdapter of its own keeps.
 list(APPEND SOURCE_FILES ariadne/camera_rig.cpp ariadne/scene_mirror.cpp ariadne/mirror_scene_adapter.cpp ariadne/mirror_nodes.cpp)
@@ -2006,6 +2017,8 @@ list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
 list(APPEND SOURCE_FILES ariadne/proc_host.cpp)
+# A script's command line under cvc exec: its argv and (parse-args ...) (script_args.h)
+list(APPEND SOURCE_FILES ariadne/script_args.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
@@ -2157,6 +2170,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/net_intrinsics.h
   ../../inc/cvc/ariadne/net_host.h
   ../../inc/cvc/ariadne/proc_host.h
+  ../../inc/cvc/ariadne/script_args.h
   ../../inc/cvc/ariadne/files.h
   ../../inc/cvc/ariadne/data.h
   ../../inc/cvc/ariadne/world_model_packages.h
@@ -2564,6 +2578,10 @@ endif()
 if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
   set_property(SOURCE net/net_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS CVC_NET_HAVE_TLS=1)
   set_property(GLOBAL PROPERTY CVC_NET_HAVE_TLS ON) # net_engine_test's TLS cases
+  # state_tls_identity (arisrv's --tls-cert reload) loads a new pair into an SSL_CTX, as gRPC
+  # will, before it is taken.
+  set_property(SOURCE state/state_tls_identity.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                                                                   CVC_TLS_IDENTITY_SSL=1)
   target_link_libraries(cvc PRIVATE OpenSSL::SSL)
   list(APPEND CVC_PRIVATE_LINK_PACKAGES OpenSSL)
   message(STATUS "cvc::net: connection engine TLS ENABLED (OpenSSL ${OPENSSL_VERSION})")
@@ -2898,6 +2916,21 @@ endif()
 if(CVC_ENABLE_WS)
   message(STATUS "cvc::state: WebSocket transport ENABLED")
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_WS)
+  # A native client dials wss:// through libcurl 7.77 or later (state_transport_ws.cpp's
+  # CVC_WS_TLS); whether that libcurl has TLS is known only as it runs (dials_wss), so with
+  # CVC_REQUIRE_WSS it is the tests that fail.
+  set(_cvc_curl_version "${CURL_VERSION_STRING}")
+  if(NOT _cvc_curl_version AND CURL_VERSION)
+    set(_cvc_curl_version "${CURL_VERSION}")
+  endif()
+  if(NOT EMSCRIPTEN AND (TARGET CURL::libcurl OR CURL_FOUND) AND
+     _cvc_curl_version VERSION_GREATER_EQUAL 7.77)
+    message(STATUS "cvc::state: WebSocket transport dials wss:// (libcurl ${_cvc_curl_version})")
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(WARNING "CVC_REQUIRE_WSS: wss:// needs libcurl 7.77 or later, and this configure "
+                    "found '${_cvc_curl_version}' (empty: none, or its version unknown); the "
+                    "wss:// tests fail if it can't")
+  endif()
 endif()
 if(CVC_STATE_MEMORY_MANAGER)
   target_compile_definitions(cvc PUBLIC CVC_STATE_MEMORY_MANAGER)

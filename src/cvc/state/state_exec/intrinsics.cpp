@@ -2494,9 +2494,10 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
 
 // (read-line): the next stdin message's payload (a line, or a chunk in bytes mode), nil at
 // stdin's end (after a done close, or a null slot), or with no binding (today's path: a host that
-// gives a program no stdin). After any other close it raises RuntimeError with the code and
-// reason. With nothing queued it parks the process until a line comes; where it can't park (a
-// generator's body, a host's own call) it raises.
+// gives a program no stdin). A line comes without its line end: a trailing "\n", and a "\r"
+// before it (ARIADNE_STDIO.md 5.2); msg-recv on "stdin" gives the exact bytes. After any other
+// close it raises RuntimeError with the code and reason. With nothing queued it parks the process
+// until a line comes; where it can't park (a generator's body, a host's own call) it raises.
 value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 0, "read-line");
   const stdio_ptr b = binding_of(ctx);
@@ -2505,14 +2506,18 @@ value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
   use_slot(ctx, *b, stdio_name::in);
   const std::string &key = b->in.key;
   const auto payload = [](const value_t &msg) -> value_t {
+    value_t line = msg;
     if (const dict_ptr *d = std::get_if<dict_ptr>(&msg.v)) {
+      line = nil_value();
       if (*d)
         for (const auto &[k, v] : **d)
-          if (k == "payload")
-            return v;
-      return nil_value();
+          if (k == "payload") {
+            line = v;
+            break;
+          }
     }
-    return msg;
+    detail::strip_line_end(line);
+    return line;
   };
   if (const std::optional<value_t> pending = ctx->sched->pop_pending_message(key))
     return payload(*pending);
@@ -2530,6 +2535,7 @@ value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
     throw std::runtime_error("cannot suspend process " + std::to_string(pid));
   detail::await_request r{key, "read-line", value_t()};
   r.project = "payload";
+  r.line = true;
   request_await(args.context(), std::move(r));
   return nil_value();
 }

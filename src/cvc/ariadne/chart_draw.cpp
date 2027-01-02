@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,6 +64,8 @@ constexpr float kLineW = 2.0f;    // a series' line
 constexpr float kPointR = 2.5f;   // a points series' dots
 constexpr float kCursorW = 2.0f, kCursorR = 5.0f;
 constexpr float kNear = 6.0f; // a marker this near the pointer is read out
+constexpr float kGrab = 6.0f; // an overview's brush edge this near a press is resized
+constexpr float kHandleW = 4.0f; // an overview's brush handle
 // The width a terminal's window that fits its content gives a chart and a plot (60 and 32
 // columns of 8 px).
 constexpr float kChartW = 480.0f, kPlotW = 256.0f;
@@ -80,6 +83,8 @@ struct Look {
   float ts = 13.0f;   // the text size
   float lh = 15.6f;   // a line of text: 1.2 sizes, as a canvas's paragraph sets one
   float probe = 0.0f; // the font (canvas_text_probe), so a new one lays the chart out again
+  bool terminal = false, unicode = true;
+  float col = 8.0f; // a terminal's column, px (its row is lh)
 };
 
 CanvasColor color_of(const float v[4]) { return CanvasColor{v[0], v[1], v[2], v[3]}; }
@@ -111,6 +116,9 @@ Look look_of(const Backend &b) {
   lk.ts = b.canvas_text_size();
   lk.lh = 1.2f * lk.ts;
   lk.probe = canvas_text_probe(b, lk.ts);
+  lk.terminal = b.capabilities().terminal;
+  lk.unicode = b.unicode_glyphs();
+  lk.col = std::max(1.0f, b.measure_text("0", lk.ts)[0]);
   lk.plot = b.plot_rgba(false, v) ? color_of(v) : lk.slots[0];
   lk.plot_hovered = b.plot_rgba(true, v) ? color_of(v) : lk.plot;
   return lk;
@@ -128,7 +136,8 @@ std::string look_key(const Look &lk) {
   for (const CanvasColor &c : lk.slots)
     add(c);
   char buf[96];
-  std::snprintf(buf, sizeof buf, "%g,%g,%.9g", lk.rounding, lk.ts, lk.probe);
+  std::snprintf(buf, sizeof buf, "%g,%g,%.9g,%d%d", lk.rounding, lk.ts, lk.probe,
+                lk.terminal ? 1 : 0, lk.unicode ? 1 : 0);
   return k + buf;
 }
 
@@ -141,11 +150,26 @@ float text_w(const Backend &b, const Look &lk, const std::string &s) {
   return b.measure_text(s, lk.ts)[0];
 }
 
+// The upright rules of a chart, the first over the others in a terminal (rule).
+enum class RuleKind { Cursor, Best, Marker, Crosshair };
+struct TermRule {
+  RuleKind kind;
+  CanvasText text;
+};
+
+// A box in px: a point where its corners are one.
+struct PxBox {
+  float x0, y0, x1, y1;
+};
+
 // A list of shapes in drawing order (named by their place, so the order is theirs), with each
 // hairline's width in px where it is not one.
 struct Shapes {
   std::vector<CanvasShape> list;
   std::vector<float> width_px; // one a shape; 1 a hairline's
+  std::vector<TermRule> rules; // a terminal's: texts, no shapes
+  std::vector<PxBox> labels;   // the markers' labels, which the cursor's handle keeps clear of
+  std::vector<PxBox> over;     // what is drawn over the rules: the marked points, the swatches
 
   CanvasShape &add(CanvasKind kind, float px = 1.0f) {
     CanvasShape s;
@@ -206,6 +230,24 @@ struct Shapes {
   }
 };
 
+// Whether a terminal's cell at (x, y), w x h px, has part of one of the boxes.
+bool cell_has(const std::vector<PxBox> &boxes, float x, float y, float w, float h) {
+  return std::any_of(boxes.begin(), boxes.end(), [&](const PxBox &b) {
+    return b.x1 >= x && b.x0 < x + w && b.y1 >= y && b.y0 < y + h;
+  });
+}
+
+// A terminal's rules leave their cells to what is drawn over them.
+void clear_rules(CanvasText &t, const std::vector<PxBox> &over) {
+  if (t.pieces.empty() || !(t.pieces[0].style & text_style::own))
+    return;
+  t.pieces.erase(std::remove_if(t.pieces.begin(), t.pieces.end(),
+                                [&](const CanvasTextPiece &k) {
+                                  return cell_has(over, t.x, t.y + k.line_y, t.box_w, k.line_h);
+                                }),
+                 t.pieces.end());
+}
+
 // The shapes built (in px: a canvas whose view is its box), each hairline at its width.
 std::vector<CanvasPrim> build(const Backend &b, const Look &lk, Shapes &sh) {
   CanvasBuildOptions opt;
@@ -224,6 +266,15 @@ std::vector<CanvasPrim> build(const Backend &b, const Look &lk, Shapes &sh) {
     const std::size_t at = static_cast<std::size_t>(std::stoul(g.shapes[p.shape].name));
     if (at < sh.width_px.size())
       st->width_px = sh.width_px[at];
+  }
+  // In a cell the first text there wins over a rule (text_style::own): the labels, then the cursor.
+  std::stable_sort(sh.rules.begin(), sh.rules.end(),
+                   [](const TermRule &a, const TermRule &b) { return a.kind < b.kind; });
+  for (TermRule &r : sh.rules) {
+    clear_rules(r.text, sh.over);
+    CanvasPrim p;
+    p.what = std::move(r.text);
+    g.prims.push_back(std::move(p));
   }
   return std::move(g.prims);
 }
@@ -270,17 +321,69 @@ ChartLine marker_line(ChartMarkerKind k) {
   return ChartLine::Dotted;
 }
 
+// Where a marked point (3 px about (x, y)) takes a rule's cells: more than its outermost px.
+PxBox dot_box(float x, float y) { return {x - 2.0f, y - 2.0f, x + 2.0f, y + 2.0f}; }
+
+// An upright rule at x from y0 to y1 in the text's colour (c, fainter by its alpha). A terminal's
+// own text colour has no RGB, and a fixed light one does not show on a light terminal, so there it
+// is a column of text in that colour, a glyph a row (its pattern the glyph's), dimmed where c is
+// fainter; the cursor's has its handle on the first row no label takes.
+void rule(Shapes &sh, const Look &lk, RuleKind kind, float x, float y0, float y1,
+          const CanvasColor &c, float px, ChartLine line = ChartLine::Solid) {
+  if (!lk.terminal) {
+    sh.line(x, y0, x, y1, c, px, dash_of(line));
+    return;
+  }
+  const float row = lk.lh;
+  int first = static_cast<int>(std::ceil(y0 / row - 0.5f)); // the rows whose middle it passes
+  int last = static_cast<int>(std::floor(y1 / row - 0.5f));
+  if (last < first)
+    first = last = static_cast<int>(std::floor(0.5f * (y0 + y1) / row));
+  const char *glyph = lk.unicode ? "\xe2\x94\x82" : "|"; // │
+  if (line == ChartLine::Dashed)
+    glyph = lk.unicode ? "\xe2\x95\x8e" : ":"; // ╎
+  else if (line == ChartLine::Dotted)
+    glyph = lk.unicode ? "\xe2\x94\x8a" : "."; // ┊
+  CanvasText t;
+  t.x = std::floor(x / lk.col) * lk.col;
+  t.y = static_cast<float>(first) * row;
+  t.size_px = lk.ts;
+  t.rgba = canvas_pack(lk.text);
+  t.box_w = lk.col;
+  t.box_h = static_cast<float>(last - first + 1) * row;
+  bool handle = kind == RuleKind::Cursor;
+  for (int r = first; r <= last; ++r) {
+    CanvasTextPiece k;
+    k.line_y = static_cast<float>(r - first) * row;
+    k.line_h = row;
+    k.text = glyph;
+    if (handle && !cell_has(sh.labels, t.x, t.y + k.line_y, lk.col, row)) {
+      k.text = lk.unicode ? "\xe2\x96\xbc" : "v"; // ▼
+      handle = false;
+    }
+    k.y = k.line_y + 0.5f * (row - lk.ts);
+    k.w = lk.col;
+    k.size_px = lk.ts;
+    k.rgba = t.rgba;
+    k.style = text_style::own | (c.a < lk.text.a ? text_style::dim : 0u);
+    t.text += k.text;
+    t.pieces.push_back(std::move(k));
+  }
+  sh.rules.push_back({kind, std::move(t)});
+}
+
 // A point the chart can place: finite, and above 0 on a log axis.
 bool placed(const ChartSpec &spec, double x, double y) {
   return std::isfinite(x) && std::isfinite(y) && (!spec.log_y || y > 0.0);
 }
 
-// The index of the placed point of `s` nearest `x`, or -1.
+// The index of the placed point of `s` nearest `x`, or -1. A point an x window's edge added is
+// none: it is drawn, but is no sample.
 long nearest(const ChartSpec &spec, const ChartSeries &s, double x) {
   long best = -1;
   double d = std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < s.x.size() && k < s.y.size(); ++k) {
-    if (!placed(spec, s.x[k], s.y[k]))
+    if (!placed(spec, s.x[k], s.y[k]) || (k < s.edge.size() && s.edge[k]))
       continue;
     const double e = std::fabs(s.x[k] - x);
     if (e < d) {
@@ -343,7 +446,7 @@ float right_legend_w(const Backend &b, const Look &lk, const ChartSpec &spec) {
 }
 
 bool with_legend(const ChartSpec &spec) {
-  return spec.legend != ChartLegend::Off && spec.series.size() >= 2;
+  return !spec.overview && spec.legend != ChartLegend::Off && spec.series.size() >= 2;
 }
 
 // The chart in a box of bw x bh px: its layout and its shapes (without the pointer's).
@@ -385,11 +488,15 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
   L.xlo = xlo, L.xhi = xhi, L.ylo = ylo - pad, L.yhi = yhi + pad;
 
   const float lh = lk.lh;
-  const float bottom = lh + kTickGap + (spec.x_label.empty() ? 0.0f : lh);
-  const float plot_h = std::max(bh - kTop - bottom, lh);
+  // An overview is a strip: no y axis, no x label, no markers or cursor; its brush over all.
+  const bool strip = spec.overview;
+  const float bottom = lh + kTickGap + (spec.x_label.empty() || strip ? 0.0f : lh);
+  const float plot_h = std::max(bh - kTop - bottom, strip ? 4.0f : lh);
   // A y tick about every 2.2 text sizes (as the ImGui chart spaced them by its font's).
-  const std::vector<ChartAxisTick> yt = chart_axis_ticks(
-      L.ylo, L.yhi, spec.log_y, std::max(2, static_cast<int>(plot_h / (2.2f * lk.ts))));
+  const std::vector<ChartAxisTick> yt =
+      strip ? std::vector<ChartAxisTick>{}
+            : chart_axis_ticks(L.ylo, L.yhi, spec.log_y,
+                               std::max(2, static_cast<int>(plot_h / (2.2f * lk.ts))));
   float left = 0.0f;
   for (const ChartAxisTick &t : yt)
     left = std::max(left, text_w(b, lk, t.text));
@@ -425,7 +532,7 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
       sh.text(x, L.y1 + 2.0f, t.text, lk.muted, CanvasAnchor::Middle);
   }
   sh.rect(L.x0, L.y0, L.x1 - L.x0, L.y1 - L.y0, nullptr, &grid);
-  if (!spec.x_label.empty())
+  if (!spec.x_label.empty() && !strip)
     sh.text(0.5 * (L.x0 + L.x1), L.y1 + 2.0f + lh, spec.x_label, lk.muted, CanvasAnchor::Middle);
 
   // Bands under the lines: for each run of points that have one, its hi edge and back along lo.
@@ -562,6 +669,21 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
     Shapes::paint(d, &c, nullptr);
   }
 
+  if (strip) { // the brush: what lies outside it dimmed, its frame and a handle at either edge
+    const float bx0 = std::clamp(L.X(spec.x_lo), L.x0, L.x1);
+    const float bx1 = std::clamp(L.X(spec.x_hi), L.x0, L.x1);
+    const CanvasColor shade = alpha(lk.text, 0.2f * lk.text.a);
+    if (bx0 > L.x0)
+      sh.rect(L.x0, L.y0, bx0 - L.x0, L.y1 - L.y0, &shade, nullptr);
+    if (bx1 < L.x1)
+      sh.rect(bx1, L.y0, L.x1 - bx1, L.y1 - L.y0, &shade, nullptr);
+    sh.rect(bx0, L.y0, std::max(bx1 - bx0, 1.0f), L.y1 - L.y0, nullptr, &lk.text);
+    const float my = 0.5f * (L.y0 + L.y1), hh = std::min(6.0f, 0.5f * (L.y1 - L.y0));
+    for (const float bx : {bx0, bx1})
+      sh.rect(bx - kHandleW * 0.5f, my - hh, kHandleW, 2.0f * hh, &lk.text, nullptr, 1.0f);
+    return L;
+  }
+
   // The markers: a rule in the text colour, its pattern saying its kind, its label at the top.
   for (std::size_t j = 0; j < spec.markers.size(); ++j) {
     const ChartMarker &m = spec.markers[j];
@@ -569,18 +691,25 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
       continue;
     const float x = L.X(m.x);
     const bool best = m.kind == ChartMarkerKind::Best;
-    sh.line(x, L.y0, x, L.y1, best ? lk.text : alpha(lk.text, 0.7f * lk.text.a), best ? 1.5f : 1.0f,
-            dash_of(marker_line(m.kind)));
+    rule(sh, lk, best ? RuleKind::Best : RuleKind::Marker, x, L.y0, L.y1,
+         best ? lk.text : alpha(lk.text, 0.7f * lk.text.a), best ? 1.5f : 1.0f,
+         marker_line(m.kind));
     const std::string tag = m.label.empty() ? chart_marker_kind_name(m.kind) : m.label;
     const float tw = text_w(b, lk, tag);
     const float tx = x + tw + 4.0f > L.x1 ? x - tw - 3.0f : x + 3.0f;
-    sh.text(tx, L.y0 + 2.0f + static_cast<float>(j % 2) * lh, tag, best ? lk.text : lk.muted);
+    const float ty = L.y0 + 2.0f + static_cast<float>(j % 2) * lh;
+    sh.text(tx, ty, tag, best ? lk.text : lk.muted);
+    if (lk.terminal) { // its cells, on the row its middle is in
+      const float cx = std::round(tx / lk.col) * lk.col;
+      sh.labels.push_back({cx, ty + 0.5f * lh, cx + tw - 1.0f, ty + 0.5f * lh});
+    }
   }
   // The play-head: a line with a handle at the top, so it is not taken for a marker.
   if (spec.has_cursor && spec.cursor >= L.xlo && spec.cursor <= L.xhi) {
     const float x = L.X(spec.cursor);
-    sh.line(x, L.y0, x, L.y1, lk.text, kCursorW);
-    sh.polygon({x - kCursorR, L.y0, x + kCursorR, L.y0, x, L.y0 + 1.5f * kCursorR}, lk.text);
+    rule(sh, lk, RuleKind::Cursor, x, L.y0, L.y1, lk.text, kCursorW);
+    if (!lk.terminal)
+      sh.polygon({x - kCursorR, L.y0, x + kCursorR, L.y0, x, L.y0 + 1.5f * kCursorR}, lk.text);
   }
   return L;
 }
@@ -632,8 +761,11 @@ std::string readout(Shapes &sh, const Backend &b, const Look &lk, float px, floa
     sh.rect(x, y, pw, ph, &lk.raised, &lk.border, lk.rounding);
   float ly = y + pady;
   for (const ReadoutLine &l : lines) {
-    if (l.has_swatch)
+    if (l.has_swatch) {
       swatch(sh, x + padx, ly, lk.lh, l.swatch_color, l.line);
+      const float my = ly + 0.5f * lk.lh; // its cells, but one it only reaches into
+      sh.over.push_back({x + padx + 2.0f, my, x + padx + kSwatchW - 2.0f, my});
+    }
     sh.text(x + padx + indent(l), ly, l.text, l.color);
     ly += lk.lh;
   }
@@ -645,7 +777,7 @@ std::string readout(Shapes &sh, const Backend &b, const Look &lk, float px, floa
 std::string chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const ChartSpec &spec,
                           const std::vector<char> &shown, const ChartLayout &L, float px,
                           float py) {
-  sh.line(px, L.y0, px, L.y1, alpha(lk.text, 0.35f));
+  rule(sh, lk, RuleKind::Crosshair, px, L.y0, L.y1, alpha(lk.text, 0.35f), 1.0f);
   const double xm = L.x_at(px);
   std::vector<ReadoutLine> lines;
   if (spec.x_time != ChartTime::Off)
@@ -666,6 +798,7 @@ std::string chart_pointer(Shapes &sh, const Backend &b, const Look &lk, const Ch
     if (lk.has_control)
       sh.circle(x, y, 4.0, lk.control);
     sh.circle(x, y, 3.0, c);
+    sh.over.push_back(dot_box(x, y));
     std::string row = series_name(s, i) + ": " + chart_tick_text(s.y[u]);
     if (u < s.lo.size() && u < s.hi.size() && std::isfinite(s.hi[u]))
       row += "  [" + chart_tick_text(s.lo[u]) + ", " + chart_tick_text(s.hi[u]) + "]";
@@ -715,7 +848,7 @@ const std::vector<CanvasPrim> *kept_prims(ChartCanvasKept &k, std::uint64_t data
   }
   Shapes over;
   pointer(over, k.layout);
-  if (over.list.empty()) {
+  if (over.list.empty() && over.rules.empty()) {
     k.drawn.clear();
     rev = k.base_rev;
     return &k.base;
@@ -723,6 +856,10 @@ const std::vector<CanvasPrim> *kept_prims(ChartCanvasKept &k, std::uint64_t data
   std::vector<CanvasPrim> extra = build(b, lk, over);
   rev = mix(k.base_rev, canvas_geometry_hash(extra));
   k.drawn = k.base;
+  if (!over.over.empty())
+    for (CanvasPrim &p : k.drawn)
+      if (auto *t = std::get_if<CanvasText>(&p.what))
+        clear_rules(*t, over.over);
   for (CanvasPrim &p : extra)
     k.drawn.push_back(std::move(p));
   return &k.drawn;
@@ -739,6 +876,108 @@ std::string box_key(float w, float h) {
   char buf[64];
   std::snprintf(buf, sizeof buf, "%.2fx%.2f", w, h);
   return buf;
+}
+
+// x_zoom on the plot (ChartSpec::x_zoom): the window `out` asks for. The wheel zooms its span by
+// 1.25 a notch, about the pointer, or keeping its right edge on the newest x while it follows;
+// within the data's extent and a thousandth of it. A drag pans it, which holds it still, until its
+// right edge comes back to the newest x. A double-click follows the newest x again.
+void zoom_and_pan(const ChartSpec &spec, const ChartLayout &L, const CanvasEvent &e, ChartDraw &d,
+                  ChartEvent &out) {
+  const double first = spec.x_first, last = spec.x_last, extent = last - first;
+  const double lo = L.xlo, hi = L.xhi, span = hi - lo;
+  const bool follows = !spec.has_x_window || spec.x_follow;
+  const auto ask = [&](double new_span, double new_hi) {
+    out.view = true;
+    out.span = new_span;
+    out.follow = !(new_hi < last);
+    out.hi = out.follow ? last : new_hi;
+  };
+  const bool over = e.hovered && L.inside(e.x, e.y);
+  if (e.drag_started && over && span > 0.0) { // a pan's start: where it began, px to x
+    d.pan = true;
+    d.pan_hi = hi;
+    d.pan_x_per_px = span / std::max(L.x1 - L.x0, 1.0f);
+  }
+  if (d.pan && (e.dragging || e.drag_ended)) {
+    if (e.dx != 0.0f)
+      ask(span,
+          std::clamp(d.pan_hi - e.dx * d.pan_x_per_px, std::min(first + 0.1 * span, last), last));
+    if (e.drag_ended)
+      d.pan = false;
+    return;
+  }
+  if ((e.drag_started && e.clicks >= 2) && over) {
+    ask(span, last);
+  } else if (e.wheel != 0.0f && over && extent > 0.0 && span > 0.0) {
+    const double next =
+        std::clamp(span * std::pow(1.25, -static_cast<double>(e.wheel)), 1e-3 * extent, extent);
+    if (follows) {
+      ask(next, last);
+    } else { // about the x under the pointer
+      const double at = L.x_at(e.x);
+      ask(next, std::min(at + (hi - at) * (next / span), last));
+    }
+  }
+}
+
+// An overview's brush (ChartSpec::overview): the window `out` asks for. A press on the brush moves
+// it, on either edge (within kGrab px) resizes it, elsewhere centres it there first; a
+// double-click follows the newest x again. It stays within the data's extent, at least a
+// thousandth of it wide, and follows the newest x while its right edge is there.
+void drag_brush(const ChartSpec &spec, const ChartLayout &L, const CanvasEvent &e, ChartDraw &d,
+                ChartEvent &out) {
+  const double first = spec.x_first, last = spec.x_last, extent = last - first;
+  if (!(extent > 0.0))
+    return;
+  const double x_per_px = (L.xhi - L.xlo) / std::max(L.x1 - L.x0, 1.0f);
+  const double least = 1e-3 * extent;
+  const auto ask = [&](double lo, double hi) {
+    out.view = true;
+    out.span = hi - lo;
+    out.follow = !(hi < last);
+    out.hi = out.follow ? last : hi;
+  };
+  const auto moved = [&](double hi0, double span) { // the brush moved to end at hi0, kept wide
+    const double hi = std::clamp(hi0, std::min(first + span, last), last);
+    return std::make_pair(hi - span, hi);
+  };
+  const bool over =
+      e.hovered && e.x >= L.x0 - kGrab && e.x <= L.x1 + kGrab && e.y >= L.y0 && e.y <= L.y1;
+  if (e.drag_started && e.clicks >= 2 && over) {
+    ask(last - (spec.x_hi - spec.x_lo), last);
+    return;
+  }
+  if (e.drag_started && over) {
+    const float bx0 = L.X(spec.x_lo), bx1 = L.X(spec.x_hi);
+    d.brush_lo = spec.x_lo;
+    d.brush_hi = spec.x_hi;
+    if (std::fabs(e.x - bx1) <= kGrab) { // the right edge first: a brush at the end grows left
+      d.brush_drag = 3;
+    } else if (std::fabs(e.x - bx0) <= kGrab) {
+      d.brush_drag = 2;
+    } else {
+      d.brush_drag = 1;
+      if (e.x < bx0 || e.x > bx1) { // centred at the press, then moved from there
+        const double span = d.brush_hi - d.brush_lo;
+        std::tie(d.brush_lo, d.brush_hi) = moved(L.x_at(e.x) + 0.5 * span, span);
+        ask(d.brush_lo, d.brush_hi);
+      }
+    }
+  }
+  if (d.brush_drag == 0 || !(e.dragging || e.drag_ended))
+    return;
+  const double dx = e.dx * x_per_px;
+  if (d.brush_drag == 1) {
+    const auto [lo, hi] = moved(d.brush_hi + dx, d.brush_hi - d.brush_lo);
+    ask(lo, hi);
+  } else if (d.brush_drag == 2) {
+    ask(std::clamp(d.brush_lo + dx, first, d.brush_hi - least), d.brush_hi);
+  } else {
+    ask(d.brush_lo, std::clamp(d.brush_hi + dx, d.brush_lo + least, last));
+  }
+  if (e.drag_ended)
+    d.brush_drag = 0;
 }
 
 // ---- plot -----------------------------------------------------------------------------------
@@ -782,8 +1021,9 @@ std::string plot_shapes(Shapes &sh, const Backend &b, const Look &lk,
     const std::size_t i =
         static_cast<std::size_t>(std::clamp(std::lround(f), 0L, static_cast<long>(n) - 1));
     const float x = X(i), y = Y(values[i]);
-    sh.line(x, y0, x, y1, alpha(lk.text, 0.35f));
+    rule(sh, lk, RuleKind::Crosshair, x, y0, y1, alpha(lk.text, 0.35f), 1.0f);
     sh.circle(x, y, 3.0, lk.plot_hovered);
+    sh.over.push_back(dot_box(x, y));
     char buf[64];
     std::snprintf(buf, sizeof buf, "%zu: %.4g", i, static_cast<double>(values[i]));
     return readout(sh, b, lk, ev->x, ev->y, bw, bh, {{buf, lk.text}});
@@ -956,6 +1196,8 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
                           std::to_string(static_cast<int>(spec.x_time)) + "|" + spec.x_label;
   if (spec.has_cursor)
     fixed_key += "|c" + exact(spec.cursor);
+  if (spec.overview) // its brush
+    fixed_key += "|b" + exact(spec.x_lo) + "," + exact(spec.x_hi);
   const auto key_of = [&] {
     std::string k = fixed_key + "|";
     for (char s : shown)
@@ -969,6 +1211,9 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   const char *name = label ? label : "";
   const bool top = with_legend(spec) && spec.legend == ChartLegend::Top;
   push_id(d.id.empty() ? "chart" : d.id.c_str());
+  // Its canvases' ids under the chart's own (pushed above), whatever its title reads this frame: a
+  // computed title that changes keeps the press, the layout and the picture (CanvasSpec::id).
+  const std::string canvas_id = d.id.empty() ? std::string() : std::string("canvas");
 
   // The legend on top: a canvas of its own the line's width, as many rows tall as its entries
   // took at last frame's width.
@@ -979,6 +1224,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
     ls.w = kChartW;
     ls.h = top_legend(nullptr, *this, lk, spec, shown, wrap, probe);
     ls.line_width = true;
+    ls.id = canvas_id;
     ls.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
       d.legend_w = ev.box_w;
       return kept_prims(
@@ -1024,13 +1270,16 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (with_legend(spec) && spec.legend == ChartLegend::Right)
     cs.h = std::max(cs.h, static_cast<float>(n) * (lk.lh + kRowSpace));
   cs.line_width = true;
+  cs.id = canvas_id;
+  cs.takes_wheel =
+      spec.x_zoom && !spec.overview; // x_zoom: the wheel zooms the window, not the page
   std::string tip; // the readout, where the chart has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     return kept_prims(
         d.chart, data, key_of() + "|" + box_key(ev.box_w, ev.box_h), *this, lk,
         [&](Shapes &sh) { return chart_shapes(*this, lk, spec, shown, ev.box_w, ev.box_h, sh); },
         [&](Shapes &sh, const ChartLayout &L) {
-          if (ev.hovered && L.ok && L.inside(ev.x, ev.y))
+          if (ev.hovered && L.ok && L.inside(ev.x, ev.y) && !spec.overview)
             tip = chart_pointer(sh, *this, lk, spec, shown, L, ev.x, ev.y);
         },
         rev);
@@ -1070,17 +1319,23 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
       out.x = x;
     }
   }
+  if (spec.overview && L.ok)
+    drag_brush(spec, L, e, d, out);
+  else if (spec.x_zoom && L.ok)
+    zoom_and_pan(spec, L, e, d, out);
   return out;
 }
 
 void Backend::plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                         const std::string &overlay, double height) {
+                         const std::string &overlay, double height, const char *id) {
   const Look lk = look_of(*this);
   CanvasSpec cs;
   cs.w = kPlotW;
   cs.h = static_cast<float>(std::max(height, 1.0));
   cs.line_width = true;
   cs.label_beside = true;
+  if (id) // the title as written, where `label` is the one computed this frame
+    cs.id = id;
   std::vector<CanvasPrim> prims;
   std::string tip; // the readout, where the plot has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {

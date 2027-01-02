@@ -29,6 +29,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -4753,6 +4754,160 @@ TEST(AriadneFtxui, TfEditorMouseAndKeyEditsCommit) {
   EXPECT_EQ(tf_model(t.app, "tf").isocontours.size(), 2u);
 }
 
+// CV8c: with colour the editor is the core's picture (the zoom strip, the canvas, the axis) in
+// half-blocks, and under it the rows the keyboard edits it with; the label printed once.
+TEST(AriadneFtxui, TfEditorIsAPictureWithItsRowsUnder) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0, dx = 0, dy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "domain: 0 .. 1", dx, dy)) << t.screen;
+  EXPECT_EQ(t.screen.find("Transfer"), t.screen.rfind("Transfer")) << "the label once\n"
+                                                                   << t.screen;
+  // Between the label and the rows: the strip, ten rows of canvas (160 px) and the axis.
+  EXPECT_GE(dy - ly, 12) << t.screen;
+  int blocks = 0;
+  for (std::size_t at = t.screen.find("\xe2\x96\x80"); at != std::string::npos;
+       at = t.screen.find("\xe2\x96\x80", at + 1))
+    ++blocks;
+  EXPECT_GT(blocks, 100) << "the picture in half-blocks\n" << t.screen;
+  for (const char *row : {"colour 2 ", "alpha 2 ", "iso bone ", "[ + isocontour ]", "[ reset ]"})
+    EXPECT_TRUE(t.shows(row)) << row << "\n" << t.screen;
+  EXPECT_EQ(val(t.app, "tf"), tf_sample_model()) << "drawing alone writes nothing";
+}
+
+// CV8c: a double press on the picture's canvas adds an opacity node there (two quick presses on
+// different cells do not); Delete with the pointer over the canvas removes the node it selected,
+// and with nothing selected the key is not the canvas's.
+TEST(AriadneFtxui, TfEditorPictureTakesADoublePressAndDelete) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  // A cell in the canvas's left third, half way down: empty canvas (the nodes are at 0, 0.25
+  // and 1; the colour bars at 0, 0.5 and 1; bone at 0.6).
+  const int x = lx + 4, y = ly + 6;
+  const std::size_t before = tf_model(t.app, "tf").alpha.size();
+  for (const int px : {x + 6, x}) {
+    t.mouse(TermEvent::Mouse::Press, px, y);
+    t.mouse(TermEvent::Mouse::Release, px, y);
+    t.draw();
+  }
+  ASSERT_EQ(tf_model(t.app, "tf").alpha.size(), before) << "two cells: no double press";
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, x, y);
+    t.mouse(TermEvent::Mouse::Release, x, y);
+    t.draw();
+  }
+  cvc::tf::model m = tf_model(t.app, "tf");
+  ASSERT_EQ(m.alpha.size(), before + 1) << t.screen;
+  // The added node is selected: Delete over the canvas removes it.
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  EXPECT_TRUE(t.key("Delete"));
+  t.draw();
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before) << t.screen;
+  EXPECT_FALSE(t.key("Delete")) << "nothing selected: the key goes on to the document";
+}
+
+// CV8c: with the focus on the main view (SH20: the application in front has the keys), Delete with
+// the pointer resting on an editor in a window is not the editor's: it goes on, and the selected
+// node stays. The window pressed again, it is the editor's.
+TEST(AriadneFtxui, TfEditorPictureLeavesDeleteToTheFocusElsewhere) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({window("Colours", {tf_editor("Transfer", "tf")})}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0, wx = 0, wy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Colours", wx, wy)) << t.screen;
+  const int x = lx + 4, y = ly + 6; // empty canvas, as above
+  const std::size_t before = tf_model(t.app, "tf").alpha.size();
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, x, y);
+    t.mouse(TermEvent::Mouse::Release, x, y);
+    t.draw();
+  }
+  ASSERT_EQ(tf_model(t.app, "tf").alpha.size(), before + 1) << t.screen;
+
+  t.be.focus_main_view(); // as the Runtime does
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  for (const char *k : {"Delete", "Backspace"}) {
+    EXPECT_FALSE(t.key(k)) << k;
+    t.draw();
+  }
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before + 1) << t.screen;
+
+  t.mouse(TermEvent::Mouse::Press, wx, wy);
+  t.mouse(TermEvent::Mouse::Release, wx, wy);
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  EXPECT_TRUE(t.key("Delete"));
+  t.draw();
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before) << t.screen;
+}
+
+// CV8c: a document's tooltip on the editor, with options or without, is its picture's: it shows
+// with the pointer on the canvas, not on the rows drawn under it.
+TEST(AriadneFtxui, TfEditorTooltipIsItsPictures) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  for (const bool styled : {false, true}) {
+    Widget w = tf_editor("Transfer", "tf");
+    w.tooltip = "About this curve";
+    if (styled)
+      w.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+    Term t(group({w}), o);
+    cvc::state::instance(t.app)("tf").value(tf_sample_model());
+    t.height = 60;
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "") << "nothing pointed at";
+    int lx = 0, ly = 0, rx = 0, ry = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, lx + 4, ly + 6); // empty canvas
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "About this curve") << styled << "\n" << t.screen;
+    EXPECT_EQ(t.be.tooltip_styled(), styled);
+    // The last row's last item, a layer's checkbox.
+    ASSERT_TRUE(find_cell(t.screen, "[ ] contour tree", rx, ry)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, rx + 1, ry);
+    t.draw();
+    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
+    EXPECT_FALSE(t.be.tooltip_styled());
+  }
+}
+
+// CV8c: without colour (NO_COLOR, a monochrome terminal) the editor stays the composed one: its
+// rows and the preview's luminance ramp, no picture.
+TEST(AriadneFtxui, TfEditorOnAMonochromeTerminalIsComposed) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Mono;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  EXPECT_TRUE(t.shows("Transfer")) << t.screen;
+  EXPECT_TRUE(t.shows("domain: 0 .. 1")) << t.screen;
+  EXPECT_TRUE(t.shows("iso bone ")) << t.screen;
+  EXPECT_EQ(t.screen.find("\xe2\x96\x80"), std::string::npos) << "no half-blocks\n" << t.screen;
+}
+
 // A terminal without colour for pictures: a chart's text form (with colour it is a picture, CV8a;
 // ariadne_canvas_test's AriadneCanvasTerminal cases).
 FtxuiBackend::Options text_charts() {
@@ -4886,6 +5041,318 @@ TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
       body.push_back(row);
   }
   EXPECT_EQ(body, kTimeChartBody);
+}
+
+// A chart and a plot per host under repeat:, each titled with an expression ({i} filled in first)
+// worked out each frame (docs/ARIADNE.md §4), on a terminal without colour: each chart's heading
+// is its host's name, each plot's label its name and "tx". FTXUI's window body, then tvision's.
+namespace {
+Widget host_charts() {
+  Widget c = chart(R"((state-get "hosts.{i}.name"))", "", {{"hosts.{i}.rx", "rx", ""}});
+  c.repeat = "2";
+  Widget p = plot(R"((string.join (list (state-get "hosts.{i}.name") "tx") " "))", "hosts.{i}.tx");
+  p.repeat = "2";
+  return group({std::move(c), std::move(p)});
+}
+void seed_host_charts(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  s("hosts.0.name").value("web01");
+  s("hosts.0.rx").value("1,2,3");
+  s("hosts.0.tx").value("1,3");
+  s("hosts.1.name").value("web02");
+  s("hosts.1.rx").value("4,5");
+  s("hosts.1.tx").value("2,4");
+}
+const std::vector<std::string> kHostChartsBody = {
+    "web01 (x 0..2)",          "rx: [_               =              #] 3 (1..3)",
+    "web02 (x 0..1)",          "rx: [_                              #] 5 (4..5)",
+    "web01 tx: [ #] 3 (1..3)", "web02 tx: [ #] 4 (2..4)",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartAndPlotTitlesAreComputed) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Hosts", {host_charts()})}), text_charts());
+  seed_host_charts(t.app);
+  t.width = 60;
+  t.height = 10;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kHostChartsBody) << t.screen;
+  // A new name is the next frame's title.
+  cvc::state::instance(t.app)("hosts.1.name").value("web03");
+  t.draw();
+  EXPECT_NE(t.screen.find("web03 (x 0..1)"), std::string::npos) << t.screen;
+  EXPECT_NE(t.screen.find("web03 tx:"), std::string::npos) << t.screen;
+  EXPECT_EQ(t.screen.find("web02"), std::string::npos) << t.screen;
+}
+
+TEST(AriadneTvision, ChartAndPlotTitlesAreComputed) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_host_charts(app);
+  rt.set_root(group({window("Hosts", {host_charts()})}));
+  be.render_to_string(rt, 60, 12);
+  const TermRows rows = be.render_window("Hosts", 58, 8);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kHostChartsBody);
+}
+
+// chart: with an x window (x_span:) on a terminal without colour: the heading is the window's
+// range, and the sparkline holds only the samples in it, at the window's scale. Samples every 5
+// minutes from 14:00 to 15:00 UTC, the last half hour shown. FTXUI's window body, then tvision's.
+namespace {
+Widget window_chart() {
+  Widget c = chart("Requests", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.x_span = "1800";
+  return c;
+}
+void seed_window_chart(cvc::app &app) {
+  std::string xs, ys;
+  for (int k = 0; k <= 12; ++k) {
+    xs += (k ? "," : "") + std::to_string(1796738400 + 300 * k);
+    ys += (k ? "," : "") + std::to_string(k);
+  }
+  cvc::state &s = cvc::state::instance(app);
+  s("rps.x").value(xs);
+  s("rps.y").value(ys);
+}
+const std::vector<std::string> kWindowChartBody = {
+    "Requests (14:30..15:00 UTC)",
+    "all: [_    .    -     =    +    *    #] 12 (6..12)",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartWithAnXWindowPrintsItsRange) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", {window_chart()})}), text_charts());
+  seed_window_chart(t.app);
+  t.width = 60;
+  t.height = 6;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kWindowChartBody) << t.screen;
+}
+
+TEST(AriadneTvision, ChartWithAnXWindowPrintsItsRange) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_window_chart(app);
+  rt.set_root(group({window("Traffic", {window_chart()})}));
+  be.render_to_string(rt, 60, 8);
+  const TermRows rows = be.render_window("Traffic", 58, 4);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kWindowChartBody);
+}
+
+// x_zoom in a terminal with colour: the wheel over the chart's picture zooms its window, and the
+// window it is in does not scroll (TOP stays in view); without x_zoom the same wheel scrolls the
+// window. A drag pans the window (its view's hi set); a double-click follows again (hi empty).
+namespace {
+Widget zoom_window(bool zoom) {
+  Widget c = chart("C", "p");
+  c.x_span = "40";
+  c.x_view = "view";
+  c.x_zoom = zoom;
+  c.plot_height = 96.0; // 6 rows
+  std::vector<Widget> rows{text("TOP"), c};
+  for (int i = 0; i < 10; ++i)
+    rows.push_back(text("r" + std::to_string(i)));
+  Widget w = window("Feed", rows);
+  w.size.w = Extent{Unit::Px, 480}; // 60 columns
+  w.size.h = Extent{Unit::Px, 192}; // 12 rows: 10 of content
+  return w;
+}
+FtxuiBackend::Options picture_charts() {
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  o.palette = FtxuiBackend::Options::Palette::Rgb24;
+  return o;
+}
+void seed_zoom(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  s("p.s.0.x").value("0,10,20,30,40,50,60,70,80,90,100");
+  s("p.s.0.y").value("0,1,2,3,4,5,6,7,8,9,10");
+}
+} // namespace
+
+TEST(AriadneFtxui, TheWheelZoomsAnXZoomChartNotItsWindow) {
+  REQUIRE_FTXUI();
+  Term t(group({zoom_window(true)}), picture_charts());
+  seed_zoom(t.app);
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "TOP", x, y)) << t.screen;
+  const int px = x + 30, py = y + 4; // within the plot
+  t.mouse(TermEvent::Mouse::WheelUp, px, py);
+  t.draw();
+  EXPECT_EQ(cvc::state::instance(t.app)("view.span").value(), "32") << t.screen;
+  EXPECT_TRUE(t.shows("TOP")) << "the window did not scroll\n" << t.screen;
+
+  // A drag to the right: older x, held.
+  t.mouse(TermEvent::Mouse::Press, px, py);
+  t.mouse(TermEvent::Mouse::Move, px + 8, py);
+  t.mouse(TermEvent::Mouse::Release, px + 8, py);
+  t.draw();
+  const std::string hi = cvc::state::instance(t.app)("view.hi").value();
+  ASSERT_FALSE(hi.empty()) << t.screen;
+  EXPECT_LT(std::stod(hi), 100.0);
+  // A double-click: following again.
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, px, py);
+    t.mouse(TermEvent::Mouse::Release, px, py);
+  }
+  t.draw();
+  EXPECT_EQ(cvc::state::instance(t.app)("view.hi").value(), "") << t.screen;
+
+  Term n(group({zoom_window(false)}), picture_charts());
+  seed_zoom(n.app);
+  n.draw();
+  ASSERT_TRUE(find_cell(n.screen, "TOP", x, y)) << n.screen;
+  n.mouse(TermEvent::Mouse::WheelDown, x + 30, y + 4);
+  n.draw();
+  EXPECT_EQ(cvc::state::instance(n.app)("view.span").value(), "");
+  EXPECT_FALSE(n.shows("TOP")) << "without x_zoom the wheel scrolls the window\n" << n.screen;
+}
+
+// An overview (a range selector) on a terminal without colour: one line, its brush's range of the
+// data's, above the chart sharing its x_view. FTXUI's window body, then tvision's. In colour, a
+// drag on the brush moves it: the view's hi set, the window held.
+namespace {
+std::vector<Widget> overview_and_chart() {
+  Widget o = chart("Overview", "", {{"rps", "all", ""}});
+  o.x_time = "utc";
+  o.x_span = "1800";
+  o.x_view = "view";
+  o.overview = true;
+  o.plot_height = 48.0;
+  Widget c = window_chart();
+  c.x_view = "view";
+  return {o, c};
+}
+const std::vector<std::string> kOverviewBody = {
+    "Overview: 14:30..15:00 UTC of 14:00..15:00 UTC",
+    "Requests (14:30..15:00 UTC)",
+    "all: [_    .    -     =    +    *    #] 12 (6..12)",
+};
+} // namespace
+
+TEST(AriadneFtxui, AnOverviewIsALineAboveItsChart) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", overview_and_chart())}), text_charts());
+  seed_window_chart(t.app);
+  t.width = 60;
+  t.height = 7;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kOverviewBody) << t.screen;
+}
+
+TEST(AriadneTvision, AnOverviewIsALineAboveItsChart) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_window_chart(app);
+  rt.set_root(group({window("Traffic", overview_and_chart())}));
+  be.render_to_string(rt, 60, 9);
+  const TermRows rows = be.render_window("Traffic", 58, 5);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kOverviewBody);
+}
+
+TEST(AriadneFtxui, AnOverviewsBrushTakesADrag) {
+  REQUIRE_FTXUI();
+  Widget w = window("Traffic", overview_and_chart());
+  w.size.w = Extent{Unit::Px, 480}; // 60 columns
+  Term t(group({w}), picture_charts());
+  seed_window_chart(t.app);
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Overview", x, y)) << t.screen;
+  // The brush covers the right half of the strip (14:30..15:00 of 14:00..15:00): press in it, two
+  // rows down, and drag it left.
+  const int bx = x + 44, by = y + 1;
+  t.mouse(TermEvent::Mouse::Press, bx, by);
+  t.mouse(TermEvent::Mouse::Move, bx - 12, by);
+  t.mouse(TermEvent::Mouse::Release, bx - 12, by);
+  t.draw();
+  cvc::state &s = cvc::state::instance(t.app);
+  const std::string hi = s("view.hi").value();
+  ASSERT_FALSE(hi.empty()) << t.screen;
+  EXPECT_LT(std::stod(hi), 1796742000.0) << "held before 15:00";
+  EXPECT_EQ(s("view.span").value(), "1800");
 }
 
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
@@ -5200,6 +5667,57 @@ std::filesystem::path conformance_dir() {
 }
 
 } // namespace
+
+// A chart's cursor and markers on a terminal of ASCII (ariadne_canvas_test has the others'): '|'
+// the cursor's and the best marker's, 'v' the cursor's handle, ':' an elbow's, '.' a plateau's.
+TEST(AriadneTvision, AChartsRulesInAscii) {
+  REQUIRE_FTXUI();
+  const ScopedTerm term("dumb");
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  cvc::app app;
+  TvisionBackend be(o);
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  cvc::state &s = cvc::state::instance(app);
+  s("learn.s.0.label").value("train");
+  s("learn.s.0.x").value("0,1000,2000,3000,4000");
+  s("learn.s.0.y").value("2,0.5,0.2,0.1,0.08");
+  const char *const kind[] = {"best", "elbow", "plateau"}, *const x[] = {"3000", "800", "3500"};
+  for (int i = 0; i < 3; ++i) {
+    s("learn.m." + std::to_string(i) + ".x").value(x[i]);
+    s("learn.m." + std::to_string(i) + ".kind").value(kind[i]);
+  }
+  s("play").value("2500");
+  Widget c = chart("Loss", "learn");
+  c.cursor = "play";
+  rt.set_root(group({window("W", {c})}));
+  be.render_to_string(rt, 80, 20);
+  be.render_window("W", 72, 16);
+  be.render_to_string(rt, 80, 20);
+  const TermRows rows = be.render_window("W", 72, 16);
+  // Each glyph's cells in the terminal's own colours, and the column its last one is in.
+  std::map<std::string, int> cells;
+  std::map<std::string, std::size_t> column;
+  std::string screen;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    screen += row_text(rows, y) + "\n";
+    for (std::size_t k = 0; k < rows[y].size(); ++k)
+      if ((rows[y][k].fg + rows[y][k].bg).empty()) {
+        ++cells[rows[y][k].ch];
+        column[rows[y][k].ch] = k;
+      }
+  }
+  EXPECT_EQ(cells["v"], 1) << screen;
+  EXPECT_GE(cells["|"], 12) << screen;
+  EXPECT_GE(cells[":"], 6) << screen;
+  EXPECT_GE(cells["."], 6) << screen;
+  EXPECT_LT(column[":"], column["v"]) << screen;
+  EXPECT_LT(column["v"], column["|"]) << screen;
+  EXPECT_LT(column["|"], column["."]) << screen;
+  for (const char *uni : {"\xE2\x94\x82", "\xE2\x95\x8E", "\xE2\x94\x8A", "\xE2\x96\xBC"})
+    EXPECT_EQ(cells[uni], 0) << screen;
+}
 
 // CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): the rich text conformance document on the tvision
 // desktop. Its window's body is the cells tvision's window draws (render_window, which its
@@ -6273,6 +6791,49 @@ TEST(AriadneFtxui, TheTreesMenuOpensOnTheNodeItWasAskedFor) {
   ASSERT_TRUE(t.click("Show"));
   ASSERT_TRUE(drain_until(t, "m.on", "tree"));
   EXPECT_EQ(val(t.app, "m.path"), "data.notes");
+}
+
+// A context menu's rows are no items of the walk: their tooltips, with options or not, have none to
+// attach to, and never show as the tooltip of the widget the menu was opened over.
+TEST(AriadneFtxui, AContextMenusRowsShowNoTooltip) {
+  REQUIRE_FTXUI();
+  for (const bool styled : {false, true}) {
+    Widget item = noting_item("Open card", "got");
+    item.tooltip = "the row's";
+    if (styled)
+      item.tooltip_spec.look.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+    // On a tree's last node, the item right before the menu's rows, with the pointer on it.
+    Term t(group({window("W", {with_context_menu(files_tree(), {item})})}));
+    seed_tree(t.app);
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "volumes", x, y)) << t.screen;
+    t.mouse(TermEvent::Mouse::Move, x, y);
+    ASSERT_TRUE(t.rclick("volumes")) << t.screen;
+    ASSERT_TRUE(t.shows("Open card")) << t.screen;
+    EXPECT_EQ(t.be.tooltip(), "") << styled << "\n" << t.screen;
+    EXPECT_FALSE(t.be.tooltip_styled()) << styled;
+    EXPECT_FALSE(t.shows("the row's")) << t.screen;
+  }
+}
+
+// ... and a tf_editor's own menu, over its picture: its Display rows' tooltips are ImGui's.
+TEST(AriadneFtxui, TfEditorMenusRowsShowNoTooltip) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", x, y)) << t.screen;
+  t.mouse(TermEvent::Mouse::Move, x + 4, y + 6); // empty canvas
+  for (const auto m : {TermEvent::Mouse::Press, TermEvent::Mouse::Release})
+    t.be.feed(t.rt, TermEvent::mouse_event(m, x + 4, y + 6, 3));
+  t.draw();
+  ASSERT_TRUE(t.shows("Contour information")) << t.screen;
+  EXPECT_EQ(t.be.tooltip(), "") << t.screen;
 }
 
 // Hosted (tvision's body): the rows and the nodes take the window's keys as they do unhosted.
