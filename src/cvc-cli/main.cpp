@@ -42,7 +42,7 @@
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/pose_stream.h>
-#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: its programs (ARIADNE_STDIO.md 5.10)
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -105,6 +105,8 @@
 #include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/stdio_edge.h> // cvc exec: the script's stdin, stdout and stderr
+#include <cvc/state/state_exec/stdio_pump.h>
 #if defined(CVC_ENABLE_WS)
 #include <cvc/state/state_transport_ws.h>
 #endif
@@ -3350,7 +3352,19 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
       "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
-      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n");
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run,\n"
+      "                                          or proc-spawn to use it while it runs)\n"
+      "  cvc exec -f filter.sx < in.txt > out.txt   (its read-line and print)\n\n"
+      "The script's stdin, stdout and stderr are this command's: print, eprint, read-line,\n"
+      "and the msg verbs on \"stdin\", \"stdout\" and \"stderr\". stdin is read only once\n"
+      "the script asks for it, a line at a time (--stdin bytes: in chunks). A print waits\n"
+      "while stdout's reader is behind, and raises once that reader has gone (the exit\n"
+      "status is then 1). Toward a terminal, control characters are written escaped (\\xNN)\n"
+      "unless --stdio-raw; pipes and files get every byte as it was written. The run ends\n"
+      "when every process has ended, or when those left wait for what nothing can send: each\n"
+      "is said on stderr, and the status is 1 if the script's own process is one. A read of\n"
+      "stdin is never one of them: input, or its end, can still come. Nor is a wait for a\n"
+      "program proc-spawn started, while it runs; one still running at the end is stopped.\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3367,10 +3381,16 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "write the script to stdout as sexp or clew (docs/CLEW.md), instead of running it, with "
       "its comments where they were")(
       "width", po::value<std::size_t>()->default_value(96),
-      "with --print: the columns a line may take before a list breaks");
-  // ARIADNE_STDIO.md 5.10 the programs the script may run with (proc-run), as Ariadne's hosts take
-  // them (proc_host.h): none without one of these.
-  po::options_description proc("Programs (proc-run)");
+      "with --print: the columns a line may take before a list breaks")(
+      "stdin", po::value<std::string>()->default_value("lines"),
+      "how the script's stdin comes: lines (read-line gives a string a line, its newline kept) or "
+      "bytes (bytes, in chunks of at most 64 KiB)")(
+      "stdio-raw", po::bool_switch(),
+      "write control characters to a terminal as they are (by default they are escaped there, "
+      "as \\xNN)");
+  // ARIADNE_STDIO.md 5.10 the programs the script may run (proc-run, proc-spawn), as Ariadne's
+  // hosts take them (proc_host.h): none without one of these.
+  po::options_description proc("Programs (proc-run, proc-spawn)");
   for (const char *f : cvc::ariadne::kProcValueFlags)
     proc.add_options()(f + 2, po::value<std::vector<std::string>>()->composing());
   proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
@@ -3386,6 +3406,9 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
 
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
+  const std::string stdin_mode = vm["stdin"].as<std::string>();
+  if (stdin_mode != "lines" && stdin_mode != "bytes")
+    throw std::runtime_error("--stdin takes lines or bytes, not " + stdin_mode);
 
   cvc::ariadne::ProcHostConfig proc_config;
   proc_config.allow_any = vm[cvc::ariadne::kProcAllowAnyFlag + 2].as<bool>();
@@ -3478,11 +3501,38 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.env = cvc::state_exec::builtins::make_default_environment();
   cvc::state_exec::register_intrinsics(opts.env, &ictx);
 
-  // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
-  // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
-  // script until the program ends). The warnings for --proc-allow-any and `*` lines, now and at
-  // the end.
+  // The script's stdin, stdout and stderr are this command's fds 0, 1 and 2 (IO-2d): the edge
+  // reads and writes them on its own threads, the pump moves messages between it and the three
+  // keys, and every process the script starts takes the binding with it. What this command says
+  // itself goes through the edge too, after what the script wrote. SIGPIPE is ignored meanwhile:
+  // a reader that has gone is an error on the write (the edge's writer holds it in its own mask
+  // as well), and proc-run's programs start with it back at its default (IO-9a).
+#if defined(SIGPIPE)
+  struct sigpipe_ignored {
+    void (*old)(int) = std::signal(SIGPIPE, SIG_IGN);
+    ~sigpipe_ignored() {
+      if (old != SIG_ERR)
+        std::signal(SIGPIPE, old);
+    }
+  } sigpipe_guard;
+#endif
+  cvc::state_exec::stdio_edge_options edge_options;
+  edge_options.raw = vm["stdio-raw"].as<bool>();
+  edge_options.stdin_bytes = stdin_mode == "bytes";
+  cvc::state_exec::stdio_edge edge(edge_options);
+  cvc::state_exec::stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+  opts.stdio = pump.binding();
+  using cvc::state_exec::stdio_name;
+  const auto say = [&edge](const std::string &line) { edge.write(stdio_name::err, line + "\n"); };
+
+  // proc-run, proc-spawn and proc-kill (ARIADNE_STDIO.md 5.10), when a flag allows a program:
+  // added over the script's env above (the default and the state intrinsics), run inline on this
+  // scheduler (proc-run's call parks the script until the program ends, proc-spawn's until it has
+  // started). proc-spawn's programs are this run's, as a document's are its own: `programs` holds
+  // them, and goes before the scheduler. The warnings for --proc-allow-any and `*` lines, now and
+  // at the end.
   cvc::state_exec::async_host proc_async(&sched);
+  cvc::state_exec::document_scope programs;
   const std::string proc_document =
       vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
   std::vector<std::string> proc_warned;
@@ -3492,38 +3542,62 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     proc_warned =
         cvc::ariadne::proc_warnings(cvc::ariadne::proc_host_status(app), "cvc exec", proc_document);
     for (const std::string &w : proc_warned)
-      std::cerr << w << "\n";
+      say(w);
+    edge.flush(); // before anything the script writes
     opts.env = cvc::state_exec::environment::extend(opts.env);
-    cvc::ariadne::bind_proc_verbs(app, opts.env, proc_async, opts.name);
+    ictx.host = &proc_async;
+    ictx.document = &programs;
+    cvc::ariadne::bind_proc_verbs(app, opts.env, ictx);
   }
 
   int pid = sched.execute(script, opts);
 
-  // Run the scheduler until no process can go on. The step bound is never reached: it is there
-  // because a bounded run() returns as soon as only processes waiting with no time limit are left
-  // (scheduler.h). An unbounded one would wait for a post or a stop() from another thread, which
-  // this command never makes, so a msg-recv that nothing sends to would wait forever.
-  sched.run_steps(std::numeric_limits<uint64_t>::max());
+  // Run until no process can go on: every one has ended, or those left wait, with no time limit,
+  // for what nothing can bring. This command has no other thread that sends, so a msg-recv that
+  // nothing sends to would wait forever: the run ends there instead, and says so below. The edge
+  // ends some waits itself (stdio_pump::waits_on_edge), and the run waits for those: a read of
+  // stdin (a line, or the input's end) and a print parked on a full stdout or stderr (room, or
+  // the reader gone). A program proc-spawn started ends others: it writes, reads, or exits. A
+  // sleeper's or a timed wait's deadline is waited for too.
+  cvc::state_exec::run_with_stdio(sched, pump, edge, nullptr, [&sched, &pump, &programs] {
+    for (const cvc::state_exec::process_info &p : sched.list_processes()) {
+      if (pump.waits_on_edge(p))
+        return false;
+      // As process_info says a wait: "msg <key>" for a receive, "send <key>" for a parked sender.
+      if (p.status != cvc::state_exec::process_status::waiting || !p.waiting_on)
+        continue;
+      const std::string &on = *p.waiting_on;
+      const std::size_t at = on.rfind("msg ", 0) == 0 ? 4 : on.rfind("send ", 0) == 0 ? 5 : 0;
+      if (at != 0 && cvc::ariadne::program_uses(&programs, on.substr(at)))
+        return false;
+    }
+    return true;
+  });
+  // What still runs is stopped, as with any scope that ends; the app waits for it as it goes.
+  cvc::ariadne::close_scope_programs(&programs, "");
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);
     if (!output.empty() && output != "nil")
-      std::cout << output << "\n";
+      edge.write(stdio_name::out, output + "\n");
   }
+  // The script's output and its result are written before anything is said on stderr: with
+  // 2>&1, the edge keeps order within stdout and within stderr, not across them.
+  edge.flush();
 
   auto info = sched.get_process_info(pid);
   if (proc_config.enabled()) { // the exit summary: the warnings again, and the starts counted
     for (const std::string &w : proc_warned)
-      std::cerr << w << "\n";
-    std::cerr << "cvc exec: " << proc_document << ": "
-              << cvc::ariadne::proc_starts_line(cvc::ariadne::proc_host_status(app)) << "\n";
+      say(w);
+    say("cvc exec: " + proc_document + ": " +
+        cvc::ariadne::proc_starts_line(cvc::ariadne::proc_host_status(app)));
   }
   if (coverage) {
     sched.merge_coverage();
     cvc::state_exec::coverage_file shard = cvc::state_exec::dsl_shard(*coverage, "cvc");
     std::string error;
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
-      std::cerr << "cvc exec: coverage: " << error << "\n";
+      say("cvc exec: coverage: " + error);
   }
   // The script's other processes (its forks): an error one didn't catch, or a limit that killed
   // it, is said on stderr as the script's own is, but leaves the exit status alone. A kill that a
@@ -3533,11 +3607,11 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     if (p.pid == pid || !p.exit_error)
       continue;
     if (p.status == cvc::state_exec::process_status::failed)
-      std::cerr << "cvc exec: process " << p.pid << " failed: " << *p.exit_error << "\n";
+      say("cvc exec: process " + std::to_string(p.pid) + " failed: " + *p.exit_error);
     else if (p.status == cvc::state_exec::process_status::killed &&
              *p.exit_error != "killed_by_user" && *p.exit_error != "SIGKILL" &&
              *p.exit_error != cvc::state_exec::kMovedExitError)
-      std::cerr << "cvc exec: process " << p.pid << " was killed: " << *p.exit_error << "\n";
+      say("cvc exec: process " + std::to_string(p.pid) + " was killed: " + *p.exit_error);
   }
   // Then each process the run left waiting (for a message or a lock, with no time limit), which
   // nothing could wake: the script's own one means it never finished, and the exit status is 1.
@@ -3545,23 +3619,33 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   for (const cvc::state_exec::process_info &p : procs) {
     if (p.status != cvc::state_exec::process_status::waiting)
       continue;
-    std::cerr << "cvc exec: process " << p.pid << " waits for "
-              << p.waiting_on.value_or(std::string("something")) << ", and nothing can wake it\n";
+    say("cvc exec: process " + std::to_string(p.pid) + " waits for " +
+        p.waiting_on.value_or(std::string("something")) + ", and nothing can wake it");
     script_waits = script_waits || p.pid == pid;
   }
   // An error the script didn't catch, or a limit that killed it: said on stderr, and the exit
   // status is 1.
-  if (info && (info->status == cvc::state_exec::process_status::failed ||
-               info->status == cvc::state_exec::process_status::killed)) {
-    std::cerr << "cvc exec: "
-              << (info->exit_error ? *info->exit_error
-                  : info->status == cvc::state_exec::process_status::failed
-                      ? std::string("the script failed")
-                      : std::string("the script was killed"))
-              << "\n";
-    return 1;
+  int status = script_waits ? 1 : 0;
+  const bool script_failed = info && (info->status == cvc::state_exec::process_status::failed ||
+                                      info->status == cvc::state_exec::process_status::killed);
+  if (script_failed) {
+    say("cvc exec: " + (info->exit_error ? *info->exit_error
+                        : info->status == cvc::state_exec::process_status::failed
+                            ? std::string("the script failed")
+                            : std::string("the script was killed")));
+    status = 1;
   }
-  return script_waits ? 1 : 0;
+  // stdout's reader left before everything was written: what was left is lost, and the status is
+  // 1. A print raised then, and a script that didn't catch it has said so; one that did, or a
+  // result line that found the reader gone, is said here.
+  edge.flush();
+  if (edge.gone(stdio_name::out)) {
+    if (!script_failed)
+      say("cvc exec: stdout: its reader has gone, and what was left to write is lost");
+    status = 1;
+  }
+  edge.shutdown();
+  return status;
 }
 
 // ---------------------------------------------------------------------------

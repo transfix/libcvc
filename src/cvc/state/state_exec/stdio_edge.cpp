@@ -1407,14 +1407,22 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     };
     sched.post_control(0, std::move(c));
   });
+  // A host's posted call (a program's output, IO-9b) may have sent on stdout or stderr: the run it
+  // ran in ends, and the pump looks. It is on this thread, so it needs no query.
+  sched.set_on_call([&sched, ws] {
+    ws->posted.store(true);
+    sched.stop();
+  });
   struct unwake {
+    scheduler &s;
     stdio_edge &e;
     wake_state &ws;
     ~unwake() {
+      s.set_on_call(nullptr);
       e.set_wake(nullptr);
       ws.live.store(false);
     }
-  } unwake_on_exit{edge, *ws};
+  } unwake_on_exit{sched, edge, *ws};
   stdio_run_stats counted;
   stdio_run_stats &st = stats ? *stats : counted;
   st = {};

@@ -13517,7 +13517,9 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
 - It needs its document's own group: an action in an action group (§2.5) and a `spawn-isolated`
   child get a `RuntimeError`. Start the program from `on_tick:` or an ordinary action, and use its
   channels from anywhere in the document.
-- `cvc exec` has `proc-run` only.
+- `cvc exec` has both verbs. Its script's own stdin, stdout and stderr are the command's, so
+  `"inherit"` puts the program in the command's own pipeline. The run goes on while a program it
+  waits for does, and stops what still runs at its end.
 
 **What the host says.** `--proc-allow-any` and each `*` line are warnings at start, before any
 screen opens. At exit the host repeats them and says how many programs ran (not for `check`):

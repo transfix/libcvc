@@ -3020,6 +3020,33 @@ cvc::state_exec::run_with_stdio(sched, pump, edge);  // then edge.write / edge.s
 Order is kept within one name, not across them: with `2>&1`, an `eprint` can come out before
 the `print` made just before it.
 
+A host that ends a run once nothing can wake what is left passes `run_with_stdio` a `may_end`.
+The loop asks it each time it would wait with no deadline to come: nothing moved, no wake is
+posted, and no sleeper or timed wait is left, so only processes waiting with no time limit
+remain. True ends the run there, those processes still waiting, and stdout and stderr are drained
+and written as at any end. `stdio_pump::waits_on_edge(info)` says which of those waits the edge
+itself ends: a receive on the stdin key (a line, or the input's end) and a sender parked on the
+full stdout or stderr key (room, or the reader gone). A wait on any other channel, a stdin a
+child rebound to a channel of its own included, is one nothing may wake. Empty, `may_end`
+changes nothing.
+
+```cpp
+cvc::state_exec::run_with_stdio(sched, pump, edge, nullptr, [&] {
+  for (const cvc::state_exec::process_info &p : sched.list_processes())
+    if (pump.waits_on_edge(p))
+      return false;
+  return true;  // what is left waits for what nothing can send
+});
+```
+
+`cvc exec` runs its script this way. The script's `print`, `eprint`, `read-line` and `msg-*` on
+the three names are the command's fds 0, 1 and 2, its children's too. `--stdin bytes` gives
+bytes chunks instead of lines, and `--stdio-raw` writes controls to a terminal unescaped. Its
+result line, and what it says on stderr (the proc-run summary, the reports of
+[Gotcha 12.7](#127-msg-recv-suspends-the-process)), go through the edge after what the
+script wrote. A stdout whose reader has gone makes the exit status 1: a `print` raises, and a
+result line that finds the reader gone is said on stderr.
+
 A process with a binding can't be migrated, or snapshotted by its host (`scheduler::snapshot`,
 `async_scheduler::snapshot` and `snapshot_family`), yet (`move_refusal::channel_flow`): a
 snapshot carries no binding, and nothing would give the process one back. The `snapshot` verb
@@ -4880,9 +4907,13 @@ A host's `run()` waits on purpose: a C++ host or pycvc may `post_message` or
 `post_control` from another thread, so an unbounded synchronous `run()` keeps
 waiting for that or for `stop()`, asleep
 ([How the Schedulers Pick, Wait and Forget](#how-the-schedulers-pick-wait-and-forget)).
-`cvc exec` has no other thread, so nothing outside can ever send. It runs with a
-step bound it never reaches, which ends the run once only processes waiting with
-no time limit are left. It then says on stderr which process waits for what
+`cvc exec` has no other thread that sends. It runs its script on the stdio edge
+(`run_with_stdio` with a `may_end`), and ends the run once only processes waiting
+with no time limit are left and none of them waits on the edge. A read of stdin
+still gets a line or the input's end, and a print parked on a full stdout gets
+room, or raises once the reader has gone, so the run waits for those, however
+long the input takes; a wait on anything else ends it, even while stdin is open
+and nothing reads it. It then says on stderr which process waits for what
 (`cvc exec: process 1 waits for msg nobody, and nothing can wake it`), and exits
 with status 1 if the script's own process is one of them. A forked child that
 fails is said too, as `cvc exec: process 2 failed: RuntimeError: ...`. A child

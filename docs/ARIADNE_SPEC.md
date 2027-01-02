@@ -5918,7 +5918,7 @@ action, not `init:`.
 **Registered:** `bind_proc_verbs` (`proc_host.cpp`), where the host's `--proc-*` flags allow a
 program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document, with every
 line; a local mount that holds `proc.run`, with the lines its grant covers (§4.4, *Grants*).
-`cvc exec` has `proc-run` alone. **Lanes:** action, not `init:`.
+`cvc exec` binds them too. **Lanes:** action, not `init:`.
 
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
