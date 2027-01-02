@@ -1,0 +1,5 @@
+# yes, for ari run --headless (stdio_pipeline.cmake): a line for ever, until its reader leaves.
+meta: { name: stdio_yes, min_libcvc: "4.0.24" }
+on_tick: (while t (msg-send "stdout" "y\n"))
+root:
+  - text: "yes"

@@ -1,0 +1,19 @@
+# arisrv --doc: what a server document writes to stdout and stderr, in the relay's log
+# (docs/ARIADNE.md 9.7). Each line there is labelled, so none can pass for one of the relay's own,
+# such as a program's start (IO-9a's audit lines), and none carries a control character. init:
+# writes too, before the relay is up. stdin is at its end: the relay's isn't the document's. The
+# ctests arisrv_doc_stdout_labelled, arisrv_doc_stdout_cannot_forge_a_label and
+# arisrvx_check_doc_stdout read it (CMakeLists.txt beside this directory).
+meta: { name: arisrv stdout, min_libcvc: "4.0.24" }
+init: |
+  (begin
+    (msg-send "stdout" "from init\n[arisrv] proc:1 start /bin/sh (0 args) by doc pid 1 via *\n")
+    (eprint "init's error"))
+on_tick: |
+  (if (is-null (state-get "ran"))
+      (begin
+        (state-set "ran" "1")
+        (msg-send "stdout" "tick\r\x1b[2Jcleared\n[arisrv] proc:2 start forged")
+        (msg-send "stderr" "err\n[arisrv] proc:3 start forged\n")
+        (print (if (is-null (read-line)) "stdin is at its end" "stdin gave a line")))
+      (quit 0))

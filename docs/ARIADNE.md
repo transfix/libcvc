@@ -410,6 +410,7 @@ which sends each one to:
 | a log file, one line each, with the time: `2026-10-30 18:31:02 ari: warning: on_tick: resident [...] stopped: ...` | `--log FILE`, or the environment variable `ARIADNE_LOG=FILE`. Appended, and flushed per line. |
 | stderr, as `ari: warning: ...` | when stderr is not the terminal: `ari run doc.ari 2>warnings.txt`, a pipe, or the browser page. On a terminal, a full-screen UI owns it, so they wait for the exit. |
 | the browser page: `Module.ariadneWarning(text)` ([`web_document.h`](../inc/cvc/ariadne/web_document.h)) | ari.html shows the latest in its header. arigl-web shows it in the canvas's corner for 8 s. Both keep them in `window.ariadneWeb.warnings`. |
+| the browser page, for what a program prints: `Module.ariadneStdout(line)` and `Module.ariadneStderr(line)` | ari.html keeps the newest 200 of each in `window.ariadneWeb.stdout` and `.stderr`. A mounted module's line starts with `[<mount>] `. |
 
 When `ari run` exits it lists every warning of the run on stderr. When they already went to stderr
 as they came, it prints only how many there were. arigl's window prints each one to stderr at the
@@ -425,18 +426,25 @@ tail -f /tmp/ari.log                   # in another terminal
 ```
 
 **What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
-screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
-every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
-drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
-prints more loses the oldest, and the drain says how many in a warning. `ari run` and
-`arigl run --terminal` hand each line
-to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
-terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
-as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
-the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
-`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
-terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
-to stdout as before.
+screen, so nothing a program writes goes there, and the document's `stdin` is at its end: the keys
+are the UI's. `ari run` and `arigl run --terminal` take the document's `stdout` and `stderr` as
+lines (`line_stdio`, §9.9) and hand each to `LiveWarnings`, which labels it and sends it where a
+warning goes: to the log as `ari: print: ...` (`ari: stderr: ...` for `eprint` and `stderr`), and
+to stderr as it comes when stderr is not the terminal. A mounted module's line has the mount before
+the colon: `ari: print [includes.kid]: ...`. Otherwise `LiveWarnings` keeps the newest 200 lines
+and lists them when the screen closes. Either way it counts them at exit. Every line is escaped
+(`\xNN`, as `print` does on a terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and labelled on
+its own, warnings' lines too, so a newline in what a program prints can't start a line that looks
+like the host's. A program that prints faster than the drain takes it waits
+(§8.5): nothing is lost. An `init:` program's lines go out before the screen starts, to stdout,
+escaped when that is a terminal. `snapshot`, `check` and `test` print to stdout as before.
+
+arigl's window leaves the terminal alone, so there the document's `stdin`, `stdout` and `stderr`
+are arigl's own, as under `ari run --headless` (§9.9): bytes to a pipe or a file, escaped on a
+terminal, a mounted module's lines labelled. The rest differs in three ways: its `stdin` is at its
+end when arigl's is a terminal, whose keys are the shell's; there is no `--stdio-raw`; and when
+`stdout`'s reader leaves the window stays open, and what the document writes from then on is
+dropped, with no error in the program that wrote it. `arigl snapshot` prints as `ari snapshot` does.
 
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
@@ -1374,7 +1382,10 @@ the loader only *captures*. The host wires them:
   Ctrl-Cs within two seconds, so a handler that never quits cannot trap the user. Signals
   sent to the process reach it too (`source: "os"`) when the host collects them —
   `FtxuiBackend::RunOptions` has the hooks, and `ari` wires SIGTERM, SIGHUP, SIGINT,
-  SIGQUIT and SIGUSR1/2 to them.
+  SIGQUIT and SIGUSR1/2 to them. On Windows a console's events are the signals: Ctrl-C and
+  Ctrl-Break are `SIGINT`; closing the console, logging off and shutting down are `SIGTERM`, which
+  leaves the process about 5 s to end. One that comes before the host has taken the last of its
+  kind ends the process, so a hung host can still be stopped.
 
   ```yaml
   on_signal: |
@@ -9649,7 +9660,8 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   `init:` not run again; what it runs as is the target's to decide from that URI, so a document
   from a file or the network stays sandboxed there, with no more than the target's slot grants.
   A program the shell started in it (an action) ends at the source with *did not complete here:
-  it moved to ari at &lt;to&gt;*, and runs on there.
+  it moved to ari at &lt;to&gt;*, and runs on there. What its programs print goes to the ari they
+  run in, at the target under the application's name there.
 - **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
   `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
@@ -10084,8 +10096,9 @@ load-time lint take them without a `channels:` entry.
 Each process may carry a **binding** for the three names. A process with none keeps today's path:
 `print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
 stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
-root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
-program binds a child with **`(spawn-opts opts script)`** or
+root. A host that takes a document's stdio binds every process the document starts, its `init:`
+and its mounted modules' included, each scope's to channels of its own (§9.9); in the others the
+documents' own processes have none. A program binds a child with **`(spawn-opts opts script)`** or
 **`(spawn-isolated-opts opts script)`**, `opts` a dict:
 
 ```lisp
@@ -10121,8 +10134,18 @@ Through a bound name:
 - A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
 
 A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
-refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet:
-`snapshot` of one is a `RuntimeError` (`reason` `"channel flow"`).
+refused, as `spawn-isolated` is. A snapshot carries no binding, so what may move is a process that
+has only the one its host gave it:
+
+- The `snapshot` verb takes one, and `restore` gives the process its restorer's. It refuses a
+  process that a program rebound (`spawn-opts`), one waiting in `(read-line)` and one waiting to
+  print to a full `stdout`: a `RuntimeError` with the `reason` `"channel flow"`.
+- A sandboxed application moves to a process of its own (§6.8). The binding stays behind, and what
+  it prints from then on goes to that process's log.
+
+A program of another group (`parallel_actions`, a `spawn-isolated` child) can't wait for room in a
+channel whose home is elsewhere. What it sends to a full `stdout` is dropped and counted, and the
+document's warnings say how many.
 
 ---
 
@@ -10425,6 +10448,7 @@ the terminal with no GL, VTK, or ImGui:
 
 ```
 ari run      [flags] doc.ari [document args...]   # take over the terminal
+ari run --headless [--stdio-raw] [--stdin-bytes] [flags] doc.ari [document args...]   # in a pipe (§9.9)
 ari snapshot [flags] doc.ari [document args...]   # print a frame (--width W --height H --frames N --ansi)
 ari check    [flags] doc.ari                      # load + warnings
 ari test     [flags] doc.ari...                   # headless test run (§13)
@@ -10924,6 +10948,25 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   does not warn about the console's natives (`python-console`, `python-console-clear`) that a
   skipped `console: true` block would have given. The document must not list `python` in its
   `requires:`, and no feature of it may need the block.
+- **What Python prints.** While a host has the document's `stdout` and `stderr` (`arix run`, with a
+  screen or `--headless`, and `ariglx`'s window and `--terminal`), `sys.stdout` and `sys.stderr`
+  go where a mounted module's lines go (§9.9), under the name `python`, so they never land on a
+  drawn screen or in the middle of the document's own bytes: `[python] line`, or
+  `ari: print [python]: line` in the log. The interpreter is one per process, so its lines name no
+  document. That holds for a Python program from its first line, before its `host.run()` or without
+  one, and for the traceback of one that raises. A line with no newline waits for the rest of it,
+  until the run ends or the program flushes it (`print(..., flush=True)`, an `input()` prompt); what
+  it flushed is a line of its own there. A program that ends without a run of the host's loop, as
+  one with no document does, ends as a headless run does (§9.9): 2 seconds for what it wrote, 141 in
+  place of a 0 when its reader left or a write failed, and a line on `stderr` for what was lost.
+  - Any thread may print. Past 1 MiB that the host hasn't taken yet, `sys.stdout` waits for it (at
+    most 2 s on a thread that isn't the host's) and `sys.stderr` drops what doesn't fit; a warning
+    says what was dropped.
+  - `sys.stdout.isatty()` is false there and `fileno()` raises. A program's own bytes go out by
+    `(msg-send "stdout" ...)` in the document. C code that writes fd 1 itself, and a subprocess
+    that inherits it, still reach the terminal: capture theirs.
+  - Before the run and after it, in `snapshot`, `check` and `test`, in `arix python` and in
+    arisrvx, Python prints where it always has.
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 
@@ -10992,6 +11035,10 @@ host.run()  # the host's own loop: run's window, snapshot's frames
   `--offscreen` or `--headless` it says `"embedded"` inside a scripting host, so `Host(mode=...)`
   adopts it as `Host()` would, and `"window"` under plain `python`.
 - In `arix` the Host has no GL (its mode is `"headless"`).
+- Under `arix run --headless` a run ends when nothing is left that could run (§9.9). An `on_frame`
+  hook or a `watch` is work of each frame, so a program with one runs until it, or its document,
+  closes the run (`host.request_close()`). One that ran its frames itself, by `host.run(frames=N)`
+  or `until=`, and ends has no more of that work. A thread of the program's own doesn't hold it.
 
 **`<host> python`.** The embedded interpreter as `python3`, with the host's packages:
 `ariglx python -m pytest`, or `ariglx python -m grl_snam.ariadne live austin-freedrive`. That
@@ -11193,6 +11240,15 @@ on_tick: |
   `--set` comes after the world and the policies, so it overrides them (the worlds plan's WD0),
   and before the document, so its `ariadne.limits.*` bound `init:` too. A client that connects
   before the document has loaded still gets `init:`'s writes, live.
+- **What it prints** goes to the relay's log, `init:`'s lines included: each line as
+  `[arisrv] server document: stdout: <line>` (`stderr:` for `eprint` and `stderr`), and a mounted
+  module's as `... stdout [<mount>]: <line>`. Lines are split at every newline, escaped, and cut at
+  4 KiB (the rest follows as another line), so no text a program prints, a client's included, can
+  pass for one of the relay's own lines, such as the starts of programs (§13). A room step takes
+  100 lines or 64 KiB of them. The rest are dropped, since a program that waited for the log would
+  hold up the room's rules: the log says so at the first, the tenth and each ten times as many, and
+  the shutdown line counts them. Its `stdin` is at its end. `arisrvx check --doc` prints them as
+  `arisrvx check: --doc: stdout: <line>`.
 - **Every room step** (60 a second), `on_tick:` and the other residents run, ahead of the avatar
   holon. What they write goes out at the end of that step, which §6.5 of the roadmap calls "the
   next relay tick".
@@ -12317,6 +12373,112 @@ async def convoy():
   would wait for that step, and the step for it.
 - **Testing.** Under plain `python`, `ServerHarness(document=)` runs the document and its world
   (§9.8.6).
+
+### 9.9 In a pipe: `ari run --headless`
+
+`ari run --headless doc.ari` runs a document as a program with no UI. Its `stdin`, `stdout` and
+`stderr` (§8.5) are ari's own, so it works in a pipe on Linux, macOS and Windows:
+
+```sh
+printf 'a\nb\n' | ari run --headless cat.ari | sort
+```
+
+```yaml
+meta: { name: cat }
+on_tick: |
+  (begin
+    (set m (msg-recv "stdin"))
+    (while (not (is-null m))
+      (begin (msg-send "stdout" (get-attr m "payload")) (set m (msg-recv "stdin"))))
+    (quit))
+root:
+  - text: cat
+```
+
+Nothing is drawn, but the document is laid out each frame, so its mounted modules open and run as
+they would under a UI. `--fps` is the rate frames, and so `on_tick:`, run at (20 by default). A
+program is not held to it: between frames whatever can run runs, and when nothing can the host
+sleeps, using no CPU, until a line, a timer or a network reply comes. To handle input as it comes
+beside other work, `spawn` a program that loops on `(read-line)`.
+
+**Input.** `stdin` gives a line a message. `(msg-recv "stdin")` gives the message, its `payload` the
+line with its newline kept, so a filter that sends on what it reads changes nothing; a last line
+without a newline comes as it is. `(read-line)` gives the line without its line end, for a program
+that looks at it. `--stdin-bytes` gives the bytes as they come instead, in chunks of at most 64 KiB,
+for input that isn't text. At the end both give nil. Only the outermost document's programs read it: a mounted module's `stdin` is at its end,
+and so is `init:`'s, which can't wait for input.
+
+**Output.** What the document writes goes out byte for byte, in order, to a pipe or a file. On
+Windows too: a newline stays a newline. Toward a terminal its control characters are escaped
+(`\xNN`), unless `--stdio-raw` lets them through. Three things are never raw, with the flag or
+without it, on a terminal or in a file:
+
+- a mounted module's lines (`load:`, `mounts:`, a sandboxed application), which are split at each
+  newline, escaped, cut at 4 KiB (the rest follows as another line) and labelled with the mount:
+  `[includes.kid] line`;
+- ari's own warnings, which go to stderr as `ari: warning: ...`, a label on each line;
+- anything another document sent to this one's `stdout`, which is labelled with where it came from.
+
+So no module can write a line that isn't labelled as its own. The outermost document is trusted with
+its own output: it can print any text it likes, `[includes.kid]` included.
+
+A program that writes faster than the reader reads waits, as in any pipeline: `stdout` holds 64 KiB.
+A full `stderr` drops what doesn't fit instead, and never holds a program up. An action keeps its
+caps (`ariadne.limits.action_max_time`, 0.1 s by default, covers its wait for room too, and
+`action_max_steps`), and so do the programs it spawns. An `on_tick:` program and what it spawns have
+no such limit, so write a filter there.
+
+**The end.** The run ends when:
+
+| What happened | Exit status |
+|---|---|
+| the document called `(quit [code])` | the code, 0 without one |
+| a signal came that no `on_signal:` program takes (Ctrl-C, SIGTERM) | 128 + its number: 130, 143 |
+| `stdout`'s reader left, as `head` does, or a write to it failed | 141 (128 + SIGPIPE's 13, on Windows too) |
+| nothing is left that could run | 0, or 1 when `init:` failed |
+
+- A document with an `on_signal:` gets the signal and decides for itself: `SIGPIPE` says that
+  `stdout`'s reader left. On Windows Ctrl-C and Ctrl-Break are `SIGINT`, and closing the console,
+  logging off or shutting down are `SIGTERM`. A signal nothing takes ends `on_tick:` with the run.
+- What is left of the output has 2 seconds to go out. A reader that stopped reading, without
+  leaving, holds the exit up for that long and no longer, `stderr`'s too: the rest is lost, and ari
+  says how many bytes. After a signal, the applications in processes of their own have as long for
+  their handlers first.
+- When only that last write finds that the reader left, or that the disk is full, the status is 141
+  in place of a 0; a code the document gave stays. Why a write failed goes to `stderr`, unless it
+  is that the reader left.
+- "Nothing is left" means no program that can go on: one that waits for a key, a pointer or a
+  signal doesn't count. Neither does one that waits, with no time limit, for a message, for room
+  in a channel or for a lock, when every other program does too: a worker whose jobs are done
+  doesn't hold the run. Waiting for `stdin`, for room in `stdout` or `stderr`, or for a reply of the
+  host's, does count. An `on_tick:` always counts, and so does a call in flight, a relay the document
+  joined, a scene with a world in it and an application in a process of its own. With a `python:`
+  block, or a Python program in place of the document (§9.6), every program that hasn't ended
+  counts, as a thread of the Python may send to it. A filter that reads its input in a spawned
+  program ends when that program does.
+- A warning, a program's failure included, doesn't change the status. `init:`'s does, as nothing
+  else may ever run.
+
+`--stdio-raw` and `--stdin-bytes` are refused without `--headless`: with a screen the terminal is
+the UI's, and no document's bytes are written to it. Browser builds refuse `--headless`.
+
+**In C++** ([`document_stdio.h`](../inc/cvc/ariadne/document_stdio.h),
+[`headless.h`](../inc/cvc/ariadne/headless.h)): `AppRuntime::set_stdio` before the load gives the
+document its stdio, `edge_stdio(edge)` over the process's descriptors, `line_stdio(fn)` as labelled
+lines for a host's log, or a sink of the host's own; `run_headless` is the loop. `StdioLog` is
+`line_stdio` with a cap on each step, for a server's log. `Runtime::stdio_writer(label)` lets the
+host's other writers, an embedded interpreter's streams for one, print beside the document from any
+thread; on the host's own, what it writes goes out at once while the sink has room. A host with a
+loop of its own calls `Runtime::end_stdio_waits` once it has ended, so that the last of those don't
+wait there for a reader that stopped. `end_headless` ends a program that ran no loop by the rules
+above. A host that goes on once its reader has left passes `edge_stdio` `drop_when_gone`. One whose
+descriptors are the process's own calls the edge's `drop_stuck()` after `finish`, so nothing written
+later waits for a reader that stopped reading. A host extension that works each frame says so with
+`AppRuntime::keep_running`, and one whose threads send to the document's programs with
+`expect_messages`. Each scope's keys are its `channels.stdin`, `channels.stdout` and
+`channels.stderr`.
+
+---
 
 ## 10. Async and networking
 

@@ -12,7 +12,11 @@
 //   for the app. The host polls take_trapped() once per frame and passes each name to
 //   AppRuntime::post_signal (or gives it to FtxuiBackend::RunOptions::take_signal, which does the
 //   same); a signal the document declares no handler for is the host's to act on,
-//   conventionally by exiting with 128 + signal_number(name). On Windows nothing is trapped.
+//   conventionally by exiting with 128 + signal_number(name). On Windows a console's events come
+//   as signals (a control handler: IO-3a, ARIADNE_STDIO.md 6.5): Ctrl-C and Ctrl-Break as SIGINT;
+//   the console closing, a logoff and a shutdown as SIGTERM, for which the system leaves the
+//   process about 5 s. An event that comes before the last of its kind was taken is not ours, so
+//   the default ends a process that no longer polls.
 //
 // Signal handlers are process-wide, so nothing in libcvc routes signals by itself: only a host
 // program does, around its own loop. Routes nest, the newest going first; the app must outlive
@@ -43,6 +47,8 @@ public:
   // The name of one signal a trap route recorded for this app since the last call ("SIGTERM",
   // ...), or "" when none did. Each is taken once.
   std::string take_trapped();
+  // Whether one waits to be taken.
+  bool trapped() const noexcept { return trapped_.load() != 0; }
 
 private:
   friend struct signal_handlers; // host_signals.cpp's handlers set these
@@ -68,8 +74,15 @@ private:
   std::unique_ptr<saved> saved_;
 };
 
-// The number for a trapped signal's name; 0 for any other name.
+// The number for a trapped signal's name; 0 for any other name. On Windows, SIGINT's and
+// SIGTERM's.
 int signal_number(const std::string &name);
+
+// Ignore SIGPIPE for the whole process: for a host's main, before it starts a thread or writes a
+// stream (ARIADNE_STDIO.md 6.5). A write whose reader has left then fails with EPIPE, in any
+// thread, and the host ends by its own rule. A program the host runs gets SIGPIPE's default back
+// (cvc::process). Does nothing on Windows and WASI, which have no SIGPIPE.
+void ignore_sigpipe();
 
 } // namespace ariadne
 } // namespace cvc

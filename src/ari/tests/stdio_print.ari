@@ -1,0 +1,17 @@
+# What a document's programs write, on a host with no stdio of its own to give: ari snapshot, check
+# and test, natively and in the wasm ari (CI's ari-wasm job, under node), print it to stdout as they
+# always have, init:'s lines too. `ari run --headless` prints the same bytes, and browser builds
+# refuse it (docs/ARIADNE.md 9.9).
+meta: { name: stdio print, min_libcvc: "4.0.24" }
+init: (print "from init" 1)
+on_tick: |
+  (if (is-null (state-get "ran"))
+      (begin (print "from a tick") (state-set "ran" "1"))
+      #f)
+root:
+  - text: stdio print
+tests:
+  a_program_prints: |
+    (begin
+      (print "from a test")
+      (assert (is-null (read-line)) "stdin is at its end"))

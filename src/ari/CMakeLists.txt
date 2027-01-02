@@ -139,6 +139,31 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                COMMAND arix check ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_error.ari")
       set_tests_properties(arix_python_error PROPERTIES
                            PASS_REGULAR_EXPRESSION "python_error.ari \\(python: source\\).*ZeroDivisionError")
+      # Python's print and sys.stderr under --headless: labelled lines among the document's own, so
+      # neither cuts the other's bytes in half (tests/python_stdio.cmake says what comes out).
+      add_test(NAME arix_python_stdio
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:arix>"
+                       "-DRUN:STRING=run;--headless" "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_stdio.cmake")
+      # What a Python program wrote before it ended, or raised, with the loop never run; and one
+      # whose work is each frame's, which its document's having none doesn't end.
+      add_test(NAME arix_python_ends
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:arix>"
+                       "-DRUN:STRING=run;--headless" "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_ends.cmake")
+      add_test(NAME arix_python_frames
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       on_frame)
+      add_test(NAME arix_python_watch
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       watch)
+      # One that ran its frames itself and ended, and one whose host.run() comes after them.
+      add_test(NAME arix_python_batch
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       batch)
+      add_test(NAME arix_python_batch_run
+               COMMAND arix run --headless ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_frames.py"
+                       batch run)
       add_test(NAME arix_python_interpreter
                COMMAND arix python -c "import _arihost; print(_arihost.host(), _arihost.attached())")
       set_tests_properties(arix_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION "arix False")
@@ -147,7 +172,13 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
                            PASS_REGULAR_EXPRESSION "scripting hosts, arix, ariglx or arisrvx")
       cvc_ariadne_python_test_properties(arix_python_block arix_python_two_apps arix_python_program
                                          arix_python_error arix_python_interpreter
-                                         arix_matplotlib_backend)
+                                         arix_matplotlib_backend arix_python_stdio
+                                         arix_python_ends arix_python_frames arix_python_watch
+                                         arix_python_batch arix_python_batch_run)
+      set_tests_properties(arix_python_batch PROPERTIES TIMEOUT 120
+                           PASS_REGULAR_EXPRESSION "ran 9" FAIL_REGULAR_EXPRESSION "went on")
+      set_tests_properties(arix_python_batch_run PROPERTIES TIMEOUT 120
+                           PASS_REGULAR_EXPRESSION "ran 9.*went on to 30")
       set_property(TEST arix_matplotlib_backend APPEND PROPERTY
                    ENVIRONMENT "MPLCONFIGDIR=${CMAKE_CURRENT_BINARY_DIR}/mplconfig")
       # The py_console component over a document's console: true (arix test), the natives'
@@ -450,6 +481,20 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   add_dependencies(ari_test_command_test ari)
   gtest_discover_tests(ari_test_command_test
                        PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # ari run --headless end to end (ari_stdio_test.cpp, ARIADNE_STDIO.md IO-3), and its pipelines,
+  # which CMake runs so that they need no shell.
+  add_executable(ari_stdio_test ari_stdio_test.cpp)
+  target_link_libraries(ari_stdio_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_definitions(ari_stdio_test PRIVATE
+                             ARI_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+  add_dependencies(ari_stdio_test ari)
+  gtest_discover_tests(ari_stdio_test PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  add_test(NAME ari_stdio_pipeline
+           COMMAND ${CMAKE_COMMAND} -DARI=$<TARGET_FILE:ari>
+                   -DDOCS=${CMAKE_CURRENT_SOURCE_DIR}/tests
+                   -DWORK=${CMAKE_CURRENT_BINARY_DIR}/stdio_pipeline
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio_pipeline.cmake)
+  set_tests_properties(ari_stdio_pipeline PROPERTIES SKIP_REGULAR_EXPRESSION "skipped: ari was built")
   # An application moved between two ari through a relay (ari_move_test.cpp, ARIADNE_SHELL_SH17.md
   # 4.15): arisrv beside ari when this build has it (else the test skips).
   add_executable(ari_move_test ari_move_test.cpp)
@@ -855,8 +900,8 @@ if(EMSCRIPTEN)
     -sEXPORTED_FUNCTIONS=_main,_ftxui_on_resize)
   # CI's network checks (ci.yml, "ari terminal backend (wasm, node)") run tests/net_probe.ari and
   # tests/l4_frames.ari against tests/net_probe_server.py, and tests/l4_ws.ari against
-  # tests/ws_probe_server.py, under node, and its canvas check tests/canvas_terminal.ari: the
-  # documents go into MEMFS at /tests. Off by default, so
+  # tests/ws_probe_server.py, under node, its canvas check tests/canvas_terminal.ari and its stdio
+  # check tests/stdio_print.ari: the documents go into MEMFS at /tests. Off by default, so
   # the published page does not carry them.
   option(CVC_ARI_WASM_TEST_DOCS "Embed src/ari/tests at /tests in the wasm ari (CI)" OFF)
   if(CVC_ARI_WASM_TEST_DOCS)
@@ -866,7 +911,8 @@ if(EMSCRIPTEN)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/oidc_probe.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_frames.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_ws.ari"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari")
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio_print.ari")
   endif()
   # ari_tvision: the same runner and document on the tvision desktop (movable, overlapping
   # windows, a menu bar and a status line), when libcvc has the tvision backend: on wasm that is

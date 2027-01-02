@@ -21,14 +21,19 @@
 //   the input; so no message ends in a CRLF, and nothing after a ^Z line arrives;
 // - the escaper: escaping the chunks one at a time gives what escaping the whole gives, so a CR
 //   before an LF and a character split across chunks come out as they would whole; and the
-//   output holds no C0 or C1 control but '\n' and '\t' and a CR before an LF.
+//   output holds no C0 or C1 control but '\n' and '\t' and a CR before an LF;
+// - labelled output (S10): every line starts with the label and is no longer than its maximum;
+//   it holds no control but '\t', no U+2028 or U+2029; and the lines give back the text, escaped,
+//   so nothing a program writes makes a line without its label, and nothing is lost.
 
 #include "fuzz_harness.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/stdio_edge.h>
+#include <cvc/state/state_exec/utf8.h>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -147,6 +152,71 @@ void check_escaper(std::string_view text, std::string_view cuts) {
   }
 }
 
+// What one line of a program's text is in a host's labelled log, written from the rules: each
+// malformed byte, control but '\t', line separator and bidi control as \\xNN.
+std::string line_reference(std::string_view line) {
+  static const char hex[] = "0123456789abcdef";
+  std::string out;
+  for (std::size_t at = 0; at < line.size();) {
+    char32_t cp = 0;
+    std::size_t len = 1;
+    const bool ok = cvc::state_exec::utf8::decode(line, at, cp, len);
+    const bool turns = cp == 0x61c || cp == 0x200e || cp == 0x200f ||
+                       (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+    if (!ok || (cp < 0x20 && cp != '\t') || (cp >= 0x7f && cp <= 0x9f) || turns)
+      for (std::size_t i = at; i < at + len; ++i) {
+        const auto c = static_cast<unsigned char>(line[i]);
+        out += {'\\', 'x', hex[c >> 4], hex[c & 15]};
+      }
+    else
+      out += line.substr(at, len);
+    at += len;
+  }
+  return out;
+}
+
+void check_labels(std::string_view text, std::size_t max) {
+  const std::string label = "a b";
+  const std::string out = cvc::state_exec::label_stdio_lines(label, text, max);
+  const std::string start = "[" + label + "] ";
+  // Each source line, and the pieces that must rejoin to it.
+  std::vector<std::string> expect;
+  for (std::size_t at = 0; at < text.size();) {
+    const std::size_t nl = text.find('\n', at);
+    std::string_view line = text.substr(at, nl == std::string_view::npos ? nl : nl - at);
+    if (nl != std::string_view::npos && !line.empty() && line.back() == '\r')
+      line.remove_suffix(1);
+    expect.push_back(line_reference(line));
+    at = nl == std::string_view::npos ? text.size() : nl + 1;
+  }
+  std::size_t k = 0;
+  std::string piece;
+  std::size_t pieces_of = 0;
+  for (std::size_t at = 0; at < out.size();) {
+    const std::size_t nl = out.find('\n', at);
+    require(nl != std::string::npos);
+    const std::string_view line = std::string_view(out).substr(at, nl - at);
+    at = nl + 1;
+    require(line.substr(0, start.size()) == start);
+    const std::string_view body = line.substr(start.size());
+    require(body.size() <= std::max<std::size_t>(max, 16)); // one character's escape is 16 at most
+    require(k < expect.size());
+    piece += body;
+    ++pieces_of;
+    require(piece.size() <= expect[k].size());
+    if (piece.size() == expect[k].size()) {
+      require(piece == expect[k]);
+      ++k;
+      piece.clear();
+      pieces_of = 0;
+    } else {
+      require(!body.empty()); // cut only because it was full
+    }
+  }
+  require(k == expect.size());
+  require(pieces_of == 0);
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
@@ -161,6 +231,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   check_splitter(rest, cuts, (mode & 1) != 0, (mode & 2) != 0, max);
   check_splitter(rest, cuts, false, false, cvc::state_exec::kStdioCapacityBytes);
   check_escaper(rest, cuts);
+  check_labels(rest, max);
+  check_labels(rest, cvc::state_exec::kStdioLineBytes);
   return 0;
 }
 
@@ -174,5 +246,7 @@ std::vector<std::string> cvc_fuzz_seeds() {
                                    "bell\r\x9b\xe2\x82\xac\xf0\x9f\x98\x80",
       std::string("\x00\x80", 2) + "cut \xe2\x82 sequence \xf0\x9f\x98 and \xc3",
       std::string("\x02\x08", 2) + "\x1a\n",
+      std::string("\x00\x14", 2) +
+          "x\n[arisrv] proc:1 start\r\n\xe2\x80\xa8[a b] y\xe2\x80\xae\n\n",
   };
 }

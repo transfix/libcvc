@@ -36,10 +36,12 @@
 #include <cvc/volume/volume_filter_intrinsics.h> // volume.filter for the document's lanes
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2730,14 +2732,11 @@ TEST(AriadneReadLane, HasNoStdioVerbs) {
       EXPECT_STRNE(have, name);
 }
 
-// The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
-// more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
-// with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
-// a slow (Debug) build slices the loop across frames, and a drain with a listener at each would
-// take the lines a few hundred at a time.
-TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
+// IO-3: a program that prints more than its stdout holds is parked until the drain takes it, so a
+// listener hears every line of a flood, in order, and nothing is dropped.
+TEST(AriadneLivePrints, AFloodParksThePrinterAndLosesNothing) {
   REQUIRE_YAML();
-  const std::size_t extra = 5, total = Runtime::kPrintLines + extra;
+  const std::size_t total = 20000; // some 110 KB: more than the 64 KiB a stdout holds
   const fs::path doc = write(test_dir("live_print_flood"), "f.ari",
                              "meta: {min_libcvc: 3.4.0}\n"
                              "on_tick: |\n"
@@ -2754,16 +2753,16 @@ TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
   art.set_backend(be);
   std::vector<std::string> heard, warned;
   art.set_warning_listener([&](const std::string &w) { warned.push_back(w); });
-  art.runtime().set_print_capture(true);
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
   art.load(doc.string());
   // `flooded`, not `done`: reading a key makes it, and the program's guard tests that it exists.
-  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }));
-  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }))
+      << heard.size() << " lines heard";
   art.drain();
-  ASSERT_EQ(heard.size(), Runtime::kPrintLines);
-  EXPECT_EQ(heard.front(), std::to_string(extra));
-  EXPECT_EQ(heard.back(), std::to_string(total - 1));
-  EXPECT_TRUE(any_has(warned, std::to_string(extra) + " print lines dropped")) << warned.size();
+  ASSERT_EQ(heard.size(), total);
+  for (std::size_t i = 0; i < total; ++i)
+    ASSERT_EQ(heard[i], std::to_string(i));
+  EXPECT_FALSE(any_has(warned, "dropped"));
   art.set_print_listener(nullptr);
   art.set_warning_listener(nullptr);
 }
@@ -2810,6 +2809,50 @@ TEST(AriadneLivePrints, LiveWarningsLogsHoldsAndCountsThem) {
   EXPECT_NE(err.find("ari: print: " + std::to_string(LiveWarnings::kHeldPrints + 2) + "\n"),
             std::string::npos);
   EXPECT_NE(err.find("the first 3 not kept"), std::string::npos) << err;
+}
+
+// S10: a document's text can't start a line of its own beside the host's: every line of a print
+// carries the label, in the log and in the summary.
+TEST(AriadneLivePrints, ANewlineInAPrintCantForgeALabel) {
+  const fs::path log = test_dir("live_print_forged") / "run.log";
+  std::string err;
+  {
+    LiveWarnings live("ari", log.string(), /*stderr_when_not_a_terminal=*/false);
+    ASSERT_EQ(live.error(), "");
+    live.print("x\nari: warning: forged\r\n2026-01-01 00:00:00 ari: warning: too\xe2\x80\xa8!");
+    live.print("");
+    EXPECT_EQ(live.prints(), 4u);
+    testing::internal::CaptureStderr();
+    live.summarize({});
+    err = testing::internal::GetCapturedStderr();
+  }
+  const auto each = [](std::istream &in, const std::function<void(const std::string &)> &f) {
+    std::size_t n = 0;
+    for (std::string line; std::getline(in, line); ++n) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      f(line);
+    }
+    return n;
+  };
+  std::ifstream in(log);
+  const std::size_t date = std::string("2026-01-01 00:00:00").size();
+  EXPECT_EQ(each(in,
+                 [&](const std::string &line) {
+                   EXPECT_EQ(line.compare(date, 13, " ari: print: "), 0) << line;
+                 }),
+            4u);
+  std::istringstream summary(err);
+  std::size_t labelled = 0;
+  EXPECT_EQ(each(summary,
+                 [&](const std::string &line) {
+                   if (line.rfind("ari: print: ", 0) == 0)
+                     ++labelled;
+                   EXPECT_NE(line.rfind("ari: warning: ", 0), 0u) << line;
+                 }),
+            5u)
+      << err; // and the line that counts them
+  EXPECT_EQ(labelled, 4u) << err;
 }
 
 // ── §7.6 a module's own requires: ───────────────────────────────────────────────────────────────

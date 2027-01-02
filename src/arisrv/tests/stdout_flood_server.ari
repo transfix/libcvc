@@ -1,0 +1,12 @@
+# arisrv --doc: a server document that writes 5000 lines in one room step. The relay's log takes a
+# step's share of them, says that it dropped the rest, and counts them as it shuts down; the
+# document doesn't wait (ctest arisrv_doc_stdout_is_capped).
+meta: { name: arisrv stdout flood, min_libcvc: "4.0.24" }
+on_tick: |
+  (if (is-null (state-get "ran"))
+      (begin
+        (state-set "ran" "1")
+        (set i 0)
+        (while (< i 5000) (begin (print (str-concat "row " i)) (set i (+ i 1))))
+        (state-set "wrote" "1"))
+      (if (= (state-get "wrote") "1") (begin (print "after the flood") (quit 0)) #f))

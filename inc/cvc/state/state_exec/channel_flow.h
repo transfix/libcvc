@@ -111,6 +111,9 @@ bool is_channel_close_code(std::string_view code) noexcept;
 struct channel_end {
   std::string code;
   std::string reason;
+  /// It was closed again since, which changes nothing else: a program's msg-close of a stdin whose
+  /// input had ended, say.
+  bool again = false;
 };
 
 /// The exception a receive on a channel closed with a code other than done raises once it has

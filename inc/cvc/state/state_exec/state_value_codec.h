@@ -229,6 +229,9 @@ struct restore_env {
   /// the process here (its identity, caps, priority and parent), and refuses the restore by
   /// throwing, with nothing restored. restore_family does not call it.
   std::function<void(process &)> admit;
+  /// When given, the process's stdin, stdout and stderr (IO-3): its new host's, in place of the
+  /// ones its snapshot left behind (family_options::host_stdio).
+  stdio_ptr stdio;
 };
 /// Called before a decoded process is restored, with the process as decoded and the pid it gets:
 /// once for restore_with, once per context group for restore_family (with the group's first

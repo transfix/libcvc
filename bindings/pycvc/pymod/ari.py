@@ -597,6 +597,7 @@ class Host:
         """Call ``fn(dt)`` every frame, after the document's programs ran and before the draw: where
         a simulation steps and pushes what it computed. Usable as a decorator."""
         self._frame_hooks.append(fn)
+        self._keep_running()
         return fn
 
     def watch(self, key: str, fn: Callable | None = None, *, tree: bool = False):
@@ -607,7 +608,16 @@ class Host:
             return lambda f: self.watch(key, f, tree=tree)
         path = self._path(key)
         self._watches.append([key, path, tree, fn, self._snapshot(path, tree)])
+        self._keep_running()
         return fn
+
+    def _keep_running(self, on: bool = True):
+        """Tell a scripting host whose run ends when nothing is left to do (``arix run
+        --headless``) whether this program has work every frame: with some, it closes the document
+        itself."""
+        keep = getattr(self._host, "keep_running", None) if self.embedded else None
+        if keep is not None:
+            keep(on)
 
     def _guard_function(self, fn):
         @functools.wraps(fn)
@@ -969,6 +979,8 @@ class Host:
         Returns the document's exit code."""
         if self.embedded and frames is None and until is None and realtime is None:
             self._check_open()
+            if self._frame_hooks or self._watches:
+                self._keep_running()  # a run of some frames before this one ended their work
             return int(self._host.run())  # the scripting host's own loop
         dt = 1.0 / fps if fps > 0 else 1.0 / 60.0
         if realtime is None:  # unpaced, an open-ended headless loop would spin a core
@@ -990,6 +1002,7 @@ class Host:
                 rest = dt - (time.perf_counter() - t0)
                 if rest > 0:
                     time.sleep(rest)
+        self._keep_running(False)  # its frames are run: the program may end without closing it
         return self.exit_code()
 
     def step(self, dt: float = 1.0 / 60.0) -> None:

@@ -3,11 +3,12 @@
 #
 # A document's print never drives the user's terminal (the ariadne-stdio design, F1 and S3): DOC
 # (print_escape.ari) prints an OSC 2 title from init:, before the screen, and from on_tick:, while
-# `ari run --backend BACKEND` owns the screen, in a tmux pane of its own.
-#   1. The pane's title is neither: init:'s line reached the terminal escaped, and on_tick:'s
-#      went to the log (IO-Q10).
-#   2. The log (--log) has on_tick:'s line, escaped and labelled.
-#   3. At exit, the summary counts the line and lists it, escaped.
+# `ari run --backend BACKEND` owns the screen, in a tmux pane of its own. on_tick: also sends one to
+# stdout with msg-send and one to stderr with eprint.
+#   1. The pane's title is none of them: init:'s line reached the terminal escaped, and on_tick:'s
+#      went to the log (IO-Q10, S4).
+#   2. The log (--log) has on_tick:'s three lines, escaped and labelled.
+#   3. stderr, a file here, has them too, and at exit the summary counts them.
 # Exits 77 (skipped) without tmux or without the backend in this ari.
 set -euo pipefail
 ari=$1 doc=$2 backend=$3
@@ -58,13 +59,20 @@ sleep 0.5
 case $(title) in
   *init-title*) fail "init:'s print retitled the terminal" ;;
   *tick-title*) fail "on_tick:'s print retitled the terminal" ;;
+  *sent-title*) fail "on_tick:'s msg-send to stdout retitled the terminal" ;;
+  *err-title*) fail "on_tick:'s eprint retitled the terminal" ;;
 esac
 grep -qF 'ari: print: "\x1b]2;tick-title\x07"' "$log" || fail "the log has no escaped line"
+grep -qF 'ari: print: \x1b]2;sent-title\x07' "$log" || fail "the log has no line for msg-send's"
+grep -qF 'ari: stderr: "\x1b]2;err-title\x07"' "$log" || fail "the log has no line for eprint's"
 if grep -q $'\x1b' "$log"; then fail "the log has an ESC"; fi
 
 tmux -L "$sock" send-keys -t ari C-c
 wait_for "ari-exited" || fail "ari did not quit on Ctrl-C"
-grep -qF "1 line printed while the document ran" "$err" || fail "the summary did not count it"
-grep -qF 'ari: print: "\x1b]2;tick-title\x07"' "$err" || fail "the summary did not list it"
+grep -qF "2 lines printed while the document ran" "$err" || fail "the summary did not count them"
+grep -qF "1 line written to stderr while the document ran" "$err" ||
+  fail "the summary did not count eprint's"
+grep -qF 'ari: print: "\x1b]2;tick-title\x07"' "$err" || fail "stderr has no line for print's"
+grep -qF 'ari: stderr: "\x1b]2;err-title\x07"' "$err" || fail "stderr has no line for eprint's"
 if grep -q $'\x1b' "$err"; then fail "stderr has an ESC"; fi
 echo "ok: $backend"

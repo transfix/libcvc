@@ -1275,13 +1275,17 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
 // is drawn or posted, IS-4). With a spawn set for the caller's owner the set places it in one of
 // its groups; without one it runs here. The pid comes back at once, or when the copy ends.
 // spawn-isolated's child once its options are made: placed by its owner's spawn set, else here,
-// with `child_args` copied first (when given). A child bound to a channel (IO-2) runs here too:
-// its keys are this group's, and a set would place it in another.
+// with `child_args` copied first (when given). A child bound to a program's channel (IO-2) runs
+// here too: its keys are this group's, and a set would place it in another. The host's own keys
+// don't hold it back (IO-3): its messages on them go to their home, where a full one drops and
+// counts them, as any send from another group.
 value_t spawn_isolated_with(intrinsics_context *ctx, exec_context *cx, const std::string &script,
                             execute_options opts, bool clamped, const value_t *child_args) {
-  const bool bound = opts.stdio && (opts.stdio->in.k == stdio_slot::kind::channel ||
-                                    opts.stdio->out.k == stdio_slot::kind::channel ||
-                                    opts.stdio->err.k == stdio_slot::kind::channel);
+  const auto programs = [](const stdio_slot &s) {
+    return s.k == stdio_slot::kind::channel && !s.host_owned;
+  };
+  const bool bound = opts.stdio && (programs(opts.stdio->in) || programs(opts.stdio->out) ||
+                                    programs(opts.stdio->err));
   auto place = [ctx, script = script, opts = std::move(opts), clamped,
                 bound](std::optional<value_t> copied) mutable -> value_t {
     if (clamped)
@@ -2322,6 +2326,7 @@ value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string
   count_message(ctx, payload.size());
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
+                                {"scope", value_t(ctx->root_path)}, // the sender's (5.3 item 4)
                                 {"content_type", value_t(sent.content_type)},
                                 {"payload", sent.received}});
   value_t reply =
@@ -2359,12 +2364,13 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
   const send_gate gate = ctx->sched->check_send(key, bytes);
   if (gate == send_gate::closed) {
     const channel_end *end = ctx->sched->channel_closed(key);
-    throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}}));
+    throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}, false}));
   }
   if (gate == send_gate::full)
     throw dsl_exception(stdio_refused_error(verb, key));
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
+                                {"scope", value_t(ctx->root_path)}, // the sender's (5.3 item 4)
                                 {"content_type", value_t(std::string("text/plain"))},
                                 {"payload", value_t(std::move(line))}});
   if (gate == send_gate::park) {
@@ -2525,6 +2531,7 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     const state_ptr node = make_node(ctx, path, pins.get());
     value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                   {"path", value_t(path)},
+                                  {"scope", value_t(ctx->root_path)}, // it has a policy (5.3)
                                   {"content_type", value_t(content_type)},
                                   {"payload", sent.received}}); // as an open send's (below)
     value_t reply =
@@ -2589,6 +2596,10 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     std::vector<std::pair<std::string, value_t>> env_entries;
     env_entries.emplace_back("status", value_t(status_str));
     env_entries.emplace_back("path", value_t(result.resolved_path));
+    // A channel with a policy says who sent each message (5.3 item 4); one without keeps the
+    // envelope it always had (R8).
+    if (ctx->sched->channel_declared(key))
+      env_entries.emplace_back("scope", value_t(ctx->root_path));
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", sent.received);
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
@@ -2803,6 +2814,13 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
                                      "stderr, got " +
                                      opt.type_name());
   const auto writes = [](stdio_name n) { return n != stdio_name::in; };
+  // The caller's slot `from` as the child's `to`: one of the host's remembers whose name it is.
+  const auto taken = [&](stdio_name from, stdio_name to) {
+    stdio_slot s = (*parent)[from];
+    const stdio_name whose = s.taken_from.value_or(from);
+    s.taken_from = s.host_owned && whose != to ? std::optional(whose) : std::nullopt;
+    return s;
+  };
   stdio_slot slots[3];
   if (parent)
     for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
@@ -2837,7 +2855,7 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
         if (writes(from) != writes(n))
           throw dsl_error("PermissionError", where + " can't be the caller's " + *name +
                                                  " (stdin reads; stdout and stderr write)");
-        slot = parent ? (*parent)[from] : stdio_slot::host();
+        slot = parent ? taken(from, n) : stdio_slot::host();
         continue;
       }
       // A key of the caller's own binding, as (stdio) gives it: taken back as that slot, of the
@@ -2852,7 +2870,7 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
             throw dsl_error("PermissionError", where + " can't be '" + *name + "', the caller's " +
                                                    to_string(m) +
                                                    " (stdin reads; stdout and stderr write)");
-          slot = ps;
+          slot = taken(m, n);
           own = true;
           break;
         }

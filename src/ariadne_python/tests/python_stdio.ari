@@ -1,0 +1,22 @@
+# Python that prints under arix run --headless (ctest arix_python_stdio): sys.stdout, sys.stderr,
+# their buffers and a thread's print come out as labelled lines among the document's own.
+meta: { name: python stdio, min_libcvc: "4.0.24" }
+python: |
+  import atexit, sys, threading
+  print("from the block")
+  print("two\n[includes.kid] forged \x1b[2J")
+  sys.stdout.write("no ")
+  sys.stdout.write("newline yet\n")
+  sys.stdout.buffer.write(b"bytes \xff\n")
+  sys.stdout.buffer.flush()
+  print("an error", file=sys.stderr)
+  t = threading.Thread(target=lambda: print("from a thread"))
+  t.start()
+  t.join()
+  print("a terminal:", sys.stdout.isatty())
+  print("x" * (3 << 20))  # past what waits for the host: it waits, and loses nothing
+  print("the end", end="")
+  atexit.register(lambda: print("\nafter the run"))
+on_tick: (begin (msg-send "stdout" "the document's\n") (quit))
+root:
+  - text: python stdio

@@ -2947,7 +2947,15 @@ cvc::state_exec::run_with_stdio(sched, pump, edge);  // then edge.write / edge.s
 Order is kept within one name, not across them: with `2>&1`, an `eprint` can come out before
 the `print` made just before it.
 
-A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
+A process with a binding can't be migrated, or snapshotted by its host (`scheduler::snapshot`,
+`async_scheduler::snapshot` and `snapshot_family`), yet (`move_refusal::channel_flow`): a
+snapshot carries no binding, and nothing would give the process one back. The `snapshot` verb
+takes a process whose three slots are all its host's own edge keys (`stdio_pump::binding`), since
+its `restore` gives the process the restorer's binding, as `spawn` does; those keys' state is the
+host's, so it is no refusal either, though an unchrooted program has them under its root. The verb
+still refuses a slot rebound to another channel or to `"null"`, one given its host's other output
+(`(dict "stderr" "stdout")`), a sender parked on a full stdout or stderr, and a read of stdin under
+way.
 
 ### A Script's Command Line (`argv` and `parse-args`)
 
@@ -4115,7 +4123,8 @@ whose `pid` names the process, and the process goes on, `end` or not. The reason
 `"async call"` (one in flight, which can't resume after a restore), `"holder"` and
 `"lock wait"`, `"data work"`, `"shared"` (the isolation walk found a value it holds that another
 process reaches, as a fork's child shares its parent's frames), `"channel flow"` (a channel with
-IO-1 state, a `tee:`'s target included, or a bound stdin, stdout or stderr); then `"unwritable"` (the codec refused a value: a generator other than a range, a
+IO-1 state, a `tee:`'s target included; a stdin, stdout or stderr bound anywhere but the host's
+own edge; a read of that stdin under way, or a print parked on its full stdout or stderr); then `"unwritable"` (the codec refused a value: a generator other than a range, a
 host object), and `"too big"` (more bytes than the caller may allocate at once,
 `limits.max_alloc_bytes`).
 
@@ -4160,8 +4169,9 @@ gives it the restorer's identity, `restore_env::admit` in `state_value_codec.h`:
 - the restorer's natives, from its spawn context as a spawned child's (without one the bare
   builtins, or `make_spawn_context()`'s when the restorer's stdio is bound, as `spawn` gives): a
   native the snapshot's process had that the restorer's children lack is unbound;
-- the restorer's stdio binding, as `spawn` copies it (a bound process can't be snapshotted, so a
-  snapshot has none);
+- the restorer's stdio binding, as `spawn` copies it (a snapshot has none: the verb takes a
+  bound process only when its binding is its host's own edge, which a restore in that host gives
+  back);
 - each limit the lower of the snapshot's and the restorer's (`max_steps`, `max_time`,
   `max_step_time`, `max_memory`, `max_messages`, `max_message_bytes`, `max_alloc_bytes`,
   `heap_check_steps`), and an async rate no lower than the restorer's;

@@ -42,6 +42,7 @@
 namespace cvc::state_exec {
 
 class scheduler_base;
+struct process_info;
 
 /// Design 6.4's policy for a key an edge owns: stdin and stdout `wait`, stderr `drop`, each
 /// 64 KiB of payload bytes.
@@ -50,6 +51,13 @@ channel_flow_policy default_stdio_policy(stdio_name n) noexcept;
 /// The bytes a stdio message carries: a string's or bytes' own, and any other value as it prints
 /// (to_string); a msg-send envelope's (a dict with a `payload`) its payload's.
 std::string stdio_payload(const value_t &msg);
+
+/// The scope a stdio message was sent from: its sender's root path ("" for a program with no
+/// root), which the runtime adds to the envelope of a send on a bound stdio name, or on any
+/// channel with a policy (5.3 item 4). Nothing a program sends can set it: a program's data is
+/// the envelope's payload. None when the message has none (a host's post, or a send on a key
+/// with no policy), which an edge treats as another document's, never the outermost's.
+std::optional<std::string> stdio_scope(const value_t &msg);
 
 /// A stdin message as an edge posts it: the envelope a msg-send makes ({status "delivered" path
 /// content_type payload}), text/plain for a string, application/octet-stream for bytes.
@@ -61,7 +69,9 @@ public:
     std::string in, out, err;
   };
 
-  /// A pump over `sched` with the host's three keys.
+  /// A pump over `sched` with the host's three keys. An empty `in` is a host with no stdin to
+  /// give (under a full-screen UI, a relay's document): the binding's stdin is a null slot, so
+  /// read-line gives nil at once, and feed, end_stdin and stdin_used do nothing.
   stdio_pump(scheduler_base &sched, keys_t keys);
 
   /// The binding for the processes the host starts: a host-owned channel slot on each key.
@@ -75,6 +85,14 @@ public:
   /// on its key now. A first use through a copy of the binding (a child whose binding spawn-opts
   /// rebuilt) counts too: any first use declares 6.4's policy on the key.
   bool stdin_used() const;
+
+  /// Whether `p` waits for something this pump's edge brings, which always comes or ends the
+  /// wait: input on stdin (it receives on the stdin key, "msg <key>": a message, or the input's
+  /// end), or room on stdout or stderr (a sender parked on the full key, "send <key>": the
+  /// writer's room, or its consumer gone). A host that ends a run once nothing can wake what is
+  /// left (run_with_stdio's may_end, cvc exec's) counts only these as wakeable. A wait on any
+  /// other channel, a stdin a process rebound to a channel of its own included, is not one.
+  bool waits_on_edge(const process_info &p) const;
 
   /// Deliver held stdin messages (strings, bytes, or envelopes) from the front of `held` while
   /// stdin takes them: open, with room, or a receiver waiting. Stops at the first that does not

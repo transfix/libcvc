@@ -22,8 +22,10 @@ waits for Joe. IO-2's core is built too: the binding
 scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exec/stdio_pump.h);
 [ARIADNE.md](../ARIADNE.md) §8.5). Its open questions took the recommended defaults
 (`stdio-defaults-2026-12-25`), which Joe may still change. The `cvc exec` and pycvc edges are
-IO-2b and IO-2c; until IO-3, a document's own processes have no binding, so 5.1's first bullet
-waits for it. The prior-art survey is
+IO-2b and IO-2c. IO-3 gives a document's own processes their binding, 5.1's first bullet: IO-3a is
+the edge's part, IO-3b `ari run --headless` and the full-screen rule ([ARIADNE.md](../ARIADNE.md)
+§9.9), IO-3c the other hosts (arigl's window, §2.4; arisrv's log, §9.7; arix's Python, §9.6; ari's
+page). The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -596,6 +598,11 @@ channels:
   text can't set it.
 - The edge uses it to label lines (S10) and to decide what is escaped (S3).
 - Channels without a policy keep today's envelope.
+- **Built in IO-3a**, as the envelope's `scope`. `stdio_edge_sink` compares it with the outermost
+  document's scope: that document's own text goes out as it is (raw toward a terminal only with
+  the raw option), and any other's is split, labelled and escaped. A message with no scope (a
+  host's post) is treated as another document's. A mount's own keys are always labelled, whatever
+  scope a message there claims.
 
 ### 5.4 The host edge: where channels meet the OS
 
@@ -618,6 +625,28 @@ Only the outermost document's (or `cvc exec`'s script's) three channels touch OS
   SH17a's logger does.
 - **The edge is the only reader of `stdout` at the top.** A program that wants to capture its own
   output rebinds a process or a mount. It doesn't race the edge.
+- **Built in IO-3b** ([ARIADNE.md](../ARIADNE.md) §9.9): `--headless` is a flag of `ari run`, not a
+  command. The runtime binds each scope's programs as they start and empties the scope's channels
+  into the host's sink at the drain (`Runtime::set_stdio`), so the two full-screen hosts and the
+  headless one differ only in the sink. `print`'s capture (`PrintQueue`, `take_print_lines`) is
+  gone: a flood waits for the drain rather than losing its oldest lines.
+- **Built in IO-3c**, the other hosts, each a sink of `Runtime::set_stdio`:
+  - `arigl`'s window has an edge of its own, before the document loads. It never sends raw bytes to
+    a terminal. A reader that leaves closes neither the window nor the document's `stdout`: what is
+    written there after it is dropped (`stdio_edge_sink_options::drop_when_gone`). Closing the
+    channel made every later `print` raise, which stopped an `on_tick:` that prints for good.
+  - A server document has `StdioLog`: a room step writes 100 lines or 64 KiB, and the rest are
+    dropped and counted. A server's rules may not wait for their own log, so R3 gives way to S5
+    here. The labels start at `init:`, in `arisrvx check` too.
+  - Python's `sys.stdout` and `sys.stderr`, in `arix` and `ariglx`, go through
+    `Runtime::stdio_writer`: the same sink, labelled `python`. The interpreter is the process's, so
+    its lines name no document. Bytes that C code writes to fd 1 are not caught.
+  - ari's page hears each line of `stdout` and `stderr` (`Module.ariadneStdout`,
+    `Module.ariadneStderr`). A page has no stdin to give and refuses `--headless`; its edge would
+    run inline, as every Emscripten and WASI build's does.
+- **Mounted modules until IO-4** are drained by the same edge, labelled with the mount and escaped:
+  to the log under a UI, to fds 1 and 2 under `--headless`. IO-4's `stdio:` replaces that default.
+- **`on_stdin:`** is not built. A spawned `(read-line)` loop does the same.
 
 ### 5.5 Components and sub-apps
 
@@ -1362,6 +1391,17 @@ a `room-call`'s arguments. So under arisrv:
 
 - **Exit.** At a document's quit the edge drains `stdout` and `stderr` before the host exits:
   bounded by 2 s, then counted as lost, as `finish_signals(2.0)` bounds signals.
+  `stdio_edge::finish(limit)` (IO-3a) is that bound. On Windows it cancels the write that is
+  stuck. On POSIX nothing ends a blocked write but its reader, so the writer thread is left behind,
+  holding only its own state: it writes nothing more and never calls the host.
+  - The host's own last lines, and those of a library in it, would wait for the same reader.
+    `stdio_edge::drop_stuck()` points the descriptor finish gave up on at the null device, and the
+    other output's where the two are one pipe (`2>&1`). ari's exit lines go through an edge of their
+    own, with the same bound (`LiveWarnings::say`). On Windows, and for a named pipe or a terminal on
+    macOS, a descriptor can't be closed while a write is still in it, so it is left as it is.
+  - The two outputs share one writer thread, so a reader of `stderr` that stopped reading holds
+    `stdout` up behind it, and the reverse. A thread for each would need a rule for `2>&1`, whose
+    order the one thread keeps.
 - **A sub-app's quit** closes its `own` channels `done`.
 
 ### 6.5 Windows and POSIX
@@ -1383,7 +1423,7 @@ POSIX here means six systems: Linux, macOS, FreeBSD, OpenBSD, NetBSD and Haiku.
 | A reader that left | `SIGPIPE`, then `EPIPE`. Which thread gets the signal differs by system (6.5.1) | `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE` | the hosts ignore SIGPIPE; a process-wide `SIG_IGN` holds on all six. Close `stdout` `gone` |
 | Handing fds to a child | `O_CLOEXEC` and `dup2`, then the rest closed: `close_range` on Linux, `closefrom` on the BSDs, a loop on macOS and Haiku (6.5.1) | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | SH17a already does both, with a loop off Linux; nothing new |
 | Running a program (5.10) | `fork`, `setsid`, `dup2`, the rest closed, then `execve` of an absolute path. It dies with the host only on Linux (`PR_SET_PDEATHSIG`) and FreeBSD (`procctl(PROC_PDEATHSIG_CTL)`) | `CreateProcessW` with `lpApplicationName`, the handle list and a job per program; batch files refused | one helper in `cvc/core/process`, from SH17a's code |
-| Ctrl-C | SIGINT to the group | `CTRL_C_EVENT` to the console group | unchanged: `host_signals` and `on_signal:` |
+| Ctrl-C | SIGINT to the group | `CTRL_C_EVENT` to the console group | `host_signals` and `on_signal:`; on Windows a console control handler gives a host that traps signals SIGINT for Ctrl-C and Ctrl-Break and SIGTERM for a close, a log-off or a shutdown (IO-3a) |
 | Browser and WASI builds | — | — | xterm.js or the page console; under node, WASI fds. `proc-*` is refused, since `can_run()` is false |
 
 #### 6.5.1 The six POSIX systems
@@ -1588,7 +1628,8 @@ critical settings now, and a relay was recently found crashable by any client: u
     what F1 needs today, for `print` too.
   - Toward a pipe or a file, bytes pass unchanged (R1): the user built that pipeline, and its
     consumer decides.
-- **S4.** A full-screen UI's tty is never written by a program (5.4).
+- **S4.** A full-screen UI's tty is never written by a program (5.4). Its lines go to a log, and a
+  log is always labelled and escaped: `--stdio-raw` never applies there.
 - **S5.** Every queue is bounded (5.3, 6.4).
   - stderr drops, so error output from untrusted code never stalls a host.
   - The SH17 log keeps its 100 lines a second.
@@ -1606,6 +1647,13 @@ critical settings now, and a relay was recently found crashable by any client: u
   - A sub-app's or guest's lines in a log carry their source, added by the host and never taken
     from the text.
   - A line can't end early and fake the next label, because the escaping in S3 covers `\r`.
+  - Escaping alone was not enough: S3 leaves `\n` as it is, so a message with a newline in it
+    could start a line that looked like another source's. `each_stdio_line` (IO-3a) splits labelled
+    output at every newline and labels each piece. A piece is at most 4 KiB, and the rest of a
+    longer line follows as the next. Labelled output is escaped toward pipes and files too, and
+    covers what a log's reader may take for a line's end or a change of direction (U+2028, U+2029
+    and the bidi controls), as `proc-run`'s log lines do.
+  - A label is escaped too, `]` included, so a mount's name can't end its own label.
 - **S11. No shell, and only the programs and arguments the host named.**
   - `proc-run` takes an argument list, never a command line to parse.
   - The program must be on the host's list, fixed to an absolute path at startup. On Windows,
@@ -1799,8 +1847,6 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
   half).
 - Whether MC.9's "moved to" forwarding covers channel keys homed in another host (6.2).
 - Which terminals the users run, for F1's reach (OSC 52 is off by default in some).
-- Whether `ari run --headless` should be its own command (`ari exec`?) or a flag. That is IO-3's
-  call, and small.
 - Whether `wait` should be the default for `stdout` of sandboxed applications too, or `drop` as
   for `stderr`. The recommendation is `wait` with the action caps as the backstop (S6). A
   sandboxed application whose shell-side reader is slow would then slow down, rather than lose

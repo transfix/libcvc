@@ -83,6 +83,8 @@ add_executable(ariadne_host_test ariadne_host_test.cpp)
 add_executable(ariadne_requires_test ariadne_requires_test.cpp)
 add_executable(ariadne_registries_test ariadne_registries_test.cpp)
 add_executable(multi_app_integration_test multi_app_integration_test.cpp)
+add_executable(ariadne_host_signals_test ariadne_host_signals_test.cpp)
+add_executable(ariadne_stdio_test ariadne_stdio_test.cpp)
 add_executable(ariadne_script_engine_test ariadne_script_engine_test.cpp)
 add_executable(ariadne_stream_view_test ariadne_stream_view_test.cpp)
 add_executable(x11_macro_headers_test x11_macro_headers_test.cpp)
@@ -670,6 +672,8 @@ set(TEST_TARGETS
   ariadne_requires_test
   ariadne_registries_test
   multi_app_integration_test
+  ariadne_host_signals_test
+  ariadne_stdio_test
   ariadne_script_engine_test
   ariadne_stream_view_test
   x11_macro_headers_test
@@ -1410,6 +1414,22 @@ target_link_libraries(multi_app_integration_test
     GTest::gtest_main
 )
 target_compile_features(multi_app_integration_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_host_signals_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_host_signals_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_stdio_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_stdio_test PRIVATE cxx_std_20)
 
 target_link_libraries(ariadne_script_engine_test
   PRIVATE
@@ -4263,6 +4283,8 @@ cvc_discover_tests(ariadne_host_test)
 cvc_discover_tests(ariadne_requires_test)
 cvc_discover_tests(ariadne_registries_test)
 cvc_discover_tests(multi_app_integration_test)
+cvc_discover_tests(ariadne_host_signals_test)
+cvc_discover_tests(ariadne_stdio_test)
 cvc_discover_tests(ariadne_script_engine_test)
 if(TARGET ariadne_wasm_test)
   cvc_discover_tests(ariadne_wasm_test)

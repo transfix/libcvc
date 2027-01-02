@@ -218,6 +218,11 @@ public:
   /// finished process not yet reaped. Returns the process steps it took.
   uint64_t run_steps(std::optional<uint64_t> max_steps = std::nullopt,
                      std::optional<double> max_time = std::nullopt);
+  /// run_steps() for an owner that does something between slices of one run, whose two bounds are
+  /// its own: as run(max_steps, ...) would, for `max_steps` more, adding to `spent` what it took of
+  /// them, its waits included (100 ns a step), and charging the time to `budget`, which is between
+  /// intervals before and after. Returns the process steps it took.
+  uint64_t run_slice(uint64_t max_steps, uint64_t &spent, time_budget &budget);
 
   /// Any thread: end the run loop at its next check, an idle wait included (td 4.12). Not
   /// async-signal-safe: it notifies the idle wait, which takes a lock on POSIX. A stop() with no
@@ -287,13 +292,17 @@ public:
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   const channel_end *channel_closed(const std::string &key) const override;
+  bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
   /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
-  /// "": it has a stdio binding (IO-2, IO-Q6 (b)), it is parked as a sender, or it waits on a key
-  /// with state, or a key under its chroot has state (any key, unchrooted). The coordinator's
-  /// migrate and snapshot(pid) refuse it.
-  std::string channel_move_refusal(int pid) const;
+  /// "": it has a stdio binding (IO-2's own working default, its Q6 (b): a snapshot carries
+  /// none), it is parked as a sender, or it waits on a key with state, or a key under its chroot
+  /// has state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
+  /// `by_verb`, for the snapshot verb, whose restore gives the process its restorer's binding: a
+  /// binding to its host's own edge keys alone is no refusal, and those keys' state is the
+  /// host's, not the process's. A slot rebound to another channel or to null still is.
+  std::string channel_move_refusal(int pid, bool by_verb = false) const;
 
   /// Total queued messages across all paths.
   std::size_t total_pending_messages() const;
@@ -467,16 +476,18 @@ public:
   /// for can't resume: the call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
-  /// a process with channel state the codec can't carry yet (channel_move_refusal).
-  bool snapshot(int pid, cvc::state &node) const;
+  /// a process with channel state the codec can't carry yet (channel_move_refusal, `by_verb` as
+  /// there: only the snapshot verb passes it).
+  bool snapshot(int pid, cvc::state &node, bool by_verb = false) const;
   /// Why process `pid` can't be snapshotted now, as async_scheduler::can_snapshot says for a
   /// family of one, or "" when it can: it is not here, or is being stepped; it has deep-data work
   /// in flight; it waits for a lock or holds one; it has channel state the codec can't carry yet
   /// (channel_move_refusal); or the isolation walk finds something it holds reached by another
   /// process here, or by a message waiting on a channel. `what`, when given, gets the refusal's
   /// name as to_string(move_refusal) gives it ("unknown", "current", "data work", "lock wait",
-  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps.
-  std::string snapshot_refusal(int pid, std::string *what = nullptr) const;
+  /// "holder", "channel flow", "shared"). The snapshot verb reads it between steps, with
+  /// `by_verb` (channel_move_refusal).
+  std::string snapshot_refusal(int pid, std::string *what = nullptr, bool by_verb = false) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
   /// the process ran with (execute_options::env) or null for none. Returns the new pid.
@@ -585,6 +596,9 @@ private:
   /// One step of the run loop (step() starts a fresh clock chain). It first applies the lock
   /// port's posts, when there are any (protocol 5.9).
   int step_once();
+  /// The loop run_steps() and run_slice() share: `steps` counts its iterations, idle ones
+  /// included; `budget`, when there is one, is in an interval. Returns the process steps.
+  uint64_t run_loop(std::optional<uint64_t> max_steps, uint64_t &steps, time_budget *budget);
   /// run()'s wait while nothing is ready, charged to its budgets (`steps`, the loop's
   /// iterations so far, and `budget`, running): false to end the run. A post to the lock port or
   /// to post_control ends it (true: the run's loop applies the post).

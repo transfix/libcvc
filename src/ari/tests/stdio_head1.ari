@@ -1,0 +1,7 @@
+# head -1, for ari run --headless (stdio_pipeline.cmake): the first line of its stdin, then it ends
+# with the rest unread.
+meta: { name: stdio_head1, min_libcvc: "4.0.24" }
+on_tick: |
+  (begin (msg-send "stdout" (get-attr (msg-recv "stdin") "payload")) (quit))
+root:
+  - text: head

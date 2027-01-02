@@ -502,6 +502,11 @@ public:
     (void)key;
     return nullptr;
   }
+  /// Whether a policy was declared for `key`, a key homed here (get_channel_stats' `declared`,
+  /// without counting anything): a send on such a key carries its sender's scope (5.3 item 4).
+  virtual bool channel_declared(const std::string &key) const {
+    return get_channel_stats(key).declared;
+  }
   /// (msg-stats ch).
   virtual channel_stats get_channel_stats(const std::string &key) const {
     channel_stats s;

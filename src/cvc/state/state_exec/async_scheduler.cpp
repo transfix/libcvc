@@ -1986,12 +1986,14 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   if (homed_elsewhere(key, nullptr))
     return -1;
   detail::channel_table::entry *found = channels_.find(key);
-  if (found && found->closed)
+  if (found && found->closed) {
+    found->end.again = true;
     return 0;
+  }
   if (!found)
     found = &flow_entry(key);
   found->closed = true;
-  found->end = {code, reason};
+  found->end = {code, reason, false};
   // Every receiver parked on it (none waits while messages are queued): nil after done, else a
   // raise at its receive; here, and in the groups whose receivers subscribed here. Each raise
   // gets its own error: a raise writes its traceback and cause into the one it throws.
@@ -2288,6 +2290,13 @@ const channel_end *async_scheduler::channel_closed(const std::string &key) const
     return nullptr;
   const detail::channel_table::entry *e = channels_.find(key);
   return e && e->closed ? &e->end : nullptr;
+}
+
+bool async_scheduler::channel_declared(const std::string &key) const {
+  if (channels_.empty())
+    return false;
+  const detail::channel_table::entry *e = channels_.find(key);
+  return e && e->policy.has_value();
 }
 
 channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
@@ -3302,21 +3311,57 @@ int async_scheduler::kill_owner(const std::string &owner) {
   return killed;
 }
 
-bool async_scheduler::snapshot(int pid, cvc::state &node) const {
+namespace {
+// The snapshot verb's rule for a stdio binding (IO-2d): every slot a channel key its host made
+// for its own edge, or the stdin it left at its end (stdio_pump::binding). A snapshot carries no
+// binding, and the verb's restore gives the process its restorer's, so a process bound to its
+// host's edge alone loses nothing; a slot rebound to another channel, the host's other output
+// among them, or to null, would be lost, and so would one left on today's path. Hosts' own
+// snapshots and the coordinator's migrate have no restorer to give one, and keep refusing any
+// binding.
+bool only_host_edge(const stdio_binding &b) {
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if (!b[n].as_hosts())
+      return false;
+  return true;
+}
+
+// Whether `key` is one of the edge keys `b` binds (its host's own).
+bool host_edge_key(const stdio_binding *b, const std::string &key) {
+  if (!b)
+    return false;
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+    if ((*b)[n].k == stdio_slot::kind::channel && (*b)[n].host_owned && (*b)[n].key == key)
+      return true;
+  return false;
+}
+} // namespace
+
+bool async_scheduler::snapshot(int pid, cvc::state &node, bool by_verb) const {
   const auto it = procs_.all().find(pid);
   if (it == procs_.all().end())
     return false;
-  if (!channel_wait_refusal(*it->second).empty())
+  if (!channel_wait_refusal(*it->second, by_verb).empty())
     return false; // IO-1 and IO-2: the codec carries no channel flow or stdio binding yet
   encode_process(node, *it->second);
   return true;
 }
 
-std::string async_scheduler::channel_wait_refusal(const process &p) const {
-  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
-  if (p.stdio && p.stdio->any_bound())
-    return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry it "
-           "yet)";
+std::string async_scheduler::channel_wait_refusal(const process &p, bool by_verb,
+                                                  bool host_stdio) const {
+  // IO-2's own Q6 (b): a binding names keys of this host's edge, which a snapshot can't carry.
+  // The verb takes one that names nothing else (only_host_edge), since its restore gives the
+  // process a binding again, but not a read of the edge's stdin under way: that key may have no
+  // state yet, and a snapshot can't carry the wait. Nor does a host's own (host_stdio) take one.
+  if (p.stdio && p.stdio->any_bound()) {
+    if (!(host_stdio && p.stdio->host_edge()) && !(by_verb && only_host_edge(*p.stdio)))
+      return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry "
+             "it yet)";
+    if (p.status == process_status::waiting && p.recv_path &&
+        host_edge_key(p.stdio.get(), *p.recv_path))
+      return "waits on its host's " + *p.recv_path +
+             " (a snapshot can't carry a wait on the edge yet)";
+  }
   if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(p.pid); on && parked_sender(p, *on))
@@ -3347,6 +3392,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
     proc->keep_alive = std::move(env.keep_alive);
   if (env.account) // SH17f: charged to its host's frame account, as a new process is
     adopt_account(*proc, env.account);
+  if (env.stdio)
+    proc->stdio = env.stdio;
   if (env.admit) // the restore verb: what its restorer gives the process, or a refusal
     env.admit(*proc);
   const int pid = proc->pid;
@@ -3403,7 +3450,7 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
     // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
     // process can be written.
-    if (std::string why = channel_wait_refusal(*p); !why.empty())
+    if (std::string why = channel_wait_refusal(*p, opts.by_verb, opts.host_stdio); !why.empty())
       return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }
@@ -3604,6 +3651,8 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
       p->keep_alive = envs[i].keep_alive; // a group's members share it, as they did
     if (envs[i].account)
       adopt_account(*p, envs[i].account); // and its frame account (SH17f)
+    if (envs[i].stdio)
+      p->stdio = envs[i].stdio;
     process &added = restore_at(std::move(p), at[i], /*ordered=*/true, envs[i].context);
     if (!is_finished(added.status))
       procs_.set_frozen(added, true); // restored frozen: the host thaws the family

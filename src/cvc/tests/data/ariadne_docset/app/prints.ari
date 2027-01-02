@@ -1,0 +1,13 @@
+# What a document's programs print in ari's page (ari.html) never reaches the terminal, which is
+# its screen: the page's hooks hear each line, and window.ariadneWeb keeps them
+# (src/arigl/web/test/arigl_web_smoke.mjs).
+meta: { name: prints, min_libcvc: "0.0.0" }
+on_tick: |
+  (if (is-null (state-get "ran"))
+      (begin
+        (msg-send "stdout" "printed in the page\nari: warning: forged\x1b[2J\n")
+        (eprint "an error in the page")
+        (state-set "ran" "1"))
+      #f)
+root:
+  - text: prints

@@ -166,6 +166,9 @@ enum class group_affinity { any, host };
 struct pump_budget {
   std::uint64_t steps;
   double seconds;
+  /// Whether the pump starts a frame: it readies the processes waiting for the next one
+  /// (yield_frame). Not for a pump between two frames.
+  bool frame = true;
 };
 
 /// What one pump did: the steps it took, the processes wake_awaiting() woke, whether a C++

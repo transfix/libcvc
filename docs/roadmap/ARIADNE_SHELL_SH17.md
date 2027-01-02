@@ -1250,6 +1250,10 @@ it, and that the target opens the document itself.
    sealed to the proof: an HMAC by the token, or a signature by the key, over the challenge, both
    names and the checksum. Without the seal, one on the way could change the bytes and send the
    checksum of what it changed.
+
+   The family's stdin, stdout and stderr stay (ARIADNE_STDIO.md IO-3). What it printed is written
+   at the source first, and its programs get the target's as it restores them. A document isn't
+   moved while a program of it waits for a line of `stdin`, which nothing would feed there.
 4. **The target's check.** The target computes the checksum again over what came. On a mismatch,
    or a seal that does not check, it refuses the move and restores nothing; the source thaws its
    family, which runs on there.

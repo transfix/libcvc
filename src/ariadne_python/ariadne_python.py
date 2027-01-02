@@ -1,4 +1,4 @@
-"""The scripting hosts' document side (ARIADNE.md §9.6): a document's ``python:`` block.
+"""The scripting hosts' document side (ARIADNE.md 9.6): a document's ``python:`` block.
 
 The engine (python_engine.cpp) compiles this into the host and imports it as ``_ariadne_python``
 once the interpreter is up. For each document with a ``python:`` block, ``load_document`` runs the
@@ -30,14 +30,142 @@ matplotlib's default backend, in a host that has lent a window: see _MatplotlibD
 
 import importlib
 import importlib.util
+import io
 import os
 import re
 import sys
+import threading
 import types
 
 KEYS = ("source", "modules", "path", "export", "console", "optional")
 
 MATPLOTLIB_BACKEND = "module://pycvc_gl.ariadne_mpl"
+
+
+class _HostBuffer(io.BufferedIOBase):
+    """The bytes of the process's stdout or stderr while a host keeps it for its own
+    (Engine::attach): under a full-screen UI it is the UI's terminal, and under --headless the
+    document's pipe. Each line goes to the document's output in that host instead, labelled
+    ``[python]`` (ARIADNE.md 9.6), from any thread. While the host takes nothing, before its run
+    and after it, ``original`` gets the bytes as it would have. A program may wrap it again, as
+    ``sys.stdout = io.TextIOWrapper(sys.stdout.buffer, ...)``."""
+
+    MAX_TAIL = 4096  # a line's start waits for its end up to here, the longest line a host labels
+
+    def __init__(self, fd, original):
+        import _arihost
+
+        super().__init__()
+        self._host = _arihost  # kept: one still held as Python ends can import nothing
+        self._fd = fd
+        self._original = original
+        self._tail = b""
+        self._lock = threading.Lock()  # the tail's; never held while the host is waited for
+        self.stream = None  # its _HostStream: closed with it, were it let go while this is in use
+
+    def taken(self):
+        return self._host.takes_stdio()
+
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return not self.taken() and self._original is not None and self._original.isatty()
+
+    def fileno(self):
+        if self.taken() or self._original is None:
+            raise io.UnsupportedOperation("fileno: the document's host writes this stream")
+        return self._original.fileno()
+
+    def write(self, b):
+        data = bytes(b)
+        taken = self.taken()
+        with self._lock:
+            whole = self._tail + data
+            cut = whole.rfind(b"\n") + 1
+            if len(whole) - cut >= self.MAX_TAIL or not taken:
+                cut = len(whole)
+            self._tail = whole[cut:]
+        self._give(whole[:cut])
+        return len(data)
+
+    def flush(self):
+        """Give what is left of a line with no newline: a prompt, a count."""
+        super().flush()
+        with self._lock:
+            tail, self._tail = self._tail, b""
+        self._give(tail)
+
+    def _give(self, data):
+        if not data or self._host.write_stdio(self._fd, data) or self._original is None:
+            return
+        buffer = getattr(self._original, "buffer", None)
+        if buffer is None:  # a stream of text alone (io.StringIO)
+            self._original.write(data.decode("utf-8", "backslashreplace"))
+        else:
+            self._original.flush()
+            buffer.write(data)
+        self._original.flush()
+
+
+class _HostStream(io.TextIOWrapper):
+    """``sys.stdout`` or ``sys.stderr`` over a _HostBuffer. While the host takes nothing, text goes
+    to ``original`` itself, in its encoding and with its line ends."""
+
+    def __init__(self, fd, original):
+        self.original = original
+        self.host = _HostBuffer(fd, original)
+        # Nothing is held here, and so nothing flushes the buffer but who asks for it.
+        super().__init__(
+            self.host, encoding="utf-8", errors="backslashreplace", newline="\n", write_through=True
+        )
+        self.host.stream = self
+
+    def write(self, text):
+        if self.original is None or self.host.taken():
+            return super().write(text)
+        super().flush()
+        return self.original.write(text)
+
+    def flush(self):
+        super().flush()
+        if self.original is None or getattr(self.original, "closed", False) or self.host.taken():
+            return
+        self.original.flush()
+
+
+def _over_host(stream):
+    """Whether ``stream`` writes to a _HostBuffer: a _HostStream, or a program's own over it."""
+    try:
+        return isinstance(getattr(stream, "buffer", None), _HostBuffer)
+    except ValueError:  # its buffer was detached
+        return False
+
+
+def host_streams(on):
+    """Put a _HostStream in sys.stdout and sys.stderr over what each holds, or take them out. The
+    engine calls it as it lends Python a runtime whose host has the document's stdio, and as the
+    loan ends. A program's own stream over a _HostBuffer stays: what it gets goes to what was
+    there from then on."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        stream = getattr(sys, name)
+        if on and not _over_host(stream):
+            setattr(sys, name, _HostStream(fd, stream))
+        elif not on and _over_host(stream):
+            try:
+                stream.flush()
+            except (OSError, ValueError):  # its reader left, or the program closed it
+                pass
+            if isinstance(stream, _HostStream):
+                setattr(sys, name, stream.original)
+
+
+def flush_host_streams():
+    """Give the host what sys.stdout and sys.stderr hold of a line with no newline: the engine
+    calls it as the host's loop ends, while the host still takes it."""
+    for stream in (sys.stdout, sys.stderr):
+        if _over_host(stream) and not stream.closed:
+            stream.flush()
 
 
 class _MatplotlibDefault:

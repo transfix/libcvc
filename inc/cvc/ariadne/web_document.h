@@ -37,6 +37,12 @@ void report_running();
 // and on a page that does not listen.
 void report_warning(const std::string &text);
 
+// Give the page a line the document's programs wrote to stdout or stderr while the screen was the
+// document's (Module.ariadneStdout(line), Module.ariadneStderr(line)): escaped, and labelled when a
+// mounted module wrote it, as in the log. A no-op natively, and on a page that does not listen.
+void report_stdout(const std::string &line);
+void report_stderr(const std::string &line);
+
 // Tell the page the runtime stopped with exit `status` (Module.ariadneExit); its stderr says why.
 // A no-op natively, and on a page that does not listen.
 void report_exit(int status);

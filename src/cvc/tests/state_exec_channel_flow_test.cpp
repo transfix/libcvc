@@ -111,6 +111,20 @@ TYPED_TEST_SUITE(ChannelFlow, Schedulers);
 
 // --- R8: a channel with no policy and no end keeps today's path, and the scheduler no state ---
 
+// 5.3 item 4: the sender's scope is on a declared channel's envelopes, open and parked, and an
+// undeclared one keeps today's (R8).
+TYPED_TEST(ChannelFlow, ADeclaredChannelsMessagesCarryTheirSendersScope) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  this->start(R"S((begin (msg-send "p" "a") (msg-send "p" "b")))S"); // the second parks
+  const int r = this->start(R"S((begin
+    (defun scope-of (m) (try (get-attr m "scope") (catch (KeyError e) "none")))
+    (msg-send "q" "c")
+    (set a (msg-recv "p")) (set b (msg-recv "p")) (set c (msg-recv "q"))
+    (json-encode (list (scope-of a) (scope-of b) (scope-of c)))))S");
+  this->run();
+  EXPECT_EQ(this->text(r), R"(["doc","doc","none"])");
+}
+
 TYPED_TEST(ChannelFlow, AnUndeclaredChannelKeepsTodaysCapAndNoState) {
   const int pid = this->start(R"S((begin
     (set i 0)

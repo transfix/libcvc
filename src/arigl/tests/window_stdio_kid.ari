@@ -1,0 +1,8 @@
+# The module window_stdio.ari mounts.
+meta: { name: window stdio module, min_libcvc: "4.0.24" }
+on_tick: |
+  (if (is-null (state-get "done"))
+      (begin (msg-send "stdout" "a module's\n\"from init\" 1\n") (state-set "done" "1"))
+      #f)
+root:
+  - text: kid

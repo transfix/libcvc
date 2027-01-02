@@ -79,10 +79,21 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARIGL_WITH_PYTHON))
                        ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/app.py")
       set_tests_properties(ariglx_python_program PROPERTIES
                            PASS_REGULAR_EXPRESSION "app.py: result 14, frames [1-9]")
-      cvc_ariadne_python_test_properties(ariglx_python_check ariglx_python_program)
-      set_tests_properties(ariglx_python_check ariglx_python_program PROPERTIES
+      # Python's print and sys.stderr while a window has the document's stdio (as arix_python_stdio).
+      add_test(NAME ariglx_python_stdio
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:ariglx>" "-DRUN:STRING=run"
+                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_stdio.cmake")
+      add_test(NAME ariglx_python_ends
+               COMMAND ${CMAKE_COMMAND} "-DHOST:STRING=$<TARGET_FILE:ariglx>" "-DRUN:STRING=run"
+                       "-DARGS:STRING=${CVC_ARIADNE_PYTHON_TEST_PATH}" "-DDOCS:STRING=${_pyt}"
+                       -P "${_pyt}/python_ends.cmake")
+      cvc_ariadne_python_test_properties(ariglx_python_check ariglx_python_program
+                                         ariglx_python_stdio ariglx_python_ends)
+      set_tests_properties(ariglx_python_check ariglx_python_program ariglx_python_stdio
+                           ariglx_python_ends PROPERTIES
                            RESOURCE_LOCK cvcgl_gl_context
-                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp;SKIP: no DISPLAY")
       # matplotlib (pycvc_gl.ariadne_mpl): the default backend in ariglx, a blocking plt.show()
       # from a program with no document (figures.ari's windows, the host's loop), the same ended by
       # its last window closing (figures.ari closes the host), a python: block's plt.show() during
@@ -156,6 +167,20 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
            COMMAND arigl snapshot --frames 2 --png "${CMAKE_CURRENT_BINARY_DIR}/arigl_window.png"
                    "${_arigl_examples}/hello.ari")
   add_test(NAME arigl_check COMMAND arigl check "${_arigl_examples}/hello.ari")
+  # A window's document has arigl's own stdin, stdout and stderr (docs/ARIADNE.md 2.4); check and
+  # snapshot print to stdout as they always have. The first opens a window: CI's Linux has Xvfb.
+  add_test(NAME arigl_run_stdio_pipe
+           COMMAND ${CMAKE_COMMAND} "-DARIGL:STRING=$<TARGET_FILE:arigl>"
+                   "-DDOCS:STRING=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                   "-DWORK:STRING=${CMAKE_CURRENT_BINARY_DIR}/window_stdio"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/window_stdio.cmake")
+  add_test(NAME arigl_check_prints_to_stdout
+           COMMAND arigl check "${CMAKE_CURRENT_SOURCE_DIR}/tests/window_stdio.ari")
+  set_tests_properties(arigl_check_prints_to_stdout PROPERTIES
+                       PASS_REGULAR_EXPRESSION "(^|\n)\"from init\" 1\r?\n")
+  set_tests_properties(arigl_run_stdio_pipe arigl_check_prints_to_stdout PROPERTIES
+                       RESOURCE_LOCK cvcgl_gl_context TIMEOUT 180
+                       SKIP_REGULAR_EXPRESSION "SKIP: no DISPLAY;built without yaml-cpp")
   # snapshot --mp4 records the scene on its clock (record_frames; cvcGL's cvcgl_ari_record checks
   # the video itself); it skips where there is no video encoder. --mp4 without --seconds, or with
   # --terminal, is refused before anything loads.

@@ -76,6 +76,9 @@ int group_scheduler_ref::deliver_past_capacity(const std::string &key, const val
 const channel_end *group_scheduler_ref::channel_closed(const std::string &key) const {
   return bound_const(group_).channel_closed(key);
 }
+bool group_scheduler_ref::channel_declared(const std::string &key) const {
+  return bound_const(group_).channel_declared(key);
+}
 channel_stats group_scheduler_ref::get_channel_stats(const std::string &key) const {
   return bound_const(group_).get_channel_stats(key);
 }

@@ -199,8 +199,15 @@ public:
   // Work a host extension does every frame: `hook` runs at the end of every drain(), on its
   // thread, after the document's programs and the scene service. A scripting host runs a Python
   // program's per-frame work here (pycvc.ari.Host's events, on_frame hooks and watches), so
-  // it runs whichever loop drives the frames. Hooks run in the order added.
-  void add_frame_hook(std::function<void()> hook);
+  // it runs whichever loop drives the frames. Hooks run in the order added. `keeps_running`: the
+  // hook is work of the document's own, so a headless run goes on while there is one (live()).
+  void add_frame_hook(std::function<void()> hook, bool keeps_running = false);
+  // Whether a hook has such work now, for one that is added before it knows (the scripting host's:
+  // pycvc.ari.Host adds its hook as it starts, and its program's on_frame and watch come later).
+  void keep_running(bool on);
+  // Threads of a host extension may send to the document's programs at any time (a Python
+  // program's): one that waits for a message counts as live() then, as with a document's own block.
+  void expect_messages();
   // A host extension's part in each mounts: entry's life (Runtime::MountEvent): `hook` runs as an
   // application opens, before its state: and init:, and as it closes, on the host thread. The
   // relay's (relay_session.h) joins a mounted application's relay: block. Throw from an open to
@@ -366,12 +373,21 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
-  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
-  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
-  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
-  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
-  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  // The document's stdin, stdout and stderr (docs/roadmap/ARIADNE_STDIO.md 5.4, IO-3;
+  // Runtime::set_stdio, document_stdio.h): set before load(), so that its init:'s output takes
+  // the same path as the rest from its first line. A host that sets none leaves print writing to
+  // stdout, and gives its programs no stdin.
+  void set_stdio(DocumentStdio io) { rt_.set_stdio(std::move(io)); }
+  void clear_stdio() { rt_.clear_stdio(); }
+  // Hear each message a program writes to stdout or stderr as it was sent, its last newline aside
+  // (a print's is one line): set_stdio with a sink that calls `listener`, on the drain's thread.
+  // Null: clear_stdio(). A host that shows or logs what it hears escapes and splits it itself;
+  // line_stdio does it for one that sets stdio.
   void set_print_listener(std::function<void(const std::string &)> listener);
+  // Whether anything of the document could still run (Runtime::programs_live), or is on its way
+  // (idle()), or runs with each frame: a world, a scripting block's on_frame hook, a host
+  // extension's. When not, only its host's input could change it (run_headless ends then).
+  bool live() const;
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -618,8 +634,6 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
-  std::function<void(const std::string &)> printListener_; // set_print_listener
-  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
@@ -645,6 +659,9 @@ private:
   std::map<std::string, InputScript> test_inputs_; // ... its scripted cases (§13)
   std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
+  bool frameWork_ = false;                         // one of them keeps the run going (live)
+  bool hostWork_ = false;                          // keep_running
+  bool othersSend_ = false;                        // expect_messages
   std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
