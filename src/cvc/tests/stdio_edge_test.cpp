@@ -566,12 +566,13 @@ protected:
 };
 
 TEST_F(RunWithStdio, CatPassesLinesThroughWithBackPressure) {
+  // read-line gives each line without its '\n' (ARIADNE_STDIO.md 5.2), so the echo puts it back.
   std::string input;
   for (int i = 0; i < 20000; ++i)
     input += "a line of input number " + std::to_string(i) + "\n"; // about 600 KiB
   const result r = run(R"S((begin
     (set l (read-line))
-    (while l (begin (msg-send "stdout" l) (set l (read-line))))
+    (while l (begin (msg-send "stdout" (str-concat l "\n")) (set l (read-line))))
     "done"))S",
                        input);
   ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
@@ -640,7 +641,7 @@ TEST_F(RunWithStdio, ALineAtATimeFromASlowProducerNeverStalls) {
   in_pause = 10ms;
   const result r = run(R"S((begin
     (set l (read-line))
-    (while l (begin (msg-send "stdout" l) (set l (read-line))))
+    (while l (begin (msg-send "stdout" (str-concat l "\n")) (set l (read-line))))
     "done"))S",
                        input);
   ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
@@ -682,7 +683,7 @@ TEST_F(RunWithStdio, AProgramThatClosesStdinStopsTheReader) {
     input += "more input that nobody will read " + std::to_string(i) + "\n"; // about 1.5 MiB
   const result r = run(R"S((begin (set l (read-line)) (msg-close "stdin") (sleep 0.3) l))S", input);
   ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
-  EXPECT_EQ(to_string(*r.value), "\"more input that nobody will read 0\n\"");
+  EXPECT_EQ(to_string(*r.value), "\"more input that nobody will read 0\"") << "without its '\\n'";
   EXPECT_FALSE(fed_all) << "the edge read the whole input after the program closed stdin";
 }
 

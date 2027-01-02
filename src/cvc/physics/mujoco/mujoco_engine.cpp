@@ -793,8 +793,7 @@ public:
       q[0] = r.w, q[1] = r.x, q[2] = r.y, q[3] = r.z;
     }
     _fresh = false;
-    // The last step's readouts were of another state.
-    _forces.clear();
+    _forces.clear(); // the last step's readouts, where it was
     _contacts.clear();
     _constraint.clear();
     if (energy_on())

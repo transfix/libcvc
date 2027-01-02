@@ -444,8 +444,8 @@ public:
   vec3 geom_position(int g) const;
 
   // --- the state as a model sees it --------------------------------------------------------
-  // For checking a model of the robot against MuJoCo (cvc::ph's floating base, floating.h): a state
-  // is put in with set_state (below).
+  // For checking a model of the robot against MuJoCo (cvc::ph's floating base, floating.h), with
+  // set_state (below) to put a state in.
   // MuJoCo's generalized accelerations (nv) at the current state, commands and pushes
   // (mj_forward: nothing steps): with the constraints (qacc: contacts, joint limits, dry friction)
   // or without them (qacc_smooth: the bodies and joints alone, a robot in free flight).
@@ -484,12 +484,12 @@ public:
   // energy it starts from moves with the robot's. Without a free joint, nothing.
   void move_base(const vec3 &by, double turn);
   // The robot's coordinates and velocities (nq() and nv() of them, in qpos() and qvel()'s order;
-  // QVEL empty: at rest) set as they are, the slots, commands and pushes kept, no step taken: a
-  // pose for its kinematics (link, body_position, bounds), such as a client's stand-in for
-  // another's robot, or a state to check a model against (accelerations, mass_matrix). The books
-  // take it as no work, as move_base, and the last step's readouts (actuator_forces(), contacts(),
-  // constraint_forces()) are cleared. Throws cvc::physics_error for the wrong counts or values that
-  // are not finite.
+  // QVEL empty: at rest) set as they are, the slots kept, no step taken: a pose for its kinematics
+  // (link, body_position, bounds), such as a client's stand-in for another's robot, or a state to
+  // check a model against (the commands and pushes kept; the last step's readouts,
+  // actuator_forces(), contacts() and constraint_forces(), cleared). The free joint's rotation is
+  // normalized. The books take it as no work, as move_base. Throws cvc::physics_error for the
+  // wrong counts or values that are not finite.
   void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel = {});
   // Where the floating base's coordinates are in qpos() (7: its position, then its rotation w, x,
   // y, z) and its velocities in qvel() (6: linear, world, then angular, body axes); -1 without a

@@ -1256,23 +1256,6 @@ void AppRuntime::ensure_intrinsics() {
 
 namespace {
 
-// The load warning an optional requires: entry the host lacks gets: its head and its tail, with
-// the entry (and its module) between them. is_optional_requirement_warning reads them back.
-constexpr std::string_view kOptionalHead = "optional requirement ";
-constexpr std::string_view kOptionalTail = " is not available on this host";
-
-} // namespace
-
-bool is_optional_requirement_warning(std::string_view warning) {
-  if (warning.substr(0, 5) == "ari: ")
-    warning.remove_prefix(5);
-  return warning.size() > kOptionalHead.size() + kOptionalTail.size() &&
-         warning.substr(0, kOptionalHead.size()) == kOptionalHead &&
-         warning.substr(warning.size() - kOptionalTail.size()) == kOptionalTail;
-}
-
-namespace {
-
 // How a requires: name is described in a message: a capability token says what it means.
 std::string describe_requirement(const std::string &name) {
   for (const CapabilityToken &t : capability_tokens())
@@ -1366,8 +1349,7 @@ struct RequirementScan {
       if (rt.has(req.name))
         continue;
       if (req.optional)
-        warnings.push_back(std::string(kOptionalHead) + describe_requirement(req.name) + of +
-                           std::string(kOptionalTail));
+        warnings.push_back(optional_requirement_warning(describe_requirement(req.name) + of));
       else
         missing.push_back(describe_requirement(req.name) + of);
     }

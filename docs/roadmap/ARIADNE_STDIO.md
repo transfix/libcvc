@@ -535,7 +535,9 @@ a gap, not a bug.
     on master sends or declares a channel by those names (checked with `git grep`).
 - **Two small conveniences**, if Joe wants them (IO-Q3):
   - `(eprint x ...)`: `print` to `stderr`;
-  - `(read-line)`: `msg-recv` on `stdin`, giving the payload, or nil at a `done` end.
+  - `(read-line)`: `msg-recv` on `stdin`, giving the payload, or nil at a `done` end. A line
+    comes without its line end, a trailing `\n` and a `\r` before it (Joe, 2026-12-30), so a
+    script compares and joins what it reads; `msg-recv` keeps the exact bytes, for a filter.
   - Everything else is the existing `msg-*`.
 - **Framing.**
   - A message is a chunk: a string (UTF-8) or bytes. The edge writes strings and bytes as they
