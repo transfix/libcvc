@@ -3,8 +3,8 @@
 /// the await_call frame, futures, errors at the call site, executors, cancellation, progress and
 /// what a call is charged (AS-1..33), in both evaluators and on both schedulers where they apply.
 /// Case IDs are the spec's (section 6.6). The Python cases (AS-4, AS-16, AS-32) are in
-/// bindings/pycvc/test_pycvc_state_exec_async.py; the Ariadne reachability half of AS-17 is in
-/// ariadne_runtime_test.cpp.
+/// bindings/pycvc/test_pycvc_state_exec_async.py (AS-32's charge in mid-wait is here); the
+/// Ariadne reachability half of AS-17 is in ariadne_runtime_test.cpp.
 
 #include <algorithm>
 #include <atomic>
@@ -1007,6 +1007,63 @@ TEST(AsyncCalls, AS25_ACallThatNeverChecksIsStoppedByItsRunTime) {
   w.async->drain_ingress();
   EXPECT_TRUE(w.p.late_finished);
   EXPECT_FALSE(w.result(pid));
+}
+
+// A wait for the host (a Python kernel's for the GIL) isn't charged while it lasts either: the
+// scheduler charges a call in flight at every pass, and a charge isn't taken back. Nor is it then
+// taken for CPU time the kernel has yet to record, when it goes on without checking cancelled().
+TEST(AsyncCalls, AS32_AWaitUnderWayIsntCharged) {
+  std::atomic<bool> waits{false}, go_on{false};
+  world w(async_sched);
+  // (host-wait): waits for the host until the test lets it go on, then runs 100 ms.
+  register_async_fn(w.env, *w.host, "host-wait", [&](std::span<const value_t>) -> async_kernel {
+    return [&](async_call &call) -> value_t {
+      call.begin_wait();
+      waits = true;
+      const auto end = clock_type::now() + 30s;
+      while (!go_on && clock_type::now() < end)
+        std::this_thread::sleep_for(1ms);
+      call.end_wait();
+      std::this_thread::sleep_for(100ms);
+      return value_t(1);
+    };
+  });
+  execute_options opts;
+  opts.max_time = 2.0; // the nap takes the first half, so that what follows is charged its CPU time
+  const int pid = w.submit("(begin (slow-op 1 1100) (host-wait))", opts);
+  ASSERT_TRUE(w.pump([&] { return waits.load(); }));
+  const double before = w.info(pid).async_time;
+  // Charged, a wait this long uses up the second half.
+  const auto from = clock_type::now();
+  w.pump([&] { return w.finished(pid) || seconds_since(from) >= 1.3; });
+  EXPECT_FALSE(w.finished(pid)) << w.info(pid).exit_error.value_or("");
+  EXPECT_LT(w.info(pid).async_time - before, 1.0);
+  go_on = true;
+  w.run_to_end(pid);
+  const process_info i = w.info(pid);
+  EXPECT_EQ(i.status, process_status::terminated) << i.exit_error.value_or("");
+  EXPECT_LT(i.async_time - before, 1.0);
+  EXPECT_GE(i.async_time - before, 0.09); // its own run is
+}
+
+// A wait reported when it is over takes run time off a call that was charged it. The share of the
+// call's CPU time in max_time's second half stays that of the run charged: of the shorter run, it
+// would be all of it here, over the limit.
+TEST(AsyncCalls, AS32_AWaitReportedLateDoesntRaiseTheCpuShare) {
+  world w(async_sched);
+  // (late-wait): 1.1 s of CPU time, 1.05 s of it then reported as a wait, and 150 ms more.
+  register_async_fn(w.env, *w.host, "late-wait", [&w](std::span<const value_t>) -> async_kernel {
+    return [&w](async_call &call) -> value_t {
+      spin(&call, 1100, w.p);
+      call.add_wait(1.05);
+      nap(call, 150, w.p);
+      return value_t(1);
+    };
+  });
+  execute_options opts;
+  opts.max_time = 2.0;
+  const int pid = w.run_to_end(w.submit("(late-wait)", opts));
+  EXPECT_EQ(w.info(pid).status, process_status::terminated) << w.info(pid).exit_error.value_or("");
 }
 
 TEST(AsyncCalls, AS27_TheStepRateIsReadAtEveryCharge) {

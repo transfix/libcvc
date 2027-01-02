@@ -148,8 +148,16 @@ public:
   void post(const value_t &progress);
 
   /// Time the kernel spent waiting for something the host provides (a Python kernel waiting to
-  /// take the GIL): not charged as run time (docs/STATE_EXEC_EXCEPTIONS.md 3.8).
+  /// take the GIL): not charged as run time (docs/STATE_EXEC_EXCEPTIONS.md 3.8). It says so once
+  /// the wait is over, and a charge made before then has counted it: for a wait that can outlast
+  /// a pass of the scheduler, use begin_wait() and end_wait().
   void add_wait(double seconds);
+
+  /// The same for a wait under way: from begin_wait() to end_wait(), both on the kernel's thread
+  /// and not nested, a charge counts neither run time nor CPU time. A kernel that ends in between
+  /// ends its wait.
+  void begin_wait();
+  void end_wait();
 
   /// The allocation limit the kernel and its fan-out chunks run under: the calling step's
   /// (eval_alloc_limit of its context; std::nullopt: unbounded).
@@ -227,14 +235,15 @@ public:
   charges charged;
 
   /// The kernel's run time so far: from when it started on its executor thread to when it
-  /// ended (or `now`), less what it spent waiting (add_wait). 0 while queued, and for an I/O
-  /// call.
+  /// ended (or `now`), less what it spent waiting (add_wait, begin_wait), a wait under way
+  /// included. 0 while queued, and for an I/O call.
   double run_seconds(clock::time_point now) const;
   /// The CPU time recorded so far: the kernel thread's, as of its last meter (or its end), and
   /// its fan-out chunks'. 0 for an I/O call.
   double cpu_seconds() const;
   /// Run time since the kernel thread's CPU time was last recorded: a kernel that never calls
   /// cancelled() is charged that as CPU time until it ends (docs/STATE_EXEC_EXCEPTIONS.md 3.8).
+  /// A wait under way (begin_wait) is left out: a waiting thread uses none.
   double unmetered_seconds(clock::time_point now) const;
   /// Bytes the kernel and its fan-out chunks reported allocating (alloc_check, alloc_note).
   uint64_t alloc_bytes() const { return alloc_bytes_.load(std::memory_order_acquire); }
@@ -306,7 +315,8 @@ private:
   std::atomic<int64_t> metered_ns_{0}; // when the kernel thread's CPU time was last recorded
   std::atomic<int64_t> cpu_ns_{0};     // the kernel thread's CPU time then
   std::atomic<int64_t> fanout_cpu_ns_{0};
-  std::atomic<int64_t> wait_ns_{0};
+  std::atomic<int64_t> wait_ns_{0};      // the waits that are over
+  std::atomic<int64_t> wait_from_ns_{0}; // when the wait under way began, 0 when there is none
   std::atomic<uint64_t> alloc_bytes_{0};
 
   mutable std::mutex m_;

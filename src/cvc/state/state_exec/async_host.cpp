@@ -113,6 +113,24 @@ void async_call::add_wait(double seconds) {
     wait_ns_.fetch_add(to_ns(seconds), std::memory_order_acq_rel);
 }
 
+void async_call::begin_wait() {
+  wait_from_ns_.store(steady_ns(clock::now()), std::memory_order_release);
+}
+
+void async_call::end_wait() {
+  const int64_t from = wait_from_ns_.load(std::memory_order_relaxed);
+  if (from == 0)
+    return;
+  meter(); // the time since the last one is the wait's: not CPU time still to be recorded
+  // The wait is counted among those that are over before it stops being under way. A charge made
+  // in between leaves it out twice: too little run time, which charge_async_call passes over and
+  // the next charge makes up for. The other way round, it would charge the whole wait, and a
+  // charge isn't taken back.
+  wait_ns_.fetch_add(std::max<int64_t>(0, steady_ns(clock::now()) - from),
+                     std::memory_order_acq_rel);
+  wait_from_ns_.store(0, std::memory_order_release);
+}
+
 void async_call::alloc_check(std::size_t bytes, const char *who) {
   // eval_alloc_check's refusal, under the call's limit.
   exec_context ctx;
@@ -250,8 +268,11 @@ double async_call::run_seconds(clock::time_point now) const {
   if (start == 0 || io_)
     return 0.0;
   const int64_t end = end_ns_.load(std::memory_order_acquire);
-  const int64_t ran =
-      (end != 0 ? end : steady_ns(now)) - start - wait_ns_.load(std::memory_order_acquire);
+  const int64_t until = end != 0 ? end : steady_ns(now);
+  // The wait under way is read before the ones that are over (end_wait's order).
+  const int64_t from = wait_from_ns_.load(std::memory_order_acquire);
+  const int64_t waiting = from != 0 ? std::max<int64_t>(0, until - from) : 0;
+  const int64_t ran = until - start - waiting - wait_ns_.load(std::memory_order_acquire);
   return ran > 0 ? 1e-9 * double(ran) : 0.0;
 }
 
@@ -265,7 +286,9 @@ double async_call::cpu_seconds() const {
 double async_call::unmetered_seconds(clock::time_point now) const {
   if (io_ || start_ns_.load(std::memory_order_acquire) == 0 || kernel_ended())
     return 0.0;
-  const int64_t since = steady_ns(now) - metered_ns_.load(std::memory_order_acquire);
+  const int64_t from = wait_from_ns_.load(std::memory_order_acquire); // before metered_ns_
+  const int64_t until = from != 0 ? std::min(from, steady_ns(now)) : steady_ns(now);
+  const int64_t since = until - metered_ns_.load(std::memory_order_acquire);
   return since > 0 ? 1e-9 * double(since) : 0.0;
 }
 
@@ -289,6 +312,7 @@ void async_call::begin_kernel() {
 }
 
 void async_call::end_kernel() {
+  end_wait(); // a kernel that threw while it waited
   meter();
   end_ns_.store(steady_ns(clock::now()), std::memory_order_release);
 }
@@ -334,7 +358,9 @@ void detail::charge_async_call(process &proc, async_call &call, double rate, boo
   async_call::charges &ch = call.charged;
   if (ch.closed)
     return;
-  const double run = call.run_seconds(now);
+  // Never below what is charged already, which a wait reported late (add_wait) or just over
+  // (end_wait) can make it: the CPU time's share below is of the run past_half was counted in.
+  const double run = std::max(ch.run, call.run_seconds(now));
   const double cpu = call.cpu_seconds();
   // While the kernel runs, the time since it last recorded its CPU time counts as CPU time, so a
   // kernel that never checks cancelled() is stopped by its run time; its true CPU time replaces
