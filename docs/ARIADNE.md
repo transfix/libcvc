@@ -13612,6 +13612,79 @@ that document holds may have come from a client, so:
 `ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
 document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
 
+### 10.12 Work that outlives the call: the `jobs.*` verbs
+
+A port's own verb runs a computation *for this call*: `(mol.ses m)` waits for it, `(mol.ses-async
+m)` gives a future, and `(mol.ses-start m "doc.out")` writes its progress under a node. Either way
+the document that asked is the only one that knows about it, and when the document closes the work
+and its result are gone.
+
+`cvc::jobs` ([`inc/cvc/core/jobs.h`](../inc/cvc/core/jobs.h)) is the same computation with a name,
+an id and a record. A *kind* is a registered name (`cvc::register_default_job_kinds(app)` makes
+each job verb a kind of the same name, with its own parameter table). Submitting one gives an id at
+once:
+
+```lisp
+(let ((id (jobs.submit "mol.ses" @data.grl.molecule (dict "dim" 128))))
+  (state-set "doc.run" id))
+```
+
+and from then on any program in the app can ask after it:
+
+```lisp
+(get-attr (jobs.record (state-get "doc.run")) "state")   ; queued running done cancelled failed
+(jobs.result (state-get "doc.run"))                      ; the summary, once it is done
+(jobs.result (state-get "doc.run") 0)                    ; its first page of rows
+(jobs.cancel (state-get "doc.run"))
+(jobs.list (dict "owner" "ada" "state" "failed"))        ; newest first
+(jobs.kinds)
+```
+
+The inputs come before the parameters, and an input is an object or the path of a node holding one
+— never a dict, so `(jobs.submit "mol.ses" (dict "dim" 128))` is a `TypeError` naming the argument
+rather than a job that fails later for want of its molecule. A path is resolved at the submit, and
+the object it names held from then on, so a job waiting its turn still runs on what it was given
+even if the node has since gone.
+
+The layer also writes each job under the state tree, so a widget's `bind:` can watch one with no
+program at all: `jobs.<id>.state`, `.phase`, `.progress` (a whole percentage), `.error`,
+`.summary`, `.pages`, `.kind`, `.owner`, `.room`, `.created`, `.started`, `.finished`,
+`.stats.work_ms` and `.pid`. The keys are there from the submit.
+
+What the layer adds over the `-start` form:
+
+- **A result you can page through.** A kind may split its result into a small summary and any
+  number of pages (`jobs.result id N`), so a document shows the first page of a million-row table
+  without holding the whole thing.
+- **A record that outlives the call.** `jobs.list` answers after the program that submitted has
+  ended, and with a store (`file_job_store`) after the *process* has ended: `cvc jobs list --store
+  DIR` reads the same records, and a job the store last saw running comes back `failed`, because
+  nothing is stepping it any more. Reading a store changes nothing in it, so that command is safe
+  on the directory a running app is writing.
+- **Limits.** A kind may cap how many of its jobs run at once (the rest queue) and how long one
+  may run (over it, the job is cancelled with `over its time limit`).
+- **An idempotency key.** `(jobs.submit (dict "kind" "mol.ses" "key" "grl-128") m)` twice gives the
+  same id and starts one job, which is what a client retrying a submit needs.
+
+A submit from outside a document — `cvc::jobs(app).submit(...)`, the CLI — has no program to
+resolve a state path under, so its inputs must be the objects themselves; a path there fails the
+job with a message saying so. Parameters are checked against the kind's table at the submit, so a
+typo is a `ValueError` naming it and nothing runs.
+
+A GL host registers the family (`install_jobs_intrinsics`, from `register_cvcgl_extensions`), and a
+document asks for it the way it asks for any other:
+
+```yaml
+requires:
+  - jobs
+```
+
+Nothing here needs a server: the executor is the app's own sliced-task scheduler, the records live
+in the app, and the store is a directory. The server side — durable workers, quotas per principal
+and the job panel — is row J1 of
+[TEXMOL-F2DOCK-ARISRV-ROADMAP.md](roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md) §5. `jobs_test` covers
+the layer, including two apps at once, and `cvc jobs kinds` lists what a build can run.
+
 ---
 
 ## 11. Caveats — what is not yet wired
