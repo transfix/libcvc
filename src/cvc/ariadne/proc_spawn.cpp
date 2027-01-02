@@ -15,6 +15,11 @@
 // to the program, so a full pipe leaves the messages queued on the channel, which fills, and the
 // document's sender parks.
 //
+// A tee (`{tee: [...]}`) is the program's own: each message goes to its first target and to every
+// copy, and the program's next output is read once all of them are done with it. So a copy into a
+// full `wait` channel paces the program, as the slowest reader paces Unix tee, and one into a full
+// `drop` channel loses only its own copy.
+//
 // How it ends. Each output's channel closes once all the program wrote there is in it; then the
 // exit message is sent and the `exit` channel closes; then the program is forgotten. Once nothing
 // of it runs, what its pipes still hold, no more than a pipe's room, goes to its own channels
@@ -178,6 +183,7 @@ struct End {
   enum class Kind { own, to, null } kind = Kind::own;
   std::string name; // own: as the document names it ("proc.3.stdout")
   std::string key;  // the scheduler key: own and to
+  std::vector<std::string> copies; // the scheduler keys that get a copy of each message (a tee)
 };
 
 class ProcTable;
@@ -188,8 +194,14 @@ public:
           std::string scope, std::size_t window, bool binary)
       : table_(&table), life_(std::move(life)), ends_(std::move(ends)), exit_end_(std::move(exit)),
         scope_(std::move(scope)), window_(window), binary_(binary) {
-    for (int fd : {1, 2})
-      out(fd).ended = out(fd).closed = ends_[fd].kind == End::Kind::null;
+    for (int fd : {1, 2}) {
+      const End &e = ends_[fd];
+      if (e.kind != End::Kind::null)
+        out(fd).ways.push_back({e.key});
+      for (const std::string &c : e.copies)
+        out(fd).ways.push_back({c});
+      out(fd).ended = out(fd).closed = out(fd).ways.empty();
+    }
     in_done_ = ends_[0].kind == End::Kind::null;
   }
 
@@ -229,7 +241,10 @@ public:
   }
   // Whether `key` is a channel it reads or writes.
   bool serves(const std::string &key) const {
-    const auto is = [&](const End &e) { return e.kind != End::Kind::null && e.key == key; };
+    const auto is = [&](const End &e) {
+      return (e.kind != End::Kind::null && e.key == key) ||
+             std::find(e.copies.begin(), e.copies.end(), key) != e.copies.end();
+    };
     return std::any_of(ends_.begin(), ends_.end(), is) || is(exit_end_);
   }
 
@@ -271,14 +286,21 @@ public:
   }
 
 private:
+  // One channel an output goes to: its target first, then its copies.
+  struct Way {
+    std::string key;
+    std::uint64_t ticket = 0; // of the message that waits for room there, or 0
+    bool cut = false;         // it has closed
+    std::size_t past = 0;     // once the program is over: how much may still go past its room
+  };
   struct Out {
-    std::string pending;    // read, and not sent yet: at most the window
-    std::string tail;       // the start of a UTF-8 sequence whose rest is to come
-    std::size_t parked = 0; // the bytes of the message that waits for room, or 0
-    std::uint64_t ticket = 0;
-    std::size_t past = 0; // once nothing of it runs: how much may still go past its channel's room
-    bool ended = false;  // the pipe has
-    bool cut = false;    // nothing more goes to its channel, which has closed
+    std::vector<Way> ways;
+    std::string pending;     // read, and not sent yet: at most the window
+    std::string tail;        // the start of a UTF-8 sequence whose rest is to come
+    std::size_t waiting = 0; // how many of its ways the message under way waits at
+    std::size_t credit = 0;  // what may be read once none does
+    bool ended = false;      // the pipe has
+    bool cut = false;        // nothing more goes anywhere: its first way has closed
     bool closed = false; // all of it was sent, and its own channel closed
   };
   Out &out(int fd) { return outs_[static_cast<std::size_t>(fd - 1)]; }
@@ -311,8 +333,10 @@ private:
   void end_stream();
   void pump(int fd);
   bool send(int fd, std::string bytes, std::size_t credit);
-  void settled(int fd, bool taken);
+  void settled(int fd, std::size_t way, bool taken);
+  void go_on(int fd);
   void rest();
+  void admit(Way &way, std::size_t bytes);
   void cut(int fd);
   void arm();
   void feed(const se::value_t &msg);
@@ -549,7 +573,7 @@ void Program::begin() {
   }
   const std::shared_ptr<pr::Stream> s = stream();
   for (int fd : {1, 2})
-    if (s && ends_[fd].kind != End::Kind::null)
+    if (s && !out(fd).ways.empty())
       s->grant(fd, window_);
   arm();
 }
@@ -560,7 +584,7 @@ void Program::pump(int fd) {
   Out &o = out(fd);
   if (!sched_ || retired_ || o.closed)
     return;
-  while (!o.cut && o.parked == 0 && !o.pending.empty()) {
+  while (!o.cut && o.waiting == 0 && !o.pending.empty()) {
     const std::size_t took = o.pending.size();
     std::string bytes = std::move(o.pending);
     o.pending.clear();
@@ -580,7 +604,7 @@ void Program::pump(int fd) {
     if (!send(fd, std::move(bytes), took))
       return;
   }
-  if (!o.ended || o.parked != 0)
+  if (!o.ended || o.waiting != 0)
     return;
   if (!o.cut && !o.tail.empty() && !send(fd, std::exchange(o.tail, {}), 0))
     return; // the output ended inside a character
@@ -590,56 +614,66 @@ void Program::pump(int fd) {
   finish();
 }
 
-// One message of `fd`'s: whether it is over at once. `credit` bytes may be read for it again when
-// the channel has taken it.
+// One message of `fd`'s, to each of its ways: whether it is over at once. `credit` bytes may be
+// read for it again when every one of them is done with it.
 bool Program::send(int fd, std::string bytes, std::size_t credit) {
   const End &to = ends_[fd];
   se::value_t payload = binary_ ? se::make_bytes(std::move(bytes)) : se::value_t(as_text(bytes));
   se::value_t msg = se::make_dict(
       {{"status", se::value_t(std::string("delivered"))},
-       {"path", se::value_t(to.kind == End::Kind::own ? to.name : to.key)},
+       {"path", se::value_t(to.kind == End::Kind::own ? to.name : out(fd).ways.front().key)},
        {"scope", se::value_t(scope_)},
        {"content_type",
         se::value_t(std::string(binary_ ? "application/octet-stream" : "text/plain"))},
        {"payload", std::move(payload)}});
-  // Told in the middle of a delivery: it may only post, or write down what to do.
-  const auto done = [w = weak_from_this(), fd](bool taken) {
-    if (const std::shared_ptr<Program> p = w.lock())
-      p->settled(fd, taken);
-  };
   using kind = se::host_send_result::kind;
   Out &o = out(fd);
-  const se::host_send_result r = sched_->host_send(to.key, msg, done);
-  switch (r.what) {
-  case kind::parked:
-    o.parked = std::max<std::size_t>(credit, 1);
-    o.ticket = r.ticket;
-    if (o.past >= o.parked) { // the last of it (rest())
-      o.past -= o.parked;
-      sched_->admit_host_send(to.key, o.ticket); // settled() is told now
+  const bool first_is_target = to.kind != End::Kind::null;
+  for (std::size_t i = 0; i < o.ways.size(); ++i) {
+    Way &way = o.ways[i];
+    if (way.cut)
+      continue;
+    // Told in the middle of a delivery: it may only post, or write down what to do.
+    const auto done = [w = weak_from_this(), fd, i](bool taken) {
+      if (const std::shared_ptr<Program> p = w.lock())
+        p->settled(fd, i, taken);
+    };
+    const bool copy = i > 0 || !first_is_target;
+    const se::host_send_result r =
+        copy ? sched_->host_send_copy(way.key, se::detail::copy_envelope(msg), done)
+             : sched_->host_send(way.key, msg, done);
+    switch (r.what) {
+    case kind::parked:
+      way.ticket = r.ticket;
+      ++o.waiting;
+      admit(way, credit);
+      break;
+    case kind::closed:
+      way.cut = true;
+      if (copy)
+        break; // a copy's end is its own
+      cut(fd); // as `head` ends what feeds it
+      return true;
+    case kind::remote: // a channel of another group's ({to: "/name"}): its home's rule, no waiting
+      sched_->deliver_to_receivers(way.key, msg);
+      break;
+    case kind::full: // `refuse`: refused, and counted there
+    case kind::taken:
+      break;
     }
+  }
+  if (o.waiting != 0) {
+    o.credit = credit;
     return false;
-  case kind::closed: // as `head` ends what feeds it
-    cut(fd);
-    return true;
-  case kind::remote: // a channel of another group's ({to: "/name"}): its home's rule, no waiting
-    sched_->deliver_to_receivers(to.key, msg);
-    break;
-  case kind::full: // `refuse`: refused, and counted there
-  case kind::taken:
-    break;
   }
   if (const auto s = stream(); s && credit > 0)
     s->grant(fd, credit);
   return true;
 }
 
-// Nothing more of `fd` goes to its channel: its pipe closes.
+// Nothing more of `fd` goes anywhere: its pipe closes.
 void Program::cut(int fd) {
   Out &o = out(fd);
-  if (o.ticket != 0)
-    sched_->cancel_host_send(ends_[fd].key, std::exchange(o.ticket, 0));
-  o.parked = 0;
   o.cut = true;
   o.pending.clear();
   o.tail.clear();
@@ -647,14 +681,27 @@ void Program::cut(int fd) {
     s->close_output(fd);
 }
 
-// The message that waited is over.
-void Program::settled(int fd, bool taken) {
+// The message that waited at `way` is over there.
+void Program::settled(int fd, std::size_t i, bool taken) {
   Out &o = out(fd);
-  const std::size_t credit = std::exchange(o.parked, 0);
-  o.ticket = 0;
-  if (!taken)
-    cut(fd);
-  else if (const std::shared_ptr<pr::Stream> s = stream())
+  Way &way = o.ways[i];
+  way.ticket = 0;
+  --o.waiting;
+  if (!taken) {
+    way.cut = true;
+    if (i == 0 && ends_[fd].kind != End::Kind::null)
+      cut(fd);
+  }
+  go_on(fd);
+}
+
+// Once every way is done with the message under way: read more, and send what came since.
+void Program::go_on(int fd) {
+  Out &o = out(fd);
+  if (o.waiting != 0)
+    return;
+  const std::size_t credit = std::exchange(o.credit, 0);
+  if (const std::shared_ptr<pr::Stream> s = stream(); s && !o.cut && credit > 0)
     s->grant(fd, credit);
   if (!o.pending.empty() || o.ended)
     post([fd](Program &p) { p.pump(fd); });
@@ -675,25 +722,40 @@ void Program::rest() {
     return;
   for (int fd : {1, 2}) {
     Out &o = out(fd);
-    const bool own = ends_[fd].kind == End::Kind::own;
-    if (o.closed || o.cut || !(own || killed_))
-      continue;
-    if (!own && o.past == 0) {
-      const se::channel_stats s = sched_->get_channel_stats(ends_[fd].key);
-      if (s.policy.full == se::channel_full::wait &&
-          (s.policy.bytes ? s.bytes > s.policy.capacity + window_ : s.queued > s.policy.capacity)) {
-        cut(fd);
-        if (o.ended)
-          post([fd](Program &p) { p.pump(fd); });
+    for (std::size_t i = 0; i < o.ways.size() && !o.closed; ++i) {
+      Way &way = o.ways[i];
+      const bool own = i == 0 && ends_[fd].kind == End::Kind::own;
+      if (way.cut || !(own || killed_))
         continue;
+      if (!own && way.past == 0) {
+        const se::channel_stats s = sched_->get_channel_stats(way.key);
+        if (s.policy.full == se::channel_full::wait &&
+            (s.policy.bytes ? s.bytes > s.policy.capacity + window_
+                            : s.queued > s.policy.capacity)) {
+          way.cut = true; // the others still get the rest
+          if (way.ticket != 0) {
+            sched_->cancel_host_send(way.key, std::exchange(way.ticket, 0));
+            --o.waiting;
+            go_on(fd);
+          }
+          continue;
+        }
       }
-    }
-    o.past = killed_ ? std::numeric_limits<std::size_t>::max() : kPipeMost;
-    if (o.ticket != 0) {
-      o.past -= o.parked;
-      sched_->admit_host_send(ends_[fd].key, o.ticket);
+      way.past = killed_ ? std::numeric_limits<std::size_t>::max() : kPipeMost;
+      if (way.ticket != 0)
+        admit(way, o.credit);
     }
   }
+}
+
+// The message of `bytes` that waits at `way` goes now, if so much may still go past the room there:
+// settled() is told before this returns.
+void Program::admit(Way &way, std::size_t bytes) {
+  bytes = std::max<std::size_t>(bytes, 1);
+  if (way.past < bytes)
+    return;
+  way.past -= bytes;
+  sched_->admit_host_send(way.key, way.ticket);
 }
 
 // Take its stdin's next message, when the one before has gone to it.
@@ -802,10 +864,11 @@ void Program::retire() {
   retired_ = true;
   if (sched_) {
     for (int fd : {1, 2})
-      if (Out &o = out(fd); o.ticket != 0) {
-        sched_->cancel_host_send(ends_[fd].key, std::exchange(o.ticket, 0));
-        o.parked = 0;
-      }
+      for (Way &way : out(fd).ways)
+        if (way.ticket != 0) {
+          sched_->cancel_host_send(way.key, std::exchange(way.ticket, 0));
+          --out(fd).waiting;
+        }
     if (in_ticket_ != 0)
       sched_->cancel_host_receive(ends_[0].key, std::exchange(in_ticket_, 0));
     for (const End *e : {&ends_[0], &ends_[1], &ends_[2], &exit_end_})
@@ -860,22 +923,11 @@ SpawnOpts spawn_opts(const se::value_t &v) {
   return o;
 }
 
-// One name of `stdio`: where that stream of the program goes.
-End spawn_end(se::intrinsics_context *ctx, se::stdio_name n, const se::value_t &v) {
+// One place `n` of the program goes.
+End target_end(se::intrinsics_context *ctx, se::stdio_name n, const se::stdio_target &asked) {
   using value = se::stdio_target::kind;
   End end;
   const std::string name = se::to_string(n);
-  if (v.is_nil())
-    return end; // not given: its own
-  se::stdio_spec spec;
-  std::string why;
-  if (!se::parse_stdio_spec(n, v, spec, why))
-    raise(kSpawn,
-          string_of(v) || std::holds_alternative<se::dict_ptr>(v.v) ? "ValueError" : "TypeError",
-          why);
-  if (!spec.copies.empty())
-    raise(kSpawn, "ValueError", name + " takes no tee here yet");
-  const se::stdio_target &asked = spec.primary;
   if (asked.k == value::own)
     return end;
   if (asked.k == value::null) {
@@ -929,6 +981,31 @@ End spawn_end(se::intrinsics_context *ctx, se::stdio_name n, const se::value_t &
               "on it");
   end.kind = End::Kind::to;
   end.key = slot.key;
+  return end;
+}
+
+// One name of `stdio`: where that stream of the program goes, and its copies.
+End spawn_end(se::intrinsics_context *ctx, se::stdio_name n, const se::value_t &v) {
+  if (v.is_nil())
+    return End(); // not given: its own
+  se::stdio_spec spec;
+  std::string why;
+  if (!se::parse_stdio_spec(n, v, spec, why))
+    raise(kSpawn,
+          string_of(v) || std::holds_alternative<se::dict_ptr>(v.v) ? "ValueError" : "TypeError",
+          why);
+  End end = target_end(ctx, n, spec.primary);
+  for (const se::stdio_target &c : spec.copies) {
+    const End copy = target_end(ctx, n, c);
+    if (copy.kind == End::Kind::null)
+      continue; // the caller's own goes nowhere
+    // Two names may be one channel ("inherit", and the channel it is).
+    if ((end.kind == End::Kind::to && end.key == copy.key) ||
+        std::find(end.copies.begin(), end.copies.end(), copy.key) != end.copies.end())
+      raise(kSpawn, "ValueError",
+            std::string(se::to_string(n)) + "'s tee names the channel '" + copy.key + "' twice");
+    end.copies.push_back(copy.key);
+  }
   return end;
 }
 
@@ -1015,6 +1092,7 @@ se::async_work proc_spawn_work(const ProcHostPtr &h, se::intrinsics_context *ctx
   se::host_handle held{program->handle(), sched.current_pid(), {}};
   for (int fd : {0, 1, 2, 3}) {
     const End &e = fd == 3 ? program->exit_end() : program->end(fd);
+    held.keys.insert(held.keys.end(), e.copies.begin(), e.copies.end());
     if (e.kind == End::Kind::null)
       continue;
     held.keys.push_back(e.key);
@@ -1030,7 +1108,9 @@ se::async_work proc_spawn_work(const ProcHostPtr &h, se::intrinsics_context *ctx
   req.env = c.env;
   req.cwd = c.cwd;
   const auto mode = [&](int fd) {
-    return program->end(fd).kind == End::Kind::null ? pr::StdioMode::null : pr::StdioMode::pipe;
+    const End &e = program->end(fd);
+    return e.kind == End::Kind::null && e.copies.empty() ? pr::StdioMode::null
+                                                         : pr::StdioMode::pipe;
   };
   req.in = mode(0);
   req.out = mode(1);

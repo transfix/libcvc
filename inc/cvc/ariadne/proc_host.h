@@ -51,6 +51,9 @@
 //            "inherit"       the caller's own (ARIADNE_STDIO.md 5.1)
 //            "null"          the null device: an end at once, or a drop
 //            {to: CHANNEL}   a channel the caller may send on (receive on, for stdin)
+//            {tee: [FIRST COPY ...]}   stdout and stderr: the first of these, and a copy of each
+//                            message to the others (at most 8). A copy into a full `wait` channel
+//                            holds the program up; any other drops what does not fit
 // There is no timeout: a program runs until it ends, is stopped, or its caller's scope ends.
 //
 // Its channels are the document's, under `channels`, and made by the host: a program of the

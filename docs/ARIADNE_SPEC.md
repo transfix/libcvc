@@ -5946,6 +5946,11 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
   by the program's end, and its own policy holds: on a full `wait` channel the last of an ended
   program's output waits for room, and its `exit` and its place among `--proc-max-live` with it.
   After a `proc-kill` it goes past the capacity instead, or is dropped where an earlier one's did.
+  - `stdout` and `stderr` also take `{tee: [first copy ...]}`: 1 to 8 copies, each place one of the
+    four, none the same channel as another (`ValueError`). Each message goes to the first place and
+    to every copy, and the program's next output is read once all of them took, dropped or refused
+    it. A copy gets what a `drop` first place dropped, and is not copied on by its channel's own
+    `tee:`. On `stdin` a tee is a `ValueError`.
 - A program is its scope's: it outlives the process that started it, and stops when the scope's
   application quits, is unmounted or reloads, and when the document ends. Loading a document again
   stops the programs of its `load:`s too, and starts again an `on_tick:` of theirs that had one; an

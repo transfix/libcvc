@@ -652,6 +652,7 @@ public:
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
+  host_send_result host_send_copy(const std::string &key, value_t msg, host_sent_fn done) override;
   bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
   bool admit_host_send(const std::string &key, std::uint64_t ticket) override;
   host_receive_result host_receive(const std::string &key, host_take_fn take) override;
@@ -1186,6 +1187,10 @@ private:
   // or, its copies having room and a `drop` or `refuse` primary none, dropped or refused. True
   // when one was settled.
   bool admit_head(const std::string &key);
+  // check_send for a key with a policy that copies nothing, or whose copies this send leaves out.
+  send_gate check_policy_send(detail::channel_table::entry &e, const std::string &key,
+                              std::size_t bytes);
+  host_send_result send_for_host(const std::string &key, value_t msg, host_sent_fn done, bool copy);
   // After a pop or a close on `key`: the senders parked on it and on the keys it paces, oldest
   // first, while one can be settled.
   void admit_tee(const std::string &key);

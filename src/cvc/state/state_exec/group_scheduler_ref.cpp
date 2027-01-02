@@ -77,6 +77,10 @@ host_send_result group_scheduler_ref::host_send(const std::string &key, value_t 
                                                 host_sent_fn done) {
   return bound(group_).host_send(key, std::move(msg), std::move(done));
 }
+host_send_result group_scheduler_ref::host_send_copy(const std::string &key, value_t msg,
+                                                     host_sent_fn done) {
+  return bound(group_).host_send_copy(key, std::move(msg), std::move(done));
+}
 bool group_scheduler_ref::cancel_host_send(const std::string &key, std::uint64_t ticket) {
   return bound(group_).cancel_host_send(key, ticket);
 }
