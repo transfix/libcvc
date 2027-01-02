@@ -199,8 +199,18 @@ struct stdio_run_stats {
 /// scheduler until a post (the edge's wake posts one, as other threads' commands do), the next
 /// sleeper's deadline, or 50 ms. A program that closes stdin stops the reader. The process steps
 /// taken; `stats`, when given, gets what the loop did.
+///
+/// `may_end`, when given, is asked each time the loop would wait with no deadline to wait for:
+/// the pump's pass and the slice moved nothing, no wake is posted, and no sleeper or timed wait
+/// is left (next_deadline()). So only processes waiting with no time limit are left, on messages
+/// or locks, and only the edge or another thread's post can wake one. True ends the run there,
+/// with those processes still waiting: stdout and stderr are drained and written as at any end.
+/// A host passes it to end a run once nothing can wake what is left (cvc exec's rule:
+/// stdio_pump::waits_on_edge says which waits the edge still ends). Empty, nothing changes: the
+/// run lasts until every process has ended, and `stats` count as without it.
 std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
-                             stdio_run_stats *stats = nullptr);
+                             stdio_run_stats *stats = nullptr,
+                             const std::function<bool()> &may_end = nullptr);
 
 } // namespace cvc::state_exec
 

@@ -547,6 +547,29 @@ script's word is one of `cvc exec`'s own options (`--max-steps`), a note says to
 `-f`. Ending the run ends every process the script started. An entry `parse-args` can't take is
 an error in the script (a `ValueError` or a `TypeError`, exit 1).
 
+### Standard Input and Output
+
+A script's stdin, stdout and stderr are `cvc exec`'s own, so a script can be a stage of a
+pipeline. `(read-line)` gives the next line without its line end, and nil at the input's end;
+`print` writes a line to stdout (a string in quotes) and `eprint` one to stderr; `(msg-send
+"stdout" text)` writes the text exactly as it is, with no line end added.
+
+```bash
+cat > got.sx << 'EOF'
+(begin
+  (set l (read-line))
+  (while l (begin (msg-send "stdout" (str-concat "got " l "\n")) (set l (read-line))))
+  l)
+EOF
+printf 'one\ntwo\n' | cvc exec -f got.sx       # got one, then got two
+```
+
+`(msg-recv "stdin")` gives a line with its line end, as the message's `payload`. With
+`--stdin bytes` the input comes as bytes, in chunks of at most 64 KiB, instead of lines. stdin is
+read only once the script asks for it. A `print` waits while stdout's reader is behind; once that
+reader has gone it raises, and the exit status is 1. Toward a terminal, control characters are
+written escaped (`\x1b`) unless `--stdio-raw`; pipes and files get every byte as it was written.
+
 ### State and Errors
 
 A script has the state intrinsics an Ariadne program has: `@path` reads a node, `(<- @path v)`

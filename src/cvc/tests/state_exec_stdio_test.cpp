@@ -105,6 +105,14 @@ protected:
     return sched.execute(script, opts);
   }
 
+  // A program with no chroot, as cvc exec runs a script: every key with state is under its root.
+  int start_unchrooted(const std::string &script, stdio_ptr stdio = nullptr) {
+    execute_options opts;
+    opts.env = env;
+    opts.stdio = std::move(stdio);
+    return sched.execute(script, opts);
+  }
+
   void run() {
     if constexpr (kSync)
       sched.run(1000000, 5.0);
@@ -776,21 +784,67 @@ TYPED_TEST(StdioBinding, RestoreInheritsTheRestorersBinding) {
   }
 }
 
-// The snapshot verb refuses a bound process, and it goes on, `end` or not.
-TYPED_TEST(StdioBinding, TheSnapshotVerbRefusesABoundProcess) {
-  const int pid = this->start(R"S((begin
-    (set c (spawn "(begin (msg-recv \"go\") (print 9))"))
+// The snapshot verb takes a process bound to its host's own edge keys and nothing else: a
+// snapshot carries no binding, and restore gives the restored process its restorer's
+// (RestoreInheritsTheRestorersBinding), the same edge here. The program prints first, and the
+// child prints before the move and after it: each line comes out once, in order. Unchrooted too,
+// as cvc exec runs a script, where the edge's keys (which have state by then) are under the
+// program's root: they are the host's, not the child's.
+TYPED_TEST(StdioBinding, TheSnapshotVerbMovesAProcessBoundToItsHostsEdge) {
+  for (const bool chrooted : {true, false}) {
+    const std::string script = R"S((begin
+    (print 1)
+    (set c (spawn "(begin (print 2) (msg-send \"ready\" \"1\") (msg-recv \"go\") (print 3)
+                          (msg-send \"done\" \"1\"))"))
+    (msg-recv "ready")
     (sleep 0) (sleep 0)
-    (set why (try (snapshot c #t) (catch (RuntimeError e) (get-attr e "reason"))))
+    (set r (restore (snapshot c #t)))
     (msg-send "go" "1")
-    why))S",
-                              edge_binding());
-  // Its sleeps and the snapshot settle in the async scheduler's drain, which one run() may end
-  // before; the child's print may come after it is done.
-  this->run_until_done(pid, 5.0);
-  this->run();
-  EXPECT_EQ(this->text(pid), "channel flow");
-  EXPECT_EQ(this->take(kOut), std::vector<std::string>{"9\n"});
+    (msg-recv "done")
+    (get-attr (inspect c) "exit_error")))S";
+    const int pid = chrooted ? this->start(script, edge_binding())
+                             : this->start_unchrooted(script, edge_binding());
+    // Its sleeps and the snapshot settle in the async scheduler's drain, which one run() may end
+    // before.
+    this->run_until_done(pid, 5.0);
+    EXPECT_EQ(this->text(pid), "moved") << (chrooted ? "chrooted" : "unchrooted");
+    EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"1\n", "2\n", "3\n"}))
+        << (chrooted ? "chrooted" : "unchrooted");
+  }
+}
+
+// What the verb still refuses in a process bound to its host's edge: a slot rebound to another
+// channel or to null (the restorer's binding would lose it), and a wait on the edge itself, read
+// or print (a snapshot carries no channel flow yet).
+TYPED_TEST(StdioBinding, TheSnapshotVerbStillRefusesARebindingOrAWaitOnTheEdge) {
+  const struct {
+    const char *name;
+    const char *child;
+  } cases[] = {
+      {"rebound",
+       R"S((spawn-opts (dict "stdio" (dict "stdout" "mine")) "(set m (msg-recv \"go\"))"))S"},
+      {"null",
+       R"S((spawn-opts (dict "stdio" (dict "stderr" "null")) "(set m (msg-recv \"go\"))"))S"},
+      {"stdin reader", R"S((spawn "(set l (read-line))"))S"},
+      {"parked printer",
+       R"S((spawn "(begin (print 1) (print 2) (print 3) (set m (msg-recv \"go\")))"))S"},
+  };
+  // Two lines fill stdout (a host's edge declares it, at 64 KiB): the third print parks.
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {2, false, channel_full::wait}));
+  for (const auto &c : cases) {
+    const int pid = this->start_unchrooted(
+        std::string("(begin (set c ") + c.child +
+            ") (sleep 0.2) (try (begin (snapshot c #t) \"taken\") (catch (RuntimeError e) "
+            "(get-attr e \"reason\"))))",
+        edge_binding());
+    this->run_until_done(pid, 10.0);
+    EXPECT_EQ(this->text(pid), "channel flow") << c.name;
+    for (const process_info &p : this->sched.list_processes())
+      if (!is_finished(p.status))
+        this->sched.kill(p.pid);
+    this->run();
+    this->take(kOut);
+  }
 }
 
 // The reserved names need no declaration under a strict policy, so a process that waits on one,
@@ -997,7 +1051,7 @@ TYPED_TEST(StdioBinding, SpawnOptsKeepsTheParentsDeclaredPolicy) {
   EXPECT_EQ(this->text(pid), R"(["refuse",3])");
 }
 
-// --- moves (IO-Q6 (b)) ---
+// --- moves (IO-2's own Q6 (b): hosts' snapshots and migrate refuse any binding) ---
 
 TYPED_TEST(StdioBinding, AMoveRefusesABoundProcess) {
   const int bound = this->start(R"S((begin (msg-recv "park") 1))S", edge_binding());
