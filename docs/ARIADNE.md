@@ -4823,6 +4823,12 @@ or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ a
 its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
 the parent chooses what to pass.
 
+**A script's command line.** `cvc exec -f SCRIPT ARGS...` gives a script with no document the
+same command line: `argv` is the words after the script, and `(parse-args [description] entry
+...)` declares what an `args:` block would, each entry a list `(name [type] key value ...)`,
+and gives the typed values as a dict. `--help` and a bad argument end the run, with the usage and
+exit 0 or 2, as `ari` does here ([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments"; spec §11.8).
+
 ---
 
 ### 5.7 `requires:` and `has?` — what a document needs from its host
@@ -10002,8 +10008,9 @@ Through a bound name:
   On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
   generator's body) the line goes past the capacity. On a closed channel `print` raises
   `RuntimeError` with the close's code and reason.
-- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
-  close and raises after any other.
+- `(read-line)` gives the next `stdin` message's payload without its line end (a trailing `\n`,
+  and a `\r` before it), waits for one, gives nil after a `done` close and raises after any
+  other. `msg-recv` on `stdin` gives the exact bytes.
 - `msg-send` on `stdout` sends what it sends on a channel, any data, on the scheduler only (no
   state node); a string goes as it is, without the quotes and newline `print` adds. `stdout` and
   `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
@@ -14182,7 +14189,7 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
-State_exec scripts are measured the same way (ACV-3). `cvc exec -f SCRIPT.sx --coverage DIR`, or
+State_exec scripts are measured the same way (ACV-3). `cvc exec --coverage DIR -f SCRIPT.sx`, or
 `cvc exec` with `CVC_ARI_COVERAGE=DIR`, writes a shard of host `cvc` with the `dsl` layer alone,
 each form keyed where the script has it (an `-e` expression is anonymous). The report takes a code
 base's `.sx` files beside its `.ari` files, each parsed whole as `cvc exec` parses it, so a script

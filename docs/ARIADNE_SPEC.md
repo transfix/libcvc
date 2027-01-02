@@ -937,6 +937,9 @@ passed an `argv`, gets no `link:` hole at `args` or `argv` or under either: such
 is skipped. None of this is the mount's own `args:` key, whose values are substituted into the
 fragment's text before it is parsed (§4.4). **Guide:** §5.6.
 
+A script that `cvc exec` runs has no document, so no `args:` block: it gets its words at `argv`,
+and declares the same command line with `parse-args` (§11.8).
+
 #### `lint:`
 
 **Schema:** `$defs/document/properties/lint`. **When:** load step 5, applied in step 11.
@@ -5569,7 +5572,7 @@ document's own processes have none yet.
 
 | Call | Result |
 |---|---|
-| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(read-line)` | the next `stdin` message's payload without its line end, waiting for one; nil at `stdin`'s end, or with no binding |
 | `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
 | `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
 | `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
@@ -5587,6 +5590,9 @@ document's own processes have none yet.
   `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
   line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
   `code` and `reason`, a program already waiting there included.
+- `read-line`'s line end is one trailing `\n` and a `\r` before it: `"a\r\n"` reads as `"a"`, and
+  `"\n"` as `""`, which is true in a condition. A lone `\r` stays, and so does bytes (a `stdin`
+  read in chunks). `msg-recv` on `stdin` gives the exact payload.
 - `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
   and where a program cannot wait with nothing queued (a generator's body).
 - Through a bound name `msg-send` on `stdout` or `stderr` takes the data it takes on a channel,
@@ -6815,6 +6821,28 @@ document declares that it needs one with `requires:` (§11.9).
   document gives them.
 - libcvc registers these bare names: `quit`, with `register_quit` (§11.7); `sim.step`,
   `sim.restart` and `http_cache.clear`, on every AppRuntime.
+
+**`cvc exec`** ([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments") is a host of a script with no
+document. Every word after `-f FILE` or `-e EXPR` is the script's: it publishes them, read-only,
+as `args:` publishes a document's (§8.1), the list at `argv` (`@argv` gives them joined by
+spaces, `(state-data-get "argv")` the list), and binds one verb (`script_args.h`):
+
+| Call | Result |
+|---|---|
+| `(parse-args [description] entry…)` | the script's typed arguments, a dict of name to value; each also published at `args.<name>` |
+
+- An entry is a list `(name [type] key value …)`: the name and the keys of an `args:` entry
+  (§8.1), a symbol or a string each. `type` is `string` (the default), `bool`, `int` or `float`;
+  the keys are `default`, `help`, `required` and `positional`, `default` a string, a bool or a
+  number. An entry a malformed `args:` block would refuse is a `ValueError` with the loader's
+  reason (`parse-args: args.n: default 's' is not an int`), a value of the wrong type a
+  `TypeError`, and nothing is parsed.
+- The words are parsed as a document's `argv` is: `--name value`, `--name=value`, a bare `--name`
+  (or `--no-name`) for a bool, the positionals in order, and `--` before words that start with
+  `-`. With `--help` or `-h`, the script's run ends there, and `cvc exec` prints the usage (the
+  description, then each argument's line) on stdout and exits 0. With words the entries do not
+  accept, the run ends there, and `cvc exec` says what is wrong and prints the usage on stderr and
+  exits 2. Ending the run kills every process it started.
 
 `script-step`, `script-reply`, `script-callee`, `script-arguments`, `script-awaited`,
 `script-finish` and `script-lock` (`script_engine.cpp`) drive a scripting host's engine, and

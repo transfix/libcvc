@@ -2011,6 +2011,8 @@ list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # ARIADNE_STDIO.md 5.10 (IO-9a) the host side of proc-run: its flags, its verb, its log lines
 list(APPEND SOURCE_FILES ariadne/proc_host.cpp)
+# A script's command line under cvc exec: its argv and (parse-args ...) (script_args.h)
+list(APPEND SOURCE_FILES ariadne/script_args.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
@@ -2162,6 +2164,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/net_intrinsics.h
   ../../inc/cvc/ariadne/net_host.h
   ../../inc/cvc/ariadne/proc_host.h
+  ../../inc/cvc/ariadne/script_args.h
   ../../inc/cvc/ariadne/files.h
   ../../inc/cvc/ariadne/data.h
   ../../inc/cvc/ariadne/world_model_packages.h
