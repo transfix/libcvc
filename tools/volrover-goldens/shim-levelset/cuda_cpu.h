@@ -1,7 +1,7 @@
 // A stand-in for the part of CUDA 2.x and its cutil that volrover's level-set libraries use
-// (src/MSLevelSet, src/HigherOrderSegmentation, src/MultiphaseSegmentation), so that they build with
-// a C++ compiler and run on the CPU: levelset_driver.cpp, for cvc::level_set_segmentation's A/B.
-// Written for that, from CUDA's documented behaviour; none of NVIDIA's code is here.
+// (src/MSLevelSet, src/HigherOrderSegmentation, src/MultiphaseSegmentation), so that they build
+// with a C++ compiler and run on the CPU: levelset_driver.cpp, for cvc::level_set_segmentation's
+// A/B. Written for that, from CUDA's documented behaviour; none of NVIDIA's code is here.
 //
 // "Device" memory is the heap's, zero-filled, and a kernel's threads run one after another: each
 // kernel of these libraries writes only its own voxel of a buffer no kernel reads meanwhile, so the
@@ -24,11 +24,21 @@
 #define __device__ static
 #define __constant__ // written after __device__
 
-struct float2 { float x, y; };
-struct float3 { float x, y, z; };
-struct float4 { float x, y, z, w; };
-struct int3 { int x, y, z; };
-struct uint3 { unsigned x, y, z; };
+struct float2 {
+  float x, y;
+};
+struct float3 {
+  float x, y, z;
+};
+struct float4 {
+  float x, y, z, w;
+};
+struct int3 {
+  int x, y, z;
+};
+struct uint3 {
+  unsigned x, y, z;
+};
 inline float2 make_float2(float x, float y) { return {x, y}; }
 inline float3 make_float3(float x, float y, float z) { return {x, y, z}; }
 inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
@@ -40,7 +50,8 @@ struct dim3 {
 
 static uint3 blockIdx, threadIdx;
 static dim3 blockDim;
-// name<<<grid, block>>>(args), which the copies of the sources spell cuda_launch(grid, block, name)(args).
+// name<<<grid, block>>>(args), which the copies of the sources spell cuda_launch(grid, block,
+// name)(args).
 template <class F> struct cuda_launcher {
   dim3 grid, block;
   F kernel;
@@ -66,24 +77,40 @@ inline const char *cudaGetErrorString(cudaError_t) { return "no error"; }
 inline cudaError_t cudaThreadSynchronize() { return cudaSuccess; }
 inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
 
-struct cudaExtent { size_t width, height, depth; };
-struct cudaPos { size_t x, y, z; };
-struct cudaPitchedPtr { void *ptr; size_t pitch, xsize, ysize; };
+struct cudaExtent {
+  size_t width, height, depth;
+};
+struct cudaPos {
+  size_t x, y, z;
+};
+struct cudaPitchedPtr {
+  void *ptr;
+  size_t pitch, xsize, ysize;
+};
 inline cudaExtent make_cudaExtent(size_t w, size_t h, size_t d) { return {w, h, d}; }
 inline cudaPos make_cudaPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
 inline cudaPitchedPtr make_cudaPitchedPtr(void *p, size_t pitch, size_t xs, size_t ys) {
   return {p, pitch, xs, ys};
 }
-struct cudaChannelFormatDesc { int bytes; };
+struct cudaChannelFormatDesc {
+  int bytes;
+};
 template <class T> cudaChannelFormatDesc cudaCreateChannelDesc() { return {int(sizeof(T))}; }
-struct cudaArray { cudaExtent size; size_t bytes; char *data; };
+struct cudaArray {
+  cudaExtent size;
+  size_t bytes;
+  char *data;
+};
 enum cudaMemcpyKind { cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 
 inline cudaError_t cudaMalloc(void **p, size_t n) {
   *p = std::calloc(n ? n : 1, 1);
   return *p ? cudaSuccess : cudaErrorUnknown;
 }
-inline cudaError_t cudaFree(void *p) { std::free(p); return cudaSuccess; }
+inline cudaError_t cudaFree(void *p) {
+  std::free(p);
+  return cudaSuccess;
+}
 inline cudaError_t cudaMalloc3D(cudaPitchedPtr *p, cudaExtent e) { // e.width in bytes
   *p = {std::calloc(e.width * e.height * e.depth, 1), e.width, e.width, e.height};
   return p->ptr ? cudaSuccess : cudaErrorUnknown;
@@ -126,7 +153,8 @@ struct cudaMemcpy3DParms {
 };
 inline cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms *p) {
   const size_t element = p->srcArray ? p->srcArray->bytes : p->dstArray ? p->dstArray->bytes : 1;
-  const auto row = [](cudaArray *a, const cudaPitchedPtr &m, const cudaPos &at, size_t y, size_t z) {
+  const auto row = [](cudaArray *a, const cudaPitchedPtr &m, const cudaPos &at, size_t y,
+                      size_t z) {
     return a ? a->data + ((at.z + z) * a->size.height + at.y + y) * a->size.width * a->bytes +
                    at.x * a->bytes
              : static_cast<char *>(m.ptr) + ((at.z + z) * m.ysize + at.y + y) * m.pitch + at.x;
@@ -177,8 +205,14 @@ enum CUresult { CUDA_SUCCESS = 0 };
 typedef int CUdevice;
 typedef void *CUcontext;
 inline CUresult cuInit(unsigned) { return CUDA_SUCCESS; }
-inline CUresult cuDeviceGet(CUdevice *d, int) { *d = 0; return CUDA_SUCCESS; }
-inline CUresult cuCtxCreate(CUcontext *c, unsigned, CUdevice) { *c = nullptr; return CUDA_SUCCESS; }
+inline CUresult cuDeviceGet(CUdevice *d, int) {
+  *d = 0;
+  return CUDA_SUCCESS;
+}
+inline CUresult cuCtxCreate(CUcontext *c, unsigned, CUdevice) {
+  *c = nullptr;
+  return CUDA_SUCCESS;
+}
 inline CUresult cuCtxDetach(CUcontext) { return CUDA_SUCCESS; }
 inline CUresult cuMemGetInfo(size_t *free, size_t *total) {
   *free = *total = size_t(1) << 30;
@@ -193,7 +227,10 @@ inline CUresult cuMemGetInfo(size_t *free, size_t *total) {
 #define cutilCheckError(x) (void)(x)
 #define CUT_CHECK_ERROR(x) (void)0
 inline int cutGetMaxGflopsDeviceId() { return 0; }
-inline int cutCreateTimer(unsigned *t) { *t = 0; return 0; }
+inline int cutCreateTimer(unsigned *t) {
+  *t = 0;
+  return 0;
+}
 inline int cutDeleteTimer(unsigned) { return 0; }
 inline int cutResetTimer(unsigned) { return 0; }
 inline int cutStartTimer(unsigned) { return 0; }
