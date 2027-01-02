@@ -3191,7 +3191,22 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The joints are the holon's own robot's where it runs one (a host's local holon, a client
     that predicts with it), else the relay's blocks played out (above). A newest block 2 s behind
     the holon's clock is from before the rules changed: the box again.
-- **In a browser** (`cvcpkg/recipes/ariglx-web`). A conference page draws a G1 from the relay's
+- **The robot in the browser, measured** (docs/MUJOCO.md, "In a browser").
+  - A 20 ms period (the policy and 10 MuJoCo steps) of the 35 kg G1 costs 1.1 ms in Chrome
+    (under node, 1.3 to 1.4 times native); one robot takes 5.5% of a 60 Hz frame. MuJoCo and
+    the robot add 0.97 MB brotli to arigl-web's 13.2 MB; the G1's files are 7.1 MB brotli more,
+    fetched only by a page that runs the robot.
+  - Wasm and native part in the first period's bits, but the walking robot stays within
+    2.7e-11 m of itself over 60 s: no build makes a client miss.
+  - A client in step with the relay predicts its robot exactly. One that joins as clients do now
+    misses by 24.3 mm on the mean, as much as the box, because its robot walks in another phase.
+    Prediction needs the robot's state sent at join first.
+  - Live, arigl-web in Chrome against a local arisrv (2026-12-27, before the battery): the full
+    model missed by 24.2 mm on the mean and was corrected on 1.4% of samples; the box missed by
+    27.9 mm and was corrected on 19.3%.
+  - So: replay for other participants' robots, prediction for a page's own, no full in-browser
+    simulation.
+- **In a browser** (`cvcpkg/recipes/ariglx-web`, and arigl-web's recipe the same way). A conference page draws a G1 from the relay's
   blocks without MuJoCo or the model. ariglx-web can also run the robot in a page's own holon:
   its recipe depends on `mujoco` and `mujoco-menagerie`, and the page links MuJoCo and ships the
   Menagerie's G1 (37 files, 19.7 MB) in `mujoco-menagerie/unitree_g1/` with
@@ -3272,8 +3287,9 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The full-model prediction's correction to the server's joint block (only the root is
     corrected today).
   - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
-  - wasm: MuJoCo in ariglx-web waits on a cvcpkg `mujoco` wasm bundle without a clashing miniz
-    (In a browser, above).
+  - A browser client predicting its G1 with the full model in the live room: arigl-web links
+    MuJoCo and a page turns it on with `CVC_HUMANOID_PREDICTION` (In a browser, above), but no
+    deployed page does yet.
 
 ### 18.13 The room's shared reserve: what every battery refills from (2026-12-22)
 

@@ -334,7 +334,10 @@ jobs:
   # and requires the state_hash after every step: the recipe jobs run it natively (ctest), and
   # this one builds a minimal libcvc (no cvcGL, no codecs) on the catalog's Jolt, threaded (wasm-mt)
   # and single-threaded (wasm), and runs it under the emsdk's node. Only when physics, what it
-  # builds on, or this file changed: the emsdk is a big download.
+  # builds on, or this file changed: the emsdk is a big download. The same build has MuJoCo (the
+  # catalog's wasm `mujoco` and the Menagerie) for humanoid_gate_test, the G1 against its native
+  # trace ([humanoid-gate] lines: how far a browser's robot goes apart from a native relay's), and
+  # the g1_web page.
   physics-wasm:
     if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: physics replay (${{ matrix.flavor }}, node)
@@ -377,6 +380,8 @@ jobs:
                    src/cvc/ariadne/arena_step.cpp src/cvc/ariadne/arena_levels.cpp \
                    src/cvc/ariadne/arena_codec.cpp inc/cvc/lsys/rng.h \
                    src/cvc/tests/arena_gate_test.cpp src/cvc/tests/data/arena_gate_trace.json \
+                   src/cvc/tests/humanoid_gate.cpp src/cvc/tests/data/humanoid_gate_trace.json \
+                   src/g1_web \
                    src/cvc/ariadne/vehicle_kinematics.cpp src/cvc/ariadne/vehicle_dynamics.cpp \
                    inc/cvc/ariadne/vehicle_kinematics.h inc/cvc/ariadne/vehicle_dynamics.h \
                    inc/cvc/ariadne/vehicle_drive.h inc/cvc/nav/detail src/cvc/algo inc/cvc/algo \
@@ -405,18 +410,19 @@ jobs:
           test -f "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
 
-      - name: Install the ${{ matrix.flavor }} deps (boost, pegtl, Jolt, the compression libraries)
+      - name: Install the ${{ matrix.flavor }} deps (boost, pegtl, Jolt, MuJoCo, the Menagerie, the compression libraries)
         if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p "$WASM_DEPS"
-          for p in zlib bzip2 xz zstd boost pegtl joltphysics; do
+          # mujoco-menagerie is noarch: a wasm request resolves to it as to any platform's.
+          for p in zlib bzip2 xz zstd boost pegtl joltphysics mujoco mujoco-menagerie; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$WASM_DEPS" \
               --platform "$FLAVOR" --arch wasm32 --config release --link static \
               --no-fallback-to-source 2>&1 | tail -3
           done
 
-      - name: Build libcvc (${{ matrix.flavor }}, physics only) and physics_replay_test
+      - name: Build libcvc (${{ matrix.flavor }}, physics only, MuJoCo) and the replay tests
         if: steps.paths.outputs.run == 'true'
         run: |
           # shellcheck disable=SC1091
@@ -432,11 +438,14 @@ jobs:
             -DCVC_FFT_PROVIDER=none -DCVC_ENABLE_ASSIMP=OFF -DCVC_ENABLE_MESHER=OFF \
             -DCVC_ENABLE_SDF=OFF -DCVC_ENABLE_LIBIGL=OFF -DCVC_BUILD_LSYS_TOOLS=OFF \
             -DCVC_BUILD_CVCGL=OFF -DCVC_BUILD_EXAMPLES=OFF -DCVC_WASM_PTHREADS="$pthreads" \
+            -DCVC_WITH_MUJOCO=ON -DCVC_BUILD_G1_WEB=ON \
             | tee configure.log
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the $FLAVOR configure did not find Jolt"; exit 1; }
+          grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
+            || { echo "::error::the $FLAVOR configure did not find the catalog's wasm MuJoCo"; exit 1; }
           cmake --build build-wasm --target physics_replay_test plant_gate_test arena_gate_test \
-            -j"$(nproc)"
+            humanoid_gate_test g1_web -j"$(nproc)"
 
       - name: Replay the native trace under node
         if: steps.paths.outputs.run == 'true'
@@ -467,6 +476,25 @@ jobs:
         run: |
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" build-wasm/bin/arena_gate_test.js src/cvc/tests/data/arena_gate_trace.json
+
+      - name: The G1 against its native trace under node
+        if: steps.paths.outputs.run == 'true'
+        # ARIADNE_WORLDS.md section 18.12: humanoid@1's robot as a browser runs it, against the
+        # trace recorded natively. MuJoCo is deterministic only within one build, so this records
+        # how far it goes apart ([humanoid-gate]) and requires only that it is deterministic
+        # in-process and walks the schedule without falling. 77 (no MuJoCo) fails here.
+        timeout-minutes: 15
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" build-wasm/bin/humanoid_gate_test.js src/cvc/tests/data/humanoid_gate_trace.json \
+            "$WASM_DEPS/share/mujoco-menagerie" 2>&1 | tee humanoid_gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          {
+            echo "### The G1 in wasm ($FLAVOR) against its native trace"
+            echo '```'
+            grep -E '^(\[humanoid-gate\]|parts|the same|[0-9.]+ ms)' humanoid_gate.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
   #
@@ -1380,6 +1408,7 @@ jobs:
                    src/cvc/tests/physics_legged_test.cpp src/cvc/tests/data/legged_policies \
                    tools/legged_policies bindings/pycvc/test_pycvc_legged.py \
                    src/cvc/nav inc/cvc/nav bindings/pycvc/pycvc_physics.i \
+                   src/cvc/tests/humanoid_gate.cpp src/cvc/tests/data/humanoid_gate_trace.json \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
                    src/cvc/tests/ph_floating_test.cpp src/cvc/tests/ph_go2_push_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
@@ -1434,7 +1463,7 @@ jobs:
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's Jolt"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
-            ph_floating_test ph_go2_push_test physics_legged_test cvc-cli pycvc -j"$(nproc)"
+            ph_floating_test ph_go2_push_test physics_legged_test humanoid_gate_test cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
         if: steps.paths.outputs.run == 'true'
@@ -1451,6 +1480,11 @@ jobs:
           if grep -q '^\[  SKIPPED \]' g1_walk_test.txt; then
             echo "::error::G1 walk tests skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # The G1 against the trace recorded on another platform: how far it goes apart
+          # ([humanoid-gate]); it must be deterministic in-process and not fall. 77 is a skip.
+          build-mj/bin/humanoid_gate_test src/cvc/tests/data/humanoid_gate_trace.json 2>&1 \
+            | tee humanoid_gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
           # cvc::ph's Go2 legs against MuJoCo's own kinematics (mechanical.h's go2_foot).
           build-mj/bin/ph_mech_test --gtest_filter='PhMech.Go2Feet*' 2>&1 | tee ph_mech_test.txt
           test "${PIPESTATUS[0]}" -eq 0
@@ -1508,6 +1542,7 @@ jobs:
             echo
             echo "### G1 walking"
             grep -E '^g1 ' g1_walk_test.txt || true
+            grep -E '^\[humanoid-gate\]' humanoid_gate.txt || true
             echo
             echo "### cvc::ph floating Go2"
             grep -E '^Go2 ' ph_floating_test.txt || true

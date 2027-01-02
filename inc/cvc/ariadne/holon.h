@@ -648,6 +648,25 @@ public:
   // holon itself stays exact. Zero for a peer, on a server, or for an unknown pid.
   cvc::physics::vec3 take_correction(const std::string &pid);
 
+  // CLIENT with physics: how the local avatar's prediction has met the server's samples since it
+  // joined (or reset_prediction). Each sample for a tick the client logged a prediction for is
+  // checked against it (world_reconcile): its error is the distance between the two positions,
+  // and it is corrected (snap + replay) past reconcile_tol. A sample for a tick with no logged
+  // prediction (the first, one after a re-alignment) is taken as it is and only counted. What a
+  // host shows or logs to say how well its prediction holds: a G1 predicted with its full model
+  // (humanoid_prediction) or with the walker's box. Zeros for a peer, on a server, or an unknown
+  // pid.
+  struct prediction_stats {
+    std::uint64_t checked = 0;   // samples compared with the prediction for their tick
+    std::uint64_t corrected = 0; // of those, the ones further off than reconcile_tol
+    std::uint64_t unlogged = 0;  // samples for a tick with no prediction logged
+    double sum_error = 0.0;      // m, over `checked`
+    double sum_sq_error = 0.0;   // m^2
+    double max_error = 0.0;      // m
+  };
+  prediction_stats prediction(const std::string &pid) const;
+  void reset_prediction(const std::string &pid);
+
   // THE SAME WORLD ON A CLIENT (ARIADNE_WORLDS.md section 18.5, OW5). CLIENT with physics: hold
   // world entity ID -- one of the room's entities (its vehicles) this client does not drive -- as
   // a kinematic box of SIZE (full extents in metres: x forward, y left, z up) where the client
@@ -854,6 +873,7 @@ private:
     bool acked = false;
     std::uint64_t last_acked = 0;
     std::uint64_t reserve_tick = 0; // the server tick of the last reserve applied (0: none)
+    prediction_stats pstats;        // CLIENT: world_reconcile's checks (prediction())
   };
 
   // physics: one quantum of the world at TICK, under the rules in force then (the drive, the

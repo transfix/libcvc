@@ -3630,6 +3630,163 @@ TEST(HolonHumanoidTest, AReconcileKeepsThePredictedRobotsGait) {
   EXPECT_GT(client.state("A").position.x - x, 0.3) << "and it walks on";
 }
 
+// A client's G1 against the relay's, over a link (ARIADNE_WORLDS.md section 18.12): 60 s of a
+// walk through turns, stops and a fast stretch, the intents 50 ms up to the server and its samples
+// 50 ms down (60 a second), the client leading by the round trip. Each sample is checked against
+// what the client predicted for its tick (holon::prediction).
+//  - Joining as a client does: both start at tick 0 and the first sample seeks the client's clock
+//    forward to its lead. Its robot is not stepped through the ticks it skips, so from then on it
+//    is that many ticks younger than the relay's at the same tick: another gait phase, which a
+//    reconcile (the root only) never mends. So the full model is corrected about as often as the
+//    walker's box.
+//  - In step: the client runs its lead before the server starts, so no tick is skipped. In the
+//    same build its robot is then the relay's step for step: nothing to correct. The box, in step
+//    or not, does not sway or step as the robot does and is corrected again and again.
+// A client of another build (a browser's wasm against a native relay) goes apart from the relay
+// as the floating point does: humanoid_gate_test measures how fast.
+namespace {
+struct g1_link_run {
+  holon::prediction_stats p;
+  bool server_fell = false;
+  std::uint64_t realigns = 0; // the client's clock seeks (clock_realigns)
+};
+avatar_intent walk_at(double t) {
+  avatar_intent in;
+  constexpr double kPi = 3.14159265358979323846;
+  in.yaw = 0.0;
+  if (t < 3.0) {
+  } else if (t < 15.0) {
+    in.move = vec3{0.6, 0.0, 0.0};
+  } else if (t < 25.0) {
+    in.move = vec3{0.0, 0.5, 0.0};
+    in.yaw = kPi / 2;
+  } else if (t < 30.0) {
+    in.yaw = kPi / 2;
+  } else if (t < 40.0) {
+    in.move = vec3{0.8, 0.0, 0.0};
+  } else if (t < 50.0) {
+    in.move = vec3{-0.4, -0.4, 0.0};
+    in.yaw = -3.0 * kPi / 4;
+  } else {
+    in.yaw = -3.0 * kPi / 4;
+  }
+  return in;
+}
+g1_link_run g1_over_a_link(bool full, bool in_step) {
+  g1_link_run r;
+  holon_config ccfg = humanoid_config();
+  ccfg.humanoid_prediction = full;
+  holon server(holon_role::server, humanoid_config());
+  holon client(holon_role::client, ccfg);
+  if (!server.physics() || !client.physics())
+    return r;
+  cvc::ariadne::avatar_static slab; // 160 m across, its top at z = 0
+  slab.center = vec3{0.0, 0.0, -0.1};
+  slab.half_extents = vec3{80.0, 80.0, 0.1};
+  slab.ground = true;
+  server.set_statics({slab}, 1);
+  client.set_statics({slab}, 1);
+  server.add_participant("A", false, at(0.0, 0.0));
+  client.add_participant("A", true, at(0.0, 0.0));
+  constexpr int kDelay = 6;             // ticks each way: 50 ms at 120 Hz
+  constexpr int kLead = 2 * kDelay + 2; // the round trip and a tick each side
+  client.set_lead_ticks(kLead);
+  const double dt = server.clock().fixed_dt();
+  struct up_msg {
+    int at;
+    avatar_intent in;
+    std::uint64_t tick;
+  };
+  std::vector<up_msg> up;
+  avatar_intent cur;
+  bool first = true;
+  const auto intend = [&](double t, int f) { // the client's intent at T, sent up at frame F
+    const avatar_intent want = walk_at(t);
+    if (first || want.move.x != cur.move.x || want.move.y != cur.move.y || want.yaw != cur.yaw) {
+      first = false;
+      cur = want;
+      client.set_intent("A", cur);
+      up.push_back({f + kDelay, cur, client.tick() + 1});
+    }
+  };
+  struct down_msg {
+    int at;
+    std::uint64_t tick;
+    body_state s;
+  };
+  std::vector<down_msg> down;
+  if (in_step) // the client's lead first: its ticks are the server's ticks from the start
+    for (int i = 0; i < kLead; ++i) {
+      intend(0.0, 0);
+      client.advance(dt);
+    }
+  const int frames = static_cast<int>(std::lround(60.0 / dt));
+  for (int f = 0; f < frames; ++f) {
+    intend(f * dt, f);
+    client.advance(dt);
+    for (auto it = up.begin(); it != up.end();)
+      if (it->at <= f) {
+        server.queue_intent("A", it->in, it->tick);
+        it = up.erase(it);
+      } else {
+        ++it;
+      }
+    server.advance(dt);
+    if (server.tick() % 2 == 0) // the room's 60 Hz pose stream
+      down.push_back({f + kDelay, server.tick(), server.state("A")});
+    for (auto it = down.begin(); it != down.end();)
+      if (it->at <= f) {
+        client.apply_authoritative("A", it->s, it->tick);
+        it = down.erase(it);
+      } else {
+        ++it;
+      }
+    (void)client.take_correction("A");
+    if (const cvc::physics::g1_walker *g = server.walker("A"); g && g->fallen())
+      r.server_fell = true;
+  }
+  r.p = client.prediction("A");
+  r.realigns = client.clock_realigns();
+  return r;
+}
+double mean_error(const g1_link_run &r) {
+  return r.p.checked ? r.p.sum_error / static_cast<double>(r.p.checked) : 0.0;
+}
+void print_link_run(const char *what, const g1_link_run &r) {
+  const double n = static_cast<double>(std::max<std::uint64_t>(1, r.p.checked));
+  std::printf("g1 over a 50 ms link, %s: %llu samples checked, %llu corrected (%.1f%%); error "
+              "mean %.3f mm, rms %.3f mm, max %.3f mm; %llu clock seeks\n",
+              what, static_cast<unsigned long long>(r.p.checked),
+              static_cast<unsigned long long>(r.p.corrected), 100.0 * r.p.corrected / n,
+              1e3 * mean_error(r), 1e3 * std::sqrt(r.p.sum_sq_error / n), 1e3 * r.p.max_error,
+              static_cast<unsigned long long>(r.realigns));
+}
+} // namespace
+
+TEST(HolonHumanoidTest, AClientsG1AgainstTheRelay) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  const g1_link_run box = g1_over_a_link(false, false);
+  if (box.p.checked == 0)
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const g1_link_run joined = g1_over_a_link(true, false);
+  const g1_link_run box_in_step = g1_over_a_link(false, true);
+  const g1_link_run in_step = g1_over_a_link(true, true);
+  print_link_run("the walker's box, joined", box);
+  print_link_run("the full model, joined", joined);
+  print_link_run("the walker's box, in step", box_in_step);
+  print_link_run("the full model, in step", in_step);
+  EXPECT_FALSE(box.server_fell || joined.server_fell || box_in_step.server_fell ||
+               in_step.server_fell);
+  EXPECT_GT(box.p.checked, 3000u) << "60 s of samples at 60 a second";
+  EXPECT_EQ(joined.realigns, 1u) << "joining seeks the client's clock once";
+  EXPECT_EQ(in_step.realigns, 0u) << "in step from the start";
+  EXPECT_EQ(in_step.p.corrected, 0u) << "the same build predicts its robot step for step";
+  EXPECT_LT(in_step.p.max_error, 1e-9);
+  EXPECT_GT(joined.p.max_error, 0.01) << "a robot stood up at join walks in another phase";
+  EXPECT_GT(box_in_step.p.corrected, 10u) << "the box does not sway as the robot does";
+}
+
 // Without the robot's model the avatar walks as walker@1's box, and nothing throws.
 TEST(HolonHumanoidTest, WithoutItsModelAHumanoidWalksAsABox) {
   if (!humanoid_runs())

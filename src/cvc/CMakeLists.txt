@@ -3936,6 +3936,9 @@ set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trac
 # and run beside them: its trace, the chain of every step's hash at 60, 120 and 240 Hz every 120
 # ticks, recorded once (`arena_gate_test --record <trace>`).
 set(CVC_ARENA_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/arena_gate_trace.json")
+# humanoid_gate_test, how far humanoid@1's G1 goes apart from itself across platforms (ARIADNE_WORLDS.md
+# section 18.12): its trace, recorded once, which src/g1_web's page replays too.
+set(CVC_HUMANOID_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/humanoid_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -4030,6 +4033,8 @@ else()
     cvc_setup_physics_replay(plant_gate_test)
     add_executable(arena_gate_test tests/arena_gate_test.cpp)
     cvc_setup_physics_replay(arena_gate_test)
+    add_executable(humanoid_gate_test tests/humanoid_gate.cpp)
+    cvc_setup_physics_replay(humanoid_gate_test)
   endif()
   if(CVC_BUILD_WORLD_GOLDEN)
     add_executable(world_identity_golden_test tests/world_identity_golden_test.cpp)

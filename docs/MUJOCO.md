@@ -320,8 +320,9 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
     `--mujoco-menagerie DIR`, the app property `system.mujoco_menagerie`), else
     `CVC_MUJOCO_MENAGERIE`, else `share/mujoco-menagerie` beside the program.
 - **In a browser**: a conference page draws other people's robots from the relay's blocks
-  without MuJoCo. ariglx-web links MuJoCo and ships the G1 in `mujoco-menagerie/unitree_g1/`
-  beside the page (`CVC_ARIGLX_WEB_MUJOCO=off` builds it without them); a page whose world walks
+  without MuJoCo. ariglx-web and arigl-web link MuJoCo and ship the G1 in
+  `mujoco-menagerie/unitree_g1/` beside the page (`CVC_ARIGLX_WEB_MUJOCO=off` and
+  `CVC_ARIGL_WEB_MUJOCO=off` build them without; In a browser: the G1 in WebAssembly, below); a page whose world walks
   a G1 merges `mujoco-menagerie/unitree_g1.preload.json` into its `ariadne.config.json`: its
   `preload` (the scene, the MJCF and its 35 meshes, 19.7 MB, relative to a document served beside
   the page) and its `env`, `CVC_MUJOCO_MENAGERIE: "{doc_dir}mujoco-menagerie"`. The page needs
@@ -643,6 +644,163 @@ Swinging its arms costs it nothing: it draws a little less than the rough-ground
 speed, whose arms, held, only shake (0.008 rad). On the 90 tries of the rough-ground table it
 crosses 86 (the rough-ground network 85), its arms swinging 0.125 rad on average, against the hip at
 −0.94.
+
+## In a browser: the G1 in WebAssembly
+
+cvcpkg publishes `mujoco` 4.0.0 for wasm and wasm-mt (static, `+cvc.5` and later with its miniz
+renamed). `mujoco-menagerie` is noarch data: `cvcpkg install mujoco-menagerie --platform wasm`
+installs it into a wasm prefix like any other package. The wasm `libmujoco.a` holds LLVM bitcode
+(upstream's `MUJOCO_ENABLE_LTO` is on by default), so MuJoCo's code is generated at the consumer's
+link, by the consumer's emsdk: it must be the emsdk the catalog's wasm packages are built with
+(5.0.7).
+
+Three things run the G1 in a browser:
+
+- **`g1_web`, a page of its own** (`src/g1_web`; an Emscripten build with `CVC_WITH_MUJOCO` and
+  `CVC_BUILD_G1_WEB`). The same `g1_walker`, policy and weights as the relay's humanoid@1, in a
+  module of the robot and libcvc's physics alone. The page fetches the Menagerie's G1 into the
+  module's file system (`mujoco-menagerie/unitree_g1.preload.json`), compiles it, steps it every
+  20 ms of real time from the keys (W/S, A/D, Q/E, Shift to run) and draws humanoid@1's boxes
+  with WebGL2. It shows what each step costs. "Replay the gate trace" walks humanoid_gate_test's
+  schedule and prints the test's `[humanoid-gate]` line; `window.g1` has `replayGate()`,
+  `bench()` and `stats()` for scripts. Serve `bin/g1_web/` (any static server; the
+  single-threaded build needs no special headers) and open `index.html`.
+- **arigl-web** links MuJoCo and ships the G1 beside the page (its recipe's `mujoco` and
+  `mujoco-menagerie`; `CVC_ARIGL_WEB_MUJOCO=off` builds it without them), as ariglx-web does. A page
+  that runs no robot fetches none of the G1's files; one that does merges
+  `mujoco-menagerie/unitree_g1.preload.json` into its `ariadne.config.json`.
+- **Prediction.** A conference page whose config sets `CVC_HUMANOID_PREDICTION: "1"` (with the
+  G1's preload and `CVC_MUJOCO_MENAGERIE`) predicts its own G1 with the full model
+  (`holon_config::humanoid_prediction`) rather than the walker's box. `CVC_ARIGL_PREDICTION_LOG:
+  "1"` logs every 10 s how the prediction met the relay's samples in those 10 s
+  (`holon::prediction`, then `reset_prediction`): how many were checked against the tick they
+  were predicted for, how many were further off than `reconcile_tol` and corrected, and the
+  error's mean, RMS and largest.
+
+**Measured** (2026-12-29, the 35 kg G1 with its battery: Windows 11 on 22 logical CPUs shared with
+other builds; MuJoCo 4.0.0+cvc.5, emsdk 5.0.7, node 22.16, Chrome 156):
+
+| | native (MSVC) | node (wasm) | Chrome (wasm) |
+|---|---|---|---|
+| a 20 ms period (the policy and 10 MuJoCo steps), the gate's schedule | 0.89–0.94 ms | 1.18–1.30 ms | 1.13 ms |
+| a period walking at 0.6 m/s for 60 s (`g1.bench()`) | | | 1.12 ms |
+| a bare MuJoCo step of the G1 (2 ms, standing; 2026-12-27) | 0.15–0.16 ms | 0.21–0.25 ms | 0.17 ms |
+| compiling the G1 from its files (2026-12-27; Chrome 1.35 s on 12-29) | 0.6–0.8 s | 2.6–2.9 s | 1.5–1.9 s |
+
+The times move with the box's load. Run back to back, the native gate took 0.89–0.94 ms a period
+and node's 1.18–1.30 ms: wasm cost 1.3 to 1.4 times native (1.5 to 1.8 on 2026-12-27, the box
+busier, before the battery).
+
+- **A frame.** Stepped every 20 ms of real time at 60 frames a second (a period on five frames
+  of six), the robot took 0.92 ms a frame on the mean in Chrome: p50 1.1 ms, p95 1.3, p99 1.4,
+  worst 2.1. That is 5.5% of a frame (7.6% on 2026-12-27). These ran with the browser in the
+  background, which slows its frames (4 to 12 a second) but not a period's cost.
+- **The download.** `g1_web.wasm` is 3.67 MB (1.40 MB gzip, 1.07 MB brotli) and its JS 67 KB
+  (19 KB gzip). The G1's files are larger than the code: 19.7 MB in 37 files (8.7 MB gzip,
+  7.1 MB brotli), most of it the 35 STL meshes, which MuJoCo collides with. A precompiled MJB
+  is 80 MB, so it does not help. arigl-web (single-threaded, built twice from this branch on
+  2026-12-27) is 3.44 MB larger with MuJoCo and the robot: 60.1 MB against 56.6 MB raw, 20.2
+  against 18.9 MB gzip, 14.2 against 13.2 MB brotli (6–7% more). A page that runs no robot pays
+  only that.
+- **The bindings.** The package's own JS bindings (`share/mujoco/wasm/mujoco.wasm`) shipped
+  3.3 MB of DWARF in a 9.8 MB module until `+cvc.6` (cy-pca/cvcpkg#720) stripped it: 6.5 MB
+  (1.27 MB brotli). libcvc does not use them; `g1_web` links `libmujoco.a`.
+
+### Across platforms: `humanoid_gate_test`
+
+MuJoCo is deterministic within one build only. `humanoid_gate_test` (a plain `main()`, so it runs
+under node too) says how far the G1 goes apart from itself between builds:
+
+- 60 s of 20 ms periods (3000 policy evaluations, 30000 MuJoCo steps) on the Menagerie's floor,
+  through a fixed schedule: standing, walking, an arc, a side step, stopping, the 1 m/s run,
+  backing up, an arc stepping out, turning in place, walking on, stopping.
+- After every period, the walker's digest (`g1_walker::digest`); every 0.5 s, its pelvis and
+  joints. The trace (`src/cvc/tests/data/humanoid_gate_trace.json`, recorded on Windows with
+  MSVC) holds the schedule, the digests and the samples. `humanoid_gate_test --record <trace>`
+  records it again.
+- Replayed, it prints the first period whose digest differs and, at 1, 5, 10, 30 and 60 s, how
+  far apart the pelvis (in plan and in height), the heading and the joints have been. It fails
+  only if the robot is not deterministic in-process (two runs, and a walker restored at 30 s,
+  give every digest again) or falls.
+- CI runs it natively in the `mujoco` job (Linux, gcc) and under node in the `physics-wasm` job
+  (wasm and wasm-mt), and records the `[humanoid-gate]` lines.
+
+Replayed on wasm (under node 22.16 and in Chrome 156) against the trace recorded natively
+(MSVC, x86_64; the 35 kg G1 with its battery, 2026-12-29), the digests part at period 1: the
+first 20 ms do not give the same bits. But the robot does not go apart. The most it had been
+apart up to each time:
+
+| up to | pelvis in plan | pelvis height | heading | joints |
+|---|---|---|---|---|
+| 1 s | 2.2e-17 m | 2.2e-16 m | 7.1e-17 rad | 3.0e-16 rad |
+| 5 s | 1.2e-14 m | 1.2e-15 m | 3.5e-15 rad | 7.9e-15 rad |
+| 10 s | 1.1e-12 m | 7.9e-14 m | 3.7e-13 rad | 1.0e-12 rad |
+| 30 s | 2.7e-11 m | 3.8e-13 m | 7.9e-12 rad | 5.4e-12 rad |
+| 60 s | 2.7e-11 m | 3.8e-13 m | 7.9e-12 rad | 5.4e-12 rad |
+
+Node and Chrome give the same figures to the last digit: wasm's floating point is the same bits
+in both engines. Replayed natively on the build that recorded it, every digest matches.
+
+- **The walking robot pulls rounding back in.** Under its policy on this floor, the gap was at
+  its largest by 30 s (in the 1 m/s run) and no larger in the 30 s after. A rounding difference
+  does not grow into another gait. 3e-11 m is nine orders of magnitude under `reconcile_tol`
+  (5 cm): a wasm client of a native relay predicts the robot as well as a native client does.
+  The robot before its battery (2026-12-27) went 2.1e-12 m apart in the same way.
+- **Lockstep across builds is out.** Peers that each step the robot and compare digests part in
+  the first period. Bit-equal peers would need one build everywhere: the same wasm module in
+  every browser and on the relay.
+- **Not measured:** stairs, pushes, other bodies, a fall. Near a fall or an edge a 3e-11 m
+  difference can still fall the other way.
+
+### A client's robot against the relay's
+
+`HolonHumanoidTest.AClientsG1AgainstTheRelay` (`holon_test`) runs a server holon and a client
+holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, with the relay's
+60 Hz samples. Each sample is checked against what the client predicted for its tick (the 35 kg
+G1, 2026-12-29):
+
+| the client predicts with | checked | corrected | mean | RMS | largest |
+|---|---|---|---|---|---|
+| the walker's box, joined | 3589 | 150 (4.2%) | 24.3 mm | 28.3 mm | 71.8 mm |
+| the full model, joined | 3589 | 85 (2.4%) | 24.3 mm | 28.3 mm | 58.4 mm |
+| the walker's box, in step | 3597 | 133 (3.7%) | 24.3 mm | 28.1 mm | 72.3 mm |
+| the full model, in step | 3597 | 0 | 0 | 0 | 0 |
+
+- **In step** (the client runs its lead before the relay starts, so both robots take every
+  tick): the full model is the relay's robot step for step.
+- **Joined**, as a client joins now: its first sample seeks its clock forward, its robot is not
+  stepped through the ticks it skips, and from then on it is in another phase of its gait. A
+  correction moves only the root, so it stays there, and the full model misses about as much as
+  the box.
+- **Live, a browser against a relay** (2026-12-27, the robot before its battery). arigl-web built
+  with MuJoCo (this branch, single-threaded) in Chrome 156, joined to a local native `arisrv`
+  (`--mujoco-menagerie`, a room whose avatars are G1s on humanoid@1) on the same box, walked
+  through 60 s of keys (forward, stop, an arc, back, a turn, forward, a side arc, stop) with
+  `CVC_ARIGL_PREDICTION_LOG=1`:
+
+  | the page predicts with | checked | corrected | mean | largest |
+  |---|---|---|---|---|
+  | the full model | 5283 | 76 (1.4%) | 24.2 mm | 67.5 mm |
+  | the walker's box | 3481 | 673 (19.3%) | 27.9 mm | 97.1 mm |
+
+  The full model's figures are close to the test's joined ones: a wasm client of a native relay
+  predicts as a native client does. The box's mean error is close, but its misses run further past
+  `reconcile_tol`: it was corrected 14 times as often. Each run's 10 s windows are summed; the
+  page joined, sat for its first window or two and then walked.
+- **So prediction needs the robot's state at join.** The relay would send the joiner its robot's
+  `g1_walker::snapshot` (MuJoCo's state and the controller's), or at least the gait's phase, and
+  the client would restore it. Not built yet.
+
+### What the browser should do with the robot
+
+- **Other participants' robots: replay**, as pages do now: the relay's joint blocks, no MuJoCo.
+- **A page's own robot: prediction with the full model.** Even joined as now, it is corrected
+  on 1.4% of samples where the box is on 19%; once a joiner gets the robot's state it should be
+  exact. It costs about 1.1–1.3 ms a period and the download above, and only pages that run the
+  robot pay it. The build does not matter: the floating point keeps wasm and native 3e-11 m apart.
+- **Not full in-browser simulation** (a page as the robot's authority, or pages in lockstep).
+  The cost would allow it, but lockstep needs equal bits, which builds do not give, and a page
+  as authority gives up the relay's checks for no gain the prediction does not already give.
 
 ## The Go2 lab (`cvc::physics::legged_robot`, `legged_plant`)
 
@@ -1178,8 +1336,8 @@ recording. Its G1 pawn poses the Menagerie's meshes from it.
   registry (push recovery first), observation and reward conventions, and C-PHAST as the
   planning baseline come with the lab.
 - **Other platforms.** cvcpkg publishes `mujoco` for macOS, Windows, wasm and wasm-mt. CI builds
-  and tests Linux x86_64; Windows x86_64 has been built and tested locally. wasm waits on a
-  `mujoco` bundle whose miniz does not clash with assimp's (In a browser, above); macOS is not
+  and tests Linux x86_64, and runs the G1's gate under node for wasm and wasm-mt (In a browser:
+  the G1 in WebAssembly, above); Windows x86_64 has been built and tested locally. macOS is not
   built yet.
 - **A G1 that runs, or walks on ice.** The trained networks (Rough ground, Getting up, Arm swing,
   above) walk at up to 1 m/s on friction from 0.3; on ice (0.1) they need training of their own.

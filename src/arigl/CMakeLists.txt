@@ -787,11 +787,13 @@ if(EMSCRIPTEN)
     # ?src= names, which arigl fetches with the files it imports into MEMFS at their URL paths
     # (cvc/ariadne/web_document.h). Only the component library is built in, embedded where an
     # install keeps it (<prefix>/share/libcvc/ariadne), so cvc://components/... resolves with no
-    # download.
+    # download. A first heap of 32 MB holds the module's static data and stack: with MuJoCo linked
+    # in (the recipe's build) they came to 17.5 MB, which the default 16 MB does not hold (as
+    # ariglx below).
     target_link_options(arigl PRIVATE
       "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
       "--embed-file=${_arigl_themes}@/usr/share/libcvc/ariadne/themes"
-      ${_arigl_font_embed} ${_arigl_wasm_link})
+      ${_arigl_font_embed} ${_arigl_wasm_link} -sINITIAL_MEMORY=33554432)
     target_compile_definitions(arigl PRIVATE
                                CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
     set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files})

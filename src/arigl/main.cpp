@@ -934,6 +934,14 @@ struct ConferenceSession {
       prefix_;       // the document chroot prefix: host state access must prepend it so it reaches
                      // the SAME keys the .ari's (state-get/-set) do (which are prefix-relative)
   std::string room_; // the joined room id (conf.rooms.<room_>)
+  // humanoid@1 (ARIADNE_WORLDS.md section 18.12): predict our own G1 with its full model (MuJoCo
+  // in this module) rather than the walker's box: CVC_HUMANOID_PREDICTION=1, a page config's env:.
+  // Needs a build with MuJoCo and the Menagerie (CVC_MUJOCO_MENAGERIE); without either the holon
+  // predicts with the box and says so. CVC_ARIGL_PREDICTION_LOG=1 logs how the prediction meets the
+  // relay's samples every 10 s (log_prediction).
+  bool humanoid_prediction_ = false;
+  bool prediction_log_ = false;
+  double next_prediction_log_s_ = 0.0;
 
   // ── link quality + reconnect ──
   // Once a second: read our link to the relay (state_transport::link_reports -- the Ping/Pong
@@ -1062,6 +1070,13 @@ struct ConferenceSession {
     const char *roomEnv = std::getenv("CVC_ARIADNE_ROOM");
     const char *nameEnv = std::getenv("CVC_ARIADNE_NAME");
     const std::string room = (roomEnv && *roomEnv) ? roomEnv : "standup";
+    if (const char *hp = std::getenv("CVC_HUMANOID_PREDICTION"); hp && std::string(hp) == "1") {
+      humanoid_prediction_ = true;
+      std::fprintf(stderr, "arigl: room: a G1 of ours is predicted with its full model "
+                           "(CVC_HUMANOID_PREDICTION=1)\n");
+    }
+    if (const char *pl = std::getenv("CVC_ARIGL_PREDICTION_LOG"); pl && std::string(pl) == "1")
+      prediction_log_ = true;
     // No name: room-join asks the relay for none, and the relay names this client (guest-<id>, or
     // the name it kept for it), which the conference library then shows (conference-name-step).
     const std::string self = (nameEnv && *nameEnv) ? nameEnv : "";
@@ -1512,8 +1527,8 @@ struct ConferenceSession {
                    cvc::gl::ImGuiOverlay &ui) {
     if (!active || !driver_ || !app_)
       return;
-    holon_ = std::make_unique<cvc::ariadne::holon>(cvc::ariadne::holon_role::client,
-                                                   cvc::ariadne::room_holon_config(*app_, room_));
+    holon_ =
+        std::make_unique<cvc::ariadne::holon>(cvc::ariadne::holon_role::client, client_config());
     entities_ = std::make_unique<cvc::ariadne::entity_playout>(
         cvc::ariadne::room_holon_config(*app_, room_));
     set_lead(0.06); // until the first round trip is measured (net_step)
@@ -1562,6 +1577,40 @@ struct ConferenceSession {
   // How many of the room's entities its view draws as nodes of their own now.
   std::size_t room_entity_nodes() const { return room_view_ ? room_view_->entity_nodes() : 0; }
 
+  // Our holon's config: the room's (its rate), with humanoid@1's full-model prediction when the
+  // page asked for it.
+  cvc::ariadne::holon_config client_config() const {
+    cvc::ariadne::holon_config cfg = cvc::ariadne::room_holon_config(*app_, room_);
+    cfg.humanoid_prediction = humanoid_prediction_;
+    return cfg;
+  }
+
+  // CVC_ARIGL_PREDICTION_LOG=1: every 10 s, how our avatar's prediction met the relay's samples
+  // since the last line (holon::prediction): how many were checked against what we predicted for
+  // their tick, how many were past reconcile_tol and corrected, and how far off they were.
+  void log_prediction() {
+    if (!prediction_log_ || !holon_ || pid_.empty())
+      return;
+    const double now = steady_s();
+    if (now < next_prediction_log_s_)
+      return;
+    const bool first = next_prediction_log_s_ == 0.0;
+    next_prediction_log_s_ = now + 10.0;
+    const cvc::ariadne::holon::prediction_stats p = holon_->prediction(pid_);
+    holon_->reset_prediction(pid_);
+    if (first || p.checked + p.unlogged == 0)
+      return;
+    const double n = static_cast<double>(std::max<std::uint64_t>(1, p.checked));
+    std::fprintf(stderr,
+                 "arigl: room: prediction (%s): %llu samples checked, %llu corrected (%.1f%%), "
+                 "%llu unlogged; error mean %.1f mm, rms %.1f mm, max %.1f mm\n",
+                 holon_->walker(pid_) ? "G1, full model" : "box",
+                 static_cast<unsigned long long>(p.checked),
+                 static_cast<unsigned long long>(p.corrected), 100.0 * p.corrected / n,
+                 static_cast<unsigned long long>(p.unlogged), 1e3 * p.sum_error / n,
+                 1e3 * std::sqrt(p.sum_sq_error / n), 1e3 * p.max_error);
+  }
+
   // Our holon at the room's rate (ARIADNE_WORLDS.md section 18.9). The relay publishes the rate
   // its world runs at (conf.rooms.<room>.clock), and a holon cannot change its quantum in place
   // (every tick would mean another time), so ours is built again at it: when the room's tree
@@ -1572,7 +1621,7 @@ struct ConferenceSession {
     if (cvc::ariadne::on_room_clock(*holon_, *app_, room_))
       return;
     const double lead_s = static_cast<double>(holon_->lead_ticks()) * holon_->clock().fixed_dt();
-    const cvc::ariadne::holon_config cfg = cvc::ariadne::room_holon_config(*app_, room_);
+    const cvc::ariadne::holon_config cfg = client_config();
     holon_ = std::make_unique<cvc::ariadne::holon>(cvc::ariadne::holon_role::client, cfg);
     entities_ = std::make_unique<cvc::ariadne::entity_playout>(cfg);
     holon_->set_lead_ticks(static_cast<std::uint64_t>(std::ceil(lead_s / cfg.clock.fixed_dt)));
@@ -1688,6 +1737,7 @@ struct ConferenceSession {
       std::fprintf(stderr, "arigl: room: clock re-aligned to the relay (%llu)\n",
                    static_cast<unsigned long long>(logged_realigns_));
     }
+    log_prediction();
     room_view_->update(*holon_, f.wall_dt, &world_replica_); // and the relay's world (OW9e)
     if (entities_)
       room_view_->update_entities(*entities_);

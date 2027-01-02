@@ -2366,17 +2366,27 @@ bool holon::world_reconcile(const std::string &pid, participant &p,
   p.last_acked = server_tick;
   const double tol2 = _cfg.reconcile_tol * _cfg.reconcile_tol;
   std::shared_ptr<const avatar_world::humanoid_state> robot; // as predicted at server_tick
+  bool logged = false;
   for (const participant::logged &e : p.log)
     if (e.tick == server_tick) {
       robot = e.robot;
+      logged = true;
       const cvc::physics::vec3 d = e.after.position - auth.position;
-      if (cvc::physics::dot(d, d) <= tol2) {
+      const double d2 = cvc::physics::dot(d, d), err = std::sqrt(d2);
+      ++p.pstats.checked;
+      p.pstats.sum_error += err;
+      p.pstats.sum_sq_error += d2;
+      p.pstats.max_error = std::max(p.pstats.max_error, err);
+      if (d2 <= tol2) {
         while (!p.log.empty() && p.log.front().tick <= server_tick)
           p.log.pop_front();
         return false;
       }
+      ++p.pstats.corrected;
       break;
     }
+  if (!logged)
+    ++p.pstats.unlogged;
   const cvc::physics::vec3 before = _world->state(pid).position;
   world_rules_for(server_tick + 1); // the replay's first step's rules, before its reserve is set
   place_predicted(pid, auth, robot.get());
@@ -2907,6 +2917,16 @@ cvc::physics::pose holon::display_pose(const std::string &pid) const {
   if (p.have_sample)
     return cvc::physics::pose{p.samples.front().s.position, p.samples.front().s.rotation};
   return cvc::physics::pose{p.newest.position, p.newest.rotation};
+}
+
+holon::prediction_stats holon::prediction(const std::string &pid) const {
+  const auto it = _participants.find(pid);
+  return it == _participants.end() ? prediction_stats{} : it->second.pstats;
+}
+
+void holon::reset_prediction(const std::string &pid) {
+  if (auto it = _participants.find(pid); it != _participants.end())
+    it->second.pstats = prediction_stats{};
 }
 
 cvc::physics::vec3 holon::take_correction(const std::string &pid) {
