@@ -1080,11 +1080,17 @@ on_tick: |
     doc.step(t, t / 60.0);
   EXPECT_EQ(value_at(app, "ui.docs.arisrv.has"), "yes") << "the relay's own document has it";
 
-  const char *const sources[] = {"(proc-run \"proc_echo\" (list \"print\" \"x\"))",
-                                 "(apply proc-run (list \"proc_echo\" (list \"print\" \"x\")))",
-                                 "(apply \"proc-run\" (list \"proc_echo\" (list \"print\" \"x\")))",
-                                 "(proc-run-async \"proc_echo\" (list \"print\" \"x\"))",
-                                 "(has? \"proc-run\")"};
+  const char *const sources[] = {
+      "(proc-run \"proc_echo\" (list \"print\" \"x\"))",
+      "(apply proc-run (list \"proc_echo\" (list \"print\" \"x\")))",
+      "(apply \"proc-run\" (list \"proc_echo\" (list \"print\" \"x\")))",
+      "(proc-run-async \"proc_echo\" (list \"print\" \"x\"))",
+      "(proc-spawn \"proc_echo\" (list \"print\" \"x\"))",
+      "(apply \"proc-spawn\" (list \"proc_echo\" (list \"print\" \"x\")))",
+      "(proc-spawn-async \"proc_echo\" (list \"print\" \"x\"))",
+      "(proc-kill \"proc:1\")",
+      "(has? \"proc-run\")",
+      "(has? \"proc-spawn\")"};
   int i = 0;
   for (const char *src : sources) {
     const auto r = run_client(doc, "p" + std::to_string(i++), src);
@@ -1099,7 +1105,7 @@ on_tick: |
     EXPECT_EQ(r->outcome.code, "failed") << src;
   }
   EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
-  const auto after = run_client(doc, "p9", "(+ 1 2)");
+  const auto after = run_client(doc, "after", "(+ 1 2)");
   step_until_done(doc, {after});
   ASSERT_TRUE(after->done);
   ASSERT_TRUE(after->outcome.ok) << after->outcome.code << ": " << after->outcome.message;

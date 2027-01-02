@@ -1,7 +1,8 @@
 # stubs_library.ari — `ari test` for the host-verb stub library (docs/ARIADNE.md §13, "Stubbing host
 # verbs"): cvc://testing/stubs.ari's replies, scripts, raises and recorded calls, and
-# cvc://testing/room.ari's fake room. Its functions play three verbs: http-get (a host verb ari has
-# with --net), weather and tide (ones no host has). on_tick calls tide every tick and, while
+# cvc://testing/room.ari's fake room. Its functions play four verbs: http-get (a host verb ari has
+# with --net), proc-spawn (one it has with --proc-allow), weather and tide (ones no host has).
+# on_tick calls tide every tick and, while
 # burst_on is "1", weather 20 times a tick, so a resident records calls from its own process.
 # ctest: ari_stubs_library, ari_stubs_library_mounted, and ari_stubs_refused (`ari check` is no
 # test run, so it skips the import).
@@ -14,6 +15,7 @@ import: [cvc://testing/stubs.ari, cvc://testing/room.ari]
 
 functions: |
   (defun http-get (&rest a) (stub-call "http-get" a))
+  (defun proc-spawn (&rest a) (stub-call "proc-spawn" a))
   (defun weather (&rest a) (stub-call-or "weather" a "sunny"))
   (defun tide (&rest a) (stub-call-or "tide" a "low"))
   ; The message of what THUNK raises, or "no error".
@@ -39,6 +41,17 @@ tests:
     (assert (string.contains m "(http-get ...) was called, but no reply is set") m)
     (assert (= (stub-count "http-get") 1) "the call is recorded all the same")
     (assert (= (stub-last "http-get") (list "https://example.org/v")) (str (stub-last "http-get")))
+  a_spawned_program_is_played_on_channels: |
+    (stub-reply "proc-spawn" (dict "handle" "proc:1" "stdin" "tool_in" "stdout" "tool_out"
+                                   "stderr" nil "exit" "tool_exit"))
+    (set p (proc-spawn "tool" (list "--watch")))
+    (msg-send "tool_out" "ready\n")
+    (msg-close "tool_out")
+    (assert (= (get-attr (msg-recv (get-attr p "stdout")) "payload") "ready\n"))
+    (assert (is-null (msg-recv (get-attr p "stdout"))) "its output ends as a program's does")
+    (msg-send (get-attr p "stdin") "quit\n")
+    (assert (= (get-attr (msg-recv "tool_in") "payload") "quit\n") "what the document sent it")
+    (assert (= (stub-last "proc-spawn") (list "tool" (list "--watch"))) (str (stub-last "proc-spawn")))
   a_reply_answers_every_call: |
     (stub-reset "http-get")
     (stub-reply "http-get" (dict "status" 200 "body" "4.0.19" "ok" #t "headers" (dict)))

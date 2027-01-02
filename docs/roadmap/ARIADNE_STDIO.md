@@ -865,11 +865,12 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
   ```lisp
   (set p (proc-spawn "tool" (list "--watch")
                      (dict "stdio" (dict "stdout" "own" "stderr" (dict "to" "tool_errors")))))
-  ;; p => {handle "proc:3", stdin "proc.3.stdin", stdout "proc.3.stdout", exit "proc.3.exit"}
+  ;; p => {handle "proc:3", stdin "proc.3.stdin", stdout "proc.3.stdout", stderr nil,
+  ;;       exit "proc.3.exit"}
   (msg-send (get-attr p "stdin") "input line\n")
   (msg-close (get-attr p "stdin"))      ; the program reads EOF
   (msg-recv (get-attr p "stdout"))      ; a chunk; nil after its done
-  (msg-recv (get-attr p "exit"))        ; {code 0} or {signal "SIGKILL"}, once
+  (msg-recv (get-attr p "exit"))        ; {code 0 signal nil ms 812 stopped #f}, once
   (proc-kill (get-attr p "handle"))     ; SIGTERM, then SIGKILL after 2 s (IO-P6)
   ```
 
@@ -898,7 +899,17 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       known by a ticket of its own, never by a pid, so no prune of dead senders drops it.
     - It is told once, when the channel took the message or closed. So the host closes an output
       channel only after its last chunk was taken, and no chunk is lost to the close.
-  - **Back-pressure, end to end.** The output channels are `wait`, 64 KiB, by default.
+    - Once nothing of the program runs, its last chunks go to its own channels past their capacity
+      (`admit_host_send`): a pipe's room at most, and 1 MiB whatever holds the pipe. So the exit
+      comes whether or not anyone reads. On a channel of the document's they wait for room, as its
+      policy says, until `proc-kill`.
+  - **What ended programs leave unread** is bounded for the document, all of them together: 16 MiB
+    and 256 programs (defaults of this phase, not flags). The oldest program's is released first. A
+    scope that ends releases its own.
+  - **Back-pressure, end to end.** stdin and stdout are `wait`, 64 KiB, by default. stderr is
+    `drop`, 64 KiB, and counts what it dropped in `(msg-stats)` (Joe, 2026-12-31): with `wait`, a
+    document that waits for `exit` and never reads stderr would hang. One that wants every byte of
+    it gives `{to: channel}`, with a channel it declared `wait`.
     - Output: when a channel is full, the host's reader stops reading the pipe. The OS pipe
       fills, and the program blocks in its own write.
     - stdin works the other way: the writer thread blocks on a full pipe, the channel fills,
@@ -1262,11 +1273,36 @@ a `room-call`'s arguments. So under arisrv:
 
 - **Threads, not the loop**, as at the edge (5.4).
   - Each program has a reader for stdout and stderr, a writer for stdin, and a waiter.
-  - In IO-9b they post to the scheduler through `post_message`. In IO-9a they fill the reply.
+  - In IO-9a they fill the reply.
+  - In IO-9b they belong to a `cvc::process::Stream` (`cvc/core/process.h`), which knows no
+    scheduler and no channel: it calls its owner's handlers, and the owner posts to its scheduler.
+    - **Every queue in it is bounded, both ways (S5).** An output is read only against credit its
+      owner grants, so with none the pipe fills and the program blocks in its write. Input is taken
+      one message of any size, and more behind it up to 64 KiB. `input_written` says when a message
+      has reached the program, so the owner takes the next one from a channel only then: a full
+      pipe leaves the channel full, and its sender parked.
+    - **The order of the end.** Every byte a program wrote is handed over, however slowly the owner
+      grants credit, before that descriptor's `output_end`; and both of those come before `exit`.
+    - **`stop()` never waits**, so a scope that ends stops all its programs at once. Only the
+      destructor waits.
+    - **A stop's grace is the whole group's (POSIX).** What the program started has it too when the
+      program itself ends sooner, as a shell does, for as long as one of them holds one of its
+      outputs. With none held nothing shows whether they run, so the group gets its SIGKILL at the
+      program's end.
+    - **Something that left the group** (a daemon's `setsid`) may hold an output for ever. An output
+      that is quiet for 2 s after the program's end is given up; after a stop, each ends once what
+      it held is read.
+    - **`gone` says that nothing of the program runs**, however long its output is unread. Its
+      owner then makes room for the rest, so `exit` follows, and with it the program's place among
+      the live ones.
+    - POSIX: one thread for each program, which polls its pipes and is also what forked it (Linux's
+      parent-death signal fires when that thread ends). Windows: a blocking thread for each pipe
+      that is open and one for the process, since an anonymous pipe has no overlapped I/O.
 - **A table per app, as for `ws:N`** (`net_intrinsics.cpp:1569-1900`).
   - Handles are `proc:N`, at most 8 live per document (IO-P6).
   - A handle belongs to the calling document's scope. When the scope ends (a quit, an unmount, a
-    reload), its programs are stopped:
+    reload), its programs are stopped, and forgotten at once, so none names a scheduler that goes
+    with the scope (a load may place the document in another group):
     - POSIX: SIGTERM, then SIGKILL after 2 s;
     - Windows: `TerminateJobObject` at once.
   - The streams' `close_scope_streams` is the precedent.
@@ -1500,7 +1536,7 @@ None of it has run on a BSD or Haiku host (6.6).
 
 **SIGPIPE.**
 - The hosts set `SIG_IGN`. That is process-wide, and it holds everywhere.
-- `run()` and IO-9b's writer threads also block SIGPIPE in their own thread and take back any that arrives.
+- `run()` and each IO-9b `Stream`'s thread also block SIGPIPE in their own mask and take back any that arrives.
 - That works where a pipe write signals only the writing thread: Linux, FreeBSD, OpenBSD and Haiku.
 - NetBSD signals the whole process, so another thread that has SIGPIPE unblocked would die of it. There, what protects the host is `F_SETNOSIGPIPE` (or `pipe2`'s `O_NOSIGPIPE`) on every write end the host owns.
 - NetBSD only defines `F_SETNOSIGPIPE` under its default `_NETBSD_SOURCE`, which any `_POSIX_C_SOURCE` turns off. So no libcvc file defines `_POSIX_C_SOURCE`, and the NetBSD build fails outright if `F_SETNOSIGPIPE` is missing.
@@ -1816,6 +1852,12 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
   - It touches no channel code.
   - On 2026-12-19 no open PR edited `cvc/core/process.*`, `sandbox.cpp` or `grants.*`.
     `host_cli.*` is in #1939, and `sandbox_programs.cpp` (IO-9c's) is in #1959.
+- **IO-9b is being built** (Joe's go, 2026-12-31), in five PRs that stack in this order:
+  - the streaming child in `cvc/core/process` (`Stream`), which needs only master;
+  - a channel's host ends: a send that waits its turn and a receive, on both schedulers;
+  - host handles: `(ps)`'s `os` column and the refusals for a live program;
+  - `proc-spawn` and `proc-kill`;
+  - `{tee: [...]}` on a program's stdout and stderr.
 
 **Work in flight this must not collide with:**
 

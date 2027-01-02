@@ -675,7 +675,9 @@ TEST_F(ScriptEngineTest, AnActivationNeverRunsPrograms) {
     AppRuntime art(app, "ui.se");
     ScriptLane &lane = art.use_script_engine(engine);
     int ran = 0;
-    for (const char *verb : {"proc-run", "proc-run-async"})
+    const std::vector<std::string> verbs = {"proc-run", "proc-run-async", "proc-spawn",
+                                            "proc-spawn-async", "proc-kill"};
+    for (const std::string &verb : verbs)
       art.register_function(verb, [&ran](std::span<const se::value_t>) -> se::value_t {
         ++ran;
         return se::value_t(std::string("ran"));
@@ -684,11 +686,9 @@ TEST_F(ScriptEngineTest, AnActivationNeverRunsPrograms) {
     auto a = std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
       if (n > 0)
         got.push_back(s.failed() ? s.error() : text_of(s.reply()));
-      if (n == 0) {
-        EXPECT_FALSE(s.call_now("proc-run", {})) << "call_now neither";
-        s.call("proc-run", {se::value_t(std::string("git"))});
-      } else if (n == 1) {
-        s.call("proc-run-async", {se::value_t(std::string("git"))});
+      if (static_cast<std::size_t>(n) < verbs.size()) {
+        EXPECT_FALSE(s.call_now(verbs[n], {})) << "call_now neither: " << verbs[n];
+        s.call(verbs[n], {se::value_t(std::string("git"))});
       } else {
         s.finish();
       }
@@ -700,7 +700,7 @@ TEST_F(ScriptEngineTest, AnActivationNeverRunsPrograms) {
     opt.on_done = [&](const ActivationOutcome &) { ended = true; };
     lane.start(a, std::move(opt));
     drain_until(art, [&] { return ended; });
-    ASSERT_EQ(got.size(), 2u);
+    ASSERT_EQ(got.size(), verbs.size());
     for (const std::string &g : got) {
       EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
       EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;

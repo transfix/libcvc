@@ -13339,7 +13339,7 @@ own, so a program only queues and takes. Native hosts have them; a browser has n
 - Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
   `verbs:`), and its principal's network allowing the origin.
 
-### 10.11 Running programs: `proc-run`
+### 10.11 Running programs: `proc-run` and `proc-spawn`
 
 A document runs an OS program only when its host says which, the way it reaches the network only
 where its host says (§10.3). The design is
@@ -13389,15 +13389,15 @@ max-live 4
 | `--proc-max-live N` | `max-live N` | 8 | its programs at once |
 | `--proc-timeout S` | `timeout S` | 30 | a run's longest; a call may ask for less |
 | `--proc-max-output B` | `max-output B` | 1MiB | each captured stream; `truncated` says when one was cut |
-| `--proc-channel-capacity B` | `channel-capacity B` | 64KiB | each streaming channel (IO-9b) |
+| `--proc-channel-capacity B` | `channel-capacity B` | 64KiB | each channel of a `proc-spawn` program |
 | `--proc-kill-grace S` | `kill-grace S` | 2 | from SIGTERM to SIGKILL on POSIX |
 | `--proc-rate N` | `rate N` | 60 | starts a minute |
 
 A flag overrides a policy line. Without `--proc-allow`, `--proc-policy` or `--proc-allow-any`,
-there is no `proc-run` and `(has? "proc-run")` is false.
+there is no `proc-run`, `proc-spawn` or `proc-kill`, and `(has? "proc-run")` is false.
 
-**The verb.** The outermost local document's programs get it, with every line the host allows.
-A document it loads gets it only by asking and being granted:
+**The verbs.** The outermost local document's programs get them, with every line the host allows.
+A document it loads gets them only by asking and being granted:
 
 ```yaml
 # tool.ari, the mounted document
@@ -13417,7 +13417,9 @@ root:
   allows, and its `(has? "proc.any")` is false.
 - A required `proc.run` that is not granted refuses the mount, naming the entries
   (`proc.run git status --short`).
-- A sandboxed document never gets the verb (IO-9c), and neither do a relay's client programs.
+- A sandboxed document never gets the verbs (IO-9c), and neither do a relay's client programs.
+
+**Run one to its end: `proc-run`.**
 
 ```lisp
 (proc-run "git" (list "log" "--oneline" "-n" "5") (dict "timeout" 10))
@@ -13449,6 +13451,74 @@ root:
     on Windows), where the host has them, and the `--proc-env` names. A document never sets a
     value.
 
+**Keep one running: `proc-spawn`.** It starts a program and gives back at once. The program's
+stdin, stdout and stderr are channels, which the document reads and writes with the `msg-*` verbs
+(§8.3) while it runs:
+
+```lisp
+(set p (proc-spawn "tool" (list "--watch")))
+;; => {handle "proc:3" stdin "proc.3.stdin" stdout "proc.3.stdout" stderr "proc.3.stderr"
+;;     exit "proc.3.exit"}
+(msg-send (get-attr p "stdin") "one\n")
+(get-attr (msg-recv (get-attr p "stdout")) "payload")  ; what it wrote: a piece, not a line
+(msg-close (get-attr p "stdin"))                       ; its end of input
+(msg-recv (get-attr p "exit"))                         ; {code 0 signal nil ms 812 stopped #f}
+(proc-kill (get-attr p "handle"))                      ; stop it: #t, or #f when it has ended
+```
+
+- **The same rules as `proc-run`:** the host's lines, the grant, the environment, no shell, and the
+  limits, which count both verbs' programs together. OPTS are `stdio`, `env`, `cwd` and `binary`.
+  There is no timeout: `proc-kill` stops one.
+- **Its output** comes in pieces as the program writes it, at most 64 KiB each, as `text/plain`,
+  never cut inside a character (`binary #t`: bytes). Each channel ends when the program closes that
+  stream: `msg-recv` then gives nil.
+- **Its exit** comes once, after every byte of both outputs is in their channels: `code`, or
+  `signal` when one ended it (nil otherwise), `ms`, and `stopped`, true when the host ended it. So
+  read stdout to its end, then `exit`.
+- **Every queue is bounded.**
+  - stdin and stdout hold 64 KiB (`--proc-channel-capacity`) and **wait**. A document that doesn't
+    read stdout stops the program in its own write, as a shell's pipe does, so one that waits for
+    `exit` and never reads stdout can wait for ever. Read it, give it `"null"`, or stop the program
+    with `proc-kill`: an ended program's exit always comes, read or not. A send to a
+    program that doesn't read waits in turn. One to a program that has ended is refused: its reply
+    has `reason` `"closed"` (read `reason`; `status` also tells of the state tree).
+  - **stderr drops** what doesn't fit, and `(msg-stats (get-attr p "stderr"))` counts it, so a
+    document that reads only `exit` never hangs. To keep every byte, send stderr to a `wait` channel
+    of your own.
+  - **What ended programs left unread** in their channels is still there for a late reader, up to
+    16 MiB and 256 programs for a document. Past either, the oldest program's is dropped, and its
+    channels read as ended.
+- **Where its streams go: `stdio`**, a dict of `stdin`, `stdout` and `stderr`, each one of
+  - `"own"`, the default: a channel of its own, as above;
+  - `{to: CHANNEL}`: a channel the document could use that way. Several programs may share one, it
+    stays open when they end, and its own policy holds: on a full `wait` channel the last of a
+    program's output waits for room, and its exit after it, unless `proc-kill` stops it. One with no
+    policy drops past 1024 messages and never holds the program up; `(msg-stats)` counts that only
+    for a channel with a policy. Another program's output can't be named, except as a `stdin`;
+  - `"inherit"`: where the calling program's own `print` goes, or what its `read-line` reads;
+  - `"null"`: nowhere, or an empty input.
+
+  ```lisp
+  (proc-spawn "tool" (list) (dict "stdio" (dict "stdin" "null" "stderr" (dict "to" "log"))))
+  ```
+
+  A name other than `own` is nil in the reply.
+- **Closing one of its outputs early** closes the pipe: the program's next write fails, as `head`
+  ends what feeds it. Sending on its `stdout`, `stderr` or `exit` is a `PermissionError`: only the
+  host writes those.
+- **A program belongs to its document's scope**, not to the program that started it: an action may
+  start one and end. Quitting the application, unmounting it or reloading it stops its programs (on
+  POSIX SIGTERM, then SIGKILL after `--proc-kill-grace`; on Windows at once), without holding up the
+  screen. Reloading a document stops those of its `load:`s too, and an `on_tick:` of theirs that had
+  one starts again. An application in a `mounts:` slot has a text of its own, so it keeps its
+  programs until that changes. `proc-kill` reaches only the programs of the caller's own scope.
+- `(ps)` and `(inspect)` show a process's live programs in `os`. While one lives, its application
+  can't move to a process of its own, and its document stays in its execution group.
+- It needs its document's own group: an action in an action group (§2.5) and a `spawn-isolated`
+  child get a `RuntimeError`. Start the program from `on_tick:` or an ordinary action, and use its
+  channels from anywhere in the document.
+- `cvc exec` has `proc-run` only.
+
 **What the host says.** `--proc-allow-any` and each `*` line are warnings at start, before any
 screen opens. At exit the host repeats them and says how many programs ran (not for `check`):
 
@@ -13462,8 +13532,18 @@ ari: doc.ari: 3 programs run, 1 through unbounded lines
   `(runs any program)`, and `(has? "proc.any")` is true.
 - `--log FILE` gets one line for each start and each exit: the program's path, the line it
   matched and its argument count, never the arguments themselves.
-- A test stubs the verb with `cvc://testing/stubs.ari` (§13):
-  `(defun proc-run (&rest a) (stub-call "proc-run" a))`.
+- A test stubs the verbs with `cvc://testing/stubs.ari` (§13):
+  `(defun proc-run (&rest a) (stub-call "proc-run" a))`. For `proc-spawn` the reply names channels
+  of the test's own, and the test plays the program on them:
+
+  ```lisp
+  (stub-reply "proc-spawn" (dict "handle" "proc:1" "stdin" "in" "stdout" "out" "exit" "end"))
+  (watch-tool)                                  ; the document's own code, which calls proc-spawn
+  (msg-send "out" "ready\n") (msg-close "out")
+  ```
+
+  The exit message is a plain dict, which `msg-send` can't make (it sends an envelope). So keep
+  what reads `exit` in a function of its own, and stub that function too.
 
 **On a relay.** `arisrv --doc` takes the same flags, for its server document alone. Anything
 that document holds may have come from a client, so:
@@ -13489,6 +13569,8 @@ that document holds may have come from a client, so:
 `ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
 `ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
 document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
+`ariadne_proc_spawn_test` covers `proc-spawn` and `proc-kill` from a document's programs, and
+`ari_proc_spawn` and `ari_proc_spawn_off` under the built `ari`.
 
 ---
 

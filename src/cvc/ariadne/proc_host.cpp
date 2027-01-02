@@ -12,6 +12,7 @@
 #include <cvc/core/process.h>
 #include <cvc/core/text.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -33,8 +34,12 @@
 #include <windows.h> // GetEnvironmentVariableW
 #endif
 
+#include "proc_call.h"
+
 namespace cvc {
 namespace ariadne {
+
+using namespace proc_detail;
 
 namespace {
 
@@ -43,38 +48,13 @@ namespace pr = cvc::process;
 namespace fs = std::filesystem;
 using steady = std::chrono::steady_clock;
 
-// One scope's programs: how many are running, and when the last minute's started.
-struct ScopeUse {
-  int live = 0;
-  std::deque<steady::time_point> starts;
-};
-
-struct ProcHost {
-  std::shared_ptr<std::atomic<bool>> on = std::make_shared<std::atomic<bool>>(true);
-  pr::ProcPolicy policy;
-  bool any = false;
-  pr::ProcLimits limits;
-  std::vector<std::pair<std::string, std::string>> env; // what programs get, read once
-  fs::path cwd;                                         // the host's working folder, then
-
-  std::mutex m; // the rest
-  std::map<std::string, ScopeUse> use;
-  std::uint64_t next_n = 0, starts = 0, unbounded_starts = 0;
-  std::function<void(const ProcEvent &)> sink;
-};
-
 struct proc_host_slot {
+  const std::shared_ptr<Leaving> leaving = std::make_shared<Leaving>();
   static constexpr const char *app_slot = "cvc.ariadne.proc-host";
   std::mutex m;
   std::shared_ptr<ProcHost> host;
   std::function<void(const ProcEvent &)> sink; // kept across a second enable
 };
-
-std::shared_ptr<ProcHost> current(cvc::app &app) {
-  proc_host_slot &s = app.slot<proc_host_slot>();
-  std::lock_guard<std::mutex> lock(s.m);
-  return s.host;
-}
 
 #if defined(_WIN32)
 // UTF-16 text in code page `page` (CP_UTF8, or CP_ACP: what a narrow main() reads), each character
@@ -134,8 +114,26 @@ std::optional<std::string> host_env(const std::string &name) {
 
 std::string host_path() { return host_env("PATH").value_or(std::string()); }
 
-// Text a program wrote, as a DSL string: what is not UTF-8 replaced with U+FFFD.
-std::string as_text(const std::string &s) {
+} // namespace
+
+ProcHostPtr proc_detail::current_host(cvc::app &app) {
+  proc_host_slot &s = app.slot<proc_host_slot>();
+  std::lock_guard<std::mutex> lock(s.m);
+  return s.host;
+}
+
+void Leaving::add(std::shared_ptr<pr::Stream> stream) {
+  std::vector<std::shared_ptr<pr::Stream>> over; // destroyed outside the lock
+  std::lock_guard<std::mutex> lock(m_);
+  for (std::size_t i = streams_.size(); i-- > 0;)
+    if (streams_[i]->ended()) {
+      over.push_back(std::move(streams_[i]));
+      streams_.erase(streams_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+  streams_.push_back(std::move(stream));
+}
+
+std::string proc_detail::as_text(const std::string &s) {
   if (cvc::text::is_valid_utf8(s))
     return s;
   std::string out;
@@ -145,9 +143,11 @@ std::string as_text(const std::string &s) {
   return out;
 }
 
-[[noreturn]] void raise(const char *cls, const std::string &message) {
-  throw se::dsl_error(cls, "proc-run: " + message);
+void proc_detail::raise(const char *verb, const char *cls, const std::string &message) {
+  throw se::dsl_error(cls, std::string(verb) + ": " + message);
 }
+
+namespace {
 
 std::string type_of(const se::value_t &v) { return v.type_name(); }
 
@@ -156,46 +156,47 @@ const std::string *string_of(const se::value_t &v) { return std::get_if<std::str
 bool is_nil(const se::value_t &v) { return std::holds_alternative<std::monostate>(v.v); }
 
 // A call's arguments, as strings: TypeError for anything else, ValueError past the bounds.
-std::vector<std::string> call_args(const se::value_t &v) {
+std::vector<std::string> call_args(const char *verb, const se::value_t &v) {
   if (is_nil(v))
     return {};
   const auto *lp = std::get_if<se::list_ptr>(&v.v);
   if (!lp || !*lp)
-    raise("TypeError", "ARGS is a list of strings, not " + type_of(v));
+    raise(verb, "TypeError", "ARGS is a list of strings, not " + type_of(v));
   if ((*lp)->size() > pr::kMaxProcArgs)
-    raise("ValueError", std::to_string((*lp)->size()) + " arguments, past the " +
-                            std::to_string(pr::kMaxProcArgs) + " a call may pass");
+    raise(verb, "ValueError",
+          std::to_string((*lp)->size()) + " arguments, past the " +
+              std::to_string(pr::kMaxProcArgs) + " a call may pass");
   std::vector<std::string> out;
   out.reserve((*lp)->size());
   for (std::size_t i = 0; i < (*lp)->size(); ++i) {
     const se::value_t &e = (**lp)[i];
     const std::string *s = string_of(e);
     if (!s)
-      raise("TypeError",
+      raise(verb, "TypeError",
             "argument " + std::to_string(i + 1) + " is " + type_of(e) + ", not a string");
     out.push_back(*s);
   }
   if (std::string why = pr::check_arg_shape(out); !why.empty())
-    raise("ValueError", why);
+    raise(verb, "ValueError", why);
   return out;
 }
 
 // What a call asked for beyond its program and arguments.
 struct CallOpts {
+  SharedOpts shared; // env, cwd, binary
   std::string input;
   std::optional<double> timeout;
-  std::optional<std::vector<std::string>> env;
-  std::string cwd;
-  bool binary = false;
 };
 
 CallOpts call_opts(const se::value_t &v) {
+  constexpr const char *verb = "proc-run";
   CallOpts o;
   if (is_nil(v))
     return o;
   const auto *d = std::get_if<se::dict_ptr>(&v.v);
   if (!d || !*d)
-    raise("TypeError", "OPTS is a dict (stdin, timeout, env, cwd, binary), not " + type_of(v));
+    raise(verb, "TypeError",
+          "OPTS is a dict (stdin, timeout, env, cwd, binary), not " + type_of(v));
   for (const auto &[key, tag] : **d) {
     const se::value_t &value = tag;
     if (key == "stdin") {
@@ -204,7 +205,7 @@ CallOpts call_opts(const se::value_t &v) {
       else if (const auto *b = std::get_if<se::bytes_value>(&value.v))
         o.input = b->data;
       else if (!is_nil(value))
-        raise("TypeError", "stdin is a string or bytes, not " + type_of(value));
+        raise(verb, "TypeError", "stdin is a string or bytes, not " + type_of(value));
     } else if (key == "timeout") {
       double t = 0;
       if (const auto *i = std::get_if<int64_t>(&value.v))
@@ -212,41 +213,52 @@ CallOpts call_opts(const se::value_t &v) {
       else if (const auto *f = std::get_if<double>(&value.v))
         t = *f;
       else if (!is_nil(value))
-        raise("TypeError", "timeout is a number of seconds, not " + type_of(value));
+        raise(verb, "TypeError", "timeout is a number of seconds, not " + type_of(value));
       if (!is_nil(value)) {
         if (!(t > 0) || !std::isfinite(t))
-          raise("ValueError", "timeout is a number of seconds above 0");
+          raise(verb, "ValueError", "timeout is a number of seconds above 0");
         o.timeout = t;
       }
-    } else if (key == "env") {
-      if (is_nil(value))
-        continue;
-      const auto *lp = std::get_if<se::list_ptr>(&value.v);
-      if (!lp || !*lp)
-        raise("TypeError", "env is a list of names, not " + type_of(value));
-      std::vector<std::string> names;
-      for (const se::value_t &e : **lp) {
-        const std::string *s = string_of(e);
-        if (!s)
-          raise("TypeError", "env is a list of names: " + type_of(e) + " is not one");
-        names.push_back(*s);
-      }
-      o.env = std::move(names);
-    } else if (key == "cwd") {
-      if (const std::string *s = string_of(value))
-        o.cwd = *s;
-      else if (!is_nil(value))
-        raise("TypeError", "cwd is a folder's relative path, not " + type_of(value));
-    } else if (key == "binary") {
-      o.binary = value.is_truthy();
-    } else {
-      raise("ValueError", "'" + key + "' is not an option (stdin, timeout, env, cwd, binary)");
+    } else if (!shared_opt(verb, key, value, o.shared)) {
+      raise(verb, "ValueError",
+            "'" + key + "' is not an option (stdin, timeout, env, cwd, binary)");
     }
   }
   return o;
 }
 
-void emit(const std::shared_ptr<ProcHost> &h, const ProcEvent &e) {
+} // namespace
+
+bool proc_detail::shared_opt(const char *verb, const std::string &key, const se::value_t &value,
+                             SharedOpts &o) {
+  if (key == "env") {
+    if (is_nil(value))
+      return true;
+    const auto *lp = std::get_if<se::list_ptr>(&value.v);
+    if (!lp || !*lp)
+      raise(verb, "TypeError", "env is a list of names, not " + type_of(value));
+    std::vector<std::string> names;
+    for (const se::value_t &e : **lp) {
+      const std::string *s = string_of(e);
+      if (!s)
+        raise(verb, "TypeError", "env is a list of names: " + type_of(e) + " is not one");
+      names.push_back(*s);
+    }
+    o.env = std::move(names);
+  } else if (key == "cwd") {
+    if (const std::string *s = string_of(value))
+      o.cwd = *s;
+    else if (!is_nil(value))
+      raise(verb, "TypeError", "cwd is a folder's relative path, not " + type_of(value));
+  } else if (key == "binary") {
+    o.binary = value.is_truthy();
+  } else {
+    return false;
+  }
+  return true;
+}
+
+void proc_detail::emit(const ProcHostPtr &h, const ProcEvent &e) {
   std::function<void(const ProcEvent &)> sink;
   {
     std::lock_guard<std::mutex> lock(h->m);
@@ -256,19 +268,19 @@ void emit(const std::shared_ptr<ProcHost> &h, const ProcEvent &e) {
     sink(e);
 }
 
-// A refusal: logged, then raised.
-[[noreturn]] void refuse(const std::shared_ptr<ProcHost> &h, const std::string &scope,
-                         const std::string &program, std::size_t argc, const char *cls,
+void proc_detail::refuse(const ProcHostPtr &h, const Caller &who, const char *cls,
                          const std::string &reason) {
   ProcEvent e;
   e.kind = ProcEvent::Kind::refused;
-  e.program = program;
-  e.scope = scope;
-  e.args.resize(argc); // the count only: a refusal's arguments are never logged
+  e.program = who.program;
+  e.scope = who.scope;
+  e.args.resize(who.argc); // the count only: a refusal's arguments are never logged
   e.reason = reason;
   emit(h, e);
-  raise(cls, program + ": " + reason);
+  raise(who.verb, cls, who.program + ": " + reason);
 }
+
+namespace {
 
 // The line of the host's that allows the call, of those a mount's grant covers (ProcGrant); `why`
 // as ProcPolicy::match says it, or that the grant does not reach the program.
@@ -301,58 +313,55 @@ const pr::ProcLine *granted_match(const pr::ProcPolicy &policy, const ProcGrant 
   return nullptr;
 }
 
-se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::string &scope,
-                             const std::shared_ptr<const ProcGrant> &grant,
-                             std::span<const se::value_t> args) {
-  if (!h->on->load())
-    raise("RuntimeError", "the host has turned programs off");
-  if (args.empty() || args.size() > 3)
-    raise("TypeError", "expected (proc-run PROGRAM [ARGS] [OPTS])");
-  const std::string *prog = string_of(args[0]);
-  if (!prog || prog->empty())
-    raise("TypeError", "PROGRAM is a program's name or absolute path, a string");
-  const std::string program = *prog;
-  std::vector<std::string> argv = call_args(args.size() > 1 ? args[1] : se::value_t());
-  const CallOpts opts = call_opts(args.size() > 2 ? args[2] : se::value_t());
+} // namespace
+
+CheckedCall proc_detail::check_call(const ProcHostPtr &h, const char *verb,
+                                    const std::string &scope,
+                                    const std::shared_ptr<const ProcGrant> &grant,
+                                    const se::value_t &prog, const se::value_t &args,
+                                    const SharedOpts &opts) {
+  const std::string *name = string_of(prog);
+  if (!name || name->empty())
+    raise(verb, "TypeError", "PROGRAM is a program's name or absolute path, a string");
+  CheckedCall c;
+  const std::string &program = *name;
+  const std::vector<std::string> argv = call_args(verb, args);
+  c.who = {verb, scope, program, argv.size()};
 
   // Which line allows it, or --proc-allow-any.
   std::string why;
   const pr::ProcLine *line = grant ? granted_match(h->policy, *grant, program, argv, &why)
                                    : h->policy.match(program, argv, &why);
-  fs::path path;
-  std::string line_text;
-  bool unbounded = false;
   if (line) {
-    path = line->path;
-    line_text = line->text;
-    unbounded = line->any;
+    c.path = line->path;
+    c.line = line->text;
+    c.unbounded = line->any;
   } else if (h->any && !grant) { // the outermost document's alone
-    path = pr::find_program(program, host_path());
-    if (path.empty())
-      refuse(h, scope, program, argv.size(), "PermissionError",
+    c.path = pr::find_program(program, host_path());
+    if (c.path.empty())
+      refuse(h, c.who, "PermissionError",
              program.find_first_of("/\\") == std::string::npos
                  ? "not found on PATH"
                  : "a program is a name on PATH or an absolute path");
 #if defined(_WIN32)
-    if (pr::is_windows_batch_file(path))
-      refuse(h, scope, program, argv.size(), "PermissionError",
-             "a batch file: cmd.exe would parse its arguments again");
+    if (pr::is_windows_batch_file(c.path))
+      refuse(h, c.who, "PermissionError", "a batch file: cmd.exe would parse its arguments again");
 #endif
-    line_text = "--proc-allow-any";
-    unbounded = true;
+    c.line = "--proc-allow-any";
+    c.unbounded = true;
   } else {
-    refuse(h, scope, program, argv.size(), "PermissionError", why);
+    refuse(h, c.who, "PermissionError", why);
   }
 
   // Where it starts, and each {path} resolved from there.
   fs::path dir = h->cwd;
   if (!opts.cwd.empty()) {
     if (std::string bad = pr::check_path_under(h->cwd, opts.cwd); !bad.empty())
-      refuse(h, scope, program, argv.size(), "PermissionError", "cwd: " + bad);
+      refuse(h, c.who, "PermissionError", "cwd: " + bad);
     dir = h->cwd / pr::utf8_path(opts.cwd);
     std::error_code ec;
     if (!fs::is_directory(dir, ec))
-      raise("ValueError", "cwd: '" + opts.cwd + "' is not a folder");
+      raise(verb, "ValueError", "cwd: '" + opts.cwd + "' is not a folder");
   }
   // A {path} with literal text before it (--out={path}, out_{path}) is checked from each place in
   // that text: whichever part of the argument the program opens, it stays under the folder.
@@ -363,85 +372,117 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
           if (from == at || (static_cast<unsigned char>(argv[i][from]) & 0xC0) != 0x80)
             if (std::string bad = pr::check_path_under(dir, std::string_view(argv[i]).substr(from));
                 !bad.empty())
-              refuse(h, scope, program, argv.size(), "PermissionError", bad);
+              refuse(h, c.who, "PermissionError", bad);
 #if defined(_WIN32)
   // What a line promises holds for the text; a program with a C main() reads its best fit in the
   // ANSI code page, where U+FF0F is '/' and U+FF0D '-' (best_fit_ascii).
-  if (line && !unbounded)
+  if (line && !c.unbounded)
     for (std::size_t i = 0; i < argv.size(); ++i)
-      if (const char32_t c = pr::best_fit_ascii(argv[i]); c != 0) {
+      if (const char32_t fit = pr::best_fit_ascii(argv[i]); fit != 0) {
         char code[16];
-        std::snprintf(code, sizeof code, "U+%04X", static_cast<unsigned>(c));
-        refuse(h, scope, program, argv.size(), "PermissionError",
+        std::snprintf(code, sizeof code, "U+%04X", static_cast<unsigned>(fit));
+        refuse(h, c.who, "PermissionError",
                "argument " + std::to_string(i + 1) + " holds " + code +
                    ", which a program reading its command line in the ANSI code page gets as "
                    "ASCII punctuation");
       }
 #endif
 
+  c.cwd = dir;
+  if (opts.env) {
+    c.env = pr::choose_env(h->env, &*opts.env, why);
+    if (!why.empty())
+      raise(verb, "ValueError", "env: " + why);
+  } else {
+    c.env = h->env;
+  }
+  c.args = argv;
+  return c;
+}
+
+void proc_detail::enter(const ProcHostPtr &h, const Caller &who) {
+  enum class Room { yes, live, rate } room = Room::yes;
+  {
+    std::lock_guard<std::mutex> lock(h->m);
+    ScopeUse &u = h->use[who.scope];
+    const steady::time_point now = steady::now();
+    while (!u.starts.empty() && now - u.starts.front() > std::chrono::minutes(1))
+      u.starts.pop_front();
+    if (u.live >= h->limits.max_live)
+      room = Room::live;
+    else if (static_cast<int>(u.starts.size()) >= h->limits.rate)
+      room = Room::rate;
+    else {
+      ++u.live;
+      u.starts.push_back(now);
+    }
+  }
+  if (room == Room::live)
+    refuse(h, who, "RuntimeError",
+           std::to_string(h->limits.max_live) +
+               " programs are running for this document already (--proc-max-live)");
+  if (room == Room::rate)
+    refuse(h, who, "RuntimeError",
+           std::to_string(h->limits.rate) +
+               " programs started for this document in the last minute (--proc-rate)");
+}
+
+void proc_detail::leave(const ProcHostPtr &h, const std::string &scope) {
+  std::lock_guard<std::mutex> lock(h->m);
+  if (auto it = h->use.find(scope); it != h->use.end() && it->second.live > 0)
+    --it->second.live;
+}
+
+ProcEvent proc_detail::start_event(const CheckedCall &call) {
+  ProcEvent e;
+  e.kind = ProcEvent::Kind::start;
+  e.program = call.who.program;
+  e.path = pr::path_utf8(call.path);
+  e.scope = call.who.scope;
+  e.line = call.line;
+  e.unbounded = call.unbounded;
+  e.args = call.args;
+  return e;
+}
+
+namespace {
+
+se::async_work proc_run_work(const ProcHostPtr &h, const std::string &scope,
+                             const std::shared_ptr<const ProcGrant> &grant,
+                             std::span<const se::value_t> args) {
+  constexpr const char *verb = "proc-run";
+  if (!h->on->load())
+    raise(verb, "RuntimeError", "the host has turned programs off");
+  if (args.empty() || args.size() > 3)
+    raise(verb, "TypeError", "expected (proc-run PROGRAM [ARGS] [OPTS])");
+  const CallOpts opts = call_opts(args.size() > 2 ? args[2] : se::value_t());
+  CheckedCall c = check_call(h, verb, scope, grant, args[0],
+                             args.size() > 1 ? args[1] : se::value_t(), opts.shared);
+
   pr::RunRequest req;
-  req.program = path;
-  req.args = argv;
+  req.program = c.path;
+  req.args = c.args;
+  req.env = c.env;
   req.input = opts.input;
-  req.cwd = dir;
+  req.cwd = c.cwd;
   req.timeout = opts.timeout ? std::min(*opts.timeout, h->limits.timeout) : h->limits.timeout;
   req.max_output = static_cast<std::size_t>(h->limits.max_output);
   req.kill_grace = h->limits.kill_grace;
-  if (opts.env) {
-    req.env = pr::choose_env(h->env, &*opts.env, why);
-    if (!why.empty())
-      raise("ValueError", "env: " + why);
-  } else {
-    req.env = h->env;
-  }
 
   se::async_work work;
-  work.kernel = [h, scope, program, line_text, unbounded, binary = opts.binary,
+  work.kernel = [h, c = std::move(c), binary = opts.shared.binary,
                  req = std::move(req)](se::async_call &call) -> se::value_t {
     // Room for one more, under the document's limits (checked here, as it starts, not when the
     // call was made: a call that waited for another to end gets that one's place).
-    enum class Room { yes, live, rate } room = Room::yes;
-    {
-      std::lock_guard<std::mutex> lock(h->m);
-      ScopeUse &u = h->use[scope];
-      const steady::time_point now = steady::now();
-      while (!u.starts.empty() && now - u.starts.front() > std::chrono::minutes(1))
-        u.starts.pop_front();
-      if (u.live >= h->limits.max_live)
-        room = Room::live;
-      else if (static_cast<int>(u.starts.size()) >= h->limits.rate)
-        room = Room::rate;
-      else {
-        ++u.live;
-        u.starts.push_back(now);
-      }
-    }
-    if (room == Room::live)
-      refuse(h, scope, program, req.args.size(), "RuntimeError",
-             std::to_string(h->limits.max_live) +
-                 " programs are running for this document already (--proc-max-live)");
-    if (room == Room::rate)
-      refuse(h, scope, program, req.args.size(), "RuntimeError",
-             std::to_string(h->limits.rate) +
-                 " programs started for this document in the last minute (--proc-rate)");
+    enter(h, c.who);
     struct Release {
-      const std::shared_ptr<ProcHost> &h;
+      const ProcHostPtr &h;
       const std::string &scope;
-      ~Release() {
-        std::lock_guard<std::mutex> lock(h->m);
-        if (auto it = h->use.find(scope); it != h->use.end() && it->second.live > 0)
-          --it->second.live;
-      }
-    } release{h, scope};
+      ~Release() { leave(h, scope); }
+    } release{h, c.who.scope};
 
-    ProcEvent start;
-    start.kind = ProcEvent::Kind::start;
-    start.program = program;
-    start.path = pr::path_utf8(req.program);
-    start.scope = scope;
-    start.line = line_text;
-    start.unbounded = unbounded;
-    start.args = req.args;
+    ProcEvent start = start_event(c);
+    const std::string &program = c.who.program;
     const pr::RunResult r = pr::run(
         req, [&call] { return call.cancel_requested(); },
         [&](long long pid) {
@@ -449,14 +490,14 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
             std::lock_guard<std::mutex> lock(h->m);
             start.n = ++h->next_n;
             ++h->starts;
-            if (unbounded)
+            if (start.unbounded)
               ++h->unbounded_starts;
           }
           start.pid = pid;
           emit(h, start);
         });
     if (!r.started)
-      raise("RuntimeError", program + " did not start: " + r.error);
+      raise(verb, "RuntimeError", program + " did not start: " + r.error);
     ProcEvent end = start;
     end.kind = ProcEvent::Kind::exit;
     end.args.clear();
@@ -468,7 +509,7 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
     end.err_bytes = r.err.size();
     emit(h, end);
     if (!r.error.empty()) // it ran, but how it ended is not known (its exit status was lost)
-      raise("RuntimeError", program + ": " + r.error);
+      raise(verb, "RuntimeError", program + ": " + r.error);
     const auto stream = [binary](const std::string &s) {
       return binary ? se::make_bytes(s) : se::value_t(as_text(s));
     };
@@ -715,6 +756,8 @@ std::string enable_proc(cvc::app &app, const ProcHostConfig &config) {
     over(h->limits.kill_grace, l->kill_grace);
     over(h->limits.rate, l->rate);
   }
+  if (h->limits.channel_capacity > se::kMaxChannelBytes)
+    return "--proc-channel-capacity: a channel holds at most 1GiB";
   h->env = h->policy.environment(host_env);
   std::error_code ec;
   h->cwd = fs::current_path(ec);
@@ -726,21 +769,35 @@ std::string enable_proc(cvc::app &app, const ProcHostConfig &config) {
   if (s.host)
     s.host->on->store(false);
   h->sink = s.sink;
+  h->leaving = s.leaving;
   s.host = std::move(h);
   return std::string();
 }
 
 void disable_proc(cvc::app &app) {
-  proc_host_slot &s = app.slot<proc_host_slot>();
-  std::lock_guard<std::mutex> lock(s.m);
-  if (s.host)
-    s.host->on->store(false);
-  s.host.reset();
+  ProcHostPtr h;
+  {
+    proc_host_slot &s = app.slot<proc_host_slot>();
+    std::lock_guard<std::mutex> lock(s.m);
+    h = std::move(s.host);
+    s.host.reset();
+  }
+  if (!h)
+    return;
+  h->on->store(false);
+  std::vector<std::function<void()>> stops;
+  {
+    std::lock_guard<std::mutex> lock(h->m);
+    for (const auto &[n, stop] : h->spawned)
+      stops.push_back(stop);
+  }
+  for (const auto &stop : stops)
+    stop();
 }
 
 ProcHostStatus proc_host_status(cvc::app &app) {
   ProcHostStatus st;
-  const std::shared_ptr<ProcHost> h = current(app);
+  const ProcHostPtr h = current_host(app);
   if (!h)
     return st;
   st.enabled = true;
@@ -882,7 +939,7 @@ std::string proc_starts_line(const ProcHostStatus &status) {
 }
 
 bool proc_allows_any(cvc::app &app) {
-  const std::shared_ptr<ProcHost> h = current(app);
+  const ProcHostPtr h = current_host(app);
   return h && h->any;
 }
 
@@ -948,7 +1005,7 @@ std::shared_ptr<void> log_proc_events(cvc::app &app, std::function<void(const st
 
 void bind_proc_verbs(cvc::app &app, const se::environment_ptr &env, se::async_host &host,
                      const std::string &scope, std::shared_ptr<const ProcGrant> grant) {
-  const std::shared_ptr<ProcHost> h = current(app);
+  const ProcHostPtr h = current_host(app);
   if (!h)
     return;
   se::async_options io; // the wait is the program's, not the document's: one step
@@ -959,6 +1016,15 @@ void bind_proc_verbs(cvc::app &app, const se::environment_ptr &env, se::async_ho
         return proc_run_work(h, scope, grant, args);
       },
       io);
+}
+
+void bind_proc_verbs(cvc::app &app, const se::environment_ptr &env, se::intrinsics_context &ictx,
+                     std::shared_ptr<const ProcGrant> grant) {
+  if (!ictx.host)
+    return;
+  bind_proc_verbs(app, env, *ictx.host, ictx.root_path, grant);
+  if (const ProcHostPtr h = current_host(app))
+    bind_spawn_verbs(h, env, &ictx, grant);
 }
 
 bool is_proc_verb(const std::string &name) {

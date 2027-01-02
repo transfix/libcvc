@@ -4141,6 +4141,13 @@ if(NOT EMSCRIPTEN)
   add_dependencies(ariadne_proc_host_test proc_echo)
   list(APPEND TEST_TARGETS ariadne_proc_host_test)
   cvc_discover_tests(ariadne_proc_host_test)
+  # ... and proc-spawn and proc-kill (IO-9b), from a document's programs.
+  add_executable(ariadne_proc_spawn_test ariadne_proc_spawn_test.cpp)
+  target_link_libraries(ariadne_proc_spawn_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_proc_spawn_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_spawn_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_spawn_test)
+  cvc_discover_tests(ariadne_proc_spawn_test)
 endif()
 
 cvc_discover_tests(app_test)

@@ -6,7 +6,7 @@
  * A process may have started something its host runs for it: an OS program (proc-spawn's `proc:3`),
  * whose streams are channels homed on the scheduler. Such a resource can't travel. So its host
  * holds a handle on the scheduler the channels are homed on, from the moment it is live until it
- * is over (scheduler_base::hold_handle, drop_handle).
+ * is over and its channels are closed and released (scheduler_base::hold_handle, drop_handle).
  * While it is held:
  *
  * - (ps) and (inspect pid) list its name in the `os` field of the process that started it;
