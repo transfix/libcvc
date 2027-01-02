@@ -520,6 +520,15 @@ public:
     (void)ticket;
     return false;
   }
+  /// Let a parked send go now, whatever the room: it is queued past the capacity (counted as sent,
+  /// and copied), and its `done` is told it was taken. For the last of what a host sends, when what
+  /// made it has ended and its channel's reader may never make room: a host bounds how much. False
+  /// when it is over already.
+  virtual bool admit_host_send(const std::string &key, std::uint64_t ticket) {
+    (void)key;
+    (void)ticket;
+    return false;
+  }
   /// Receive one message from `key` for a host, as msg-recv does: what is queued, or the end of a
   /// closed and drained channel, at once; else `take` is given the next message sent there, or the
   /// end, once. While it waits a send finds a receiver, so a capacity doesn't hold it back. A
