@@ -1,0 +1,36 @@
+{
+  "library": "TexMol Curvatures (SumOfGaussiansCurvature) and ColorSurfaceByFunction (ColorSurfaceByCharge, both modes)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "atoms": "curvature/atoms.pqr",
+  "atoms_sha256": "62e4f97b991b1c2fc26af4669927fa10f5071b79d3a86f9da46e5a51156ca7b0",
+  "points": "curvature/points.rawn",
+  "points_sha256": "a6833e86d559d3e97f0953990da3c4650ec27f8c492d8d96a17d31ed00be38e3",
+  "n_atoms": 4,
+  "n_points": 162,
+  "blobbiness": -2.3442,
+  "divisions": 32,
+  "max_function_error": 1e-06,
+  "distance": 5.0,
+  "files": {
+    ".handk.f32": "bafa0b76fde9f6fcadfdccdfc821bca6d8058da9b33edd1d4422dd1be0e5cb1d",
+    ".normals.f32": "68cc1b411fad7e800774ce4a0466c3964bc11e2e8114588511494699c2e61d8e",
+    ".q0.f32": "b05918eba283b227f0db2a58b5ba9b3dea97fd51cbb9af2cfb984916fda84d25",
+    ".q1.f32": "d8c1f50355f773f5793e5109227e88835f45778ce03c81db14e482d942c083d6"
+  },
+  "counts_sha256": "092f413e208c7d8c5dde2f27fb486a831e4a2786bab8beaaba10ad10760b8a5c",
+  "atoms_read_sha256": "39352cf9d5165d45482ace5703ea32c3d07122349ec60d60a241c532e386f4aa",
+  "debug_files": [
+    "case.atoms.txt",
+    "case.counts.txt",
+    "case.handk.f32",
+    "case.k1.f32",
+    "case.k2.f32",
+    "case.normals.f32",
+    "case.q0.f32",
+    "case.q0.rawnc",
+    "case.q1.f32",
+    "case.q1.rawnc"
+  ],
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

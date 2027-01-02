@@ -48,9 +48,11 @@
 #include <cvc/mol/dock.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/pockets.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
+#include <cvc/mol/surface_function.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/class_surfaces.h>
@@ -219,6 +221,10 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/mol/ses.h", ""),
       PANEL(cvc::mol::surface_params, "mol_surface", "mol_surface", "Molecular surface",
             "inc/cvc/mol/surface.h", ""),
+      PANEL(cvc::mol::pocket_params, "mol_pockets", "mol_pockets", "Pockets by closing",
+            "inc/cvc/mol/pockets.h", ""),
+      PANEL(cvc::mol::surface_function_params, "mol_surface_function", "mol_surface_function",
+            "Charge and curvature on a surface", "inc/cvc/mol/surface_function.h", ""),
       PANEL(cvc::mol::skin_params, "mol_skin", "mol_skin", "Skin points from a surface",
             "inc/cvc/mol/skin.h", ""),
       PANEL(cvc::mol::populate_params, "mol_populate", "mol_populate", "Skin points on a grid",

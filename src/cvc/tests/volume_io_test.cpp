@@ -280,6 +280,117 @@ TEST_F(VolumeIOTest, VtkFileInfoThrows) {
 }
 
 // ============================================================================
+// DX (.dx) - OpenDX regular scalar fields, what APBS and Delphi write (T6).
+//
+// README.md has listed the format since before there was a handler for it. These go through the
+// one written for T6 (cvc/volume/dx_io.cpp), whose reader is TexMol's DXFile by behaviour: the same
+// data order, the same float values, without its positional line parsing.
+// ============================================================================
+
+TEST_F(VolumeIOTest, DxRoundTrip) {
+  volume out = make_test_volume(ctx);
+  std::string p = path("test.dx");
+  ASSERT_NO_THROW(out.write(p));
+  ASSERT_TRUE(std::filesystem::exists(p));
+
+  volume in(ctx);
+  ASSERT_NO_THROW(in.read(p));
+  expect_volume_equal(out, in, 1e-4);
+}
+
+// The file libcvc writes is a dx file: the header OpenDX (and APBS' tools) expect, and the values
+// in its own order, x slowest.
+TEST_F(VolumeIOTest, DxLooksLikeOpenDx) {
+  volume out = make_test_volume(ctx, 3, 4, 5);
+  const std::string p = path("shape.dx");
+  ASSERT_NO_THROW(out.write(p));
+  std::ifstream f(p);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  EXPECT_NE(text.find("object 1 class gridpositions counts 3 4 5"), std::string::npos) << text;
+  EXPECT_NE(text.find("object 2 class gridconnections counts 3 4 5"), std::string::npos);
+  EXPECT_NE(text.find("items 60 data follows"), std::string::npos);
+  EXPECT_NE(text.find("component \"data\" value 3"), std::string::npos);
+  // The first three values are (0,0,0), (0,0,1) and (0,0,2): z varies fastest, so with
+  // make_test_volume's i + 10j + 100k they are 0, 100 and 200.
+  const std::size_t at = text.find("data follows");
+  ASSERT_NE(at, std::string::npos);
+  std::istringstream values(text.substr(text.find('\n', at) + 1));
+  double a = 0, b = 0, c = 0;
+  values >> a >> b >> c;
+  EXPECT_DOUBLE_EQ(a, 0.0);
+  EXPECT_DOUBLE_EQ(b, 100.0);
+  EXPECT_DOUBLE_EQ(c, 200.0);
+}
+
+// A file as another program wrote it: the header lines in another order, a comment in the middle,
+// and a name on the field object. TexMol's DXFile read the first non-comment line as the counts
+// whatever it said, so this file gave it a garbage grid.
+TEST_F(VolumeIOTest, DxFromAnotherProgram) {
+  const std::string p = path("elsewhere.dx");
+  {
+    std::ofstream f(p, std::ios::binary);
+    f << "# potential from somewhere else\n"
+      << "object \"the field\" class field\n"
+      << "object 1 class gridpositions counts 2 2 2\n"
+      << "delta 0.5 0 0\n"
+      << "delta 0 0.5 0\n"
+      << "# a comment between the deltas and the origin\n"
+      << "delta 0 0 0.5\n"
+      << "origin 1 2 3\n"
+      << "object 2 class gridconnections counts 2 2 2\n"
+      << "object 3 class array type double rank 0 items 8 data follows\n"
+      << "0 1 2\n3 4 5\n6 7\n"
+      << "attribute \"dep\" string \"positions\"\n";
+  }
+  volume_file_info info(ctx, p);
+  EXPECT_EQ(info.XDim(), 2u);
+  EXPECT_EQ(info.ZDim(), 2u);
+  EXPECT_DOUBLE_EQ(info.boundingBox().minx, 1.0);
+  EXPECT_DOUBLE_EQ(info.boundingBox().maxz, 3.5);
+  volume in(ctx);
+  ASSERT_NO_THROW(in.read(p));
+  EXPECT_DOUBLE_EQ(in(0, 0, 0), 0.0); // the first value
+  EXPECT_DOUBLE_EQ(in(0, 0, 1), 1.0); // z fastest
+  EXPECT_DOUBLE_EQ(in(0, 1, 0), 2.0);
+  EXPECT_DOUBLE_EQ(in(1, 1, 1), 7.0);
+}
+
+// What it will not read, with a reason: a sheared grid (no bounding box holds it), binary values,
+// and a count that does not match the grid.
+TEST_F(VolumeIOTest, DxRefusesWhatItCannotHold) {
+  const auto write = [this](const std::string &name, const std::string &body) {
+    const std::string p = path(name);
+    std::ofstream f(p, std::ios::binary);
+    f << body;
+    return p;
+  };
+  const std::string sheared =
+      write("sheared.dx", "object 1 class gridpositions counts 2 2 2\norigin 0 0 0\n"
+                          "delta 1 0.5 0\ndelta 0 1 0\ndelta 0 0 1\n"
+                          "object 3 class array type double rank 0 items 8 data follows\n"
+                          "0 0 0 0 0 0 0 0\n");
+  EXPECT_ANY_THROW({ volume_file_info info(ctx, sheared); });
+  const std::string binary =
+      write("binary.dx", "object 1 class gridpositions counts 2 2 2\norigin 0 0 0\n"
+                         "delta 1 0 0\ndelta 0 1 0\ndelta 0 0 1\n"
+                         "object 3 class array type double rank 0 items 8 lsb binary data 0\n");
+  EXPECT_ANY_THROW({ volume_file_info info(ctx, binary); });
+  const std::string miscounted =
+      write("miscounted.dx", "object 1 class gridpositions counts 2 2 2\norigin 0 0 0\n"
+                             "delta 1 0 0\ndelta 0 1 0\ndelta 0 0 1\n"
+                             "object 3 class array type double rank 0 items 7 data follows\n"
+                             "0 0 0 0 0 0 0\n");
+  EXPECT_ANY_THROW({ volume_file_info info(ctx, miscounted); });
+  const std::string truncated =
+      write("truncated.dx", "object 1 class gridpositions counts 2 2 2\norigin 0 0 0\n"
+                            "delta 1 0 0\ndelta 0 1 0\ndelta 0 0 1\n"
+                            "object 3 class array type double rank 0 items 8 data follows\n"
+                            "0 1 2 3\n");
+  volume in(ctx);
+  EXPECT_ANY_THROW(in.read(truncated)); // the header promised eight
+}
+
+// ============================================================================
 // CVC Raw (.cvc / .raw) - In-house simple format
 // ============================================================================
 

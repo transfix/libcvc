@@ -1,6 +1,7 @@
 # mol/INDEX.ari — the molecule collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6): the molecule view and the
-# molecular surface. TexMol's later phases add theirs here (pockets, characteristics, docking).
+# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6): the molecule view, the
+# molecular surface, its pockets and the numbers on it. TexMol's later phases add theirs here
+# (characteristics).
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -35,6 +36,22 @@ catalog:
     for: "a molecule's surface (TexMol's, T1 part 2): the field of a molecule the app holds (data.{source}.{item}), its solvent-excluded surface's (mol.ses) or a Gaussian blur (mol.blur), then its isosurface (mol.surface) with the area and the enclosed volume, run as two -start jobs beside the frame, with PP1's parameter panels, Run, Stop and Defaults"
     args: { source: molecule, item: molecule, result: molecule, job: mol_surface, title: Molecular surface, id: mol_surface }   # defaults
     note: "no node: call (mol-surface-step JOB RESULT) from on_tick, which starts the surface once the field is done and puts it in the dataset RESULT as its outputs `surface` (the mesh) and `field` (data-put), beside the molecule by default, where a scene node draws it (source: { data: mol, item: surface }); never loads a file"
+  - component: pockets
+    file: pockets.ari
+    unit: pockets
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, result, params.*, info.*) and the dataset data.{result}'s outputs pockets, pocket_shell and pocket_field"
+    for: "a molecule's pockets (TexMol's Pocket, T2): the morphological closing of a surface the app holds (data.{source}.{item}, mol/surface.ari's mesh) -- grown by Distance and shrunk back, which bridges every cleft too narrow for a ball of that radius, so what the closing adds to the molecule is a pocket -- run as a mol.pockets-start job beside the frame, with the volume it holds and its area, PP1's parameter panel, Run, Stop and Defaults"
+    args: { source: molecule, item: surface, result: molecule, job: mol_pockets, title: Pockets, id: mol_pockets }   # defaults
+    note: "no node: call (mol-pockets-step JOB RESULT) from on_tick, which puts the run in the dataset RESULT as its outputs `pockets` (the mesh), `pocket_shell` (the dilation's edge) and `pocket_field` (data-put), where scene nodes draw them (source: { data: mol, item: pockets }); never loads a file. A surface with no cleft -- one atom -- has no pockets, and info.clipped says when the shell ran past the grid"
+  - component: surface_function
+    file: surface_function.ari
+    unit: surface_function
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, result, params.*, info.*) and the dataset data.{result}'s output valued_surface"
+    for: "a molecule's charge or curvature at the points of a surface the app holds (TexMol's Curvatures and ColorSurfaceByFunction, T6): charge_density, charge_average, mean_curvature, gaussian_curvature, k1 or k2 from the molecule's own Gaussians, with a colormap over the values, run as a mol.surface-function-start job beside the frame, with PP1's parameter panel, Run, Stop and Defaults"
+    args: { source: molecule, item: surface, result: molecule, job: mol_surface_function, title: Surface function, id: mol_surface_function }   # defaults
+    note: "no node: call (mol-surface-function-step JOB RESULT) from on_tick, which puts the run in the dataset RESULT as its output `valued_surface` -- the surface given, with the values on its scalar channel and the colours (data-put) -- where a scene node draws it (source: { data: mol, item: valued_surface }); never loads a file. This is the molecule's curvature, not the mesh's"
   - component: rcsb
     file: rcsb.ari
     unit: rcsb

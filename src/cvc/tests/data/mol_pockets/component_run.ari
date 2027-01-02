@@ -1,0 +1,21 @@
+# component_run.ari — pockets_test's document: the pockets component
+# (cvc://components/mol/pockets.ari) over a surface the app makes (the test's generator: two atoms'
+# SES surface, whose neck is a cleft), its job under `pk`. The test clicks Run once the surface is
+# ready; on_tick puts the pockets beside it.
+
+meta:
+  name: pockets component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mol/pockets.ari
+
+data:
+  mol:
+    generate: mol_pockets_test_surface
+
+on_tick: (mol-pockets-step "pk" "mol")
+
+windows:
+  - include: pockets
+    args: { source: mol, item: surface, result: mol, job: pk, title: Pockets }

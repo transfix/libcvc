@@ -38,6 +38,8 @@ set(CVC_PORT_TESTS
   blur_test
   ses_test
   molecular_surface_test
+  pockets_test
+  surface_function_test
   skin_test
   f2d_test
   dock_test
@@ -171,6 +173,16 @@ target_compile_definitions(blur_test PRIVATE
 target_compile_definitions(ses_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(molecular_surface_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# pockets_test makes its own surfaces from atoms, so it needs no data of its own; the repo is for
+# its component's document. It skips where the build has no distance fields or no isosurfacer (the
+# wasm lanes), after checking that a run there says so.
+target_compile_definitions(pockets_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+# surface_function_test makes its own points and atoms, so it needs no data of its own either; the
+# repo is for its component and that component's document.
+target_compile_definitions(surface_function_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(skin_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")

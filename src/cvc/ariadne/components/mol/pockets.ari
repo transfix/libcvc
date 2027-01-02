@@ -1,0 +1,193 @@
+# pockets.ari — a REUSABLE Ariadne component: a molecule's pockets, by morphological closing of its
+# surface (cvc::mol::pockets over cvc::mol::surface's mesh; docs/roadmap/
+# TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2 and §8's T2). TexMol's Pocket, and arimol's Pockets window
+# (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6.2).
+#
+# It views a surface the app put on the state tree (data.<source>.<item>: the mesh
+# cvc://components/mol/surface.ari leaves as a dataset's output `surface`, or any geometry the app
+# loaded) and never loads a file: opening one is the app's job. Run closes that surface beside the
+# frame as one job (mol.pockets-start) whose progress is in the window: the surface grown by
+# Distance and shrunk back by it, which bridges every cleft too narrow for a ball of that radius to
+# back out of. What the closing holds and the molecule does not is a pocket, so a surface with no
+# cleft at all -- one atom -- gives nothing, which is the check worth knowing. Stop ends the job at
+# its next step. When it is done, (mol-pockets-step) puts the pockets beside the surface on the same
+# tree, the result dataset's outputs (data-put), where scene nodes draw them:
+#     - node: pockets                                # their surfaces, facing out
+#       source: { data: mol, item: pockets }
+#     - node: shell                                  # the dilation's edge, off by default
+#       source: { data: mol, item: pocket_shell }
+# `pockets` is the mesh (none with Mesh off: then only the volume and the area are measured, which
+# still needs the isosurfacer -- the shell is contoured whatever Mesh says),
+# `pocket_shell` the dilation's edge and `pocket_field` the volume the pockets are an isosurface of.
+# Each run replaces them (the dataset's rev goes up, so every node viewing it redraws).
+#
+# The numbers are under <job>.info.*: volume (Å³, what the pockets hold), area (Å²), triangles, the
+# level they were contoured at, and clipped -- the shell reached the grid's faces, so the closing
+# was cut off there and the answer is short. The window says so in its status.
+#
+# The parameters are the op's table, in PP1's generated panel, seeded from the table
+# (params.defaults) the first time: <job>.params.* pocket_params' (cvc/mol/pockets.h,
+# cvc://components/params/mol_pockets_panel.ari).
+#
+# Import the file for its unit and its functions:
+#   pockets       the window
+#       args: source (molecule)  the dataset holding the surface (data.<source>)
+#             item (surface)     its output with the surface to close
+#             result (molecule)  the dataset the pockets go in, as its outputs `pockets`,
+#                                `pocket_shell` and `pocket_field`: beside the surface by default
+#             job (mol_pockets)  the state prefix of the job's keys: busy, stoppable, status,
+#                                progress, phase, pid, result (cvc/core/job_keys.h), and params.*,
+#                                info.*
+#             title (Pockets), id (mol_pockets)
+#   (mol-pockets-step JOB RESULT)   call from on_tick: seeds JOB's parameters once, and once the
+#                                job is done puts the pockets in the dataset RESULT and their
+#                                numbers under JOB.info.{volume, area, triangles, isovalue, clipped}
+#   (mol-pockets-run JOB SOURCE ITEM)   the Run button: starts the closing of data.SOURCE.ITEM with
+#                                JOB's parameters; returns the task's pid
+#   (mol-pockets-defaults JOB)   the Defaults button: the table's defaults back in JOB's parameters
+#
+# Use it:
+#     import:
+#       - cvc://components/mol/surface.ari
+#       - cvc://components/mol/pockets.ari
+#     data:
+#       mol: 1grl.pdb
+#     on_tick: |
+#       (mol-surface-step "mol_surface" "mol")
+#       (mol-pockets-step "mol_pockets" "mol")
+#     windows:
+#       - include: surface
+#         args: { source: mol, result: mol }
+#       - include: pockets
+#         args: { source: mol, item: surface, result: mol }
+#     scene:
+#       nodes:
+#         - { node: protein, type: molecule, source: { data: mol } }
+#         - { node: pockets, source: { data: mol, item: pockets } }
+
+import:
+  - cvc://components/params/mol_pockets_panel.ari
+
+functions: |
+  ; The table's fields, in its order (cvc::param_table<cvc::mol::pocket_params>).
+  (defun mol-pockets-fields ()
+    (list "dims" "distance" "isovalue" "scale" "box" "mesh" "texmol_quirks"))
+  ; A table's default as the text its panel's widget keeps: a bool as 1 or 0, a list as [a, b], a
+  ; name as it is, a number as its shortest text.
+  (defun mol-pockets-text (v)
+    (if (= (type-of v) "bool")
+      (if v "1" "0")
+      (if (is-list v)
+        (begin
+          (set s "")
+          (for e v (set s (if (= s "") (str e) (str-concat s ", " (str e)))))
+          (str-concat "[" s "]"))
+        (if (is-string v) v (str v)))))
+  ; The table's defaults in JOB's parameters.
+  (defun mol-pockets-defaults (job)
+    (set d (params.defaults "mol.pockets"))
+    (for k (mol-pockets-fields)
+      (state-set (str-concat job ".params." k) (mol-pockets-text (get-attr d k)))))
+  ; JOB's parameters seeded the first time (JOB.seeded says it was: a panel's widget writes its own
+  ; default to its key when shown, so no parameter's key can say it).
+  (defun mol-pockets-seed (job)
+    (if (= (or (state-get (str-concat job ".seeded")) "") "")
+        (begin (mol-pockets-defaults job) (state-set (str-concat job ".seeded") "1"))
+        nil))
+  ; JOB.params.* as the dict the op takes.
+  (defun mol-pockets-dict (job)
+    (set p (dict))
+    (for k (mol-pockets-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    p)
+  ; Start the closing of data.SOURCE.ITEM with JOB's parameters: its keys under JOB, its pid
+  ; returned.
+  (defun mol-pockets-run (job source item)
+    (mol-pockets-seed job)
+    ; Every number of the last run goes, so the window never shows one run's figures while the next
+    ; is working, and `volume` (written last below) is an honest "this run is in" sentinel.
+    (for k (list "volume" "area" "triangles" "isovalue" "clipped")
+      (state-set (str-concat job ".info." k) ""))
+    (mol.pockets-start (str-concat "data." source "." item) (mol-pockets-dict job) job))
+  ; A number rounded to TENTHS: 1234.5678 -> 1234.6 (for 10).
+  (defun mol-pockets-round (x tenths)
+    (/ (math.round (* tenths x)) (float tenths)))
+  ; From on_tick: once the run JOB last started is done, its pockets go in the dataset RESULT as the
+  ; outputs `pockets`, `pocket_shell` and `pocket_field`, and its numbers under JOB.info.*.
+  ; JOB.stored names the last run taken in, so each is taken once.
+  (defun mol-pockets-step (job result)
+    (mol-pockets-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        ; No result: it failed, or was stopped, and its status says which.
+        (if r
+          (begin
+            (data-put result "pockets" (get-attr r "mesh"))
+            (data-put result "pocket_shell" (get-attr r "shell"))
+            (data-put result "pocket_field" (get-attr r "field"))
+            (state-set (str-concat job ".info.triangles") (str (get-attr r "triangles")))
+            (state-set (str-concat job ".info.isovalue") (str (get-attr r "isovalue")))
+            (state-set (str-concat job ".info.clipped")
+                       (if (get-attr r "clipped") "cut off at the grid's faces" ""))
+            (state-set (str-concat job ".info.area")
+                       (str (mol-pockets-round (get-attr r "area") 10)))
+            ; Last, so anything waiting on the run (the tests, another document) can watch one key:
+            ; once info.volume is there, the outputs and the other numbers are too.
+            (state-set (str-concat job ".info.volume")
+                       (str (mol-pockets-round (get-attr r "volume") 10))))
+          nil))
+      nil))
+
+units:
+  pockets:
+    args: { source: molecule, item: surface, result: molecule, job: mol_pockets, title: Pockets, id: mol_pockets }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the surface comes from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "volume (Å³)"
+        bind: "{job}.info.volume"
+        tooltip: "what the pockets hold: the volume the closing adds to the molecule"
+      - text: "area (Å²)"
+        bind: "{job}.info.area"
+        tooltip: "the pocket surfaces' area, the field's at the level below"
+      - text: "triangles"
+        bind: "{job}.info.triangles"
+      - text: "level"
+        bind: "{job}.info.isovalue"
+        tooltip: "the pocket field's value on the surfaces drawn"
+      - text: "cut off"
+        bind: "{job}.info.clipped"
+        visible_when: (!= (or (state-get "{job}.info.clipped") "") "")
+        tooltip: "the shell reached the grid's faces, so the closing is cut off there: give a larger Scale or Box"
+      - separator
+      - include: mol_pockets_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (mol-pockets-run "{job}" "{source}" "{item}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (!= (state-get "data.{source}.status") "ready"))
+            tooltip: "close the surface with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the job at its next step; the pockets from the last run stay"
+          - button: Defaults
+            on: (mol-pockets-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults"

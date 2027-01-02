@@ -557,6 +557,7 @@ void register_default_volume_handlers(app &ctx) {
   register_rawv_io(ctx);
   register_mrc_io(ctx);
   register_vtk_io(ctx);
+  register_dx_io(ctx);
   register_spider_io(ctx);
   register_null_io(ctx);
 #ifdef CVC_USING_HDF5

@@ -1,0 +1,3 @@
+surface 324 640
+shell 766 1528
+pockets 6 8

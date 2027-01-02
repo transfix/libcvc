@@ -70,9 +70,11 @@
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/pockets.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
+#include <cvc/mol/surface_function.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
@@ -102,7 +104,7 @@
 #include <cvc/state/state_exec/intrinsics.h> // cvc exec: the state intrinsics
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h>
-#include <cvc/state/state_exec/printer.h> // cvc exec --print
+#include <cvc/state/state_exec/printer.h>          // cvc exec --print
 #include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
 #if defined(CVC_ENABLE_WS)
@@ -1958,6 +1960,177 @@ static int cmd_mol_surface(cvc::app &app, int argc, char **argv) {
     const std::string out = vm["output"].as<std::string>();
     cvc::write_geometry(app, s.mesh, out);
     std::cout << "Wrote " << s.mesh.num_tris() << " triangles to " << out << "\n";
+  }
+  return 0;
+}
+
+// cvc mol-surface-function: TexMol's Curvatures and ColorSurfaceByFunction (T6).
+static int cmd_mol_surface_function(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-surface-function - a number at every point of a molecular surface, and the colours "
+      "for it (cvc::mol::surface_function, TexMol's Curvatures and ColorSurfaceByFunction)\n\n"
+      "--value says what the number is: charge_density (the charges' Gaussians summed, TexMol's "
+      "mode 0), charge_average (the mean charge within --distance, its mode 1), or the surface's "
+      "curvature where it is those Gaussians' level set -- mean_curvature, gaussian_curvature, k1 "
+      "or k2. The surface is --surface (any geometry), else the molecule's SES (cvc mol-ses's "
+      "defaults) contoured at its probe radius. The values go on the output's scalar channel; "
+      "--colormap also colours its vertices, and --normals and --curvatures write the molecule's "
+      "own normals and (k1, k2) beside them. Charges come from a PQR file, or the residue-atom "
+      "table for a PDB file (cvc::mol::blur_weight), so a PDB gives a table's charges, not the "
+      "file's.\n\n"
+      "This is the molecule's curvature, not the mesh's: cvc::mesh_ops::compute_curvature fits a "
+      "quadric to the triangles instead, and on a surface that is not these Gaussians' level set "
+      "the two measure different things. Its sign is TexMol's: the normal is grad phi, which "
+      "points "
+      "into the molecule, so a ball of radius R has a mean curvature of -1/R and the numbers run "
+      "negative outside a convex surface.\n\n"
+      "Examples:\n"
+      "  cvc mol-surface-function 1grl.pqr coloured.rawc --value charge_density --colormap jet\n"
+      "  cvc mol-surface-function 1grl.pdb H.rawc --value mean_curvature --colormap turbo "
+      "--robust true\n"
+      "  cvc mol-surface-function 1grl.pdb --surface 1grl_ses.rawn --value k1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")("output,o", po::value<std::string>(),
+                                                              "output geometry (optional)")(
+      "surface,s", po::value<std::string>(), "the surface to value (a geometry file)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::surface_function_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::surface_function_params> pp =
+      cvc::params_from_options<cvc::mol::surface_function_params>(vm);
+  if (!pp.ok())
+    throw std::runtime_error("cvc mol-surface-function: " + pp.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-surface-function");
+  cvc::geometry surface;
+  std::string from;
+  if (vm.count("surface")) {
+    from = vm["surface"].as<std::string>();
+    surface = cvc::read_geometry(app, from);
+  } else {
+    const cvc::mol::ses_params ses{};
+    cvc::mol::surface_params sp;
+    sp.isovalue = ses.probe_radius;
+    surface = cvc::mol::surface(cvc::mol::ses(app, m, ses), sp).mesh;
+    from = std::to_string(m.atoms.size()) + " atoms' SES";
+  }
+  const cvc::mol::surface_function_result r = cvc::mol::surface_function(
+      app, m, std::make_shared<const cvc::geometry>(std::move(surface)), pp.value);
+  std::cout << "Valued " << r.values.size() << " points of " << from << ": from " << r.min << " to "
+            << r.max;
+  if (!pp.value.colormap.empty())
+    std::cout << ", coloured " << pp.value.colormap << " over [" << r.low << ", " << r.high << "]";
+  if (r.flat)
+    std::cout << "; " << r.flat << " points had no value (no atom reaches them)";
+  std::cout << "\n";
+  if (vm.count("output")) {
+    const std::string out = vm["output"].as<std::string>();
+    cvc::write_geometry(app, r.surface, out);
+    std::cout << "Wrote " << r.surface.points().size() << " points to " << out
+              << " (a format with colours, .rawc or .rawnc, keeps them)\n";
+  }
+  return 0;
+}
+
+static int cmd_mol_pockets(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-pockets - a molecule's pockets by morphological closing (cvc::mol::pockets, "
+      "TexMol's Pocket)\n\n"
+      "The surface is grown by --distance and shrunk back by it, which bridges every cleft too "
+      "narrow for a ball of that radius to back out of; what the closing holds and the molecule "
+      "does not is a pocket. The surface is --surface (any geometry), else the molecule's SES "
+      "(cvc mol-ses's defaults) contoured at its probe radius. Prints the volume the pockets hold "
+      "(A^3) and their area (A^2), and writes their triangles to the output, if one is given; "
+      "--mesh false only measures, though a build with no isosurfacer can do neither (the shell is "
+      "contoured whatever --mesh says). A closed surface with no cleft -- one atom -- has no "
+      "pockets. "
+      "TexMol's own chain is --texmol-quirks, which is not this closing: it contours "
+      "min(V1, V2 - distance) at 1.5, which asks for clearance from the molecule and distance + "
+      "1.5 A of depth inside the dilation's edge, so its pocket surfaces stand off the molecule "
+      "and "
+      "a narrower pocket is not reported. That field holds whole Angstroms only -- the minimum it "
+      "took was an integer one -- so the clearance it really asks for is 2 A "
+      "(cvc/mol/pockets.h says more).\n\n"
+      "Examples:\n"
+      "  cvc mol-pockets 1grl.pdb 1grl_pockets.raw --distance 4\n"
+      "  cvc mol-pockets 1grl_ses.rawn pockets.raw --surface 1grl_ses.rawn --dims 129,129,129\n"
+      "  cvc mol-pockets 1grl.pdb --mesh false\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule, or a surface (a geometry)")(
+      "output,o", po::value<std::string>(), "output geometry (optional)")(
+      "shell", po::value<std::string>(), "write the dilation's edge here too (optional)")(
+      "field", po::value<std::string>(), "write the pocket field here too (optional)")(
+      "surface,s", po::value<std::string>(), "the surface to close (a geometry file)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::pocket_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::pocket_params> pp =
+      cvc::params_from_options<cvc::mol::pocket_params>(vm);
+  if (!pp.ok())
+    throw std::runtime_error("cvc mol-pockets: " + pp.message());
+  const std::string in = vm["input"].as<std::string>();
+  std::string ext = std::filesystem::path(in).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+  const bool is_molecule = std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+  cvc::geometry surface;
+  std::string from;
+  if (vm.count("surface")) {
+    from = vm["surface"].as<std::string>();
+    surface = cvc::read_geometry(app, from);
+  } else if (is_molecule) {
+    const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-pockets");
+    const cvc::mol::ses_params ses{};
+    cvc::mol::surface_params sp;
+    sp.isovalue = ses.probe_radius;
+    surface = cvc::mol::surface(cvc::mol::ses(app, m, ses), sp).mesh;
+    from = std::to_string(m.atoms.size()) + " atoms' SES";
+  } else {
+    from = in;
+    surface = cvc::read_geometry(app, in);
+  }
+  const cvc::mol::pocket_result r = cvc::mol::pockets(app, surface, pp.value);
+  std::cout << "Pockets of " << from << ", closing at " << pp.value.distance << " A: " << r.volume
+            << " A^3 in them, area " << r.area << " A^2, at isovalue " << r.isovalue;
+  if (pp.value.mesh)
+    std::cout << ", " << r.mesh.num_tris() << " triangles";
+  std::cout << "\n";
+  if (r.clipped)
+    std::cout << "The shell reached the grid's faces, so the closing is cut off there: "
+                 "give a larger --scale or --box.\n";
+  if (vm.count("output")) {
+    if (!pp.value.mesh)
+      throw std::runtime_error("cvc mol-pockets: --mesh false makes no triangles to write");
+    const std::string out = vm["output"].as<std::string>();
+    cvc::write_geometry(app, r.mesh, out);
+    std::cout << "Wrote " << r.mesh.num_tris() << " triangles to " << out << "\n";
+  }
+  if (vm.count("shell")) {
+    const std::string out = vm["shell"].as<std::string>();
+    cvc::write_geometry(app, r.shell, out);
+    std::cout << "Wrote the shell's " << r.shell.num_tris() << " triangles to " << out << "\n";
+  }
+  if (vm.count("field")) {
+    const std::string out = vm["field"].as<std::string>();
+    cvc::volume f = r.field;
+    f.write(out);
+    std::cout << "Wrote the pocket field to " << out << "\n";
   }
   return 0;
 }
@@ -6193,6 +6366,9 @@ static const command_entry commands[] = {
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
   {"mol-surface",    "Molecules",       "a molecule's surface, its area and volume",        cmd_mol_surface},
+  {"mol-pockets",    "Molecules",       "a molecule's pockets, by closing its surface",   cmd_mol_pockets},
+  {"mol-surface-function", "Molecules", "a molecule's charge or curvature on a surface",
+                                                                              cmd_mol_surface_function},
   {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
   {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},

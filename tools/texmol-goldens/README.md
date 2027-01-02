@@ -191,3 +191,71 @@ molecules (`examples/data/molecules`) change. When the check fails, it uploads t
     with MSVC and under wasm), and isovalue -1.4; a platform other than the golden's is held to
     1e-4. The box and the radius range start from the first atom, where
     TexMol started them at ±10000 Å and ±10 Å: the same on any molecule within those bounds.
+
+## Pocket's morphological closing (T2)
+
+- **What is built:** `pocket_legacy` (`pocket_driver.cpp`), TexMol's `Pocket.cpp` with the whole
+  chain under it: `DistanceTransform` (SignDistanceFunction_v2) for the two distance fields,
+  `MultiContour` through `SimpleVolumeDataIsocontourer` for the shell and the pockets, and
+  `Geometry`, `GeometryFileTypes` and `VolumeFileTypes` for the files it passes between them.
+  libcvc carries copies of the first two, so what this pins is Pocket's own arithmetic and the
+  grid those copies run on. `shim-gl/` stands in for the OpenGL its Geometry and Contouring headers
+  open (the system's own headers where there are some, a stub otherwise) and carries the
+  `MolecularSurface` declaration its unused GOA overload names; nothing built here draws.
+- **Cases** (`make_goldens.py`'s `POCKET_CASES`): `ico25_d40_65` (a 25 Å icosphere, 65 points a
+  side, closed at TexMol's own 40 Å), `ico25_d4_65` (the same at 4 Å, the port's default) and
+  `pair_d4_33` (two 25 Å balls 54 Å apart, a cleft, at 33 points). The surfaces are this script's
+  own (`write_surface`, two decimals) and are committed, so both sides read one file.
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/pockets/<case>.f32` (Pocket's own field,
+  float32 little-endian, x fastest), `.grid.txt` (dims and box), `.counts.txt` (the vertices and
+  triangles of the surface, the shell and the pockets), `.json`, and `ico25_d40_65.v1.f32`, the
+  distance field the chain starts from, for the one case whose grid the growth rule moves. A 65^3
+  field is a megabyte, which is why V1 is kept once (3.4 MiB in all, about 720 KiB once git has
+  deflated them -- the fields are whole numbers and compress well). `--check` compares the grid exactly, the
+  fields to 1e-4 Å and the counts to 1%.
+- **What `pockets_test` checks** (`MolPocketsGoldens`): `cvc::mol::pockets` with
+  `texmol_quirks` gives TexMol's grid, its field at every one of the 274,625 points to 1e-4, and
+  its vertex and triangle counts for both meshes. Three findings came out of it:
+  `DistanceTransform`'s grid growth is live (the 40 Å case gets a box of 2.936 x 50 Å), so the port
+  applies it under the quirks too; the legacy chain finds nothing at all on a convex surface -- its
+  field tops out at 0, below the 1.5 it is contoured at -- rather than wrapping it, while the cleft
+  does give it a surface; and its field holds whole Ångströms only, since `f1 = minimum(f1, f2);`
+  in Pocket.cpp resolves to `int minimum(int, int)` (Utility/utility.h:130, in scope through
+  `using namespace CVCUtility;`), which truncates both sides towards zero. Every voxel of all three
+  field goldens is a whole number; that is what gave it away. `cvc/mol/pockets.h` sets all three
+  against the closing the port computes by default.
+
+## Curvatures and colour by function (T6)
+
+- **What is built:** `curvature_legacy` (`curvature_driver.cpp`), TexMol's `Curvatures`
+  (`SumOfGaussiansCurvature`, the curvatures of a molecule's sum-of-Gaussians function, which is
+  what its ConstructCurvatures dialog ran) and its `ColorSurfaceByFunction`
+  (`colorSurfaceByCharge`, both modes), with DPG's point grid for the neighbour lookup mode 1 uses.
+  `shim/Blurmaps/BlurMapsDataManager.h` stands in for the data manager the charge header names, as
+  it does for `blur_legacy`.
+- **Case:** four charged atoms in a `.pqr` and a ball of 162 points 3 Å out in a `.rawn`, both
+  written by `write_curvature_input` and committed -- a molecule's own surface is tens of thousands
+  of points, and what is pinned here is the arithmetic at a point. blobbiness -2.3442, 32 divisions
+  and a function error of 1e-6 are TexMol's own; the reach is 5 Å rather than molsurf's 12.5, since
+  at 12.5 every atom is within reach of every point and the average comes out one number everywhere.
+  The ball is 3 Å out for the same reason: further than that the charge density falls below what the
+  "%lf" the legacy wrote its colours with can carry, and the goldens would be mostly zeros.
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/curvature/case.handk.f32` (H and K at each
+  point), `.normals.f32` (the level set's normal), `.q0.f32` and `.q1.f32` (the charge density and
+  the mean charge within the reach, read back out of the colours the library wrote),
+  `.atoms.txt` (the atoms its own loader read, as blur's `1grl.atoms.txt` does for GOABlur),
+  `.counts.txt`, `.params.txt` (the blobbiness and the reach it ran under, which the port's
+  side reads rather than keeping a second copy of) and `.json`, with `atoms.pqr` and
+  `points.rawn`. The principal *directions* it
+  solves the shape matrix for are not kept: the port gives k1 and k2 as numbers out of H and K,
+  TexMol's glyphs being the one thing that wanted the directions. `--check` compares the curvatures
+  and the charges to 1e-5: a charge is read back out of a colour the legacy printed with "%lf" and
+  then doubled, so it carries 2e-6 of that rounding before a platform's last digit differs at all.
+- **What `surface_function_test` checks** (`MolSurfaceFunctionGoldens`): the port
+  gives TexMol's H, K, k1, k2 and normals at every point, and both of its charge values. The
+  port's own default cutoff is 1e-3 where the legacy's was 1e-20 in effect, so the A/B runs at the
+  legacy's (`cvc/mol/surface_function.h` says why the shipped default differs), and TexMol's
+  colouring put a positive charge at blue, which the port leaves to `colormap`. k1 and k2 are
+  checked as their sum and their product, not as H -+ sqrt(H^2 - K): on this surface H^2 and K
+  agree to four figures, so that square root taken from the goldens' own float32 keeps only three
+  of them, while the sum and the product say the same thing without the cancellation.

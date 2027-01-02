@@ -406,6 +406,34 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::surface_params's widgets with no window: include it in a window"
     args: { keys: "mol_surface" }
+  - component: mol_pockets_panel
+    file: mol_pockets_panel.ari
+    unit: mol_pockets_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::pocket_params as a window"
+    args: { keys: "mol_pockets", title: "Pockets by closing", id: mol_pockets_panel }
+  - component: mol_pockets_params
+    file: mol_pockets_panel.ari
+    unit: mol_pockets_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::pocket_params's widgets with no window: include it in a window"
+    args: { keys: "mol_pockets" }
+  - component: mol_surface_function_panel
+    file: mol_surface_function_panel.ari
+    unit: mol_surface_function_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_function_params as a window"
+    args: { keys: "mol_surface_function", title: "Charge and curvature on a surface", id: mol_surface_function_panel }
+  - component: mol_surface_function_params
+    file: mol_surface_function_panel.ari
+    unit: mol_surface_function_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_function_params's widgets with no window: include it in a window"
+    args: { keys: "mol_surface_function" }
   - component: mol_skin_panel
     file: mol_skin_panel.ari
     unit: mol_skin_panel

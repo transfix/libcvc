@@ -473,7 +473,7 @@ Measured 3.7–6.0× fewer triangles on the Austin bundle; `solve()` for a
 - Spider (SPIDER image format)
 - CVC (Custom format with HDF5)
 - VTK (VTK legacy format)
-- DX (OpenDX format)
+- DX (OpenDX regular scalar fields, as APBS and Delphi write them; text, float) - Read/Write
 
 ### Geometry Formats
 - OFF (Object File Format) - Read/Write
