@@ -5854,6 +5854,8 @@ void Runtime::Impl::wire_holes(const std::string &parent_prefix, const std::stri
     // The hole node the module sees inside its chroot; the target it grants, resolved against the
     // mount's PARENT scope. A transparent link so a read sees through (bind.h read_effective /
     // state-get read_through_link); setLinkWritable gates the write (rw -> target, ro -> local).
+    // A channel granted mode: send is an opaque link marked writable: no state read or write goes
+    // through it, and msg-send alone follows it (intrinsics.cpp's grant_use).
     const std::string hole_path = resolve_bind(sub_prefix, h.name);
     const std::string target = resolve_bind(parent_prefix, h.target);
     // Record the path BEFORE linking, so even if linkTo throws mid-way the node is still torn
@@ -5861,8 +5863,9 @@ void Runtime::Impl::wire_holes(const std::string &parent_prefix, const std::stri
     planted_holes.push_back(hole_path);
     try {
       cvc::state &node = root(hole_path);
-      node.linkTo(target, cvc::state::link_mode::transparent);
-      node.setLinkWritable(h.writable);
+      node.linkTo(target,
+                  h.send_only ? cvc::state::link_mode::opaque : cvc::state::link_mode::transparent);
+      node.setLinkWritable(h.writable || h.send_only);
     } catch (const std::exception &) {
       // Never throw into a frame; a hole that cannot be wired simply isn't (the module then
       // reads/writes its own local node — sandboxed, no parent reach).

@@ -39,6 +39,19 @@ channel_flow_policy default_stdio_policy(stdio_name n) noexcept {
           n == stdio_name::err ? channel_full::drop : channel_full::wait};
 }
 
+std::optional<std::string_view> stdio_key_root(std::string_view key) noexcept {
+  const std::size_t dot = key.rfind('.');
+  if (!is_stdio_name(dot == std::string_view::npos ? key : key.substr(dot + 1)))
+    return std::nullopt;
+  if (dot == std::string_view::npos)
+    return std::string_view();
+  constexpr std::string_view kChannels = ".channels";
+  const std::string_view head = key.substr(0, dot);
+  if (head.size() <= kChannels.size() || !head.ends_with(kChannels))
+    return std::nullopt;
+  return head.substr(0, head.size() - kChannels.size());
+}
+
 std::string stdio_payload(const value_t &msg) {
   const value_t *v = &msg;
   if (const auto *d = std::get_if<dict_ptr>(&msg.v)) {

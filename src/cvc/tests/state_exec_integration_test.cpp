@@ -2872,6 +2872,101 @@ TEST_F(ChannelScopeIntegrationTest, ReadWriteGrantedChannelTakesASend) {
   EXPECT_EQ(sched.pending_message_count("ui.docs.b.channels.sig"), 0u);
 }
 
+// IO-4, a grant with mode send (docs/roadmap/ARIADNE_STDIO.md 5.3): wire_holes plants it as an
+// opaque link marked writable. B's send lands on A's key; B may not receive, count what waits or
+// close, and a state read through the hole finds B's own empty node, never A's.
+TEST_F(ChannelScopeIntegrationTest, SendOnlyGrantedChannelTakesASendAndNothingElse) {
+  root()("ui.docs.b.channels.sig")
+      .linkTo("ui.docs.a.channels.sig", cvc::state::link_mode::opaque)
+      .setLinkWritable(true);
+  root()("ui.docs.a.channels.sig").value(std::string("A's own"));
+  sched.deliver_to_receivers("ui.docs.a.channels.sig", value_t(std::string("A wrote this")));
+  const int b = exec_under("ui.docs.b", R"((json-encode (list
+    (begin (msg-send "sig" "up") "sent")
+    (try (begin (msg-pending "sig") "allowed") (catch (PermissionError e) (get-attr e "message")))
+    (try (begin (msg-close "sig") "allowed") (catch (PermissionError e) (get-attr e "message")))
+    (try (begin (msg-recv "sig") "allowed") (catch (PermissionError e) (get-attr e "message")))
+    (get-attr (msg-stats "sig") "queued")
+    (= (state-get "channels.sig") "A's own"))))");
+  sched.run();
+  const auto result = sched.get_result(b);
+  ASSERT_TRUE(result.has_value()) << "the program did not finish";
+  const std::string *got = std::get_if<std::string>(&result->v);
+  ASSERT_NE(got, nullptr) << to_string(*result);
+  EXPECT_EQ(got->rfind("[\"sent\",", 0), 0u) << *got;
+  std::size_t refusals = 0;
+  for (std::size_t at = got->find("send-only"); at != std::string::npos;
+       at = got->find("send-only", at + 1))
+    ++refusals;
+  EXPECT_EQ(refusals, 3u) << *got;
+  EXPECT_NE(got->find(",2,false]"), std::string::npos) << *got;
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.sig"), 2u); // A's, and B's
+  EXPECT_EQ(sched.channel_closed("ui.docs.a.channels.sig"), nullptr);
+  EXPECT_EQ(sched.pending_message_count("ui.docs.b.channels.sig"), 0u);
+}
+
+// Under a strict channel policy a send grant declares its name, as the other grants do; an opaque
+// link that isn't marked writable is no grant.
+TEST_F(ChannelScopeIntegrationTest, AStrictPolicyTakesASendGrantAndNoOtherOpaqueLink) {
+  channel_policy strict;
+  strict.enforce = true;
+  root()("ui.docs.b.channels.sig")
+      .linkTo("ui.docs.a.channels.sig", cvc::state::link_mode::opaque)
+      .setLinkWritable(true);
+  root()("ui.docs.b.channels.plain")
+      .linkTo("ui.docs.a.channels.plain", cvc::state::link_mode::opaque);
+  const int b = exec_under("ui.docs.b", R"((begin
+    (defun tried (ch) (try (begin (msg-send ch "up") "sent") (catch (e) "refused")))
+    (json-encode (list (tried "sig") (tried "plain")))))");
+  ctxs.back().channels = &strict;
+  sched.run();
+  const auto result = sched.get_result(b);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(std::get<std::string>(result->v), R"(["sent","refused"])");
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.plain"), 0u);
+}
+
+// IO-4: a document's own stdin, stdout and stderr are its own and the documents' around it. By its
+// '/' name, by a future made by hand or as a child's stdio, another document's is refused, so what
+// reaches a module of its loader's streams is what the loader's stdio: passed it.
+TEST_F(ChannelScopeIntegrationTest, AnotherDocumentsStdioIsNotReachedByItsKey) {
+  for (const char *key : {"ui.docs.a.channels.stdin", "ui.docs.a.channels.stdout", "stdin"})
+    sched.deliver_to_receivers(key, value_t(std::string("a's")));
+  const auto tried = [](const std::string &call) {
+    return " (try (begin " + call + " \"allowed\") (catch (PermissionError e) \"refused\"))";
+  };
+  const int b = exec_under(
+      "ui.docs.a.includes.b",
+      "(json-encode (list" + tried(R"((msg-recv "/ui.docs.a.channels.stdin"))") +
+          tried(R"((msg-recv "/stdin"))") +
+          tried(R"((msg-recv (dict "__future__" "ui.docs.a.channels.stdin")))") +
+          tried(R"((await (dict "__future__" "ui.docs.a.channels.stdin")))") +
+          tried(R"((await-all (list (dict "__future__" "ui.docs.a.channels.stdin"))))") +
+          tried(R"((msg-pending "/ui.docs.a.channels.stdin"))") +
+          tried(R"((msg-stats "/ui.docs.a.channels.stdout"))") +
+          tried(R"((msg-send "/ui.docs.a.channels.stdout" "forged"))") +
+          tried(R"((msg-close "/ui.docs.a.channels.stdout"))") +
+          tried(R"S((spawn-opts (dict "stdio" (dict "stdin" "/ui.docs.a.channels.stdin")) "1"))S") +
+          tried(R"((msg-send "/ui.docs.a.channels.other" "a global"))") + "))");
+  sched.run(100000, 2.0); // bounded: a receive that is let through waits for good
+  const auto refused = sched.get_result(b);
+  ASSERT_TRUE(refused.has_value()) << "the program did not finish";
+  EXPECT_EQ(std::get<std::string>(refused->v),
+            R"(["refused","refused","refused","refused","refused","refused","refused","refused",)"
+            R"("refused","refused","allowed"])");
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.stdin"), 1u);
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.stdout"), 1u);
+
+  // Its own, and those of a document it loads, by the same names.
+  sched.deliver_to_receivers("ui.docs.a.includes.b.channels.stdout", value_t(std::string("b's")));
+  const int a = exec_under("ui.docs.a", R"((json-encode (list
+    (msg-recv "/ui.docs.a.channels.stdout")
+    (msg-recv "/ui.docs.a.includes.b.channels.stdout"))))");
+  sched.run();
+  ASSERT_TRUE(sched.get_result(a).has_value());
+  EXPECT_EQ(std::get<std::string>(sched.get_result(a)->v), R"(["a's","b's"])");
+}
+
 TEST_F(ChannelScopeIntegrationTest, RootScopeKeepsRawKeys) {
   // A root-scope program (empty chroot) uses raw keys — the backward-compat identity path.
   exec_under("", R"((msg-send "raw.chan" "x"))");

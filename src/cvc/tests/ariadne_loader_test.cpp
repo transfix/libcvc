@@ -8496,6 +8496,68 @@ windows:
   EXPECT_FALSE(has_warning(r, "channel grant 'feed'"));
 }
 
+// IO-4: a grant's direction. `recv` is another word for `ro`; `send` is neither readable nor
+// writable as state, and only sends; a mode that is none of the four still fails closed.
+TEST(AriadneChannels, MountGrantTakesADirection) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("ch_dir.ari", "root: [ { text: hi } ]\n");
+  const std::string main = write_temp_ari("main_ch_dir.ari", R"(
+windows:
+  - window: W
+    children:
+      - load: ch_dir.ari
+        as: rf
+        channels:
+          both: { to: a, mode: rw }
+          in: { to: b, mode: recv }
+          out: { to: c, mode: Send }
+          odd: { to: d, mode: write }
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *m = find_scope(r.root, "includes.rf");
+  ASSERT_NE(m, nullptr);
+  std::map<std::string, std::string> modes;
+  for (const LinkHole &h : m->links)
+    modes[h.name] = h.send_only ? (h.writable ? "both flags" : "send") : h.writable ? "rw" : "ro";
+  EXPECT_EQ(modes, (std::map<std::string, std::string>{{"channels.both", "rw"},
+                                                       {"channels.in", "ro"},
+                                                       {"channels.out", "send"},
+                                                       {"channels.odd", "ro"}}));
+  EXPECT_FALSE(has_warning(r, "channel grant 'in'"));
+  EXPECT_FALSE(has_warning(r, "channel grant 'out'"));
+  EXPECT_TRUE(has_warning(r, "channel grant 'odd' has unknown mode 'write'"));
+}
+
+// IO-4: stdin, stdout and stderr are no channels: grant's, on either side. A module gets them
+// through stdio:, which has a direction and, for stdin, a token; the warning says so.
+TEST(AriadneChannels, AMountGrantOfAStdioNameIsSkipped) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("ch_std.ari", "root: [ { text: hi } ]\n");
+  const std::string main = write_temp_ari("main_ch_std.ari", R"(
+windows:
+  - window: W
+    children:
+      - load: ch_std.ari
+        as: rf
+        channels:
+          keys: { to: stdin, mode: recv }
+          said: stdout
+          stderr: errors
+          fine: news
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *m = find_scope(r.root, "includes.rf");
+  ASSERT_NE(m, nullptr);
+  ASSERT_EQ(m->links.size(), 1u);
+  EXPECT_EQ(m->links[0].name, "channels.fine");
+  for (const char *name : {"keys", "said", "stderr"})
+    EXPECT_TRUE(has_warning(r, std::string("channel grant '") + name + "'")) << name;
+  EXPECT_TRUE(has_warning(r, "stdio:"));
+  EXPECT_FALSE(has_warning(r, "channel grant 'fine'"));
+}
+
 // ===========================================================================
 // §12 channel lint (A) — the load-time, fail-fast enforcement pass (PR-C)
 // ===========================================================================

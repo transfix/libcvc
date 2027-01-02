@@ -14,6 +14,7 @@
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stdio_pump.h>
+#include <cvc/state/state_exec/stdio_spec.h>
 #include <deque>
 #include <gtest/gtest.h>
 #include <memory>
@@ -1040,6 +1041,26 @@ TYPED_TEST(StdioBinding, SpawnOptsReadOnlyGrantAsStdinCannotBeClosed) {
   EXPECT_EQ(this->sched.channel_closed(key), nullptr) << key << " is still open";
 }
 
+// IO-4: a channel granted send-only (an opaque link marked writable, wire_holes) may be a child's
+// stdout or stderr, never its stdin; and the child, which has no more than its parent, can't
+// close it.
+TYPED_TEST(StdioBinding, SpawnOptsTakesASendOnlyGrantForOutputOnly) {
+  cvc::state &grant = this->tree("doc.channels.g");
+  grant.linkTo("shared.g", cvc::state::link_mode::opaque);
+  grant.setLinkWritable(true);
+  const int pid = this->start(R"S((begin
+    (defun refused (o) (try (begin (spawn-opts (dict "stdio" o)
+        "(begin (print 1) (try (begin (msg-close \"stdout\") (print 2)) (catch (PermissionError e) 1)))")
+                                   "spawned")
+                            (catch (PermissionError e) "refused")))
+    (json-encode (list (refused (dict "stdin" "g")) (refused (dict "stdout" "g"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["refused","spawned"])");
+  this->run();
+  EXPECT_EQ(this->take("shared.g"), (std::vector<std::string>{"1\n"}));
+  EXPECT_EQ(this->sched.channel_closed("shared.g"), nullptr);
+}
+
 TYPED_TEST(StdioBinding, AHostOwnedStdinCanBeClosed) {
   // A host's own stdin key is no grant: a program may close it (the edge then reads no more).
   const int pid = this->start(R"S((msg-close "stdin"))S", edge_binding());
@@ -1393,6 +1414,99 @@ TEST(StdioNames, ParseTheThreeNamesOnly) {
   EXPECT_STREQ(to_string(stdio_name::err), "stderr");
   EXPECT_EQ(default_stdio_policy(stdio_name::err),
             (channel_flow_policy{kStdioCapacityBytes, true, channel_full::drop}));
+}
+
+// IO-4 (docs/roadmap/ARIADNE_STDIO.md 5.5): the value a `stdio:` key gives one name, read the same
+// way for a document's `load:` and `mounts:` and for a program's options.
+
+value_t text(const std::string &s) { return value_t(s); }
+value_t to(const std::string &ch) { return make_dict({{"to", text(ch)}}); }
+value_t tee(std::vector<value_t> v) { return make_dict({{"tee", make_list(std::move(v))}}); }
+
+// The spec `v` is for `n`, or its refusal as "! why".
+std::string spec_of(stdio_name n, const value_t &v) {
+  stdio_spec s;
+  std::string why;
+  if (!parse_stdio_spec(n, v, s, why))
+    return "! " + why;
+  EXPECT_EQ(why, "");
+  std::string out = to_string(s.primary);
+  for (const stdio_target &c : s.copies)
+    out += " + " + to_string(c);
+  return out;
+}
+
+TEST(StdioSpec, TakesTheFourPlainValues) {
+  for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err}) {
+    EXPECT_EQ(spec_of(n, text("inherit")), "inherit");
+    EXPECT_EQ(spec_of(n, text("own")), "own");
+    EXPECT_EQ(spec_of(n, text("null")), "null");
+    EXPECT_EQ(spec_of(n, to("build.out")), "{to: build.out}");
+  }
+}
+
+TEST(StdioSpec, ATeeHasAPrimaryAndCopiesOnStdoutAndStderrOnly) {
+  for (const stdio_name n : {stdio_name::out, stdio_name::err}) {
+    EXPECT_EQ(spec_of(n, tee({text("own"), to("log")})), "own + {to: log}");
+    EXPECT_EQ(spec_of(n, tee({text("null"), text("inherit"), to("a")})),
+              "null + inherit + {to: a}");
+    EXPECT_EQ(spec_of(n, tee({to("a"), to("b")})), "{to: a} + {to: b}");
+  }
+  EXPECT_EQ(spec_of(stdio_name::in, tee({text("own"), to("log")})).rfind("! stdin ", 0), 0u);
+}
+
+TEST(StdioSpec, ATeeHasOneToEightDifferentCopies) {
+  std::vector<value_t> v{text("own")};
+  EXPECT_EQ(spec_of(stdio_name::out, tee({})).front(), '!');
+  EXPECT_EQ(spec_of(stdio_name::out, tee(v)).front(), '!') << "a tee with no copy";
+  for (std::size_t i = 0; i < kMaxChannelCopies; ++i)
+    v.push_back(to("c" + std::to_string(i)));
+  EXPECT_NE(spec_of(stdio_name::out, tee(v)).front(), '!');
+  v.push_back(to("one-more"));
+  EXPECT_EQ(spec_of(stdio_name::out, tee(v)).front(), '!');
+
+  // The same place twice would get every message twice.
+  EXPECT_EQ(spec_of(stdio_name::out, tee({to("a"), to("a")})).front(), '!');
+  EXPECT_EQ(spec_of(stdio_name::out, tee({text("own"), to("a"), to("a")})).front(), '!');
+  EXPECT_EQ(spec_of(stdio_name::out, tee({text("inherit"), text("inherit")})).front(), '!');
+  // A copy that goes nowhere, or to the stream itself, and a tee in a tee.
+  EXPECT_EQ(spec_of(stdio_name::out, tee({text("own"), text("null")})).front(), '!');
+  EXPECT_EQ(spec_of(stdio_name::out, tee({to("a"), text("own")})).front(), '!');
+  EXPECT_EQ(spec_of(stdio_name::out, tee({text("own"), tee({to("a"), to("b")})})).front(), '!');
+}
+
+TEST(StdioSpec, RefusesEverythingElseAndSaysWhat) {
+  const auto refused = [](const value_t &v, const std::string &says) {
+    const std::string got = spec_of(stdio_name::out, v);
+    EXPECT_EQ(got.rfind("! stdout ", 0), 0u) << got;
+    EXPECT_NE(got.find(says), std::string::npos) << got;
+  };
+  refused(text("parent"), "'parent'");
+  refused(text(""), "''");
+  refused(text("build.out"), "{to: build.out}"); // a bare channel name: say how to write it
+  refused(nil_value(), "nil");
+  refused(value_t(int64_t{1}), "int");
+  refused(make_list({text("own")}), "list");
+  refused(make_dict({}), "to");
+  refused(make_dict({{"from", text("x")}}), "'from'");
+  refused(make_dict({{"to", text("x")}, {"tee", make_list({})}}), "one");
+  refused(to(""), "empty");
+  refused(to("a#b"), "#");
+  refused(make_dict({{"to", value_t(int64_t{3})}}), "int");
+  refused(make_dict({{"tee", text("own")}}), "list");
+  // stdin, stdout and stderr are not channels to send a stream to: `inherit` is the word for the
+  // loading document's own.
+  refused(to("stdout"), "inherit");
+  refused(to("stderr"), "inherit");
+}
+
+TEST(StdioSpec, ARefusalLeavesTheSpecAsItWas) {
+  stdio_spec s;
+  s.primary = {stdio_target::kind::to, "kept"};
+  std::string why;
+  EXPECT_FALSE(parse_stdio_spec(stdio_name::out, text("nope"), s, why));
+  EXPECT_EQ(to_string(s.primary), "{to: kept}");
+  EXPECT_FALSE(why.empty());
 }
 
 } // namespace

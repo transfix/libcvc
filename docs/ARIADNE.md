@@ -9964,16 +9964,30 @@ exactly like state**. The rule is `resolve_channel_key(root_path, channel)`
 - else → `<root_path>.channels.<name>` (private-by-prefix).
 
 Cross-scope sharing reuses the §7 hole mechanism: a mount's `channels:` grant lowers into
-a transparent link under the reserved `channels.` subtree, and `resolve_channel` follows
+a link under the reserved `channels.` subtree, and `resolve_channel` follows
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
 
-The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
-read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
-exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
-only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
-anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
-planted link's writability, which `wire_holes` set from the mode.
+The scalar form `local: parent` is read-write. The map form `local: {to: parent, mode: ...}` says
+what the module may do on the channel:
+
+| `mode:` | `msg-send` | `msg-recv`, `msg-pending` | `msg-close` | `msg-stats` |
+|---|---|---|---|---|
+| `rw` | yes | yes | yes | yes |
+| `ro`, `recv`, or none | no | yes | no | yes |
+| `send` | yes | no | no | yes |
+
+- Any other mode warns and means `ro`, as `link:`'s does (§7.4). Modes compare without regard to
+  case.
+- A verb the mode does not allow raises a `PermissionError` before anything is sent, taken or
+  counted.
+- Use `send` for a channel the module reports on. With `rw` it can also take what the document, or
+  another module, sent there: a receive removes the message.
+- `wire_holes` plants a `ro` or `rw` grant as a transparent link, writable for `rw`. A `send` grant
+  is an opaque link marked writable, so no state read or write goes through it, and
+  `resolve_channel` reports the direction with the key.
+- `stdin`, `stdout` and `stderr` can't be granted here, under any name: the loader warns and skips
+  the grant (§8.5).
 
 ### 8.1 Authoring surface
 
@@ -10093,6 +10107,10 @@ grants (§7.3) is not a target yet.
 [`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). A strict channel policy and the
 load-time lint take them without a `channels:` entry.
 
+Each document's three are its own. A program may name another document's by its full key, with a
+leading `/`, in a future made by hand or as a child's stdio, only for a document it loads itself;
+any other raises `PermissionError`. A channel `tee:` (§8.4) copies to none of them by a `/` name.
+
 Each process may carry a **binding** for the three names. A process with none keeps today's path:
 `print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
 stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
@@ -10112,7 +10130,8 @@ documents' own processes have none. A program binds a child with **`(spawn-opts 
   `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
   read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
   the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
-  does, and so does a grandchild's that takes it on as its `stdin`.
+  does, and so does a grandchild's that takes it on as its `stdin`. One granted `mode: send` may be
+  its `stdout` or `stderr`, never its `stdin`, and the child can't close it either.
 - `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
   option raises `ValueError`.
 - `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `(stdio)` gives it as
