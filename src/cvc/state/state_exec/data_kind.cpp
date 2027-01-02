@@ -79,6 +79,10 @@ std::string data_object_text(const data_object &obj) {
   return "<data_object:" + obj.type_name + ">";
 }
 
+data_object_ptr own_object(const data_object_ptr &obj) {
+  return obj && kind_of(*obj) != data_kind::other ? std::make_shared<data_object>(*obj) : obj;
+}
+
 std::string payload_type_name(const boost::any &payload) {
   if (held<cvc::volume>(payload))
     return "cvc::volume";

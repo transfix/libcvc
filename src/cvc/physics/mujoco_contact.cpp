@@ -184,13 +184,17 @@ bool same_slab(const slab &x, const slab &y) {
 
 mujoco_world_contact::mujoco_world_contact(world &w, mujoco_robot &r,
                                            const mujoco_contact_options &o)
-    : _w(w), _r(r), _o(o) {}
+    : _w(&w), _r(r), _o(o) {}
+
+mujoco_world_contact::mujoco_world_contact(mujoco_robot &r, const mujoco_contact_options &o)
+    : _r(r), _o(o) {}
 
 void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> &out) const {
-  if (_r.contact_slots() <= 0 || steps <= 0)
+  if (!_w || _r.contact_slots() <= 0 || steps <= 0)
     return;
+  const world &w = *_w;
   const double T = steps * _r.timestep();
-  const combine_rule bounce = _w.config().restitution;
+  const combine_rule bounce = w.config().restitution;
   vec3 lo, hi;
   _r.bounds(lo, hi);
   const vec3 v = _r.base_velocity();
@@ -198,7 +202,7 @@ void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> 
   // The moving bodies: each as one convex primitive about its centre of mass.
   const double reach = _o.reach + _o.speed * T;
   const vec3 out_by{reach, reach, reach};
-  for (const outside_body &o : _w.bodies_in(lo - out_by, hi + out_by)) {
+  for (const outside_body &o : w.bodies_in(lo - out_by, hi + out_by)) {
     if (self.valid() && o.id == self)
       continue;
     const double radius = o.sphere ? o.radius : vlen(o.half_extents);
@@ -261,7 +265,7 @@ void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> 
     return std::all_of(near.begin(), near.end(), grounded);
   };
   std::vector<slab> seen;
-  for (const static_face &f : _w.static_faces(qlo, qhi, _o.max_faces)) {
+  for (const static_face &f : w.static_faces(qlo, qhi, _o.max_faces)) {
     if (keep_static && !keep_static(f))
       continue;
     mujoco_slot_candidate c;
@@ -392,7 +396,7 @@ std::vector<mujoco_world_touch> mujoco_world_contact::give_back() {
     t.point = p.point;
     t.peak_force = p.peak_force;
     t.contacts = p.contacts;
-    if (!s.c.face && s.c.give && s.c.body.valid()) {
+    if (_w && !s.c.face && s.c.give && s.c.body.valid()) {
       vec3 J = p.impulse, L = p.moment - vcross(s.c.com, p.impulse);
       // A body set into the robot (a respawn) is thrown out no faster than max_kick.
       const double j = vlen(J);
@@ -401,13 +405,61 @@ std::vector<mujoco_world_touch> mujoco_world_contact::give_back() {
         J = J * k;
         L = L * k;
       }
-      _w.add_outside_contact(s.c.body, self, J, L, p.point);
+      _w->add_outside_contact(s.c.body, self, J, L, p.point);
     }
     out.push_back(t);
   }
   _r.clear_slots();
   _seated.clear();
   return out;
+}
+
+void mujoco_link_candidates(const mujoco_robot &r, const mujoco_robot &other, bool same, int steps,
+                            double skin, const std::function<int(int body)> &tag,
+                            std::vector<mujoco_slot_candidate> &out) {
+  if (r.contact_slots() <= 0 || steps <= 0)
+    return;
+  const double T = steps * r.timestep();
+  vec3 lo, hi;
+  r.bounds(lo, hi);
+  const vec3 v = r.base_velocity();
+  for (int body = 1; body < other.bodies() - other.contact_slots(); ++body) {
+    mujoco_link l = other.link(body);
+    if (l.geoms.empty() || !(l.mass > 0.0))
+      continue;
+    const double gap = box_distance(lo, hi, l.position) - l.reach - vlen(l.velocity - v) * T;
+    if (gap > skin)
+      continue;
+    mujoco_slot_candidate k;
+    k.gap = gap;
+    mujoco_slot &s = k.slot;
+    s.position = l.position;
+    s.rotation = l.rotation;
+    if (same) { // its own geoms, the largest first when there are more than a slot holds
+      std::stable_sort(l.geoms.begin(), l.geoms.end(),
+                       [](const mujoco_slot_geom &x, const mujoco_slot_geom &y) {
+                         return vlen(x.position) > vlen(y.position);
+                       });
+      for (std::size_t i = 0; i < l.geoms.size() && i < mujoco_slot_geoms; ++i)
+        s.geoms[i] = l.geoms[i];
+    } else { // another model's: a sphere as far as its geoms reach
+      s.geoms[0].shape = mujoco_slot_shape::sphere;
+      s.geoms[0].size = {l.reach, 0.0, 0.0};
+    }
+    s.mass = l.mass;
+    const double I = l.inertia > 0.0 ? l.inertia : 0.4 * l.mass * l.reach * l.reach;
+    s.inertia = {I, I, I};
+    s.com = qrot(qconj(l.rotation), l.com - l.position);
+    s.velocity = l.velocity;
+    s.spin = l.spin;
+    s.weightless = true; // held up by its own robot's joints, on its own robot's ground
+    s.ground = false;
+    k.mass = l.mass;
+    k.com = l.com;
+    k.give = false; // its push goes to its own robot (the host's)
+    k.tag = tag ? tag(body) : -1;
+    out.push_back(k);
+  }
 }
 
 } // namespace physics

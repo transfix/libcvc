@@ -961,7 +961,7 @@ stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the e
 
 **In 2D.** A canvas game's world runs in the holon too, as a kernel the holon steps instead of a
 `SceneWorld`: [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) section 6 (`holon::attach_arena`,
-designed 2026-12-25).
+designed 2026-12-25, in the core since BK3a).
 
 ### 18.1 The clock: 120 Hz everywhere
 
@@ -2890,7 +2890,29 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - `joined` once the relay's pose for the user has come back. `ended` when the first dial
         fails, or the link has been down 20 s (`kWorldGraceS`).
       - When the room's `world_source` has the document's SHA-256, the document's world pauses
-        (`pause_world`) until the user is back.
+        (`pause_world`) until the user is back, and is drawn once, the room's:
+        - `AriRuntime::set_world_hidden` (`RealizedScene::world_hidden`): SceneViews gathers the
+          world's entity nodes each frame (`world_entity_nodes`, vehicle_view.h: each
+          `vehicle_<id>` node and the entity view's layer groups) and leaves their props out of
+          the main view for its draw, as `main_view:` does, and out of every view of the main
+          scene (`prepare`). No node's flag or key changes, so turning it off restores exactly,
+          and a vehicle promoted while hidden is never drawn. The water cuts no hulls for them.
+        - `room_view::set_host_document` (set when the link's view is made, before its first
+          pump, and again when arigl's gallery switches document): at each scene sync the room
+          compares its `world_source` SHA-256 with the document's. The same: it realizes none of
+          its scene (the relay is the scene's only writer and built it from that document). No
+          `world_source` yet: no scene. That decision is made until the room first realizes its
+          scene, then kept, so the room never takes a realized scene down to leave it to the
+          window (which would take the window's own rig lights with it: they share names; and
+          leave the room's background). A room that later comes to run the window's document
+          (a relay restarted with it, or the gallery switching to it) goes on drawing its scene
+          over the window's. A revision of the room's scene realizes it again, as any room's
+          does (the rig-name collision below).
+        - arigl's gallery re-hashes the document it switches to (`document_switched`); a room
+          no longer running it unhides the world and puts the pause back as it was.
+        - Throttled viewports (`refresh_hz`) draw at once when the world is hidden or shown.
+        - arigl's log says how many entity nodes it hid once the room draws its own entities,
+          and that they are drawn again.
       - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
         `walk_controls` let go, its replica of the room removed), the pause undone, and the user
         made again in the local holon: where the relay had them when the worlds match
@@ -2915,11 +2937,26 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - `StateIdentity.TcpAnswersSaysWhyATargetDoesNot`.
       - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
         relay's document and arigl's): walk locally, open the world link, the relay has the user
-        within a metre of where they stood, the document's world pauses, `relay-close` puts them
-        back where the relay had them.
+        within a metre of where they stood, the document's world pauses, its four parked
+        vehicles are hidden from the pause (the log says so once the room draws the relay's),
+        `relay-close` puts them back where the relay had them and the vehicles are drawn again.
+      - `cvcgl_ariadne_entities` (world entity nodes): each vehicle's own node and each layer's
+        group, nothing else; a vehicle followed comes in with its node.
+      - `cvcgl_ariadne_views` (hidden world, 40 vehicles: 8 nodes and a layer of copies): the
+        vehicles are out of a viewport and of the main view's pixels, their props are back in the
+        main renderer after its draw, a view's `hide:` still holds, turning it off draws the same
+        frame as before, and one promoted to its own node while hidden is not drawn.
+      - `cvcgl_room_view` (host document): no scene while the room has no `world_source`; none
+        when it runs the host's document, the host's background kept; the room's scene, an
+        unnamed light included, when there is no host document or another one.
     - **Not yet.**
-      - With the same document, the document's own scene and vehicles are still drawn under the
-        room's (paused, so they hold still).
+      - With the same document: the document's moving `body:` nodes, `boat` nodes and swarms are
+        still drawn, still (the relay sends no live copy); the room draws no entity-layer
+        overlays, and labels its entities with their names, not the document's
+        `entity_labels:` style; the sea cuts no hulls for the relay's boats; a
+        `track: vehicle_<id>` follows the hidden copy.
+      - A room that runs another document still draws its lighting rig over the window's: the
+        two rigs share light names, and leaving takes the window's rig lights with the room's.
       - A relay that takes the connection but does not answer its handshake still holds the
         frame for the dial's 8 s; so does the session's own redial (3 s) while a link is down.
 

@@ -135,6 +135,21 @@ to the same bits as one without. `wind_force()` and `wind_torque()` give the las
 - `energy` returns MuJoCo's own energies of the current state (`mjENBL_ENERGY`): potential
   (gravity and springs) and kinetic.
 
+**The state as a model sees it.** For checking a model of the robot against MuJoCo (cvc::ph's
+floating base, `docs/PH_COMPOSE.md`, "Floating base"):
+
+- `set_state(qpos, qvel)` puts a state in: the commands and pushes kept, the last step's readouts
+  cleared, the free joint's rotation normalized, and the move taken as no work in the books (as
+  `move_base`);
+- `accelerations()` is MuJoCo's `qacc` at the current state and commands (`mj_forward`, nothing
+  steps), and `accelerations(false)` its `qacc_smooth`, the bodies and joints alone (no contacts,
+  limits or dry friction);
+- `mass_matrix()` is the joint-space inertia (`mj_fullM`, nv x nv) in MuJoCo's coordinates;
+- `constraint_forces()` is the last step's `qfrc_constraint`: what contacts, limits and dry
+  friction applied, as a generalized force;
+- the options' `integrator` picks MuJoCo's (`euler`, `rk4`, `implicit`, `implicitfast`; empty
+  keeps the model's).
+
 **Books.** `books()` adds up the work each kind of force did since the robot was built. A step
 of h adds `h f . (v0 + v1) / 2`: the force that acted, against the mean of the step's start and
 end velocities. The kinds are:
@@ -792,8 +807,9 @@ envelope: 1 m/s² either way, its top speed, 0.5 m/s² sideways, a 0.6 rad lock,
 (0.31 m wide, 0.35 m ahead and behind). nav reads the base's centre back.
 
 - **Each robot is its own MuJoCo model.** It stands on the geometry's first height field (which
-  must be in metres) or a flat ground at `ground_z`, and touches nothing else: not the buildings,
-  not the other robots.
+  must be in metres) or a flat ground at `ground_z`. It meets everything else through its contact
+  slots (Go2s in a Jolt world, below): the other robots, and with Jolt the world's bodies and
+  buildings.
 - **A fallen robot gets up.** After `right_after` seconds fallen (2 s), it is stood up where it
   lies, its heading kept (`righted(i)` counts these).
 - **What it reports.** `energy_step(i)` is what the robot drew over the tick. `sample(i)` gives its
@@ -804,13 +820,96 @@ envelope: 1 m/s² either way, its top speed, 0.5 m/s² sideways, a 0.6 rad lock,
 
 `LeggedPlant.DrivesNavAgents`: an agent sent from 3 m west of the centre to 6 m east walks
 2.73 m east in 6 s (100 nav ticks of 60 ms, 30 MuJoCo steps each), drawing 1106 J, and nav's
-snapshot puts it where the robot's base is.
+snapshot puts it where the robot's base is. The same with its 16 contact slots in the host's Jolt
+world, to the joule: nothing came near it.
+
+### Go2s in a Jolt world (`legged_plant_options::physics`, `robots_meet`)
+
+The plant's robots meet the rest of a libcvc world as an avatar's G1s do (Contact with the world,
+below). Each has `contact_slots` (16 by default: a Go2 met by all its links takes 13). Once a
+world step, before the world's step, each robot in agent order gets its slots filled and takes
+its MuJoCo steps over that world step (5 of 2 ms in a world of 10 ms). Its slots take three kinds
+of thing:
+
+- **The world's moving bodies** that meet moving bodies, both ways: each is given what the robot
+  did to it, through `mujoco_world_contact`.
+- **The world's static surfaces.** The buildings are walls; the faces on the robot's own ground are
+  left out.
+- **The other robots' links** (`robots_meet`). Each link has its own geoms, its apparent mass and
+  inertia. A pair is met by whichever robot steps first, and the robot that steps later is pushed
+  on its links, as it steps, with what the first one did to them.
+
+The robots are not bodies of the world. The world's bodies meet them through their slots: a car
+that hits a Go2 is in the Go2's slots, which give it the impulse. `touches(i)` lists what agent
+i's robot touched over the last tick, each world step's in order: a world body, a static
+surface, or another robot by its agent's index, with the impulse on it.
+`static_contacts_step(i)` counts the static bodies it began touching.
+
+- **A foot is down** (`feet()`, `sample().wheels_down`) when the ground or a slot's body holds it
+  up: a crate, a step, a ramp.
+- **A robot set into something** meets it only once it is out of it. This covers a robot made
+  where a crate or another robot is, and one stood up again where it fell. Its bounds then hold
+  the world's moving bodies and the other robots; after a step MuJoCo could not take, they hold
+  the static surfaces too (it is stood again where that step began). As with an avatar's G1, a
+  robot stood up beside a wall still meets the wall.
+- **The ground's friction is the terrain cell's** (`ground_friction`, by surface id; NaN keeps
+  the model's). Without a table, each of `terrain_surfaces` (the surfaces' names, by id) takes the
+  friction of the world's material of that name, read each tick. The default material, or a name
+  the world lacks, keeps the model's. `plant_host` names the geometry's surfaces, so a terrain's
+  cells take their materials' friction as the world's bodies do.
+
+The world is `options.physics`, borrowed:
+
+- With `step_world`, `advance()` steps it once a world step of the robots. nav's tick must be a
+  whole number of the world's steps, and the world's step a whole number of the robots'.
+- Without `step_world`, its owner steps it, wrapping each step in `before_world_step()` (the
+  robots' steps) and `after_world_step()`. `reference_substeps()` of those make a tick, and
+  `advance()` ends the tick they ran.
+
+`plant_host` "legged" puts the robots in the borrowed world (step_world off), or, with Jolt, in a
+world of the host's own built as for the Jolt presets: the geometry's static collide items, or a
+flat ground. `physics()` is that world. Without Jolt the robots meet each other and their ground.
+A robot whose slots stay empty walks as one without them: 2.89 m in the 6 s below either way, and
+DrivesNavAgents' 2.73 m and 1106 J.
+
+`physics_legged_test`, LeggedPlant (6 s at 0.5 m/s on a flat ground, ticks of 0.05 s):
+
+- **A 4 kg box** 0.3 m deep ahead of it is pushed from x 1.00 to 1.45: 130 N s along x over the
+  91 ticks it touched it. Without contact the robot walks through it to x 2.89 and the box stays
+  where it was.
+- **A wall** whose face is at x 1.00 stops it with its base at 0.74, touching the face at
+  x <= 1.001. Without the world it walks through to 2.89.
+- **Two Go2s.** Walking into another Go2 standing 1 m ahead, it is held off with the bases at
+  least 0.46 m apart, touching it on 75 ticks. It gives the other 237 N s along x, and the other
+  is pushed 0.04 m. Neither falls. With `robots_meet` off it walks through the other.
+- **A borrowed world.** Stepped by its owner, the same scene of a box and two Go2s ends bit for
+  bit as one the plant steps.
+- **Ground friction by cell.** Two Go2s walk side by side over a terrain whose cells are ice
+  (mu 0.05) on one side and rubber (1.2) on the other, the world's materials named for its
+  surfaces. In 4.2 s the one on the ice goes 0.71 m and the one on the rubber 1.99 m. A name the
+  world lacks keeps the model's (1.99 m), and a table given wins.
+- **Set into things.** A 1 kg crate through a new Go2's base falls through it to the floor, and
+  is not moved across at all as the robot walks out. Two Go2s made 0.2 m apart walk apart; the
+  one standing moves at no more than 0.04 m/s.
+- **A step.** Walking over a 4 cm step (a static box), it has 1.89 feet down on the mean while it
+  is on the step, and its base rides 0.055 m higher there (0.314 m against 0.259 m on the floor).
 
 ### Timing
 
 On one core of an Intel Core Ultra 9 185H (MSVC 19.44, Release), trotting at 0.5 m/s: 788 µs a
 control period (10 MuJoCo steps of 2 ms, the stand-in, the energy books), 25× real time
-(`CVC_LEGGED_MEASURE=1`, `Go2Lab.MeasurePushLimits`). The push table above took 55 s.
+(`CVC_LEGGED_MEASURE=1`, `Go2Lab.MeasurePushLimits`). The push table above took 55 s. In the plant
+(`LeggedPlant.MeasureContactCost`, a 0.05 s tick in the open), these were measured three times
+(16 slots) or six times (the rest) while other sessions' builds ran on the machine (up to 27
+compilers), so they spread by up to half:
+
+| Slots | µs a tick | Real time |
+|---|---|---|
+| none | 1700–2400 | 21–29× |
+| 8 | 1800–3000 | 17–28× |
+| 8, in a Jolt world the plant steps | 2300–2800 | 18–22× |
+| 16 (the default) | 2200–2400 | 21–23× |
+| 16, in a Jolt world the plant steps | 2600–3400 | 15–19× |
 `examples/legged/go2_lab.py walk` runs at 30× real time from Python; under a converted
 five-layer MLP policy, 22×.
 
@@ -819,7 +918,8 @@ five-layer MLP policy, 22×.
 A robot meets the rest of a libcvc world (Jolt's bodies: vehicles, props, other avatars' boxes,
 other robots, walls and buildings) in its own MuJoCo, both ways, through **contact slots**
 (`mujoco_robot_options::contact_slots`, up to 64; `g1_walker_options::contact_slots`;
-`avatar_humanoid::contact_slots`, the controller's `contact_slots` param, 12 by default).
+`avatar_humanoid::contact_slots`, the controller's `contact_slots` param, 12 by default;
+`legged_robot_options::contact_slots`, and `legged_plant_options::contact_slots`, 16 by default).
 
 **The slots.** Each slot is a free body appended to the compiled model after the robot, with
 four geom seats. `set_slot(k, s)` makes it a body from outside: its frame, up to four geoms (a
@@ -1141,9 +1241,11 @@ recording. Its G1 pawn poses the Menagerie's meshes from it.
 - **Trained Go2 policies.** The Go2 lab runs a hand-written stand-in (The Go2 lab, above). A trained
   checkpoint drops in through docs/LEGGED_POLICY.md's format. None has been run yet: the fixtures
   that test the converter are random networks.
-- **Coupling the Go2 lab to a Jolt world.** A Go2 couples to a Jolt world both ways through
-  `mujoco_world_contact` (Contact with the world, above), but the lab's `legged_robot` and its
-  `legged:go2` plant do not put theirs in one yet.
+- **A robot as a body of the world.** A G1's or a Go2's robot meets a Jolt world through its
+  slots, but is not in the world itself. A body the robot does not gather is not met: one past
+  `reach` plus its speed over the step, or one that meets no moving bodies. What reads the world
+  without stepping a robot does not see it either: a ray cast, nav's sensing. (An avatar's G1 has
+  a proxy box in the world, which meets nothing.)
 - **Faces as they are.** A static surface is met as boxes: a rectangle's two halves exactly, any
   other triangle as the rectangle about it (twice its area), a face 0.3 m thick behind it, and
   only from its front. A mesh with many small faces near the robot can fill its slots (four

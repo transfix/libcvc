@@ -28,6 +28,7 @@ class world_clock;
 namespace ariadne {
 
 class SceneWorld;
+class arena_world;
 class holon;
 
 // A drawn host's scene world, stepped off its frame's thread (FLEETS_AND_NIGHT_ROADMAP.md D3) in
@@ -80,6 +81,12 @@ public:
   // Without one the host steps the world itself with follow(), as before OW7e.
   world_worker(SceneWorld &world, const cvc::world_clock &leader, options opt);
   world_worker(SceneWorld &world, const cvc::world_clock &leader);
+  // The same for an arena (ARIADNE_CANVAS_CV10.md 6.3): a holon of the worker's own runs `arena`
+  // (holon::attach_arena), on `leader`'s ticks and at its rate, in any build (it needs no Jolt).
+  // Nothing is deferred: the arena writes no key, and its host reads it under lock(). When the
+  // host's clock goes back the game goes on, from that tick. Throws, too, for a rate no arena runs
+  // at. The arena outlives the worker, which leaves it as its last step did.
+  world_worker(arena_world &arena, const cvc::world_clock &leader, options opt);
   // Stops and joins the thread (when it has one), then hands the world back synchronous (and
   // published).
   ~world_worker();
@@ -148,11 +155,16 @@ public:
 
   // The holon the world runs in (its clock is the world's).
   holon &local_holon();
+  // The world it steps. Throws std::logic_error on an arena's worker.
   const SceneWorld &world() const;
+  // The arena it steps; null on a world's worker.
+  arena_world *arena() const;
 
 private:
   struct impl;
   std::shared_ptr<impl> _impl;
+  void make_holon(double dt);
+  void start();
 };
 
 } // namespace ariadne

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/arena_world.h>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_calls.h> // GB5: a joined lab's room_call_client
@@ -9607,6 +9608,18 @@ TEST(AriadneOneWorld, AttachTakesAServerWorldOnTheHolonsQuantum) {
   ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
   EXPECT_EQ(h.attached_world(), w.get());
   EXPECT_EQ(w->world().body_count(), before + 1) << "the avatar is a body in the scene's world";
+  // An arena (ARIADNE_CANVAS_CV10.md 6.3) and a world: a holon runs one or the other.
+  const std::unique_ptr<cvc::ariadne::arena_world> arena =
+      cvc::ariadne::arena_world::make({}, &why);
+  ASSERT_NE(arena, nullptr) << why;
+  EXPECT_FALSE(h.attach_arena(arena.get(), &why));
+  EXPECT_NE(why.find("a world is attached"), std::string::npos) << why;
+  EXPECT_EQ(h.attached_arena(), nullptr);
+  holon games(holon_role::server, one_world_holon());
+  ASSERT_TRUE(games.attach_arena(arena.get(), &why)) << why;
+  EXPECT_FALSE(games.attach_world(w.get(), &why));
+  EXPECT_NE(why.find("an arena is attached"), std::string::npos) << why;
+  EXPECT_EQ(games.attached_world(), nullptr);
   for (int i = 0; i < 60; ++i)
     h.advance(1.0 / 60.0);
   const cvc::physics::body_state there = h.state("a");

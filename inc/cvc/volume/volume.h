@@ -26,6 +26,7 @@
 #include <cvc/volume/bounding_box.h>
 #include <cvc/volume/voxels.h>
 #include <string>
+#include <utility>
 
 namespace cvc {
 CVC_DEF_EXCEPTION(sub_volume_out_of_bounds);
@@ -73,6 +74,12 @@ public:
   volume(app &ctx, const unsigned char *v, const dimension &d, data_type vt,
          const bounding_box &box = bounding_box(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5))
       : voxels(ctx, v, d, vt), _boundingBox(box), _desc("No Name") {}
+#ifndef SWIG
+  // Takes over `buffer`, which holds the voxels already (voxels' constructor).
+  volume(app &ctx, boost::shared_array<unsigned char> buffer, const dimension &d, data_type vt,
+         const bounding_box &box)
+      : voxels(ctx, std::move(buffer), d, vt), _boundingBox(box), _desc("No Name") {}
+#endif
   volume(const voxels &vox, const bounding_box &box = bounding_box(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5))
       : voxels(vox), _boundingBox(box), _desc("No Name") {}
   volume(const volume &vol) : voxels(vol), _boundingBox(vol.boundingBox()), _desc(vol.desc()) {}

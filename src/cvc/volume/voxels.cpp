@@ -55,6 +55,12 @@ voxels::voxels(app &ctx, const void *v, const dimension &d, data_type vt)
   }
 }
 
+voxels::voxels(app &ctx, boost::shared_array<unsigned char> buffer, const dimension &d,
+               data_type vt)
+    : _ctx(ctx), _voxels(std::move(buffer)), _dimension(d), _voxelType(vt), _minIsSet(false),
+      _maxIsSet(false), _histogram(nullptr), _histogramSize(0), _histogramDirty(true),
+      _using_cuda(false), _cuda_device_id(-1) {}
+
 voxels::voxels(const voxels &v)
     : _ctx(v._ctx), _dimension(v.voxel_dimensions()), _voxelType(v.voxelType()), _minIsSet(false),
       _maxIsSet(false), _histogram(nullptr), _histogramSize(0), _histogramDirty(true),

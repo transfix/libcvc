@@ -37,6 +37,13 @@ const char *kind_name(data_kind kind);
 /// texts read back as symbols, not as the value.
 std::string data_object_text(const data_object &obj);
 
+/// `obj` for a holder that must not share it: a volume or a mesh in a new object, sharing its
+/// payload (a program writes to these in place, volume_value.h, and the new object's writes copy it
+/// first); any other object, read-only by contract, as it is. For whatever gives a value to another
+/// thread or keeps one: the state tree, an async call, a message to another group, a guest's
+/// handle.
+data_object_ptr own_object(const data_object_ptr &obj);
+
 /// The type name to give a payload a host hands to a program (state-data-get): "cvc::volume" or
 /// "cvc::geometry", as the verbs that make them name them, else the payload's typeid name.
 std::string payload_type_name(const boost::any &payload);

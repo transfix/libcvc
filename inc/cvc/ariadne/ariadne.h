@@ -178,6 +178,10 @@ public:
   // queued to quit the application around it at the next drain (true); the document's own, false,
   // and the caller quits as before. Any thread.
   bool quit_mounted(const std::string &scope);
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) the URI the document was opened from (AppRuntime::load sets
+  // it, made absolute): what another ari opens when the whole document moves there
+  // (document-move). "" (the default): the document does not move.
+  void set_document_uri(std::string uri);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the
@@ -724,6 +728,9 @@ public:
     std::vector<std::string> net_origins;
     std::vector<TestSpec> tests;
     std::map<std::string, InputScript> test_inputs; // its tests: written as input steps (§13)
+    // What its load warned, each also posted to the feed (§5.24), but for the notes that an
+    // optional requires: entry is not on this host (is_optional_requirement_warning): those only
+    // here.
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;

@@ -784,7 +784,9 @@ clone:
 - strings, bytes, numbers, symbols and nil are values, so they are copied as values;
 - lists and dicts are deep-copied, keeping their sharing and cycles, as the share mode's copy
   does;
-- an ordinary `data_object` is shared, under its read-only contract;
+- an ordinary `data_object` is shared, under its read-only contract. A volume or a mesh, which a
+  program can write to (`v[x, y, z] <- 1`, volume_value.h), gets an object of its own that shares the
+  payload; whichever side writes first copies the payload before it does (`own_object`);
 - a built-in exception class dict is shared, in both modes: it is read-only (5 item 1). So a
   built-in exception's instance is copied and keeps its class. A restored exception's built-in
   class is the built-in dict again (the codec relinks it), so it is shared too;
@@ -875,7 +877,8 @@ Stage M's family snapshot (MC.6) will ask it of a family.
   unchecked (`Walk.WK10_FrozenScopesHoldNoMutables` checks that `make_default_environment()`'s and
   `frozen_builtins(app)`'s bindings hold no list or dict); the built-in class dicts, known by
   address (read-only, 5 item 1); and ordinary `data_object`s, read-only by contract, whose counts
-  race across threads, so they are never compared.
+  race across threads, so they are never compared. A volume or a mesh is not skipped: it is
+  counted, and refused as `shared`, like a list.
 - **`counts` mode** (a move's): every non-frozen env, list, dict, closure and generator the members
   reach must have a `use_count()` equal to its references from the members' roots, the extra roots
   and each other. More owners: `shared`, held outside (by another process, the host, a pending
@@ -4632,7 +4635,7 @@ Each item says when it applies. "Always" items land whether or not a host enable
    - A list changed after it was stored no longer changes what `state-data-get` returns.
    - Nil, booleans, numbers, strings and symbols are stored as they are, and `bytes` as raw
      octets; everything else is copied (`data_object`s included, so the internal ones are
-     refused). An ordinary `data_object` is shared.
+     refused). An ordinary `data_object` is shared, but for a volume or a mesh (4.3).
    - Refused at any depth, with `runtime_error` (the DSL's `RuntimeError`) "state-data-set: cannot
      store a `kind`" ("an" before a vowel), plus " (nested in a list)" or " (nested in a dict)":
      a closure, native function, generator, future, lock form or lock wait. Before, only a

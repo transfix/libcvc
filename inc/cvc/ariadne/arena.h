@@ -527,6 +527,14 @@ struct events {
 // and the first extra-life threshold; every enabled seat driven by a bot (bots: seats and attract
 // bots), laid out by rank, and served. `start: play` is the host stamping a join at once.
 state initial_state(const rules &r, std::uint64_t tick);
+// The same game on another clock (design 6.3, BK3a): `s`, stepped under `from`, goes on under `to`
+// from tick `tick`. A holon built again carries on at a later tick, at another rate after
+// server.sim-hz, and a clock its host restarts goes back. The two rules differ in hz alone. Every
+// tick count left is the same time at the new rate: rounded to a tick, at least one while it runs,
+// at most its rule's. A hold keeps the time it has left, and no tick in the state is later than
+// `tick`. Positions, speeds (units/s), the score and the cells stay. Integers only. Does nothing
+// unless both rules are built.
+void retime_state(const rules &from, const rules &to, state &s, std::uint64_t tick);
 // Level n's serve speed: ball_speed at 1, then max(prev, min(prev * level_gain,
 // level_cap_share * ball_max)), by repeated multiplication (A16).
 double level_start_speed(const rules &r, std::uint32_t level_index);

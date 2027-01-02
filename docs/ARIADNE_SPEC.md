@@ -886,7 +886,10 @@ gates the fragment. `test_only`, a flag, marks a library only a test run imports
 
 How the file's programs are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)). With
 `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`
-and each test of `tests:` are clew, and so is each `$defs/program` or `$defs/predicate` field of
+and each test of `tests:` are clew, and so is the code inside a test: the `run:` of a test written
+as a map, and in a scripted test each `run:` step's program and each `wait:` step's expression
+(`wait: EXPR` and `until:`), while a step's keys, typed text, targets and numbers are read as
+written (`tests:`, *Scripted input*). So is each `$defs/program` or `$defs/predicate` field of
 the widgets, menu items, key bindings and scene nodes under the blocks that hold them (`on:`,
 `on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`, `on_drag_end:`,
 `on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`, `on_pick:`,
@@ -936,6 +939,9 @@ that is passed an `argv` gets it at `argv`, unchecked. A fragment that has an `a
 passed an `argv`, gets no `link:` hole at `args` or `argv` or under either: such a hole warns and
 is skipped. None of this is the mount's own `args:` key, whose values are substituted into the
 fragment's text before it is parsed (§4.4). **Guide:** §5.6.
+
+A script that `cvc exec` runs has no document, so no `args:` block: it gets its words at `argv`,
+and declares the same command line with `parse-args` (§11.8).
 
 #### `lint:`
 
@@ -1193,7 +1199,8 @@ application. A document with one passes signals on itself, with
 
 A map of test name to test. A test is a program; or a map of `run:`, its program, and
 `max_steps:`, a whole number, the step cap it runs under in place of the run's (§7.5; 0 for no
-cap); or a list of input steps (*Scripted input*, below). A `tests:` that is not a map, and an
+cap); or a list of input steps (*Scripted input*, below). Each program is written as the
+document's are (`dsl:`): clew under `dsl: clew`. A `tests:` that is not a map, and an
 entry that is none of these, warns and is ignored. In the map form, a key other than `run:` and
 `max_steps:` warns and is ignored, and a `max_steps:` that is not a whole number warns, and the
 test runs under the run's cap.
@@ -1222,7 +1229,7 @@ of one key:
 | `hover: TARGET` | moves the pointer there, with no button held |
 | `wheel: {at: TARGET, up: N}`, `wheel: {at: TARGET, down: N}` | turns the wheel N notches there, N from 1; one notch down when it gives neither |
 | `wait: N`, `wait: {frames: N}` | lets N frames be drawn, N from 0 |
-| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§7.5) is truthy |
+| `wait: (EXPR)`, `wait: @PATH`, `wait: {until: EXPR}` | until a read-lane expression (§7.5) is truthy |
 | `wait: {text: TEXT}`, `wait: {gone: TEXT}`, `wait: {id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
 | `run: PROGRAM` | runs the program as a test is run, and waits until it ends |
 
@@ -1244,11 +1251,17 @@ of one key:
   in the same frame.
 - Under `ari test --mounted`, waits read the mount's scope and `run:` runs in it. A script has no
   `max_steps:`: its `run:` steps run under the run's cap.
+- A step's code is written as the document's programs are: under `dsl: clew`, a `run:` step's
+  program and a `wait:` step's expression are clew (`- run: assert {@ui.n == 2} "two"`,
+  `- wait: '@ui.n == 2'`, `- wait: {until: '@ui.n == 2'}`), and a `!clew` tag makes one of them
+  clew in any document. A `wait:` that is a whole number is a frame count in either. Written as
+  s-expressions, a `wait:` expression is in parentheses or is a state path (`'@ui.done'`, which
+  `(ref "ui.done")` prints as).
 - A step that does not happen fails its test: a target or a wait still not met at its timeout, a
   `run:` that raises or is killed, or a step that sends input on a host that takes none
   (`arigl test`: `this host takes no scripted input`). The report names the step, by its number
-  from 1 and as written (a `run:` step as `run`), gives why (`not on the screen after 10 s`,
-  `still on the screen after …`, `still false after …`,
+  from 1 and as written (a `run:` step as `run`, a clew `wait:` in clew), gives why
+  (`not on the screen after 10 s`, `still on the screen after …`, `still false after …`,
   `no widget with that id on the screen after …`, or the program's exception), and shows the
   screen as last laid out. A run that times out during a scripted test names its step and shows
   the screen too.
@@ -3609,6 +3622,8 @@ first. An item that is not a finite number is skipped.
   numbers.
 - `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
   in px, 60 by default; one not above 0 warns and is 60.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - A missing `bind:` warns.
 - The core draws it on the canvas's primitives (Backend::canvas), the line's width less its label;
   the value nearest the pointer is read out. A backend that draws no picture shows a text
@@ -3623,6 +3638,10 @@ first. An item that is not a finite number is skipped.
 Read-only curves: several series, each with its own x, with bands, gaps, markers, a log y axis
 and a play-head.
 
+- **Its title** may be an expression (text that starts with `(`), computed each frame in its scope
+  as a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as
+  written. The title as written, not its text, names the chart: what it reads never resets the
+  series its legend hides.
 - **Series** come from the subtree at `bind:` (`<bind>.s.<i>.{label, x, y, lo, hi, style}`, and
   markers at `<bind>.m.<j>.{x, label, kind}`) and then from each `series:` entry: a key, or
   `{bind, label, style}`. A series is a subtree with `y` and any of `x`, `lo` and `hi` (a band),
@@ -3638,6 +3657,27 @@ and a play-head.
   expression read each frame whose value is one of those. With it every x is Unix seconds, ticked
   on a time step in that zone and read out as a time; without it x is plain numbers. A value that
   is not a scalar warns and is ignored.
+- **`x_span:`** is an x window: a number above 0 (one that is not warns and is ignored), or a key
+  or an expression read each frame. The x axis then spans exactly the last `x_span` ending at the
+  newest x of any series, whatever the data's extent, and only what lies in it is drawn, read out
+  or picked; y fits it. A line crossing an edge is drawn to the edge. A value that is not a number
+  above 0 shows everything.
+- **`x_view:`** is a key holding the window's view: `<x_view>.span`, a number above 0, wins over
+  `x_span:`; `<x_view>.hi`, a number, is the window's right edge in place of the newest x.
+- **`x_zoom:`** (a flag, default false): the wheel over the plot zooms the window's span by 1.25 a
+  notch, about the pointer's x (keeping the right edge on the newest x while the window follows
+  it), between a thousandth of the data's x extent and all of it; a drag pans it, holding it still
+  until its right edge reaches the newest x; a double-click follows the newest x again. The view
+  is written to `<x_view>.span` and `<x_view>.hi` (empty while following), or kept by the runtime
+  for the chart without `x_view:`. The wheel over a chart with `x_zoom` does not scroll its
+  window.
+- **`overview:`** (a flag, default false) makes the chart a range selector: the whole x extent
+  (series uncut; no y axis, legend, markers or cursor; `height:` 48 by default) under a brush over
+  the window. A drag on the brush moves it, a drag on an edge (within 6 px) resizes it, a press
+  elsewhere centres it there first, and a double-click follows the newest x; the brush stays within
+  the data's extent, at least a thousandth of it wide, and the view is written as `x_zoom:`
+  writes it. One without `x_view:` warns. Its text form is a line: the brush's range of the
+  data's.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
@@ -3648,9 +3688,9 @@ and a play-head.
   word not known, and a marker kind not known each warn once.
 - The core lays the chart out and draws it on the canvas's primitives (Backend::canvas): the
   legend on top a canvas of its own above the chart's, the line's width. A backend that draws no
-  picture shows a heading with the x range (the time range, with `x_time:`), a 32-column sparkline
-  per series on the shared axes with its newest value and range, then a line per marker and for
-  the cursor.
+  picture shows a heading with the x range (the time range, with `x_time:`; the window's, with
+  one), a 32-column sparkline per series on the shared axes with its newest value and range, then
+  a line per marker and for the cursor.
 
 **Guide:** §4.
 
@@ -4660,7 +4700,7 @@ column.
 | `"closure"` | a function made by `lambda`, `defun` or `defclass` |
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
-| `"volume"` | a volume a host made or loaded: a `data:` block's, `state-data-get`'s |
+| `"volume"` | a grid of voxels: a `data:` block's, `state-data-get`'s, or one the program made (`volume.new`, §11.4) |
 | `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
 | `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
@@ -4668,7 +4708,8 @@ column.
   false: `(= #f nil)` and `(is-null #f)` are false.
 - The symbols `nil` and `t` always evaluate to nil and true. A program cannot rebind them.
 - A list or a dict is held by reference. `append`, `set-nth`, `del-nth`, `set-attr` and
-  `del-attr` change it in place, and every holder sees the change. Every other built-in leaves
+  `del-attr` change it in place, and every holder sees the change. So is a volume, which
+  `v[x, y, z] <-`, `volume.set-box` and `volume.fill` change (§11.4). Every other built-in leaves
   its arguments as they were.
 
 **The printed form** of a value is what `print` writes, what `str` gives for anything but a string
@@ -4741,7 +4782,9 @@ program can catch with `try`.
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
-standard-library function (§11.4) except `math.random`.
+standard-library function (§11.4) except `math.random`. The `volume` functions there change only a
+volume the expression itself holds, never a stored one; `set-at`, and so `v[x, y, z] <-`, is not on
+the read lane.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
 call parks the program until the work is done and returns its value; the program resumes in a
@@ -5014,11 +5057,12 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`) |
-| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does; gives `v`. `(<- x[i… k] v)` calls it |
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`). A volume takes three ints, `v[x, y, z]`: a voxel |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does, or the voxel `v[x, y, z]` of a volume (§11.4); gives `v`. `(<- x[i… k] v)` calls it |
 
 - An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
-  (an int key in a dict, a string index in a list, indexing a number) a `TypeError`.
+  (an int key in a dict, a string index in a list, two ints in a volume, indexing a number) a
+  `TypeError`.
 
 - A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
   first.
@@ -5188,7 +5232,8 @@ The built-in classes:
 ### 11.4 The standard library
 
 **Registered:** `stdlib.cpp`, a frozen scope behind every default environment, in every program
-of every host. **Lanes:** the action lane has every function; the read lane has every one but
+of every host (`volume.new` and `volume.from-list` by `register_intrinsics`, as §11.5's verbs are).
+**Lanes:** the action lane has every function; the read lane has every one but
 `math.random`.
 
 Every name carries its module's prefix, so none clashes with a core built-in. A program that
@@ -5282,6 +5327,39 @@ Indices and lengths count code points.
   without the key, or with a nil one, sorts first ascending and last descending; any other value
   sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
   the numbers.
+
+#### `volume`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `volume.new` | dims type [box] | a volume of zeros |
+| `volume.from-list` | dims type values [box] | a volume of `values`, a flat list with `x` fastest |
+| `volume.to-list` | v | that list |
+| `volume.dims` | v | `(nx ny nz)`, ints |
+| `volume.type` | v | its voxel type's name, a string |
+| `volume.box` | v | `(x0 y0 z0 x1 y1 z1)`, floats |
+| `volume.set-box` | v box | sets the box; gives `v` |
+| `volume.spacing` | v | the distance between voxels on each axis, three floats; 0 on an axis of one voxel |
+| `volume.min`, `volume.max` | v | the least and the greatest voxel; a NaN is passed over unless it is the first voxel |
+| `volume.copy` | v | an independent volume |
+| `volume.fill` | v x | sets every voxel to `x`; gives `v` |
+| `volume.sample` | v x y z | the value at a point in world coordinates, a float, interpolated linearly on each axis; outside the box is a `ValueError` |
+| `volume.sub` | v origin dims | a new volume of `dims` voxels from voxel `origin`, each at its place in the world; past the end is an `IndexError` |
+
+- `dims` and `origin` are lists of three ints. Each of `dims` is from 1 to 2^20, and at most 2^40
+  voxels in all. `box` is a list of six finite numbers, the near corner and then the far one, and
+  is `(-0.5 -0.5 -0.5 0.5 0.5 0.5)` when not given.
+- `type` is `"unsigned char"`, `"unsigned short"`, `"unsigned int"`, `"float"`, `"double"`,
+  `"uint64"`, `"char"` (signed), `"int"` or `"int64"`. A `float` or `double` volume reads floats
+  and takes an int or a float. Any other reads ints and takes only an int in its type's range:
+  anything else is a `ValueError`, never clamped, wrapped or converted.
+- `v[x, y, z]`, `volume.set-box` and `volume.fill` change the program's volume, and every holder of
+  that value sees it, as with a list. A volume something else holds too (the state tree, an async
+  verb, another program) is copied first, and the change goes to the copy. So a stored volume
+  changes only when a program stores one.
+- A volume's bytes are held to the allocation limit (§11.1) when it is made or copied, and count
+  toward the program's memory limit while the program holds it. One a program only reads counts
+  toward neither.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 
@@ -5542,7 +5620,7 @@ document's own processes have none yet.
 
 | Call | Result |
 |---|---|
-| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(read-line)` | the next `stdin` message's payload without its line end, waiting for one; nil at `stdin`'s end, or with no binding |
 | `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
 | `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
 | `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
@@ -5560,6 +5638,9 @@ document's own processes have none yet.
   `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
   line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
   `code` and `reason`, a program already waiting there included.
+- `read-line`'s line end is one trailing `\n` and a `\r` before it: `"a\r\n"` reads as `"a"`, and
+  `"\n"` as `""`, which is true in a condition. A lone `\r` stays, and so does bytes (a `stdin`
+  read in chunks). `msg-recv` on `stdin` gives the exact payload.
 - `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
   and where a program cannot wait with nothing queued (a generator's body).
 - Through a bound name `msg-send` on `stdout` or `stderr` takes the data it takes on a channel,
@@ -6823,6 +6904,28 @@ document declares that it needs one with `requires:` (§11.9).
   document gives them.
 - libcvc registers these bare names: `quit`, with `register_quit` (§11.7); `sim.step`,
   `sim.restart` and `http_cache.clear`, on every AppRuntime.
+
+**`cvc exec`** ([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments") is a host of a script with no
+document. Every word after `-f FILE` or `-e EXPR` is the script's: it publishes them, read-only,
+as `args:` publishes a document's (§8.1), the list at `argv` (`@argv` gives them joined by
+spaces, `(state-data-get "argv")` the list), and binds one verb (`script_args.h`):
+
+| Call | Result |
+|---|---|
+| `(parse-args [description] entry…)` | the script's typed arguments, a dict of name to value; each also published at `args.<name>` |
+
+- An entry is a list `(name [type] key value …)`: the name and the keys of an `args:` entry
+  (§8.1), a symbol or a string each. `type` is `string` (the default), `bool`, `int` or `float`;
+  the keys are `default`, `help`, `required` and `positional`, `default` a string, a bool or a
+  number. An entry a malformed `args:` block would refuse is a `ValueError` with the loader's
+  reason (`parse-args: args.n: default 's' is not an int`), a value of the wrong type a
+  `TypeError`, and nothing is parsed.
+- The words are parsed as a document's `argv` is: `--name value`, `--name=value`, a bare `--name`
+  (or `--no-name`) for a bool, the positionals in order, and `--` before words that start with
+  `-`. With `--help` or `-h`, the script's run ends there, and `cvc exec` prints the usage (the
+  description, then each argument's line) on stdout and exits 0. With words the entries do not
+  accept, the run ends there, and `cvc exec` says what is wrong and prints the usage on stderr and
+  exits 2. Ending the run kills every process it started.
 
 `script-step`, `script-reply`, `script-callee`, `script-arguments`, `script-awaited`,
 `script-finish` and `script-lock` (`script_engine.cpp`) drive a scripting host's engine, and

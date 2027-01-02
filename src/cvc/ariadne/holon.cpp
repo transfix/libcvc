@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib> // strtoull
+#include <cvc/ariadne/arena_world.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/world_people.h> // the world's people (OW3)
@@ -365,7 +366,7 @@ void holon::add_participant(const std::string &pid, bool local,
   // In the world: the server simulates everyone, a client its own avatar; a client's peers are
   // kinematic, held where they are shown -- once there is somewhere to show them (a peer whose
   // pose is not known yet gets its body with its first sample, apply_authoritative).
-  if (!_world)
+  if (!_world || _arena) // an arena's participants have no body
     return;
   const bool dynamic = _role == holon_role::server || local;
   if (dynamic || p.pose_known)
@@ -981,7 +982,7 @@ std::vector<holon::entity> holon::entities() const {
     e.controller = "walker@1";
     e.driver = "participant:" + kv.first;
     e.owner = kv.first;
-    e.in_world = !_world || _world->has_avatar(kv.first);
+    e.in_world = !_arena && (!_world || _world->has_avatar(kv.first));
     e.state = kv.second.drives != 0 ? kv.second.parked_feet : state(kv.first);
     out.push_back(std::move(e));
   }
@@ -1147,6 +1148,8 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
     return true;
   if (world && _role != holon_role::server)
     return fail("a client holon runs the server's world as its replica, not a scene's");
+  if (world && _arena)
+    return fail("an arena is attached: a holon runs one or the other");
   if (!_world)
     return fail("no avatar physics (holon_config::physics off, or no Jolt in this build)");
   if (world && std::fabs(world->world().config().fixed_dt - _clock.fixed_dt()) > 1e-12)
@@ -1205,6 +1208,68 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   _avatar_water_gen =
       ~std::uint64_t{0}; // a world of its own again takes the water at its next step
   return true;
+}
+
+bool holon::attach_arena(arena_world *arena, std::string *why) {
+  const auto fail = [&](const std::string &m) {
+    if (why)
+      *why = m;
+    return false;
+  };
+  if (arena == _arena)
+    return true;
+  if (arena && _role != holon_role::server)
+    return fail("a client holon does not run the server's arena");
+  if (arena && _scene)
+    return fail("a world is attached: a holon runs one or the other");
+  if (arena && !arena->take_clock(_clock.tick(), _clock.fixed_dt(), why))
+    return false;
+  const bool had = _arena != nullptr;
+  _arena = arena;
+  if (arena && had)
+    return true; // nobody had a body
+  for (auto &[pid, p] : _participants) {
+    if (arena) { // out of the avatars' world, where they stood
+      if (!_world || !_world->has_avatar(pid))
+        continue;
+      cvc::physics::body_state feet = _world->state(pid);
+      feet.linear_velocity = feet.angular_velocity = {0.0, 0.0, 0.0};
+      p.sim.set_state(feet);
+      _world->remove_avatar(pid);
+      continue;
+    }
+    const cvc::physics::body_state feet = spawn_for(pid);
+    p.sim.set_state(feet);
+    p.spawn = p.last_feet = feet;
+    if (_world)
+      add_body(pid, feet, /*dynamic=*/true);
+  }
+  return true;
+}
+
+void holon::arena_step(std::uint64_t first_tick, int steps) {
+  if (steps <= 0)
+    return;
+  // The clock may have been put at another tick since (a seek): the game goes on from there. When
+  // it went back, what was queued for the old ticks takes effect at the first: it would hold up
+  // every later intent until its tick came again (queue_intent keeps their order).
+  if (_arena->tick() > first_tick)
+    for (auto &kv : _participants)
+      for (participant::queued_intent &q : kv.second.queued)
+        q.at = std::min(q.at, first_tick + 1);
+  // At a rate no arena runs at (a clock configured anew under it) it stands still.
+  if (!_arena->take_clock(first_tick, _clock.fixed_dt()))
+    return;
+  const arena_world::input_fn in_force = [this](const std::string &pid, avatar_intent &in,
+                                                std::uint64_t &stamp) {
+    return intent(pid, in, stamp);
+  };
+  for (int i = 0; i < steps; ++i) {
+    const std::uint64_t tick = first_tick + 1 + static_cast<std::uint64_t>(i);
+    for (auto &kv : _participants)
+      take_queued(kv.second, tick);
+    _arena->step(tick, in_force);
+  }
 }
 
 void holon::scene_step() {
@@ -1286,10 +1351,7 @@ void holon::scene_step() {
         _world->refill(); // each battery's refill for this tick, from the shared reserve
         for (auto &kv : _participants) {
           participant &p = kv.second;
-          while (!p.queued.empty() && p.queued.front().first <= tick) {
-            p.intent = p.queued.front().second;
-            p.queued.pop_front();
-          }
+          take_queued(p, tick);
           // One of the world's people: what its navigator asks of it until its next tick (it
           // ticked just now, before this hook, when the step is a tick's).
           if (avatar_intent in; p.person != 0 && wp && wp->intent(p.person, in))
@@ -1517,7 +1579,37 @@ void holon::set_intent(const std::string &pid, const avatar_intent &in) {
           in, veto(finite_intent(in), policy_of(it->second, rules()), dives(it->second, rules()))))
     ++_vetoes;
   it->second.intent = finite_intent(in); // the policy's part applies at each step
+  it->second.intent_stamp = 0;
+  it->second.have_intent = true;
   it->second.queued.clear();
+}
+
+bool holon::intent(const std::string &pid, avatar_intent &out, std::uint64_t &stamp) const {
+  const auto it = _participants.find(pid);
+  if (_role != holon_role::server || it == _participants.end() || !it->second.have_intent)
+    return false;
+  out = it->second.intent;
+  stamp = it->second.intent_stamp;
+  return true;
+}
+
+void holon::drop_intents(const std::string &pid) {
+  const auto it = _participants.find(pid);
+  if (_role != holon_role::server || it == _participants.end())
+    return;
+  it->second.intent = avatar_intent{};
+  it->second.intent_stamp = 0;
+  it->second.have_intent = false;
+  it->second.queued.clear();
+}
+
+void holon::take_queued(participant &p, std::uint64_t tick) {
+  while (!p.queued.empty() && p.queued.front().at <= tick) {
+    p.intent = p.queued.front().in;
+    p.intent_stamp = p.queued.front().stamp;
+    p.have_intent = true;
+    p.queued.pop_front();
+  }
 }
 
 bool holon::override_state(const std::string &pid, const cvc::physics::body_state &feet) {
@@ -1526,7 +1618,7 @@ bool holon::override_state(const std::string &pid, const cvc::physics::body_stat
   auto it = _participants.find(pid);
   if (it == _participants.end())
     return false;
-  if (_world)
+  if (_world && !_arena)
     _world->place(pid, feet);
   else
     it->second.sim.set_state(feet);
@@ -1888,7 +1980,7 @@ void holon::apply_authoritative_reserve(const std::string &pid, std::uint64_t se
 bool holon::set_mass(const std::string &pid, double kg) {
   if (_role != holon_role::server || !_world || !(kg > 0.0) || !std::isfinite(kg))
     return false;
-  if (!_participants.count(pid))
+  if (!_participants.count(pid) || _arena) // an arena's participants have no body
     return false;
   _world->set_mass(pid, kg);
   return true;
@@ -1912,12 +2004,12 @@ void holon::queue_intent(const std::string &pid, const avatar_intent &in, std::u
   std::uint64_t at = tick < next ? next : tick;
   if (at > next + _cfg.max_intent_lead_ticks)
     at = next;
-  if (!p.queued.empty() && at < p.queued.back().first)
-    at = p.queued.back().first;
+  if (!p.queued.empty() && at < p.queued.back().at)
+    at = p.queued.back().at;
   const avatar_intent ok = finite_intent(in);
   if (!same_intent(in, veto(ok, policy_of(p, rules_at(at)), dives(p, rules_at(at)))))
     ++_vetoes;
-  p.queued.emplace_back(at, ok); // the policy's part applies at its step
+  p.queued.push_back({at, ok, tick}); // the policy's part applies at its step
 }
 
 void holon::read_clock(std::uint64_t server_tick) {
@@ -2309,6 +2401,10 @@ bool holon::world_reconcile(const std::string &pid, participant &p,
 void holon::on_step(const cvc::clock_driver::clock_frame &f) {
   const double dt = f.fixed_dt;
   const int steps = f.step.steps;
+  if (_arena) {
+    arena_step(f.step.first_tick, steps);
+    return;
+  }
   if (_world) {
     // One world: the scene's, on this clock (attach_world).
     if (_scene) {
@@ -2325,10 +2421,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
         _world->refill(); // each battery's refill for this tick, from the shared reserve
         for (auto &kv : _participants) {
           participant &p = kv.second;
-          while (!p.queued.empty() && p.queued.front().first <= tick) {
-            p.intent = p.queued.front().second;
-            p.queued.pop_front();
-          }
+          take_queued(p, tick);
           _world->drive(kv.first, veto(p.intent, policy_of(p, _applied), dives(p, _applied)));
         }
         _world->set_time(double(tick) * dt); // the wind's gusts at the tick's time, as the clients
@@ -2373,10 +2466,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
       // at the tick it was queued for).
       for (int i = 0; i < steps; ++i) {
         const std::uint64_t tick = f.step.first_tick + 1 + static_cast<std::uint64_t>(i);
-        while (!p.queued.empty() && p.queued.front().first <= tick) {
-          p.intent = p.queued.front().second;
-          p.queued.pop_front();
-        }
+        take_queued(p, tick);
         p.sim.step(
             blown(veto(p.intent, policy_of(p, rules_at(tick))), p, p.sim.state().position, tick),
             dt);
@@ -2774,7 +2864,7 @@ cvc::physics::body_state holon::state(const std::string &pid) const {
     return p.ride; // driving: where its vehicle is
   if (p.vehicle)
     return vehicle_body(p); // driving, predicted
-  if (_world && (_role == holon_role::server || p.local))
+  if (_world && !_arena && (_role == holon_role::server || p.local))
     return _world->state(pid);
   if (_role == holon_role::server)
     return p.sim.state();
@@ -2798,7 +2888,7 @@ cvc::physics::pose holon::display_pose(const std::string &pid) const {
   if (_role == holon_role::client && p.local && p.have_render_prev)
     return interpolate_peer(p.render_prev, _world ? _world->state(pid) : p.predicted.state(),
                             _alpha);
-  if (_world && (_role == holon_role::server || p.local)) {
+  if (_world && !_arena && (_role == holon_role::server || p.local)) {
     const cvc::physics::body_state s = _world->state(pid);
     return cvc::physics::pose{s.position, s.rotation};
   }

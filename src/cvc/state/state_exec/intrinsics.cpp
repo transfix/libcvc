@@ -35,6 +35,7 @@
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8: state-info, state-set-typed
 #include <cvc/state/state_exec/stdio_pump.h>    // IO-2: default_stdio_policy
 #include <cvc/state/state_exec/value_cbor.h>    // msg-send: a value that is data, as CBOR
+#include <cvc/state/state_exec/volume_value.h>  // volume.new, volume.from-list
 #include <cvc/state/state_json.h>
 #include <iostream>
 #include <limits>
@@ -2385,9 +2386,10 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
 
 // (read-line): the next stdin message's payload (a line, or a chunk in bytes mode), nil at
 // stdin's end (after a done close, or a null slot), or with no binding (today's path: a host that
-// gives a program no stdin). After any other close it raises RuntimeError with the code and
-// reason. With nothing queued it parks the process until a line comes; where it can't park (a
-// generator's body, a host's own call) it raises.
+// gives a program no stdin). A line comes without its line end: a trailing "\n", and a "\r"
+// before it (ARIADNE_STDIO.md 5.2); msg-recv on "stdin" gives the exact bytes. After any other
+// close it raises RuntimeError with the code and reason. With nothing queued it parks the process
+// until a line comes; where it can't park (a generator's body, a host's own call) it raises.
 value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 0, "read-line");
   const stdio_ptr b = binding_of(ctx);
@@ -2396,14 +2398,18 @@ value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
   use_slot(ctx, *b, stdio_name::in);
   const std::string &key = b->in.key;
   const auto payload = [](const value_t &msg) -> value_t {
+    value_t line = msg;
     if (const dict_ptr *d = std::get_if<dict_ptr>(&msg.v)) {
+      line = nil_value();
       if (*d)
         for (const auto &[k, v] : **d)
-          if (k == "payload")
-            return v;
-      return nil_value();
+          if (k == "payload") {
+            line = v;
+            break;
+          }
     }
-    return msg;
+    detail::strip_line_end(line);
+    return line;
   };
   if (const std::optional<value_t> pending = ctx->sched->pop_pending_message(key))
     return payload(*pending);
@@ -2421,6 +2427,7 @@ value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
     throw std::runtime_error("cannot suspend process " + std::to_string(pid));
   detail::await_request r{key, "read-line", value_t()};
   r.project = "payload";
+  r.line = true;
   request_await(args.context(), std::move(r));
   return nil_value();
 }
@@ -3007,6 +3014,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
   detail::register_lock_intrinsics(env, ctx);
+
+  // Volumes a program makes: volume.new, volume.from-list (volume_value.h)
+  register_volume_makers(env, ctx);
 
   // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
   detail::register_snapshot_intrinsics(env, ctx);

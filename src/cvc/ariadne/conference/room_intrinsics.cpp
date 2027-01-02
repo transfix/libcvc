@@ -452,7 +452,7 @@ room_own_leaves room_own_state(cvc::app &app, const std::string &room_id, const 
       continue;
     const std::string rel = full.substr(prefix.size());
     const std::string top = rel.substr(0, rel.find(cvc::state::SEPARATOR));
-    if (top == "presence" || top == "net" || top == "intent" || top == "drive")
+    if (top == "presence" || top == "net" || top == "intent" || top == "drive" || top == "arena")
       continue;
     const cvc::state::state_ptr c = app.root().findDescendantShared(full);
     if (c && !c->value().empty())

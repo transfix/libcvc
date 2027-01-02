@@ -162,8 +162,8 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
     if (it != m.viewers.end() && it->second.on_lane && it->second.enc.ack(seq))
       ++m.st.acks;
   }
-  if (present.empty() || m.transports.empty())
-    return;
+  if (present.empty() || m.transports.empty() || server.attached_arena())
+    return; // nobody to send to, or nothing to send: an arena's participants have no pose
 
   // Every participant's pose once.
   struct pose_of {
