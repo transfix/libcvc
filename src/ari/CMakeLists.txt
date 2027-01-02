@@ -319,6 +319,26 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DREJECT1=OVER" "-DREJECT2=gone"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   set_tests_properties(ari_rich_text_conformance PROPERTIES ENVIRONMENT "TERM=xterm-256color")
+  # The shell's Appearance section (docs/roadmap/ARIADNE_THEMES.md 6, TH5) as FTXUI draws it: a row
+  # per built-in theme, the mode, the contrast and the installer; and Slate picked, which Revert
+  # takes back, and the theme's colours asked for. Nothing is read from or kept in the user's own
+  # settings.
+  set(_shell_look
+      "--width@@120@@--height@@90@@--frames@@12@@--no-saved-settings@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json")
+  add_test(NAME ari_snapshot_shell_appearance
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>" "-DARGS=snapshot@@${_shell_look}"
+                   "-DEXPECT1=High contrast" "-DEXPECT2=Mode: < Dark >"
+                   "-DEXPECT3=In a terminal: < Use the terminal's colours >"
+                   "-DEXPECT4=Text on windows: "
+                   "-DEXPECT5=Install a theme from a file" "-DREJECT1=Revert"
+                   "-DREJECT2=UI size"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  add_test(NAME ari_snapshot_shell_appearance_pick
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--click@@Slate@@--click@@Use the terminal's@@--click@@Use the theme's@@${_shell_look}"
+                   "-DEXPECT1=[>Slate<]" "-DEXPECT2=[ Revert ]"
+                   "-DEXPECT3=In a terminal: < Use the theme's colours >" "-DREJECT1=[>Default<]"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   # snapshot --click TEXT (host_cli.h): a link followed, then a button pressed, each where it is
   # drawn, as the mouse does (tests/snapshot_click.ari); a TEXT no frame shows fails the snapshot.
   add_test(NAME ari_snapshot_click
@@ -384,7 +404,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   endforeach()
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
                        ari_stubs_library_mounted ari_stubs_refused
-                       ari_rich_text ari_rich_text_conformance ari_snapshot_click
+                       ari_rich_text ari_rich_text_conformance ari_snapshot_shell_appearance
+                       ari_snapshot_shell_appearance_pick ari_snapshot_click
                        ari_canvas_terminal
                        ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES

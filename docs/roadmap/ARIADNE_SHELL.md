@@ -1933,7 +1933,8 @@ The shell's Settings window has a page of its own:
 The settings live in the shell's state (`shell.settings.*`) for the run.
 
 *As built in SH14*: `shell.ari`'s Settings window (Apps > Settings...) is the page, every row a
-widget each backend draws:
+widget each backend draws, and each choice of a few values a combo box, one line of the page (radios
+until TH5, when the page had grown to some 1400 px):
 
 - *Main window* and *May take over the main window* (`shell.settings.main_window.*`, SH18);
   *Pause applications whose scene is not shown* (`shell.settings.hold_background`, SH3), the row

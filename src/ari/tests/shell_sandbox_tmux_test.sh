@@ -3,7 +3,7 @@
 #
 # The Ariadne shell (cvc://components/shell.ari) on a real terminal, with a sandboxed application
 # in a process of its own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.12, SH17c): `ari run --backend
-# BACKEND` in a 160x40 tmux pane, its "Run each in a process of its own" setting at Always (1,
+# BACKEND` in a 160x40 tmux pane, its "Own process" setting at Always (1,
 # whatever the platform confines), and a document from a file (not a catalog's, so it runs as
 # file:<dir>) opened as an entry.
 #   1. The application works: its window draws, with what its on_tick:, run in its process, wrote;

@@ -3607,9 +3607,9 @@ turn both on where they land without a change here.
   `confined`); the loader and the schema take the third value.
   - **Why a value of its own.** A checkbox writes its default into its key the first time it is
     drawn, and SH16 keeps `shell.settings`: a platform's answer written there as `0` would stay
-    after its confinement arrived. So Settings shows `own` as a radio, *Run each in a process of
-    its own*: *Where this computer can isolate it* (`confined`, the default), *Always* (`1`),
-    *Never* (`0`).
+    after its confinement arrived. So Settings shows `own` as a choice, *Own process* (a
+    radio at first, *Run each in a process of its own*): *Where this computer can isolate it*
+    (`confined`, the default), *Always* (`1`), *Never* (`0`).
   - **The kept 0, migrated once** (coordinator 2026-12-19, Joe can say no). The earlier checkbox
     wrote `0` the first time Settings drew it, so a kept `0` was nobody's choice, the owner's
     included. At the first load with kept settings, `AppRuntime`'s restore

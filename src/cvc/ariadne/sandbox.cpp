@@ -40,6 +40,9 @@ constexpr std::string_view kSafeVerbs[] = {
     "app-request-view",
     "app-set-main-window",
     "app-view",
+    // Installing a theme (ARIADNE_THEMES.md 7.3) is the outermost document's and raises for a
+    // mount.
+    "appearance-install",
     // The network, which SH11 binds to the principal's own origin and the origins it was granted,
     // with its own credentials (net_host.h).
     "fetch",

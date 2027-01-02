@@ -7,6 +7,7 @@
 // GL-free and pure but for the catalogue, which reads theme documents through the app's URI
 // handlers. The Runtime holds the catalogue and the look it resolved: nothing here is
 // process-wide.
+#include <cstdint>
 #include <cvc/ariadne/ui_theme.h>
 #include <functional>
 #include <map>
@@ -89,7 +90,8 @@ struct UiThemeEntry {
   std::string source; // builtin, package, user, or path (a $CVC_THEME_PATH folder)
   std::string name, description, base, thumbnail;
   bool dark = false, light = false; // the variants it gives
-  // Its look at a glance: background, surface, text and accent of its first variant.
+  // Its look at a glance: background, surface, text, accent, warning and error as its first variant
+  // shows them, on its bases and derived. Empty for one that cannot be drawn.
   std::map<UiRole, UiColor> swatch;
   UiThemeRead read; // as read, not yet on its bases
 };
@@ -106,7 +108,32 @@ struct UiThemeCatalogue {
 // each built-in by its cvc:// URI. A document there that is not a theme, or that cannot be read,
 // is skipped with a warning. `default` is always listed: compiled in when its document cannot be
 // read (a damaged install, a build without yaml-cpp).
+// A theme from a loose file (the user's folder, $CVC_THEME_PATH) carries no font files (Q5): the
+// ones it names are left out.
 UiThemeCatalogue scan_ui_themes(cvc::app &app, const UiThemeFolders &folders);
+
+// ---- installing a theme from a file (section 7.3) -----------------------------------------------
+
+// The most a theme's media may take, copied with it.
+constexpr std::uint64_t kUiThemeMaxMediaBytes = 256ull * 1024 * 1024;
+
+// What installing gave.
+struct UiThemeInstall {
+  bool ok = false;
+  bool exists = false; // one of its id is there already, and `replace` was not asked for
+  std::string id, name, error;
+  std::string missing_base;       // its base:, when no theme of that id is installed (Q17)
+  std::vector<std::string> notes; // what was left out, and why: its fonts, a missing picture
+};
+
+// Check the theme document at `source` (a path, or the directory of a theme.ari) as read_ui_theme
+// does, then copy it into the user's themes folder: <id>.ari alone, or <id>/theme.ari with the
+// media it names when it names any. Nothing else of its directory is copied. The copy is what is
+// checked, before it takes its place, so nothing unread is installed. One of its id there already
+// is kept unless `replace`; a theme built on a base that is there, but that does not resolve on
+// it, is refused.
+UiThemeInstall install_ui_theme(cvc::app &app, const std::string &source,
+                                const UiThemeFolders &folders, bool replace = false);
 
 // ---- what a backend honours (section 5.1) -------------------------------------------------------
 
@@ -128,8 +155,10 @@ const char *ui_look_metrics_name(UiLookSupport::Metrics m);
 
 // Leaves relative to <prefix>.ariadne.appearance, in a fixed order.
 using MirrorLeaves = std::vector<std::pair<std::string, std::string>>;
-// roles.<role> (each as #rrggbb, or #rrggbbaa when it is not opaque) and contrast.<pair> (the
-// ratios section 9 checks for text and focus, at truecolour, to two places).
+// roles.<role> (each as #rrggbb, or #rrggbbaa when it is not opaque), contrast.<pair> (the ratios
+// section 9 checks for text and focus, at truecolour, to two places) with contrast.<pair>.under
+// (the ratio it should reach, "" when it does) and metrics.<name> ("" where the host keeps its
+// own).
 MirrorLeaves ui_look_mirror(const UiLook &look);
 // themes.<i>.{id, uri, name, description, variants, base, source, swatch.<role>, thumbnail}.
 MirrorLeaves ui_catalogue_mirror(const UiThemeCatalogue &catalogue);

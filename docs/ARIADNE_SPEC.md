@@ -1430,8 +1430,14 @@ built-in), `terminal:` (`own` or `theme`), `scale:` (0.5 to 3), and overrides of
 fields are its defaults. A literal `theme:` may also name a theme document by URI, relative to the
 document or `cvc://`, never `http(s)`; it applies only while the subtree names no theme. A theme
 that cannot be used is drawn as `default`, and the reason is mirrored. The look is mirrored under
-`ariadne.appearance`: `theme`, `variant`, `system`, `status`, `error`, `roles.<role>`,
-`contrast.<pair>`, `honours.*` and the installed `themes.<i>.*`. Only the outermost document's
+`ariadne.appearance`: `theme`, `variant`, `system`, `status`, `error`, `notice`, `terminal`,
+`scale`, `roles.<role>`, `metrics.<name>`, `contrast.<pair>` (and `contrast.<pair>.under`, the ratio
+it should reach while it does not), `honours.*`, `installs`, the installed `themes.<i>.*`, and
+`rev`, which moves after any of the others. A bound `colors.<role>` is `#rrggbb`, `#rrggbbaa` or a
+colour picker's `r,g,b`. A theme document opened in one of the document's `mounts:` slots is not
+mounted: its path is put at `ariadne.appearance.offer` and its entry is removed; in a document with
+no `appearance:`, a mounted document's slot, or from a link, the entry is refused. Only the
+outermost document's
 counts: a fragment's warns and is ignored. A host's `--appearance` draws any document in a theme for
 one run, without the user's overrides. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md)
 section 4.
@@ -3693,6 +3699,10 @@ and a play-head.
   picture shows a heading with the x range (the time range, with `x_time:`; the window's, with
   one), a 32-column sparkline per series on the shared axes with its newest value and range, then
   a line per marker and for the cursor.
+- Its colours are the theme's: the names and the cursor `text`, the tick and axis labels `muted`,
+  the frame and grid `border`, the slots `c0` to `c7`. On a terminal that holds under
+  `terminal: theme` (§8.4, `appearance:`); under `own` the names are the terminal's own colour, the
+  labels and the grid greys, and the slots the dark ones.
 
 **Guide:** §4.
 
@@ -3957,7 +3967,8 @@ published image.
 
 **Schema:** `$defs/w_button`.
 
-A button: a click queues `on:`.
+A button: a click queues `on:`. Its label may be an expression, text that starts with `(`,
+computed each frame, as an action `menu_item:`'s may; one that fails is shown as written.
 
 - `icon:` is a picture drawn in place of the label: a URI (fetched as an `image:`'s, with `auth:`),
   a published image's name, or an expression giving either. It is one line of text tall, or
@@ -4280,7 +4291,9 @@ in the drawing's own units and the shape under it.
 - `terminal:` is `picture` (the default) or `text`. The terminal backends draw `picture` as
   the core's raster of it: half-blocks, or the terminal's pixels (kitty, Sixel, iTerm), its
   texts as cells, a column 8 px and a row as many px as keep a px square; a cell nothing was
-  drawn in shows what is under the canvas, and a press is hit at its cell's middle. With `text`,
+  drawn in shows what is under the canvas, and a press is hit at its cell's middle. The text
+  colour is the terminal's own, or the theme's `text` under `terminal: theme` (§8.4,
+  `appearance:`). With `text`,
   on a terminal without colour, or on a backend without a canvas of its own, the backend draws
   the text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
   `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
@@ -5788,12 +5801,13 @@ Anything else is a `TypeError`. Sandbox-safe. **Guide:** §5.7.
 `app-open` and `app-info` are `bind_open_verbs`' (`ariadne.cpp`) instead. **Lanes:** action, not
 `init:`.
 
-These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). The document's own
+These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4), and
+`appearance-install` on the user's themes folder (§8.4, `appearance:`). The document's own
 programs have each verb as the first table says, but `app-set-main-window`, which is a
 `PermissionError` from them: they write the leaves themselves. A mounted document's programs have
 `app-request-view` and `app-set-main-window` as that table says, and `app-open` and `app-info` as
-the second table says; from them `app-close`, `app-view`, `app-put-back-main-window`, `app-focus`
-and `app-signal` are a `PermissionError`.
+the second table says; from them `app-close`, `app-view`, `app-put-back-main-window`, `app-focus`,
+`app-signal` and `appearance-install` are a `PermissionError`.
 
 | Verb | Arguments | Result | Errors | Needs |
 |---|---|---|---|---|
@@ -5806,7 +5820,13 @@ and `app-signal` are a `PermissionError`.
 | `app-put-back-main-window` | none | true when an application's change was put back | | sandbox-safe |
 | `app-focus` | as, `""` for none | true; at the next drain the application takes the focus and its open windows come forward (§6.1, rule 1); `""` gives the main view the focus with no application. While a modal prompt shows, the windows come forward behind it and the focus moves when it closes, unless the application owns the top modal window, which then takes the focus (§6.1, rule 5) | `as` not an id | |
 | `app-signal` | as name | true | empty `name`; `as` not an id | the target's `delegate.signals`; without it the signal is dropped |
+| `appearance-install` | src [replace] | `{ok id name error exists base notes}`, `ok` false with the reason in `error` | from a mount (`PermissionError`); `src` not a string (`TypeError`) | sandbox-safe |
 
+- `appearance-install` checks a theme document (§8.4, `theme:`) and copies it, with the media it
+  names, into the user's themes folder. `src` is a file's path, the directory of a `theme.ari`, or a
+  `file-pick` handle. `base` names a base that is not installed, `notes` lists what was left out
+  (its fonts), and `exists` is true when a theme of its id is there already: it is kept unless
+  `replace` is truthy.
 - `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`
   is always `"granted"`.
 - `app-set-main-window` asks to change what the outermost document's `main_window:` (§8.4) shows.

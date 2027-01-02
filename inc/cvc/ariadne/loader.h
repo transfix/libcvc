@@ -344,6 +344,7 @@ struct MountResult {
   Widget wrapper;
   std::string canonical;  // where its bytes came from (the resolver's canonical: a file's path)
   bool has_scene = false; // it declares scene: or scenes:, which a mount does not carry yet (SH3)
+  bool theme_document = false; // it holds theme: and meta: alone (ARIADNE_THEMES.md 3.1)
   std::vector<std::string> warnings;
   std::vector<SchemaIssue> schema_issues; // its own and its imports' and loads' (each in warnings)
   // The local files read, its own first, and each one's mtime when it was read (hot reload).

@@ -116,6 +116,7 @@ public:
     }
     done(std::move(bytes), std::string());
   }
+  std::string local_path() const override { return path_.string(); }
 
 private:
   std::filesystem::path path_;

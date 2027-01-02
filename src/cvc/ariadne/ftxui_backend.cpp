@@ -44,6 +44,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -310,6 +311,17 @@ struct TermLook {
   // Text on a frame (a window's buttons): `text` under `theme`, not the frame's `border`.
   fx::Decorator on_frame() const {
     return framed ? fx::Decorator(fx::color(role(UiRole::text))) : fx::Decorator(fx::nothing);
+  }
+  // The colour a canvas's picture and texts have for a role under `theme`, over a window's body:
+  // what the role shows at this depth. None under `own`, and where the role is the terminal's own
+  // colour at this depth, which no RGB names.
+  std::optional<UiColor> canvas_role(UiRole r) const {
+    if (!theme)
+      return std::nullopt;
+    const TermColor c = ui_term_pair(look, r, UiRole::surface, depth).fg;
+    if (c.kind == TermColor::Kind::terminal)
+      return std::nullopt;
+    return ui_term_shown(c, true, look.variant == UiVariant::dark);
   }
   // Dim text (a disabled item, a hint): `muted` under `theme`.
   fx::Decorator dim() const {
@@ -1146,7 +1158,8 @@ std::uint64_t hash_pixels(const unsigned char *p, int w, int h, std::size_t stri
 }
 
 // CV3 the colour a canvas's text has when it gives none (FtxuiBackend::text_rgb, canvas_pack's
-// 254 grey): drawn in the terminal's own colour, which no RGB names.
+// 254 grey) where it is the terminal's own colour, which no RGB names. Under `terminal: theme` it
+// is the look's `text` instead (TermLook::canvas_role).
 constexpr std::uint32_t kCanvasDefaultText = 0xFEFEFEu;
 // The most columns and rows a canvas takes: its cells' sums and texts are made for each, and int
 // products of a cell and a raster side stay small. A solid canvas's (CanvasSpec::solid_cells, a
@@ -1184,6 +1197,7 @@ struct CanvasDraw {
   };
   std::vector<Text> texts;
   std::vector<int> text_at; // cols x rows: the index in texts of the cell's text, -1 none
+  fx::Color code = fx::Color(fx::Color::Palette256::Grey23); // a code run's box
 };
 
 class CanvasNode : public fx::Node {
@@ -1252,7 +1266,7 @@ public:
       cell.dim = (t.style & text_style::dim) != 0;
       cell.inverted = (t.style & text_style::inverse) != 0;
       if (t.style & text_style::code)
-        cell.background_color = fx::Color::Palette256::Grey23;
+        cell.background_color = d.code;
     }
   }
 
@@ -1272,6 +1286,7 @@ struct FtxuiBackend::Impl {
   UiLook ui_look = TermLook().look;
   TermLook term_look_{ui_look, TermDepth::truecolor};
   bool term_look_stale = true;
+  std::uint64_t ui_look_serial = 0; // apply_ui_look's calls: a canvas drawn in the look follows it
   const TermLook &tl() {
     const TermDepth d = term_depth();
     if (term_look_stale || term_look_.depth != d) {
@@ -1806,6 +1821,7 @@ struct FtxuiBackend::Impl {
     // palette are not another's (a plain draw, then a full-colour one).
     fx::Terminal::Color palette = fx::Terminal::Color::TrueColor;
     float row_px = 0.0f;                                // a row's px (texts' rows)
+    std::uint64_t look = 0; // the look's serial and depth under `terminal: theme`; 0 under `own`
     std::vector<std::pair<std::string, long>> pictures; // each picture's name and gen (-1 none)
     bool has_bg = false, bg_fill = false;
     std::string bg_image;
@@ -2253,7 +2269,7 @@ struct FtxuiBackend::Impl {
   // cell_px_w, a row canvas_row_px) and on to the raster's, the pictures and the background; it is
   // rasterized again only when that changes.
   CanvasSig canvas_sig(const CanvasSpec &spec, int cols, int rows, ImageMode md,
-                       CanvasAffine &to_box, CanvasAffine &to_raster) const {
+                       CanvasAffine &to_box, CanvasAffine &to_raster) {
     const float box_w = static_cast<float>(cols) * static_cast<float>(opt.cell_px_w);
     const float box_h = static_cast<float>(rows) * canvas_row_px();
     int rw = 0, rh = 0;
@@ -2279,6 +2295,8 @@ struct FtxuiBackend::Impl {
     sig.mode = md;
     sig.palette = fx::Terminal::ColorSupport();
     sig.row_px = canvas_row_px();
+    if (tl().theme)
+      sig.look = 4 * ui_look_serial + static_cast<std::uint64_t>(tl().depth) + 1;
     for (const auto &[src, name] : spec.pictures) {
       const auto it = name.empty() ? images.end() : images.find(name);
       sig.pictures.emplace_back(src + '\x1F' + name, it == images.end() ? -1L : it->second.gen);
@@ -2450,11 +2468,25 @@ struct FtxuiBackend::Impl {
   // A canvas's texts (CanvasText) as cells over its picture, upright, as the core laid them out in
   // the box's px: a piece's column from its left edge, each line on the row its middle falls in
   // (the next free one, where two lines would share a row). A cell the picture drew in takes its
-  // colour there as background; a text in the default colour (text_rgb) takes the terminal's own,
-  // or black or white over the picture. One of text_style::own takes its cells from the picture.
+  // colour there as background; a text in the default colour (text_rgb) takes the colour of what it
+  // is in (the terminal's own, or the look's), or black or white over the picture. One of
+  // text_style::own takes its cells from the picture.
   void canvas_text_cells(CanvasDraw &d, const CanvasSpec &spec, const CanvasAffine &to_box,
                          float row_px, std::vector<unsigned char> &drawn,
-                         const std::vector<float> &sum, const std::vector<float> &wsum) const {
+                         const std::vector<float> &sum, const std::vector<float> &wsum) {
+    // The default colour as the core packed it (text_rgb), and a code run's two under
+    // `terminal: theme`; under `own` white on grey 23, whatever the terminal's colours.
+    const TermLook &t_look = tl();
+    std::uint32_t default_text = kCanvasDefaultText;
+    if (const auto c = t_look.canvas_role(UiRole::text))
+      default_text = c->r | (std::uint32_t(c->g) << 8) | (std::uint32_t(c->b) << 16);
+    fx::Color code_fg = fx::Color::White;
+    if (t_look.theme)
+      if (const TermPair p = ui_term_pair(t_look.look, UiRole::text, UiRole::code, t_look.depth);
+          !p.inverse) {
+        code_fg = fx_color(p.fg);
+        d.code = fx_color(p.bg);
+      }
     d.text_at.assign(static_cast<std::size_t>(d.cols) * d.rows, -1);
     if (!spec.prims)
       return;
@@ -2480,7 +2512,7 @@ struct FtxuiBackend::Impl {
         }
         if (row < 0 || row >= d.rows || ((k.rgba >> 24) & 0xFFu) == 0)
           continue;
-        const bool fallback = (k.rgba & 0xFFFFFFu) == kCanvasDefaultText;
+        const bool fallback = (k.rgba & 0xFFFFFFu) == default_text;
         const bool code = (k.style & text_style::code) != 0;
         const bool own = (k.style & text_style::own) != 0;
         int col = static_cast<int>(std::lround((left + k.x) / cpw));
@@ -2535,11 +2567,11 @@ struct FtxuiBackend::Impl {
                     std::clamp(sum[3 * at + q] / wsum[at], 0.0f, 255.0f));
               cell.bg = fx::Color::RGB(bg[0], bg[1], bg[2]);
             }
-            // Code is on its own dark grey, whatever is under it: white there.
+            // Code is on its own box, whatever is under it: that box's text colour there.
             if (!fallback)
               cell.fg = fx::Color::RGB(k.rgba & 0xFF, (k.rgba >> 8) & 0xFF, (k.rgba >> 16) & 0xFF);
             else if (code)
-              cell.fg = fx::Color::White;
+              cell.fg = code_fg;
             else if (cell.has_bg)
               cell.fg =
                   (bg[0] * 3 + bg[1] * 6 + bg[2]) / 10 > 140 ? fx::Color::Black : fx::Color::White;
@@ -6545,6 +6577,10 @@ std::array<float, 2> FtxuiBackend::measure_text(const std::string &text, float) 
 float FtxuiBackend::canvas_text_size() const { return m_->canvas_row_px() / 1.2f; }
 
 void FtxuiBackend::text_rgb(float rgb[3]) const {
+  if (const auto c = m_->tl().canvas_role(UiRole::text)) {
+    rgb[0] = c->r / 255.0f, rgb[1] = c->g / 255.0f, rgb[2] = c->b / 255.0f;
+    return;
+  }
   rgb[0] = rgb[1] = rgb[2] = 254.0f / 255.0f; // kCanvasDefaultText: the terminal's own colour
 }
 
@@ -6555,17 +6591,26 @@ bool FtxuiBackend::ui_rgba(UiRole role, float rgba[4]) const {
     return true;
   };
   switch (role) {
-  case UiRole::text:
-    return grey(254.0f / 255.0f);
-  case UiRole::muted:
-    return grey(0.6f);
-  case UiRole::border:
-    return grey(0.5f);
   case UiRole::background:
   case UiRole::surface:
   case UiRole::raised:
   case UiRole::control:
-    return false; // the terminal's own background
+    return false; // what the canvas is in shows: a window's body, the terminal's own background
+  default:
+    break;
+  }
+  const TermLook &tl = m_->tl();
+  if (const auto c = tl.canvas_role(role)) {
+    rgba[0] = c->r / 255.0f, rgba[1] = c->g / 255.0f, rgba[2] = c->b / 255.0f, rgba[3] = 1.0f;
+    return true;
+  }
+  switch (role) {
+  case UiRole::text:
+    return grey(254.0f / 255.0f);
+  case UiRole::muted: // under `theme` a theme's 16 may leave it to the terminal: its own colour
+    return grey(tl.theme ? 254.0f / 255.0f : 0.6f);
+  case UiRole::border:
+    return grey(0.5f);
   default:
     return Backend::ui_rgba(role, rgba);
   }
@@ -6622,6 +6667,7 @@ void FtxuiBackend::clear_image(const std::string &name) { m_->images.erase(name)
 void FtxuiBackend::apply_ui_look(const UiLook &look) {
   m_->ui_look = look;
   m_->term_look_stale = true;
+  ++m_->ui_look_serial;
 #ifdef __EMSCRIPTEN__
   ari_page_look(ui_page_look_json(look).c_str());
 #endif

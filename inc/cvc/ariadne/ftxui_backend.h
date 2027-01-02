@@ -205,9 +205,11 @@ public:
   // A text's width: its cells, cell_px_w px each; a line is a canvas row.
   std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
   float canvas_text_size() const override;    // a row at line height 1.2
-  void text_rgb(float rgb[3]) const override; // a grey that draws in the terminal's own colour
+  // A grey that draws in the terminal's own colour; the look's `text` under `terminal: theme`.
+  void text_rgb(float rgb[3]) const override;
   // A fixed widget's colours (CV8a): text the terminal's own, muted and border greys, the chart
-  // slots as dark; no surface (the terminal's own background shows).
+  // slots as dark; under `terminal: theme` the look's roles at the terminal's depth. No surface
+  // (what the widget is in shows).
   bool ui_rgba(UiRole role, float rgba[4]) const override;
   // How many times a canvas was rasterized (a test's counter: an unchanged one is not).
   std::uint64_t canvas_rasters() const;

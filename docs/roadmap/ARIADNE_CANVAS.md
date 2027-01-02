@@ -841,9 +841,10 @@ counter); a mono terminal draws the text form.
   row if another line took it); runs bold, italic, code on grey 23, links underlined, and a run's
   colour as RGB. The pointer on a text's cell (a press, a hover, a drag) is at the middle of the
   line drawn there, so a line shorter than a row, or moved down, is hit as itself. The builder's
-  default text colour (`text_rgb`, a grey of 254) draws in the colour of what the canvas is in (the
-  terminal's own, a filled group's black or white); over the picture it is black or white by the
-  picture's brightness there, and code is white on its grey. Over the picture a text cell's
+  default text colour (`text_rgb`, a grey of 254, or the theme's `text` under `terminal: theme`)
+  draws in the colour of what the canvas is in (the terminal's own, the theme's, a filled group's
+  black or white); over the picture it is black or white by the picture's brightness there, and
+  code is white on its grey (the theme's `text` on its `code`). Over the picture a text cell's
   background is the picture's colour there. With real pixels the text's cells are left out of the
   picture (kitty placeholders and Sixel's underlay skip them), so section 6's negative z-index and
   its half-block fallback were not needed. A rotated text is drawn upright, though it is hit turned.

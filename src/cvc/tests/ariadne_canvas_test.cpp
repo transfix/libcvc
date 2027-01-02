@@ -24,6 +24,7 @@
 #include <cvc/ariadne/keys.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/tvision_backend.h>
+#include <cvc/ariadne/ui_theme.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -2044,6 +2045,109 @@ TEST(AriadneCanvasTerminal, AChartIsAPicture) {
   seed_loss(m.app);
   EXPECT_NE(m.draw().find("(0.08..2)"), std::string::npos) << "Mono: the text chart";
   EXPECT_EQ(m.be.canvas_rasters(), 0u);
+}
+
+// docs/roadmap/ARIADNE_THEMES.md 5.4: under `terminal: theme` a chart's tick and axis labels are
+// the look's `muted`, its series the look's slots, and a canvas's shape and text with no colour of
+// their own its `text`, so nothing is a pale grey on a light window; a tf_editor's axis and a
+// heatmap's labels alike. A new look draws them again; `own` keeps the terminal's own text and the
+// greys.
+TEST(AriadneCanvasTerminal, ALooksColoursReachChartsAndCanvases) {
+  REQUIRE_FTXUI();
+  cvc::app app;
+  TvisionBackend be(colour());
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  HeatmapStop low, high;
+  low.at = 0.0;
+  high.at = 10.0;
+  high.rgb[1] = 1.0f;
+  rt.set_root(group({window("W", {loss_chart()}), window("V", {board(80, 48)}),
+                     window("E", {tf_editor("Transfer", "tf")}),
+                     window("H", {heatmap("Load", "load", {low, high})})}));
+  seed_loss(app);
+  put(app, "doc.tf",
+      R"({"color":[[0,0,0,0],[1,1,1,1]],"alpha":[[0,0],[1,1]],"isocontours":[],"domain":"auto"})");
+  put(app, "doc.tf.range", "0,255");
+  put(app, "doc.load.rows", "1");
+  put(app, "doc.load.cols", "2");
+  put(app, "doc.load.cells.0.0", "5");
+  put(app, "doc.load.row_labels", "alpha");
+  shape(app, "plan", "bar", {{"kind", "rect"}, {"x", "0"}, {"y", "0"}, {"w", "80"}, {"h", "16"}});
+  shape(app, "plan", "runs",
+        {{"kind", "text"},
+         {"x", "0"},
+         {"y", "32"},
+         {"runs.0.text", "co"},
+         {"runs.0.style", "code"},
+         {"runs.1", "pl"}});
+  const auto draw = [&](const char *name, int w, int h) {
+    be.render_to_string(rt, 80, 30);
+    be.render_window(name, w, h);
+    be.render_to_string(rt, 80, 30);
+    return be.render_window(name, w, h);
+  };
+  // The first cell of `text` in `rows`; an empty cell when it is not there.
+  const auto cell = [](const TermRows &rows, const std::string &text) {
+    for (std::size_t y = 0; y < rows.size(); ++y)
+      for (std::size_t x = 0; x + text.size() <= rows[y].size(); ++x) {
+        bool all = true;
+        for (std::size_t i = 0; all && i < text.size(); ++i)
+          all = rows[y][x + i].ch == std::string(1, text[i]);
+        if (all)
+          return rows[y][x];
+      }
+    return TermCell{};
+  };
+  const auto half = [](const TermRows &rows, const std::string &fg) {
+    for (const std::vector<TermCell> &r : rows)
+      for (const TermCell &c : r)
+        if (c.ch == kHalf && c.fg == fg)
+          return true;
+    return false;
+  };
+  draw("W", 72, 16); // the first frame applies the runtime's own look
+  for (const UiMode mode : {UiMode::light, UiMode::dark}) {
+    UiLook look = resolve_ui_look(default_ui_theme(), mode, {}, {});
+    look.terminal_theme = true;
+    // Not `own`'s greys, which `default`'s are close to.
+    look.roles[static_cast<std::size_t>(UiRole::muted)] = UiColor{70, 90, 110, 255};
+    be.apply_ui_look(look);
+    const auto rgb = [&](const char *sgr, UiRole r) {
+      const UiColor c = ui_opaque_roles(look.roles)[static_cast<std::size_t>(r)];
+      return std::string(sgr) + ";2;" + std::to_string(c.r) + ";" + std::to_string(c.g) + ";" +
+             std::to_string(c.b);
+    };
+    TermRows rows = draw("W", 72, 16);
+    EXPECT_EQ(cell(rows, "step").fg, rgb("38", UiRole::muted)) << "the x label";
+    EXPECT_EQ(cell(rows, "2000").fg, rgb("38", UiRole::muted)) << "a tick";
+    EXPECT_EQ(cell(rows, "train").ch, "t") << "the legend";
+    EXPECT_EQ(cell(rows, "train").fg, "") << "the window's text colour";
+    EXPECT_TRUE(half(rows, rgb("38", UiRole::c0))) << "the first series";
+    rows = draw("V", 30, 8);
+    EXPECT_TRUE(half(rows, rgb("38", UiRole::text))) << "a shape with no colour of its own";
+    EXPECT_EQ(cell(rows, "copl").fg, rgb("38", UiRole::text));
+    EXPECT_EQ(cell(rows, "copl").bg, rgb("48", UiRole::code));
+    EXPECT_EQ(cell(rows, "pl").ch, "p");
+    EXPECT_EQ(cell(rows, "pl").fg, "") << "the window's text colour";
+    rows = draw("E", 60, 26);
+    EXPECT_EQ(cell(rows, "255").fg, rgb("38", UiRole::muted)) << "tf_editor's axis";
+    rows = draw("H", 40, 10);
+    EXPECT_EQ(cell(rows, "alpha").ch, "a");
+    EXPECT_EQ(cell(rows, "alpha").fg, "") << "a heatmap's label: the window's text colour";
+  }
+
+  UiLook own = resolve_ui_look(default_ui_theme(), UiMode::light, {}, {});
+  own.terminal_theme = false;
+  be.apply_ui_look(own);
+  TermRows rows = draw("W", 72, 16);
+  EXPECT_EQ(cell(rows, "step").fg, "38;2;153;153;153");
+  EXPECT_EQ(cell(rows, "train").ch, "t");
+  EXPECT_EQ(cell(rows, "train").fg, "") << "the terminal's own";
+  rows = draw("V", 30, 8);
+  EXPECT_TRUE(half(rows, "38;2;254;254;254"));
+  EXPECT_EQ(cell(rows, "copl").bg, "48;5;237");
+  EXPECT_EQ(cell(draw("E", 60, 26), "255").fg, "38;2;153;153;153");
 }
 
 namespace {

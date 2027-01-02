@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/appearance.h>            // UiThemeFolders
 #include <cvc/ariadne/conference/room_media.h> // an output for audio.out
 #include <cvc/ariadne/sandbox_process.h>       // sandbox_processes_confined
 #include <cvc/core/app.h>
@@ -347,6 +348,11 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   rt.add_component_path((std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                          "cvc" / "ariadne")
                             .string());
+  // The built-in themes alone, whatever this machine has installed (appearance_settings lists
+  // them); a themes folder of the user's that is not there, so it offers to install one.
+  cvc::ariadne::UiThemeFolders themes;
+  themes.user = (outDir / "no_themes").string();
+  rt.app_runtime().runtime().set_ui_theme_folders(themes);
   const std::vector<std::string> loadWarnings = rt.load(doc.string());
   for (const std::string &w : loadWarnings)
     std::printf("  load: %s\n", w.c_str());

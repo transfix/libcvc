@@ -395,6 +395,15 @@ catalog:
     for: "the look in use: every colour role drawn in itself with its #rrggbb, the controls drawn in the look, and the contrast of text, links and the focus ring (docs/roadmap/ARIADNE_THEMES.md 3.1)"
     args: { title: Appearance, id: appearance_gallery }   # defaults
     note: "a theme document opened on its own runs this file in that theme (ari run slate.ari); ari run cvc://components/appearance_gallery.ari --appearance sand shows an installed one"
+  - component: appearance_settings
+    file: appearance_settings.ari
+    unit: appearance_settings
+    nodes: []
+    binds: "<prefix>.{to}.{theme,mode,terminal,scale,colors.<role>,metrics.<name>} (what the user chose, the keys the document's appearance: is bound to), <prefix>.{at}.* (what its controls show, not saved), <prefix>.ariadne.appearance.* (the look the runtime mirrors)"
+    for: "the UI's look as settings: the installed themes to pick from, Revert, the mode, the UI's size, a terminal's colours, colours and sizes of the user's own with Reset, the contrast, and installing a theme from a file (docs/roadmap/ARIADNE_THEMES.md 6)"
+    args: { id: appearance_settings, at: app.look, to: app.settings.appearance }   # defaults
+    verbs: [appearance-install]
+    note: "not a window: include it in a document's own Settings window, bind the document's appearance: to {to}, and call (appearance-step AT TO OPEN) from on_tick: (shell.ari does)"
   - component: shell
     file: shell.ari
     nodes: []

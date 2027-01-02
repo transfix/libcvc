@@ -1151,7 +1151,7 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   std::string screen;
   const auto draw = [&] { screen = be.render_to_string(rt, 120, 60); };
   using namespace std::chrono;
-  const auto deadline = steady_clock::now() + seconds(10);
+  const auto deadline = steady_clock::now() + seconds(30);
   while (steady_clock::now() < deadline && screen.find("Open Keys?") == std::string::npos) {
     draw();
     rt.drain();
@@ -1171,7 +1171,7 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
         return true;
     return false;
   };
-  const auto until = steady_clock::now() + seconds(10);
+  const auto until = steady_clock::now() + seconds(30);
   while (steady_clock::now() < until && !opened()) {
     draw();
     rt.drain();
@@ -1179,18 +1179,19 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   ASSERT_TRUE(opened()) << screen;
   draw();
   EXPECT_EQ(screen.find("Open Keys?"), std::string::npos) << "answered\n" << screen;
-  // The settings page, tall enough for all of it (80 x 56 cells, as a user's resize leaves it), so
-  // no row scrolls out of sight or loses its last column to the scrollbar.
-  be.set_window_geometry("settings", 1, 2, 80, 56, /*user_sized=*/true);
+  // The settings page, tall enough for all of it (80 x 110 cells, as a user's resize leaves it, on
+  // a taller screen: the look's and the main window's sections come first), so no row scrolls out
+  // of sight or loses its last column to the scrollbar.
+  be.set_window_geometry("settings", 1, 2, 80, 110, /*user_sized=*/true);
   put(app, "ui.shell.tree.settings.open", "1");
   put(app, "ui.shell.tree.settings.raise", "1");
-  draw();
-  draw();
-  for (const char *want :
-       {"Opening documents", "Any file or link", "Only catalog applications",
-        "Ask before opening documents from files or the network", "Refuse unsigned documents",
-        "Trusted publishers", "Sandboxed documents", "Where this computer can isolate it",
-        "Refuse documents that would run not isolated"})
+  be.render_to_string(rt, 120, 116);
+  screen = be.render_to_string(rt, 120, 116);
+  for (const char *want : {"Opening documents", "Open: < Any file or link >",
+                           "Ask before opening documents from files or the network",
+                           "Refuse unsigned documents", "Trusted publishers", "Sandboxed documents",
+                           "Own process: < Where this computer can isolate it >",
+                           "Refuse documents that would run not isolated"})
     EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
 }
 

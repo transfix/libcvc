@@ -1,11 +1,14 @@
 // The look in the core (docs/roadmap/ARIADNE_THEMES.md section 4, TH2): a document's appearance:
 // block, its bound leaves over its literal fields, the theme catalogue and its fallback, the look
 // handed to the backend once a change, the mirror, --appearance, a theme document opened on its own
-// (the appearance gallery), and two apps with different looks.
+// (the appearance gallery), and two apps with different looks. And the Appearance section of the
+// shell's Settings window (section 6, TH5), its installer and what an application may change.
 #include "temp_path.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/appearance.h>
 #include <cvc/ariadne/ariadne.h>
@@ -15,15 +18,18 @@
 #include <cvc/ariadne/ui_theme.h>
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
+#include <cvc/core/notify.h>
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace cvc::ariadne;
@@ -38,13 +44,23 @@ const fs::path kSource = CVC_APPEARANCE_TEST_SOURCE_DIR;
   if (!have_yaml())                                                                                \
   GTEST_SKIP() << "libcvc built without yaml-cpp"
 
-// A backend that draws nothing and records the looks it is handed, and the windows it is asked
-// to draw.
+// A backend that draws nothing and records the looks it is handed, and what it is asked to draw.
+// What a user does at the next frame is set in it: each is done once.
 struct LookBackend : Backend {
   int applied = 0; // apply_ui_look calls
   UiLook last;     // the last look handed over
   UiLookSupport support;
   std::vector<std::string> windows; // this frame's
+  std::vector<std::string> texts, buttons, chosen, radios, sliders, colors; // ... and each kind's
+  std::string press;                                // the button pressed, by its label
+  std::map<std::string, int> choose;                // a radio's or a combo's option
+  std::map<std::string, double> slide;              // a slider's value, let go
+  std::map<std::string, std::string> type;          // a text field's text, committed
+  std::map<std::string, std::array<float, 3>> pick; // a colour picker's colour
+
+  bool saw(const std::vector<std::string> &v, const std::string &label) const {
+    return std::find(v.begin(), v.end(), label) != v.end();
+  }
 
   void apply_ui_look(const UiLook &look) override {
     ++applied;
@@ -58,7 +74,11 @@ struct LookBackend : Backend {
     c.color = true;
     return c;
   }
-  void begin_frame() override { windows.clear(); }
+  void begin_frame() override {
+    for (std::vector<std::string> *v :
+         {&windows, &texts, &buttons, &chosen, &radios, &sliders, &colors})
+      v->clear();
+  }
   bool begin_main_menu_bar() override { return false; }
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return false; }
@@ -73,22 +93,78 @@ struct LookBackend : Backend {
   bool begin_grid(const Layout &, const char *) override { return true; }
   void grid_next_cell() override {}
   void end_grid() override {}
-  void text_line(const char *) override {}
-  void text_value(const char *, const std::string &) override {}
+  void text_line(const char *text) override { texts.emplace_back(text); }
+  void text_value(const char *label, const std::string &value) override {
+    texts.push_back(*label ? std::string(label) + ": " + value : value);
+  }
   void separator() override {}
-  bool button(const char *) override { return false; }
+  bool button(const char *label) override {
+    buttons.emplace_back(label);
+    if (press != label)
+      return false;
+    press.clear();
+    return true;
+  }
+  bool button_with(const char *label, const ButtonLook &look) override {
+    if (look.selected)
+      chosen.emplace_back(label);
+    return button(label);
+  }
+  ColorEdit color(const char *label, const float rgb[3]) override {
+    colors.emplace_back(label);
+    ColorEdit e;
+    e.drawn = true;
+    std::copy(rgb, rgb + 3, e.rgb);
+    if (const auto it = pick.find(label); it != pick.end()) {
+      e.changed = e.committed = true;
+      std::copy(it->second.begin(), it->second.end(), e.rgb);
+      pick.erase(it);
+    }
+    return e;
+  }
   bool menu_item_action(const char *) override { return false; }
   BoolEdit menu_item_toggle(const char *, bool) override { return {}; }
   BoolEdit checkbox(const char *, bool) override { return {}; }
-  IntEdit slider_int(const char *, const char *, int, int, int) override { return {}; }
-  DoubleEdit slider_double(const char *, const char *, double, double, double,
-                           const char *) override {
-    return {};
+  IntEdit slider_int(const char *label, const char *, int, int, int) override {
+    sliders.emplace_back(label);
+    IntEdit e;
+    if (const auto it = slide.find(label); it != slide.end()) {
+      e.changed = e.committed = true;
+      e.value = static_cast<int>(it->second);
+      slide.erase(it);
+    }
+    return e;
   }
-  IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
-  StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
+  DoubleEdit slider_double(const char *label, const char *, double, double, double,
+                           const char *) override {
+    sliders.emplace_back(label);
+    DoubleEdit e;
+    if (const auto it = slide.find(label); it != slide.end()) {
+      e.changed = e.committed = true;
+      e.value = it->second;
+      slide.erase(it);
+    }
+    return e;
+  }
+  IndexEdit combo(const char *label, int, const std::vector<std::string> &) override {
+    radios.emplace_back(label);
+    IndexEdit e;
+    if (const auto it = choose.find(label); it != choose.end()) {
+      e.changed = e.committed = true;
+      e.index = it->second;
+      choose.erase(it);
+    }
+    return e;
+  }
+  StringEdit input_text(const char *label, const char *, const std::string &current,
+                        bool) override {
     StringEdit e;
     e.value = current;
+    if (const auto it = type.find(label); it != type.end()) {
+      e.changed = e.committed = true;
+      e.value = it->second;
+      type.erase(it);
+    }
     return e;
   }
 };
@@ -435,6 +511,10 @@ TEST(Appearance, TheMirrorAndTheCatalogue) {
   EXPECT_EQ(run.mirror("themes.4.name"), "Harbour");
   EXPECT_EQ(run.mirror("themes.4.variants"), "dark");
   EXPECT_EQ(run.mirror("themes.4.swatch.accent"), "#2f8fbf");
+  EXPECT_EQ(run.mirror("themes.4.swatch.warning").size(), 7u) << "one it leaves to be worked out";
+  EXPECT_EQ(run.mirror("contrast.text_on_surface.under"), "") << "as readable as it should be";
+  EXPECT_EQ(run.mirror("metrics.window_rounding"), "") << "the theme leaves it to the host";
+  EXPECT_EQ(run.mirror("installs"), "yes") << "there is a themes folder";
   EXPECT_EQ(run.mirror("themes.5.variants"), "dark,light");
 
   // A theme taken away: the catalogue read again, its leaves emptied.
@@ -687,4 +767,553 @@ TEST(Appearance, TheSchemaChecksTheBlock) {
   const auto at = spec.find("#### `appearance:`");
   ASSERT_NE(at, std::string::npos);
   EXPECT_NE(spec.find("**Schema:** `$defs/appearance`", at), std::string::npos);
+}
+
+// ---- 10. the shell's Appearance section (section 6, TH5) ----------------------------------------
+
+namespace {
+
+const std::string kSettings = "ui.t.shell.settings.appearance.";
+
+// components/shell.ari itself, its themes from `user` and the built-ins, its Settings window open.
+struct ShellRun {
+  cvc::app app;
+  LookBackend be;
+  AppRuntime art;
+
+  ShellRun(const fs::path &user, std::shared_ptr<SettingsStore> store = nullptr)
+      : art(app, "ui.t") {
+    art.add_component_path((kSource / "src" / "cvc" / "ariadne").string());
+    be.support.colors = UiLookSupport::Colors::all;
+    be.support.metrics = UiLookSupport::Metrics::all;
+    art.set_backend(be);
+    UiThemeFolders folders;
+    folders.user = user.string();
+    art.runtime().set_ui_theme_folders(folders);
+    if (store)
+      art.set_settings_store(std::move(store));
+    art.set_document_args(
+        {"--catalog",
+         (kSource / "examples" / "ariadne" / "documents" / "shell_apps.json").string()},
+        "ari run shell.ari", true);
+    for (const std::string &w :
+         art.load((kSource / "src" / "cvc" / "ariadne" / "components" / "shell.ari").string()))
+      ADD_FAILURE() << "load warning: " << w;
+  }
+  void frame() {
+    art.runtime().render();
+    art.runtime().drain();
+  }
+  void frames(int n) {
+    for (int i = 0; i < n; ++i)
+      frame();
+  }
+  template <class Pred> bool until(Pred done) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < end) {
+      frame();
+      if (done())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+  // Press a button once it is there, then let what it runs settle.
+  void press(const std::string &label) {
+    EXPECT_TRUE(until([&] { return be.saw(be.buttons, label); }))
+        << "no button " << label << joined(be.buttons);
+    be.press = label;
+    EXPECT_TRUE(until([&] { return be.press.empty(); }));
+    frames(6);
+  }
+  std::string at(const std::string &path) { return peek(app, "ui.t." + path); }
+  std::string chosen(const std::string &leaf) { return peek(app, kSettings + leaf); }
+  std::string mirror(const std::string &leaf) { return at("ariadne.appearance." + leaf); }
+  std::string role(UiRole r) const { return be.last.role(r).hex(); }
+  bool says(const std::string &part) { return any_holds(be.texts, part); }
+  // What the installer said, and what went wrong if it said nothing.
+  std::string result() {
+    std::string all = at("shell.appearance.result");
+    for (const std::string &w : art.runtime().take_reactive_warnings())
+      all += "\n  " + w;
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      all += "\n  " + e.text;
+    return all;
+  }
+};
+
+} // namespace
+
+// A row per theme; picking one writes theme and the UI takes it, and Revert goes back to the one
+// the section showed when it was opened.
+TEST(AppearanceSection, PickingAThemeDrawsItAndRevertGoesBack) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_pick");
+  write_doc(dir / "themes", "harbour.ari", theme_doc("Harbour", "#2f8fbf"));
+  ShellRun run(dir / "themes");
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.buttons, "Harbour"); }))
+      << joined(run.be.buttons);
+  for (const char *name : {"Default", "High contrast", "Slate", "Sand", "Harbour"})
+    EXPECT_TRUE(run.be.saw(run.be.buttons, name)) << name;
+  EXPECT_EQ(run.be.chosen, (std::vector<std::string>{"Default"})) << "the one in use";
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Revert")) << "nothing to go back from";
+  EXPECT_EQ(run.chosen("theme"), "") << "looking at it chooses nothing";
+  EXPECT_EQ(run.chosen("mode"), "");
+  EXPECT_EQ(run.chosen("terminal"), "");
+  EXPECT_EQ(run.chosen("scale"), "");
+
+  run.press("Slate");
+  EXPECT_EQ(run.chosen("theme"), "slate");
+  EXPECT_EQ(run.be.last.theme, "slate");
+  EXPECT_EQ(run.be.chosen, (std::vector<std::string>{"Slate"}));
+  EXPECT_TRUE(run.be.saw(run.be.radios, "Mode")) << "it has both variants";
+  run.press("Harbour");
+  EXPECT_EQ(run.be.last.theme, "harbour");
+  EXPECT_FALSE(run.be.saw(run.be.radios, "Mode")) << "it has only a dark one";
+  run.press("Revert");
+  EXPECT_EQ(run.chosen("theme"), "") << "none was chosen when it was opened";
+  EXPECT_EQ(run.be.last.theme, "default");
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Revert"));
+
+  // Closed and opened again, it goes back to the theme in use then.
+  run.press("Sand");
+  put(run.app, "ui.t.tree.settings.open", "0");
+  run.frames(4);
+  put(run.app, "ui.t.tree.settings.open", "1");
+  run.frames(4);
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Revert"));
+  run.press("Slate");
+  run.press("Revert");
+  EXPECT_EQ(run.chosen("theme"), "sand");
+  EXPECT_EQ(run.be.last.theme, "sand");
+}
+
+TEST(AppearanceSection, ModeSizeAndTerminalWriteTheirLeaves) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_mode");
+  ShellRun run(dir / "themes");
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.radios, "Mode"); }));
+  EXPECT_FALSE(run.says("This host cannot tell")) << "only where the system's mode is followed";
+  run.be.choose["Mode"] = 1;
+  run.frames(6);
+  EXPECT_EQ(run.chosen("mode"), "light");
+  EXPECT_EQ(run.be.last.variant, UiVariant::light);
+  run.be.choose["Mode"] = 2;
+  run.frames(6);
+  EXPECT_EQ(run.chosen("mode"), "system");
+  EXPECT_TRUE(run.says("This host cannot tell")) << joined(run.be.texts);
+  run.art.runtime().set_system_appearance("light");
+  run.frames(6);
+  EXPECT_TRUE(run.says("The system is light.")) << joined(run.be.texts);
+
+  run.be.slide["UI size (%)"] = 150;
+  run.frames(6);
+  EXPECT_EQ(std::stod(run.chosen("scale")), 1.5);
+  EXPECT_FLOAT_EQ(run.be.last.scale, 1.5f);
+  EXPECT_EQ(run.at("shell.appearance.size"), "150");
+  run.press("Reset"); // the size's own, the only one there is
+  EXPECT_EQ(run.chosen("scale"), "");
+  EXPECT_FLOAT_EQ(run.be.last.scale, 1.0f);
+  EXPECT_FALSE(run.be.last.scale_chosen);
+
+  run.be.choose["In a terminal"] = 1;
+  run.frames(6);
+  EXPECT_EQ(run.chosen("terminal"), "theme");
+  EXPECT_TRUE(run.be.last.terminal_theme);
+}
+
+// A colour and a size of the user's own; Reset deletes one, Reset all every one.
+TEST(AppearanceSection, ResetDeletesOneOverrideAndResetAllEveryOne) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_reset");
+  ShellRun run(dir / "themes");
+  run.press("Slate");
+  const std::string accent = run.role(UiRole::accent), link = run.role(UiRole::link);
+  EXPECT_FALSE(run.be.saw(run.be.colors, "Accent")) << "closed until Customise";
+  put(run.app, "ui.t.shell.appearance.customise", "1");
+  run.frames(4);
+  ASSERT_TRUE(run.be.saw(run.be.colors, "Accent")) << joined(run.be.colors);
+  for (const char *label : {"Background", "Windows", "Raised", "Text", "Muted text", "Selection",
+                            "Focus", "Links", "Warning", "Error"})
+    EXPECT_TRUE(run.be.saw(run.be.colors, label)) << label;
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Reset")) << "nothing of the user's own";
+  EXPECT_EQ(run.at("shell.appearance.colors.accent"), accent) << "it shows the theme's";
+
+  run.be.pick["Accent"] = {0.75f, 0.25f, 0.0f};
+  run.frames(6);
+  EXPECT_EQ(run.role(UiRole::accent), "#bf4000");
+  EXPECT_EQ(std::count(run.be.buttons.begin(), run.be.buttons.end(), "Reset"), 1);
+  run.press("Reset");
+  EXPECT_EQ(run.chosen("colors.accent"), "");
+  EXPECT_EQ(run.role(UiRole::accent), accent);
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Reset"));
+
+  run.be.pick["Accent"] = {0.75f, 0.25f, 0.0f};
+  run.be.pick["Links"] = {0.5f, 0.75f, 1.0f};
+  run.be.slide["Window corners"] = 9;
+  run.be.slide["Spacing, down"] = 11;
+  run.frames(8);
+  EXPECT_NE(run.role(UiRole::link), link);
+  ASSERT_TRUE(run.be.last.metrics.window_rounding);
+  EXPECT_FLOAT_EQ(*run.be.last.metrics.window_rounding, 9.0f);
+  ASSERT_TRUE(run.be.last.metrics.spacing);
+  EXPECT_FLOAT_EQ((*run.be.last.metrics.spacing)[1], 11.0f);
+  EXPECT_EQ(run.mirror("metrics.window_rounding"), "9");
+  EXPECT_EQ(std::count(run.be.buttons.begin(), run.be.buttons.end(), "Reset"), 4);
+  run.press("Reset all");
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Reset")) << joined(run.be.buttons);
+  EXPECT_EQ(run.role(UiRole::accent), accent);
+  EXPECT_EQ(run.role(UiRole::link), link);
+  EXPECT_EQ(run.chosen("metrics.window_rounding"), "");
+  EXPECT_EQ(run.chosen("theme"), "slate") << "the theme stays";
+}
+
+TEST(AppearanceSection, ContrastAndWhatTheHostShows) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_contrast");
+  ShellRun run(dir / "themes");
+  run.press("Slate");
+  const std::string ratio = run.mirror("contrast.text_on_surface");
+  EXPECT_TRUE(run.be.saw(run.be.texts, "Text on windows: " + ratio + ":1")) << joined(run.be.texts);
+  EXPECT_FALSE(run.says("(too low: under "));
+  // Muted text of the user's own at 3.x:1: drawn (it is over the floor), and marked.
+  put(run.app, kSettings + "colors.muted", "#6c747c");
+  run.frames(6);
+  EXPECT_EQ(run.role(UiRole::muted), "#6c747c");
+  EXPECT_TRUE(run.says("(too low: under 4.5:1)")) << joined(run.be.texts);
+  // At under 3:1 the floor keeps the theme's own, and the section says so.
+  put(run.app, kSettings + "colors.muted", "#20262c");
+  run.frames(6);
+  EXPECT_NE(run.role(UiRole::muted), "#20262c");
+  EXPECT_TRUE(run.says("is under 3:1 on surface")) << joined(run.be.texts);
+
+  // A terminal of 16 colours: the nearest are used, and it has no size nor metrics of its own.
+  EXPECT_TRUE(run.be.saw(run.be.sliders, "UI size (%)"));
+  run.be.support.colors = UiLookSupport::Colors::ansi;
+  run.be.support.metrics = UiLookSupport::Metrics::none;
+  put(run.app, kSettings + "colors.muted", "");
+  run.frames(6);
+  EXPECT_TRUE(run.says("This terminal shows 16 colours")) << joined(run.be.texts);
+  EXPECT_FALSE(run.be.saw(run.be.sliders, "UI size (%)"));
+}
+
+// What was picked is kept: the shell started again has the same look; a theme gone since shows as
+// default, says why, and stays chosen.
+TEST(AppearanceSection, TheLookIsKeptAcrossRuns) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_saved");
+  write_doc(dir / "themes", "harbour.ari", theme_doc("Harbour", "#2f8fbf", "#1f6f9f"));
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  UiLook before;
+  {
+    ShellRun run(dir / "themes", store);
+    run.press("Harbour");
+    run.be.choose["Mode"] = 1;
+    run.frames(6);
+    put(run.app, "ui.t.shell.appearance.customise", "1");
+    run.frames(4);
+    run.be.pick["Links"] = {0.0f, 0.25f, 0.75f};
+    run.frames(6);
+    EXPECT_EQ(run.be.last.variant, UiVariant::light);
+    before = run.be.last;
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  std::string error;
+  const std::string kept = store->read("Shell", &error).value_or("");
+  EXPECT_EQ(kept.find("shell.appearance."), std::string::npos) << "what it shows is not kept";
+  {
+    ShellRun run(dir / "themes", store);
+    run.frames(6);
+    EXPECT_TRUE(run.be.last == before);
+    EXPECT_FALSE(run.be.saw(run.be.buttons, "Revert")) << "opened on the kept theme";
+  }
+  fs::remove(dir / "themes" / "harbour.ari");
+  ShellRun run(dir / "themes", store);
+  run.frames(6);
+  EXPECT_EQ(run.be.last.theme, "default");
+  EXPECT_TRUE(run.says("harbour is not installed")) << joined(run.be.texts);
+  EXPECT_EQ(run.chosen("theme"), "harbour") << "still the user's choice";
+}
+
+// ---- 11. what an application may change (Q9) ----------------------------------------------------
+
+// One the user allows access.settings changes the shell's colours; the contrast floor holds
+// against it, and it reaches nothing else of the look. One that did not ask cannot.
+TEST(AppearanceSection, AnApplicationChangesColoursOnlyWhenAllowed) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_section_app");
+  const auto app_doc = [](const std::string &name, const std::string &requires_) {
+    return "meta: { name: " + name + ", min_libcvc: \"0.0.0\" }\n" + requires_ +
+           "init: |\n"
+           "  (state-set \"host.settings.appearance_colors.accent\" \"#c04010\")\n"
+           "  (state-set \"host.settings.appearance_colors.text\" \"#181e24\")\n"
+           "  (state-set \"host.settings.appearance_theme\" \"sand\")\n"
+           "on_tick: |\n"
+           "  (if (= (state-get \"again\") \"1\")\n"
+           "    (state-set \"host.settings.appearance_colors.accent\" \"#a03070\") nil)\n"
+           "root:\n  - text: hi\n";
+  };
+  const fs::path painter =
+      write_doc(dir, "painter.ari", app_doc("Painter", "requires: [access.settings]\n"));
+  const fs::path plain = write_doc(dir, "plain.ari", app_doc("Plain", ""));
+  ShellRun run(dir / "themes");
+  run.press("Slate");
+  const std::string accent = run.role(UiRole::accent), text = run.role(UiRole::text);
+  const auto open = [&](const std::string &as, const fs::path &doc) {
+    put(run.app, "ui.t.shell.apps." + as + ".catalog", "1");
+    put(run.app, "ui.t.shell.apps." + as + ".uri", doc.generic_string());
+  };
+  open("plain", plain);
+  ASSERT_TRUE(run.until([&] { return run.at("shell.apps.plain.status") == "open"; }))
+      << run.at("shell.apps.plain.error");
+  run.frames(6);
+  EXPECT_EQ(run.role(UiRole::accent), accent) << "it holds nothing of the shell's";
+  EXPECT_EQ(run.chosen("colors.accent"), "");
+
+  open("painter", painter);
+  ASSERT_TRUE(run.until([&] { return run.at("shell.apps.painter.status") == "asking"; }))
+      << run.at("shell.apps.painter.status") << run.at("shell.apps.painter.error");
+  EXPECT_EQ(run.at("shell.apps.painter.asking"), "access.settings");
+  EXPECT_EQ(run.role(UiRole::accent), accent) << "not before it is allowed";
+  run.press("Allow");
+  ASSERT_TRUE(run.until([&] { return run.at("shell.apps.painter.status") == "open"; }));
+  ASSERT_TRUE(run.until([&] { return run.role(UiRole::accent) == "#c04010"; }))
+      << run.role(UiRole::accent) << " " << run.chosen("colors.accent") << " "
+      << run.at("includes.painter.host.settings.appearance_colors.accent") << run.result();
+  EXPECT_EQ(run.role(UiRole::text), text) << "the floor: text the colour of windows is not drawn";
+  EXPECT_EQ(run.be.last.theme, "slate") << "the theme is not shared";
+  ASSERT_TRUE(run.until([&] { return run.at("shell.appearance.apps") == "Painter"; }))
+      << run.at("shell.appearance.apps");
+
+  // Reset all puts the theme's own back, whoever changed them.
+  put(run.app, "ui.t.shell.appearance.customise", "1");
+  run.press("Reset all");
+  EXPECT_EQ(run.role(UiRole::accent), accent);
+  EXPECT_EQ(run.chosen("colors.accent"), "");
+  EXPECT_EQ(run.chosen("colors.text"), "");
+  // ... and the application still reaches them.
+  put(run.app, "ui.t.includes.painter.again", "1");
+  EXPECT_TRUE(run.until([&] { return run.role(UiRole::accent) == "#a03070"; }))
+      << run.role(UiRole::accent) << run.result();
+}
+
+// ---- 12. installing a theme from a file (section 7.3) -------------------------------------------
+
+namespace {
+UiThemeInstall install(cvc::app &app, const fs::path &from, const fs::path &user,
+                       bool replace = false) {
+  UiThemeFolders f;
+  f.user = user.string();
+  return install_ui_theme(app, from.string(), f, replace);
+}
+// `theme_doc` with more of a theme: block at its end, or an icon (its thumbnail) in its meta:.
+std::string with(const std::string &doc, const std::string &more) { return doc + more; }
+std::string with_icon(std::string doc, const std::string &src) {
+  const std::string end = "min_libcvc: \"0.0.0\"";
+  return doc.replace(doc.find(end), end.size(), end + ", icons: [{ src: " + src + ", size: 64 }]");
+}
+// What is under `dir`, relative to it, in order.
+std::vector<std::string> tree_of(const fs::path &dir) {
+  std::vector<std::string> out;
+  std::error_code ec;
+  for (const fs::directory_entry &e : fs::recursive_directory_iterator(dir, ec))
+    if (e.is_regular_file())
+      out.push_back(e.path().lexically_relative(dir).generic_string());
+  std::sort(out.begin(), out.end());
+  return out;
+}
+} // namespace
+
+TEST(AppearanceInstall, AGoodThemeIsCopiedWithTheMediaItNames) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_install_good");
+  const fs::path user = dir / "config" / "themes";
+  cvc::app app;
+  register_cvc_uri_handler(app, {(kSource / "src" / "cvc" / "ariadne").string()});
+  const fs::path lone = write_doc(dir, "from/harbour.ari", theme_doc("Harbour", "#2f8fbf"));
+  const UiThemeInstall a = install(app, lone, user);
+  EXPECT_TRUE(a.ok) << a.error;
+  EXPECT_EQ(a.id, "harbour");
+  EXPECT_EQ(a.name, "Harbour");
+  EXPECT_TRUE(a.notes.empty()) << joined(a.notes);
+  EXPECT_EQ(tree_of(user), (std::vector<std::string>{"harbour.ari"}));
+
+  // One with a picture: a directory of its own, holding it and nothing else that was beside it.
+  write_doc(dir, "from/reef/media/sea.png", "not really a picture");
+  write_doc(dir, "from/reef/private.txt", "left where it is");
+  write_doc(dir, "from/reef/theme.ari", with_icon(theme_doc("Reef", "#e0607a"), "media/sea.png"));
+  const UiThemeInstall b = install(app, dir / "from" / "reef", user); // its directory will do
+  EXPECT_TRUE(b.ok) << b.error;
+  EXPECT_EQ(b.id, "reef");
+  EXPECT_EQ(tree_of(user),
+            (std::vector<std::string>{"harbour.ari", "reef/media/sea.png", "reef/theme.ari"}));
+  EXPECT_EQ(tree_of(user.parent_path()).size(), 3u) << "nothing left half copied";
+  UiThemeFolders f;
+  f.user = user.string();
+  const UiThemeCatalogue cat = scan_ui_themes(app, f);
+  ASSERT_NE(cat.find("reef"), nullptr) << joined(cat.warnings);
+  EXPECT_EQ(cat.find("reef")->source, "user");
+
+  // One of its id there already: kept, unless it is to be replaced; the folder's goes.
+  write_doc(dir, "from/reef/theme.ari", theme_doc("Reef", "#40c080"));
+  const UiThemeInstall again = install(app, dir / "from" / "reef" / "theme.ari", user);
+  EXPECT_FALSE(again.ok);
+  EXPECT_TRUE(again.exists);
+  EXPECT_NE(again.error.find("installed already"), std::string::npos) << again.error;
+  EXPECT_EQ(tree_of(user).size(), 3u);
+  const UiThemeInstall over = install(app, dir / "from" / "reef" / "theme.ari", user, true);
+  EXPECT_TRUE(over.ok) << over.error;
+  EXPECT_EQ(tree_of(user), (std::vector<std::string>{"harbour.ari", "reef.ari"}));
+  // Itself, from where it is installed.
+  EXPECT_FALSE(install(app, user / "reef.ari", user, true).ok);
+  EXPECT_EQ(tree_of(user), (std::vector<std::string>{"harbour.ari", "reef.ari"}));
+}
+
+TEST(AppearanceInstall, WhatIsRefusedAndWhatIsLeftOut) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_install_refused");
+  const fs::path user = dir / "themes";
+  cvc::app app;
+  register_cvc_uri_handler(app, {(kSource / "src" / "cvc" / "ariadne").string()});
+  const auto refused = [&](const fs::path &from, const std::string &why) {
+    const UiThemeInstall r = install(app, from, user);
+    EXPECT_FALSE(r.ok) << from;
+    EXPECT_FALSE(r.exists) << from;
+    EXPECT_NE(r.error.find(why), std::string::npos) << from << ": " << r.error;
+    EXPECT_TRUE(tree_of(user).empty()) << from;
+  };
+  // Media outside its directory.
+  write_doc(dir, "secret.png", "x");
+  refused(write_doc(dir, "from/out/theme.ari",
+                    with_icon(theme_doc("Out", "#e0607a"), "../../secret.png")),
+          "secret.png");
+  // Not a theme, not there, a built-in's id, no folder to install in.
+  refused(write_doc(dir, "from/notes.ari", std::string(kMeta) + "root:\n  - text: hi\n"), "theme");
+  refused(dir / "from" / "nowhere.ari", "nowhere.ari");
+  refused(write_doc(dir, "from/slate.ari", theme_doc("Mine", "#e0607a")), "slate");
+  EXPECT_FALSE(install_ui_theme(app, (dir / "from" / "notes.ari").string(), UiThemeFolders{}).ok);
+
+  // Fonts: installed without them, and said so; the catalogue reads it without them too.
+  write_doc(dir, "from/type/face.ttf", "not really a font");
+  write_doc(
+      dir, "from/type/theme.ari",
+      with(theme_doc("Type", "#e0607a"), "  fonts: { ui: { files: { regular: face.ttf } } }\n"));
+  const UiThemeInstall fonts = install(app, dir / "from" / "type", user);
+  EXPECT_TRUE(fonts.ok) << fonts.error;
+  EXPECT_TRUE(any_holds(fonts.notes, "font")) << joined(fonts.notes);
+  EXPECT_EQ(tree_of(user), (std::vector<std::string>{"type.ari"}));
+  UiThemeFolders f;
+  f.user = user.string();
+  const UiThemeCatalogue cat = scan_ui_themes(app, f);
+  ASSERT_NE(cat.find("type"), nullptr) << joined(cat.warnings);
+  EXPECT_EQ(cat.find("type")->read.theme.fonts.ui.regular, "");
+
+  // Built on a theme that is not here: installed, and named.
+  const UiThemeInstall child = install(
+      app, write_doc(dir, "from/cove.ari", with(theme_doc("Cove", "#e0607a"), "  base: bay\n")),
+      user);
+  EXPECT_TRUE(child.ok) << child.error;
+  EXPECT_EQ(child.missing_base, "bay");
+  // ... and on one that is.
+  const UiThemeInstall on = install(
+      app, write_doc(dir, "from/dune.ari", with(theme_doc("Dune", "#e0607a"), "  base: sand\n")),
+      user);
+  EXPECT_TRUE(on.ok) << on.error;
+  EXPECT_EQ(on.missing_base, "");
+}
+
+// The section's path field and Install, and Replace where one is there already.
+TEST(AppearanceInstall, FromTheSection) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_install_section");
+  const fs::path from = write_doc(dir, "from/harbour.ari", theme_doc("Harbour", "#2f8fbf"));
+  ShellRun run(dir / "themes");
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.buttons, "Install"); }))
+      << joined(run.be.buttons);
+  run.be.type["Theme document (a file)"] = "\"" + from.string() + "\""; // as Windows copies a path
+  run.frames(4);
+  run.press("Install");
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.buttons, "Harbour"); })) << run.result();
+  EXPECT_NE(run.result().find("Installed Harbour"), std::string::npos) << run.result();
+  EXPECT_EQ(run.be.last.theme, "default") << "installed, not picked";
+  EXPECT_EQ(run.at("shell.appearance.path"), "");
+  run.press("Harbour");
+  EXPECT_EQ(run.role(UiRole::accent), "#2f8fbf");
+
+  write_doc(dir, "from/harbour.ari", theme_doc("Harbour", "#40c080"));
+  run.be.type["Theme document (a file)"] = from.string();
+  run.frames(4);
+  run.press("Install");
+  EXPECT_NE(run.result().find("installed already"), std::string::npos) << run.result();
+  EXPECT_EQ(run.role(UiRole::accent), "#2f8fbf");
+  run.press("Replace");
+  ASSERT_TRUE(run.until([&] { return run.role(UiRole::accent) == "#40c080"; })) << run.result();
+  EXPECT_FALSE(run.be.saw(run.be.buttons, "Replace"));
+
+  run.be.type["Theme document (a file)"] =
+      write_doc(dir, "from/notes.ari", std::string(kMeta) + "root:\n  - text: hi\n").string();
+  run.frames(4);
+  run.press("Install");
+  EXPECT_NE(run.result().find("Not installed:"), std::string::npos) << run.result();
+}
+
+// A theme document opened as an application is offered for installing and mounts nothing; one an
+// application's own mounts: opens is refused, and no application calls the verb.
+TEST(AppearanceInstall, OpeningAThemeInTheShellOffersIt) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_install_offer");
+  const fs::path look = write_doc(dir, "from/harbour.ari", theme_doc("Harbour", "#2f8fbf"));
+  ShellRun run(dir / "themes");
+  put(run.app, "ui.t.tree.settings.open", "0");
+  run.frames(6);
+  EXPECT_FALSE(run.be.saw(run.be.windows, "Settings"));
+  run.art.run_program("(app-open \"" + look.generic_string() + "\")", [](const std::string &) {});
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.windows, "Settings"); }))
+      << run.mirror("offer");
+  EXPECT_TRUE(run.says("A theme was opened.")) << joined(run.be.texts);
+  EXPECT_EQ(fs::path(run.at("shell.appearance.path")).filename(), "harbour.ari");
+  EXPECT_EQ(run.mirror("offer"), "") << "taken";
+  EXPECT_TRUE(run.art.runtime().mounts().empty()) << "nothing mounted";
+  run.frames(4);
+  const cvc::state *apps = cvc::state::instance(run.app).findDescendant("ui.t.shell.apps");
+  EXPECT_TRUE(!apps || const_cast<cvc::state *>(apps)->childNames().empty()) << "its entry went";
+  run.press("Install");
+  ASSERT_TRUE(run.until([&] { return run.be.saw(run.be.buttons, "Harbour"); })) << run.result();
+  EXPECT_FALSE(run.says("A theme was opened."));
+
+  const fs::path sneaky =
+      write_doc(dir, "sneaky.ari",
+                "meta: { name: Sneaky, min_libcvc: \"0.0.0\" }\n"
+                "on_tick: |\n"
+                "  (state-set \"said\" (try (begin (appearance-install \"" +
+                    look.generic_string() +
+                    "\" #t) \"installed\") (catch (PermissionError e) \"refused\")))\n"
+                    "root:\n  - text: hi\n  - mounts: apps\n");
+  put(run.app, "ui.t.shell.apps.sneaky.catalog", "1");
+  put(run.app, "ui.t.includes.sneaky.apps.look.uri", look.generic_string());
+  put(run.app, "ui.t.shell.apps.sneaky.uri", sneaky.generic_string());
+  ASSERT_TRUE(run.until([&] { return run.at("includes.sneaky.said") != ""; }))
+      << run.at("shell.apps.sneaky.status") << run.at("shell.apps.sneaky.error") << run.result();
+  EXPECT_EQ(run.at("includes.sneaky.said"), "refused");
+  ASSERT_TRUE(run.until([&] { return run.at("includes.sneaky.apps.look.status") == "refused"; }))
+      << run.at("includes.sneaky.apps.look.status");
+  EXPECT_NE(run.at("includes.sneaky.apps.look.error").find("a theme, not an application"),
+            std::string::npos)
+      << run.at("includes.sneaky.apps.look.error");
+}
+
+// Two shells, each with its own themes folder: what one installs the other does not see.
+TEST(AppearanceInstall, TwoAppsInstallApart) {
+  SKIP_WITHOUT_YAML();
+  const TempPath dir("ariadne_install_two");
+  const fs::path from = write_doc(dir, "from/harbour.ari", theme_doc("Harbour", "#2f8fbf"));
+  ShellRun a(dir / "a"), b(dir / "b");
+  a.be.type["Theme document (a file)"] = from.string();
+  a.frames(8);
+  b.frames(8);
+  a.press("Install");
+  ASSERT_TRUE(a.until([&] { return a.be.saw(a.be.buttons, "Harbour"); })) << a.result();
+  b.frames(8);
+  EXPECT_FALSE(b.be.saw(b.be.buttons, "Harbour"));
+  EXPECT_TRUE(tree_of(dir / "b").empty());
 }
