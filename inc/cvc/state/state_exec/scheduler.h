@@ -291,6 +291,12 @@ public:
   std::size_t release_channels(const std::string &prefix) override;
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
+  host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
+  bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
+  bool admit_host_send(const std::string &key, std::uint64_t ticket) override;
+  host_receive_result host_receive(const std::string &key, host_take_fn take) override;
+  bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
+  bool post_call(std::function<void(scheduler_base &)> fn) override;
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
@@ -560,7 +566,8 @@ private:
 
   /// Per-path FIFO queue for messages sent when no receiver is waiting.
   std::unordered_map<std::string, std::queue<value_t>> pending_messages_;
-  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// IO-1: the keys with a policy or an end, or that a host waits on (channel_flow.h). Empty, every
+  /// message path takes
   /// today's way after one check.
   detail::channel_table channels_;
   // As async_scheduler's (IO-1).
@@ -580,6 +587,7 @@ private:
   // that doesn't (a copy).
   int deliver_local(const std::string &path, const value_t &msg, bool tee);
   detail::channel_table::entry &flow_entry(const std::string &key);
+  bool taker_waits(const std::string &key) const;
   bool copy_room(const std::string &key, std::size_t bytes) const;
   void tee_out(const channel_flow_policy &policy, const value_t &msg);
   send_gate check_tee_send(detail::channel_table::entry &e, const std::string &key,

@@ -73,6 +73,25 @@ bool group_scheduler_ref::release_channel(const std::string &key) {
 int group_scheduler_ref::deliver_past_capacity(const std::string &key, const value_t &msg) {
   return bound(group_).deliver_past_capacity(key, msg);
 }
+host_send_result group_scheduler_ref::host_send(const std::string &key, value_t msg,
+                                                host_sent_fn done) {
+  return bound(group_).host_send(key, std::move(msg), std::move(done));
+}
+bool group_scheduler_ref::cancel_host_send(const std::string &key, std::uint64_t ticket) {
+  return bound(group_).cancel_host_send(key, ticket);
+}
+bool group_scheduler_ref::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  return bound(group_).admit_host_send(key, ticket);
+}
+host_receive_result group_scheduler_ref::host_receive(const std::string &key, host_take_fn take) {
+  return bound(group_).host_receive(key, std::move(take));
+}
+bool group_scheduler_ref::cancel_host_receive(const std::string &key, std::uint64_t ticket) {
+  return bound(group_).cancel_host_receive(key, ticket);
+}
+bool group_scheduler_ref::post_call(std::function<void(scheduler_base &)> fn) {
+  return bound(group_).post_call(std::move(fn));
+}
 const channel_end *group_scheduler_ref::channel_closed(const std::string &key) const {
   return bound_const(group_).channel_closed(key);
 }

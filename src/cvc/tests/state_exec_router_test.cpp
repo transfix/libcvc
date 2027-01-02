@@ -542,6 +542,50 @@ TEST(RouterR, ARequeueGoesToTheEarliestWaiterOnly) {
   EXPECT_EQ(h.sched->pending_message_count("h.k"), 0u);
 }
 
+// IO-9b: a host that waits to receive (channel_flow.h) is a waiter too: a requeue goes to one, in
+// the order they wait, and is queued only when none does.
+TEST(RouterR, IO9b_ARequeueGoesToOneHostThatWaits) {
+  se::async_scheduler s;
+  std::vector<std::string> got;
+  const auto take = [&got](const std::string &name) {
+    return [&got, name](const value_t *m, const se::channel_end *) {
+      got.push_back(name + ":" + (m ? std::get<std::string>(m->v) : "end"));
+    };
+  };
+  using kind = se::host_receive_result::kind;
+  ASSERT_EQ(s.host_receive("k", take("first")).what, kind::waiting);
+  ASSERT_EQ(s.host_receive("k", take("second")).what, kind::waiting);
+  for (const char *m : {"a", "b", "c"}) {
+    ASSERT_TRUE(s.post_route(entry(route_kind::requeue, "k", str(m))));
+    s.drain_ingress();
+  }
+  EXPECT_EQ(got, (std::vector<std::string>{"first:a", "second:b"}));
+  EXPECT_EQ(drain_fifo(s, "k"), (std::vector<std::string>{"c"}));
+  EXPECT_FALSE(s.get_channel_stats("k").state) << "an undeclared key kept state for hosts gone";
+}
+
+// The same from end to end: a message on its way to a receiver in another group, killed meanwhile,
+// comes back to a home where a host has begun to wait.
+TEST(RouterR, IO9b_AMessageAKilledReceiverSendsBackReachesAHostThatWaits) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const int p = r.submit(kReceive);
+  r.pump();
+  h.pump(); // r's record
+  ASSERT_TRUE(h.sched->post_message("h.k", str("kept")));
+  h.pump(); // sent to r, which has not read it yet
+  std::vector<std::string> got;
+  const auto take = [&got](const value_t *m, const se::channel_end *) {
+    got.push_back(m ? std::get<std::string>(m->v) : "end");
+  };
+  ASSERT_EQ(h.sched->host_receive("h.k", take).what, se::host_receive_result::kind::waiting);
+  ASSERT_TRUE(r.sched->kill(p));
+  r.pump(); // stale: back to its home
+  h.pump();
+  EXPECT_EQ(got, (std::vector<std::string>{"kept"}));
+  EXPECT_EQ(h.sched->pending_message_count("h.k"), 0u);
+}
+
 // A deliver that a receiving group's done handle refuses is stale at once at the home (S2b.0a):
 // applied there as a requeue (the front of the FIFO, here), not lost. (A closed handle not done yet
 // takes it into its late queue, and the teardown sends it back as a stale one: S2b.R3.)

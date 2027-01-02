@@ -1512,7 +1512,9 @@ int scheduler::deliver_local(const std::string &path, const value_t &msg, bool t
   // cap (a program's send to it was refused or parked before this, so what is dropped here is a
   // host's or a `drop` policy's), and counts.
   detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(path);
-  if (woken == 0) {
+  // The hosts waiting on it (IO-9b), each given this one.
+  const std::size_t hosts = flow ? detail::channel_table::give(*flow, &msg, nullptr) : 0;
+  if (woken == 0 && hosts == 0) {
     auto &q = pending_messages_[path];
     if (flow && flow->policy) {
       const std::size_t bytes = detail::message_bytes(msg);
@@ -1539,7 +1541,9 @@ int scheduler::deliver_local(const std::string &path, const value_t &msg, bool t
     if (tee && flow->policy && !flow->policy->copies.empty())
       tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   }
-  return woken;
+  if (hosts > 0)
+    channels_.drop_bare(path); // an undeclared key keeps no state for a host that has its message
+  return woken + static_cast<int>(hosts);
 }
 
 std::optional<value_t> scheduler::pop_pending_message(const std::string &path) {
@@ -1601,8 +1605,8 @@ std::size_t scheduler::queued_bytes(const std::string &key) const {
 
 void scheduler::prune_senders(detail::channel_table::entry &e, const std::string &key) {
   for (auto it = e.senders.begin(); it != e.senders.end();) {
-    const process *p = procs_.find(it->pid);
-    if (p && parked_sender(*p, key)) {
+    const process *p = it->host == 0 ? procs_.find(it->pid) : nullptr;
+    if (it->host != 0 || (p && parked_sender(*p, key))) { // a host waits until it is told
       ++it;
       continue;
     }
@@ -1640,6 +1644,8 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
     ++e->sent;
     if (process *p = procs_.find(next.pid))
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    if (next.done)
+      next.done(true); // a host's (IO-9b)
   }
 }
 
@@ -1674,7 +1680,7 @@ send_gate scheduler::check_send(const std::string &key, std::size_t bytes) {
     return send_gate::open;
   if (!e->policy->copies.empty())
     return check_tee_send(*e, key, bytes); // IO-1b
-  if (procs_.receivers_on(key) > 0)
+  if (taker_waits(key))
     return send_gate::open; // a receiver takes it
   if (!e->senders.empty())
     prune_senders(*e, key);
@@ -1725,6 +1731,7 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   procs_.take_receivers(key, list);
   for (process *p : list)
     answer_closed(*p, found->end);
+  detail::channel_table::give(*found, nullptr, &found->end); // the hosts waiting on it
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
@@ -1739,16 +1746,19 @@ std::size_t scheduler::release_channels(const std::string &prefix) {
   if (channels_.empty())
     return 0;
   auto taken = channels_.take_under(prefix);
-  for (auto &[key, e] : taken)
-    wake_senders_closed(e.senders, key, detail::released_end());
+  for (auto &[key, e] : taken) {
+    const channel_end released = detail::released_end();
+    detail::channel_table::give(e, nullptr, &released);
+    wake_senders_closed(e.senders, key, released);
+  }
   if (!taken.empty())
     admit_all_tees(); // IO-1b: a released copy paces no more
   return taken.size();
 }
 
 bool scheduler::release_channel(const std::string &key) {
-  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
-    return false; // a process waits on it, to receive or to send
+  if (taker_waits(key) || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process, or a host, waits on it, to receive or to send
   bool paced = false;
   if (!channels_.empty())
     if (detail::channel_table::entry *e = channels_.find(key)) {
@@ -1767,7 +1777,7 @@ bool scheduler::release_channel(const std::string &key) {
 int scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
   check_not_in_kernel("scheduler::deliver_past_capacity");
   detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(key);
-  if (!flow || !flow->policy || flow->closed || procs_.receivers_on(key) > 0)
+  if (!flow || !flow->policy || flow->closed || taker_waits(key))
     return deliver_to_receivers(key, msg);
   // No receiver waits (deliver_to_receivers would queue it, or drop it for want of room): queue
   // it whatever the room, counted as sent (IO-Q3 (a)).
@@ -1806,11 +1816,18 @@ detail::channel_table::entry &scheduler::flow_entry(const std::string &key) {
   return e;
 }
 
+bool scheduler::taker_waits(const std::string &key) const {
+  if (procs_.receivers_on(key) > 0)
+    return true;
+  const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
+  return e && !e->takers.empty(); // a host's (IO-9b)
+}
+
 bool scheduler::copy_room(const std::string &key, std::size_t bytes) const {
   const detail::channel_table::entry *e = channels_.find(key);
   if (!e || e->closed || !e->policy || e->policy->full != channel_full::wait)
     return true; // undeclared, closed, drop or refuse: a full one drops the copy, and counts it
-  if (procs_.receivers_on(key) > 0)
+  if (taker_waits(key))
     return true;
   return detail::channel_table::fits(*e, pending_message_count(key), bytes);
 }
@@ -1825,8 +1842,7 @@ send_gate scheduler::check_tee_send(detail::channel_table::entry &e, const std::
                                     std::size_t bytes) {
   if (!e.senders.empty())
     prune_senders(e, key);
-  if (procs_.receivers_on(key) == 0 &&
-      !detail::channel_table::fits(e, pending_message_count(key), bytes)) {
+  if (!taker_waits(key) && !detail::channel_table::fits(e, pending_message_count(key), bytes)) {
     switch (e.policy->full) {
     case channel_full::drop:
       return send_gate::open; // deliver_to_receivers drops it, and counts it
@@ -1850,6 +1866,8 @@ bool scheduler::admit_head(const std::string &key) {
   if (!e || e->closed)
     return false;
   while (!e->senders.empty()) {
+    if (e->senders.front().host != 0)
+      break; // a host's waits until it is told
     const int pid = e->senders.front().pid;
     if (const process *p = procs_.find(pid); p && parked_sender(*p, key))
       break;
@@ -1864,8 +1882,8 @@ bool scheduler::admit_head(const std::string &key) {
     for (const std::string &c : e->policy->copies)
       if (!copy_room(c, bytes))
         return false;
-  const bool room = procs_.receivers_on(key) > 0 ||
-                    detail::channel_table::fits(*e, pending_message_count(key), bytes);
+  const bool room =
+      taker_waits(key) || detail::channel_table::fits(*e, pending_message_count(key), bytes);
   if (!room && (!e->policy || e->policy->full == channel_full::wait))
     return false;
   detail::channel_table::parked next = std::move(e->senders.front());
@@ -1878,6 +1896,8 @@ bool scheduler::admit_head(const std::string &key) {
     deliver_local(key, next.msg, /*tee=*/true);
     if (p) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    if (next.done)
+      next.done(true);
     return true;
   }
   if (e->policy->full == channel_full::drop) {
@@ -1900,6 +1920,8 @@ bool scheduler::admit_head(const std::string &key) {
                                                                   : value_t(std::string())},
                                {"reason", value_t(std::string("full"))}}));
   }
+  if (next.done)
+    next.done(true); // over, by the channel's own policy
   return true;
 }
 
@@ -1938,6 +1960,11 @@ void scheduler::admit_all_tees() {
 void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
                                     const std::string &key, const channel_end &end) {
   for (detail::channel_table::parked &s : senders) {
+    if (s.host != 0) {
+      if (s.done)
+        s.done(false);
+      continue;
+    }
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
       if (const std::string *on = channels_.parked_on(s.pid); on && *on == key)
@@ -1960,6 +1987,80 @@ void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &s
     wake_with(*p, closed);
   }
   senders.clear();
+}
+
+// A host's ends (IO-9b; ARIADNE_STDIO.md 5.10).
+
+host_send_result scheduler::host_send(const std::string &key, value_t msg, host_sent_fn done) {
+  check_not_in_kernel("scheduler::host_send");
+  verify_pump_owner(*this, "scheduler::host_send");
+  using kind = host_send_result::kind;
+  const std::size_t bytes = detail::message_bytes(msg);
+  switch (check_send(key, bytes)) {
+  case send_gate::closed:
+    return {kind::closed, 0};
+  case send_gate::full:
+    return {kind::full, 0};
+  case send_gate::park: {
+    const std::uint64_t ticket = channels_.park_host(key, std::move(msg), bytes, std::move(done));
+    ++channels_.get(key).waited;
+    return {kind::parked, ticket};
+  }
+  case send_gate::open:
+    break;
+  }
+  deliver_to_receivers(key, msg);
+  return {kind::taken, 0};
+}
+
+bool scheduler::cancel_host_send(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "scheduler::cancel_host_send");
+  if (!channels_.cancel_host(key, ticket))
+    return false;
+  // A sender behind it may fit where it did not.
+  channel_popped(key, 0);
+  return true;
+}
+
+bool scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_past_capacity(key, next->msg);
+  if (next->done)
+    next->done(true);
+  return true;
+}
+
+host_receive_result scheduler::host_receive(const std::string &key, host_take_fn take) {
+  check_not_in_kernel("scheduler::host_receive");
+  verify_pump_owner(*this, "scheduler::host_receive");
+  using kind = host_receive_result::kind;
+  host_receive_result r;
+  if (std::optional<value_t> msg = pop_pending_message(key)) {
+    r.what = kind::message;
+    r.msg = std::move(*msg);
+  } else if (const channel_end *end = channel_closed(key)) {
+    r.what = kind::closed;
+    r.end = *end;
+  } else {
+    r.what = kind::waiting;
+    r.ticket = channels_.wait_host(flow_entry(key), std::move(take));
+  }
+  return r;
+}
+
+bool scheduler::cancel_host_receive(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "scheduler::cancel_host_receive");
+  return channels_.cancel_taker(key, ticket);
+}
+
+bool scheduler::post_call(std::function<void(scheduler_base &)> fn) {
+  control_cmd cmd;
+  cmd.what = control_cmd::kind::query;
+  cmd.query = std::move(fn);
+  return post_control(-1, std::move(cmd)); // a query names no process
 }
 
 const channel_end *scheduler::channel_closed(const std::string &key) const {
@@ -1991,9 +2092,12 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
   if (e->policy)
     s.policy = *e->policy;
   s.bytes = e->bytes;
-  for (const detail::channel_table::parked &p : e->senders)
-    if (const process *proc = procs_.find(p.pid); proc && parked_sender(*proc, key))
+  s.receivers += e->takers.size();
+  for (const detail::channel_table::parked &p : e->senders) {
+    const process *const proc = p.host == 0 ? procs_.find(p.pid) : nullptr;
+    if (p.host != 0 || (proc && parked_sender(*proc, key)))
       ++s.senders;
+  }
   s.sent = e->sent;
   s.dropped = e->dropped;
   s.refused = e->refused;

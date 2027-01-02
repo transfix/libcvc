@@ -3,12 +3,15 @@
 // (msg-stats). Each case runs on both schedulers: the sync one (cvc exec, the coordinator) and the
 // async stackless one (Ariadne).
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -17,6 +20,7 @@
 #include <cvc/state/state_message_bus.h>
 #include <functional>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -1268,6 +1272,422 @@ TYPED_TEST(ChannelFlow, ATeeSendThatCantParkNamesTheFullCopy) {
   EXPECT_EQ(this->text(pid).find("the channel 'p' is full"), std::string::npos) << this->text(pid);
   EXPECT_EQ(this->sched.pending_message_count(p), 1u);
   EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// --- A host's ends (IO-9b, 5.10): a sender that waits its turn, and a receiver ---
+
+// What a host noted of its sends and receives: a callback may do no more than that.
+struct HostEnd {
+  std::vector<std::string> told; // "taken:<name>", "lost:<name>", "msg:<text>", "end:<code>"
+  host_sent_fn sent(const std::string &name) {
+    return [this, name](bool taken) { told.push_back((taken ? "taken:" : "lost:") + name); };
+  }
+  host_take_fn take() {
+    return [this](const value_t *msg, const channel_end *end) {
+      if (msg && !end)
+        told.push_back("msg:" + text_of(*msg));
+      else if (end && !msg)
+        told.push_back("end:" + end->code + ":" + end->reason);
+      else
+        told.push_back("neither, or both");
+    };
+  }
+  // A host's own message is its text; a msg-send's is an envelope with a payload.
+  static std::string text_of(const value_t &v) {
+    if (const auto *s = std::get_if<std::string>(&v.v))
+      return *s;
+    const value_t *p = field(v, "payload");
+    const auto *s = p ? std::get_if<std::string>(&p->v) : nullptr;
+    return s ? *s : "<" + v.type_name() + ">";
+  }
+};
+using sent_kind = host_send_result::kind;
+using recv_kind = host_receive_result::kind;
+value_t host_text(const std::string &s) { return value_t(s); }
+
+// Five receives of a channel a host writes text to, joined.
+constexpr const char *kFiveReceives = R"S((begin
+    (defun one () (let ((m (msg-recv "p"))) (if (is-string m) m (get-attr m "payload"))))
+    (set a (one)) (set b (one)) (set c (one)) (set d (one)) (set e (one))
+    (str-concat a b c d e)))S";
+
+// The first of IO-9b's two open points: a parked host send is no process (its pid would be -1),
+// and what drops the sends of processes that are gone must leave it.
+TYPED_TEST(ChannelFlow, AParkedHostSendIsNotDroppedAsADeadProcesss) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  HostEnd host;
+  EXPECT_EQ(this->sched.host_send(this->key("p"), host_text("a"), host.sent("a")).what,
+            sent_kind::taken);
+  const host_send_result b = this->sched.host_send(this->key("p"), host_text("b"), host.sent("b"));
+  EXPECT_EQ(b.what, sent_kind::parked);
+  EXPECT_NE(b.ticket, 0u);
+  // A second host's (another program's output to the same channel), then a program's own send,
+  // whose check looks for senders that are gone, then a killed one's.
+  const host_send_result c = this->sched.host_send(this->key("p"), host_text("c"), host.sent("c"));
+  EXPECT_EQ(c.what, sent_kind::parked);
+  EXPECT_NE(c.ticket, b.ticket);
+  const int dead = this->start(R"S((msg-send "p" "never"))S");
+  this->run();
+  const int d = this->start(R"S((begin (msg-send "p" "d") "d sent"))S");
+  this->run();
+  ASSERT_TRUE(this->sched.kill(dead));
+  EXPECT_EQ(this->sched.check_send(this->key("p"), 1), send_gate::park);
+  channel_stats s = this->sched.get_channel_stats(this->key("p"));
+  EXPECT_EQ(s.senders, 3u) << "b, c and d";
+  EXPECT_EQ(s.queued, 1u);
+  EXPECT_EQ(s.waited, 4u);
+  EXPECT_TRUE(host.told.empty()) << "a send that is over at once is the result's alone";
+
+  this->start(R"S((msg-send "p" "e"))S");
+  const int r = this->start(kFiveReceives);
+  this->run();
+  EXPECT_EQ(this->text(r), "abcde") << "in the order they came";
+  EXPECT_EQ(this->text(d), "d sent");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:b", "taken:c"})) << "each told once";
+  s = this->sched.get_channel_stats(this->key("p"));
+  EXPECT_EQ(s.senders, 0u);
+  EXPECT_EQ(s.sent, 5u);
+  EXPECT_EQ(s.dropped, 0u);
+}
+
+// Two hosts' sends parked on two channels: with a pid between them, the second park would take
+// the first's place.
+TYPED_TEST(ChannelFlow, HostSendsParkOnTwoChannelsAtOnce) {
+  HostEnd host;
+  for (const char *name : {"out", "err"}) {
+    ASSERT_TRUE(this->sched.declare_channel(this->key(name), {1, false, channel_full::wait}));
+    ASSERT_EQ(this->sched.host_send(this->key(name), host_text(name), nullptr).what,
+              sent_kind::taken);
+    ASSERT_EQ(
+        this->sched.host_send(this->key(name), host_text(std::string(name) + "2"), host.sent(name))
+            .what,
+        sent_kind::parked);
+  }
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("out")).senders, 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("err")).senders, 1u);
+  const int r = this->start(R"S((begin
+    (set a (msg-recv "err")) (set b (msg-recv "err"))
+    (set c (msg-recv "out")) (set d (msg-recv "out")) (str-concat a b c d)))S");
+  this->run();
+  EXPECT_EQ(this->text(r), "errerr2outout2");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:err", "taken:out"}));
+}
+
+TYPED_TEST(ChannelFlow, AHostSendWaitsBehindTheProgramsParkedBeforeIt) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  HostEnd host;
+  this->start(R"S((begin (msg-send "p" "a") (msg-send "p" "b")))S"); // b parks
+  this->run();
+  ASSERT_EQ(this->sched.host_send(this->key("p"), host_text("c"), host.sent("c")).what,
+            sent_kind::parked);
+  this->start(R"S((msg-send "p" "d"))S");
+  this->run();
+  ASSERT_EQ(this->sched.host_send(this->key("p"), host_text("e"), host.sent("e")).what,
+            sent_kind::parked);
+  const int r = this->start(kFiveReceives);
+  this->run();
+  EXPECT_EQ(this->text(r), "abcde");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:c", "taken:e"}));
+}
+
+// A byte capacity bounds what a host has queued, and a message larger than it still passes alone.
+TYPED_TEST(ChannelFlow, AHostSendIsHeldByAByteCapacity) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {10, true, channel_full::wait}));
+  HostEnd host;
+  const auto send = [&](std::size_t n, const char *name) {
+    return this->sched.host_send(this->key("p"), host_text(std::string(n, 'x')), host.sent(name))
+        .what;
+  };
+  EXPECT_EQ(send(25, "large"), sent_kind::taken) << "alone in an empty queue";
+  EXPECT_EQ(send(1, "one"), sent_kind::parked);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).bytes, 25u);
+  EXPECT_TRUE(this->sched.pop_pending_message(this->key("p")).has_value());
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:one"}));
+  EXPECT_EQ(send(9, "nine"), sent_kind::taken);
+  EXPECT_EQ(send(1, "over"), sent_kind::parked);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).bytes, 10u);
+}
+
+TYPED_TEST(ChannelFlow, ACloseTellsAParkedHostSendAndALaterOneHearsClosed) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  HostEnd host;
+  this->sched.host_send(this->key("p"), host_text("a"), nullptr);
+  this->sched.host_send(this->key("p"), host_text("b"), host.sent("b"));
+  EXPECT_EQ(this->sched.close_channel(this->key("p"), "done", ""), 1);
+  EXPECT_EQ(host.told, (std::vector<std::string>{"lost:b"}));
+  EXPECT_EQ(this->sched.host_send(this->key("p"), host_text("c"), host.sent("c")).what,
+            sent_kind::closed);
+  const int r =
+      this->start(R"S((begin (set a (msg-recv "p")) (json-encode (list a (msg-recv "p")))))S");
+  this->run();
+  EXPECT_EQ(this->text(r), R"(["a",null])") << "what was taken is drained, then the end";
+  EXPECT_EQ(host.told.size(), 1u);
+}
+
+TYPED_TEST(ChannelFlow, AReleaseTellsAParkedHostSendAndAKeyIsNotForgottenUnderOne) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  HostEnd host;
+  this->sched.host_send(this->key("p"), host_text("a"), nullptr);
+  this->sched.host_send(this->key("p"), host_text("b"), host.sent("b"));
+  EXPECT_FALSE(this->sched.release_channel(this->key("p"))) << "a host is parked on it";
+  EXPECT_TRUE(host.told.empty());
+  EXPECT_EQ(this->sched.release_channels("doc.channels."), 1u); // the document goes
+  EXPECT_EQ(host.told, (std::vector<std::string>{"lost:b"}));
+  EXPECT_TRUE(this->sched.release_channel(this->key("p")));
+  EXPECT_EQ(this->sched.pending_message_count(this->key("p")), 0u);
+}
+
+// A cancelled send is gone: its host is not told, and the sender behind it, which may be smaller,
+// is not held by it any more.
+TYPED_TEST(ChannelFlow, ACancelledHostSendIsForgottenAndTheNextGoesOn) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {10, true, channel_full::wait}));
+  HostEnd host;
+  this->sched.host_send(this->key("p"), host_text("12345"), nullptr);
+  const host_send_result big =
+      this->sched.host_send(this->key("p"), host_text("1234567"), host.sent("big"));
+  const host_send_result little =
+      this->sched.host_send(this->key("p"), host_text("ab"), host.sent("little"));
+  ASSERT_EQ(big.what, sent_kind::parked);
+  ASSERT_EQ(little.what, sent_kind::parked) << "behind the big one, though it would fit";
+  EXPECT_FALSE(this->sched.cancel_host_send(this->key("other"), big.ticket));
+  EXPECT_FALSE(this->sched.cancel_host_send(this->key("p"), 0));
+  EXPECT_TRUE(this->sched.cancel_host_send(this->key("p"), big.ticket));
+  EXPECT_FALSE(this->sched.cancel_host_send(this->key("p"), big.ticket)) << "once";
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:little"}));
+  EXPECT_FALSE(this->sched.cancel_host_send(this->key("p"), little.ticket)) << "it was taken";
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).bytes, 7u);
+}
+
+// A host lets its own parked send go whatever the room, as when the program it speaks for has ended
+// and its reader may never come. It is queued past the capacity, in its turn among what is queued,
+// counted and copied as any other; what is parked behind it waits on.
+TYPED_TEST(ChannelFlow, AHostsParkedSendMayGoPastTheCapacity) {
+  channel_flow_policy copied{5, true, channel_full::wait};
+  copied.copies = {this->key("log")};
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), copied));
+  HostEnd host;
+  this->sched.host_send(this->key("p"), host_text("12345"), nullptr);
+  const host_send_result last =
+      this->sched.host_send(this->key("p"), host_text("the rest"), host.sent("last"));
+  const host_send_result behind =
+      this->sched.host_send(this->key("p"), host_text("ab"), host.sent("behind"));
+  ASSERT_EQ(last.what, sent_kind::parked);
+  ASSERT_EQ(behind.what, sent_kind::parked);
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("other"), last.ticket));
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("p"), 0));
+  EXPECT_TRUE(this->sched.admit_host_send(this->key("p"), last.ticket));
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("p"), last.ticket)) << "once";
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:last"}));
+  const channel_stats s = this->sched.get_channel_stats(this->key("p"));
+  EXPECT_EQ(s.bytes, 13u);
+  EXPECT_EQ(s.sent, 2u);
+  EXPECT_EQ(s.senders, 1u);
+  EXPECT_EQ(this->sched.pending_message_count(this->key("log")), 2u);
+  const int r =
+      this->start(R"S((json-encode (list (msg-recv "p") (msg-recv "p") (msg-recv "p"))))S");
+  this->run();
+  EXPECT_EQ(this->text(r), R"(["12345","the rest","ab"])");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:last", "taken:behind"}));
+}
+
+// A host's send on a key with no policy keeps today's cap and makes no state (R8); on a `drop` one
+// it is dropped and counted, on a `refuse` one refused and counted. None of them waits.
+TYPED_TEST(ChannelFlow, AHostSendKeepsTheOtherRules) {
+  HostEnd host;
+  for (int i = 0; i < 1030; ++i)
+    ASSERT_EQ(this->sched.host_send(this->key("q"), host_text("x"), host.sent("q")).what,
+              sent_kind::taken);
+  EXPECT_EQ(this->sched.pending_message_count(this->key("q")), 1024u);
+  EXPECT_FALSE(this->sched.get_channel_stats(this->key("q")).state);
+
+  ASSERT_TRUE(this->sched.declare_channel(this->key("log"), {1, false, channel_full::drop}));
+  ASSERT_TRUE(this->sched.declare_channel(this->key("job"), {1, false, channel_full::refuse}));
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(this->sched.host_send(this->key("log"), host_text("x"), host.sent("log")).what,
+              sent_kind::taken);
+    EXPECT_EQ(this->sched.host_send(this->key("job"), host_text("x"), host.sent("job")).what,
+              i == 0 ? sent_kind::taken : sent_kind::full);
+  }
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("log")).dropped, 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("job")).refused, 1u);
+  EXPECT_TRUE(host.told.empty());
+}
+
+TYPED_TEST(ChannelFlow, AHostReceivesTheNextMessageOnce) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("in"), {1, false, channel_full::wait}));
+  HostEnd host;
+  const host_receive_result w = this->sched.host_receive(this->key("in"), host.take());
+  ASSERT_EQ(w.what, recv_kind::waiting);
+  EXPECT_NE(w.ticket, 0u);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("in")).receivers, 1u);
+  // The first goes to the host, whatever the room; the second is queued, the third parks.
+  const int s = this->start(R"S((begin
+    (msg-send "in" "a") (msg-send "in" "b") (msg-send "in" "c") "sent"))S");
+  this->run();
+  EXPECT_EQ(host.told, (std::vector<std::string>{"msg:a"}));
+  EXPECT_EQ(this->waiting_on(s), "send " + this->key("in"));
+  EXPECT_FALSE(this->sched.cancel_host_receive(this->key("in"), w.ticket)) << "it was given one";
+  // Each receive makes room, as a program's does.
+  host_receive_result r = this->sched.host_receive(this->key("in"), host.take());
+  ASSERT_EQ(r.what, recv_kind::message);
+  EXPECT_EQ(HostEnd::text_of(r.msg), "b");
+  EXPECT_EQ(r.ticket, 0u);
+  this->run();
+  EXPECT_EQ(this->text(s), "sent");
+  r = this->sched.host_receive(this->key("in"), host.take());
+  ASSERT_EQ(r.what, recv_kind::message);
+  EXPECT_EQ(HostEnd::text_of(r.msg), "c");
+  EXPECT_EQ(host.told.size(), 1u);
+}
+
+TYPED_TEST(ChannelFlow, AHostReceiveHearsTheEnd) {
+  HostEnd host;
+  ASSERT_EQ(this->sched.host_receive(this->key("in"), host.take()).what, recv_kind::waiting);
+  this->start(R"S((msg-close "in" "gone" "the writer left"))S");
+  this->run();
+  EXPECT_EQ(host.told, (std::vector<std::string>{"end:gone:the writer left"}));
+  const host_receive_result r = this->sched.host_receive(this->key("in"), host.take());
+  EXPECT_EQ(r.what, recv_kind::closed);
+  EXPECT_EQ(r.end.code, "gone");
+  EXPECT_EQ(r.end.reason, "the writer left");
+  // What was queued before a close is drained first.
+  this->start(R"S((begin (msg-send "in2" "last") (msg-close "in2")))S");
+  this->run();
+  EXPECT_EQ(this->sched.host_receive(this->key("in2"), host.take()).what, recv_kind::message);
+  EXPECT_EQ(this->sched.host_receive(this->key("in2"), host.take()).what, recv_kind::closed);
+  EXPECT_EQ(host.told.size(), 1u);
+}
+
+// A host that waits on an undeclared key makes state for it only while it waits (R8).
+TYPED_TEST(ChannelFlow, AHostReceiveLeavesAnUndeclaredKeyAsItWas) {
+  HostEnd host;
+  const std::string key = this->key("q");
+  host_receive_result w = this->sched.host_receive(key, host.take());
+  ASSERT_EQ(w.what, recv_kind::waiting);
+  EXPECT_FALSE(this->sched.release_channel(key)) << "a host waits on it";
+  EXPECT_FALSE(this->sched.get_channel_stats(key).declared);
+  EXPECT_TRUE(this->sched.cancel_host_receive(key, w.ticket));
+  EXPECT_FALSE(this->sched.cancel_host_receive(key, w.ticket));
+  EXPECT_FALSE(this->sched.get_channel_stats(key).state);
+  w = this->sched.host_receive(key, host.take());
+  ASSERT_EQ(w.what, recv_kind::waiting);
+  this->start(R"S((begin (msg-send "q" "a") (msg-send "q" "b")))S");
+  this->run();
+  EXPECT_EQ(host.told, (std::vector<std::string>{"msg:a"}));
+  EXPECT_FALSE(this->sched.get_channel_stats(key).state);
+  EXPECT_EQ(this->sched.pending_message_count(key), 1u);
+  EXPECT_TRUE(this->sched.release_channel(key));
+  // A document that goes tells the host that waits on one of its keys.
+  ASSERT_EQ(this->sched.host_receive(key, host.take()).what, recv_kind::waiting);
+  EXPECT_EQ(this->sched.release_channels("doc.channels."), 1u);
+  EXPECT_EQ(host.told.back(), "end:gone:the channel was released");
+}
+
+// A message goes to every receiver waiting, whichever it is, as it does to two processes.
+TYPED_TEST(ChannelFlow, AHostAndAProgramWaitingBothReceive) {
+  HostEnd host;
+  const int r = this->start(R"S((get-attr (msg-recv "q") "payload"))S");
+  this->run();
+  ASSERT_EQ(this->sched.host_receive(this->key("q"), host.take()).what, recv_kind::waiting);
+  ASSERT_EQ(this->sched.host_receive(this->key("q"), host.take()).what, recv_kind::waiting);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("q")).receivers, 3u);
+  this->start(R"S((msg-send "q" "both"))S");
+  this->run();
+  EXPECT_EQ(this->text(r), "both");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"msg:both", "msg:both"}));
+  EXPECT_EQ(this->sched.pending_message_count(this->key("q")), 0u);
+}
+
+// IO-1b: a tee's `wait` copy paces a host's send as it does a program's, and a host that waits on
+// the copy gives it room.
+TYPED_TEST(ChannelFlow, ATeesCopyPacesAHostSend) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("copy"), {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"),
+                                          tee_flow(8, channel_full::wait, {this->key("copy")})));
+  HostEnd host;
+  ASSERT_EQ(this->sched.host_send(this->key("p"), host_text("a"), nullptr).what, sent_kind::taken);
+  ASSERT_EQ(this->sched.host_send(this->key("p"), host_text("b"), host.sent("b")).what,
+            sent_kind::parked)
+      << "the copy is full";
+  EXPECT_TRUE(this->sched.pop_pending_message(this->key("copy")).has_value());
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:b"}));
+  ASSERT_EQ(this->sched.host_send(this->key("p"), host_text("c"), host.sent("c")).what,
+            sent_kind::parked);
+  EXPECT_EQ(this->sched.release_channels(this->key("p")), 1u);
+  EXPECT_EQ(host.told.back(), "lost:c");
+}
+
+// post_call is how a host's own thread reaches the scheduler: it runs there, in order, and wakes a
+// run with nothing to do.
+TYPED_TEST(ChannelFlow, APostedCallRunsOnTheSchedulersThread) {
+  const int r = this->start(R"S((begin (set a (msg-recv "q")) (str-concat a (msg-recv "q"))))S");
+  this->run();
+  std::thread::id ran;
+  scheduler_base *given = nullptr;
+  std::thread poster([&] {
+    EXPECT_TRUE(this->sched.post_call([&](scheduler_base &s) {
+      ran = std::this_thread::get_id();
+      given = &s;
+      s.host_send(this->key("q"), host_text("1"), nullptr);
+    }));
+    EXPECT_TRUE(this->sched.post_call(
+        [&](scheduler_base &s) { s.host_send(this->key("q"), host_text("2"), nullptr); }));
+  });
+  this->run_until_done(r, 10.0);
+  poster.join();
+  EXPECT_EQ(this->text(r), "12");
+  EXPECT_EQ(ran, std::this_thread::get_id());
+  EXPECT_EQ(given, &this->sched);
+}
+
+// A producer on its own thread that has at most one send under way, as a program's output does:
+// everything arrives, in order, and no more than the capacity is ever queued.
+TYPED_TEST(ChannelFlow, AHostThatSendsOneAtATimeIsHeldByASlowReader) {
+  constexpr int kMessages = 400;
+  constexpr std::size_t kSize = 100, kCapacity = 1000;
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {kCapacity, true, channel_full::wait}));
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool over = true;
+  std::size_t most = 0, waits = 0;
+  std::thread producer([&] {
+    for (int i = 0; i < kMessages; ++i) {
+      std::unique_lock<std::mutex> lock(mutex);
+      if (!cv.wait_for(lock, std::chrono::seconds(20), [&] { return over; }))
+        return;
+      over = false;
+      lock.unlock();
+      const auto next = [&] {
+        std::lock_guard<std::mutex> l(mutex);
+        over = true;
+        cv.notify_all();
+      };
+      this->sched.post_call([&, i, next](scheduler_base &s) {
+        value_t msg = make_dict({{"n", value_t(static_cast<std::int64_t>(i))},
+                                 {"payload", value_t(std::string(kSize, '.'))}});
+        const auto sent = s.host_send(this->key("p"), std::move(msg), [next](bool) { next(); });
+        most = std::max(most, s.get_channel_stats(this->key("p")).bytes);
+        if (sent.what == sent_kind::parked)
+          ++waits;
+        else
+          next();
+      });
+    }
+  });
+  const int r = this->start(R"S((begin
+    (set i 0) (set wrong 0)
+    (while (< i 400) (begin
+      (if (== (% i 50) 0) (sleep 0.01) nil)
+      (set m (msg-recv "p"))
+      (if (== (get-attr m "n") i) nil (set wrong (+ wrong 1)))
+      (set i (+ i 1))))
+    (json-encode (list i wrong))))S");
+  this->run_until_done(r, 30.0);
+  producer.join();
+  EXPECT_EQ(this->text(r), "[400,0]") << this->error(r);
+  EXPECT_LE(most, kCapacity);
+  EXPECT_GT(waits, 0u) << "the producer never waited: this proved nothing";
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).dropped, 0u);
 }
 
 // The table keeps which primaries copy into a key, so making a copy's entry reads them, not every

@@ -190,6 +190,71 @@ void channel_table::park(const std::string &key, parked p) {
   get(key).senders.push_back(std::move(p));
 }
 
+std::uint64_t channel_table::park_host(const std::string &key, value_t msg, std::size_t bytes,
+                                       host_sent_fn done) {
+  parked p;
+  p.msg = std::move(msg);
+  p.bytes = bytes;
+  p.seq = ++park_seq_;
+  p.host = ++host_ticket_;
+  p.done = std::move(done);
+  const std::uint64_t ticket = p.host;
+  get(key).senders.push_back(std::move(p)); // never in parked_, which a pid finds
+  return ticket;
+}
+
+std::optional<channel_table::parked> channel_table::take_host(const std::string &key,
+                                                              std::uint64_t ticket) {
+  if (entry *const e = ticket != 0 ? find(key) : nullptr)
+    for (auto it = e->senders.begin(); it != e->senders.end(); ++it)
+      if (it->host == ticket) {
+        std::optional<parked> taken(std::move(*it));
+        e->senders.erase(it);
+        return taken;
+      }
+  return std::nullopt;
+}
+
+std::uint64_t channel_table::wait_host(entry &e, host_take_fn take) {
+  e.takers.push_back({++host_ticket_, std::move(take)});
+  return host_ticket_;
+}
+
+bool channel_table::cancel_taker(const std::string &key, std::uint64_t ticket) {
+  entry *const e = ticket != 0 ? find(key) : nullptr;
+  if (!e || std::erase_if(e->takers, [ticket](const taker &t) { return t.ticket == ticket; }) == 0)
+    return false;
+  drop_bare(key);
+  return true;
+}
+
+std::size_t channel_table::give(entry &e, const value_t *msg, const channel_end *end) {
+  std::vector<taker> takers;
+  takers.swap(e.takers); // each waits for one
+  for (const taker &t : takers)
+    if (t.take)
+      t.take(msg, end);
+  return takers.size();
+}
+
+bool channel_table::give_one(const std::string &key, const value_t &msg) {
+  entry *const e = find(key);
+  if (!e || e->takers.empty())
+    return false;
+  const taker first = std::move(e->takers.front());
+  e->takers.erase(e->takers.begin());
+  if (first.take)
+    first.take(&msg, nullptr);
+  drop_bare(key);
+  return true;
+}
+
+void channel_table::drop_bare(const std::string &key) {
+  const entry *const e = find(key);
+  if (e && !e->policy && !e->closed && e->senders.empty() && e->takers.empty() && e->pacing.empty())
+    erase(key);
+}
+
 bool channel_table::any_under(const std::string &root) const {
   if (root.empty())
     return !map_.empty();

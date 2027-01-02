@@ -1641,13 +1641,16 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   const int woken = static_cast<int>(list.size());
   list.clear();
   woken_.swap(list);
+  // The hosts waiting on it (IO-9b), each given this one.
+  const std::size_t hosts = flow ? detail::channel_table::give(*flow, &msg, nullptr) : 0;
   // The remote waiters this home recorded (S2b.4), each by a deliver to its group.
-  const std::size_t remote = remote_waiters_.empty() ? 0 : deliver_remote(path, msg, woken > 0);
+  const std::size_t remote =
+      remote_waiters_.empty() ? 0 : deliver_remote(path, msg, woken > 0 || hosts > 0);
   // If no process was waiting, queue for later msg-recv calls. A message past the cap is dropped,
   // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap. A key
   // with a policy has its own cap (a program's send to it was refused or parked before this, so
   // what is dropped here is a host's post, another group's send, or a `drop` policy's).
-  if (woken == 0 && remote == 0) {
+  if (woken == 0 && remote == 0 && hosts == 0) {
     auto &q = pending_messages_[path];
     const std::size_t bytes = flow ? detail::message_bytes(msg) : 0;
     const bool fits =
@@ -1674,7 +1677,9 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
     if (tee && flow->policy && !flow->policy->copies.empty())
       tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   }
-  return woken + static_cast<int>(remote);
+  if (hosts > 0)
+    channels_.drop_bare(path); // an undeclared key keeps no state for a host that has its message
+  return woken + static_cast<int>(remote + hosts);
 }
 
 bool async_scheduler::deliver_to(int pid, std::uint64_t seq, const std::string &key,
@@ -1859,8 +1864,8 @@ void async_scheduler::wake_with(process &p, const value_t &v) {
 
 void async_scheduler::prune_senders(detail::channel_table::entry &e, const std::string &key) {
   for (auto it = e.senders.begin(); it != e.senders.end();) {
-    const process *p = procs_.find(it->pid);
-    if (p && parked_sender(*p, key)) {
+    const process *p = it->host == 0 ? procs_.find(it->pid) : nullptr;
+    if (it->host != 0 || (p && parked_sender(*p, key))) { // a host waits until it is told
       ++it;
       continue;
     }
@@ -1899,6 +1904,8 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
     if (process *p = procs_.find(next.pid)) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    if (next.done)
+      next.done(true);       // a host's (IO-9b)
     e = channels_.find(key); // deliver_home made no entry, but stays safe if one went
     if (!e)
       return;
@@ -1942,11 +1949,8 @@ send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes)
     return send_gate::open;
   if (!e->policy->copies.empty())
     return check_tee_send(*e, key, bytes); // IO-1b
-  if (procs_.receivers_on(key) > 0)
-    return send_gate::open; // a receiver takes it
-  if (!remote_waiters_.empty())
-    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
-      return send_gate::open; // one in another group takes it
+  if (taker_waits(key))
+    return send_gate::open; // a receiver takes it, here or in another group
   if (!e->senders.empty())
     prune_senders(*e, key);
   if (e->policy->full == channel_full::wait && !e->senders.empty())
@@ -2005,6 +2009,7 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
     else
       raise_with(*p, end_answer(*found));
   }
+  detail::channel_table::give(*found, nullptr, &found->end); // the hosts waiting on it
   if (!remote_waiters_.empty() && pending_message_count(key) == 0)
     end_remote_waiters(key, end_answer(*found));
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
@@ -2021,8 +2026,11 @@ std::size_t async_scheduler::release_channels(const std::string &prefix) {
   if (channels_.empty())
     return 0;
   auto taken = channels_.take_under(prefix);
-  for (auto &[key, e] : taken)
-    wake_senders_closed(e.senders, key, detail::released_end());
+  for (auto &[key, e] : taken) {
+    const channel_end released = detail::released_end();
+    detail::channel_table::give(e, nullptr, &released);
+    wake_senders_closed(e.senders, key, released);
+  }
   if (!taken.empty())
     admit_all_tees(); // IO-1b: a released copy paces no more
   return taken.size();
@@ -2031,11 +2039,8 @@ std::size_t async_scheduler::release_channels(const std::string &prefix) {
 bool async_scheduler::release_channel(const std::string &key) {
   if (homed_elsewhere(key, nullptr))
     return false;
-  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
-    return false; // a process waits on it, to receive or to send
-  if (!remote_waiters_.empty())
-    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
-      return false; // one in another group waits on it
+  if (taker_waits(key) || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process, or a host, waits on it, to receive or to send
   bool paced = false;
   if (!channels_.empty())
     if (detail::channel_table::entry *e = channels_.find(key)) {
@@ -2084,6 +2089,9 @@ detail::channel_table::entry &async_scheduler::flow_entry(const std::string &key
 bool async_scheduler::taker_waits(const std::string &key) const {
   if (procs_.receivers_on(key) > 0)
     return true;
+  if (!channels_.empty())
+    if (const detail::channel_table::entry *e = channels_.find(key); e && !e->takers.empty())
+      return true; // a host's (IO-9b)
   if (!remote_waiters_.empty())
     if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
       return true;
@@ -2154,6 +2162,8 @@ bool async_scheduler::admit_head(const std::string &key) {
   if (!e || e->closed)
     return false;
   while (!e->senders.empty()) { // its oldest sender still parked (not timed out, killed, ...)
+    if (e->senders.front().host != 0)
+      break; // a host's waits until it is told
     const int pid = e->senders.front().pid;
     if (const process *p = procs_.find(pid); p && parked_sender(*p, key))
       break;
@@ -2185,6 +2195,8 @@ bool async_scheduler::admit_head(const std::string &key) {
     deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
     if (p) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
+    if (next.done)
+      next.done(true);
     return true;
   }
   // A `drop` or `refuse` primary that filled while its sender waited for a copy's room (a host's
@@ -2211,6 +2223,8 @@ bool async_scheduler::admit_head(const std::string &key) {
                                                                   : value_t(std::string())},
                                {"reason", value_t(std::string("full"))}}));
   }
+  if (next.done)
+    next.done(true); // over, by the channel's own policy
   return true;
 }
 
@@ -2264,6 +2278,11 @@ void async_scheduler::raise_with(process &p, const value_t &error) {
 void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
                                           const std::string &key, const channel_end &end) {
   for (detail::channel_table::parked &s : senders) {
+    if (s.host != 0) {
+      if (s.done)
+        s.done(false);
+      continue;
+    }
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
       if (const std::string *on = channels_.parked_on(s.pid); on && *on == key)
@@ -2283,6 +2302,86 @@ void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::park
     wake_with(*p, closed);
   }
   senders.clear();
+}
+
+// A host's ends (IO-9b; ARIADNE_STDIO.md 5.10).
+
+host_send_result async_scheduler::host_send(const std::string &key, value_t msg,
+                                            host_sent_fn done) {
+  check_not_in_kernel("async_scheduler::host_send");
+  verify_pump_owner(*this, "async_scheduler::host_send");
+  using kind = host_send_result::kind;
+  if (homed_elsewhere(key, nullptr))
+    return {kind::remote, 0}; // no answer comes back from another group's home
+  const std::size_t bytes = detail::message_bytes(msg);
+  switch (check_send(key, bytes)) {
+  case send_gate::closed:
+    return {kind::closed, 0};
+  case send_gate::full:
+    return {kind::full, 0};
+  case send_gate::park: {
+    const std::uint64_t ticket = channels_.park_host(key, std::move(msg), bytes, std::move(done));
+    ++channels_.get(key).waited;
+    return {kind::parked, ticket};
+  }
+  case send_gate::open:
+    break;
+  }
+  deliver_to_receivers(key, msg);
+  return {kind::taken, 0};
+}
+
+bool async_scheduler::cancel_host_send(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "async_scheduler::cancel_host_send");
+  if (!channels_.cancel_host(key, ticket))
+    return false;
+  // A sender behind it may fit where it did not.
+  channel_popped(key, 0);
+  return true;
+}
+
+bool async_scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  check_not_in_kernel("async_scheduler::admit_host_send");
+  verify_pump_owner(*this, "async_scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_home(key, next->msg, /*uncapped=*/true, /*tee=*/true);
+  if (next->done)
+    next->done(true);
+  return true;
+}
+
+host_receive_result async_scheduler::host_receive(const std::string &key, host_take_fn take) {
+  check_not_in_kernel("async_scheduler::host_receive");
+  verify_pump_owner(*this, "async_scheduler::host_receive");
+  using kind = host_receive_result::kind;
+  host_receive_result r;
+  if (homed_elsewhere(key, nullptr))
+    return r; // remote: a home answers processes only
+  if (std::optional<value_t> msg = pop_pending_message(key)) {
+    r.what = kind::message;
+    r.msg = std::move(*msg);
+  } else if (const channel_end *end = channel_closed(key)) {
+    r.what = kind::closed;
+    r.end = *end;
+  } else {
+    r.what = kind::waiting;
+    r.ticket = channels_.wait_host(flow_entry(key), std::move(take));
+  }
+  return r;
+}
+
+bool async_scheduler::cancel_host_receive(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "async_scheduler::cancel_host_receive");
+  return channels_.cancel_taker(key, ticket);
+}
+
+bool async_scheduler::post_call(std::function<void(scheduler_base &)> fn) {
+  control_cmd cmd;
+  cmd.what = control_cmd::kind::query;
+  cmd.query = std::move(fn);
+  return post_control(-1, std::move(cmd)); // a query names no process
 }
 
 const channel_end *async_scheduler::channel_closed(const std::string &key) const {
@@ -2325,9 +2424,12 @@ channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
   if (e->policy)
     s.policy = *e->policy;
   s.bytes = e->bytes;
-  for (const detail::channel_table::parked &p : e->senders)
-    if (const process *proc = procs_.find(p.pid); proc && parked_sender(*proc, key))
+  s.receivers += e->takers.size();
+  for (const detail::channel_table::parked &p : e->senders) {
+    const process *const proc = p.host == 0 ? procs_.find(p.pid) : nullptr;
+    if (p.host != 0 || (proc && parked_sender(*proc, key)))
       ++s.senders;
+  }
   s.sent = e->sent;
   s.dropped = e->dropped;
   s.refused = e->refused;
@@ -3737,8 +3839,8 @@ int async_scheduler::fork(int pid) {
   child->root_path = parent.root_path;
   child->owner = parent.owner; // td B28: a host reaps the child with its parent (kill_owner)
   child->owner_root = parent.owner_root;
-  child->stdio = parent.stdio; // IO-2: a fork keeps its parent's stdin, stdout and stderr
-  adopt_account(*child, parent.account);         // the parent's frame budget
+  child->stdio = parent.stdio;           // IO-2: a fork keeps its parent's stdin, stdout and stderr
+  adopt_account(*child, parent.account); // the parent's frame budget
   child->priority_floor = parent.priority_floor; // design 7.2: fork copies the floor
   child->priority_floor_explicit = parent.priority_floor_explicit;
   child->max_steps = parent.max_steps;

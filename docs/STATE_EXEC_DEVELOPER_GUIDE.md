@@ -2887,6 +2887,44 @@ copy to the channel itself or a `#` key (`detail::copies_refusal`); a host check
 its own rules first, once, in the declaring scope (`copy_target_refusal`), and the scheduler never
 checks a copy against the sender's.
 
+### A Host's Ends of a Channel
+
+A host may hold one end of a channel for as long as a program does: a running OS program's stdout
+is a sender that waits its turn, and its stdin a receiver. Two calls of `scheduler_base` do this,
+on both schedulers, on the scheduler's own thread:
+
+```cpp
+// A program's msg-send, from the host: its rules, its turn, its capacity.
+host_send_result r = sched.host_send(key, msg, [](bool taken) { /* parked: it is over now */ });
+// r.what: taken, full (the policy dropped or refused it), closed, parked, remote
+
+// A program's msg-recv, from the host.
+host_receive_result m = sched.host_receive(key, [](const value_t *msg, const channel_end *end) {});
+// m.what: message (m.msg), closed (m.end), waiting, remote
+```
+
+- **A parked host send has its own identity**, a `ticket`, and no pid. It stands in the channel's
+  one FIFO with the processes that wait, and nothing that looks for a sender's process (a kill, a
+  prune of dead senders) touches it. Any number may wait, on one key or on several.
+- **Its `done` is told once:** `true` when the channel took the message, `false` when the channel
+  closed or was released first. It runs in the middle of a delivery, so it only notes the answer or
+  posts a call (`post_call`). A host that must keep the order of what it sends sends one message at
+  a time.
+- **A close drops what is parked**, a host's message as a program's. A host that ends a channel
+  closes it after its last send is over, never before.
+- **A waiting host receive counts as a receiver**, so a send finds one and no capacity holds it
+  back. It is given one message, or the end, and then is over. A message that comes back from a
+  receiver in another group that ended meanwhile reaches it too.
+- `cancel_host_send(key, ticket)` and `cancel_host_receive(key, ticket)` take either back.
+- `admit_host_send(key, ticket)` lets a parked send go at once, past the channel's capacity: for the
+  last of what a host sends, when what made it has ended and no reader may ever make room. The
+  capacity doesn't bound such sends, so the host does.
+- While either waits, the key's state can't be released, and a process with that channel can't move.
+- On a key homed in another exec group both answer `remote`, and nothing waits: a host serves a
+  channel where it is homed.
+- From another thread a host posts: `post_call(fn)` runs `fn(scheduler)` on the scheduler's thread
+  at its next drain, in the order posted, and wakes a driver that waits for work.
+
 ### stdin, stdout and stderr (a Process's Binding)
 
 A process may carry a **stdio binding** (`process::stdio`, `execute_options::stdio`;

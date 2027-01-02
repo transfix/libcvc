@@ -16,7 +16,7 @@
 #include <cvc/state/state_exec/async_stackless_evaluator.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/exec_router.h> // group_ref, route_entry (S2b)
-#include <cvc/state/state_exec/heap.h> // cycle_registry
+#include <cvc/state/state_exec/heap.h>        // cycle_registry
 #include <cvc/state/state_exec/lock_manager.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
@@ -644,6 +644,12 @@ public:
   std::size_t release_channels(const std::string &prefix) override;
   bool release_channel(const std::string &key) override;
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
+  host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
+  bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
+  bool admit_host_send(const std::string &key, std::uint64_t ticket) override;
+  host_receive_result host_receive(const std::string &key, host_take_fn take) override;
+  bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
+  bool post_call(std::function<void(scheduler_base &)> fn) override;
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
@@ -1016,9 +1022,9 @@ private:
   std::atomic<bool> stop_requested_{false};
   static_assert(std::atomic<bool>::is_always_lock_free, "stop() must not take a lock");
   uint64_t total_steps_ = 0;
-  uint64_t step_charge_ = 0;      // the steps the last pick charged its process (run_loop's)
-  poll_result last_poll_;         // how the last pick's process ended it (last_poll)
-  int last_poll_pid_ = -1;        // whose: -1 for none
+  uint64_t step_charge_ = 0; // the steps the last pick charged its process (run_loop's)
+  poll_result last_poll_;    // how the last pick's process ended it (last_poll)
+  int last_poll_pid_ = -1;   // whose: -1 for none
   // Note how `proc`'s pick ended, in last_poll_: its status after the step or run.
   void note_poll(const process &proc) noexcept;
   uint64_t priority_clamped_ = 0; // spawns clamped to the spawner's floor (note_priority_clamped)
@@ -1107,14 +1113,15 @@ private:
   // Park `proc`, ready or running, until the next frame boundary because its account is spent;
   // false when it is neither.
   bool park_for_account(process &proc);
-  std::vector<int> charged_;     // the pids charge_async_calls charged (reused)
+  std::vector<int> charged_; // the pids charge_async_calls charged (reused)
 
   const process_ptr no_process_; // null: current_process() while none is stepped
 
   /// Per-path FIFO for messages sent when no receiver is waiting (mirrors sync scheduler). A deque:
   /// a requeue goes to its front (S2b.4).
   std::unordered_map<std::string, std::deque<value_t>> pending_messages_;
-  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// IO-1: the keys with a policy or an end, or that a host waits on (channel_flow.h). Empty, every
+  /// message path takes
   /// today's way after one check.
   detail::channel_table channels_;
   // After a message of `bytes` payload bytes left `key`'s queue: admit the senders parked on it
@@ -1149,7 +1156,8 @@ private:
   // IO-1b, a tee (channel_flow.h). `key`'s entry, made when it has none: its queued bytes
   // counted, and the keys whose policies copy into it as its pacing.
   detail::channel_table::entry &flow_entry(const std::string &key);
-  // Whether a receiver waits on `key`, here or (recorded at this home) in another group.
+  // Whether a receiver waits on `key`, here (a host's included) or (recorded at this home) in
+  // another group.
   bool taker_waits(const std::string &key) const;
   // Whether a copy of `bytes` into `key` may go now: always, unless `key` is homed here, open,
   // declared `wait`, with no receiver waiting and no room (its own parked senders hold none).
