@@ -6856,6 +6856,17 @@
           "minimum": 1,
           "maximum": 100,
           "description": "The terrain's spacing, whole m (default 1); the terrain has at most 8000 samples a side."
+        },
+        "layers": {
+          "type": "array",
+          "items": {"enum": ["terrain", "buildings", "streets", "surfaces"]},
+          "minItems": 1,
+          "description": "What to make (default: all): terrain, always made; and, from OpenStreetMap, buildings, streets, and surfaces, the ground's material cell by cell. A box over 30 km a side takes terrain only."
+        },
+        "osm_date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "OpenStreetMap as it was at the start of this day, UTC (2026-12-01); by default as it is when first fetched."
         }
       },
       "required": ["bbox"],
