@@ -1620,6 +1620,8 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
     ++flow->dropped; // a host's post, or another group's send, to a closed channel
     return 0;
   }
+  if (!flow && !uncapped && !channels_.empty() && channels_.reserved(path))
+    return 0; // IO-9b: it has ended (a rehomed message, uncapped, is still to be read)
   // The processes waiting on `path`, from the receiver index (no scan).
   std::vector<process *> list;
   list.swap(woken_);
@@ -1880,6 +1882,10 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
   if (!e)
     return;
   e->bytes = e->bytes > bytes ? e->bytes - bytes : 0;
+  if (e->closed && e->pacing.empty() && pending_message_count(key) == 0) {
+    channels_.settle(key); // IO-9b
+    return;                // no sender is parked on a closed key
+  }
   // IO-1b: a key that copies, or that a key copies into, admits by park order across them.
   if (!e->pacing.empty() || (e->policy && !e->policy->copies.empty())) {
     admit_tee(key);
@@ -1942,7 +1948,7 @@ send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes)
     return send_gate::open;
   detail::channel_table::entry *e = channels_.find(key);
   if (!e)
-    return send_gate::open;
+    return channels_.reserved(key) ? send_gate::closed : send_gate::open;
   if (e->closed)
     return send_gate::closed;
   if (!e->policy)
@@ -1990,7 +1996,7 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   if (homed_elsewhere(key, nullptr))
     return -1;
   detail::channel_table::entry *found = channels_.find(key);
-  if (found && found->closed)
+  if (found ? found->closed : channels_.reserved(key))
     return 0;
   if (!found)
     found = &flow_entry(key);
@@ -2005,11 +2011,11 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
     if (found->end.code == "done")
       wake_with(*p, value_t());
     else
-      raise_with(*p, end_answer(*found));
+      raise_with(*p, end_answer(found->end));
   }
   detail::channel_table::give(*found, nullptr, &found->end); // the hosts waiting on it
   if (!remote_waiters_.empty() && pending_message_count(key) == 0)
-    end_remote_waiters(key, end_answer(*found));
+    end_remote_waiters(key, end_answer(found->end));
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
@@ -2017,13 +2023,18 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   // IO-1b: a closed copy paces no more (a copy into it is dropped), so the senders it held go on.
   if (!found->pacing.empty())
     admit_tee(key);
+  if (pending_message_count(key) == 0)
+    channels_.settle(key); // IO-9b: a reserved key keeps nothing once it is drained
   return 1;
 }
 
 std::size_t async_scheduler::release_channels(const std::string &prefix) {
   if (channels_.empty())
     return 0;
+  const std::size_t kept = channels_.reservations().size();
   auto taken = channels_.take_under(prefix);
+  if (channels_.reservations().size() != kept)
+    publish_reserved();
   for (auto &[key, e] : taken) {
     const channel_end released = detail::released_end();
     detail::channel_table::give(e, nullptr, &released);
@@ -2260,8 +2271,8 @@ void async_scheduler::admit_all_tees() {
     }
 }
 
-value_t async_scheduler::end_answer(const detail::channel_table::entry &e) {
-  return e.end.code == "done" ? value_t() : channel_closed_error("msg-recv", e.end);
+value_t async_scheduler::end_answer(const channel_end &end) {
+  return end.code == "done" ? value_t() : channel_closed_error("msg-recv", end);
 }
 
 void async_scheduler::raise_with(process &p, const value_t &error) {
@@ -2383,10 +2394,7 @@ bool async_scheduler::post_call(std::function<void(scheduler_base &)> fn) {
 }
 
 const channel_end *async_scheduler::channel_closed(const std::string &key) const {
-  if (channels_.empty())
-    return nullptr;
-  const detail::channel_table::entry *e = channels_.find(key);
-  return e && e->closed ? &e->end : nullptr;
+  return channels_.empty() ? nullptr : channels_.end_of(key);
 }
 
 bool async_scheduler::channel_declared(const std::string &key) const {
@@ -2415,6 +2423,10 @@ channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
     if (q != pending_messages_.end())
       for (const value_t &m : q->second)
         s.bytes += detail::message_bytes(m);
+    if (const channel_end *const end = channel_closed(key)) { // IO-9b: a reserved key that ended
+      s.closed = true;
+      s.end = *end;
+    }
     return s;
   }
   s.state = true;
@@ -2435,6 +2447,64 @@ channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
   s.closed = e->closed;
   s.end = e->end;
   return s;
+}
+
+bool async_scheduler::drop_forged(const std::string &key) {
+  if (!channel_host_sends(key))
+    return false;
+  ++channels_.get(key).dropped;
+  ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+bool async_scheduler::reserve_channels(const std::string &prefix) {
+  verify_pump_owner(*this, "async_scheduler::reserve_channels");
+  if (homed_elsewhere(prefix, nullptr))
+    return false;
+  if (channels_.reserve(prefix))
+    publish_reserved();
+  return true;
+}
+
+bool async_scheduler::channel_reserved(const std::string &key) const {
+  // A key homed in another group is its home's to answer for, as it last said (published_reserved).
+  if (group_ref home; homed_elsewhere(key, &home)) {
+    bool kept = false;
+    home.visit([&](async_scheduler &s) { kept = s.published_reserved(key); });
+    return kept;
+  }
+  return !channels_.empty() && channels_.reserved(key);
+}
+
+void async_scheduler::publish_reserved() {
+  std::vector<std::string> now = channels_.reservations();
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  pub_reserved_.swap(now);
+}
+
+bool async_scheduler::published_reserved(const std::string &key) const {
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  return detail::channel_table::reserved_by(pub_reserved_, key);
+}
+
+bool async_scheduler::channel_host_sends(const std::string &key) const {
+  return !channels_.empty() && channels_.host_sends(key);
+}
+
+bool async_scheduler::hold_handle(host_handle h) {
+  verify_pump_owner(*this, "async_scheduler::hold_handle");
+  if (!handles_.hold(std::move(h)))
+    return false;
+  pub_generation_ = ~std::uint64_t{0}; // the row that lists it is published afresh
+  return true;
+}
+
+bool async_scheduler::drop_handle(const std::string &name) {
+  verify_pump_owner(*this, "async_scheduler::drop_handle");
+  if (!handles_.drop(name))
+    return false;
+  pub_generation_ = ~std::uint64_t{0};
+  return true;
 }
 
 bool async_scheduler::post_message(const std::string &path, const value_t &msg) {
@@ -3443,6 +3513,8 @@ bool async_scheduler::snapshot(int pid, cvc::state &node, bool by_verb) const {
     return false;
   if (!channel_wait_refusal(*it->second, by_verb).empty())
     return false; // IO-1 and IO-2: the codec carries no channel flow or stdio binding yet
+  if (handles_.started_by(pid))
+    return false; // IO-9b: a program it started stays with this host
   encode_process(node, *it->second);
   return true;
 }
@@ -3545,6 +3617,10 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
       return refuse(move_refusal::holder, pid,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
+    // IO-9b: a program it started runs on in this host, its channels with it.
+    if (const host_handle *h = handles_.started_by(pid))
+      return refuse(move_refusal::os_process, pid,
+                    "has a live program (" + h->name + "), which stays with its host");
     // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
     // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
     // process can be written.
@@ -3552,6 +3628,13 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
       return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }
+  // IO-9b: so does a program whose channels are the family's, whoever started it.
+  if (!handles_.empty() && !members.empty())
+    for (const std::string &root : opts.key_roots)
+      if (const host_handle *h = handles_.under(root))
+        return refuse(move_refusal::os_process, members.front()->pid,
+                      "is of a family with a live program (" + h->name +
+                          "), which stays with its host");
   if (!channels_.empty() && !members.empty())
     for (const auto &[key, e] : channels_.all())
       if (key_under_any(key, opts.key_roots))
@@ -4146,7 +4229,8 @@ void async_scheduler::apply_entry(ingress_entry &e, bool &counted_out) {
   if (posted_message *m = std::get_if<posted_message>(&e)) {
     const value_t msg = std::move(m->value);
     // A host's message for a key homed here (or '#'), copied as a program's would be.
-    deliver_home(m->key, msg, /*uncapped=*/false, /*tee=*/true);
+    if (!drop_forged(m->key))
+      deliver_home(m->key, msg, /*uncapped=*/false, /*tee=*/true);
   } else if (posted_control *c = std::get_if<posted_control>(&e)) {
     apply_control(c->pid, c->cmd, counted_out);
   } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
@@ -4354,6 +4438,8 @@ process_info async_scheduler::make_info(const process &proc) const {
     else if (proc.awaiting_frame)
       info.waiting_on = std::string("frame");
   }
+  if (!handles_.empty())
+    info.os = handles_.of(proc.pid);
   return info;
 }
 
@@ -4566,6 +4652,8 @@ std::string to_string(move_refusal r) {
     return "unwritable";
   case move_refusal::channel_flow:
     return "channel flow";
+  case move_refusal::os_process:
+    return "os process";
   }
   return "unknown refusal";
 }
@@ -4613,6 +4701,8 @@ move_refusal async_scheduler::can_move(int pid) const {
     r = check_data_work(*p);
   if (r == move_refusal::none)
     r = check_async_calls(*p);
+  if (r == move_refusal::none && handles_.started_by(pid))
+    r = move_refusal::os_process; // IO-9b
   if (r == move_refusal::none)
     r = check_watches(*p);
   if (r == move_refusal::none)

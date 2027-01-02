@@ -101,6 +101,21 @@ bool group_scheduler_ref::channel_declared(const std::string &key) const {
 channel_stats group_scheduler_ref::get_channel_stats(const std::string &key) const {
   return bound_const(group_).get_channel_stats(key);
 }
+bool group_scheduler_ref::reserve_channels(const std::string &prefix) {
+  return bound(group_).reserve_channels(prefix);
+}
+bool group_scheduler_ref::channel_reserved(const std::string &key) const {
+  return bound_const(group_).channel_reserved(key);
+}
+bool group_scheduler_ref::channel_host_sends(const std::string &key) const {
+  return bound_const(group_).channel_host_sends(key);
+}
+bool group_scheduler_ref::hold_handle(host_handle h) {
+  return bound(group_).hold_handle(std::move(h));
+}
+bool group_scheduler_ref::drop_handle(const std::string &name) {
+  return bound(group_).drop_handle(name);
+}
 std::vector<process_info> group_scheduler_ref::list_processes() const {
   return bound_const(group_).list_processes();
 }

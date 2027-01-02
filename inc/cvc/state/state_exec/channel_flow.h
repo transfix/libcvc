@@ -53,6 +53,12 @@
  * no process: it has a ticket of its own, never a pid, and it waits until it is answered or
  * cancelled, whatever ends the processes around it.
  *
+ * A host that makes channels as it goes, a few for each program it runs, reserves a prefix for
+ * them (scheduler_base::reserve_channels, `<root>.channels.proc.`): only it makes channels there.
+ * Such a channel is forgotten once it is closed and drained, and a reserved name with no channel
+ * has ended: a receive there gives nil and a send is refused as closed, however long after. So
+ * programs that come and go leave nothing behind, and a late reader never waits for one.
+ *
  * Its own state there is not carried by a snapshot yet (the codec part of IO-1), so a family whose
  * keys have state, or with a member parked as a sender or waiting on such a key, is refused by
  * can_snapshot and snapshot(pid) and by the coordinator's migrate.
@@ -108,6 +114,10 @@ struct channel_flow_policy {
   /// channel takes, at most kMaxChannelCopies, none of them this key or a '#' key. A copy is one
   /// hop: it lands in its target's queue and is not copied on from there.
   std::vector<std::string> copies;
+  /// IO-9b: only the host sends on it (host_send), as on a running program's stdout: a program's
+  /// msg-send raises PermissionError, so no document can write a program's output for it, and a
+  /// send from another group is dropped and counted.
+  bool host_sends = false;
   friend bool operator==(const channel_flow_policy &, const channel_flow_policy &) = default;
 };
 
@@ -270,7 +280,8 @@ public:
     std::vector<taker> takers; ///< hosts waiting to receive, each given the next message
   };
 
-  bool empty() const noexcept { return map_.empty(); }
+  /// Whether no key here is other than an undeclared, open one.
+  bool empty() const noexcept { return map_.empty() && reserved_.empty(); }
   entry *find(const std::string &key) noexcept {
     const auto it = map_.find(key);
     return it == map_.end() ? nullptr : &it->second;
@@ -319,6 +330,22 @@ public:
   /// Forget `key`'s entry when nothing is left that made it: no policy, end, sender, waiting host
   /// or primary that copies into it. An undeclared key a host received on is undeclared again.
   void drop_bare(const std::string &key);
+  /// IO-9b: keep the keys that start with `prefix` for the host: one with no entry has ended.
+  /// False when it is kept already.
+  bool reserve(std::string prefix);
+  bool reserved(std::string_view key) const noexcept { return reserved_by(reserved_, key); }
+  /// The prefixes kept, and whether `key` is a name one of `prefixes` keeps: a digit follows it.
+  const std::vector<std::string> &reservations() const noexcept { return reserved_; }
+  static bool reserved_by(std::span<const std::string> prefixes, std::string_view key) noexcept;
+  /// How `key` ended, or null while it is open.
+  const channel_end *end_of(const std::string &key) const noexcept;
+  /// Whether only the host sends on `key` (channel_flow_policy::host_sends).
+  bool host_sends(const std::string &key) const noexcept {
+    const entry *const e = find(key);
+    return e && e->policy && e->policy->host_sends;
+  }
+  /// Forget a reserved key that is closed, once its queue is drained (the caller's to know).
+  void settle(const std::string &key);
   /// Forget that `pid` is parked (its entry's FIFO is the caller's to pop).
   void forget(int pid) { parked_.erase(pid); }
 
@@ -328,9 +355,9 @@ public:
   bool any_under(std::span<const std::string> roots) const;
 
   /// Take out every entry whose key starts with `prefix` (a document's `<root>.channels.`), with
-  /// their keys: a document's channels at its load or unload. Their parked senders stay known
-  /// (parked_on) for the caller to wake or forget. A primary taken out no longer copies into its
-  /// copies (copiers_of).
+  /// their keys: a document's channels at its load or unload. The prefixes reserved under it go.
+  /// Their parked senders stay known (parked_on) for the caller to wake or forget. A primary taken
+  /// out no longer copies into its copies (copiers_of).
   std::vector<std::pair<std::string, entry>> take_under(const std::string &prefix);
 
   /// IO-1b: record that `primary`'s declared policy copies into `copy`, once, wherever `copy` is
@@ -346,7 +373,9 @@ private:
   std::unordered_map<std::string, entry> map_;
   std::unordered_map<int, std::string> parked_; // pid -> key
   std::uint64_t park_seq_ = 0;
-  std::uint64_t host_ticket_ = 0; // the last ticket given, to a send or a receive
+  std::uint64_t host_ticket_ = 0;        // the last ticket given, to a send or a receive
+  std::vector<std::string> reserved_;    // the host's own prefixes (reserve)
+  channel_end reserved_end_{"done", {}}; // what end_of gives for a reserved key with no entry
   /// IO-1b: copy key -> the primaries whose declared policies copy into it (note_copier).
   std::unordered_map<std::string, std::vector<std::string>> copiers_;
 };

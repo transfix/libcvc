@@ -255,6 +255,35 @@ void channel_table::drop_bare(const std::string &key) {
     erase(key);
 }
 
+bool channel_table::reserve(std::string prefix) {
+  if (prefix.empty() || std::find(reserved_.begin(), reserved_.end(), prefix) != reserved_.end())
+    return false;
+  reserved_.push_back(std::move(prefix));
+  return true;
+}
+
+bool channel_table::reserved_by(std::span<const std::string> prefixes,
+                                std::string_view key) noexcept {
+  for (const std::string &p : prefixes)
+    if (key.size() > p.size() && key.substr(0, p.size()) == p && key[p.size()] >= '0' &&
+        key[p.size()] <= '9')
+      return true;
+  return false;
+}
+
+const channel_end *channel_table::end_of(const std::string &key) const noexcept {
+  if (const entry *const e = find(key))
+    return e->closed ? &e->end : nullptr;
+  return reserved(key) ? &reserved_end_ : nullptr;
+}
+
+void channel_table::settle(const std::string &key) {
+  const entry *const e = reserved_.empty() ? nullptr : find(key);
+  if (e && e->closed && e->senders.empty() && e->takers.empty() && e->pacing.empty() &&
+      reserved(key))
+    map_.erase(key);
+}
+
 bool channel_table::any_under(const std::string &root) const {
   if (root.empty())
     return !map_.empty();
@@ -283,6 +312,7 @@ channel_table::take_under(const std::string &prefix) {
       ++it;
     }
   }
+  std::erase_if(reserved_, [&](const std::string &p) { return p.starts_with(prefix); });
   // IO-1b: a primary taken out copies no more.
   if (!copiers_.empty())
     for (const auto &[key, e] : out)

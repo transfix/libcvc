@@ -715,7 +715,8 @@ void async_scheduler::apply_route(detail::route_entry &e) {
   using kind = detail::route_entry::kind;
   switch (e.what) {
   case kind::send: // a msg-send (or a host's post) for a key homed here; uncapped: rehomed
-    deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
+    if (e.uncapped || !drop_forged(e.key))
+      deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
     break;
   case kind::subscribe:
     home_subscribe(e);
@@ -859,7 +860,7 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
   if (!channels_.empty())
     if (detail::channel_table::entry *f = channels_.find(key))
       f->bytes += detail::message_bytes(msg); // IO-1: queued again, so counted again
-  q.push_front(std::move(msg)); // past the cap
+  q.push_front(std::move(msg));               // past the cap
   if (routing_on())
     pending_changed_.note(key, q.size()); // MS-11
 }
@@ -943,12 +944,12 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
       apply_requeue(e.key, std::move(msg), 0);
     return;
   }
-  // IO-1: a closed key, drained, answers at once with its end.
-  if (!channels_.empty())
-    if (const detail::channel_table::entry *f = channels_.find(e.key); f && f->closed) {
-      post_end(e.key, e.from, e.pid, e.seq, end_answer(*f));
-      return;
-    }
+  // IO-1: a closed key, drained, answers at once with its end; so does a name of the host's that
+  // has ended and kept no state (IO-9b).
+  if (const channel_end *const end = channel_closed(e.key)) {
+    post_end(e.key, e.from, e.pid, e.seq, end_answer(*end));
+    return;
+  }
   remote_waiters_[e.key].push_back(remote_waiter{e.from, e.pid, e.seq, e.deadline});
   if (router_)
     router_->note_remote_waiters(1);

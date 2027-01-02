@@ -1769,7 +1769,9 @@ made and refused, and commands sent on.
 move now, as a `move_refusal` that `to_string` names: `unknown`, `reap_marked`, `current`,
 `not_ready` (parked, paused, running or ended), `data_work` (a heap measurement included),
 `reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (only before S3c, which
-moves lock holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a
+moves lock holders), `on_complete`, `not_movable`, `shared_account`, `owner_closing`, or
+`os_process` (it started a program its host still runs: see
+[A Host's Live Programs](#a-hosts-live-programs-host-handles)). Each is a
 public single check too (`check_status`, `check_locks`, ...). The move itself adds
 `other_manager`, `shared` (the walk refused) and `target_closed`. A refused move leaves the process
 where it was; its `done` gets false when nothing moved.
@@ -2045,7 +2047,7 @@ Programs can manage other processes using DSL intrinsics:
 (self-pid)      ;; => 1
 (self-uid)      ;; => "alice"
 
-;; List all processes: pid, name, status, priority, uid, steps and scope
+;; List all processes: pid, name, status, priority, uid, steps, scope and os
 (ps)            ;; => list of dicts [{pid: 1, name: "...", status: "running", ...}, ...]
 
 ;; Inspect a specific process
@@ -2116,6 +2118,10 @@ a Processes view names each row's application from it (docs/roadmap/ARIADNE_SHEL
 chroot, so it has its parent's scope. The cluster's process rows (`exec_coordinator`'s
 `serialize_process_info`) carry it, and a snapshot keeps its owner root (`encode_process`).
 Coordinator migration does not carry it yet (section 9).
+
+**What its host runs for it: `os`.** Every `(ps)` and `(inspect)` row, and `process_info::os`, lists
+the handles of the live OS programs that process started (`("proc:3")`), and is empty for most. See
+[A Host's Live Programs](#a-hosts-live-programs-host-handles).
 
 **A frame budget several processes share: `frame_account`.** `execute_options::account` gives a
 process a `frame_account` (process.h): the steps and seconds of evaluation it and the others given
@@ -2924,6 +2930,41 @@ host_receive_result m = sched.host_receive(key, [](const value_t *msg, const cha
   channel where it is homed.
 - From another thread a host posts: `post_call(fn)` runs `fn(scheduler)` on the scheduler's thread
   at its next drain, in the order posted, and wakes a driver that waits for work.
+
+### A Host's Live Programs (Host Handles)
+
+A process can start something its host runs for it, as an OS program, whose streams are channels of
+this scheduler. It can't travel, so the host says so while it lives
+([`host_handles.h`](../inc/cvc/state/state_exec/host_handles.h)):
+
+```cpp
+sched.hold_handle({"proc:3", pid, {"doc.channels.proc.3.stdin", "doc.channels.proc.3.stdout"}});
+// ... it is over:
+sched.drop_handle("proc:3");
+```
+
+- `(ps)` and `(inspect pid)` list the name in `os`, for the process that started it. `fork` does not
+  copy it, and a snapshot doesn't carry it. Another node's rows (`exec_coordinator`'s) have no `os`.
+- A move of that process to another group, its snapshot and its migration are refused
+  (`move_refusal::os_process`).
+- So are a family's snapshot and a coordinator's migration when one of the handle's channels lies
+  under what they would take, **whoever started it, and whether or not that process still runs**:
+  an action often starts a program and ends.
+
+**Names a host keeps for its channels.** `reserve_channels(prefix)` keeps the names
+`<prefix><digits>...` of this scheduler (`doc.channels.proc.3.exit`, for the prefix
+`doc.channels.proc.`) for channels the host makes, each once:
+
+- A reserved channel is forgotten by itself once it is closed and read out, so a document that
+  starts many programs doesn't gather their channels.
+- A reserved name with no channel therefore **has ended**: `msg-recv` gives nil, `msg-send` and
+  `msg-close` find it closed. A late reader never waits for ever, in the channel's own group or in
+  another.
+- A strict channel policy lets reserved names through, in every group of the document: no document
+  can declare a name made at run time.
+- A policy's `host_sends` makes a channel the host's alone to send on. A program's `msg-send` or
+  `print` there is a `PermissionError`, and a post from another thread or group is dropped and
+  counted, so nothing forges what a program wrote or its exit.
 
 ### stdin, stdout and stderr (a Process's Binding)
 

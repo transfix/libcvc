@@ -701,6 +701,25 @@ TEST_F(CoordinatorTest, AProcessWithChannelStateIsNotMigrated) {
   EXPECT_EQ(s.migrations_initiated, 0u);
 }
 
+// IO-9b: a process with a live program of the host's (host_handles.h), its own or one whose
+// channels are under its chroot, is not migrated (IO-P7). Once the program is over it is.
+TEST_F(CoordinatorTest, AProcessWithALiveProgramIsNotMigrated) {
+  coord.start();
+  execute_options opts;
+  opts.root_path = "doc";
+  const int pid = sched.execute(std::string("(while #t nil)"), opts);
+  ASSERT_TRUE(sched.hold_handle({"proc:1", -1, {"doc.channels.proc.1.stdout"}}));
+  EXPECT_TRUE(coord.migrate(pid, "node-B").success); // requested
+  sched.step();
+  EXPECT_EQ(sched.get_process_info(pid)->status, process_status::ready);
+  EXPECT_EQ(coord.stats().migrations_failed, 1u);
+  EXPECT_EQ(coord.stats().migrations_initiated, 0u);
+  ASSERT_TRUE(sched.drop_handle("proc:1"));
+  EXPECT_TRUE(coord.migrate(pid, "node-B").success);
+  sched.step();
+  EXPECT_EQ(coord.stats().migrations_initiated, 1u);
+}
+
 // A sent migration whose source process can't be killed: its kill is made to throw before it
 // kills, by marking the scheduler's thread as running an async kernel from the send on (every
 // scheduler mutator refuses a kernel). The entry tries the kill once more, then leaves the process

@@ -81,6 +81,11 @@ public:
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
+  bool reserve_channels(const std::string &prefix) override;
+  bool channel_reserved(const std::string &key) const override;
+  bool channel_host_sends(const std::string &key) const override;
+  bool hold_handle(host_handle h) override;
+  bool drop_handle(const std::string &name) override;
   std::vector<process_info> list_processes() const override;
   std::optional<process_info> get_process_info(int pid) const override;
   scheduler_stats get_stats() const override;

@@ -5623,7 +5623,7 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
-| `(ps)` | a list of `{pid name status priority uid steps scope owner}`: its own execution group's processes in pid order, then those in its document's other groups, in pid order |
+| `(ps)` | a list of `{pid name status priority uid steps scope owner os}`: its own execution group's processes in pid order, then those in its document's other groups, in pid order |
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
 | `(set-priority [pid] p)` | true when applied, or requested for a process in another execution group; false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
@@ -5634,7 +5634,8 @@ its own `channels.stdin`, `channels.stdout` and `channels.stderr` ([ARIADNE.md](
 - A document's processes are named for what runs them: `action` and the start of its program,
   `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
   `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
-  keeps.
+  keeps. `os` is a list of the handles of the OS programs that process started and that still run
+  (§11, *Programs*), empty for most.
 - A child of `spawn`, `spawn-isolated` or `fork` has each of its parent's caps as its own, counted
   from nothing: steps, time, step time, memory, messages and message bytes. So a program does not
   leave its caps (§7.5) by starting another. Neither `spawn` takes a cap.

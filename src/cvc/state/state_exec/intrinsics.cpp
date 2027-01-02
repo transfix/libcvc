@@ -14,10 +14,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cvc/core/app.h> // spawn-isolated's fallback note (app::log)
+#include <cvc/core/app.h>       // spawn-isolated's fallback note (app::log)
 #include <cvc/core/exception.h> // read_only_error, for state-set-typed
 #include <cvc/state/state.h>
-#include <cvc/state/state_exec/async_host.h> // async calls' futures, for await/await-all
+#include <cvc/state/state_exec/async_host.h>      // async calls' futures, for await/await-all
 #include <cvc/state/state_exec/async_scheduler.h> // ps: the caller's group, left out of its merge
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
@@ -1585,6 +1585,17 @@ value_t intrinsic_await_all(intrinsics_context *ctx, call_args args) {
   return make_list(std::move(values));
 }
 
+namespace {
+// A row's `os` (IO-9b, host_handles.h): the host's live resources the process started, by name.
+value_t os_list(const std::vector<std::string> &os) {
+  std::vector<value_t> names;
+  names.reserve(os.size());
+  for (const std::string &n : os)
+    names.emplace_back(n);
+  return make_list(std::move(names));
+}
+} // namespace
+
 value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 0, "ps");
   require_sched(ctx, "ps");
@@ -1596,7 +1607,7 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   // One row's dict: the same keys for a local row and another group's.
   const auto row = [](int pid, const std::string &name, process_status status, int priority,
                       const std::string &uid, std::uint64_t steps, const std::string &scope,
-                      const std::string &row_owner) {
+                      const std::string &row_owner, const std::vector<std::string> &os) {
     std::vector<std::pair<std::string, value_t>> entries;
     entries.emplace_back("pid", value_t(static_cast<int64_t>(pid)));
     entries.emplace_back("name", value_t(name));
@@ -1608,14 +1619,16 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
     entries.emplace_back("scope", value_t(scope));
     // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
     entries.emplace_back("owner", value_t(row_owner));
+    // The OS programs it started that are still live ("proc:3").
+    entries.emplace_back("os", os_list(os));
     return make_dict(std::move(entries));
   };
   std::vector<int> listed;
   for (auto &pi : procs) {
     if (!owner.empty() && pi.owner != owner)
       continue;
-    result.push_back(
-        row(pi.pid, pi.name, pi.status, pi.priority, pi.uid, pi.step_count, pi.scope, pi.owner));
+    result.push_back(row(pi.pid, pi.name, pi.status, pi.priority, pi.uid, pi.step_count, pi.scope,
+                         pi.owner, pi.os));
     listed.push_back(pi.pid);
   }
   // S2c (S2-Q8): an owned caller's processes in other groups, and those moving into this one, as
@@ -1653,7 +1666,7 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   for (const published_process &r : merged)
     if (!std::binary_search(listed.begin(), listed.end(), r.pid))
       result.push_back(
-          row(r.pid, r.name, r.status, r.base_priority, r.uid, r.steps, r.scope, r.owner));
+          row(r.pid, r.name, r.status, r.base_priority, r.uid, r.steps, r.scope, r.owner, r.os));
   return make_list(std::move(result));
 }
 
@@ -1718,6 +1731,7 @@ value_t inspect_elsewhere(const intrinsics_context *ctx, int pid) {
   entries.emplace_back("effective_priority",
                        value_t(static_cast<int64_t>(row->effective_priority)));
   entries.emplace_back("priority_floor", value_t(static_cast<int64_t>(row->floor)));
+  entries.emplace_back("os", os_list(row->os));
   if (!row->waits_on.empty())
     entries.emplace_back("waiting_on", value_t(shown_waiting_on(ctx, std::move(row->waits_on))));
   return make_dict(std::move(entries));
@@ -1766,6 +1780,7 @@ value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args
   entries.emplace_back("effective_priority",
                        value_t(static_cast<int64_t>(info->effective_priority)));
   entries.emplace_back("priority_floor", value_t(static_cast<int64_t>(info->priority_floor)));
+  entries.emplace_back("os", os_list(info->os));
   if (info->waiting_on)
     entries.emplace_back("waiting_on", value_t(shown_waiting_on(ctx, *info->waiting_on)));
   return make_dict(std::move(entries));
@@ -2054,7 +2069,9 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
                              "' (declare it as a global in the channels: block)");
   }
   if (std::find(p.declared.begin(), p.declared.end(), channel) != p.declared.end())
-    return;        // a declared channel
+    return; // a declared channel
+  if (ctx->sched && ctx->sched->channel_reserved(resolve_channel_key(ctx->root_path, channel)))
+    return;        // IO-9b: the host's own, made for a program this document runs
   if (ctx->root) { // or a channel granted via a planted transparent-link (a §12 mount grant)
     const std::string rel = std::string("channels") + cvc::state::SEPARATOR + channel;
     if (const state_ptr n = find_node(ctx, rel))
@@ -2271,6 +2288,16 @@ const stdio_slot *bound_name(const intrinsics_context *ctx, const std::string &n
                                            : " is bound for writing: it sends, never receives"));
 }
 
+// IO-9b: a channel only the host sends on, a running program's stdout, stderr or exit: no program
+// writes them for it.
+void refuse_host_channel(const scheduler_base &sched, const std::string &key,
+                         const std::string &path, const char *verb) {
+  if (sched.channel_host_sends(key))
+    throw dsl_error("PermissionError", std::string(verb) + ": '" + path +
+                                           "' is written by the host alone (an OS program's "
+                                           "output): a document only receives on it");
+}
+
 // Count a message against the process's limits (max_messages, max_message_bytes), as msg-send
 // counts its own.
 void count_message(intrinsics_context *ctx, std::size_t bytes) {
@@ -2308,6 +2335,7 @@ value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string
   require_sched(ctx, "msg-send");
   use_slot(ctx, b, n);
   const std::string &key = slot.key;
+  refuse_host_channel(*ctx->sched, key, key, "msg-send");
   const send_gate gate = ctx->sched->check_send(key, payload.size());
   if (gate == send_gate::closed)
     return refused_send(path, "closed");
@@ -2358,6 +2386,7 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
   const char *verb = which == stdio_name::err ? "eprint" : "print";
   use_slot(ctx, b, which);
   const std::string &key = slot.key;
+  refuse_host_channel(*ctx->sched, key, key, verb);
   line += '\n';
   const std::size_t bytes = line.size();
   const send_gate gate = ctx->sched->check_send(key, bytes);
@@ -2472,6 +2501,8 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     throw dsl_error("PermissionError", "msg-send: the channel '" + path +
                                            "' was granted read-only (mode: ro): this document "
                                            "may receive on it, not send on it");
+  if (ctx->sched)
+    refuse_host_channel(*ctx->sched, key, path, "msg-send");
   const sent_payload sent = payload_to_send(args);
   const std::string &payload = sent.bytes();
   const std::string &content_type = sent.content_type;

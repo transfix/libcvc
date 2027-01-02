@@ -129,8 +129,10 @@ enum class move_refusal : std::uint8_t {
   shared,         ///< the isolation walk refused it (any verdict but isolated)
   target_closed,  ///< the target refused the post (routed out, destroying, or not a group)
   unwritable,     ///< Stage M: the codec refused to write it (a closure generator)
-  channel_flow    ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
+  channel_flow,   ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
                   ///< can't carry until the codec part of IO-1 (channel_flow.h)
+  os_process      ///< IO-9b: a live resource of the host's it started, an OS program
+                  ///< (host_handles.h), which stays where its host runs it
 };
 /// "none", "unknown", "not ready", ..., "shared", "target closed".
 std::string to_string(move_refusal r);
@@ -178,6 +180,8 @@ struct family_check {
   /// the message says where).
   /// channel_flow: a member parked as a sender, or waiting on a key with IO-1 state, or a key
   /// under key_roots has such state (channel_flow.h): the codec carries none of it yet.
+  /// os_process: a member started a program that is still live, or one of a live program's channels
+  /// is under key_roots, whoever started it (host_handles.h). The message names it.
   move_refusal what = move_refusal::none;
   int pid = -1;        ///< the member refused (current: the process being stepped)
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
@@ -451,6 +455,9 @@ public:
   /// on, each publish writes the count of every key whose pending FIFO changed since the last
   /// one, so it is at most a pump stale. 0 for a key with none, and always with no router.
   std::size_t published_pending(const std::string &key) const;
+  /// IO-9b: whether `key` is a name this home keeps for its host (reserve_channels), any thread:
+  /// what channel_reserved in another group asks.
+  bool published_reserved(const std::string &key) const;
   /// S2c (MS-11): whether any key's count is published, any thread. A run loop that sees the
   /// router off drops them all; until one runs, what was published while it was on stays (the
   /// router's wake of group 0 reads it, exec_router::register_prefix).
@@ -653,6 +660,11 @@ public:
   const channel_end *channel_closed(const std::string &key) const override;
   bool channel_declared(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
+  bool reserve_channels(const std::string &prefix) override;
+  bool channel_reserved(const std::string &key) const override;
+  bool channel_host_sends(const std::string &key) const override;
+  bool hold_handle(host_handle h) override;
+  bool drop_handle(const std::string &name) override;
 
   /// THREAD-SAFE ingress: post a message from ANY thread (e.g. an app.computePool()
   /// worker that finished the async work a `(msg-recv "path")` action is parked on).
@@ -1124,6 +1136,7 @@ private:
   /// message path takes
   /// today's way after one check.
   detail::channel_table channels_;
+  detail::handle_table handles_; ///< IO-9b: the host's live resources (host_handles.h)
   // After a message of `bytes` payload bytes left `key`'s queue: admit the senders parked on it
   // that fit now, in the order they parked.
   void channel_popped(const std::string &key, std::size_t bytes);
@@ -1151,8 +1164,8 @@ private:
   // close's error, which its receiver raises. Never requeued: a stale one is dropped.
   void post_end(const std::string &key, const group_ref &to, int pid, std::uint64_t seq,
                 const value_t &answer);
-  // What a receive of a closed `e` gives once it is drained: nil after done, else the error.
-  static value_t end_answer(const detail::channel_table::entry &e);
+  // What a receive of a drained channel that ended so gives: nil after done, else the error.
+  static value_t end_answer(const channel_end &end);
   // IO-1b, a tee (channel_flow.h). `key`'s entry, made when it has none: its queued bytes
   // counted, and the keys whose policies copy into it as its pacing.
   detail::channel_table::entry &flow_entry(const std::string &key);
@@ -1508,6 +1521,9 @@ private:
   /// a message the key takes is copied as its policy says (IO-1b): its first delivery, never a
   /// rehomed, restored or copied one.
   int deliver_home(const std::string &key, const value_t &msg, bool uncapped, bool tee);
+  /// IO-9b: whether a post, or another group's send, to `key` is dropped, and counted, as only its
+  /// host sends there (channel_flow_policy::host_sends).
+  bool drop_forged(const std::string &key);
   /// The remote waiters of `key` at this home get `msg` (deliver entries; broadcast tracking);
   /// nonzero when the message was handed on.
   std::size_t deliver_remote(const std::string &key, const value_t &msg, bool local_took);
@@ -1574,6 +1590,10 @@ private:
   /// count fell to 0 erased; and the keys whose pending FIFO changed since the last publish,
   /// scheduler thread. publish_pending, called by publish_info, writes the first from the second.
   std::unordered_map<std::string, std::size_t> pub_pending_;
+  /// IO-9b: channels_' reserved prefixes, under pub_mu_ (published_reserved). Written as they
+  /// change, which is seldom: one for each scope that starts programs.
+  std::vector<std::string> pub_reserved_;
+  void publish_reserved();
   /// Recorded only while the router is on (S2c-report D4), each key with its FIFO's size at its
   /// last change ('#' keys, never routed, are not). The next publish takes every key instead when
   /// the last one saw the router off (none recorded meanwhile), the router's epoch moved since (an
