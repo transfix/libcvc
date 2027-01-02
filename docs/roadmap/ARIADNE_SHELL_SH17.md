@@ -1191,7 +1191,9 @@ sandboxed applications are running in process.
    - Not eligible either: a family that shares an object with a process outside it, such as a
      value the shell posted to its channel. The isolation walk (MC.6) checks this.
    - Nor an application that plays a game (an `arena:` of its own or of a fragment it loads). The
-     game is no program of the family and is not in the state, so the move would lose it.
+     game is no program of the family and is not in the state, so the move would lose it. One that
+     has not started (its levels still load) does not stop the move, and waits while the family is
+     frozen: it starts where the application ends up.
    - Eligible: a process parked on a channel, a sleep or the frame. MC.3 carries its wait.
 
    If any of these fails, the shell thaws them all and tries again next frame. After a second it

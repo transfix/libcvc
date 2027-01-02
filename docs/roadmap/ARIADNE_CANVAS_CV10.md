@@ -2202,9 +2202,8 @@ Tests:
    `navigator.getGamepads`.
 7. **Stuck keys and short taps:** a terminal does not call `post_focus_lost` (arigl and arigl-web
    do since BK2); taps under a frame are lost; terminals have no key-ups.
-8. **CV4, CV5 and CV6 are open;** BK5 waits for them, and BK4 falls back to a window canvas. SH20 is
-   built (#2134): a copy the user puts in front has the focus, and plays, with no press on the field
-   (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).
+8. **CV4, CV5, CV6 and SH20 are merged** (#2083, #2085, #2086, #2134), so BK5 waits for BK4 alone. A
+   copy the user puts in front has the focus, and plays, with no press on the field (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).
 9. **The name** is cleared only by BK0's search; until then every title-bearing file is BK4's and
    BK5's alone, so a rename stays cheap.
 

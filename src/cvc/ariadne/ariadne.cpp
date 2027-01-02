@@ -21554,6 +21554,7 @@ bool Runtime::main_view_has_keys() const {
 }
 void Runtime::set_outer_arena_reads(bool on) { m_->outer_arena_reads_.store(on); }
 bool Runtime::outer_arena_reads() const { return m_->outer_arena_reads_.load(); }
+bool Runtime::held_for_move(const std::string &scope) const { return m_->move_holds(scope); }
 
 void Runtime::set_arena_scopes(const std::set<std::string> &scopes) {
   Impl &m = *m_;

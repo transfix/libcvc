@@ -2730,7 +2730,7 @@ void AppRuntime::sync_arenas(const std::vector<Runtime::SceneMount> *mounts) {
   }
   std::map<std::string, std::vector<arena::level>> starting;
   for (auto &[scope, a] : arenas_) {
-    if (a.settled)
+    if (a.settled || rt_.held_for_move(scope)) // held: it starts where the move ends
       continue;
     if (!rt_.host_facts().arena) {
       a.settled = true;

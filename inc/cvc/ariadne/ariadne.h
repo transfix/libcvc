@@ -634,6 +634,10 @@ public:
   // has none any more. False: it has no process of its own, and nothing is sent. Host thread.
   bool send_arena(const std::string &scope, const arena_spec *spec,
                   const std::vector<arena::level> &levels);
+  // Whether what is at `scope` is frozen for a move that waits for its answer
+  // (docs/roadmap/ARIADNE_SHELL_SH17.md 4.14, 4.15). Nothing starts in it then: it would be lost if
+  // the move goes through. Host thread.
+  bool held_for_move(const std::string &scope) const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);

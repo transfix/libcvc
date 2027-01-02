@@ -197,6 +197,12 @@ root:
     children:
       - text: "boxed"
 )";
+const char *const kWaitsForLevels = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [arena]
+arena: { kind: bricks@1, bots: [1, 2, 3, 4], draw: { bind: board }, levels: { rows: boards } }
+root:
+  - text: "boxed"
+)";
 const char *const kGameFragment = R"(meta: { name: Game, min_libcvc: "0.0.0" }
 requires: [arena]
 arena: { kind: bricks@1, bots: [1, 2, 3, 4], draw: { bind: board } }
@@ -656,6 +662,33 @@ TEST_F(AriMove, ADocumentThatPlaysAnArenaIsNotMoved) {
     EXPECT_FALSE(src.quit);
     EXPECT_EQ(dst.status("player"), "") << "nothing opened there";
   }
+}
+
+// A game whose levels come while its document is frozen for a move does not start until the move
+// has ended: one that began meanwhile would be lost as it goes through.
+TEST_F(AriMove, AGameDoesNotStartWhileItsDocumentIsFrozenForAMove) {
+  ca::MoveHost::Options t = accepting_opts();
+  t.test = "ignore";
+  Ari dst(dir / "dst");
+  ASSERT_EQ(dst.host(std::move(t)), "");
+  dst.load();
+  Ari src(dir / "src", "ui.docs.ari");
+  ASSERT_EQ(src.host(sending_opts(dst.accepting())), "");
+  src.load(kWaitsForLevels, "player.ari");
+  pump_for({&src, &dst}, 100ms);
+  ASSERT_EQ(src.art->arena(src.prefix), nullptr) << "it has no levels yet";
+  src.run_own("(document-move)");
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return !posted(src.app, ": sent ").empty(); }, 30000));
+  std::string rows = "1...........";
+  for (int i = 0; i < 7; ++i)
+    rows += ",............";
+  cvc::state::instance(src.app)(src.prefix + ".boards.1.rows").value(rows);
+  pump_for({&src, &dst}, 200ms);
+  ASSERT_EQ(posted(src.app, "was not moved"), "") << "the move still waits for its answer";
+  EXPECT_EQ(src.art->arena(src.prefix), nullptr) << "it is frozen";
+  ASSERT_TRUE(
+      pump_until({&src, &dst}, [&] { return !posted(src.app, "was not moved").empty(); }, 60000));
+  EXPECT_TRUE(pump_until({&src}, [&] { return src.art->arena(src.prefix) != nullptr; }, 10000));
 }
 
 // Off by default: with no move host there is no Move to ari at, and (app-move) says why.
