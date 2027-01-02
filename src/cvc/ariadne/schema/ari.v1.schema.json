@@ -432,7 +432,7 @@
         "wait": {
           "anyOf": [
             {"type": "integer", "minimum": 0},
-            {"type": "string", "pattern": "^\\("},
+            {"type": "string", "pattern": "^[(@]"},
             {
               "type": "object",
               "properties": {
@@ -446,7 +446,7 @@
               "additionalProperties": false
             }
           ],
-          "description": "Frames to wait, an expression to wait for, or {frames:}, {until:}, {text:}, {gone:} or {id:}."
+          "description": "Frames to wait, an expression to wait for (in ( ) or @path; clew under dsl: clew), or {frames:}, {until:}, {text:}, {gone:} or {id:}."
         },
         "run": {"type": "string", "minLength": 1, "description": "A program, run as a test is."}
       },
@@ -6766,6 +6766,10 @@
           "then": {"properties": {"params": {"$ref": "#/$defs/p_generated_world"}}}
         },
         {
+          "if": {"required": ["generate"], "properties": {"generate": {"const": "real_place"}}},
+          "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/p_real_place"}}}
+        },
+        {
           "if": {"required": ["generate"], "properties": {"generate": {"const": "sdf"}}},
           "then": {"properties": {"params": {"$ref": "#/$defs/p_sdf"}}}
         },
@@ -6774,7 +6778,7 @@
           "then": {"properties": {"params": {"$ref": "#/$defs/p_mesh"}}}
         },
         {
-          "if": {"properties": {"generate": {"not": {"enum": ["generated_world", "sdf", "mesh"]}}}},
+          "if": {"properties": {"generate": {"not": {"enum": ["generated_world", "real_place", "sdf", "mesh"]}}}},
           "then": {}
         }
       ]
@@ -6837,6 +6841,38 @@
           "description": "A building library's URI, relative to the document: the city builds its lots from it."
         }
       },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "p_real_place": {
+      "type": "object",
+      "description": "generate: real_place's params: a box on the Earth, built from public data (cvc/world/real_place.h).",
+      "properties": {
+        "bbox": {
+          "description": "The box, WGS 84 degrees: {south, west, north, east}, or [south, west, north, east]. Required.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "south": {"type": "number", "minimum": -84, "maximum": 84, "description": "Its south edge's latitude."},
+                "west": {"type": "number", "minimum": -180, "maximum": 180, "description": "Its west edge's longitude."},
+                "north": {"type": "number", "minimum": -84, "maximum": 84, "description": "Its north edge's latitude."},
+                "east": {"type": "number", "minimum": -180, "maximum": 180, "description": "Its east edge's longitude."}
+              },
+              "required": ["south", "west", "north", "east"],
+              "additionalProperties": false
+            },
+            {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
+          ]
+        },
+        "cell_m": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "The terrain's spacing, whole m (default 1); the terrain has at most 8000 samples a side."
+        }
+      },
+      "required": ["bbox"],
       "patternProperties": {"^x-": true},
       "additionalProperties": false
     },

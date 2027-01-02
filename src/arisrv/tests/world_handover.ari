@@ -4,7 +4,9 @@
 # user in its local holon; this program opens a world link to the relay (relay-open ... world: #t),
 # waits until the relay has the user (relays.<h>.state joined), closes it, and quits 0 once the
 # link says closed; arigl's log says where the relay placed the user and that they walk locally
-# again. On the relay, args.url is "" and the program does nothing.
+# again. Its world's four parked vehicles: while the user is in the relay's room, which runs this
+# document, arigl hides its own under the room's (the relay's), and draws them again after; its
+# log says so. On the relay, args.url is "" and the program does nothing.
 meta: { name: the relay hand-over, min_libcvc: 4.0.21 }
 args:
   url: { type: string, default: "", help: The relay to hand the user to (none on the relay) }
@@ -13,10 +15,20 @@ world:
     archetypes:
       person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
                 controllers: [walker@2] }
+  vehicles:
+    archetypes:
+      post: { plant: kinematic, vehicle: roboracer, controllers: [none] }
+    start:
+      - { archetype: post, name: POST 1, at: [24, 24] }
+      - { archetype: post, name: POST 2, at: [-24, 24] }
+      - { archetype: post, name: POST 3, at: [24, -24] }
+      - { archetype: post, name: POST 4, at: [-24, -24] }
 scene:
   physics: {}
+  world: { source: ground, cell: 2 }
   nodes:
     - node: ground
+      world: ground
       source: { box: { size: [80, 80, 1] } }
       transform: { position: [0, 0, -0.5] }
       body: static

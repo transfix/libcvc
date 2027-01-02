@@ -1282,8 +1282,9 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's programs are written, its program blocks and its widgets',
-menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks, the code in its tests
+(a scripted test's `run:` steps and `wait:` expressions too, §13), and its widgets', menus',
+keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -6114,6 +6115,25 @@ The same params from the same directory name the same dataset: a relative path i
 documents in different directories get a dataset each. A host adds generators with
 `register_data_generator`.
 
+The built-in `real_place` makes the ground of a real place from public data, as a version 2 city
+bundle ([REAL-PLACES.md](roadmap/REAL-PLACES.md); terrain only so far):
+
+```yaml
+data:
+  austin:
+    generate: real_place
+    params:
+      bbox: { south: 30.25, west: -97.76, north: 30.27, east: -97.74 }   # WGS 84 degrees
+      cell_m: 1                                                          # the terrain's spacing
+```
+
+Its elevation is USGS 3DEP's, fetched under the rules a `uri:` is: the host's network must be on
+and its policy must allow `https://elevation.nationalmap.gov`, and a sandboxed document's request
+is refused. A reply is kept in the data cache, so a place fetched once builds again with the
+network off. A browser does not fetch it: make the bundle natively and load that by its `uri:`.
+The world's x and y are metres east and north of the box's centre, and `world.json`'s `geo` says
+where that is.
+
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
 `rev` one higher, and its `body:` is that dataset's world, as a data node's is.
@@ -6162,7 +6182,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 A host adds its own with `register_data_decoder`.
 
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
-`generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
+`generated_world` (core: a world, as a version 2 city bundle), `real_place` (core: a real place's
+ground, fetched from public data) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
@@ -7357,6 +7378,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   file or the network that runs in the shell's process, in a shell that starts sandbox processes.
   It moves the running application to a process of its own, its programs with it (§6.8, *In a
   process of its own*).
+- **Move to ari at ADDR** (SH17h), beside it, is there when ari was started with `--move-to ADDR`,
+  for an application that runs in the shell's process. It moves the running application to that
+  other ari (§6.8, *Moving one to another ari*). The Windows menu ends with it too, for the whole
+  document, while no application is open in it.
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -9649,7 +9674,85 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
   for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
-  A move the setting began and gave up on is not tried again until `own` goes off and on.
+  A move the setting began and gave up on is not tried again until `own` goes off and on. The new
+  process computes the SHA-256 checksum of what came and compares it with the shell's before it
+  restores anything: on a mismatch it refuses the move (*checksum mismatch: sent
+  sha256:&lt;12 hex&gt;, got sha256:&lt;12 hex&gt;*), and the application runs on in the shell.
+- **Moving one to another ari** (SH17h, [ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
+  4.15). An application running in the shell's process moves to another `ari` that is already
+  running, on this machine, another one, or in a browser page, its programs with it as above. The
+  other ari must opt in, and the sender must prove itself to it:
+
+  ```sh
+  # the target: a shell, accepting moves on a loopback port (it makes the token file)
+  ari run --accept-moves 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+  # the source: the same token file; its applications' menus get Move to ari at 127.0.0.1:7781
+  ari run --move-to 127.0.0.1:7781 --move-token ~/.ari/move.token shell.ari
+  ```
+
+  The target makes the token file when there is none: 256 random bits (OpenSSL's, else the
+  system's) in hex, in a file only the user may read from the moment it exists (mode 0600; on
+  Windows an access list of its own for the user and SYSTEM). Either ari refuses a token or key
+  file that other users may read (*the file '…' is open to other users; it must be owner-only
+  (chmod 600)*). For another machine, bind the target to an address the source reaches, or tunnel
+  the loopback port over SSH. Through a relay (the only way for a browser page), both join it
+  with `--relay URL`; the target gives `--accept-moves relay:NAME` and the source `--move-to
+  relay:NAME`.
+  Instead of a shared token, the target can trust keys: `--move-trust KEY` (64 hex digits, or a
+  file of them, one a line) on the target, and `--move-key SPEC` on the source (`device`, the
+  default for `ari move-key`, or `env:VAR` or a file holding a 32-byte seed in hex). `ari
+  move-key` prints the public key to give the target, and ari prints its own (*move key …*) when
+  it starts with one. A browser page proves itself by its device key: its config's
+  `"device_identity": true` keeps one in the browser's storage. The `ari.html` page that moves its
+  applications to a native ari named `desk`, and the one that takes them:
+
+  ```json
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--move-to", "relay:desk",
+             "--move-key", "device"],
+   "device_identity": true}
+  {"flags": ["--net", "--relay", "wss://relay.example/ws", "--accept-moves", "relay:page",
+             "--move-trust", "<the native ari's move key>"],
+   "device_identity": true}
+  ```
+
+  Both ends of a relay stream must agree on encrypting it. An ari with a device key, built with
+  libsodium, opens and takes only end-to-end encrypted streams; one built without it opens and
+  takes only plain ones. A page has a device key only with `"device_identity": true`. So against
+  a native ari built with libsodium the page needs it, and against one built without, the page
+  must leave it out and prove itself another way (`--move-key env:VAR` or `--move-token
+  env:VAR`, with the value in the config's `env`). Otherwise the stream is refused before the
+  move starts (*this host cannot open an end-to-end encrypted stream (no device key)*, or *this
+  host takes only end-to-end encrypted streams*), and the application runs on at the source.
+  Both ari open the moved application from the same URI, so a page's applications come from
+  links: `https://` on the page's own origin (another origin needs CORS), or `http://` on
+  localhost for a test. A page opens a link with `--net`; a native ari needs `--net` or
+  `--net-allow ORIGIN` too, or it refuses the move (*this host's network is off*).
+
+  The move starts from the menu, or with `(app-move AS [TO])` from the shell's programs;
+  `(document-move [TO])` moves the whole document at the top into the target's shell, and ari
+  quits once the target runs it. Both print what happens on stderr: the source *moving
+  &lt;name&gt; to ari at &lt;to&gt;: sent N bytes, checksum sha256:&lt;12 hex&gt;*, the target
+  *move from &lt;from&gt;: checksum sha256:&lt;12 hex&gt; matches (N bytes)* and *&lt;name&gt;
+  moved here from &lt;from&gt; and runs as '&lt;id&gt;'*, the source *&lt;name&gt; moved to ari at
+  &lt;to&gt; (checksum sha256:&lt;12 hex&gt; matched there)*. On a mismatch the target refuses it
+  and restores nothing (*refused moving &lt;name&gt; here from &lt;from&gt;: checksum mismatch:
+  …*), and the application runs on at the source (*&lt;name&gt; was not moved to ari at
+  &lt;to&gt;: it refused it: checksum mismatch: …*). So it does when the proof does not check,
+  when the target does not accept moves, and when it does not answer in 15 s. The checksum is
+  sealed to the proof (the token's HMAC, or the key's signature), so bytes changed on the way
+  cannot come with a checksum of their own. Over a TCP port ari encrypts nothing it sends (relay
+  streams are encrypted end to end only between two ari with device keys, as above): between
+  machines, tunnel the port over SSH, or use a `wss://` or `grpcs://` relay. For testing on one
+  machine or a LAN you trust, `--move-insecure` on both ari moves with no token or key. The target
+  then takes a move from anyone who reaches it. Both warn at start (*warning: --move-insecure:
+  anyone who reaches ADDR can move a program here to run …*) and on each move (*… may move an
+  application here with no proof of who it is*). The checksum is still checked. A target without
+  the flag refuses such a move (*it was not started with --move-insecure*). The target opens
+  the document from the same URI in a slot of its own shell, with the moved state and its
+  `init:` not run again; what it runs as is the target's to decide from that URI, so a document
+  from a file or the network stays sandboxed there, with no more than the target's slot grants.
+  A program the shell started in it (an action) ends at the source with *did not complete here:
+  it moved to ari at &lt;to&gt;*, and runs on there.
 - **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
   `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
@@ -11868,7 +11971,9 @@ def scope(principal):                 # sync and quick
 - **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
   they are not scoped. The room's entities' names, teams and looks are tree state
   (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
-  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A world
+  link draws no room scene until it reads the room's `conf.rooms.<room>.world_source` (§9.8.10):
+  a scope that sends the scene sends that too. A blob a
   client fetches by its digest is not checked either; a client learns a digest only from an entry
   it may read.
 - **Rules.**
@@ -12195,12 +12300,37 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **The document's own world.** When the room runs the same document, the document's world
     pauses (its pause key, as its pause button does) until the user is back. Otherwise it runs on.
     The room's scene, avatars and vehicles are drawn as a conference draws them.
+  - **Drawn once.** When the room runs the same document, its world is drawn once, the room's:
+    - The document's own world entities are left out of the main view and of every viewport
+      from when the world pauses (the room runs the document) until the user is back: each
+      vehicle with its wheels, model and label, and the entity layers with their overlays. The
+      room draws the relay's live copies.
+    - Nothing about them changes: the views leave them out of each draw. Back in the local holon
+      they are drawn as they are then, and what the document hid itself (`show:`, `hide:`,
+      `visible:`) stays hidden.
+    - The room draws none of its scene (objects, lights, lighting rig, background): the relay
+      built it from this same document, so the document draws it all, once. Until the room says
+      which document it runs (its `world_source`), the room draws no scene at all; a server
+      program's read scope must send `world_source` with the scene (§9.8.5). This is decided
+      until the room first draws its scene, then kept: a room that has drawn its scene goes on
+      drawing it, even when it comes to run the window's document (a relay started again with
+      it, or the gallery switching to it), since taking it down would take the window's own
+      lighting rig and background with it. The gallery switching to another document while the
+      room runs the last one draws the world again and puts its pause back.
+    - The terrain, the sea and the rest of the document's scene stay the document's own.
+    - Follow a vehicle during the link with `track: "entity:<name>"` (the room's): a
+      `vehicle_<id>` track follows the document's hidden copy.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
     at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
-  - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
-    under the room's (paused, so they hold still).
+  - **Not yet.** With the same document:
+    - The document's moving `body:` nodes, `boat` nodes and swarms are still drawn, still: the
+      relay sends no live copy of them.
+    - The room draws no entity-layer overlays (flags, trails, goals), so none is drawn during the
+      link, and its entity labels are its own (each entity's name), not the document's
+      `entity_labels:` style.
+    - The sea cuts no hulls for the relay's boats.
 
 #### 9.8.11 Media on a link: `link:`
 
@@ -14193,7 +14323,7 @@ Each step is a map of one key:
 | `hover: TARGET` | moves the pointer there |
 | `wheel: {at: TARGET, down: N}` (or `up: N`) | turns the wheel N notches there (one down when neither is given) |
 | `wait: N`, `wait: {frames: N}` | lets N frames go by |
-| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
+| `wait: (EXPR)`, `wait: @PATH`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
 | `wait: {text: TEXT}`, `{gone: TEXT}`, `{id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
 | `run: PROGRAM` | runs a program as a test does, and waits for it to end; one that raises fails the test |
 
@@ -14216,8 +14346,27 @@ document's tests, which share one state tree, so a later test sees what an earli
 Under `--mounted`, waits read the application's scope and `run:` runs in it. A script has no map
 form, so no `max_steps:` of its own: its `run:` steps run under the run's cap (`--max-steps`).
 
+A step's code is written as the rest of the document's programs are. Under `dsl: clew`
+([CLEW.md](CLEW.md)), a `run:` step's program and a `wait:` step's expression are clew, and a
+`!clew` tag makes one clew in any document. The keys, typed text, targets and numbers of the
+steps are not code, and stay as written in either; a `wait:` that is a whole number counts
+frames.
+
+```yaml
+dsl: clew
+tests:
+  by_pointer:
+    - click: card
+    - wait: '@ui.cards == 2'
+    - run: assert {@ui.name == "Grace"} "the name was typed"
+```
+
+Written as s-expressions, a `wait:` expression is in parentheses, or is a state path
+(`wait: '@ui.done'`, which is how `(ref "ui.done")` is printed).
+
 A step that does not happen fails its test. The report gives the step (its number, and the step
-as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:
+as written, a clew `wait:` in clew; a `run:` step by its kind alone), why, and the screen as it
+was last laid out:
 
 ```
 FAIL tests/counter.ari (1 test, 0.58 s)

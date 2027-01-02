@@ -76,10 +76,11 @@ from a line at the line's first item.
 
 - **`dsl: clew`** at the top of a document makes its programs clew: its program blocks
   (`functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of
-  `tests:`), and the handlers and predicates of its widgets, menus, key bindings and scene nodes
-  (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*` fields that hold
-  a program, and `visible_when:`, `enabled_when:` and `disabled_when:`). `dsl: sexp` is the
-  default. Any other value refuses the load.
+  `tests:`), the code inside its tests (the `run:` of a test written as a map, and a scripted
+  test's `run:` steps and `wait:` expressions), and the handlers and predicates of its widgets,
+  menus, key bindings and scene nodes (`on:`, `on_click:`, `on_change:`, `on_select:`,
+  `on_pick:`, the other `on_*` fields that hold a program, and `visible_when:`, `enabled_when:`
+  and `disabled_when:`). `dsl: sexp` is the default. Any other value refuses the load.
 - **The YAML tag `!clew`** makes one text clew, in any document and in any field:
   `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
   nothing.
@@ -97,7 +98,17 @@ root:
     on: bump @count
   - text: ""
     bind: (str @count)
+tests:
+  adds_one:
+    - click: {text: Add}
+    - wait: '@count == 1'
+    - run: assert {@count == 1} "a click adds one"
 ```
+
+A scripted test's steps are input, so only their code is clew: a `run:` step's program, and a
+`wait:` step's expression, `wait: EXPR` or `wait: {until: EXPR}`. Its keys, typed text and
+targets are what they say, so `type: (hi)` types `(hi)`, and a `wait:` that is a whole number
+counts frames. A failed `wait:` is named in the report as it is written, in clew.
 
 A handler is looked for under the blocks that hold widgets, menus, keys and scenes (`root:`,
 `windows:`, `menubar:`, `keys:`, `scene:`, `units:` and the like). A data block such as `state:`
@@ -528,9 +539,11 @@ on one line. Converting the result back gives the same text, once blank lines ar
 
 - `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
   programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
-  `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates (`on:`,
-  `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other fields are
-  left alone unless one is tagged `!clew`.
+  `on_pointer:`, `on_signal:`, and each test of `tests:`), the code inside its tests (a test
+  map's `run:`, a step's `run:`, and a `wait:` step's expression), its handlers and predicates
+  (`on:`, `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other
+  fields, and a step's keys, text, targets and numbers, are left alone unless one is tagged
+  `!clew`.
 - `ari fmt --to clew doc.ari` writes the programs in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
   `dsl: clew`.

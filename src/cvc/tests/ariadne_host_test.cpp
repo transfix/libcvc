@@ -3183,6 +3183,25 @@ TEST(AriadneInputScript, ParsesEveryKindOfStep) {
   EXPECT_TRUE(s.steps.empty());
 }
 
+// A wait: on a state path is an expression, as one in ( ) is: (ref "p") prints as @p, and a clew
+// wait: on a path reads into it (docs/CLEW.md). Any other word is still neither a frame count nor
+// an expression.
+TEST(AriadneInputScript, AWaitOnAPathIsAnExpression) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- wait: '@ui.done'\n", s, error)) << error;
+  ASSERT_EQ(s.steps.size(), 1u);
+  EXPECT_EQ(s.steps[0].until, InputStep::Until::Expr);
+  EXPECT_EQ(s.steps[0].source, "@ui.done");
+  EXPECT_EQ(s.steps[0].text, "wait: \"@ui.done\"");
+  EXPECT_FALSE(parse_input_script("- wait: done\n", s, error));
+  EXPECT_NE(error.find("step 1: wait: is a frame count, an expression in ( ) or @path, or a map"),
+            std::string::npos)
+      << error;
+}
+
 TEST(AriadneInputScript, SaysWhichStepIsWrongAndWhy) {
   if (!have_yaml_scripts())
     GTEST_SKIP() << "libcvc built without yaml-cpp";

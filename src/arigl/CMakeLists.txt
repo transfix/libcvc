@@ -399,8 +399,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     # its document opens a world link to arisrv running the same document (relay-open ...
     # world: #t), and the relay has the user where they stood; the document's own world pauses
     # meanwhile, and relay-close puts the user back in the local holon where the relay had them
-    # (src/arisrv/tests/world_handover.ari, the relay's document and the client's). relay_pair
-    # joins the client to the relay with --relay too: the world link opens beside that link.
+    # (src/arisrv/tests/world_handover.ari, the relay's document and the client's). While the user
+    # is in the room, arigl hides its world's own parked vehicles (from the pause; the log says so
+    # once the room draws the relay's), and draws them again after. relay_pair joins the client to
+    # the relay with --relay too: the world link opens beside that link.
     foreach(_scheme IN LISTS _stream_schemes)
       add_test(NAME arisrv_world_handover_arigl_${_scheme}
                COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
@@ -415,6 +417,9 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--client-expect=the user leaves the local holon for room 'ctest'"
                        "--client-expect=the relay has the user at [^,]+, [^,]+, 0\\.[0-9] m from"
                        "--client-expect=the room runs this document; its own world pauses"
+                       "--client-expect=[1-9][0-9]* of the document's own entity nodes hidden"
+                       "--client-expect=entity nodes hidden under the room's [1-9]"
+                       "--client-expect=the document's own entities are drawn again"
                        "--client-expect=back in the local holon at .+ where the relay had them"
                        "--client-expect=world_handover: ok"
                        --client-arg=--frames --client-arg=1600 --client-arg=--png
@@ -422,7 +427,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--client-arg=${_srv_tests}/world_handover.ari" --client-arg=--url
                        "--client-arg={url}")
       set_tests_properties(arisrv_world_handover_arigl_${_scheme} PROPERTIES
-                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp")
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp;this build has no Jolt")
     endforeach()
     # A relay: block's entities: true (ARIADNE.md §9.8.3): arisrv runs four vehicles
     # (src/arisrv/tests/vehicles_watch_server.ari), and arigl, joined from its document's block

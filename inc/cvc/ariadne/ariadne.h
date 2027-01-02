@@ -178,6 +178,10 @@ public:
   // queued to quit the application around it at the next drain (true); the document's own, false,
   // and the caller quits as before. Any thread.
   bool quit_mounted(const std::string &scope);
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) the URI the document was opened from (AppRuntime::load sets
+  // it, made absolute): what another ari opens when the whole document moves there
+  // (document-move). "" (the default): the document does not move.
+  void set_document_uri(std::string uri);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the

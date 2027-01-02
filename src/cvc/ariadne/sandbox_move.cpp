@@ -12,6 +12,7 @@
 // SH17f): the snapshot's bytes and the moved-away pids' forwarder. The move itself is the
 // Runtime's (ariadne.cpp) and the sandbox process's (sandbox_programs.cpp).
 
+#include <algorithm>
 #include <cvc/ariadne/sandbox.h> // kSandboxStateNodes
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/core/app.h>
@@ -29,9 +30,11 @@ namespace cvc::ariadne {
 
 namespace se = cvc::state_exec;
 
-std::string encode_move_snapshot(cvc::state &node) { return se::encode_state_entries(node); }
+std::string encode_move_snapshot(cvc::state &node, const std::vector<std::string> &skip) {
+  return se::encode_state_entries(node, skip);
+}
 
-std::string move_state_refusal(cvc::state &top) {
+std::string move_state_refusal(cvc::state &top, const std::vector<std::string> &skip) {
   std::size_t nodes = 0;
   std::vector<cvc::state *> todo{&top};
   while (!todo.empty()) {
@@ -43,7 +46,9 @@ std::string move_state_refusal(cvc::state &top) {
       return "it keeps data at " + n->fullName() +
              " (state-data-set's), which a move does not carry yet";
     for (const std::string &c : n->childNames())
-      if (cvc::state *child = n->findDescendant(c); child && !child->isLink())
+      if (n == &top && std::find(skip.begin(), skip.end(), c) != skip.end())
+        continue;
+      else if (cvc::state *child = n->findDescendant(c); child && !child->isLink())
         todo.push_back(child);
   }
   return std::string();

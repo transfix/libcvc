@@ -3606,6 +3606,142 @@ TEST(Family, ASnapshotIntoAUsedNodeIsRefused) {
   EXPECT_THROW(w.sched.snapshot_family(std::vector<int>{pid}, node, {}), std::invalid_argument);
 }
 
+// SH17f (ARIADNE_SHELL_SH17.md 4.14): a process moved at any step boundary of its run ends as an
+// unmoved one does, its step count included (ariadne_sandbox_move_test's
+// AFamilyMovedMidRunEndsAsAnUnmovedOneDoes lost one step now and then, where the move landed).
+namespace {
+// How a run of a process ended: its steps, its heap measurements and its result.
+struct run_count {
+  uint64_t steps = 0;
+  uint64_t measurements = 0;
+  std::string result;
+};
+
+run_count count_of(const async_world &w, int pid) {
+  run_count c;
+  if (const std::optional<process_info> i = w.sched.get_process_info(pid)) {
+    c.steps = i->step_count;
+    c.measurements = i->heap_measurements;
+  }
+  if (const std::optional<value_t> r = w.sched.get_result(pid))
+    c.result = to_string(*r);
+  return c;
+}
+
+// `script` in `w`, with a memory budget when `max_memory` is not 0 (its heap is measured then).
+int submit_budgeted(async_world &w, const std::string &script, uint64_t max_memory) {
+  execute_options opts;
+  opts.env = environment::extend(w.env);
+  opts.max_memory = max_memory;
+  return w.sched.execute(script, opts);
+}
+
+// Runs `script` unmoved, then again a step at a time, and at each step boundary moves it as SH17f
+// does: can_snapshot, snapshot_family, restore_family in another scheduler, thaw, run to its end.
+// Where can_snapshot refuses for work in flight (data work, or what the process dropped and has
+// not freed yet: its isolation walk counts the release backlog opaque), the move tries again, as
+// SH17f's does a frame later: the next boundary is tried. Returns how the moved runs ended
+// unlike the unmoved one ("" when none did); `freeing` counts the boundaries refused for the
+// backlog.
+std::string moved_at_each_step(cvc::app &app, const std::string &script, uint64_t max_memory,
+                               int &freeing, run_count &unmoved) {
+  {
+    async_world w(app);
+    w.freeze_natives(); // as an app's base is: its heap walks and isolation walks skip it
+    const int pid = submit_budgeted(w, script, max_memory);
+    if (!w.pump_until([&] { return w.ended(pid); }))
+      return "the unmoved run did not end: " + w.describe(pid);
+    unmoved = count_of(w, pid);
+  }
+  std::string unlike;
+  int moves = 0, differing = 0;
+  async_world from(app);
+  async_world to(app); // each move restored here, with a pid of its own (remapped)
+  from.freeze_natives();
+  to.freeze_natives();
+  const int pid = submit_budgeted(from, script, max_memory);
+  for (int at = 0; !from.ended(pid); ++at, from.sched.sync_run_steps(1)) {
+    const family_check check = from.sched.can_snapshot(std::vector<int>{pid});
+    if (!check.ok()) {
+      const bool backlog = check.message.find("release backlog") != std::string::npos;
+      if (check.what != move_refusal::data_work && !backlog)
+        return "at step " + std::to_string(at) + ": " + check.message;
+      freeing += backlog ? 1 : 0;
+      continue;
+    }
+    cvc::state &node = from.tree("moved_at_each_step");
+    const family_check wrote = from.sched.snapshot_family(std::vector<int>{pid}, node, {});
+    if (!wrote.ok())
+      return "at step " + std::to_string(at) + ": " + wrote.message;
+    const family_restored back = to.sched.restore_family(node, natives_of(to), family_pids::remap);
+    from.tree.removeChild("moved_at_each_step");
+    if (!back.ok() || back.pids.size() != 1)
+      return "at step " + std::to_string(at) + ": " + back.refused;
+    const int there = back.pids[0];
+    to.sched.thaw(there);
+    if (!to.pump_until([&] { return to.ended(there); }))
+      return "moved at step " + std::to_string(at) + ", it did not end: " + to.describe(there);
+    const run_count moved = count_of(to, there);
+    ++moves;
+    if (moved.steps == unmoved.steps && moved.measurements == unmoved.measurements &&
+        moved.result == unmoved.result)
+      continue;
+    if (++differing <= 3)
+      unlike += "moved at step " + std::to_string(at) + ": " + std::to_string(moved.steps) +
+                " steps, " + std::to_string(moved.measurements) + " measurements, " + moved.result +
+                "; ";
+  }
+  if (moves == 0)
+    return "no step boundary took a snapshot";
+  if (differing > 0)
+    unlike += std::to_string(differing) + " of " + std::to_string(moves) +
+              " moves ended unlike the unmoved run (" + std::to_string(unmoved.steps) + " steps, " +
+              std::to_string(unmoved.measurements) + " measurements, " + unmoved.result + ")";
+  return unlike;
+}
+} // namespace
+
+// A measurement of its heap is a data step, due once heap_check_steps steps (or enough allocation)
+// have passed since the last. Those steps and that allocation cross with the snapshot: restored,
+// the process measures at the step it would have. (Reset, it measured later, and a run that ended
+// before the late one took a data step fewer.)
+TEST(Family, AProcessMovedAtAnyStepMeasuresItsHeapWhenAnUnmovedOneDoes) {
+  cvc::app app;
+  cvc::state::instance(app)("state_exec.defaults.limits.heap_check_steps").value(std::string("16"));
+  int freeing = 0;
+  run_count unmoved;
+  const std::string unlike = moved_at_each_step(
+      app,
+      "(begin (set acc (list)) (set i 0) "
+      "(while (< i 6) (set acc (append acc (* i i))) (set i (+ i 1))) (length acc))",
+      std::uint64_t{64} << 20, freeing, unmoved);
+  EXPECT_EQ(unlike, "");
+  EXPECT_EQ(unmoved.result, "6");
+  EXPECT_GT(unmoved.measurements, 4u) << "measured as the steps pass";
+}
+
+// A slicing step (data.step_nodes) hands what it drops to the process's release backlog, and
+// frees it a slice at a time; the steps that free the rest are data steps of the process's own. A
+// snapshot does not carry the backlog (nothing reaches it), and a restored process would skip
+// them: a process with some of it left is not snapshotted yet (the isolation walk counts it
+// opaque), and is once it has freed it.
+TEST(Family, AProcessMovedAtAnyStepFreesWhatItDroppedAsAnUnmovedOneDoes) {
+  cvc::app app;
+  cvc::state::instance(app)("state_exec.defaults.data.step_nodes").value(std::string("4"));
+  int freeing = 0;
+  run_count unmoved;
+  // Each turn drops a list of six lists: freeing it takes more than a slice of 4 nodes.
+  const std::string unlike = moved_at_each_step(
+      app,
+      "(begin (set i 0) "
+      "(while (< i 3) (set tmp (list (list i) (list i) (list i) (list i) (list i) (list i))) "
+      "(set tmp nil) (set i (+ i 1))) i)",
+      0, freeing, unmoved);
+  EXPECT_EQ(unlike, "");
+  EXPECT_EQ(unmoved.result, "3");
+  EXPECT_GT(freeing, 0) << "a step boundary with what it dropped left to free";
+}
+
 // ===========================================================================
 // Restore environments (MC.7): natives for every closure decoded, and the host's environment.
 // ===========================================================================
