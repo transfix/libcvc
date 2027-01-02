@@ -57,6 +57,7 @@
 #include <cvc/volume/contour_tree_params.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
 #include <cvc/volume/hls_surface_params.h>
+#include <cvc/volume/level_set_params.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -209,6 +210,8 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/geometry/tight_cocone_params.h", ""),
       PANEL(cvc::hls_surface_params, "hls_surface", "hls_surface.params", "HLS surface",
             "inc/cvc/volume/hls_surface_params.h", ""),
+      PANEL(cvc::level_set_params, "level_set", "level_set.params", "Level-set segmentation",
+            "inc/cvc/volume/level_set_params.h", ""),
       PANEL(cvc::volume_filter_params, "volume_filter", "volume_filter", "Volume filter",
             "inc/cvc/volume/volume_filter.h", ""),
       PANEL(cvc::contour_tree_options, "contour_tree", "contour_tree", "Contour tree",

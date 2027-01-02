@@ -703,6 +703,35 @@ def find_secondary_structures_job(app, surface, params=None, **keywords):
                                           _params_from(secondary_params, params, keywords,
                                                        "find_secondary_structures_job"))
 %}
+// The level-set segmentation's job (cvc/volume/level_set.h; pycvc_level_set.i wraps the result and
+// its parameters): pycvc.level_set_job(app, v, iterations=15).
+PYCVC_RESULT_JOB(result_job_level_set_result, cvc::level_set_result)
+%exception _level_set_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::level_set_result>>
+_level_set_job(std::shared_ptr<cvc::app> app, const cvc::volume &v,
+               const cvc::level_set_params &p) {
+  if (!app)
+    throw std::invalid_argument("level_set_job: app is None");
+  return cvc::make_result_job(
+      std::make_unique<pycvc::app_stepper<cvc::level_set_stepper>>(std::move(app), v, p));
+}
+%}
+%pythoncode %{
+def level_set_job(app, vol, params=None, **keywords):
+    """level_set_segmentation as a resumable job: step(budget), progress(), phase(), cancel(),
+    result()."""
+    return _level_set_job(app, vol, _params_from(level_set_params, params, keywords,
+                                                 "level_set_job"))
+%}
 // The HLS surface job (cvc/volume/hls_surface.h; pycvc_hls_surface.i wraps the result and its
 // parameters): pycvc.hls_surface_job(app, g, edge_length=0.8) for a geometry's points or
 // (app, m, dim=64) for a molecule's atoms. The stepper holds the app beside it (app_stepper).

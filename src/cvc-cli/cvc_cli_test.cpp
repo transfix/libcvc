@@ -45,6 +45,7 @@
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/hls_surface.h>
+#include <cvc/volume/level_set.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
@@ -3744,6 +3745,77 @@ TEST_F(CvcCliTest, CoconeOfAPlaneFails) {
 }
 
 // ===========================================================================
+// cvc levelset (the level-set segmentations, V6)
+// ---------------------------------------------------------------------------
+
+TEST_F(CvcCliTest, LevelsetHelp) {
+  auto r = cvc("levelset --help");
+  EXPECT_EQ(0, r.exit_code);
+  for (const char *flag : {"--mode", "--iterations", "--mu", "--init-radius", "--phi"})
+    EXPECT_NE(std::string::npos, r.output.find(flag)) << flag;
+}
+
+// A ball's labels and functions read back: the one-shot's, value for value.
+TEST_F(CvcCliTest, LevelsetOfABall) {
+  const std::string in = path("ball.rawiv"), out = path("ball_labels.rawiv");
+  cvc::app app;
+  constexpr int n = 24;
+  cvc::volume v(app, cvc::dimension(n, n, n), cvc::UChar,
+                cvc::bounding_box(0, 0, 0, n - 1.0, n - 1.0, n - 1.0));
+  for (int z = 0; z < n; ++z)
+    for (int y = 0; y < n; ++y)
+      for (int x = 0; x < n; ++x)
+        v(x, y, z, std::hypot(x - 11.5, y - 11.5, z - 11.5) < 7.0 ? 200 : (x * y + z) % 30);
+  v.write(in);
+  const std::string balls = " --init-radius 4 --init-band 2 --init-gap 3 --iterations 5";
+  auto r =
+      cvc("levelset \"" + in + "\" \"" + out + "\" --phi \"" + path("phi.rawiv") + "\"" + balls);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 2 phases (two_phase, 5 steps)")) << r.output;
+  cvc::level_set_params p;
+  p.iterations = 5;
+  p.init_radius = 4;
+  p.init_band = 2;
+  p.init_gap = 3;
+  const cvc::level_set_result want = cvc::level_set_segmentation(app, v, p);
+  const auto differ = [](const cvc::volume &a, const cvc::volume &b) {
+    std::size_t d = 0;
+    for (std::size_t i = 0; i < std::size_t(n) * n * n; ++i)
+      d += a(i) != b(i);
+    return d;
+  };
+  const cvc::volume labels(app, out), phi(app, path("phi.rawiv"));
+  ASSERT_EQ(labels.XDim(), cvc::uint64(n));
+  EXPECT_EQ(labels.voxelType(), cvc::UChar);
+  EXPECT_EQ(phi.voxelType(), cvc::Float);
+  EXPECT_EQ(differ(labels, want.labels), 0u);
+  EXPECT_EQ(differ(phi, want.fields[0]), 0u);
+
+  // Several functions go to numbered files.
+  r = cvc("levelset \"" + in + "\" \"" + out + "\" --mode multiphase --functions 2 --phi \"" +
+          path("m.rawiv") + "\"" + balls);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 4 phases (multiphase")) << r.output;
+  EXPECT_TRUE(std::filesystem::exists(path("m_0.rawiv")));
+  EXPECT_TRUE(std::filesystem::exists(path("m_1.rawiv")));
+
+  // --phi naming the labels' file is refused before anything is written.
+  r = cvc("levelset \"" + in + "\" \"" + path("same.rawiv") + "\" --phi \"" + path("same.rawiv") +
+          "\"" + balls);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--phi would write over")) << r.output;
+  EXPECT_FALSE(std::filesystem::exists(path("same.rawiv")));
+
+  auto bad = cvc("levelset \"" + in + "\" \"" + path("b.rawiv") + "\" --functions 9");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("functions")) << bad.output;
+  bad = cvc("levelset \"" + in + "\" \"" + path("b.rawiv") + "\"");
+  EXPECT_NE(0, bad.exit_code) << "no room for the default starting balls";
+  EXPECT_NE(std::string::npos, bad.output.find("init_radius")) << bad.output;
+  EXPECT_FALSE(std::filesystem::exists(path("b.rawiv")));
+}
+
+// ---------------------------------------------------------------------------
 // cvc hls (the HLevelSet port, V4)
 // ===========================================================================
 

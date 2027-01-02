@@ -15,7 +15,8 @@ if(NOT EXISTS "${VOLROVER_DIR}/src/Segmentation/GenSeg/segment.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/SuperSecondaryStructures/supersecondary_structures.cpp" AND
-   NOT EXISTS "${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp")
+   NOT EXISTS "${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp" AND
+   NOT EXISTS "${VOLROVER_DIR}/src/MultiphaseSegmentation/multiphaseseg.cu")
   message(FATAL_ERROR "VOLROVER_DIR (${VOLROVER_DIR}) is not a volrover checkout with a library "
                       "this directory builds")
 endif()
@@ -647,4 +648,85 @@ if(EXISTS "${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp")
   else()
     target_compile_options(hls_legacy PRIVATE -ffp-contract=off)
   endif()
+endif()
+
+# The level-set segmentations (src/MSLevelSet, src/HigherOrderSegmentation,
+# src/MultiphaseSegmentation), VolumeRover2's three CUDA libraries, for levelset_driver.cpp. They
+# build as C++ and run on the CPU, from copies of their .cu files and headers in the build tree,
+# against shim-levelset (cuda_cpu.h). What the copies change, each of which must apply:
+#   - a kernel's launch, name<<<grid, block>>>(args), is spelled cuda_launch(grid, block, name)(args);
+#   - the step runs on the legacy's own CPU path (UPDATE_PDE_ON_CPU, UPDATE_HIGHER_ORDER_PDE_ON_CPU
+#     and UPDATE_MULTIPHASE_PDE_ON_CPU, each 0 in its header). In multiphase that is the code its GPU
+#     run used for the volume's faces; its GPU kernel moves the functions the other way
+#     (cvc/volume/level_set.h). levelset_legacy_gpu, which no golden is made with, keeps the kernels;
+#   - heap blocks start at zero: the re-initialisation reads the faces of a buffer nothing wrote;
+#   - a texture reference is static, as CUDA makes it: the three libraries each have a texPhi;
+#   - the progress output goes.
+# No OpenMP, so the means are summed in the grid's order, and no floating-point contraction.
+if(EXISTS "${VOLROVER_DIR}/src/MultiphaseSegmentation/multiphaseseg.cu")
+  function(levelset_copy from to)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${from}")
+    # file(READ) keeps the text's semicolons and brackets only while it stays one quoted string.
+    file(READ "${from}" _text)
+    set(_pairs ${ARGN})
+    while(_pairs)
+      list(POP_FRONT _pairs _old _new)
+      string(FIND "${_text}" "${_old}" _at)
+      if(_at EQUAL -1)
+        message(FATAL_ERROR "volrover-goldens: the patch for ${from} does not apply: ${_old}")
+      endif()
+      string(REPLACE "${_old}" "${_new}" _text "${_text}")
+    endwhile()
+    string(REGEX REPLACE "([A-Za-z_0-9]+)<<<([A-Za-z]+), ([A-Za-z]+)>>>" "cuda_launch(\\2, \\3, \\1)"
+      _text "${_text}")
+    file(WRITE "${to}" "${_text}")
+  endfunction()
+  foreach(_gpu 0 1)
+    set(_name levelset_legacy)
+    set(_cpu 1)
+    if(_gpu)
+      set(_name levelset_legacy_gpu)
+      set(_cpu 0)
+    endif()
+    set(_ls "${CMAKE_CURRENT_BINARY_DIR}/${_name}_src")
+    file(GLOB _ls_headers RELATIVE "${VOLROVER_DIR}/inc" "${VOLROVER_DIR}/inc/MSLevelSet/private/*.h"
+      "${VOLROVER_DIR}/inc/HigherOrderSegmentation/private/*.h"
+      "${VOLROVER_DIR}/inc/MultiphaseSegmentation/private/*.h")
+    foreach(_h ${_ls_headers})
+      if(_h MATCHES "_global")
+        levelset_copy("${VOLROVER_DIR}/inc/${_h}" "${_ls}/inc/${_h}" "texture<" "static texture<")
+      else()
+        levelset_copy("${VOLROVER_DIR}/inc/${_h}" "${_ls}/inc/${_h}")
+      endif()
+    endforeach()
+    levelset_copy("${VOLROVER_DIR}/inc/MSLevelSet/levelset3D.h" "${_ls}/inc/MSLevelSet/levelset3D.h"
+      "#define UPDATE_PDE_ON_CPU 0" "#define UPDATE_PDE_ON_CPU ${_cpu}"
+      "  #define debugPrint(format, ...) fprintf(stderr, format, ## __VA_ARGS__)"
+      "  #define debugPrint(format, ...) (void)0")
+    levelset_copy("${VOLROVER_DIR}/inc/HigherOrderSegmentation/higherorderseg.h"
+      "${_ls}/inc/HigherOrderSegmentation/higherorderseg.h"
+      "#define UPDATE_HIGHER_ORDER_PDE_ON_CPU 0" "#define UPDATE_HIGHER_ORDER_PDE_ON_CPU ${_cpu}")
+    levelset_copy("${VOLROVER_DIR}/inc/MultiphaseSegmentation/multiphaseseg.h"
+      "${_ls}/inc/MultiphaseSegmentation/multiphaseseg.h"
+      "#define UPDATE_MULTIPHASE_PDE_ON_CPU 0" "#define UPDATE_MULTIPHASE_PDE_ON_CPU ${_cpu}")
+    levelset_copy("${VOLROVER_DIR}/src/MSLevelSet/levelset3D.cu" "${_ls}/levelset3D.cpp"
+      "(float*)malloc(" "(float*)calloc(1, ")
+    levelset_copy("${VOLROVER_DIR}/src/HigherOrderSegmentation/higherorderseg.cu"
+      "${_ls}/higherorderseg.cpp" "(float*)malloc(" "(float*)calloc(1, ")
+    levelset_copy("${VOLROVER_DIR}/src/MultiphaseSegmentation/multiphaseseg.cu"
+      "${_ls}/multiphaseseg.cpp" "new float[nelem]" "new float[nelem]()")
+    add_executable(${_name} levelset_driver.cpp "${_ls}/levelset3D.cpp" "${_ls}/higherorderseg.cpp"
+      "${_ls}/multiphaseseg.cpp")
+    volrover_legacy(${_name})
+    target_include_directories(${_name} BEFORE PRIVATE "${_ls}/inc"
+      ${CMAKE_CURRENT_SOURCE_DIR}/shim-levelset)
+    target_compile_definitions(${_name} PRIVATE _USE_MATH_DEFINES)
+    set_target_properties(${_name} PROPERTIES CXX_STANDARD 17)
+    if(MSVC)
+      target_compile_options(${_name} PRIVATE /fp:precise)
+    else()
+      # The legacy writes ints into uint3 lists, which Clang takes for an error.
+      target_compile_options(${_name} PRIVATE -ffp-contract=off -Wno-narrowing)
+    endif()
+  endforeach()
 endif()

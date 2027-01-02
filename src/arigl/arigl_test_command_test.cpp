@@ -361,3 +361,18 @@ TEST(AriglTest, TheHlsSurfaceDemoDrawsBothSurfacesAtTheirLevels) {
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
 }
+
+// The shipped level-set demo (examples/ariadne/documents/level_set.ari), from the source tree: its
+// tests: wait for its run on VolRover's CT, which starts by itself, and check its phases and that
+// the grid follows its labels.
+TEST(AriglTest, TheLevelSetDemoSplitsTheCt) {
+  REQUIRE_ARIGL();
+  const fs::path src(ARIGL_SOURCE_DIR);
+  const fs::path doc = src / ".." / ".." / "examples" / "ariadne" / "documents" / "level_set.ari";
+  if (!fs::is_regular_file(doc))
+    GTEST_SKIP() << "the demo is not at " << doc.string();
+  const AriRun r = arigl("test --timeout 300 --width 800 --height 600 --component-path " +
+                         quoted(src / ".." / "cvc" / "ariadne") + " " + quoted(doc));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
+}

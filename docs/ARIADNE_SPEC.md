@@ -2554,7 +2554,10 @@ keys' colours, standing at the node's position and turning `spin` degrees a seco
 
 Three axis-aligned planes of a volume the app holds (`source: {data}`, `{state}` or
 `{node, key}`; it reads no file), with point classes, contours and a segmentation drawn on them.
-Each prop seeds a `<node>.grid.*` key while that key is empty. It publishes the volume it shows at
+Each prop seeds a `<node>.grid.*` key while that key is empty. `labels:` (`{data, item}` or
+`{state}`, the key `<node>.grid.source.labels`) names a label volume of bytes with the volume's
+dims, drawn over the planes as it changes: a colour for each label but 0 and 255. Of it and the
+node's own segmentation, the one that came last draws. It publishes the volume it shows at
 `<node>.grid.volume`. `<node>.grid.request` takes one command, and empties when it runs. It waits
 first for the volume and then, unless it is `stop`, for the points and the session the node names:
 until data come in at their keys, or the dataset they come from is done loading without them.
@@ -6541,7 +6544,8 @@ Each job verb `op` has three forms:
 - `(op-start input… [params] target)` returns the job's pid at once. It writes the job's progress
   under `target` (`busy stoppable status progress phase stats.work_ms pid`) and, on success,
   stores the result on `target.result`'s data channel. A failure goes to `status` and the
-  notification feed.
+  notification feed. `segment.level-set-start` also writes what it has so far while it runs: a label
+  volume on `target.live`'s data channel, then a count, going up from 0, at `target.live`.
 
 An input is a data object or a state path holding one. A path with no such data is a
 `ValueError`; params with an unknown key, the wrong kind or a value out of range are a
@@ -6554,6 +6558,7 @@ An input is a data object or a state path holding one. A path with no such data 
 | `tiler.tile` | contour stack | `{surfaces warnings}`; `surfaces` has a geometry for each component's name |
 | `hls.surface` | geometry (its points) or molecule (its atoms) | `{volume isovalue source inputs iterations dims offset min max band time}` |
 | `mol.hls` | molecule | as `hls.surface` |
+| `segment.level-set` | volume | `{labels fields counts means mode iterations changed}`; `fields` is a list of volumes |
 | `segment.seeded` | volume, point classes | `{labels classes border class_names class_voxels automatic_seeds classified_seeds t_low_normalized t_high_normalized warnings}` |
 | `segment.critical-points` | volume | a point-classes object |
 | `segment.surfaces` | labels volume | `{labels surfaces voxels warnings}` |

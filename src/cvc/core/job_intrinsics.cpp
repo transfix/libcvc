@@ -35,6 +35,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -233,11 +234,22 @@ void register_job_op(se::environment_ptr env, se::intrinsics_context &ictx, cvc:
         cvc::state &root = se::pinned_root(ctx);
         auto keys = std::make_shared<job_keys>(root, *target, ctx->root_pins);
         keys->write_data("result", boost::any()); // no stale result while this one runs
+        if (js.live) {
+          keys->write_data("live", boost::any());
+          keys->write("live", 0);
+        }
         sliced_task_options o;
         o.kind = shared_op->name;
         o.subject = js.subject.empty() ? *target : js.subject;
         o.owner = caller_owner(*ctx);
         o.threading = shared_op->threading;
+        if (js.live)
+          o.on_progress = [live = js.live, keys, n = 0](const sliced_job &) mutable {
+            if (std::optional<se::value_t> v = live()) {
+              keys->write_data("live", boost::any(std::move(*v)));
+              keys->write("live", ++n); // after its data, for a reader of the count
+            }
+          };
         auto on_result = [js, keys](sliced_job &) {
           keys->write_data("result", boost::any(js.result()));
         };

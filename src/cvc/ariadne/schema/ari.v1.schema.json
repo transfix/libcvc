@@ -6023,6 +6023,18 @@
           "patternProperties": {"^x-": true},
           "additionalProperties": false
         },
+        "labels": {
+          "type": "object",
+          "description": "grid.source.labels: a label volume the app holds, of the volume's dims, { data: <name>, item } (item labels by default) or { state: <key> }; drawn over the planes as it changes, a colour for each label above 0 (with segment.show and segment.opacity).",
+          "properties": {
+            "data": {"$ref": "#/$defs/string", "description": "A data: entry."},
+            "item": {"$ref": "#/$defs/string", "description": "The entry's output; default labels."},
+            "state": {"$ref": "#/$defs/string", "description": "A state key whose data channel holds it."}
+          },
+          "anyOf": [{"required": ["data"]}, {"required": ["state"]}],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
         "var": {
           "type": "integer",
           "minimum": 0,

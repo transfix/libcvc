@@ -9,7 +9,7 @@ declarations printed by `cvc::params_markdown<P>()`, the generator that ships wi
 `cvc::param_table`. They are not written by hand.
 
 **Generated** on 2026-11-27 from transfix/libcvc master at fc507d7e0, `tight_cocone_params`
-on 2026-11-28 with V1, `surface_curation_params` on 2026-12-06 with V2, `super_secondary_params` with V3, and `hls_surface_params` on 2026-12-09 with V4. Each table is the generator's output exactly; the headings and the "Read
+on 2026-11-28 with V1, `surface_curation_params` on 2026-12-06 with V2, `super_secondary_params` with V3, `hls_surface_params` on 2026-12-09 with V4, and `level_set_params` on 2027-01-01 with V6. Each table is the generator's output exactly; the headings and the "Read
 by" lines are not generated.
 `port_parameters_doc_test` ([`src/cvc/tests/port_parameters_doc_test.cpp`](../src/cvc/tests/port_parameters_doc_test.cpp))
 keeps them current: it checks each `### <struct>` table against `cvc::params_markdown<P>()`, and
@@ -52,6 +52,7 @@ state key take it. An empty string default prints as two backticks.
 | [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`surface_curation_params`](#surface_curation_params) | [`surface_curation_params.h`](../inc/cvc/geometry/surface_curation_params.h) | `cvc::surface_curation` and its job, `cvc curate`, `curation.compute`, `pycvc.surface_curation_params`, mesh_lab's `mesh_ops.curation.*` keys and the curation component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`super_secondary_params`](#super_secondary_params) | [`super_secondary_params.h`](../inc/cvc/geometry/super_secondary_params.h) | `cvc::super_secondary_structures` and its job, `cvc supersecondary`, `super-secondary.compute`, `pycvc.super_secondary_params`, mesh_lab's `mesh_ops.super_secondary.*` keys and the super_secondary component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
+| [`level_set_params`](#level_set_params) | [`level_set_params.h`](../inc/cvc/volume/level_set_params.h) | `cvc::level_set_segmentation` and its stepper and job, `cvc levelset`, `segment.level-set`, `pycvc.level_set_params`, the level_set component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`hls_surface_params`](#hls_surface_params) | [`hls_surface_params.h`](../inc/cvc/volume/hls_surface_params.h) | `cvc::hls_surface` and its stepper and job, `cvc hls`, `hls.surface` and `mol.hls`, `pycvc.hls_surface_params`, the hls_surface component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
@@ -186,6 +187,7 @@ The shared types' tables (`contour_read_params`, `contour_component`, `point_cla
 | `volume` | string | `` |  |  | the state key whose data channel holds the volume the planes cut (relative to the document; a leading / is the root's), followed as it changes |
 | `points` | string | `` |  |  | the state key whose data channel holds point classes: they replace the grid's each time they change |
 | `session` | string | `` |  |  | the state key whose data channel holds a session: applied each time it changes |
+| `labels` | string | `` |  |  | the state key whose data channel holds a label volume of the volume's dims, drawn over the planes as it changes: a colour for each label above 0 |
 | `var` | int | `0` |  | 0 ..  | the variable the volume holds (the classes of others are kept, not shown) |
 | `time` | int | `0` |  | 0 ..  | the timestep the volume holds (the classes of others are kept, not shown) |
 
@@ -360,6 +362,28 @@ branch, after the rest of this page.
 | `flatness_ratio` | number | `1.44` |  | 0 .. 1e+300 | Tight Cocone: the squared thinness factor of a flat point |
 | `merge_ratio` | number | `1.2` |  | 0 .. 1e+150 | two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this |
 | `segments` | int | `10` |  | 0 .. 1e+09 | how many of the largest segments come back as geometries; every segment is listed either way |
+
+## Level-set segmentation
+
+### level_set_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `mode` | enum: `two_phase`, `higher_order`, `multiphase` | `two_phase` |  |  | two_phase (VolumeRover2's MSLevelSet), higher_order (its HOLevelSet: the curvature from a cubic spline) or multiphase (several functions at once) |
+| `iterations` | int | `15` |  | 0 .. 10000 | the steps the boundary moves; 0 keeps the starting balls |
+| `mu` | number | `32.5125` |  | 0 .. 1e+06 | the curvature's weight: larger gives a smoother boundary and fewer pieces |
+| `nu` | number | `0` |  | -65025 .. 65025 | two_phase and higher_order: a steady shrinking (above 0) or growing (below 0) |
+| `lambda1` | number | `1` |  | 0 .. 10000 | two_phase and higher_order: how strongly the inside keeps to its mean |
+| `lambda2` | number | `1` |  | 0 .. 10000 | two_phase and higher_order: how strongly the outside keeps to its mean |
+| `epsilon` | number | `1` | voxels | 0.01 .. 100 | the width of the band around the boundary that a step moves |
+| `delta_t` | number | `0.01` |  | 1e-06 .. 100 | the time step |
+| `functions` | int | `3` |  | 1 .. 6 | multiphase: the level-set functions n, for 2^n phases |
+| `reinit_iterations` | int | `9` |  | 1 .. 999 | the sweeps that bring a function back to a distance before each step |
+| `init_radius` | int | `10` | voxels | 1 .. 512 | the starting balls' radius |
+| `init_band` | int | `5` | voxels | 1 .. 512 | the band around each starting ball |
+| `init_gap` | int | `5` | voxels | 1 .. 512 | the gap between the starting balls' bands |
+| `seed` | int | `0` |  | 0 .. 1e+09 | multiphase: of the starting balls' jitter, different for each function |
+| `volrover_quirks` | bool | `0` |  |  | sum the means, treat the volume's faces and end the run as the legacy libraries did |
 
 ## HLS surface
 

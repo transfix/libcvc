@@ -352,6 +352,8 @@ struct MountResult {
   // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
   std::vector<TestSpec> tests;
   std::map<std::string, InputScript> test_inputs; // as LoadResult::test_inputs
+  // As LoadResult::optional_functions, on every host: no mount's python: block runs.
+  std::vector<std::string> optional_functions;
   // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
   // no error): the Runtime shows the entry as fetching and asks again at the next frame.
   bool pending = false;

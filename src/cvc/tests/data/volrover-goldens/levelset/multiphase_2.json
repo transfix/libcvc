@@ -1,0 +1,28 @@
+{
+  "library": "MultiphaseSegmentation",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "multiphase_2",
+  "input": "tools/volrover-goldens/inputs/levelset/phantom.u8",
+  "input_sha256": "f1d4d765d0dc1aade8d9c288482330c3d7bef6c8c05492122283d7939c51e7c3",
+  "dims": [
+    30,
+    30,
+    30
+  ],
+  "parameters": {
+    "mode": "multiphase",
+    "functions": 2,
+    "iterations": 12,
+    "seed": 7,
+    "init_radius": 4,
+    "init_band": 2,
+    "init_gap": 3
+  },
+  "inside": [
+    2582,
+    23673
+  ],
+  "fields_sha256": "7fbc711960273354044ed736e9b4d5baf1ab6b2b8aca11fe62fac89f7fc7d577",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

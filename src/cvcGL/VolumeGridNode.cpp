@@ -331,6 +331,28 @@ void VolumeGridNode::followSources() {
     else if (!d.empty())
       status("error: " + m_followSession.path() + " holds no volume grid session");
   }
+  if (follow("labels", m_followLabels, d)) {
+    std::shared_ptr<cvc::slice_source> src;
+    std::shared_ptr<const cvc::volume> vol;
+    if (!d.empty() && (!cvc::volume_payload(d, src, vol) || !vol))
+      status("error: " + m_followLabels.path() + " holds no label volume");
+    if (vol && m_source) {
+      const cvc::dimension &dim = m_source->grid().dim;
+      const auto dims = [](std::uint64_t x, std::uint64_t y, std::uint64_t z) {
+        return std::to_string(x) + " x " + std::to_string(y) + " x " + std::to_string(z);
+      };
+      if (vol->XDim() != dim.xdim || vol->YDim() != dim.ydim || vol->ZDim() != dim.zdim)
+        status("error: the labels at " + m_followLabels.path() + " are " +
+               dims(vol->XDim(), vol->YDim(), vol->ZDim()) + ", and the volume is " +
+               dims(dim.xdim, dim.ydim, dim.zdim) + ": not drawn");
+    }
+    m_segmentation->setSourceLabels(vol);
+  } else if (m_segmentation->hasSourceLabels()) {
+    // The key emptied, or what it named gone (a dataset closed, or made again with no labels yet).
+    const std::string path = sourcePath("labels");
+    if (path.empty() || !app().root().findThroughLinks(path))
+      m_segmentation->setSourceLabels(nullptr);
+  }
 }
 
 // grid.volumes, what the panel's Source combo offers. The document's data: entries are the links

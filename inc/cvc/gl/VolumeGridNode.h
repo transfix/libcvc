@@ -243,7 +243,7 @@ private:
   int m_var = 0, m_time = 0; // what the source holds (the editor shows these classes)
   std::string m_scope;
   std::string m_modelKey; // setModelKey; "" the grid's own <node>.transfer_function
-  cvc::followed_key m_followVolume, m_followPoints, m_followSession;
+  cvc::followed_key m_followVolume, m_followPoints, m_followSession, m_followLabels;
   std::string m_waitingFor; // the status last said the node is waiting for a volume here
   std::function<bool(const std::string &)> m_sourceComing; // setSourceComing
   std::string m_pointsIn, m_sessionIn; // the source path data last came in at (taken or refused)

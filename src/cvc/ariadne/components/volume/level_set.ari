@@ -1,0 +1,173 @@
+# level_set.ari — a REUSABLE Ariadne component: level-set segmentation of a volume
+# (cvc::level_set_segmentation; docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V6),
+# VolumeRover2's Tools > MSLevelSet, HOLevelSet and MultiPhase Segmentation as one window with a mode.
+#
+# It views a volume the app put on the state tree (a dataset's volume, data.<data>.volume) and never
+# loads a file: opening one is the app's job. Run starts segment.level-set-start on it, a sliced job
+# beside the frame (on single-threaded wasm too), its progress in the window; Stop ends it at its
+# next step. From on_tick, (level-set-step) puts what it makes on the same tree, as outputs of the
+# result dataset (data-put):
+#   labels        each voxel's phase (two_phase and higher_order: 1 inside, 0 outside; multiphase:
+#                 0 .. 2^functions - 1), as the run goes on (at most ten times a second) and at
+#                 its end
+#   phi           the level-set function at the end, whose isosurface at 0 is the boundary
+#                 (multiphase: function 0, and phi_1, phi_2, ... the others)
+# so a view of them draws the boundary as it moves. A volume_grid draws the labels over its slices,
+# a colour for each phase above 0, as it does its own segmentation's:
+#     - node: grid
+#       type: volume_grid
+#       source: { data: ct }
+#       labels: { data: ct_regions }          # item labels
+# Each run replaces them (a multiphase run of fewer functions than the one before leaves that one's
+# last phi_<n>). A stopped run leaves the last labels it showed.
+#
+# The parameters are level_set_params' (cvc/volume/level_set_params.h), under <job>.params.*, in
+# PP1's generated panel (cvc://components/params/level_set_panel.ari), seeded from the op's table
+# (params.defaults "segment.level-set") the first time: VolumeRover2's dialogs' defaults.
+#
+# Import the file for its unit and its functions:
+#   level_set   the window
+#       args: data (volume)     the dataset whose volume is split (data.<data>.volume)
+#             result (regions)  the dataset the labels and functions go in: one of the app's own
+#                               (data-new), so the volume's other views do not redraw as it runs
+#             job (level_set)   the state prefix of the job's keys: busy, stoppable, status,
+#                               progress, phase, pid, live, result (cvc/core/job_keys.h), params.*,
+#                               info.*
+#             title (Level-set segmentation), id (level_set)
+#   (level-set-step JOB RESULT) call from on_tick: seeds JOB.params once, puts the running job's
+#                               labels in the dataset RESULT as they come, and once it is done its
+#                               labels and functions there and its numbers under
+#                               JOB.info.{mode, iterations, changed, phases, list}
+#                               (info.list: a line per phase)
+#   (level-set-run JOB DATA)    the Run button: starts a run on data.DATA.volume with JOB.params;
+#                               returns the task's pid
+#   (level-set-defaults JOB)    the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/volume/level_set.ari
+#     data:
+#       ct: head.rawiv
+#     init: (data-new "regions")
+#     on_tick: (level-set-step "level_set" "regions")
+#     windows:
+#       - include: level_set
+#         args: { data: ct, result: regions }
+
+import: cvc://components/params/level_set_panel.ari
+
+functions: |
+  ; The table's fields, in its order (level_set_params).
+  (defun level-set-fields ()
+    (list "mode" "iterations" "mu" "nu" "lambda1" "lambda2" "epsilon" "delta_t" "functions"
+          "reinit_iterations" "init_radius" "init_band" "init_gap" "seed" "volrover_quirks"))
+  ; The table's defaults in JOB.params.*: a bool as 1 or 0, a name (the mode) as it is, a number as
+  ; its shortest text.
+  (defun level-set-defaults (job)
+    (set d (params.defaults "segment.level-set"))
+    (for k (level-set-fields)
+      (set v (get-attr d k))
+      (state-set (str-concat job ".params." k)
+                 (if (= k "volrover_quirks") (if v "1" "0") (if (is-string v) v (str v))))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun level-set-seed (job)
+    (set v (state-get (str-concat job ".params.iterations")))
+    (if (or (is-null v) (= v "")) (level-set-defaults job) nil))
+  ; Start a run on data.DATA.volume with JOB.params: its keys under JOB, its pid returned.
+  (defun level-set-run (job data)
+    (level-set-seed job)
+    (set p (dict))
+    (for k (level-set-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (state-set (str-concat job ".shown") "0")
+    (segment.level-set-start (str-concat "data." data ".volume") p job))
+  ; One phase as a line: "1: 5818 voxels (12.5%), mean 189.2".
+  (defun level-set-line (n count mean total)
+    (str-concat (str n) ": " (str count) " voxels ("
+                (str (/ (math.round (/ (* 1000 count) (math.max total 1))) 10.0)) "%), mean "
+                (str (/ (math.round (* 10 mean)) 10.0))))
+  ; The functions as RESULT's outputs phi, phi_1, phi_2, ...
+  (defun level-set-put-fields (result fields)
+    (for i (range (length fields))
+      (data-put result (if (= i 0) "phi" (str-concat "phi_" (str i))) (nth fields i))))
+  ; From on_tick: the labels so far, as they come, and the run's result once it is done. JOB.shown
+  ; is the step last put, JOB.stored the last run taken in.
+  (defun level-set-step (job result)
+    (level-set-seed job)
+    (set live (or (state-get (str-concat job ".live")) ""))
+    (if (and (= (state-get (str-concat job ".busy")) "1") (!= live "") (!= live "0")
+             (!= live (state-get (str-concat job ".shown"))))
+      (begin
+        (state-set (str-concat job ".shown") live)
+        (data-put result "labels" (state-data-get (str-concat job ".live"))))
+      nil)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "labels" (get-attr r "labels"))
+            (level-set-put-fields result (get-attr r "fields"))
+            (set counts (get-attr r "counts"))
+            (set means (get-attr r "means"))
+            (set total 0)
+            (for c counts (set total (+ total c)))
+            (set lines "")
+            (set phases 0)
+            (for n (range (length counts))
+              (if (> (nth counts n) 0)
+                (begin
+                  (set phases (+ phases 1))
+                  (set line (level-set-line n (nth counts n) (nth means n) total))
+                  (set lines (if (= lines "") line (str-concat lines "\n" line))))
+                nil))
+            (state-set (str-concat job ".info.mode") (get-attr r "mode"))
+            (state-set (str-concat job ".info.iterations") (str (get-attr r "iterations")))
+            (state-set (str-concat job ".info.changed") (str (get-attr r "changed")))
+            (state-set (str-concat job ".info.phases") (str phases))
+            (state-set (str-concat job ".info.list") lines))
+          nil))
+      nil))
+
+units:
+  level_set:
+    args: { data: volume, result: regions, job: level_set, title: Level-set segmentation, id: level_set }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "volume"
+        bind: data.{data}.status
+        tooltip: "the dataset split (data.{data}.volume): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "phases"
+        bind: "{job}.info.list"
+        tooltip: "the last run's phases that hold a voxel: their voxels, their share of the volume and their mean value"
+      - text: "moved"
+        bind: "{job}.info.changed"
+        tooltip: "the voxels the last run's last step moved to another phase: near 0 when it had settled, else give it more iterations"
+      - separator
+      - include: level_set_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (level-set-run "{job}" "{data}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (!= (state-get "data.{data}.status") "ready"))
+            tooltip: "split the volume into regions of like values, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the last labels it showed stay"
+          - button: Defaults
+            on: (level-set-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (VolumeRover2's dialogs')"

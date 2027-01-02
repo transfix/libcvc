@@ -206,6 +206,20 @@ cvc materials ct_bytes.rawiv --hu-slope 16 --hu-intercept -1016
 cvc materials mr.rawiv labels.rawiv --classes 4 --roles none
 ```
 
+### Level-set Segmentation
+
+```bash
+# Two regions of like values with a smooth boundary, no seeds (VolumeRover2's MSLevelSet): a volume
+# of bytes, 1 inside and 0 outside, each region's voxels and mean printed
+cvc levelset ct.rawiv labels.rawiv --iterations 15
+
+# The level-set function too: its isosurface at 0 is the boundary
+cvc levelset ct.rawiv labels.rawiv --phi phi.rawiv && cvc iso -i phi.rawiv -o boundary.off -v 0
+
+# 2^n phases from n functions at once (its MultiPhase Segmentation)
+cvc levelset ct.rawiv phases.rawiv --mode multiphase --functions 2
+```
+
 ### Image I/O
 
 ```bash

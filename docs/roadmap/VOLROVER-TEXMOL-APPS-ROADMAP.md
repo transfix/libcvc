@@ -173,7 +173,7 @@ SecondaryStructures.
 | SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 (Joe, 2026-11-28: LGPL-2.1 like the rest, §9 item 3) | As TightCocone | Tools › SuperSecondary Structures | Yes (V3, transfix/libcvc#1759): `cvc::super_secondary_structures` |
 | HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | Yes (V4, transfix/libcvc#1816): `cvc::hls_surface`, points and atoms; TexMol's T2 `mol.hls` |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
-| MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | No |
+| MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | Yes (V6): `cvc::level_set_segmentation`, one family with a mode, on the CPU |
 | SegCapsid, SegMonomer, SegSubunit | Virus maps: capsid layers from icosahedral symmetry, monomers, subunits by local symmetry | 8.7k + 3.8k + 11.7k | The CVC "LGPL" notice with a commercial-licence clause and no version; some Xcode "All rights reserved" stubs | XmlRpc++ for parameters | Tools › Segment Virus Map | Building blocks: gradient vector diffusion, GenSeg's critical points and fast marching |
 | SecStruct | Helices and sheets from a density map (structure tensor, helix and sheet hunters, cylinder fits) | 6.2k | Mixed: the CVC notice; some files have only an author banner or nothing | CGAL kernel only (LGPL); XmlRpc++ | Secondary Structure Elucidation, tab 0 | No. `cvc::find_secondary_structures` is tab 1, the surface-based method |
 | SweetMesh | A hex-mesh structure (Jacobians, normalisation, `.rawhs` I/O) and LBIE's run with aspect-ratio histograms | 2.7k | LGPL-2.1 on 12 files, none on 9 | Qt Core, Boost | Tools › LBIE Mesh Generation | Part: LBIE meshing and quality statistics; no hex-mesh structure |
@@ -355,6 +355,16 @@ continues from that plan's P11.
   - the legacy run writes `tmp/*Phi.rawiv` next to the input and takes the last volume opened
     (`CVCMainWindow.cpp:2782-2789, 2896-2905`). In arirov the input is the current volume and the
     level set is live data on the state tree, drawn on the slices as it evolves, as P9's labels are.
+
+  *As built (2027-01-01).* `cvc::level_set_segmentation` and its stepper
+  ([`level_set.h`](../../inc/cvc/volume/level_set.h)), `cvc levelset`, `segment.level-set`,
+  `pycvc.level_set_segmentation` and the `level_set` component. A `volume_grid` draws any label
+  volume the app holds (`labels:`), and a `-start` job may publish what it has so far
+  (`target.live`), which is how the boundary shows as it moves. Each legacy library had a CPU path
+  beside its CUDA kernels; the goldens are those paths' (tools/volrover-goldens, LevelSet), and with
+  `volrover_quirks` the port's functions are theirs bit for bit. Without it the means are summed in
+  double, the volume's faces are updated like any other voxel, and the functions are re-initialised
+  once more at the end (level_set.h lists every difference). Not built: the CUDA kernels.
 - **V7 Virus-map segmentation (L).** SegCapsid, SegMonomer and SegSubunit on P5 and P6's parts
   (gradient vector diffusion, critical points, multi-seed fast marching):
   - the XmlRpc++ parameter and result values become parameter tables and `result_job` results;
@@ -618,7 +628,7 @@ serves them later; moving them is not part of this plan.
 | Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built, on the current volume (AR1 part 2); hex meshes are V9 |
 | Tools › SuperSecondary Structures | `mesh/super_secondary` | Built (V3) |
 | MMHLS › GenerateRawV, GenerateMesh | `volume/multi_domain_mesh` | V5 |
-| MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | V6 |
+| MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | Built (V6) |
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
@@ -698,17 +708,33 @@ settings as a state subtree.
     slider to 1e150, which ImGui asserts on). The panel generator takes such a bound for none, and
     the backend bounds every slider's ends. A Reconstruct `.ser` opened without its section files
     read as an empty stack; it is an error now, and arirov opens a `.zip` of the series.
-- **AR2 arirov v2 (rolling):** each V port adds its window when it lands; V2's and V3's are in. The
-  parity table above is a test, in volrover's `tests/arirov`: a scripted run (`arigl test`, which
-  #1801 added) opens each tool on a fixture, runs it as its window does, and compares the dataset
+- **AR2 arirov v2 (rolling):** each V port adds its window when it lands; V2's, V3's and V6's are
+  in. The parity table above is a test, in volrover's `tests/arirov`: a scripted run (`arigl test`,
+  which #1801 added) opens each tool on a fixture, runs it as its window does, and compares the dataset
   it leaves, byte for byte, with what the core makes of the same input, beside a fact the core's
   own test holds it to.
 - **AR3 arirov in the shell, and the retirement (M):**
   - arirov in the shell's catalog, mounted, with its scene in the main view (SH3, SH6), its keys and
     pointer granted (SH7), and its icon (SH10);
+  - *built (2027-01-01):* `share/arirov/shell.json` in volrover is a catalog of arirov, which
+    `bin/arirov --shell` opens in the host's shell, and its parity run mounts arirov from it as the
+    shell does. arirov has no `keys:` or `on_pointer:` of its own to ask grants for: its views take
+    the pointer as any scene window's or the main view's. It asks for the main view once. In libcvc
+    a mount no longer refuses a catalog document for its optional Python console's verbs (§6.8);
+    the console itself stays out of a shell, which runs no application's `python:`;
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.
+  - *what parity shows (2027-01-01), for Joe's decision:* every tool in §5.2 has a test in
+    arirov's parity run but V5, V7, V8 and V9, which wait for the licence ruling (§9 item 3).
+    - **VolumeRover2.** Its releases are built with `DISABLE_CGAL=ON`, without MMHLS and CUDA, so no
+      shipped VolumeRover2 has V5's, V7's or V8's tools. What it has that arirov lacks is V9's
+      aspect-ratio histograms of a hex mesh (arirov makes the mesh), beside §2.3's list.
+    - **The libraries under `src/`.** VolumeRover2 alone links them: volrover3 builds on the libcvc
+      SDK. The waiting ports and the A/B goldens read them from git history (`volrover.sha`), so
+      they need a tag, not a place on master.
+    - **volrover3.** arirov lacks its Tools › Signed distance function, Isosurface and Generate
+      (shapes), the thread monitor, and its example scripts but the L-system forest.
 - **AR4 a shared scene (M):** arirov's clients in one room on an arisrvx at paladin.sublevels.net,
   every client a guest with a stable id (its verified device tag): datasets pulled from the server
   and pushed back within roles and caps, a shared view, and following one another's cameras.

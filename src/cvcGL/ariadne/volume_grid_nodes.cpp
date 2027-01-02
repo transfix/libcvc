@@ -154,7 +154,7 @@ bool source_may_come(cvc::app &app, const std::string &scope, const std::string 
 // The props that seed <node>.grid.*.
 void seed_keys(VolumeGridNode &g, const ari::SceneNode &n, const NodeDataSource &volume,
                const NodeDataSource &points, const NodeDataSource &session,
-               std::vector<std::string> *warnings) {
+               const NodeDataSource &labels, std::vector<std::string> *warnings) {
   cvc::state &grid = g.getState("grid");
   for (const char *k : {"view", "tool"})
     if (n.props.has(k))
@@ -221,6 +221,7 @@ void seed_keys(VolumeGridNode &g, const ari::SceneNode &n, const NodeDataSource 
   seed(grid("source.volume"), volume.path);
   seed(grid("source.points"), points.path);
   seed(grid("source.session"), session.path);
+  seed(grid("source.labels"), labels.path);
   for (const char *k : {"var", "time"})
     if (n.props.has(k))
       seed(grid(std::string("source.") + k), n.props.str(k));
@@ -257,6 +258,7 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
   const NodeDataSource volume = grid_volume_source(sg, out, n, warnings);
   const NodeDataSource points = prop_data_source(app, prefix, n, "points", "classes", warnings);
   const NodeDataSource session = prop_data_source(app, prefix, n, "session", "session", warnings);
+  const NodeDataSource labels = prop_data_source(app, prefix, n, "labels", "labels", warnings);
   if (n.props.has("region_reads"))
     warn(warnings, "ari: scene node '" + n.id +
                        "': region_reads: the node reads no file (a host gives a large one read "
@@ -279,7 +281,7 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
   if (const std::string followed = apply_transfer_function_options(n, *g, opt, true, warnings);
       !followed.empty())
     g->setModelKey(followed);
-  seed_keys(*g, n, volume, points, session, warnings);
+  seed_keys(*g, n, volume, points, session, labels, warnings);
   const std::string contour_data = seed_volume_grid_contour_props(app, prefix, *g, n, warnings);
 
   // The views find the planes by their tags: the grid's id (a view showing this grid alone) and
@@ -344,7 +346,7 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
     });
   }
   // While a dataset the node follows is loading, the scene has work in flight.
-  wait_for_datasets(out, app, g, {volume, points, session});
+  wait_for_datasets(out, app, g, {volume, points, session, labels});
   return g;
 }
 

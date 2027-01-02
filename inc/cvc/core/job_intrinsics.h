@@ -21,9 +21,12 @@
 //                                     (below the calling program's root) the task publishes the
 //                                     node keys (busy, stoppable, status, progress, phase,
 //                                     stats.work_ms, pid: cvc/core/job_keys.h) and writes the
-//                                     result to `target.result` on the data channel. The form for
-//                                     Ariadne actions: it returns in microseconds, under the
-//                                     default action_max_time 0.1 s and action_max_steps 5000
+//                                     result to `target.result` on the data channel. An op with
+//                                     something to show meanwhile (job_start::live) puts it at
+//                                     `target.live`: the key counts up, its data channel holds the
+//                                     newest. The form for Ariadne actions: it returns in
+//                                     microseconds, under the default action_max_time 0.1 s and
+//                                     action_max_steps 5000
 //   (job.cancel pid)                  stops a task at its next step (#f: no such task); a -start
 //                                     target then reads status "cancelled"
 //   (params.defaults name), (params.check name dict)   the op's table (cvc/core/param_dsl.h)
@@ -67,6 +70,7 @@
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -132,6 +136,9 @@ struct job_start {
   std::shared_ptr<result_job_base> job;
   std::function<state_exec::value_t()> result;
   std::string subject;
+  // Optional, for the -start form: what the job has to show so far, or nullopt when that has not
+  // changed since the last call (at most every 100 ms, on the scheduler thread, while it runs).
+  std::function<std::optional<state_exec::value_t>()> live = {};
 };
 
 // An op: its name, how many inputs come before the optional parameters, its make, and its

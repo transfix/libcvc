@@ -1592,8 +1592,10 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
 // scan would fail the load or warn, the mount is refused instead, naming what is missing: a
 // required requires: entry this host lacks, and a function a program calls that it does not
 // provide. An optional entry it lacks stays a warning: the document said it copes. "" when
-// nothing is missing.
+// nothing is missing. `optional` are the functions of the document's optional python: block, as
+// that scan's LoadResult::optional_functions.
 std::string mount_needs(const Runtime &rt, const Widget &wrapper,
+                        const std::vector<std::string> &optional,
                         std::vector<std::string> &warnings) {
   RequirementScan reqs{rt};
   const std::set<std::string> *declared = reqs.add({}, nullptr, "");
@@ -1606,6 +1608,7 @@ std::string mount_needs(const Runtime &rt, const Widget &wrapper,
   for (const auto &[where, script, functions, names] : programs)
     for (const std::string &name : free_heads(script))
       if (!names->count(name) && !defines(functions, name) && !rt.has_function(name) &&
+          std::find(optional.begin(), optional.end(), name) == optional.end() &&
           calls.insert(name).second)
         missing.push_back("(" + name + " ...), which " + where + " calls");
   std::string out;
@@ -1826,7 +1829,7 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   MountResult r = is_link_uri(rq.uri) ? load_link_mount(rq) : load_mount(app_, rq);
   if (!r.ok)
     return r;
-  std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
+  std::string needs = mount_needs(rt_, r.wrapper, r.optional_functions, r.warnings);
   // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
   // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
   // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::

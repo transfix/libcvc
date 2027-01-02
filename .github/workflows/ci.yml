@@ -3628,6 +3628,7 @@ jobs:
         f2d_test mmcif_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
+        level_set_test level_set_intrinsics_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
         volume_grid_contour_intrinsics_test volume_filter_test hls_surface_test
         hls_surface_intrinsics_test
