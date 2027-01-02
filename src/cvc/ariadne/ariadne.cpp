@@ -4238,6 +4238,9 @@ struct Runtime::Impl {
   // The budgets of the mounts under `scope`'s application (its own and its nested ones'), each
   // sent when it changed (ARIADNE_SHELL.md 4.11).
   void send_budgets(ProgramLink &l, const std::string &scope);
+  // Those of the mounts under the application at `sub`, on `l`, whether or not it routes there yet
+  // (a move's link, before its family is adopted).
+  void send_budgets_under(ProgramLink &l, const std::string &sub);
   void take_programs();
   void run_call(const std::string &sub, MountSlot &slot, const cvc::state_exec::value_t &msg);
   void answer_calls(MountSlot &slot);
@@ -11648,10 +11651,13 @@ Runtime::Impl::start_remote(ProgramLink &l, const std::string &kind, const std::
 }
 
 void Runtime::Impl::send_budgets(ProgramLink &l, const std::string &scope) {
-  namespace se = cvc::state_exec;
   std::string sub;
-  if (link_for(scope, &sub) != &l)
-    return;
+  if (link_for(scope, &sub) == &l)
+    send_budgets_under(l, sub);
+}
+
+void Runtime::Impl::send_budgets_under(ProgramLink &l, const std::string &sub) {
+  namespace se = cvc::state_exec;
   for (const auto &[s, other] : mount_slots_)
     if (other.account && path_under(s, sub)) {
       const Runtime::MountBudget &b = other.budget;
@@ -12277,7 +12283,9 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
   m.link = std::make_unique<ProgramLink>();
   m.link->process = m.process;
   m.link->open = true;
-  send_budgets(*m.link, sub);
+  // Its budgets before the adopt, so each member restored there is charged to its mount's account
+  // as one started there is (4.11): the slot routes to this link only once the move finishes.
+  send_budgets_under(*m.link, sub);
   // What each member is, so its process keeps it as the shell kept it.
   std::vector<se::value_t> manifest;
   for (std::size_t i = 0; i < pids.size(); ++i) {
@@ -12358,6 +12366,9 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
     se::async_scheduler &sched = current_sched();
     const std::set<int> family(m.pids.begin(), m.pids.end());
     sched.moved_away(m.pids, place);
+    // Its budgets are reset there from now, as an opened application's are: a new frame here would
+    // zero the readings its process sends back into them (4.11), before they are read.
+    sched.release_accounts(m.pids);
     // Its bookkeeping here: an action's caller now waits on its end there (the link's pending), a
     // resident is its process's to restart, a child its process's to reap.
     for (auto it = live_actions_.begin(); it != live_actions_.end();) {

@@ -22,6 +22,8 @@
 //   - a failure (the process refuses, or does not answer in 5 s) leaves the family running here;
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
 //     shell's (kill pid) for a moved pid reaches it there;
+//   - a moved application's members are on its mount's budget there (4.11), as an opened one's are:
+//     its resident's heap is measured by that budget's cap, and its steps are charged to it;
 //   - a main window look a moved application sets, with a credential its principal holds, is
 //     fetched as its principal, as an unmoved one's is (ARIADNE_SHELL_SH18b.md 9.2);
 //   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
@@ -190,6 +192,25 @@ init: |
   (state-set "inits" (+ (int (state-get "inits")) 1))
 on_tick: |
   (begin (state-set "ticks" (+ (int (state-get "ticks")) 1)) (state-set "rpid" (self-pid)))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
+// An on_tick: resident with no max_memory of its own, so only its mount's budget has its heap
+// measured (a data step each time): each tick it writes its own data steps and max_memory.
+const char *const kMeasured = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { ticks: 0 }
+on_tick: |
+  (begin
+    (set i 0)
+    (while (< i 600) (set i (+ i 1)))
+    (state-set "ticks" (+ (int (state-get "ticks")) 1))
+    (set me (inspect (self-pid)))
+    (state-set "ds" (get-attr me "data_steps"))
+    (state-set "mm" (get-attr me "max_memory")))
 root:
   - window: Boxed
     id: main
@@ -700,6 +721,37 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   ASSERT_TRUE(s.pump_until([&] { return s.get("rpid") != rpid; }, 30000));
   EXPECT_EQ(std::atoll(s.get("rpid").c_str()) >> ca::kSandboxPidShift, s.process()->slot())
       << "restarted there, with a pid from its own range";
+}
+
+// Moved, its members are on its mount's budget there (4.11), as an opened application's are: the
+// budget goes before the adopt, so each is restored on its mount's account. Its resident, with no
+// max_memory of its own, has its heap measured by that account's cap (its data steps go on), and
+// its steps are charged to it and read back here, where measure_mounts and the Budgets window
+// read them. Before, the budget went only once the move finished: nothing restored was on it.
+TEST_F(Move, AMovedApplicationIsOnItsMountsBudget) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open(kMeasured)) << s.status();
+  const auto ticks = [&] { return std::atoi(s.get("ticks").c_str()); };
+  const auto data_steps = [&] { return std::atoll(s.get("ds").c_str()); };
+  const auto charged = [&] {
+    for (const ca::Runtime::MountState &m : s.rt().mounts())
+      if (m.scope == s.sub)
+        return m.steps;
+    return std::uint64_t{0};
+  };
+  ASSERT_TRUE(s.pump_until([&] { return ticks() > 5; }));
+  EXPECT_EQ(s.get("mm"), "0") << "no cap of its own: only its budget's measures it";
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const int t = ticks();
+  ASSERT_TRUE(s.pump_until([&] { return ticks() > t + 3; })) << "its resident ticks there";
+  const long long ds = data_steps();
+  EXPECT_TRUE(s.pump_until([&] { return data_steps() > ds; }, 30000))
+      << "its heap is measured there: its data steps stay at " << ds;
+  EXPECT_TRUE(s.pump_until([&] { return charged() > 0; }, 30000))
+      << "its steps are charged to its mount's budget";
 }
 
 // SH17d-5 an application moved out paints its rasters there, as one started in its own process

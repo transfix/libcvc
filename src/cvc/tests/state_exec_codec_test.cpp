@@ -4089,6 +4089,42 @@ TEST(RestoreEnv, RestoreWithChargesTheAccountGivenUntilItsProcessEnds) {
   EXPECT_EQ(to.sched.accounts_seen(), 0u);
 }
 
+// SH17f a family that moved takes its frame accounts with it: release_accounts takes each one only
+// its members hold out of the scheduler's, so the next frame here leaves what its new place reports
+// into it as it is. One another live process here holds stays and is reset, and a process started
+// here on a released account notes it again.
+TEST(RestoreEnv, AMovedFamilysAccountsLeaveTheScheduler) {
+  cvc::app app;
+  async_world w(app);
+  const auto start = [&](const std::shared_ptr<frame_account> &a) {
+    execute_options opts;
+    opts.env = environment::extend(w.env);
+    opts.account = a;
+    return w.sched.execute(std::string("(begin (msg-recv \"fam.go\") 1)"), opts);
+  };
+  auto moved = std::make_shared<frame_account>();
+  auto kept = std::make_shared<frame_account>();
+  const int a = start(moved), b = start(moved), c = start(kept), d = start(kept);
+  const auto parked = [&] { return w.waiting(a) && w.waiting(b) && w.waiting(c) && w.waiting(d); };
+  ASSERT_TRUE(w.pump_until(parked)) << w.describe(a) << "; " << w.describe(c);
+  ASSERT_EQ(w.sched.accounts_seen(), 2u);
+  EXPECT_EQ(w.sched.release_accounts(std::vector<int>{a, b, c}), 1u) << "d still holds the other";
+  EXPECT_EQ(w.sched.accounts_seen(), 1u);
+  moved->steps.store(7);
+  kept->steps.store(9);
+  w.sched.wake_awaiting();
+  EXPECT_EQ(moved->steps.load(), 7u) << "released: no new frame here";
+  EXPECT_EQ(moved->frames.load(), 0u);
+  EXPECT_EQ(kept->last_steps.load(), 9u) << "kept: this frame's use became the last frame's";
+  const int e = start(moved);
+  EXPECT_EQ(w.sched.accounts_seen(), 2u) << "started here on it again, it is noted again";
+  for (const int pid : {a, b, c, d, e}) {
+    w.sched.kill(pid);
+    w.sched.reap(pid);
+  }
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
 // ===========================================================================
 // Moved-away pids (MC.8).
 // ===========================================================================
