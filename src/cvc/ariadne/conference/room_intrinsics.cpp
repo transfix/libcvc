@@ -74,10 +74,15 @@ std::string participants_path(const std::string &room) {
 // distributed-state adapter, with no content, so the value write that FOLLOWS is captured and
 // replicates to peers. (The adapter now also journals a node's content when a write first shows it
 // the node, so the first write to a fresh node replicates without the touch.)
+//
+// The node is pinned with its ancestors, which the write signals: a client writes its own subtree
+// while its connection's thread may be applying the relay's delete of it. One that lands meanwhile
+// takes the write with the node; a write that comes after it makes the node again.
 void set_replicated(cvc::app &app, const std::string &path, const std::string &val) {
-  cvc::state &n = app.root()(path); // create/navigate
-  n.touch();                        // attach the distributed observer before the value write
-  n.value(val);                     // captured -> replicates
+  cvc::pin_vector chain;
+  const cvc::state::state_ptr n = app.root().sharedChild(path, &chain); // create/navigate
+  n->touch();    // attach the distributed observer before the value write
+  n->value(val); // captured -> replicates
 }
 
 // -------- small value_t helpers (same shapes as stream_intrinsics) --------
@@ -528,6 +533,7 @@ std::string tree_leaf(cvc::app &app, const std::string &path) {
 }
 
 // A write the relay's drain fans out, skipped when the leaf holds it already. Whether it wrote.
+// Bare: the bridge's subtree is the relay's, and its loop is the only one that deletes there.
 bool set_if_changed(cvc::app &app, const std::string &path, const std::string &val) {
   cvc::state &n = app.root()(path);
   if (n.value() == val)

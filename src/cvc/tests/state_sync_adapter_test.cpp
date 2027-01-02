@@ -9,12 +9,14 @@
 */
 
 #include <atomic>
+#include <boost/signals2/connection.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_hybrid_time.h>
 #include <cvc/state/state_sync_adapter.h>
+#include <functional>
 #include <gtest/gtest.h>
 #include <string>
 #include <thread>
@@ -350,6 +352,122 @@ TEST(StateSyncAdapterTest, RemoteApplyDoesNotFeedback) {
   // journal as a local mutation.
   EXPECT_EQ(adapter.local_mutation_count(), 0u);
   EXPECT_EQ(adapter.remote_mutation_count(), 1u);
+}
+
+namespace {
+// Applies the peer's delete of PATH, and runs WHILE_GOING on another thread once the node is out of
+// the tree and before the adapter's slots hear of it: the window a local write on the frame's
+// thread has while a connection's reader thread applies a delete. The app's root signals first.
+void delete_with(cvc::app &a, cvc::state_sync_adapter &adapter, const std::string &path,
+                 const std::function<void()> &while_going) {
+  bool ran = false;
+  boost::signals2::scoped_connection c =
+      cvc::state::instance(a).childChanged.connect([&](const std::string &name) {
+        if (ran || name != path)
+          return;
+        ran = true;
+        std::thread(while_going).join();
+      });
+  ASSERT_TRUE(adapter.apply_remote(remote_delete(path, at_ms(1000))));
+  ASSERT_TRUE(ran);
+}
+} // namespace
+
+// A local write that found its node just before a peer's delete took it: the delete came after it,
+// so the write is lost with the node. Nothing makes the node again, and nothing is journaled: not
+// an empty value, and not the peer's delete as this node's own.
+TEST(StateSyncAdapterTest, AWriteToANodeBeingDeletedJournalsNothing) {
+  cvc::app a;
+  const std::string root = unique_root("writegoing");
+  cvc::state &top = cvc::state::instance(a);
+  top(root + ".p.x").value("1");
+  cvc::state_sync_adapter adapter(a, root, "nodeA");
+  adapter.attach();
+
+  for (const std::string &gone : {root + ".p.x", root + ".p"}) {
+    SCOPED_TRACE(gone);
+    cvc::pin_vector chain;
+    const cvc::state::state_ptr x = top.sharedChild(root + ".p.x", &chain);
+    x->value("held");
+    const std::uint64_t before = adapter.local_mutation_count();
+    delete_with(a, adapter, gone, [&] {
+      x->touch();
+      x->value("2");
+      x->comment("c");
+      x->hidden(true);
+      x->readOnly(true);
+      x->property("k", "v");
+    });
+    EXPECT_EQ(adapter.local_mutation_count(), before);
+    EXPECT_EQ(top.findDescendant(gone), nullptr) << "not made again by the adapter's slots";
+  }
+}
+
+// A local write that looks its node up just after a peer's delete took it makes it again: it is a
+// write made after the delete. It replicates as a first write does, the adapter observes the new
+// node, not the one that went, and what the write did not make again has no observers left.
+TEST(StateSyncAdapterTest, ANodeMadeAgainAsItsDeleteIsAppliedIsObserved) {
+  cvc::app a;
+  const std::string root = unique_root("madeagain");
+  cvc::state &top = cvc::state::instance(a);
+  top(root).touch();
+  cvc::state_sync_adapter adapter(a, root, "nodeA");
+  adapter.attach();
+  const std::string x = root + ".p.x";
+
+  for (const std::string &gone : {x, root + ".p"})
+    for (const bool touch_first : {false, true}) { // the room code touches a node it makes
+      SCOPED_TRACE(gone + (touch_first ? " touch" : ""));
+      top(x).value("first");
+      top(root + ".p.y").value("beside");
+      const std::uint64_t before = adapter.local_mutation_count();
+      delete_with(a, adapter, gone, [&] {
+        cvc::pin_vector chain;
+        const cvc::state::state_ptr n = top.sharedChild(x, &chain);
+        if (touch_first)
+          n->touch();
+        n->value("again");
+      });
+      ASSERT_NE(top.findDescendant(x), nullptr);
+      EXPECT_EQ(top(x).value(), "again");
+      ASSERT_EQ(adapter.local_mutation_count(), before + 1) << "the write, and once";
+      cvc::state_mutation m = adapter.journal().snapshot().back();
+      EXPECT_EQ(m.path, x);
+      EXPECT_EQ(m.op, cvc::state_mutation_op::set_value);
+      EXPECT_EQ(m.string_value, "again");
+
+      top(x).value("later");
+      ASSERT_EQ(adapter.local_mutation_count(), before + 2) << "the new node is observed";
+      EXPECT_EQ(adapter.journal().snapshot().back().string_value, "later");
+      EXPECT_EQ(adapter.observed_paths(), gone == x ? 3u : 2u) << "root, x and what still is";
+    }
+}
+
+// An applied write holds the node it writes and each ancestor it signals: here the host takes the
+// subtree out from a slot of that very write.
+TEST(StateSyncAdapterTest, AnAppliedWriteHoldsTheChainItSignals) {
+  cvc::app a;
+  const std::string root = unique_root("applyholds");
+  cvc::state &top = cvc::state::instance(a);
+  top(root + ".p.x").value("1");
+  cvc::state_sync_adapter adapter(a, root, "nodeA");
+  adapter.attach();
+
+  bool freed = false, freed_in_write = false;
+  boost::signals2::scoped_connection died =
+      top(root + ".p").destroyed.connect([&freed] { freed = true; });
+  boost::signals2::scoped_connection remover = top(root + ".p.x").valueChanged.connect([&] {
+    top(root).removeChild("p");
+    freed_in_write = freed;
+  });
+  cvc::state_mutation set;
+  set.path = root + ".p.x";
+  set.op = cvc::state_mutation_op::set_value;
+  set.string_value = "2";
+  EXPECT_TRUE(adapter.apply_remote(set));
+  EXPECT_FALSE(freed_in_write) << "its parent was freed under the write";
+  EXPECT_TRUE(freed) << "and is freed once the write is done";
+  EXPECT_EQ(top.findDescendant(root + ".p"), nullptr);
 }
 
 TEST(StateSyncAdapterTest, SuppressionScopeSilencesLocalChanges) {

@@ -61,7 +61,8 @@ std::string fmt(float f) {
 }
 
 // touch-before-value, so a just-created node's first write is not lost to the distributed-state
-// adapter's attach race (the room tree's set_replicated idiom).
+// adapter's attach race (the room tree's set_replicated idiom). Bare: the scene's section is the
+// relay's, whose loop is the only one that deletes there.
 void set_replicated(cvc::app &app, const std::string &path, const std::string &val) {
   cvc::state &n = app.root()(path);
   n.touch();

@@ -1985,7 +1985,7 @@ The tree is the one mutable structure all groups share. Stage 0 made the DSL's u
 
 | Subscriber | Connects | Kind (S1-Q7) | Verdict (S1.11) | Why |
 |---|---|---|---|---|
-| `state_sync_adapter` (replication) | each attached node, all seven signals | not thread-safe | confirmed not thread-safe; its header's "Thread-safe" is qualified, no code change | its slots re-walk from the root with raw, creating lookups (`state::instance(ctx)(path)`; so do `attach`, `attach_node` and `apply_remote`), and read `_attached`, which is written under `_mutex`, unlocked. In Stage 1 only host-thread writers reach the subtree it observes (`conf.*`: the room natives, which are `host_proxied`, and host code); arigl applies remote mutations in its frame's transport pump, on the host thread |
+| `state_sync_adapter` (replication) | each attached node, all seven signals | not thread-safe | was confirmed not thread-safe; its walks are pinned since | the audit found its slots re-walking from the root with raw, creating lookups, and `_attached` read unlocked, and took the host thread for the only one there. It is not: a native transport applies its peer's mutations on its connection's reader thread (gRPC's `client_reader`, the WebSocket's `on_inbound_mutation`); only in a browser do they come on the page's thread. Now each walk is pinned, only `apply_remote`'s of a write makes a node, `_attached` is atomic, and each set of slots knows which node it is on (`docs/roadmap/STATE_LIFETIME_AND_ATOMICITY.md` 3.4). `detach()` still does not wait for a slot running on another thread |
 | cvcGL `SceneNode` family (`SceneNode`, `GeometryNode`, `GridNode`, `AxisNode`, `LightNode`, ...) | `state_object`, instance threading off | thread-safe (marshals) | thread-safe | each key's work goes through `runOnMainThread` (posted through the scene's locked event sink, or held for the node's own thread when it has no scene); `LightNode` marshals all of it |
 | `GraphicsNode::handleStateChanged` | as above | reviewed in S1.11 | thread-safe after one fix | its echo checks run on the writing thread before it marshals; one was a race, now fixed (below) |
 | `CameraController` | `state_object`, threading off | not thread-safe | not thread-safe; debug home-thread assert | `readAllFromState` and `applyToCamera` on a `vtkCamera`, into unlocked `Impl` fields the render loop's `update()` reads; its atomic self-write flag would drop a foreign write that lands during a self-write as an echo |
@@ -2032,9 +2032,9 @@ The tree is the one mutable structure all groups share. Stage 0 made the DSL's u
       `test_another_threads_matrix_during_the_nodes_own_pose_write_is_not_its_echo`, which failed
       before;
     - its metadata mirror, which reads only its argument. Safe.
-  - **Follow-ups** (recorded, not built): `state_sync_adapter` walks pinned in its slots and
-    `apply_remote`, with an atomic `_attached`, before a worker-pumped group may write the subtree
-    it observes; the settings classes and the five render-thread subscribers move out of the
+  - **Follow-ups** (recorded; the first is built since): `state_sync_adapter` walks pinned in its
+    slots and `apply_remote`, with an atomic `_attached`, before a worker-pumped group may write the
+    subtree it observes; the settings classes and the five render-thread subscribers move out of the
     document's prefix (or marshal like the `SceneNode` family) before an arigl document can be
     `any`; the racy reads in volren's and volslice's settings above are fixed before those are
     called thread-safe; and `state_object`'s teardown against a slot running on another
@@ -5499,10 +5499,10 @@ audit and the thread-affine declarations; `uri_state`'s and streams' pin vectors
     other hosts' verbs (pre-existing cross-binding; conservative, R1b-mid s-m5);
   - no host API declares a host verb's or function's kind other than `host_only`: a host that
     wants an `any` verb registers a provider of its own (4.9);
-  - the subscriber audit's (4.8): `state_sync_adapter`'s pinned walks and atomic `_attached`;
-    the settings classes and render-thread subscribers moving out of arigl's document prefix;
-    volren's and volslice's settings; `state_object`'s teardown against a slot on another thread,
-    which covers the two-scenes read in `GraphicsNode`;
+  - the subscriber audit's (4.8): `state_sync_adapter`'s pinned walks and atomic `_attached`
+    (built since); the settings classes and render-thread subscribers moving out of arigl's
+    document prefix; volren's and volslice's settings; `state_object`'s teardown against a slot on
+    another thread, which covers the two-scenes read in `GraphicsNode`;
   - the job forms of `register_job_op` (the skeleton and segmentation providers, 4.9) start their
     sliced task on group 0's scheduler from the calling step, so their providers stay `host_only`
     until the start leaves the worker (a hop to the host thread for the async forms, `-start` in a

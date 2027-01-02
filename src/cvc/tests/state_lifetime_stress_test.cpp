@@ -42,6 +42,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_json.h>
+#include <cvc/state/state_sync_adapter.h>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <memory>
@@ -736,6 +737,7 @@ constexpr room_leaf kLeaves[] = {
     {"voice.talking", "1"},
     {"video.off", "1"},
     {"device", "0123456789abcdef"},
+    {"motion", "walking"},
 };
 
 void seed_participant(state &root, const std::string &pid) {
@@ -876,9 +878,10 @@ TEST(StateLifetime, ConcurrentRoomReadsVsRemoval) {
   EXPECT_EQ(read_room(a, departures), kReadsOfWholeRoom) << "and it reads whole again at the end";
 }
 
-// A client writes its own subtree through the node it found there, and the relay may remove that
-// participant meanwhile. The write holds the node and every ancestor it signals: here the removal
-// lands inside the write, from a slot of the leaf's own change.
+// A client writes its own subtree through the node it found (or made) there, and the relay may
+// remove that participant meanwhile; the relay writes a `motion` that its client may delete. The
+// write holds the node and every ancestor it signals: here the removal lands inside the write, from
+// a slot of the leaf's own change.
 TEST(StateLifetime, RoomWritesHoldTheChainTheySignal) {
   cvc::app a;
   auto &root = state::instance(a);
@@ -905,4 +908,118 @@ TEST(StateLifetime, RoomWritesHoldTheChainTheySignal) {
   expect_held("net.rtt_ms",
               [&] { conf::write_participant_net(a, kRoom, "ann", {400.0, 1.0, 1.0}); });
   expect_held("device", [&] { conf::write_participant_device(a, kRoom, "ann", ""); });
+  // The leaves written with a touch first: the removal lands inside the touch.
+  expect_held("intent.move.x", [&] { ar::write_intent(a, kRoom, "ann", {}, 1); });
+  expect_held("drive", [&] { ar::request_drive(a, kRoom, "ann", 7); });
+  expect_held("avatar.archetype", [&] { ar::request_archetype(a, kRoom, "ann", "car"); });
+  expect_held("spawn_near.x", [&] { ar::write_spawn_near(a, kRoom, "ann", {}); });
+  expect_held("presence.joined", [&] { conf::room_leave(a, kRoom, "ann"); });
+  expect_held("watch.entities", [&] { conf::room_watch(a, kRoom, "ann", true); });
+  expect_held("avatar.color", [&] { conf::write_avatar_choice(a, kRoom, "ann", {}); });
+  expect_held("motion",
+              [&] { conf::write_avatar_motion(a, kRoom, "ann", ar::avatar_motion::swimming); });
+}
+
+// --- a client's writes, through a sync adapter, against a delete the transport applies ---
+
+namespace {
+
+cvc::state_mutation remote_op(cvc::state_mutation_op op, const std::string &path) {
+  cvc::state_mutation m;
+  m.origin_node_id = "relay";
+  m.op = op;
+  m.path = path;
+  return m;
+}
+
+// What a client's frame writes of its own participant: each a leaf it makes when it is missing.
+void write_own(cvc::app &a, const std::string &pid, int n) {
+  ar::avatar_intent intent;
+  intent.move.x = n % 7;
+  intent.yaw = n % 5;
+  intent.jump = n % 2 != 0;
+  ar::write_intent(a, kRoom, pid, intent, static_cast<std::uint64_t>(n));
+  conf::room_join(a, kRoom, pid, "a name longer than a short string");
+  conf::room_watch(a, kRoom, pid, n % 2 != 0);
+  ar::request_drive(a, kRoom, pid, 7);
+  ar::request_archetype(a, kRoom, pid, n % 2 ? "walker" : "a rather longer archetype name");
+  ar::spawn_hint hint;
+  hint.x = n;
+  ar::write_spawn_near(a, kRoom, pid, hint);
+  conf::avatar_choice choice;
+  choice.color = n % 2 ? "gold" : "teal";
+  conf::write_avatar_choice(a, kRoom, pid, choice);
+  conf::write_participant_voice(a, kRoom, pid, n % 2 != 0);
+  conf::write_participant_net(a, kRoom, pid, {double(n % 90), double(n % 50), double(n % 30)});
+}
+
+} // namespace
+
+// A native client: its connection's reader thread applies the relay's deletes to the tree
+// (state_sync_adapter::apply_remote) while its frame writes its own participant, whose changes the
+// adapter journals from the writes' signals. A write that held a bare state& used a node the delete
+// had freed, and so did the adapter, which finds each changed node again by its path. A leaf goes
+// and comes back at a time, and now and then the whole participant. Several writers, so that they
+// wait on each other inside a write. Run it under ASan or TSan for the first; what the tree and the
+// journal hold afterwards is checked in any build.
+TEST(StateLifetime, ConcurrentAdapterWritesVsRemoteRemoval) {
+  using clock = std::chrono::steady_clock;
+  cvc::app a;
+  auto &root = state::instance(a);
+  for (const std::string pid : kPids)
+    seed_participant(root, pid);
+  cvc::state_sync_adapter adapter(a, "conf", "client");
+  adapter.attach();
+
+  std::atomic<bool> stop{false};
+  std::atomic<long> passes{0};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < 4; ++t)
+    writers.emplace_back([&, t] {
+      for (int n = t; !stop.load(std::memory_order_relaxed); ++n) {
+        write_own(a, kPids[n % 2], n);
+        passes.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+
+  const clock::time_point start = clock::now();
+  const auto running = [&] {
+    const auto d = clock::now() - start;
+    return d < std::chrono::seconds(4) || (passes.load() < 8 && d < std::chrono::seconds(60));
+  };
+  for (int round = 0; running(); ++round) {
+    for (const std::string pid : kPids) {
+      const std::string base = conf::room_participant_path(kRoom, pid);
+      for (const room_leaf &l : kLeaves)
+        adapter.apply_remote(
+            remote_op(cvc::state_mutation_op::delete_subtree, dotted(base, l.path)));
+      cvc::state_mutation pose =
+          remote_op(cvc::state_mutation_op::set_value, dotted(base, "pose.pos.x"));
+      pose.string_value = std::to_string(round);
+      adapter.apply_remote(pose);
+      if (round % 16 == 0)
+        adapter.apply_remote(remote_op(cvc::state_mutation_op::delete_subtree, base));
+    }
+    adapter.journal().clear();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (std::thread &t : writers)
+    t.join();
+  EXPECT_GE(passes.load(), 8);
+
+  // The adapter still observes what is there: each leaf's change is journaled, and once.
+  for (const std::string pid : kPids)
+    seed_participant(root, pid);
+  for (const std::string pid : kPids)
+    for (const room_leaf &l : kLeaves) {
+      const std::string path = dotted(conf::room_participant_path(kRoom, pid), l.path);
+      const std::uint64_t before = adapter.local_mutation_count();
+      root(path).value(std::string("changed"));
+      EXPECT_EQ(adapter.local_mutation_count(), before + 1) << path;
+    }
+  // And makes nothing itself: a participant removed now is gone, with its observers.
+  for (const std::string pid : kPids)
+    adapter.apply_remote(
+        remote_op(cvc::state_mutation_op::delete_subtree, conf::room_participant_path(kRoom, pid)));
+  EXPECT_TRUE(root(dotted("conf.rooms", kRoom))("participants").childNames().empty());
 }
