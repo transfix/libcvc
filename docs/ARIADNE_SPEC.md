@@ -99,10 +99,10 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
 - **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
   clew, and so are the programs of a document whose top-level `dsl:` is `clew`: `functions:`,
-  `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, each test of `tests:`, and each
-  program or predicate field (`on:`, `on_click:`, ..., `visible_when:`) of its widgets, menus,
-  keys and scene nodes. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the
-  load. A reader
+  `init:`, `on_ready:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, each test of `tests:`,
+  and each program or predicate field (`on:`, `on_click:`, ..., `visible_when:`) of its widgets,
+  menus, keys and scene nodes. `dsl:` is `sexp` (the default) or `clew`; any other value refuses
+  the load. A reader
   reads each clew text as the s-expressions it reads into, in place, before the schema check
   (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
@@ -120,7 +120,8 @@ The same file shape serves three uses, and each reads a different part of it.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
-  `functions:`, `data:`, `state:`, `init:`, `on_tick:`, `contributes:`, `shares:`, `needs:`,
+  `functions:`, `data:`, `state:`, `init:`, `on_ready:`, `on_tick:`, `contributes:`, `shares:`,
+  `needs:`,
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
@@ -185,8 +186,8 @@ A reader loads a document in these steps. A refused step ends the load.
 8. **The widget nesting check** (§4.5). Past the limit refuses.
 9. **The scene:** `prototypes:`, `scene:`, `data:`, `assets:`, `scenes:`. Then the scene nesting
    check (§4.5). Past the limit refuses.
-10. **The programs** are taken: `init:`, `state:`, `on_tick:`, `on_key:`, `on_pointer:`,
-    `on_signal:`, `keys:`, `tests:`. None runs yet.
+10. **The programs** are taken: `init:`, `state:`, `on_ready:`, `on_tick:`, `on_key:`,
+    `on_pointer:`, `on_signal:`, `keys:`, `tests:`. None runs yet.
 11. **The channel lint** (§8, `channels:`). A violation under `strict` refuses.
 12. **Host blocks** (§4.6): each registered block's parser runs on its value.
 
@@ -566,7 +567,8 @@ When a host runs a loaded document, it does these steps in order.
 6. **`init:`** runs, after the document's `functions:`, as one program (§7.5). If it fails, the
    reader warns and the document goes on.
 7. The resident handlers (`on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`) are started, and
-   the channel policy (`channels:`) is installed.
+   the channel policy (`channels:`) is installed. `on_ready:` waits for the document's data
+   (§8.3).
 8. The scene is realized, on a host that draws scenes (§9). A host that does not draws nothing of
    it but MAY run its physics world on the scene clock (§9.11); it warns that the scene is ignored
    when it runs neither, unless the document's `requires:` lists `gl.scene` as optional, whose
@@ -822,13 +824,13 @@ Programs run in one of two lanes.
   budget ran out keeps its last good value without a warning.
 
 **The action lane** runs everything else: widget handlers (`on:`, `on_click:` and the other
-`on_*` keys), key bindings, `init:`, the resident handlers and `tests:`.
+`on_*` keys), key bindings, `init:`, `on_ready:`, the resident handlers and `tests:`.
 
 - An action has the full environment (§11), but for `init:`, which runs before the runtime starts
-  and so lacks the runtime's own verbs (§11.1). Its writes are confined to its scope (§7.3), and a
-  pointer handler gets an `event` dict.
+  and so lacks the runtime's own verbs (§11.1); `on_ready:` runs later and has them. Its writes
+  are confined to its scope (§7.3), and a pointer handler gets an `event` dict.
 - Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB; 0 lifts a cap.
-  `init:` gets 10,000,000 steps and 5 s.
+  `init:` and `on_ready:` get 10,000,000 steps and 5 s.
 - The outermost document's budget is the application's settings `ariadne.limits.action_max_steps`,
   `ariadne.limits.action_max_time` (seconds) and `ariadne.limits.action_max_memory` (bytes), at its
   root. A host sets them, and so may that document's `state:` (§8.3). Each is read as an action
@@ -885,13 +887,13 @@ gates the fragment. `test_only`, a flag, marks a library only a test run imports
 **Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
 
 How the file's programs are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)). With
-`clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`
-and each test of `tests:` are clew, and so is each `$defs/program` or `$defs/predicate` field of
-the widgets, menu items, key bindings and scene nodes under the blocks that hold them (`on:`,
-`on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`, `on_drag_end:`,
-`on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`, `on_pick:`,
-`on_remove:`, `on_select:`, `visible_when:`, `enabled_when:`, `disabled_when:`); a data block
-such as `state:` is read as written. A text tagged `!clew` is clew in any file. A
+`clew`, the texts of `functions:`, `init:`, `on_ready:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew, and so is each `$defs/program` or
+`$defs/predicate` field of the widgets, menu items, key bindings and scene nodes under the blocks
+that hold them (`on:`, `on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`,
+`on_drag_end:`, `on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`,
+`on_pick:`, `on_remove:`, `on_select:`, `visible_when:`, `enabled_when:`, `disabled_when:`); a
+data block such as `state:` is read as written. A text tagged `!clew` is clew in any file. A
 reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
 check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
 governs only that file: a library it imports and a fragment it mounts say their own.
@@ -1116,6 +1118,26 @@ A program that runs once per start, after `state:`, with the document's `functio
 It runs in the action lane with `init:`'s budget (§7.5). If it fails, the reader warns and the
 document goes on. A fragment's `init:` runs in its mount's scope, once per mount and again after a
 Restart (§5.2, §5.3). **Guide:** §5.3.
+
+#### `on_ready:`
+
+**Schema:** `$defs/program`. **When:** after start step 6, in the first drain where the document's
+data has landed; for a fragment, after its `init:`.
+
+A program that runs once per start, after `init:`, in the first drain (§6) where every entry of
+the document's `data:` that is not `load: lazy` has the status `ready` or `error`. An entry not
+loaded because its `uri: {arg:}` was not given is not waited for. With no such entry it runs in
+the first drain. It is an action: it runs in the document's scope with its `functions:` and the
+full environment, under `init:`'s budget (§7.5). If it fails, the reader warns and the document
+goes on.
+
+- A fragment's `on_ready:` waits for the fragment's own `data:`, after its `init:`, and runs in its
+  mount's scope, once per mount and again after a Restart. An application in its own process runs
+  it there after its `init:` has ended (§4.4).
+- A later `data-load` or `data-reload` does not run it again.
+- A reader's settle counts it as work to do once it is due.
+
+**Guide:** §5.17.
 
 #### `on_tick:`
 

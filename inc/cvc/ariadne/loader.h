@@ -220,6 +220,11 @@ struct LoadResult {
   std::string on_key_script;
   std::string on_pointer_script;
   std::string on_signal_script;
+  // §5.17 `on_ready:` (verbatim; empty if none): the program the host runs once, as an action, once
+  // init: has run and every eager data: entry of the document has landed (ready or error). Like
+  // init_script the loader only captures it; the host hands it to Runtime::set_ready_program with
+  // the entries it bound.
+  std::string on_ready_script;
   // The `tests:` block (docs/ARIADNE.md "Testing a document"): each case's name, program and step
   // cap, in document order. Only `ari test` runs them, one at a time on the action lane, after
   // init: and the first frame; every other host ignores them.

@@ -870,6 +870,11 @@ struct WidgetNode {
   // a mount wrapper; empty otherwise.
   std::string tick_script;
 
+  // §5.17 load: the mounted fragment's own on_ready: body, run once as an action at the mount's
+  // sub-prefix with its functions: after its init:, once every eager entry of its data: block has
+  // landed (ready or error). Only on a mount wrapper; empty otherwise.
+  std::string ready_script;
+
   // ARIADNE.md §9.8.3 (transfix/libcvc#1683): a mounts: entry's fragment's relay: block, which the
   // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
   std::shared_ptr<const Value> relay;

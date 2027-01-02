@@ -260,6 +260,9 @@ bool AppRuntime::idle() const {
   // as a reply's would (SH15: a snapshot shows an opened archive's dataset loaded).
   if (data_ && data_->loading())
     return false;
+  // §5.17 ... and an on_ready: it has made due, which the next drain runs.
+  if (rt_.ready_due())
+    return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -1376,6 +1379,8 @@ void collect_programs(const Widget &w, const FunctionScope *functions,
       out.push_back({"init: of mount '" + w.scope + "'", w.init_script, functions, declared});
     if (!w.tick_script.empty())
       out.push_back({"on_tick: of mount '" + w.scope + "'", w.tick_script, functions, declared});
+    if (!w.ready_script.empty())
+      out.push_back({"on_ready: of mount '" + w.scope + "'", w.ready_script, functions, declared});
   }
   const std::string where = "widget '" + (w.id.empty() ? w.label : w.id) + "'";
   for (const std::string *p :
@@ -1421,6 +1426,8 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   for (const auto &[where, script] : lanes)
     if (!script->empty())
       programs.push_back({where, *script, own, declared});
+  if (!lr.on_ready_script.empty()) // §5.17
+    programs.push_back({"on_ready:", lr.on_ready_script, own, declared});
   // The tests: block only where it runs (§13): every other host skips it, a relay included, whose
   // rules' tests run in a client (ACV-9: 4.0.19 logged a line at start for each verb they called).
   if (test_run(app)) {
@@ -1841,6 +1848,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     std::lock_guard<std::mutex> lock(verbs_->mutex);
     verbs_->doc_dir = ec ? std::string() : abs.parent_path().string();
   }
+  std::vector<std::string> readyEntries;
   for (DataSpec &d : lr.data) {
     // `uri: { arg: <name> }`: the document's argument, as parsed above; relative to the working
     // directory, where the command line was typed. Not given and no default: nothing to load.
@@ -1864,6 +1872,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
       d.uri = std::move(value);
     }
     data_->bind(prefix_, d);
+    if (!d.lazy) // §5.17 what its on_ready: waits for
+      readyEntries.push_back(resolve_bind(prefix_, "data." + d.name));
   }
 
   // A different document from the last one (a reload is the same file under any spelling): its
@@ -1895,6 +1905,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   rt_.set_key_program(lr.on_key_script);
   rt_.set_pointer_program(lr.on_pointer_script);
   rt_.set_signal_program(lr.on_signal_script);
+  // §5.17 on_ready: once its datasets have landed, init: having run; a drain queues it.
+  rt_.set_ready_program(lr.on_ready_script, std::move(readyEntries));
   if (lr.has_channels_block) {
     std::vector<std::string> declared, global;
     for (const ChannelDecl &c : lr.channels) {
@@ -2038,8 +2050,9 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   add_host_menus(lr.root, hostMenus_);
   add_host_windows(lr.root);
   add_keys(lr.root, std::move(lr.keys));
-  { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
-    std::vector<std::string> elsewhere = {lr.init_script};
+  { // what the isolation rules read beside the tree and the lanes: init:, on_ready: and tests:,
+    // run elsewhere
+    std::vector<std::string> elsewhere = {lr.init_script, lr.on_ready_script};
     for (const TestSpec &t : lr.tests)
       if (!t.program.empty())
         elsewhere.push_back(t.program);

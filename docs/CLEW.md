@@ -75,11 +75,11 @@ from a line at the line's first item.
 ### In an `.ari` document
 
 - **`dsl: clew`** at the top of a document makes its programs clew: its program blocks
-  (`functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of
-  `tests:`), and the handlers and predicates of its widgets, menus, key bindings and scene nodes
-  (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*` fields that hold
-  a program, and `visible_when:`, `enabled_when:` and `disabled_when:`). `dsl: sexp` is the
-  default. Any other value refuses the load.
+  (`functions:`, `init:`, `on_ready:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and
+  each test of `tests:`), and the handlers and predicates of its widgets, menus, key bindings and
+  scene nodes (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*`
+  fields that hold a program, and `visible_when:`, `enabled_when:` and `disabled_when:`).
+  `dsl: sexp` is the default. Any other value refuses the load.
 - **The YAML tag `!clew`** makes one text clew, in any document and in any field:
   `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
   nothing.
@@ -527,10 +527,10 @@ on one line. Converting the result back gives the same text, once blank lines ar
 `ari fmt` does the same for `.ari` documents, in place:
 
 - `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
-  programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
-  `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates (`on:`,
-  `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other fields are
-  left alone unless one is tagged `!clew`.
+  programs are the texts of its program blocks (`functions:`, `init:`, `on_ready:`, `on_tick:`,
+  `on_key:`, `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates
+  (`on:`, `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other
+  fields are left alone unless one is tagged `!clew`.
 - `ari fmt --to clew doc.ari` writes the programs in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
   `dsl: clew`.

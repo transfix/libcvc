@@ -192,6 +192,7 @@
           "$ref": "#/$defs/state_tree",
           "description": "Literal values written under the document's prefix just before init: runs (docs/ARIADNE.md §5.3)."
         },
+        "on_ready": {"$ref": "#/$defs/program", "description": "Runs once, as an action, after init: and once every eager data: entry has landed, ready or failed (docs/ARIADNE.md §5.17)."},
         "on_tick": {"$ref": "#/$defs/program", "description": "Runs every frame."},
         "on_key": {"$ref": "#/$defs/program", "description": "Runs on each key event."},
         "on_pointer": {"$ref": "#/$defs/program", "description": "Runs on each pointer event."},

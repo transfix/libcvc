@@ -22173,3 +22173,174 @@ TEST(AriadneChannelTee, ACopyTargetTheDocumentDidNotDeclareIsLeftOutWhateverTheL
             "");
   EXPECT_EQ(flow_value(app, "ui.docs.teelint.counts"), "[1,0,0,1]");
 }
+
+// ── §5.17 on_ready: once the data is in ─────────────────────────────────────────────────────────
+
+namespace {
+// A generator that holds its dataset back until `release`, then makes it with one output, answer.
+void register_held_generator(cvc::app &app, const std::string &name,
+                             std::shared_ptr<std::atomic<bool>> release) {
+  cvc::ariadne::register_data_generator(app, name, [release](cvc::ariadne::DataDecode &d) {
+    while (!release->load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    d.out("answer").value(std::string("42"));
+    return std::vector<cvc::archive::file>();
+  });
+}
+
+// What a document's init: and on_ready: saw of its dataset m, and how many times on_ready: ran.
+const char *const kReadyBody = R"(init: (state-set "at_init" (data-status "m"))
+on_ready: |
+  (state-set "ready_saw" (data-status "m"))
+  (state-set "answer" (state-get "data.m.answer"))
+  (state-set "readies" (str (+ 1 (int (if (is-null (state-get "readies")) 0 (state-get "readies"))))))
+windows:
+  - window: W
+    children:
+      - text: hi
+)";
+} // namespace
+
+// The document's init: runs while its dataset is still being made; its on_ready: runs once, after
+// it has landed, and sees it. A lazy entry is not waited for.
+TEST(AriadneOnReady, TheDocumentsRunsOnceItsDataHasLanded) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const TempPath dir("ariadne_on_ready_doc");
+  cvc::app app;
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  register_held_generator(app, "held", release);
+  const fs::path doc =
+      write_doc(dir, "doc.ari",
+                std::string("meta: { min_libcvc: \"4.0.24\" }\n"
+                            "data:\n  m: {generate: held}\n"
+                            "  big: {generate: held, params: {n: 2}, load: lazy}\n") +
+                    kReadyBody);
+  AppRuntime art(app, "ui.docs.r");
+  TrayBackend be;
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    ADD_FAILURE() << w;
+  Runtime &rt = art.runtime();
+  EXPECT_EQ(peek(app, "ui.docs.r.at_init"), "generating") << "init: ran before it landed";
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.docs.r.readies"), "") << "on_ready: waits for its data";
+  EXPECT_FALSE(rt.ready_due());
+  release->store(true);
+  ASSERT_TRUE(DataStore::of(app)->wait("ui.docs.r.data.m", 30));
+  EXPECT_TRUE(rt.ready_due());
+  EXPECT_FALSE(art.idle()) << "a settle runs it";
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.docs.r.readies") == "1"; }));
+  EXPECT_EQ(peek(app, "ui.docs.r.ready_saw"), "ready");
+  EXPECT_EQ(peek(app, "ui.docs.r.answer"), "42");
+  EXPECT_EQ(data_status(app, "ui.docs.r.data.big"), "idle") << "the lazy entry was not asked for";
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.docs.r.readies"), "1") << "once";
+  EXPECT_FALSE(rt.ready_due());
+}
+
+// A dataset that fails does not hold on_ready: back, and a document with no data: runs its own at
+// the first frame. An on_ready: that fails is a warning.
+TEST(AriadneOnReady, AFailedDatasetOrNoneAtAllDoesNotHoldItBack) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const TempPath dir("ariadne_on_ready_failed");
+  cvc::app app;
+  cvc::ariadne::register_data_generator(
+      app, "broken", [](cvc::ariadne::DataDecode &) -> std::vector<cvc::archive::file> {
+        throw std::runtime_error("no such world");
+      });
+  const fs::path failed = write_doc(dir, "failed.ari",
+                                    std::string("meta: { min_libcvc: \"4.0.24\" }\n"
+                                                "data:\n  m: {generate: broken}\n") +
+                                        kReadyBody);
+  AppRuntime art(app, "ui.docs.f");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(failed.string());
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.docs.f.readies") == "1"; }));
+  EXPECT_EQ(peek(app, "ui.docs.f.ready_saw"), "error");
+
+  const fs::path none =
+      write_doc(dir, "none.ari",
+                "meta: { min_libcvc: \"4.0.24\" }\n"
+                "on_ready: |\n  (state-set \"ran\" \"yes\")\n  (assert #f \"on purpose\")\n"
+                "windows:\n  - window: W\n    children:\n      - text: hi\n");
+  cvc::app app2;
+  AppRuntime art2(app2, "ui.docs.n");
+  TrayBackend be2;
+  art2.set_backend(be2);
+  art2.load(none.string());
+  Runtime &rt2 = art2.runtime();
+  EXPECT_TRUE(rt2.ready_due()) << "no data to wait for";
+  rt2.render();
+  rt2.drain();
+  ASSERT_TRUE(pump_until(rt2, [&] { return peek(app2, "ui.docs.n.ran") == "yes"; }));
+  std::string warned;
+  ASSERT_TRUE(pump_until(rt2, [&] {
+    for (const std::string &w : art2.take_warnings())
+      warned += w + "\n";
+    return warned.find("on_ready") != std::string::npos;
+  })) << warned;
+  EXPECT_NE(warned.find("on purpose"), std::string::npos) << warned;
+}
+
+// A mounts: entry runs its own on_ready: in its scope, after its own init:, once its own dataset
+// has landed; reopened, it resumes with it run already, as its init: is. A catalog application,
+// as nicotina is in the shell's page.
+TEST(AriadneOnReady, AMountedApplicationRunsItsOwnAfterItsInit) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const TempPath dir("ariadne_on_ready_mount");
+  cvc::app app;
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  register_held_generator(app, "held", release);
+  const fs::path worker = write_doc(dir, "apps/worker.ari",
+                                    std::string("meta: { name: Worker, min_libcvc: \"4.0.24\" }\n"
+                                                "data:\n  m: {generate: held}\n") +
+                                        kReadyBody);
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    catalog: [apps/]
+)");
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.w.uri").value(worker.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "ui.shell.includes.w.at_init").empty(); }))
+      << "status " << sval(app, "ui.shell.apps.w.status") << ": "
+      << sval(app, "ui.shell.apps.w.error");
+  EXPECT_EQ(peek(app, "ui.shell.includes.w.at_init"), "generating");
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.shell.includes.w.readies"), "");
+  release->store(true);
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.w.readies") == "1"; }));
+  EXPECT_EQ(peek(app, "ui.shell.includes.w.ready_saw"), "ready");
+  EXPECT_EQ(peek(app, "ui.shell.includes.w.answer"), "42");
+  EXPECT_EQ(peek(app, "ui.shell.readies"), "") << "in its own scope, not the shell's";
+
+  // Closed and opened again: it resumes, its init: and on_ready: not run again.
+  tree("ui.shell.apps").removeChild("w");
+  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().empty(); }));
+  tree("ui.shell.apps.w.uri").value(worker.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.shell.apps.w.status") == "open"; }));
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.shell.includes.w.readies"), "1");
+}

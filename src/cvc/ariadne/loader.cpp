@@ -123,7 +123,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl",          "theme",         "appearance"};
+    "saved",        "app_menus", "dsl",          "theme",         "appearance",    "on_ready"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -4489,10 +4489,10 @@ void cov_file_scalars(doc_coverage &t, const YAML::Node &n, const std::string &f
 // functions or programs, which are elements or DSL of their own.
 bool cov_config_block(const std::string &key) {
   const char *const not_config[] = {
-      "root",     "units",      "prototypes",  "scene",  "scenes",  "assets",
-      "data",     "import",     "functions",   "tests",  "init",    "on_tick",
-      "on_key",   "on_pointer", "on_signal",   "keys",   "menubar", "context_menu",
-      "children", "customs",    "contributes", "mounts", "load",    "include"};
+      "root",      "units",     "prototypes", "scene",        "scenes",   "assets",  "data",
+      "import",    "functions", "tests",      "init",         "on_tick",  "on_key",  "on_pointer",
+      "on_signal", "keys",      "menubar",    "context_menu", "children", "customs", "contributes",
+      "mounts",    "load",      "include",    "on_ready"};
   return std::none_of(std::begin(not_config), std::end(not_config),
                       [&key](const char *k) { return key == k; });
 }
@@ -5239,6 +5239,15 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     else
       ctx.warn("ari: load '" + uri +
                "': the fragment's on_tick: must be a scalar state_exec script string — ignored");
+  }
+  // §5.17 and its on_ready:, which the Runtime runs once as an action at the mount, after its
+  // init:, when its own eager datasets have landed.
+  if (frag.IsMap() && frag["on_ready"]) {
+    if (frag["on_ready"].IsScalar())
+      w.ready_script = frag["on_ready"].Scalar();
+    else
+      ctx.warn("ari: load '" + uri +
+               "': the fragment's on_ready: must be a scalar state_exec script string — ignored");
   }
   // ARIADNE.md §9.8.3 its relay: block (transfix/libcvc#1683): a mounts: entry's is carried for the
   // host, which joins it as the application opens (relay_session.h's pool). A load: module is part
@@ -8086,6 +8095,7 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   refs_from_script(r.on_key_script, refs);
   refs_from_script(r.on_pointer_script, refs);
   refs_from_script(r.on_signal_script, refs);
+  refs_from_script(r.on_ready_script, refs);
   for (const TestSpec &t : r.tests)
     refs_from_script(t.program, refs);
   for (const FunctionDef &f : r.functions)
@@ -8531,6 +8541,12 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       r.on_tick_script = tk.Scalar();
     else if (tk && !tk.IsScalar())
       ctx.warn("ari: on_tick: must be a scalar state_exec script string — ignored");
+    // §5.17 on_ready: run once, as an action, after init: and once the data: block has landed.
+    const YAML::Node rd = doc["on_ready"];
+    if (rd && rd.IsScalar())
+      r.on_ready_script = rd.Scalar();
+    else if (rd && !rd.IsScalar())
+      ctx.warn("ari: on_ready: must be a scalar state_exec script string — ignored");
     const YAML::Node ky = doc["on_key"];
     if (ky && ky.IsScalar())
       r.on_key_script = ky.Scalar();
