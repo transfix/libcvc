@@ -899,6 +899,13 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       known by a ticket of its own, never by a pid, so no prune of dead senders drops it.
     - It is told once, when the channel took the message or closed. So the host closes an output
       channel only after its last chunk was taken, and no chunk is lost to the close.
+    - Once nothing of the program runs, its last chunks go to its own channels past their capacity
+      (`admit_host_send`): a pipe's room at most, and 1 MiB whatever holds the pipe. So the exit
+      comes whether or not anyone reads. On a channel of the document's they wait for room, as its
+      policy says, until `proc-kill`.
+  - **What ended programs leave unread** is bounded for the document, all of them together: 16 MiB
+    and 256 programs (defaults of this phase, not flags). The oldest program's is released first. A
+    scope that ends releases its own.
   - **Back-pressure, end to end.** stdin and stdout are `wait`, 64 KiB, by default. stderr is
     `drop`, 64 KiB, and counts what it dropped in `(msg-stats)` (Joe, 2026-12-31): with `wait`, a
     document that waits for `exit` and never reads stderr would hang. One that wants every byte of
@@ -1278,13 +1285,24 @@ a `room-call`'s arguments. So under arisrv:
       grants credit, before that descriptor's `output_end`; and both of those come before `exit`.
     - **`stop()` never waits**, so a scope that ends stops all its programs at once. Only the
       destructor waits.
+    - **A stop's grace is the whole group's (POSIX).** What the program started has it too when the
+      program itself ends sooner, as a shell does, for as long as one of them holds one of its
+      outputs. With none held nothing shows whether they run, so the group gets its SIGKILL at the
+      program's end.
+    - **Something that left the group** (a daemon's `setsid`) may hold an output for ever. An output
+      that is quiet for 2 s after the program's end is given up; after a stop, each ends once what
+      it held is read.
+    - **`gone` says that nothing of the program runs**, however long its output is unread. Its
+      owner then makes room for the rest, so `exit` follows, and with it the program's place among
+      the live ones.
     - POSIX: one thread for each program, which polls its pipes and is also what forked it (Linux's
       parent-death signal fires when that thread ends). Windows: a blocking thread for each pipe
       that is open and one for the process, since an anonymous pipe has no overlapped I/O.
 - **A table per app, as for `ws:N`** (`net_intrinsics.cpp:1569-1900`).
   - Handles are `proc:N`, at most 8 live per document (IO-P6).
   - A handle belongs to the calling document's scope. When the scope ends (a quit, an unmount, a
-    reload), its programs are stopped:
+    reload), its programs are stopped, and forgotten at once, so none names a scheduler that goes
+    with the scope (a load may place the document in another group):
     - POSIX: SIGTERM, then SIGKILL after 2 s;
     - Windows: `TerminateJobObject` at once.
   - The streams' `close_scope_streams` is the precedent.

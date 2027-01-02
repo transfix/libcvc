@@ -499,6 +499,7 @@ TEST(StdioEdge, AStuckOutputIsDroppedForTheRestOfTheProcess) {
     late_reader late(out.r, 20s); // a write that still waits there fails this, not the whole run
     stdio_edge edge(pipes(in.r, out.w, second));
     ASSERT_TRUE(edge.write(stdio_name::out, std::string(1 << 20, 'a')));
+    ASSERT_TRUE(eventually([&] { return readable(out.r); })); // the writer is in its write
     EXPECT_FALSE(edge.stuck(stdio_name::out));
     EXPECT_FALSE(edge.finish(100ms));
     EXPECT_TRUE(edge.stuck(stdio_name::out));

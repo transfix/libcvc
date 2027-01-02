@@ -822,6 +822,9 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
     deliver_to(first->pid, first->recv_seq, key, msg);
     return;
   }
+  // Else the host that has waited longest here (IO-9b).
+  if (!channels_.empty() && channels_.give_one(key, msg))
+    return;
   // Else the earliest record whose deadline has not passed, by an untracked deliver; one its
   // closed receiver refuses is stale at once, and the next is tried.
   const auto it = remote_waiters_.find(key);
@@ -941,12 +944,12 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
       apply_requeue(e.key, std::move(msg), 0);
     return;
   }
-  // IO-1: a closed key, drained, answers at once with its end.
-  if (!channels_.empty())
-    if (const detail::channel_table::entry *f = channels_.find(e.key); f && f->closed) {
-      post_end(e.key, e.from, e.pid, e.seq, end_answer(*f));
-      return;
-    }
+  // IO-1: a closed key, drained, answers at once with its end; so does a name of the host's that
+  // has ended and kept no state (IO-9b).
+  if (const channel_end *const end = channel_closed(e.key)) {
+    post_end(e.key, e.from, e.pid, e.seq, end_answer(*end));
+    return;
+  }
   remote_waiters_[e.key].push_back(remote_waiter{e.from, e.pid, e.seq, e.deadline});
   if (router_)
     router_->note_remote_waiters(1);

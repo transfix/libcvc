@@ -3629,6 +3629,14 @@ struct Runtime::Impl {
   // its count, or a child no longer there), and drop those mounts' instances.
   void sweep_repeated_ticks(const Widget *tmpl, const RepeatInstances &live);
 
+  // ARIADNE_STDIO.md 5.10 (IO-9b) tell the OS programs of `scope` to stop, and with `nested` those
+  // of what it mounts, and forget them: never waited for here. `doing` names a failure.
+  void stop_programs(const std::string &scope, bool nested, const char *doing);
+  // The text of a mounts: entry ("": the document's own) was loaded again. The programs of its
+  // load:s stop, as its own do; an on_tick: that had one, and would go on, starts again with it.
+  void stop_loaded_programs(const std::string &entry);
+  bool loaded_ = false; // since the last swap: the tree that waits is a load's (set_channel_flow)
+
   // Resolve a widget bind path to an absolute cvc::state path. Delegates to the
   // shared rule (bind.h) so widget binds and scene `visible:` binds collide on the
   // same key for the same relative path — against the active mount scope (§12).
@@ -8903,6 +8911,8 @@ void Runtime::Impl::render() {
     clear_settings_holes(std::string()); // ARIADNE_SHELL.md 4.8 planted afresh as the walk meets
                                          // each mount
     data_bound_.clear(); // the new tree's load:s bind theirs as they first draw
+    if (std::exchange(loaded_, false))
+      stop_loaded_programs(std::string()); // IO-9b the old text's OS programs, in its load:s
     drop_mount_ticks();  // §12 the old tree's module ticks the new one does not keep
     forget_idle_stdio(); // IO-3 nor their stdout and stderr
     // ARIADNE_SHELL.md 4.6 the new tree's load:s publish their command lines again as the walk
@@ -10210,13 +10220,8 @@ void Runtime::Impl::quit_app(const std::string &scope) {
   } catch (const std::exception &e) {
     warn_once("ari: quitting '" + scope + "': closing its streams: " + e.what());
   }
-  // ARIADNE_STDIO.md 5.10 (IO-9b) so do the OS programs they started: told to stop, never waited
-  // for here.
-  try {
-    close_scope_programs(&doc_scope_, scope);
-  } catch (const std::exception &e) {
-    warn_once("ari: quitting '" + scope + "': stopping its programs: " + e.what());
-  }
+  // ARIADNE_STDIO.md 5.10 (IO-9b) so do the OS programs they started.
+  stop_programs(scope, /*nested=*/true, "quitting");
   quit_apps.insert(scope);
   // ARIADNE_SHELL_SH20.md F4c the focus passes on, past it and the applications nested in it (a
   // sandboxed one that stops comes here too); it asks for no attention.
@@ -12789,6 +12794,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
       if (s.wrapper->mount_scene && !s.wrapper->mount_scene->data.empty())
         bind_mount_data(x.sub, *s.wrapper->mount_scene); // its data: as it is now
       mount_instances_.clear();
+      stop_loaded_programs(x.sub); // IO-9b the old text's OS programs
       // Its on_tick: resident stays when its program is the same (drop_mount_ticks compares).
       drop_mount_ticks();
       if (!s.wrapper->tick_script.empty())
@@ -17671,6 +17677,10 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       refuse_if_held(app, ag->group.get(), "moving the document at '" + prefix + "'");
     for (const auto &sg : spawn_groups_)
       refuse_if_held(app, sg->group, "moving the document at '" + prefix + "'");
+    // IO-9b its OS programs first, its mounts' too (a load that places it elsewhere: a late
+    // registration waits for them). Their pipes end in the channels of a scheduler that may go.
+    if (!scope_programs(&doc_scope_, std::string()).empty())
+      stop_programs(std::string(), /*nested=*/true, "moving");
     // What an earlier document runs, killed and reaped where it runs.
     std::vector<std::shared_ptr<ActionContext>> taken = move_out();
     reset_stdio(); // what it wrote goes out from its old home (IO-3)
@@ -17803,8 +17813,8 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       if (left_group0 && group_)
         if (se::async_scheduler *s0 = app.exec_scheduler_probe())
           s0->release_channels(channel_flow_prefix());
-      // IO-9b none of its OS programs runs (nothing_running), and what is left of their channels is
-      // read here now: this is their home since the old group left the router.
+      // IO-9b none of its OS programs is left (stopped above), and what ended ones left in their
+      // channels is read here now: this is their home since the old group left the router.
       keep_program_channels(&doc_scope_, current_sched());
       declare_flows();
     } catch (const std::exception &e) {
@@ -19966,6 +19976,7 @@ void Runtime::Impl::drop_mount_ticks() {
     if (it->second.repeat || k == kept.end() ||
         k->second != it->second.functions + it->second.body) {
       stop_resident(it->second.resident);
+      stop_programs(it->first, /*nested=*/false, "stopping the on_tick: of"); // IO-9b with it
       it = mount_ticks_.erase(it);
     } else {
       ++it;
@@ -19977,6 +19988,7 @@ void Runtime::Impl::sweep_repeated_ticks(const Widget *tmpl, const RepeatInstanc
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
     if (it->second.repeat == tmpl && !live.has(it->second.instance, it->second.key)) {
       stop_resident(it->second.resident);
+      stop_programs(it->first, /*nested=*/false, "unmounting"); // IO-9b with it
       it = mount_ticks_.erase(it);
     } else {
       ++it;
@@ -19994,6 +20006,31 @@ void Runtime::Impl::sweep_repeated_ticks(const Widget *tmpl, const RepeatInstanc
     else
       ++it;
   }
+}
+
+void Runtime::Impl::stop_programs(const std::string &scope, bool nested, const char *doing) {
+  try {
+    close_scope_programs(&doc_scope_, scope, nested);
+  } catch (const std::exception &e) {
+    warn_once(std::string("ari: ") + doing + " '" + (scope.empty() ? prefix : scope) +
+              "': stopping its programs: " + e.what());
+  }
+}
+
+void Runtime::Impl::stop_loaded_programs(const std::string &entry) {
+  for (const std::string &scope : program_scopes(&doc_scope_)) {
+    // The document's own were stopped as it was loaded, before its channels were released; an
+    // entry's are its own text's, and not the document's around it.
+    const bool of_an_entry = std::any_of(mount_slots_.begin(), mount_slots_.end(),
+                                         [&](const auto &m) { return path_under(scope, m.first); });
+    if (entry.empty() ? scope == prefix || of_an_entry : !path_under(scope, entry))
+      continue;
+    if (const auto t = mount_ticks_.find(scope); t != mount_ticks_.end())
+      stop_resident(t->second.resident); // started again by ensure_tick_resident
+    stop_programs(scope, /*nested=*/false, "loading");
+  }
+  if (!entry.empty())
+    stop_programs(entry, /*nested=*/true, "loading"); // and what its ended ones left unread
 }
 
 void Runtime::Impl::ensure_input_residents() {
@@ -20395,8 +20432,14 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   // prefix, and every key is its own. Its stdout and stderr are written first, and the stdin none
   // of its programs has read is kept for the next (IO-3).
   const std::vector<std::string> scopes = m_->stdio_scopes();
+  // IO-9b: the programs that the text before started stop first, while their channels are theirs.
+  // Those of its load:s stop as the new tree takes its place (stop_loaded_programs).
+  m_->stop_programs(m_->prefix, /*nested=*/false, "loading");
+  m_->loaded_ = true;
   m_->reset_stdio();
   m_->current_sched().release_channels(m_->channel_flow_prefix());
+  // A program's channel named from before, in a handle the state kept, has ended.
+  keep_program_channels(&m_->doc_scope_, m_->current_sched());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
   std::vector<std::string> warnings;
   // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'

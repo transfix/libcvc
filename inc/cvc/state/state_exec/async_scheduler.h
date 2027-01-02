@@ -455,6 +455,9 @@ public:
   /// on, each publish writes the count of every key whose pending FIFO changed since the last
   /// one, so it is at most a pump stale. 0 for a key with none, and always with no router.
   std::size_t published_pending(const std::string &key) const;
+  /// IO-9b: whether `key` is a name this home keeps for its host (reserve_channels), any thread:
+  /// what channel_reserved in another group asks.
+  bool published_reserved(const std::string &key) const;
   /// S2c (MS-11): whether any key's count is published, any thread. A run loop that sees the
   /// router off drops them all; until one runs, what was published while it was on stays (the
   /// router's wake of group 0 reads it, exec_router::register_prefix).
@@ -650,6 +653,7 @@ public:
   int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
   bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
+  bool admit_host_send(const std::string &key, std::uint64_t ticket) override;
   host_receive_result host_receive(const std::string &key, host_take_fn take) override;
   bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
   bool post_call(std::function<void(scheduler_base &)> fn) override;
@@ -1160,8 +1164,8 @@ private:
   // close's error, which its receiver raises. Never requeued: a stale one is dropped.
   void post_end(const std::string &key, const group_ref &to, int pid, std::uint64_t seq,
                 const value_t &answer);
-  // What a receive of a closed `e` gives once it is drained: nil after done, else the error.
-  static value_t end_answer(const detail::channel_table::entry &e);
+  // What a receive of a drained channel that ended so gives: nil after done, else the error.
+  static value_t end_answer(const channel_end &end);
   // IO-1b, a tee (channel_flow.h). `key`'s entry, made when it has none: its queued bytes
   // counted, and the keys whose policies copy into it as its pacing.
   detail::channel_table::entry &flow_entry(const std::string &key);
@@ -1586,6 +1590,10 @@ private:
   /// count fell to 0 erased; and the keys whose pending FIFO changed since the last publish,
   /// scheduler thread. publish_pending, called by publish_info, writes the first from the second.
   std::unordered_map<std::string, std::size_t> pub_pending_;
+  /// IO-9b: channels_' reserved prefixes, under pub_mu_ (published_reserved). Written as they
+  /// change, which is seldom: one for each scope that starts programs.
+  std::vector<std::string> pub_reserved_;
+  void publish_reserved();
   /// Recorded only while the router is on (S2c-report D4), each key with its FIFO's size at its
   /// last change ('#' keys, never routed, are not). The next publish takes every key instead when
   /// the last one saw the router off (none recorded meanwhile), the router's epoch moved since (an

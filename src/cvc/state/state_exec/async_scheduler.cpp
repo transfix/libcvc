@@ -2011,11 +2011,11 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
     if (found->end.code == "done")
       wake_with(*p, value_t());
     else
-      raise_with(*p, end_answer(*found));
+      raise_with(*p, end_answer(found->end));
   }
   detail::channel_table::give(*found, nullptr, &found->end); // the hosts waiting on it
   if (!remote_waiters_.empty() && pending_message_count(key) == 0)
-    end_remote_waiters(key, end_answer(*found));
+    end_remote_waiters(key, end_answer(found->end));
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
@@ -2031,7 +2031,10 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
 std::size_t async_scheduler::release_channels(const std::string &prefix) {
   if (channels_.empty())
     return 0;
+  const std::size_t kept = channels_.reservations().size();
   auto taken = channels_.take_under(prefix);
+  if (channels_.reservations().size() != kept)
+    publish_reserved();
   for (auto &[key, e] : taken) {
     const channel_end released = detail::released_end();
     detail::channel_table::give(e, nullptr, &released);
@@ -2268,8 +2271,8 @@ void async_scheduler::admit_all_tees() {
     }
 }
 
-value_t async_scheduler::end_answer(const detail::channel_table::entry &e) {
-  return e.end.code == "done" ? value_t() : channel_closed_error("msg-recv", e.end);
+value_t async_scheduler::end_answer(const channel_end &end) {
+  return end.code == "done" ? value_t() : channel_closed_error("msg-recv", end);
 }
 
 void async_scheduler::raise_with(process &p, const value_t &error) {
@@ -2343,6 +2346,18 @@ bool async_scheduler::cancel_host_send(const std::string &key, std::uint64_t tic
     return false;
   // A sender behind it may fit where it did not.
   channel_popped(key, 0);
+  return true;
+}
+
+bool async_scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  check_not_in_kernel("async_scheduler::admit_host_send");
+  verify_pump_owner(*this, "async_scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_home(key, next->msg, /*uncapped=*/true, /*tee=*/true);
+  if (next->done)
+    next->done(true);
   return true;
 }
 
@@ -2446,12 +2461,30 @@ bool async_scheduler::reserve_channels(const std::string &prefix) {
   verify_pump_owner(*this, "async_scheduler::reserve_channels");
   if (homed_elsewhere(prefix, nullptr))
     return false;
-  channels_.reserve(prefix);
+  if (channels_.reserve(prefix))
+    publish_reserved();
   return true;
 }
 
 bool async_scheduler::channel_reserved(const std::string &key) const {
+  // A key homed in another group is its home's to answer for, as it last said (published_reserved).
+  if (group_ref home; homed_elsewhere(key, &home)) {
+    bool kept = false;
+    home.visit([&](async_scheduler &s) { kept = s.published_reserved(key); });
+    return kept;
+  }
   return !channels_.empty() && channels_.reserved(key);
+}
+
+void async_scheduler::publish_reserved() {
+  std::vector<std::string> now = channels_.reservations();
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  pub_reserved_.swap(now);
+}
+
+bool async_scheduler::published_reserved(const std::string &key) const {
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  return detail::channel_table::reserved_by(pub_reserved_, key);
 }
 
 bool async_scheduler::channel_host_sends(const std::string &key) const {

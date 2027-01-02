@@ -48,6 +48,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -687,7 +688,6 @@ bool launch(const Launch &what, Child &c, std::string &error) {
     error = "its command line is longer than Windows takes (32,767 characters)";
     return false;
   }
-  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   HANDLE child_in = nullptr, child_out = nullptr, child_err = nullptr;
   const auto fail = [&](std::string why) {
     error = std::move(why);
@@ -696,24 +696,22 @@ bool launch(const Launch &what, Child &c, std::string &error) {
     close_child(c);
     return false;
   };
-  // Each its own handle, NUL's too, so the handle list below names none twice.
-  const auto null_device = [&sa](DWORD access) {
-    const HANDLE h = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+  // None is inheritable from the start: a program that another thread starts at that moment, with
+  // every inheritable handle, would keep our end of this one's stdin, which then never ends. Each
+  // is its own handle, NUL's too, so the handle list below names none twice.
+  const auto null_device = [](DWORD access) {
+    const HANDLE h = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, 0, nullptr);
     return h == INVALID_HANDLE_VALUE ? nullptr : h;
   };
   const DWORD size = what.pipe_size;
   if (!(what.in == StdioMode::null ? (child_in = null_device(GENERIC_READ)) != nullptr
-                                   : CreatePipe(&child_in, &c.in, &sa, size) != FALSE) ||
+                                   : CreatePipe(&child_in, &c.in, nullptr, size) != FALSE) ||
       !(what.out == StdioMode::null ? (child_out = null_device(GENERIC_WRITE)) != nullptr
-                                    : CreatePipe(&c.out, &child_out, &sa, size) != FALSE) ||
+                                    : CreatePipe(&c.out, &child_out, nullptr, size) != FALSE) ||
       !(what.err == StdioMode::null ? (child_err = null_device(GENERIC_WRITE)) != nullptr
-                                    : CreatePipe(&c.err, &child_err, &sa, size) != FALSE))
+                                    : CreatePipe(&c.err, &child_err, nullptr, size) != FALSE))
     return fail("its pipes: " + win_error(GetLastError()));
-  // Our ends are never inherited; the child's are, but only through the handle list below.
-  for (HANDLE h : {c.in, c.out, c.err})
-    if (h)
-      SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
   // The job: it ends the program and everything it started when its handle closes (this process
   // exits, whatever way), and an unhandled exception ends it at once, with no error report.
   c.job = CreateJobObjectW(nullptr, nullptr);
@@ -745,6 +743,13 @@ bool launch(const Launch &what, Child &c, std::string &error) {
   // (CREATE_NO_WINDOW), and a Ctrl-C at the caller's console does not reach it.
   const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW |
                       EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+  // The handle list takes inheritable handles only. They are until they close, just below.
+  for (HANDLE h : handles)
+    if (!SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+      const DWORD e = GetLastError();
+      DeleteProcThreadAttributeList(attrs);
+      return fail("its pipes: " + win_error(e));
+    }
   PROCESS_INFORMATION pi{};
   const BOOL ok =
       CreateProcessW(program.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, env.data(),
@@ -1393,14 +1398,12 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
       r.stopped = asked;
       termed = true;
       term_at = steady::now();
-      ::kill(-pid, SIGTERM);
-      ::kill(pid, SIGTERM);
+      ::kill(-pid, SIGTERM); // the group's, which it leads: a second could cut its cleanup short
     }
     if (termed && !killed &&
         std::chrono::duration<double>(steady::now() - term_at).count() >= req.kill_grace) {
       killed = true;
       ::kill(-pid, SIGKILL);
-      ::kill(pid, SIGKILL);
     }
   }
   if (r.ms == 0)
@@ -1825,6 +1828,8 @@ void Stream::Impl::run_main() {
       // pipes, so the reads see the end.
       TerminateJobObject(c.job, 1);
       cv.notify_all(); // the writer: there is nobody to write to
+      if (on.gone)
+        on.gone();
     }
     wait = INFINITE;
     std::lock_guard<std::mutex> lock(m);
@@ -1878,6 +1883,21 @@ int open_pidfd(pid_t pid) {
 #endif
 }
 
+// Whether anything still has the other end of `fd`, an output's pipe (-1: closed, or none).
+bool has_writer(int fd) {
+  if (fd < 0)
+    return false;
+  struct pollfd p = {fd, POLLIN, 0};
+  return poll(&p, 1, 0) < 0 || !(p.revents & (POLLHUP | POLLERR));
+}
+
+// The bytes `fd`'s pipe holds now; as good as no bound where the system does not say.
+std::size_t held_bytes(int fd) {
+  int n = 0;
+  return ioctl(fd, FIONREAD, &n) == 0 ? static_cast<std::size_t>(std::max(n, 0))
+                                      : static_cast<std::size_t>(-1);
+}
+
 } // namespace
 
 bool Stream::Impl::open_wake(std::string &why) {
@@ -1923,11 +1943,15 @@ void Stream::Impl::run_main() {
   int *const outs[2] = {&c.out, &c.err};
   int pidfd = open_pidfd(c.pid);
   StreamExit e;
-  bool exited = false, termed = false, killed = false;
+  // `exited`: the program has ended. `swept`: so has what it left in its group, and it is reaped.
+  bool exited = false, swept = false, termed = false, killed = false;
   steady::time_point term_at{};
   // Since when each output has had credit and brought nothing.
   steady::time_point quiet_since[2];
   bool had_credit[2] = {false, false};
+  // Once it was stopped and swept: what is still to be read of each output.
+  bool last = false;
+  std::size_t rest[2] = {0, 0};
   std::size_t written = 0; // of the message at the front of `input`
   std::string buf;
   const auto over = [](steady::time_point since, double seconds) {
@@ -1964,8 +1988,9 @@ void Stream::Impl::run_main() {
     if (stop_now && !termed && !exited && !exited_unreaped(c.pid)) {
       termed = true;
       term_at = steady::now();
+      // Its group's alone, which it leads (launch's setsid): some programs take a second one as
+      // an order to skip their cleanup.
       ::kill(-c.pid, SIGTERM);
-      ::kill(c.pid, SIGTERM);
     }
     if (input_done)
       close_fd(c.in); // all of it: the program's EOF
@@ -1982,9 +2007,39 @@ void Stream::Impl::run_main() {
     if (termed && !killed && !exited && over(term_at, req.kill_grace)) {
       killed = true;
       ::kill(-c.pid, SIGKILL);
-      ::kill(c.pid, SIGKILL);
     }
-    if (exited && c.out < 0 && c.err < 0)
+    // What it started and left in its group ends with it (S14); that also closes their copies of
+    // its pipes, so the reads see the end. When it was stopped, they got its SIGTERM too and may
+    // still be at their cleanup (a shell ends of it at once, what it runs does not): they have the
+    // rest of its grace, for as long as one of them holds an output. Until the reap its pid, and
+    // so the group's, is nobody else's.
+    if (exited && !swept &&
+        (!termed || killed || over(term_at, req.kill_grace) ||
+         !(has_writer(c.out) || has_writer(c.err)))) {
+      swept = true;
+      ::kill(-c.pid, SIGKILL);
+      reap(c.pid, e.code, e.signal, e.error);
+      quiet_since[0] = quiet_since[1] = steady::now();
+      if (on.gone)
+        on.gone();
+    }
+    // Something that left its group may hold an output and write to it for ever. Once the owner
+    // has asked for the end, now or before, an output brings what it holds and ends.
+    if (swept && stop_now) {
+      for (int i = 0; i < 2; ++i) {
+        if (*outs[i] < 0)
+          continue;
+        if (!last)
+          rest[i] = held_bytes(*outs[i]);
+        want[i] = std::min(want[i], rest[i]);
+        if (rest[i] == 0) {
+          close_fd(*outs[i]);
+          end_output(i);
+        }
+      }
+      last = true;
+    }
+    if (swept && c.out < 0 && c.err < 0)
       break;
 
     // Wait for the owner, the program's end, an output there is credit for (one without is left
@@ -2003,12 +2058,14 @@ void Stream::Impl::run_main() {
       }
       if (termed && !killed)
         within(left(term_at, req.kill_grace));
+    } else if (!swept) {
+      within(20); // has_writer() asks: a hangup doesn't end the poll where there is no credit
     }
     for (int i = 0; i < 2; ++i)
       if (want[i] > 0) {
         out_at[i] = static_cast<int>(n);
         fds[n++] = {*outs[i], POLLIN, 0};
-        if (exited)
+        if (swept)
           within(left(quiet_since[i], kHeldPipeSeconds));
       }
     if (c.in >= 0) {
@@ -2032,7 +2089,7 @@ void Stream::Impl::run_main() {
       if (out_at[i] < 0)
         continue;
       if (!fds[out_at[i]].revents) {
-        if (exited && over(quiet_since[i], kHeldPipeSeconds)) {
+        if (swept && over(quiet_since[i], kHeldPipeSeconds)) {
           close_fd(*outs[i]); // something that left its group holds it
           end_output(i);
         }
@@ -2045,6 +2102,8 @@ void Stream::Impl::run_main() {
           std::lock_guard<std::mutex> lock(m);
           out[i].credit -= static_cast<std::size_t>(got);
         }
+        if (last)
+          rest[i] -= static_cast<std::size_t>(got);
         quiet_since[i] = steady::now();
         buf.resize(static_cast<std::size_t>(got));
         if (on.output)
@@ -2080,12 +2139,7 @@ void Stream::Impl::run_main() {
       exited = true;
       e.ms = ms_since(c.started);
       e.stopped = termed;
-      // What it started and left in its group ends with it (S14); that also closes their copies of
-      // its pipes, so the reads see the end. Before the reap: until then the pid is its own.
-      ::kill(-c.pid, SIGKILL);
-      reap(c.pid, e.code, e.signal, e.error);
       close_fd(pidfd);
-      quiet_since[0] = quiet_since[1] = steady::now();
       if (c.in >= 0) {
         close_fd(c.in);
         end_input();

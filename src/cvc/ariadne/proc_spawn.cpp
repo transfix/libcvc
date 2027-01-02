@@ -15,9 +15,16 @@
 // to the program, so a full pipe leaves the messages queued on the channel, which fills, and the
 // document's sender parks.
 //
-// How it ends. Each output's channel closes once all the program wrote there is in it, however
-// slowly it is read; then the exit message is sent and the `exit` channel closes; then the program
-// is forgotten (and its channels are, as each is drained: scheduler_base::reserve_channels).
+// How it ends. Each output's channel closes once all the program wrote there is in it; then the
+// exit message is sent and the `exit` channel closes; then the program is forgotten. Once nothing
+// of it runs, what its pipes still hold, no more than a pipe's room, goes to its own channels
+// whatever theirs (Program::rest), so its exit never waits for a reader. Its channels are forgotten
+// as each is drained (scheduler_base::reserve_channels), and what nobody reads is kept within a
+// bound for the whole document (ProcTable::left).
+//
+// A scope that ends (a quit, an unmount, a load of its text again) takes its programs with it at
+// once: each is told to stop and forgotten (ProcTable::close), so nothing here points to a
+// scheduler that may go, and its Stream is the app's to wait for.
 
 #include "proc_call.h"
 
@@ -37,6 +44,8 @@
 #include <cvc/state/state_exec/stdio_binding.h>
 #include <cvc/state/state_exec/stdio_pump.h> // stdio_payload
 #include <cvc/state/state_exec/stdio_spec.h>
+#include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <span>
@@ -56,6 +65,15 @@ namespace pr = cvc::process;
 
 constexpr const char *kSlot = "cvc.ariadne.procs";
 constexpr const char *kSpawn = "proc-spawn";
+
+// The most that a pipe holds (Linux lets a program make its own this large, and no larger), and so
+// the most a program leaves for an output of its own once it has ended.
+constexpr std::size_t kPipeMost = 1024 * 1024;
+
+// What a document's ended programs may leave unread in their own channels, all of them together:
+// the oldest program's goes first, and the last one's stays whatever its size.
+constexpr std::size_t kLeftPrograms = 256;
+constexpr std::size_t kLeftBytes = 16 * 1024 * 1024;
 
 // A program's own channels, by descriptor (3: its exit): how much each holds, and what a full one
 // does. stdin and stdout wait. stderr drops, and counts what it dropped in (msg-stats): a document
@@ -107,6 +125,7 @@ struct Life {
   ProcHostPtr h;
   ProcEvent event; // the start event, its pid set by began()
   std::atomic<std::size_t> out_bytes{0}, err_bytes{0};
+  std::atomic<bool> over{false}; // nothing of it runs any more: its outputs may still be unread
   std::mutex m;
   std::condition_variable cv;
   bool logged = false; // the start was said, so the exit may be
@@ -214,23 +233,38 @@ public:
     return std::any_of(ends_.begin(), ends_.end(), is) || is(exit_end_);
   }
 
-  // Any thread: stop it, without waiting. False when it has ended.
-  bool stop() {
+  // Any thread: proc-kill. Stop it, without waiting, and let what it wrote go where it was to go
+  // without waiting for room there. False when it has ended.
+  bool kill() {
     const std::shared_ptr<pr::Stream> s = stream();
     if (!s || s->ended())
       return false;
+    const bool ran = !life_->over;
     s->stop();
-    return true;
+    post([](Program &p) {
+      p.killed_ = true;
+      p.rest();
+    });
+    return ran;
+  }
+  // Any thread: only its Stream is told to stop.
+  void stop() {
+    if (const std::shared_ptr<pr::Stream> s = stream())
+      s->stop();
   }
 
   // The scheduler's thread: its scope ended, or its caller did before it had the handle. Its
   // channels go, and it is stopped; it is forgotten once it has ended.
   void retire();
-  // The document's teardown, after retire(): no call of it reaches the scheduler or the table any
-  // more. What is left of it is the Stream, whose destructor waits for its end.
+  // Its scope's end, after retire(): no call of it reaches the scheduler or the table any more, so
+  // both may go. What is left of it is the Stream, whose destructor waits for its end.
   std::shared_ptr<pr::Stream> detach() {
     port_->close();
-    sched_ = nullptr;
+    if (se::scheduler_base *const sched = std::exchange(sched_, nullptr))
+      try {
+        sched->drop_handle(handle());
+      } catch (...) { // no memory for the row that listed it: read again with the next
+      }
     std::lock_guard<std::mutex> lock(m_);
     gone_ = true;
     return std::move(stream_);
@@ -242,6 +276,7 @@ private:
     std::string tail;       // the start of a UTF-8 sequence whose rest is to come
     std::size_t parked = 0; // the bytes of the message that waits for room, or 0
     std::uint64_t ticket = 0;
+    std::size_t past = 0; // once nothing of it runs: how much may still go past its channel's room
     bool ended = false;  // the pipe has
     bool cut = false;    // nothing more goes to its channel, which has closed
     bool closed = false; // all of it was sent, and its own channel closed
@@ -277,6 +312,8 @@ private:
   void pump(int fd);
   bool send(int fd, std::string bytes, std::size_t credit);
   void settled(int fd, bool taken);
+  void rest();
+  void cut(int fd);
   void arm();
   void feed(const se::value_t &msg);
   void input_over();
@@ -296,6 +333,8 @@ private:
   se::scheduler_base *sched_ = nullptr;
   std::array<Out, 2> outs_;
   bool begun_ = false, retired_ = false, in_done_ = false, in_busy_ = false;
+  bool over_ = false;   // nothing of it runs any more (StreamHandlers::gone)
+  bool killed_ = false; // proc-kill, or the host turned programs off
   std::uint64_t in_ticket_ = 0;
   std::optional<pr::StreamExit> exit_;
 
@@ -310,14 +349,18 @@ private:
 class ProcTable {
 public:
   ~ProcTable() {
-    std::vector<std::shared_ptr<Program>> all;
-    {
-      std::lock_guard<std::mutex> lock(m_);
-      for (auto &[n, p] : programs_)
-        all.push_back(p);
+    try {
+      close(std::string(), /*nested=*/true);
+    } catch (...) { // no memory: what is left of each goes with the app
     }
-    // Every one is told to stop, and none is waited for here: a document closes on the thread that
-    // draws. The app waits for them as it goes, one grace for all of them (Leaving).
+  }
+
+  // The scheduler's thread: end `scope`'s programs, and with `nested` those of the scopes under it:
+  // how many there were. Every one is told to stop, and none is waited for here: a document closes
+  // on the thread that draws. The app waits for them as it goes, one grace for all of them
+  // (Leaving). What the ended ones left unread goes too.
+  std::size_t close(const std::string &scope, bool nested) {
+    const std::vector<std::shared_ptr<Program>> all = under(scope, nested);
     for (const auto &p : all)
       try {
         p->retire();
@@ -326,8 +369,52 @@ public:
       }
     for (const auto &p : all) {
       const std::shared_ptr<Leaving> leaving = p->leaving();
-      if (std::shared_ptr<pr::Stream> s = p->detach(); s && leaving)
+      std::shared_ptr<pr::Stream> s = p->detach();
+      erase(p->n());
+      if (s && leaving)
         leaving->add(std::move(s));
+    }
+    for (auto it = left_.begin(); it != left_.end();) {
+      if (!covers(scope, nested, it->scope)) {
+        ++it;
+        continue;
+      }
+      release(*it);
+      it = left_.erase(it);
+    }
+    return all.size();
+  }
+
+  // The scheduler's thread: a program of `scope` ended with messages unread in `keys`, its own
+  // channels, which a late reader may still want. A document that reads none of them, as one that
+  // waits for the programs' exit alone, starts programs for as long as it runs: so they are kept
+  // within a bound, the oldest program's released first. A released channel has ended, for whoever
+  // reads it.
+  void left(const std::string &scope, std::vector<std::string> keys) {
+    std::size_t bytes = 0;
+    const auto unread = [&](const std::vector<std::string> &of) {
+      std::size_t messages = 0, held = 0;
+      for (const std::string &key : of) {
+        const se::channel_stats s = home_->get_channel_stats(key);
+        messages += s.queued;
+        held += s.bytes;
+      }
+      bytes += held;
+      return std::pair(messages, held);
+    };
+    for (auto it = left_.begin(); it != left_.end();) {
+      const auto [messages, held] = unread(it->keys);
+      it->bytes = held;
+      it = messages == 0 ? left_.erase(it) : std::next(it); // read since
+    }
+    if (!keys.empty()) {
+      const std::size_t held = unread(keys).second;
+      left_.push_back({scope, std::move(keys), held});
+    }
+    while (left_.size() > 1 && (left_.size() > kLeftPrograms || bytes > kLeftBytes)) {
+      bytes -= left_.front().bytes;
+      release(left_.front());
+      left_.pop_front();
     }
   }
 
@@ -351,6 +438,8 @@ public:
         return p;
     return nullptr;
   }
+  // The scheduler's thread: where its programs' channels are, `sched`'s, from now on.
+  void live_on(se::scheduler_base &sched) { home_ = &sched; }
   // The names it keeps for its programs' channels (scheduler_base::reserve_channels), a scope each.
   void keep(const std::string &prefix) {
     std::lock_guard<std::mutex> lock(m_);
@@ -361,23 +450,44 @@ public:
     std::lock_guard<std::mutex> lock(m_);
     return prefixes_;
   }
-  // Those of `scope` and of the scopes under it; every one for "".
-  std::vector<std::shared_ptr<Program>> under(const std::string &scope) {
+  // Those of `scope` and, with `nested`, of the scopes under it; every one for "".
+  std::vector<std::shared_ptr<Program>> under(const std::string &scope, bool nested = true) {
     std::vector<std::shared_ptr<Program>> found;
     std::lock_guard<std::mutex> lock(m_);
-    for (const auto &[n, p] : programs_) {
-      const std::string &s = p->scope();
-      if (scope.empty() || (s.compare(0, scope.size(), scope) == 0 &&
-                            (s.size() == scope.size() || s[scope.size()] == '.')))
+    for (const auto &[n, p] : programs_)
+      if (covers(scope, nested, p->scope()))
         found.push_back(p);
-    }
     return found;
   }
 
 private:
+  // What a program that has ended left unread in its own channels.
+  struct Left {
+    std::string scope;
+    std::vector<std::string> keys;
+    std::size_t bytes = 0;
+  };
+
+  static bool covers(const std::string &scope, bool nested, const std::string &s) {
+    if (!nested)
+      return s == scope;
+    return scope.empty() || (s.compare(0, scope.size(), scope) == 0 &&
+                             (s.size() == scope.size() || s[scope.size()] == '.'));
+  }
+  void release(const Left &l) {
+    for (const std::string &key : l.keys)
+      try {
+        home_->release_channel(key);
+      } catch (...) { // no memory for the router's count of it: it goes with the scheduler
+      }
+  }
+
   std::mutex m_;
   std::map<std::uint64_t, std::shared_ptr<Program>> programs_; // by N
   std::vector<std::string> prefixes_;
+  // The scheduler's thread alone.
+  se::scheduler_base *home_ = nullptr; // set before a program is added
+  std::deque<Left> left_;              // the oldest first
 };
 
 ProcTable *table_of(se::document_scope *doc) { return doc ? doc->slot<ProcTable>(kSlot) : nullptr; }
@@ -413,6 +523,13 @@ pr::StreamHandlers Program::handlers() {
     });
   };
   on.input_end = [to] { to([](Program &p) { p.input_over(); }); };
+  on.gone = [to, life] {
+    life->over = true;
+    to([](Program &p) {
+      p.over_ = true;
+      p.rest();
+    });
+  };
   on.exit = [to, life](const pr::StreamExit &x) {
     life->ended(x);
     to([x](Program &p) {
@@ -497,13 +614,13 @@ bool Program::send(int fd, std::string bytes, std::size_t credit) {
   case kind::parked:
     o.parked = std::max<std::size_t>(credit, 1);
     o.ticket = r.ticket;
+    if (o.past >= o.parked) { // the last of it (rest())
+      o.past -= o.parked;
+      sched_->admit_host_send(to.key, o.ticket); // settled() is told now
+    }
     return false;
   case kind::closed: // as `head` ends what feeds it
-    o.cut = true;
-    o.pending.clear();
-    o.tail.clear();
-    if (const auto s = stream())
-      s->close_output(fd);
+    cut(fd);
     return true;
   case kind::remote: // a channel of another group's ({to: "/name"}): its home's rule, no waiting
     sched_->deliver_to_receivers(to.key, msg);
@@ -517,24 +634,66 @@ bool Program::send(int fd, std::string bytes, std::size_t credit) {
   return true;
 }
 
+// Nothing more of `fd` goes to its channel: its pipe closes.
+void Program::cut(int fd) {
+  Out &o = out(fd);
+  if (o.ticket != 0)
+    sched_->cancel_host_send(ends_[fd].key, std::exchange(o.ticket, 0));
+  o.parked = 0;
+  o.cut = true;
+  o.pending.clear();
+  o.tail.clear();
+  if (const auto s = stream())
+    s->close_output(fd);
+}
+
 // The message that waited is over.
 void Program::settled(int fd, bool taken) {
   Out &o = out(fd);
   const std::size_t credit = std::exchange(o.parked, 0);
   o.ticket = 0;
-  const std::shared_ptr<pr::Stream> s = stream();
-  if (taken) {
-    if (s)
-      s->grant(fd, credit);
-  } else {
-    o.cut = true;
-    o.pending.clear();
-    o.tail.clear();
-    if (s)
-      s->close_output(fd);
-  }
+  if (!taken)
+    cut(fd);
+  else if (const std::shared_ptr<pr::Stream> s = stream())
+    s->grant(fd, credit);
   if (!o.pending.empty() || o.ended)
     post([fd](Program &p) { p.pump(fd); });
+}
+
+// Once nothing of it runs (nothing before that): what its pipes still hold is all there is. That
+// goes to its channels whatever their room, so that they close and its exit follows, read or not:
+//
+// - to its own channels always: the document's bound on what ended programs leave holds it
+//   (ProcTable::left). What something outside its group still writes there, past what a pipe
+//   holds, waits for room again;
+// - to a channel of the document's ({to:}, "inherit") only after a proc-kill. Until then that
+//   channel's policy holds, and the rest waits there, the program keeping its place among the live.
+//   And only while the channel is not far past its room already: else the rest is dropped, so a
+//   document that stops one program after another never fills it.
+void Program::rest() {
+  if (!over_ || retired_ || !sched_)
+    return;
+  for (int fd : {1, 2}) {
+    Out &o = out(fd);
+    const bool own = ends_[fd].kind == End::Kind::own;
+    if (o.closed || o.cut || !(own || killed_))
+      continue;
+    if (!own && o.past == 0) {
+      const se::channel_stats s = sched_->get_channel_stats(ends_[fd].key);
+      if (s.policy.full == se::channel_full::wait &&
+          (s.policy.bytes ? s.bytes > s.policy.capacity + window_ : s.queued > s.policy.capacity)) {
+        cut(fd);
+        if (o.ended)
+          post([fd](Program &p) { p.pump(fd); });
+        continue;
+      }
+    }
+    o.past = killed_ ? std::numeric_limits<std::size_t>::max() : kPipeMost;
+    if (o.ticket != 0) {
+      o.past -= o.parked;
+      sched_->admit_host_send(ends_[fd].key, o.ticket);
+    }
+  }
 }
 
 // Take its stdin's next message, when the one before has gone to it.
@@ -613,6 +772,11 @@ void Program::finish() {
                                      {"stopped", se::value_t(x.stopped)}}),
                       nullptr);
     sched_->close_channel(exit_end_.key, "done", "");
+    std::vector<std::string> unread;
+    for (const End *e : {&ends_[0], &ends_[1], &ends_[2], &exit_end_})
+      if (e->kind == End::Kind::own && sched_->pending_message_count(e->key) > 0)
+        unread.push_back(e->key);
+    table_->left(scope_, std::move(unread));
   }
   forget();
 }
@@ -756,6 +920,13 @@ End spawn_end(se::intrinsics_context *ctx, se::stdio_name n, const se::value_t &
     }
   if (!callers && given)
     se::use_stdio(ctx, *given, n);
+  // As msg-send refuses it, and a print: another program's output is the host's to write. A program
+  // may read one as its stdin.
+  if (n != se::stdio_name::in && ctx->sched && ctx->sched->channel_host_sends(slot.key))
+    raise(kSpawn, "PermissionError",
+          name + ": '" + (asked.k == value::inherit ? slot.key : asked.channel) +
+              "' is written by the host alone (an OS program's output): a document only receives "
+              "on it");
   end.kind = End::Kind::to;
   end.key = slot.key;
   return end;
@@ -783,6 +954,7 @@ se::async_work proc_spawn_work(const ProcHostPtr &h, se::intrinsics_context *ctx
   if (!sched.reserve_channels(prefix))
     raise(kSpawn, "RuntimeError",
           "this process runs outside its document's own group, where a program's channels live");
+  table->live_on(sched);
   table->keep(prefix);
 
   std::array<End, 3> ends;
@@ -893,10 +1065,13 @@ se::async_work proc_spawn_work(const ProcHostPtr &h, se::intrinsics_context *ctx
     const bool wanted = program->adopt(stream);
     life->began(stream->pid(), [w = std::weak_ptr<Program>(program)] {
       if (const std::shared_ptr<Program> p = w.lock())
-        p->stop();
+        p->kill();
     });
-    if (!wanted || !life->h->on->load()) // its document went, or the host turned programs off
+    if (!wanted || !life->h->on->load()) // its scope went, or the host turned programs off
       stream->stop();
+    if (!wanted) // waited for with the others of a scope that went, not here
+      if (const std::shared_ptr<Leaving> leaving = program->leaving())
+        leaving->add(std::move(stream));
     if (wanted && call.cancel_requested())
       program->abandon();
     return reply;
@@ -923,7 +1098,7 @@ void bind_spawn_verbs(const ProcHostPtr &h, const se::environment_ptr &env,
           raise("proc-kill", "TypeError", "expected (proc-kill HANDLE), proc-spawn's \"proc:N\"");
         ProcTable *const t = table_of(ictx->document);
         const std::shared_ptr<Program> p = t ? t->find(*handle, ictx->root_path) : nullptr;
-        return se::value_t(p && p->stop());
+        return se::value_t(p && p->kill());
       });
 }
 
@@ -933,6 +1108,15 @@ std::vector<std::string> scope_programs(se::document_scope *doc, const std::stri
     for (const std::shared_ptr<Program> &p : t->under(scope))
       handles.push_back(p->handle());
   return handles;
+}
+
+std::vector<std::string> program_scopes(se::document_scope *doc) {
+  std::vector<std::string> scopes;
+  if (ProcTable *const t = table_of(doc))
+    for (const std::shared_ptr<Program> &p : t->under(std::string()))
+      if (std::find(scopes.begin(), scopes.end(), p->scope()) == scopes.end())
+        scopes.push_back(p->scope());
+  return scopes;
 }
 
 bool program_uses(se::document_scope *doc, const std::string &key) {
@@ -946,19 +1130,16 @@ bool program_uses(se::document_scope *doc, const std::string &key) {
 }
 
 void keep_program_channels(se::document_scope *doc, se::scheduler_base &sched) {
-  if (ProcTable *const t = table_of(doc))
+  if (ProcTable *const t = table_of(doc)) {
+    t->live_on(sched);
     for (const std::string &prefix : t->prefixes())
       sched.reserve_channels(prefix);
+  }
 }
 
-std::size_t close_scope_programs(se::document_scope *doc, const std::string &scope) {
+std::size_t close_scope_programs(se::document_scope *doc, const std::string &scope, bool nested) {
   ProcTable *const t = table_of(doc);
-  if (!t)
-    return 0;
-  const std::vector<std::shared_ptr<Program>> found = t->under(scope);
-  for (const std::shared_ptr<Program> &p : found)
-    p->retire();
-  return found.size();
+  return t ? t->close(scope, nested) : 0;
 }
 
 } // namespace ariadne

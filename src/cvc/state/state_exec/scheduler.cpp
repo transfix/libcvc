@@ -2011,6 +2011,17 @@ bool scheduler::cancel_host_send(const std::string &key, std::uint64_t ticket) {
   return true;
 }
 
+bool scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_past_capacity(key, next->msg);
+  if (next->done)
+    next->done(true);
+  return true;
+}
+
 host_receive_result scheduler::host_receive(const std::string &key, host_take_fn take) {
   check_not_in_kernel("scheduler::host_receive");
   verify_pump_owner(*this, "scheduler::host_receive");

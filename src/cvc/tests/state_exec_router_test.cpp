@@ -542,6 +542,50 @@ TEST(RouterR, ARequeueGoesToTheEarliestWaiterOnly) {
   EXPECT_EQ(h.sched->pending_message_count("h.k"), 0u);
 }
 
+// IO-9b: a host that waits to receive (channel_flow.h) is a waiter too: a requeue goes to one, in
+// the order they wait, and is queued only when none does.
+TEST(RouterR, IO9b_ARequeueGoesToOneHostThatWaits) {
+  se::async_scheduler s;
+  std::vector<std::string> got;
+  const auto take = [&got](const std::string &name) {
+    return [&got, name](const value_t *m, const se::channel_end *) {
+      got.push_back(name + ":" + (m ? std::get<std::string>(m->v) : "end"));
+    };
+  };
+  using kind = se::host_receive_result::kind;
+  ASSERT_EQ(s.host_receive("k", take("first")).what, kind::waiting);
+  ASSERT_EQ(s.host_receive("k", take("second")).what, kind::waiting);
+  for (const char *m : {"a", "b", "c"}) {
+    ASSERT_TRUE(s.post_route(entry(route_kind::requeue, "k", str(m))));
+    s.drain_ingress();
+  }
+  EXPECT_EQ(got, (std::vector<std::string>{"first:a", "second:b"}));
+  EXPECT_EQ(drain_fifo(s, "k"), (std::vector<std::string>{"c"}));
+  EXPECT_FALSE(s.get_channel_stats("k").state) << "an undeclared key kept state for hosts gone";
+}
+
+// The same from end to end: a message on its way to a receiver in another group, killed meanwhile,
+// comes back to a home where a host has begun to wait.
+TEST(RouterR, IO9b_AMessageAKilledReceiverSendsBackReachesAHostThatWaits) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const int p = r.submit(kReceive);
+  r.pump();
+  h.pump(); // r's record
+  ASSERT_TRUE(h.sched->post_message("h.k", str("kept")));
+  h.pump(); // sent to r, which has not read it yet
+  std::vector<std::string> got;
+  const auto take = [&got](const value_t *m, const se::channel_end *) {
+    got.push_back(m ? std::get<std::string>(m->v) : "end");
+  };
+  ASSERT_EQ(h.sched->host_receive("h.k", take).what, se::host_receive_result::kind::waiting);
+  ASSERT_TRUE(r.sched->kill(p));
+  r.pump(); // stale: back to its home
+  h.pump();
+  EXPECT_EQ(got, (std::vector<std::string>{"kept"}));
+  EXPECT_EQ(h.sched->pending_message_count("h.k"), 0u);
+}
+
 // A deliver that a receiving group's done handle refuses is stale at once at the home (S2b.0a):
 // applied there as a requeue (the front of the FIFO, here), not lost. (A closed handle not done yet
 // takes it into its late queue, and the teardown sends it back as a stale one: S2b.R3.)
@@ -556,6 +600,33 @@ TEST(RouterR, ADeliverAClosedReceiverRefusesIsStaleAtOnce) {
   h.pump();
   EXPECT_EQ(drain_fifo(*h.sched, "h.k"), (std::vector<std::string>{"kept"}));
   EXPECT_EQ(h.counters().requeued, 1u);
+}
+
+// IO-9b: a strict channels: block lets the host's own names through in every group of the document,
+// as it does in the group that keeps them: no document can declare them.
+TEST(RouterR, IO9b_AStrictPolicyLetsTheHostsNamesThroughInEveryGroup) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}), r(app, "r");
+  se::channel_policy strict;
+  strict.enforce = true;
+  r.ictx.channels = &strict;
+  const auto received = [&](const char *channel) {
+    const int p = r.submit(std::string("(try (json-encode (list (msg-recv \"") + channel +
+                           "\"))) (catch (e) (get-attr e \"message\")))");
+    r.pump();
+    h.pump();
+    r.pump();
+    const std::string got = se::is_finished(r.status(p)) ? r.result(p) : "(waits)";
+    return got.rfind("channel policy: undeclared channel", 0) == 0 ? "undeclared" : got;
+  };
+  EXPECT_EQ(received("h.proc.1.stdout"), "undeclared");
+  ASSERT_TRUE(h.sched->reserve_channels("h.proc."));
+  EXPECT_EQ(received("h.proc.1.stdout"), "[null]") << "no program of that number: it has ended";
+  EXPECT_EQ(received("h.proc.notes"), "undeclared") << "not one of the host's";
+  EXPECT_EQ(received("h.jobs"), "undeclared");
+  h.sched->release_channels("h.");
+  EXPECT_EQ(received("h.proc.1.stdout"), "undeclared") << "the reservation has gone";
+  r.ictx.channels = nullptr;
 }
 
 // An uncapped send (a rehomed message, S2b.0a) that finds no waiter joins the FIFO past
@@ -1965,6 +2036,32 @@ TEST(Router, IO1_ACloseReachesReceiversWaitingInOtherGroups) {
   const int w4 = r.submit(raised2);
   EXPECT_TRUE(rt_settle({&h, &r}));
   EXPECT_EQ(r.outcome(w4), "limit:too much");
+}
+
+// IO-9b: a program's channel is forgotten once it is closed and drained (channel_flow.h), and a
+// reader in another group is told of its end all the same, as one at its home is: the one that
+// drained it, one that comes later, and one that names a program there never was.
+TEST(Router, IO9b_AReceiveElsewhereOnAHostChannelThatHasEndedIsAnswered) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  const std::string key = "docs.h.proc.1.stdout";
+  ASSERT_TRUE(h.sched().reserve_channels("docs.h.proc."));
+  ASSERT_TRUE(h.sched().declare_channel(key, {64, true, channel_full::wait, {}, true}));
+  for (const char *text : {"one", "two"})
+    ASSERT_EQ(h.sched().host_send(key, value_t(std::string(text)), nullptr).what,
+              host_send_result::kind::taken);
+  ASSERT_EQ(h.sched().close_channel(key, "done", ""), 1);
+  const int drains = r.submit("(begin (set out \"\") (set m (msg-recv \"" + key +
+                              "\")) (while (not (is-null m)) (begin (set out (str-concat out m)) "
+                              "(set m (msg-recv \"" +
+                              key + "\")))) out)");
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(drains), "onetwo") << "its reader was never told of the end";
+  for (const std::string &late : {key, std::string("docs.h.proc.7.exit")}) {
+    const int w = r.submit("(if (is-null (msg-recv \"" + late + "\")) \"ended\" \"a message\")");
+    EXPECT_TRUE(rt_settle({&h, &r}));
+    EXPECT_EQ(r.outcome(w), "ended") << late;
+  }
 }
 
 // IO-1: msg-stats in a group that doesn't keep the key gives what is known there, its queue and
