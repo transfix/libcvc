@@ -41,9 +41,14 @@
 // "legged" or "legged:go2" puts them on legged robots in MuJoCo instead (legged_plant: the
 // Unitree Go2 under options::legged's controller, the stand-in trot unless it names a trained
 // policy). Each robot is its own MuJoCo model on the geometry's terrain (a cvc::world's first
-// height field; it must be in metres), else the flat ground_z: it touches nothing else. The model
-// is options::legged.robot.model, else unitree_go2/scene.xml under CVC_MUJOCO_MENAGERIE. Without
-// MuJoCo in the build "legged" falls back to the kinematic bicycle.
+// height field; it must be in metres), else the flat ground_z. With Jolt it is in the world as
+// below (borrowed or the host's own) through its contact slots: it meets the world's moving
+// bodies both ways, its buildings and the other robots, each world step (the world steps nav's
+// tick a whole number of times). The terrain's cells take their surfaces' materials' friction in
+// the world (options::legged.ground_friction, if given, instead). The model is
+// options::legged.robot.model, else unitree_go2/scene.xml under CVC_MUJOCO_MENAGERIE. Without
+// MuJoCo in the build "legged" falls back to the kinematic bicycle; without Jolt the robots meet
+// each other and their ground only.
 //
 // The world is rebuilt on every switch. It holds a flat ground at options::ground_z, or, after
 // set_geometry, a cvc::world's static collide items (add_world_geometry). The navigator's
@@ -148,9 +153,10 @@ public:
   using world_step = std::function<void()>;
   void borrow_world(world *w, std::vector<body_id> ground = {}, world_step step = nullptr);
   world *borrowed() const { return _borrowed; }
-  // Around each of a borrowed world's steps: the plant's own substep (the dynamic models), or
-  // the boats' controls; nothing on a Jolt preset, whose vehicles the world itself steps, or on
-  // the bicycle. Not to be called for a world of the host's own.
+  // Around each of a borrowed world's steps: the plant's own substep (the dynamic models), the
+  // boats' controls, or the legged robots' steps over it; nothing on a Jolt preset, whose
+  // vehicles the world itself steps, or on the bicycle. Not to be called for a world of the
+  // host's own.
   void before_world_step();
   void after_world_step();
   // The borrowed world's steps in sim's last tick (each before_world_step() counts one).
@@ -178,7 +184,7 @@ public:
   bool fallback() const { return _asked != _driving; }
   nav_plant *plant() { return _plant.get(); } // null on the bicycle and on the dynamic plants
   // The physics world the vehicles are in (the borrowed one, or the host's own): null on the
-  // bicycle, and on the dynamic plants in a build without Jolt.
+  // bicycle, and on the dynamic and legged plants in a build without Jolt.
   world *physics() { return _in; }
   dyn_bike_plant *dynamic() { return _dyn.get(); }  // null unless the agents drive "dynamic"
   dyn_4w_plant *dynamic4w() { return _dyn4.get(); } // null unless they drive "dynamic4w"

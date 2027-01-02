@@ -79,8 +79,9 @@ struct legged_energy {
 
 // One foot after the last MuJoCo step.
 struct legged_foot {
-  bool down = false; // touching the ground (any geom of the world body) with a force
-  vec3 force;        // the ground's force on it, world axes (N): + z holds it up
+  bool down = false; // held up: touching the ground (any geom of the world body), or a body in one
+                     // of its contact slots (a crate or a step it stands on), with a force up
+  vec3 force;        // their force on it, world axes (N): + z holds it up
   vec3 position;     // its centre, world (m)
 };
 
@@ -100,6 +101,10 @@ struct legged_robot_options {
   legged_power_model power = go2_power_model();
   std::string base = "base";                                // the floating base's body
   std::vector<std::string> feet = {"FL", "FR", "RL", "RR"}; // the foot geoms
+  // Contact slots (mujoco_robot_options::contact_slots): bodies from outside its MuJoCo model it
+  // can meet at once, a Jolt world's (mujoco_world_contact) or another robot's links. 0: none,
+  // the robot meets only its ground.
+  int contact_slots = 0;
 };
 
 class legged_robot {
@@ -186,7 +191,8 @@ public:
   const std::vector<double> &joint_commands() const { return _u; }
   // The feet after the last step (options.feet's order).
   std::vector<legged_foot> feet() const;
-  // Contacts between the ground and a part that is not a foot over the last step.
+  // Contacts between the ground and a part that is not a foot over the last step (a contact
+  // slot's body on the ground is not a part).
   int body_contacts() const;
   // Those of them on the trunk: the base, or a body hung from it directly (the Go2's hips). A
   // thigh or a shin down while it catches itself is a stumble, not a fall.
@@ -232,6 +238,7 @@ public:
   std::uint64_t digest() const;
 
 private:
+  bool own_body(int b) const; // one of the robot's bodies (not the world's, not a slot's)
   mujoco_robot _robot;
   std::unique_ptr<legged_controller> _ctl;
   std::shared_ptr<const cvc::height_field> _terrain;
