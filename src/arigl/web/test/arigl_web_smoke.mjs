@@ -31,6 +31,13 @@
 // (state_transport::reap_idle) and dials again. Only arigl-web has a conference link (ariglx-web is
 // built without the WebSocket transport), so the case runs there alone.
 //
+// A page in a background tab must keep its relay link (docs/ARIADNE.md §9.8.3), with --arisrv: once
+// hidden it asks the relay for quiet (Ping.quiet_ms), its document keeps running when Chrome holds
+// its timers to one wake a minute (run here after 10 s hidden, not 5 min), and with its main
+// thread held for 13 s it neither closes its link nor dials again; shown, it ends its ask
+// (quiet_ms 0). That a relay honours the ask is state_transport_ws_test's (CI's arisrv is the
+// catalog's, which may not): this relay runs with --idle-timeout-s 60, so only the page is tested.
+//
 // The browser gate (docs/roadmap/WASM_JSPI_EXCEPTIONS.md, JX4): with WebAssembly.Suspending deleted
 // before the page's own script runs, as in a browser without JSPI, each page must show the browsers
 // it needs (Chrome 137, Firefox 153, Safari 27; iOS 27 on an iPhone or iPad, whatever the browser)
@@ -65,6 +72,9 @@
 //                       relays (transfix/libcvc#1683), on that arisrv (a stock relay, run here
 //                       with mounted_apps_server.ari) through /apps/mounted-relay, a WebSocket
 //                       passed through to it, so the page's CSP (connect-src 'self') holds
+//   /apps/hidden/       with --arisrv: the app again, with a page config that runs hidden.ari (a
+//                       relay: document that counts its ticks) on another arisrv through
+//                       /apps/hidden-relay, which reads the page's frames as they pass
 //   /apps/shell/        the arigl-web files again, with a page config that runs the repository's
 //                       components/shell.ari on apps.json, a catalog of examples/ariadne/documents'
 //                       Counter and JSON feed, served from there
@@ -225,11 +235,13 @@ const MOUNTED_CONFIG = JSON.stringify({
 });
 const mountedRelay = {proc: null, ws: 0, lines: [], upgrades: 0, open: 0};
 // The relay: a stock arisrv on loopback ports, serving room ctest with mounted_apps_server.ari.
-async function startMountedRelay() {
-  const r = mountedRelay;
+const startMountedRelay = () =>
+  startRelay(mountedRelay, ['--doc', path.join(MOUNTED_DIR, 'mounted_apps_server.ari')]);
+// A stock arisrv on loopback ports serving room ctest, with `extra` flags: r gets its WebSocket
+// port (r.ws) and what it printed (r.lines).
+async function startRelay(r, extra) {
   r.proc = spawn(ARISRV, ['--room', 'ctest', '--state-listen', '127.0.0.1:0', '--media-listen',
-                          '127.0.0.1:0', '--ws-listen', '127.0.0.1:0', '--doc',
-                          path.join(MOUNTED_DIR, 'mounted_apps_server.ari')],
+                          '127.0.0.1:0', '--ws-listen', '127.0.0.1:0', ...extra],
                  {stdio: ['ignore', 'pipe', 'pipe']});
   let serving = false;
   const take = d => {
@@ -250,23 +262,26 @@ async function startMountedRelay() {
 }
 // /apps/mounted-relay: the page's WebSocket, passed through to the relay's WebSocket port as it
 // came (its upgrade request, then both ways).
-function mountedRelayProxy(req, socket, head) {
-  mountedRelay.upgrades++;
-  mountedRelay.open++;
+const mountedRelayProxy = (req, socket, head) => relayProxy(mountedRelay, req, socket, head);
+// The page's WebSocket passed through to r's relay; `tap`, when given, sees what the page sends.
+function relayProxy(r, req, socket, head, tap) {
+  r.upgrades++;
+  r.open++;
   let closed = false;
-  const up = net.connect(mountedRelay.ws, '127.0.0.1', () => {
+  const up = net.connect(r.ws, '127.0.0.1', () => {
     let raw = `GET / HTTP/1.1\r\n`;
     for (let i = 0; i < req.rawHeaders.length; i += 2)
       raw += req.rawHeaders[i].toLowerCase() === 'host'
-                 ? `Host: 127.0.0.1:${mountedRelay.ws}\r\n`
+                 ? `Host: 127.0.0.1:${r.ws}\r\n`
                  : `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     up.write(raw + '\r\n');
     if (head && head.length) up.write(head);
+    if (tap) socket.on('data', tap);
     socket.pipe(up);
     up.pipe(socket);
   });
   const end = () => {
-    if (!closed) mountedRelay.open--;
+    if (!closed) r.open--;
     closed = true;
     socket.destroy();
     up.destroy();
@@ -275,6 +290,87 @@ function mountedRelayProxy(req, socket, head) {
   socket.on('error', end);
   up.on('close', end);
   socket.on('close', end);
+}
+// /apps/hidden/ (--arisrv): a page whose tab goes to the background. Its document joins room ctest
+// through /apps/hidden-relay and counts its ticks. Its relay is an arisrv of its own that reaps
+// only after 60 s, so the page's link is what is tested.
+const HIDDEN_CONFIG = JSON.stringify({
+  src: 'hidden.ari',
+  flags: ['--relay', '{ws_origin}/apps/hidden-relay', '--relay-room', 'ctest'],
+});
+const HIDDEN_DOC = 'meta: { name: hidden }\nrelay:\n  subscribe: [hid]\n' +
+                   'init: (state-set "ticks" "0")\n' +
+                   'on_tick: (state-set "ticks" (str (+ 1 (int (state-get "ticks")))))\n';
+// What the page sent its relay: each Ping's quiet_ms and when (ms since the epoch), and its close
+// frames; with the relay's sockets (upgrades, open).
+const hiddenRelay = {proc: null, ws: 0, lines: [], upgrades: 0, open: 0, pings: [], closes: 0};
+// The page's frames on one connection: a client's frames are masked (RFC 6455 5.3), each binary one
+// a state_transport Frame, whose ping (field 10) carries quiet_ms (Ping field 3).
+function hiddenTap() {
+  let buf = Buffer.alloc(0), msg = [];
+  const varint = (b, o) => {
+    let v = 0, mul = 1;
+    for (;;) {
+      const x = b[o.at++];
+      v += (x & 0x7f) * mul;
+      mul *= 128;
+      if (!(x & 0x80)) return v;
+    }
+  };
+  // Each field of a protobuf message: [number, wire type, varint value or bytes].
+  const fields = b => {
+    const out = [], o = {at: 0};
+    while (o.at < b.length) {
+      const key = varint(b, o), wt = key & 7;
+      if (wt === 0) out.push([Math.floor(key / 8), wt, varint(b, o)]);
+      else if (wt === 1 || wt === 5) o.at += wt === 1 ? 8 : 4;
+      else if (wt === 2) {
+        const n = varint(b, o);
+        out.push([Math.floor(key / 8), wt, b.subarray(o.at, o.at + n)]);
+        o.at += n;
+      } else break;
+    }
+    return out;
+  };
+  const frame = payload => {
+    for (const [n, wt, v] of fields(payload)) {
+      if (n !== 10 || wt !== 2) continue;
+      const q = fields(v).find(([m, t]) => m === 3 && t === 0);
+      hiddenRelay.pings.push({at: Date.now(), quiet: q ? q[2] : 0});
+    }
+  };
+  return d => {
+    buf = Buffer.concat([buf, d]);
+    for (;;) {
+      if (buf.length < 2) return;
+      let len = buf[1] & 0x7f, at = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        at = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        at = 10;
+      }
+      const masked = !!(buf[1] & 0x80);
+      if (buf.length < at + (masked ? 4 : 0) + len) return;
+      const mask = masked ? buf.subarray(at, at + 4) : null;
+      at += masked ? 4 : 0;
+      const payload = Buffer.from(buf.subarray(at, at + len));
+      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      const fin = !!(buf[0] & 0x80), op = buf[0] & 0x0f;
+      buf = buf.subarray(at + len);
+      if (op === 8) hiddenRelay.closes++;
+      if (op === 2 || op === 0) {
+        msg.push(payload);
+        if (fin) {
+          frame(Buffer.concat(msg));
+          msg = [];
+        }
+      }
+    }
+  };
 }
 // /apps/shell/: the Ariadne shell (components/shell.ari) as the page's document, as sublevels'
 // client page stages it (its src, with --catalog), on a catalog of two of the examples' small
@@ -314,6 +410,9 @@ function fileFor(urlPath) {
   if (rest === 'flaky/ariadne.config.json') return {json: FLAKY_CONFIG};
   if (rest === 'silent/ariadne.config.json') return {json: SILENT_CONFIG};
   if (ARISRV && rest === 'mounted/ariadne.config.json') return {json: MOUNTED_CONFIG};
+  if (ARISRV && rest === 'hidden/ariadne.config.json') return {json: HIDDEN_CONFIG};
+  if (ARISRV && rest === 'hidden/hidden.ari') return {body: HIDDEN_DOC, type: 'text/plain'};
+  if (ARISRV && rest.startsWith('hidden/')) rest = 'app/' + rest.slice('hidden/'.length);
   if (ARISRV && rest.startsWith('mounted/')) {
     const name = rest.slice('mounted/'.length);
     if (name === '' || name === 'index.html') return path.join(WEB, 'index.html');
@@ -435,6 +534,8 @@ server.on('upgrade', (req, socket, head) => {
   if (new URL(req.url, 'http://x').pathname === '/apps/silent-relay') return silentRelay(req, socket);
   if (ARISRV && new URL(req.url, 'http://x').pathname === '/apps/mounted-relay')
     return mountedRelayProxy(req, socket, head);
+  if (ARISRV && new URL(req.url, 'http://x').pathname === '/apps/hidden-relay')
+    return relayProxy(hiddenRelay, req, socket, head, hiddenTap());
   socket.destroy();
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -512,7 +613,10 @@ async function startChrome() {
     // stack (these pages' main runs on one) it scans past the stack's top into its guard page and
     // the renderer dies of a SIGSEGV (crbug.com/558415432). Chromium main@{#1753072}, in Chrome
     // 160, turns this guard on by default on Linux; this turns it on in the Chromes before.
-    '--enable-features=StackScanMaxFramePointerToStackEndGap',
+    // And Chrome's intensive wake-up throttling after 10 s hidden, not 5 min: from then on a hidden
+    // page's chained timers wake once a minute (the hidden-tab case).
+    '--enable-features=StackScanMaxFramePointerToStackEndGap,' +
+        'IntensiveWakeUpThrottling:grace_period_seconds/10',
     '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']}));
   const stderr = [];
   let partial = '';
@@ -656,7 +760,8 @@ async function openPage(url, inject) {
   const mouse = async params => {
     await Promise.race([send('Input.dispatchMouseEvent', params, 10000), died]);
   };
-  return {evaluate, screenshot, close, events, targetId, stats: socket.stats, crashed, mouse};
+  return {evaluate, screenshot, close, events, targetId, stats: socket.stats, crashed, mouse,
+          browserContextId, send};
 }
 
 // The same page asked over a second channel while its own socket gets no answers: a session on the
@@ -864,6 +969,102 @@ if (ARISRV && HAS_WS) {
   });
 } else if (ARISRV) {
   console.log('skip  two mounted applications\' relays (this package has no WebSocket transport)');
+}
+
+// A page in a background tab and its relay link (see the top): it joins, goes behind a tab of its
+// own browser context, and must ask for quiet, keep running once Chrome holds its timers, keep its
+// link while its main thread is held 13 s, and end its ask once in front again. Each step runs,
+// failed or not.
+async function driveHidden(page) {
+  const r = hiddenRelay, lines = [];
+  let ok = true;
+  const step = (pass, what, why = '') => {
+    lines.push(`${pass ? 'ok  ' : 'FAIL'} ${what}${pass || !why ? '' : ` (${why})`}`);
+    ok = ok && pass;
+    return pass;
+  };
+  const state = async () => JSON.parse((await page.evaluate(
+      'JSON.stringify(window.ariadneWeb && ariadneWeb.ui ? ariadneWeb.ui.state : null)')) || 'null')
+      || {};
+  const until = async (done, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(200))
+      if (await done()) return true;
+    return false;
+  };
+  const visibility = () => page.evaluate('document.visibilityState');
+  // A Ping after `from` that asks for quiet (yes) or for none.
+  const asked = (from, yes) => r.pings.some(p => p.at >= from && (p.quiet > 0) === yes);
+  const report = () => {
+    lines.push(`  relay sockets: ${r.upgrades} opened, ${r.open} open; the page's close frames: ` +
+               r.closes);
+    lines.push('  the page\'s pings (s into the case: quiet_ms): ' +
+               r.pings.map(p => `${((p.at - caseStart) / 1000).toFixed(1)}:${p.quiet}`).join(' '));
+    for (const l of r.lines.filter(l => /reap|left|idle|quiet/i.test(l)).slice(-10))
+      lines.push('  arisrv: ' + l);
+    return {ok, lines};
+  };
+  await page.evaluate('ariadneWeb.watchUi(["relay.status", "ticks"])');
+  if (!step(await until(async () => (await state())['relay.status'] === 'joined', 60000),
+            'the page joins room ctest'))
+    return report();
+  const shown = await state();
+  const t = await chrome.browser.send(
+      'Target.createTarget', {url: 'about:blank', browserContextId: page.browserContextId}, 10000);
+  const hider = t && t.result && t.result.targetId;
+  const hiddenAt = Date.now();
+  if (!step(await until(async () => (await visibility()) === 'hidden', 10000),
+            'a tab in front of it hides the page', `ticks ${shown.ticks}`))
+    return report();
+  step(await until(() => asked(hiddenAt, true), 10000),
+       'hidden, it asks its relay for quiet (Ping.quiet_ms)', 'no such Ping in 10 s');
+  // Past the 10 s Chrome waits (here) before it holds a hidden page's chained timers to one wake a
+  // minute: the page's frames then run on its relay's messages (its Pings, every 2 s).
+  await sleep(Math.max(0, hiddenAt + 14000 - Date.now()));
+  const ticks0 = Number((await state()).ticks || 0);
+  await sleep(10000);
+  const ticks = Number((await state()).ticks || 0) - ticks0;
+  step(ticks >= 3, `hidden for 14 s, its document still runs: ${ticks} tick(s) in 10 s`,
+       'needs 3');
+  // Its main thread held for 13 s (no timer, no message, no answer to a probe), as a browser holds
+  // a hidden page's for seconds at a time, past the page's own 10 s for a silent link. (Not frozen
+  // with Page.setWebLifecycleState: Chrome closes a frozen page's WebSockets.)
+  const before = {upgrades: r.upgrades, closes: r.closes};
+  await page.send('Runtime.evaluate',
+                  {expression: 'for (const end = Date.now() + 13000; Date.now() < end;);'}, 20000);
+  await sleep(5000);
+  const after = await state();
+  step(r.upgrades === before.upgrades && r.closes === before.closes && r.open === 1 &&
+           after['relay.status'] === 'joined',
+       'held for 13 s, it keeps its link: no close, no second dial',
+       `dials ${r.upgrades - before.upgrades}, closes ${r.closes - before.closes}, open ${
+           r.open}, relay.status ${after['relay.status']}`);
+  await chrome.browser.send('Target.activateTarget', {targetId: page.targetId}, 10000);
+  if (hider) await chrome.browser.send('Target.closeTarget', {targetId: hider}, 10000);
+  const shownAt = Date.now();
+  if (!step(await until(async () => (await visibility()) === 'visible', 10000),
+            'in front again, the page is shown'))
+    return report();
+  const ended = await until(() => asked(shownAt, false), 10000);
+  await sleep(3000);
+  const first = r.pings.find(p => p.at >= shownAt && p.quiet === 0);
+  step(ended && !r.pings.some(p => first && p.at > first.at && p.quiet > 0),
+       'shown, it ends its ask (quiet_ms 0)', 'still asking');
+  return report();
+}
+if (ARISRV && HAS_WS) {
+  await startRelay(hiddenRelay, ['--idle-timeout-s', '60']);
+  cases.push({
+    name: 'a page in a background tab keeps its relay link, and its document runs',
+    url: `${ORIGIN}/apps/hidden/`,
+    before: () => {
+      hiddenRelay.pings = [];
+      hiddenRelay.upgrades = hiddenRelay.closes = 0;
+    },
+    check: v => v.state === 'running',
+    drive: driveHidden,
+  });
+} else if (ARISRV) {
+  console.log('skip  a page in a background tab keeps its relay link (no WebSocket transport)');
 }
 
 // The Ariadne shell's menus, clicked (ARIADNE_SHELL.md 4.9, SH19: each application's menu is a
@@ -1544,6 +1745,7 @@ for (const c of cases) {
 await closeChrome(chrome);
 server.close();
 if (mountedRelay.proc) mountedRelay.proc.kill();
+if (hiddenRelay.proc) hiddenRelay.proc.kill();
 if (reran.length) {
   const said = `${reran.length} case(s) passed only on a second try, in a fresh Chrome, after ` +
                `their page's renderer died: ${reran.join('; ')}`;

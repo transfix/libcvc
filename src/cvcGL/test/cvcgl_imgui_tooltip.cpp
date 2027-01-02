@@ -12,15 +12,25 @@
 // wrapped but not moved, "inside the viewport" fails. With no side of the pointer to go on, ImGui
 // put it just below and right of the pointer, past the bottom and right edges. Both were checked
 // against the code before the fix on 2026-12-26.
+//
+// A tooltip's font: (its family, weight, style and size, in a widget font:'s forms) drawn in the
+// face a widget's font: would be, inside the widget's own font, and its px size scaled once by the
+// UI's size. Before ImGui drew them, every tooltip was in the widget's face, and a px size was
+// scaled twice.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
+#include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
+#include <system_error>
 #include <vector>
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // ImVec2 + - *
@@ -64,14 +74,24 @@ struct Session {
   cvc::app app;
   ari::Runtime rt{app, "ui"};
   RecordingBackend be;
-  explicit Session(ari::Widget root) {
+  // With `fonts`, the overlay's fonts as `fonts` sets them on the app (ImGuiOverlay::loadUiFonts),
+  // the atlas growing as glyphs are drawn and the UI font 16 px; else ImGui's own, built once.
+  explicit Session(ari::Widget root, const std::function<void(cvc::app &)> &fonts = {}) {
+    ImGui::SetCurrentContext(ctx);
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = kView;
     io.IniFilename = nullptr;
-    unsigned char *px = nullptr;
-    int w = 0, h = 0;
-    io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed
+    if (fonts) {
+      io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures; // no GL: nothing uploads them
+      fonts(app);
+      cvc::gl::ImGuiOverlay::loadUiFonts(app, io);
+      ImGui::GetStyle().FontSizeBase = 16.0f;
+    } else {
+      unsigned char *px = nullptr;
+      int w = 0, h = 0;
+      io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed
+    }
     rt.set_backend(&be);
     rt.set_root(std::move(root));
     for (int f = 0; f < 4; ++f)
@@ -137,6 +157,107 @@ ari::Widget spot(const char *id, float x, float y, const std::string &label, std
   w.size.w = ari::Extent{ari::Unit::Px, 200.0f};
   w.size.h = ari::Extent{ari::Unit::Px, 70.0f};
   return w;
+}
+
+// This process's environment variable `name`, read again each time the overlay looks for fonts.
+void set_env(const char *name, const std::string &value) {
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
+}
+
+// §10.2 a tooltip's font: the face a widget's font: picks (ImGuiBackend::scope_face) and its size,
+// inside the widget's own font. The fonts are copies of the bundled DejaVu Sans Mono under each
+// name (as cvcgl_imgui_fonts makes them), so each face is a font of its own: the UI font and its
+// bold face, the monospace font and its bold face, and an installed family with an italic face.
+// Each tooltip's text is one capital no label or title has, so the face whose glyphs hold it is
+// the face that drew it. Its size is its one line's height.
+void tooltip_fonts() {
+  namespace fs = std::filesystem;
+  const fs::path src = fs::path(CVC_UI_FONTS_SRC) / "DejaVuSansMono.ttf";
+  const fs::path dir = fs::temp_directory_path() / "cvcgl_tooltip_fonts";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  for (const char *name : {"TipUi-Regular.ttf", "TipUi-Bold.ttf", "TipMono-Regular.ttf",
+                           "TipMono-Bold.ttf", "TipFam-Regular.ttf", "TipFam-Italic.ttf"})
+    fs::copy_file(src, dir / name);
+  set_env("CVC_UI_FONT_DIR", dir.string());
+  {
+    // A window holding one checkbox whose tooltip is `tip` in `font`, the checkbox in `own`.
+    const auto tipped = [](const char *id, float x, float y, const char *tip,
+                           const ari::WidgetFont &font, const ari::WidgetFont &own = {}) {
+      ari::TooltipOptions look;
+      look.font = font;
+      ari::Widget w = spot(id, x, y, std::string(id) + " tip", tip, look);
+      w.children[0].font = own;
+      return w;
+    };
+    ari::WidgetFont bold, mono, heavy, italic, mono_own, pct, own20, px;
+    bold.weight = 700;
+    mono.family = "mono";
+    heavy.weight = 700;
+    mono_own.family = "mono";
+    italic.family = "TipFam";
+    italic.italic = 1;
+    pct.size = ari::Extent{ari::Unit::Percent, 150.0f};
+    own20.size = ari::Extent{ari::Unit::Px, 20.0f};
+    px.size = ari::Extent{ari::Unit::Px, 20.0f};
+    std::vector<ari::Widget> wins;
+    wins.push_back(tipped("bold", 20.0f, 20.0f, "B", bold));
+    wins.push_back(tipped("mono", 260.0f, 20.0f, "M", mono));
+    wins.push_back(tipped("heavy", 500.0f, 20.0f, "H", heavy, mono_own));
+    wins.push_back(tipped("italic", 20.0f, 300.0f, "I", italic));
+    wins.push_back(tipped("percent", 260.0f, 300.0f, "P", pct, own20));
+    wins.push_back(tipped("px", 500.0f, 300.0f, "X", px));
+    Session s(ari::group(std::move(wins)), [&dir](cvc::app &app) {
+      cvc::gl::ImGuiOverlay::setUiFontPath(app, (dir / "TipUi-Regular.ttf").string());
+      cvc::gl::ImGuiOverlay::setMonoFontPath(app, (dir / "TipMono-Regular.ttf").string());
+      cvc::gl::ImGuiOverlay::setUiFontFallbacks(app, false);
+    });
+    ImGuiIO &io = ImGui::GetIO();
+    ImFont *ui = io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr;
+    ImFont *ui_bold = cvc::gl::ImGuiOverlay::uiFontFace(io, 1);
+    ImFont *mono_face = cvc::gl::ImGuiOverlay::monoFont(io, 0);
+    ImFont *mono_bold = cvc::gl::ImGuiOverlay::monoFont(io, 1);
+    chk(ui && ui_bold && mono_face && mono_bold && ui_bold != ui && mono_bold != mono_face &&
+            mono_face != ui,
+        "the UI font, the monospace font and their bold faces are fonts of their own");
+    // Whether `face` has drawn `c` at 16 px, the UI font's size.
+    const auto drew = [](ImFont *face, char c) {
+      return face && face->GetFontBaked(16.0f)->IsGlyphLoaded(static_cast<ImWchar>(c));
+    };
+    const auto hover = [&s](const char *tip) {
+      const ImRect item = s.be.items[tip];
+      s.rest(ImVec2(item.Min.x + 3.0f, item.GetCenter().y));
+      return s.tooltip();
+    };
+    chk(hover("B") && drew(ui_bold, 'B') && !drew(ui, 'B'),
+        "font: {weight: bold} draws the tooltip in the UI font's bold face");
+    chk(hover("M") && drew(mono_face, 'M') && !drew(ui, 'M'),
+        "font: mono draws it in the monospace font");
+    chk(hover("H") && drew(mono_bold, 'H') && !drew(mono_face, 'H') && !drew(ui_bold, 'H'),
+        "inside a widget's font: mono, font: {weight: bold} is the monospace font's bold face");
+    ImGuiWindow *t = hover("I");
+    ImFont *fam_italic = cvc::gl::ImGuiOverlay::familyFont(io, "TipFam", 2);
+    chk(t && fam_italic && fam_italic != ui && drew(fam_italic, 'I') && !drew(ui, 'I'),
+        "an installed family's italic face");
+    t = hover("P");
+    chk(t && std::fabs(t->ContentSize.y - 30.0f) < 1.5f,
+        "a percent is of the widget's own font's size: 150% of 20 px is 30 (" +
+            (t ? str(t->ContentSize) : "none") + ")");
+    // At UI size 150%, 20 px is 30 on the screen: ImGui scales a font's size by the UI's once.
+    ImGui::GetStyle().FontScaleMain = 1.5f;
+    s.rest(ImVec2(-1.0f, -1.0f));
+    t = hover("X");
+    chk(t && std::fabs(t->ContentSize.y - 30.0f) < 1.5f,
+        "size: 20 at UI size 150% is 30 px, scaled once (" + (t ? str(t->ContentSize) : "none") +
+            ")");
+  }
+  set_env("CVC_UI_FONT_DIR", "");
+  fs::remove_all(dir, ec);
 }
 #endif
 
@@ -302,6 +423,8 @@ int main() {
             std::fabs(t->ContentSize.y - (16.0f + st.ItemSpacing.y + line)) < 1.5f,
         "a small picture is never enlarged (" + (t ? str(t->ContentSize) : "") + ")");
   }
+
+  tooltip_fonts();
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

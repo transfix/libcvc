@@ -692,7 +692,9 @@ window plots the history `avatar_panel` publishes). The core draws it on the can
 so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
 with its label after it, a terminal with colour a picture under its label. The value nearest the
 pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
-sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`). Its
+title (the widget's key) is computed as a chart's is (below): plain text, or an expression worked
+out each frame, `{i}` filled in first under `repeat:`.
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -709,12 +711,34 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   legend: top                  # top | right | none
   x_label: step
   x_time: utc                  # optional: x is Unix seconds, shown as times (utc | local)
+  x_span: 1800                 # optional: the last 30 minutes, ending at the newest x
+  x_view: views.loss           # optional: the view in state (span, hi), to share or hold still
+  x_zoom: true                 # optional: the wheel zooms the window, a drag pans it
   cursor: play.t               # a vertical play-head at this x
   pick: play.seek              # a click writes the nearest x here, then on: runs
   on: seek
   height: 160                  # px (the default)
 ```
 
+- **The title** (the widget's key) is plain text, or an expression (text that starts with `(`)
+  worked out each frame on the read lane in the chart's scope, as a menu's title (§5.25) and a
+  menu item's label (§6.8, the shell's Apps menu) are: a state path is `(state-get "path")`. Under
+  `repeat:` its `{i}` is filled in first, so a chart per row titles itself with its row's data:
+
+  ```yaml
+  - chart: '(state-get "hosts.{i}.name")'   # a chart per host, titled with its name
+    bind: hosts.{i}.rx
+    repeat: (int (state-get "hosts.n"))
+  - plot: '(string.join (list (state-get "hosts.{i}.name") "tx") " ")'
+    bind: hosts.{i}.tx
+    repeat: (int (state-get "hosts.n"))
+  ```
+
+  One that does not compute (plain text that only starts with `(`, `(beta) Loss`) is shown as
+  written, with no warning. The title as written stays the chart's identity, so what it reads never
+  resets its legend's hidden series or its parse cache, and a press under way keeps its chart (a
+  backend keys a chart's or a plot's canvas on `CanvasSpec::id`, not its label). libcvc 4.0.24 and
+  earlier show an expression title as written.
 - **A series** is a subtree with `y` and any of `x`, `lo` and `hi` (a band about the line, one value
   for each y), `label` and `style`, or a key holding comma-separated numbers (its y; its x is 0, 1,
   2, ...). Each series has its own x, so a loss logged every 10 steps and a held-out loss every 100
@@ -748,6 +772,75 @@ cursor: Dec 08 14:45 UTC
   180 days. The heading leaves `x_label` out (the times name the axis); ImGui still draws it under
   the axis. The local zone is named by its abbreviation (`CST`), or its offset (`UTC+05:30`)
   where the system has none.
+- **`x_span`** is an x window: the axis shows only the last span, ending at the newest x (of any
+  series, shown or hidden), so a live series scrolls in from the right at one scale instead of its
+  whole history being squeezed into the axis. It is a number (seconds on a time axis), or a state
+  path or computed expression read each frame; one not above 0 shows everything, as without it.
+  Until the data fills the window, the curve covers the right part of it. A line that crosses
+  an edge is drawn to that edge, with a point interpolated there that the readout and a pick skip.
+  y fits what shows. Markers and the cursor outside the window are not drawn. The text chart's
+  heading is the window's range (`Requests (14:30..15:00 UTC)`), and its sparklines hold only the
+  samples in the window.
+- **`x_view`** keeps the window's view in state, at a key: `<x_view>.span` is its width (over
+  `x_span`), and `<x_view>.hi`, when it is a number, its right edge, which holds the window still
+  while new samples come in. Clear `hi` and it follows the newest x again. Charts with one
+  `x_view` show one window, and a document's own controls can set it:
+
+  ```yaml
+  - radio_row: Span
+    bind: views.hosts.span
+    options: [1m, 5m, 15m, 30m]
+    values: [60, 300, 900, 1800]
+    def: 300                     # the radio seeds its key with this as it is drawn
+  - button: Live
+    on: (state-set "views.hosts.hi" "")
+  - chart: '(state-get "hosts.{i}.name")'
+    bind: hosts.{i}.rx
+    x_time: utc
+    x_span: 300                  # while views.hosts.span has no span
+    x_view: views.hosts          # one view for every row's chart
+    repeat: (int (state-get "hosts.n"))
+  ```
+
+- **`x_zoom: true`** lets the user scale and move the window on the chart itself. The wheel over
+  the plot (a trackpad's pinch, in a browser) zooms the span by 1.25 a notch: about the x under
+  the pointer, or, while the window follows the newest x, keeping its right edge there. The span
+  stays between a thousandth of the data's x extent and all of it. A drag pans the window, which
+  holds it still, until its right edge is dragged back to the newest x. A double-click follows the
+  newest x again. The view goes to the `x_view` (its `span`, and its `hi`, empty while following),
+  so every chart sharing it moves together, and the document reads it like any key. A chart with
+  no `x_view` keeps its view in the Runtime, by the chart. The wheel over such a chart is its own:
+  the window it is in does not scroll under the pointer, which is why `x_zoom` is off by default
+  (a long list of charts scrolls past them). A click is still a `pick:`; a drag is no click. ImGui
+  (and arigl-web) and a terminal that draws the chart as a picture take the wheel, the drag and
+  the double-click; the text chart takes none, and the document's own controls on the `x_view`
+  still work there.
+- **`overview: true`** makes the chart a range selector: a strip of the whole x extent (its
+  series uncut, with x ticks, no y axis, legend, markers or cursor), 48 px tall by default, under a
+  brush over the window its `x_view` holds. Dragging the brush moves the window, which holds it
+  still (its `hi` set), until its right edge comes back to the newest x; dragging either edge
+  resizes it; a press outside it centres it there; a double-click follows the newest x again. The
+  brush writes the `x_view`, so the charts on that view show what it selects, an overview and
+  detail pair. Give the overview the charts' `x_span:` too, so it shows their window until the
+  view has a span of its own; one without an `x_view` warns, as it moves no other chart. The text
+  chart prints it as a line, the brush's range of the data's (`Overview: 14:30..15:00 UTC of
+  14:00..15:00 UTC`).
+
+  ```yaml
+  - chart: Overview                  # one strip for every host's chart
+    bind: hosts.0.rx
+    x_time: utc
+    x_span: 300
+    x_view: views.hosts
+    overview: true
+  - chart: '(state-get "hosts.{i}.name")'
+    bind: hosts.{i}.rx
+    x_time: utc
+    x_span: 300
+    x_view: views.hosts
+    repeat: (int (state-get "hosts.n"))
+  ```
+
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
@@ -822,24 +915,28 @@ with `(has? "heatmap")`. The cells come from a subtree at `bind`:
   to one of its ancestors' own values, moves the read lane's write generation for it. Until one
   does, a frame reads nothing but the pick's two keys. A subtree reached through a `link:` hole is
   read every frame, because a write to the link's target is signalled under the target's path.
-  `HeatmapSpec::revision` moves with each read, so a backend can keep what it derives from the
-  cells until then.
-- **ImGui** draws the column labels centred above their columns (cut to a cell's width), the row
-  labels right-aligned at the left, the cells and their text (black or white, whichever reads on
-  the cell), the marks, an outline round the picked cell and a fainter one round the hovered cell,
-  and the legend: the ramp as a bar with its stops' values, under the grid (as wide as it, at
-  least 120 px) or at its right (as tall as it, the high values up). The whole widget is one item,
-  so the tooltip attaches to it.
-- **A terminal** (FTXUI, tvision) draws each cell as columns on the ramp's colour, as wide as the
-  widest text (2 to 8), one column apart when `gap` > 0, and one row tall. A mark ends the cell in
-  `◥` (`*` without block glyphs) in the mark's colour, a cell with no value is a dim `·`, and the
-  picked cell's text is bold and underlined. The legend is a bar of colour under the grid with the
-  stops' values below it (a terminal has no room beside it, so `right` draws there too). The
-  pointer's cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an
-  `on_click:`, the heatmap takes focus (Tab, a click). The arrows move a cursor cell, drawn
-  inverted, which is then the hovered one, and Enter or Space clicks it. Without its colours (the
-  cells and the bar are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap
-  with a ramp from 0 to 20, a marked "ok" cell and a cell with no value is:
+  The drawing the core builds from the cells is kept until the next read, or until the heatmap's
+  look, legend, sizes or picked cell change.
+- **Every backend that draws a canvas** draws the heatmap the core lays out on the canvas's
+  primitives. ImGui and the browser draw it natively: the column labels centred above their
+  columns (cut to a cell's width), the row labels right-aligned at the left, the cells and their
+  text (black or white, whichever reads on the cell), the marks, an outline round the picked cell
+  and a fainter one round the hovered cell, and the legend: the ramp as a bar with its stops'
+  values, under the grid (as wide as it, at least 120 px) or at its right (as tall as it, the high
+  values up). A text on a cell smaller than a line is drawn as tall as the cell. The canvas is
+  the widget's one item, so the tooltip attaches to it.
+- **A terminal with colour** (FTXUI, tvision, xterm.js) draws it as a picture laid out on whole
+  cells, as cells whatever its graphics, its texts as cells. Each cell is columns on the ramp's
+  colour, as wide as the widest text (2 to 8), one column apart when `gap` > 0, and one row tall;
+  a row label past 32 columns is cut. A mark ends the cell in `◥` (`*`
+  without block glyphs) in the mark's colour, a cell with no value is a grey `·`, and the picked
+  cell's text is bold and underlined. The legend is a bar of colour under the grid with the stops'
+  values below it (a terminal has no room beside it, so `right` draws there too). The pointer's
+  cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an `on_click:`,
+  the canvas takes focus (Tab, a click). The arrows move a cursor cell, drawn inverted, which is
+  then the hovered one, and Enter or Space clicks it. Without its colours (the cells and the bar
+  are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap with a ramp from 0 to
+  20, a marked "ok" cell and a cell with no value is:
 
 ```text
 Links
@@ -850,9 +947,10 @@ b      ·
   0      10     20
 ```
 
-- **Any other backend** prints the label, a line of column labels, then a line for each row: its
-  label and each cell's text (else its value), `*` after a marked one and `.` for no value. With a
-  legend, a last line lists the stops (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`).
+- **A terminal without colour** (and any backend that draws no picture) prints the label, a line
+  of column labels, then a line for each row: its label and each cell's text (else its value), `*`
+  after a marked one and `.` for no value. With a legend, a last line lists the stops
+  (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`). It takes no pointer or keys.
 
 A `settings:` widget edits every key under a state subtree, so a panel of settings needs no
 widget per key. Each key's editor comes from its metadata: the comment and properties a binding
@@ -4725,6 +4823,12 @@ or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ a
 its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
 the parent chooses what to pass.
 
+**A script's command line.** `cvc exec -f SCRIPT ARGS...` gives a script with no document the
+same command line: `argv` is the words after the script, and `(parse-args [description] entry
+...)` declares what an `args:` block would, each entry a list `(name [type] key value ...)`,
+and gives the typed values as a dict. `--help` and a bad argument end the run, with the usage and
+exit 0 or 2, as `ari` does here ([CLI_GUIDE.md](CLI_GUIDE.md), "Script Arguments"; spec §11.8).
+
 ---
 
 ### 5.7 `requires:` and `has?` — what a document needs from its host
@@ -4745,7 +4849,10 @@ requires:
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
 entry warns (`optional requirement NAME is not available on this host`), which `ari test`
-reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+reports as a note and does not fail a document on (§13). It is not posted to the bell (§5.24):
+the document said it copes, and on a host that lacks many such entries (nicotina's `e2ee-*`
+verbs, on a browser page with no key store) the bell would fill each time the document opened.
+`ari check` names them. A `scene:` on a host with no scene
 adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
 entry's warning already says so. An entry is one of:
 
@@ -5140,6 +5247,11 @@ others, with no menu items to write:
   desktop's window manager, picking a window shows it in front of the others: a closed one opens,
   and an open one stays open and comes to the front. The window's X closes it, so a
   `closable: false` window can't be closed from the menu.
+- Each item is the title the window's title bar shows: what its `bind:` gives (a state path, or an
+  expression read in the window's scope), else its label. nicotina's sign-in window,
+  `window: Sign in to TX.WTF` with `bind: app.signin_title`, is listed as its title bar reads,
+  "Sign in to NAME (HOST)" for the site it is for, not by its label. libcvc 4.0.24 and earlier
+  list a repeated window (below) by its `bind:`, and every other window by its label.
 - It lists only the windows no menu item of the document already toggles. A document with its own
   "Settings" or "View" menu bound to `tree.<id>.open` (`lsystem_forest.ari`,
   `conference_roster.ari`) keeps it, and the Windows menu lists only the windows that menu leaves
@@ -7100,7 +7212,9 @@ menubar:
   `path` (the state path of what posted it) is what the bell names it by.
 - **What posts on its own:**
   - Every runtime warning (a broken expression, a resident that stopped, `AppRuntime`'s own),
-    at level warn, named by the document that raised it.
+    at level warn, named by the document that raised it. So does each warning a mounted
+    document's load gives, but for an optional `requires:` entry this host lacks (§5.7): that one
+    is a note, kept in `Runtime::mounts()` for `ari test --mounted`, not posted.
   - A job started with `cvc::schedule_published_job` (§1.9 of the library ports roadmap: the
     DSL's `-start` forms, fe_lab's jobs) when it ends: a failure always, as an error; a job that
     ran a second or more, as info; a cancelled one never. Its text is "<what>: <status>", where
@@ -9320,7 +9434,10 @@ moves toward isolation. A value the host sets before the load (`--set`) is the h
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
   it answers, stops the entry (`stopped`, its `error` the reason): it is never opened in the
-  shell's process instead.
+  shell's process instead. The applications' windows stack in the order they were asked for,
+  whichever process answers first, as they do in the shell's process: one that answers after an
+  application asked for later opens behind that one's windows, without the keyboard. Entries that
+  are there together count in the slot's order, that of their ids.
 - **Running.** The application runs only while its process does. If the process crashes or exits,
   the application stops as Quit stops it: its programs, windows, menus and tray icons go and its
   state stays. Its entry is `stopped`, with the reason (`it crashed (signal 11, SIGSEGV)`,
@@ -9891,8 +10008,9 @@ Through a bound name:
   On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
   generator's body) the line goes past the capacity. On a closed channel `print` raises
   `RuntimeError` with the close's code and reason.
-- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
-  close and raises after any other.
+- `(read-line)` gives the next `stdin` message's payload without its line end (a trailing `\n`,
+  and a `\r` before it), waits for one, gives nil after a `done` close and raises after any
+  other. `msg-recv` on `stdin` gives the exact bytes.
 - `msg-send` on `stdout` sends what it sends on a channel, any data, on the scheduler only (no
   state node); a string goes as it is, without the quotes and newline `print` adds. `stdout` and
   `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
@@ -11490,6 +11608,21 @@ relay:
   against default roots, and with the URL's host (or address) named by the certificate.
   - `grpcs://host:port`: `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over TLS.
     The default roots are gRPC's.
+  - **A renewed certificate needs no restart.** The pair is read again on SIGHUP and when either
+    file changes (checked each 10 s; on Windows that is the only reload), so a renewal's hook sends
+    the relay SIGHUP (`kill -HUP PID`, or `systemctl kill --signal=HUP UNIT` where the relay is the
+    unit's only process) instead of restarting it. New handshakes get the new pair, and connections
+    already open keep theirs, so no one is dropped. The relay names the new certificate's expiry:
+    `[arisrv] tls: SIGHUP: --tls-cert reloaded (notAfter 2027-02-27)`. A pair that does not load (a
+    file that cannot be read or does not parse, a key that is not the certificate's, a certificate
+    outside its dates, or one OpenSSL refuses as gRPC would) keeps the pair in use, and the line
+    says why. A change to the files is taken once two checks in a row see them the same, so a pair
+    being written is not read half done; SIGHUP reads them at once. A refused pair is tried again at
+    each check, and said again only when the reason changes. At start a pair outside its dates is
+    served with a warning, so the rest of the relay runs until a renewal replaces it. One SIGHUP
+    reloads `--call-keys` too. With a reload, `--state-listen` and `--media-listen` should name one
+    address or a wildcard: gRPC 1.68 can race a handshake with a reload across the sockets of a name
+    that resolves to several addresses (`localhost`), and arisrv warns at start when one does.
   - `wss://host[:port]/path` (transfix/libcvc#2093): the WebSocket listener stays plain, and a
     reverse proxy in front of it ends TLS, as a site publishes a relay beside its web pages on 443
     (`wss://example.com/relay-ws`). Browsers and native hosts dial the same URL, the path
@@ -11534,6 +11667,27 @@ relay:
   names the relay with `"flags": ["--relay", "{ws_origin}/<path>"]` and takes a room token from
   the URL's fragment (`"fragment_env": {"token": "CVC_ARIADNE_ROOM_TOKEN"}`), or the document
   signs in and joins with `token: oidc:NAME`.
+- **A page in a background tab** keeps its relay links (libcvc 4.0.24). The browser may hold a
+  hidden page's main thread for seconds at a time. In Chrome the page then answered its relay's
+  link probes 4 to 9 s late, in bursts, and a relay closes a link silent for 10 s
+  (`arisrv --idle-timeout-s`). What a hidden page keeps:
+  - **Its links.** Hidden, the page asks each relay for quiet: its link probes carry
+    `Ping.quiet_ms` (an hour), and once it is shown again they ask for none. arisrv honours the
+    ask in place of `--idle-timeout-s`, up to `--idle-quiet-max-s` (120 s by default; 0 honours
+    none). So a hidden page that never answers again (its laptop closed) departs after 2 min, not
+    10 s. A relay from libcvc 4.0.23 or before takes no ask, and still closes a hidden page's
+    link once it falls 10 s silent.
+  - **Its own patience.** The page itself closes a link that has sent it nothing for 10 s, and
+    dials again. While it is hidden, and for its first 10 s shown again, it waits an hour
+    instead. A frame that runs more than 2.5 s after the last one closes nothing: the browser
+    held the page, so the silence was the page's own.
+  - **Its document.** Hidden, the page's frames run about once a second (the browser's hold on
+    its timers), and `on_tick` with them. So do a document's `room-call-async` heartbeats, such
+    as arirov's `rov_here` every 5 s. After a tab has been hidden 5 min, Chrome wakes its timers
+    only once a minute. A message on a relay link then wakes the next frame, at most once a
+    second, and a relay probes each link every 2 s.
+  - **Not its pictures.** The browser shows none of its frames. On a link its voices go on and
+    its camera pauses (§9.8.11).
 - **Conference mode first.** In `arigl`, `CVC_ARIADNE_RELAY` (its conference client) holds
   the link to the relay when it is set: a `relay:` block is then read and not joined, and
   `--relay` is ignored, with a note.
@@ -14035,7 +14189,7 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
-State_exec scripts are measured the same way (ACV-3). `cvc exec -f SCRIPT.sx --coverage DIR`, or
+State_exec scripts are measured the same way (ACV-3). `cvc exec --coverage DIR -f SCRIPT.sx`, or
 `cvc exec` with `CVC_ARI_COVERAGE=DIR`, writes a shard of host `cvc` with the `dsl` layer alone,
 each form keyed where the script has it (an `-e` expression is anonymous). The report takes a code
 base's `.sx` files beside its `.ari` files, each parsed whole as `cvc exec` parses it, so a script

@@ -507,6 +507,46 @@ cvc exec --dialect clew -e '+ 1 2 3'         # → 6
 cvc exec --print sexp -f pipeline.clew       # (let ((pi 3.14159) (r 5)) (* pi r r))
 ```
 
+### Script Arguments
+
+Every word after `-f FILE` (or `-e EXPR`) is the script's, as with `python script.py ...`:
+`cvc exec`'s own options go before `-f` or `-e`. The script gets the words, read-only, at
+`argv`: `@argv` is them joined by spaces, and `(state-data-get "argv")` is the list.
+
+```bash
+cvc exec -e '@argv' one two                    # → "one two"
+cvc exec --max-steps 1000 -f tool.sx a b       # the limit is cvc exec's; a and b the script's
+```
+
+A script that wants typed arguments declares them with `parse-args`: the entries of a
+document's `args:` block ([ARIADNE.md](ARIADNE.md) §5.6), each written as a list `(name [type]
+key value ...)`. `type` is `string` (the default), `bool`, `int` or `float`; the keys are
+`default`, `help`, `required` and `positional`. A leading string is the description. It gives a
+dict of the values, typed, and publishes each at `args.<name>` too.
+
+```bash
+cat > greet.clew << 'END'
+; greet.clew: say hello to someone, a few times
+args <- parse-args "Say hello to someone."
+  '(name string positional #t required #t help "who to greet")
+  '(times int default 1 help "how many times")
+for i (range args["times"])
+  print (str-concat "hello, " args["name"])
+END
+
+cvc exec -f greet.clew Ada --times 2           # "hello, Ada" (twice: print quotes a string)
+cvc exec -f greet.clew --help                  # the usage on stdout; exit 0
+cvc exec -f greet.clew Ada --times many        # what is wrong, and the usage, on stderr; exit 2
+```
+
+`--help` or `-h` ends the run where `parse-args` is called: `cvc exec` prints the usage (the
+description, then a line for each argument) and exits 0. Words the entries don't accept end it
+there too: `cvc exec` says what is wrong (`cvc exec: greet.clew: --times: 'many' is not an
+int`), prints the usage on stderr, and exits 2, as `ari` does for a document's `args:`. When a
+script's word is one of `cvc exec`'s own options (`--max-steps`), a note says to put it before
+`-f`. Ending the run ends every process the script started. An entry `parse-args` can't take is
+an error in the script (a `ValueError` or a `TypeError`, exit 1).
+
 ### State and Errors
 
 A script has the state intrinsics an Ariadne program has: `@path` reads a node, `(<- @path v)`
@@ -529,22 +569,24 @@ cvc exec -e '(no-such-function 1)'          # cvc exec: NameError: unknown funct
 
 ### Resource Limits
 
+`cvc exec`'s options go before `-f` or `-e`: after it they are the script's arguments (above).
+
 ```bash
 # Limit execution steps (prevent runaway scripts)
-cvc exec -e '(+ 1 2)' --max-steps 1000
+cvc exec --max-steps 1000 -e '(+ 1 2)'
 
 # Limit execution time (in seconds)
-cvc exec -e '(+ 1 2)' --max-time 5.0
+cvc exec --max-time 5.0 -e '(+ 1 2)'
 
 # Name the process (for ps output)
-cvc exec -e '(+ 1 2)' --name my-computation
+cvc exec --name my-computation -e '(+ 1 2)'
 ```
 
 ### Coverage
 
 ```bash
 # Count which forms, decision arms and functions a script ran: one shard per run
-cvc exec -f pipeline.sx --coverage cov/
+cvc exec --coverage cov/ -f pipeline.sx
 CVC_ARI_COVERAGE=cov/ cvc exec -f pipeline.sx    # the same, from the environment
 
 # Add the shards up over a code base, scripts never run included at 0 % (.sx and .clew)

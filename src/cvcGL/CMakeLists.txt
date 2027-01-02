@@ -1284,6 +1284,15 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(cvcgl_imgui_app_open_front PRIVATE cvcGL)
   add_test(NAME cvcgl_imgui_app_open_front COMMAND cvcgl_imgui_app_open_front)
 endif()
+# Applications in processes of their own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): the one asked for
+# first, whose process answers last, opens behind the others, its scene's window too, and leaves
+# them the keyboard. No window, no GL; ari-sandbox-test holds that process for it.
+if(TARGET ari-sandbox-test)
+  add_executable(cvcgl_imgui_own_process_order test/cvcgl_imgui_own_process_order.cpp)
+  target_link_libraries(cvcgl_imgui_own_process_order PRIVATE cvcGL)
+  add_dependencies(cvcgl_imgui_own_process_order ari-sandbox-test)
+  add_test(NAME cvcgl_imgui_own_process_order COMMAND cvcgl_imgui_own_process_order)
+endif()
 # A radio stacks its options and a radio_row lines them up; a click through ImGui's own input
 # stores the option (or its mapped value) and runs the on:. No window, no GL.
 # ImGuiBackend's tab bar and list (Kind::Tabs, Kind::List) through ImGui's own mouse input, on a
@@ -1341,11 +1350,21 @@ add_executable(cvcgl_imgui_maximize test/cvcgl_imgui_maximize.cpp)
 target_link_libraries(cvcgl_imgui_maximize PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_maximize COMMAND cvcgl_imgui_maximize)
 # Tooltips (§10.2): a long one wraps to fit the viewport and stays inside it, by each corner and
-# edge of the screen and when it is taller than the screen; a short one is as it was. No window,
-# no GL.
+# edge of the screen and when it is taller than the screen; a short one is as it was; a font: draws
+# in its face (copies of the bundled font under faces' names) and at its size. No window, no GL.
 add_executable(cvcgl_imgui_tooltip test/cvcgl_imgui_tooltip.cpp)
 target_link_libraries(cvcgl_imgui_tooltip PRIVATE cvcGL)
+target_compile_definitions(cvcgl_imgui_tooltip PRIVATE
+  CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
+# The main window's canvas's tooltip (§8.4): over a shape and no window, the canvas: widget's,
+# for the document's own canvas and an application's in front; over a window, none; a map's font:
+# in its face (copies of the bundled font under faces' names) and at its size. No GL.
+add_executable(cvcgl_imgui_main_canvas_tooltip test/cvcgl_imgui_main_canvas_tooltip.cpp)
+target_link_libraries(cvcgl_imgui_main_canvas_tooltip PRIVATE cvcGL)
+target_compile_definitions(cvcgl_imgui_main_canvas_tooltip PRIVATE
+  CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
+add_test(NAME cvcgl_imgui_main_canvas_tooltip COMMAND cvcgl_imgui_main_canvas_tooltip)
 # A picture's badge: (§5.11): the picture dimmed and the text centred on it, on the window's draw
 # list, so a tap on the label is the picture's click. No window, no GL.
 add_executable(cvcgl_imgui_badge test/cvcgl_imgui_badge.cpp)
@@ -1372,8 +1391,9 @@ add_test(NAME cvcgl_imgui_spinner COMMAND cvcgl_imgui_spinner)
 add_executable(cvcgl_imgui_chart test/cvcgl_imgui_chart.cpp)
 target_link_libraries(cvcgl_imgui_chart PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
-# ImGuiBackend's heatmap, by its pixels (its draw data rasterized in the test): the ramp's colours,
-# a mark's corner, the hover tooltip and the picked cell's outline (a bare ImGui context, no GL).
+# The heatmap on ImGuiBackend's canvas (the core's, CV8b), by its pixels (its draw data rasterized
+# in the test): the ramp's colours, a mark's corner, the hover tooltip and the picked cell's
+# outline (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
@@ -1436,8 +1456,9 @@ add_executable(cvcgl_imgui_overlay_keys test/cvcgl_imgui_overlay_keys.cpp)
 target_link_libraries(cvcgl_imgui_overlay_keys PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_overlay_keys COMMAND cvcgl_imgui_overlay_keys)
 
-# The tf_editor transfer-function widget (ImGuiBackend::tf_editor) on a bare ImGui context, driven
-# by synthesized mouse input: drags, adds, deletes, the zoom strip, the context menu, commits.
+# The tf_editor transfer-function widget (the core's, drawn on ImGuiBackend::canvas, CV8c) on a bare
+# ImGui context, driven by synthesized mouse input: drags, adds, deletes, the zoom strip, the
+# context menu, commits.
 add_executable(cvcgl_tf_editor test/cvcgl_tf_editor.cpp)
 target_link_libraries(cvcgl_tf_editor PRIVATE cvcGL)
 add_test(NAME cvcgl_tf_editor COMMAND cvcgl_tf_editor)

@@ -1,8 +1,10 @@
 // ImGuiBackend's chart (Kind::Chart) on a bare ImGui context (no GL): the canvas is the last item
 // and as tall as `height`, it draws its series, a click on a legend entry hides that series (and
 // another shows it again), hovering adds a crosshair, and with `pick:` a click at the plot's right
-// edge writes the last x, on a numeric axis and on a time axis (x_time:). A look's c0 to c7 are its
-// series' colours, but for a series with a colour of its own.
+// edge writes the last x, on a numeric axis and on a time axis (x_time:). A title that is an
+// expression is drawn as the text it computes, and a press keeps its chart while it changes. A
+// look's c0 to c7 are its series' colours, but for a series with a colour of its own. A labelled
+// plot is one item with its label: the pointer on either shows the plot's tooltip.
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
@@ -14,8 +16,10 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 #ifdef CVC_ENABLE_IMGUI
 #include <imgui.h>
+#include <imgui_internal.h> // the tooltip's window; how far down its line a label is
 #endif
 
 namespace ari = cvc::ariadne;
@@ -38,7 +42,9 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
   int vertices = 0;
   std::map<ImU32, int> colors; // the vertices the chart drew, by colour
   ari::ChartEvent event;
+  std::vector<std::string> titles, plot_titles; // the labels handed over, chart's and plot's
   ari::ChartEvent chart(const char *label, const ari::ChartSpec &spec) override {
+    titles.emplace_back(label ? label : "");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const int v0 = dl->VtxBuffer.Size;
     start = ImGui::GetCursorScreenPos();
@@ -49,15 +55,19 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     count(dl, v0, colors);
     return event;
   }
-  ImVec2 plot_at, plot_label; // where the last plot began, and its label (the last item)
+  ImVec2 plot_at, plot_min, plot_max; // where the last plot began, and its item: box and label
+  float plot_label_y = 0.0f;          // its label, below the top of its line
   std::map<ImU32, int> plot_colors;
   void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                  const std::string &overlay, double height) override {
+                  const std::string &overlay, double height, const char *id) override {
+    plot_titles.emplace_back(label ? label : "");
     ImDrawList *dl = ImGui::GetWindowDrawList();
     const int v0 = dl->VtxBuffer.Size;
     plot_at = ImGui::GetCursorScreenPos();
-    ImGuiBackend::plot_lines(label, values, lo, hi, overlay, height);
-    plot_label = ImGui::GetItemRectMin();
+    ImGuiBackend::plot_lines(label, values, lo, hi, overlay, height, id);
+    plot_min = ImGui::GetItemRectMin();
+    plot_max = ImGui::GetItemRectMax();
+    plot_label_y = ImGui::GetCurrentWindow()->DC.PrevLineTextBaseOffset;
     count(dl, v0, plot_colors);
   }
   static void count(const ImDrawList *dl, int v0, std::map<ImU32, int> &by_color) {
@@ -204,6 +214,191 @@ int main() {
     chk(tst("ui.seek").value() == "1796742000",
         "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
   }
+  // A title that is an expression (docs/ARIADNE.md §4): worked out each frame, a row's own under
+  // repeat: ({i} filled in first). ImGui draws the text it computed, and a press keeps its chart
+  // while the title changes before the release (the canvas keeps its id, CanvasSpec::id).
+  {
+    ari::Widget hc =
+        ari::chart(R"((state-get "hosts.{i}.name"))", "", {{"hosts.{i}.rx", "rx", ""}}, 60.0);
+    hc.pick = "hosts.{i}.seek";
+    hc.repeat = "2";
+    ari::Widget hp = ari::plot(R"((string.join (list (state-get "hosts.{i}.name") "tx") " "))",
+                               "hosts.{i}.tx", 0.0, 5.0, "", 40.0);
+    hp.repeat = "2";
+    ari::Widget hw = ari::window("Hosts", {hc, hp});
+    hw.has_pos = true;
+    hw.size.w = {ari::Unit::Px, 600.0f};
+    hw.size.h = {ari::Unit::Px, 560.0f};
+    Session hs(hw);
+    cvc::state &hst = cvc::state::instance(hs.app);
+    hst("ui.hosts.0.name").value("web01");
+    hst("ui.hosts.0.rx").value("1,2,3");
+    hst("ui.hosts.0.tx").value("1,3");
+    hst("ui.hosts.1.name").value("web02");
+    hst("ui.hosts.1.rx").value("4,5,6");
+    hst("ui.hosts.1.tx").value("2,4");
+    for (int f = 0; f < 3; ++f) {
+      hs.be.titles.clear();
+      hs.be.plot_titles.clear();
+      hs.frame();
+    }
+    chk(hs.be.titles == std::vector<std::string>{"web01", "web02"},
+        "each row's chart is titled with its host's name");
+    chk(hs.be.plot_titles == std::vector<std::string>{"web01 tx", "web02 tx"},
+        "each row's plot is titled with its host's name and tx");
+    // A press at the second chart's right edge, then a new name before the release.
+    const ImVec2 at(hs.be.canvas_max.x - 15.0f, 0.5f * (hs.be.canvas_min.y + hs.be.canvas_max.y));
+    hs.move(at);
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    hs.frame();
+    hst("ui.hosts.1.name").value("web03");
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    hs.frame();
+    chk(hs.be.titles.back() == "web03", "the new name is the next frame's title");
+    chk(hst("ui.hosts.1.seek").value() == "2",
+        "a press keeps its chart while its title changes (" + hst("ui.hosts.1.seek").value() + ")");
+  }
+  // An x window (x_span:): the plot spans the last 40 of x 0..100, so a click in its middle picks a
+  // sample near 80, not 50; held at a view's hi of 50, near 30.
+  {
+    ari::Widget wc = ari::chart("Window", "", {{"ramp", "ramp", ""}});
+    wc.x_span = "40";
+    wc.x_view = "view";
+    wc.pick = "seek";
+    ari::Widget ww = ari::window("Windowed", {wc});
+    ww.has_pos = true;
+    ww.size.w = {ari::Unit::Px, 600.0f};
+    ww.size.h = {ari::Unit::Px, 400.0f};
+    Session ws(ww);
+    cvc::state &wst = cvc::state::instance(ws.app);
+    wst("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    wst("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      ws.frame();
+    const ImVec2 wmid(0.5f * (ws.be.canvas_min.x + ws.be.canvas_max.x),
+                      0.5f * (ws.be.canvas_min.y + ws.be.canvas_max.y));
+    ws.click(wmid);
+    chk(wst("ui.seek").value() == "80",
+        "a click mid-window picks the window's middle sample (" + wst("ui.seek").value() + ")");
+    wst("ui.view.hi").value("50");
+    ws.frame();
+    ws.click(wmid);
+    chk(wst("ui.seek").value() == "30",
+        "held at the view's hi, the window's middle is 30 (" + wst("ui.seek").value() + ")");
+  }
+  // x_zoom: the wheel over the plot zooms its window, and the window it is in keeps its scroll
+  // (the chart stays put); without x_zoom the same wheel scrolls that window. A drag pans the
+  // window (its view's hi set); a double-click follows the newest x again.
+  for (const bool zoom : {true, false}) {
+    ari::Widget zc = ari::chart("Zoom", "", {{"ramp", "ramp", ""}}, 120.0);
+    zc.x_span = "40";
+    zc.x_view = "view";
+    zc.x_zoom = zoom;
+    std::vector<ari::Widget> kids{zc};
+    for (int i = 0; i < 40; ++i)
+      kids.push_back(ari::text("row " + std::to_string(i)));
+    ari::Widget zw = ari::window("Zooming", kids);
+    zw.has_pos = true;
+    zw.size.w = {ari::Unit::Px, 600.0f};
+    zw.size.h = {ari::Unit::Px, 300.0f};
+    Session zs(zw);
+    cvc::state &zst = cvc::state::instance(zs.app);
+    zst("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    zst("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      zs.frame();
+    const ImVec2 zmid(0.5f * (zs.be.canvas_min.x + zs.be.canvas_max.x),
+                      0.5f * (zs.be.canvas_min.y + zs.be.canvas_max.y));
+    const float top = zs.be.canvas_min.y;
+    zs.move(zmid);
+    ImGui::GetIO().AddMouseWheelEvent(0.0f, -1.0f); // a notch towards the user: out
+    zs.frame();
+    zs.frame();
+    if (zoom) {
+      chk(zst("ui.view.span").value() == "50",
+          "x_zoom: a notch out widens the window by 1.25 (" + zst("ui.view.span").value() + ")");
+      chk(std::fabs(zs.be.canvas_min.y - top) < 0.5f, "... and its window does not scroll");
+      zs.move(zmid);
+      ImGui::GetIO().AddMouseButtonEvent(0, true);
+      zs.frame();
+      zs.move(ImVec2(zmid.x + 60.0f, zmid.y));
+      zs.frame();
+      ImGui::GetIO().AddMouseButtonEvent(0, false);
+      zs.frame();
+      const std::string hi = zst("ui.view.hi").value();
+      chk(!hi.empty() && std::stod(hi) < 100.0,
+          "a drag right pans to older x and holds it (" + hi + ")");
+      zs.click(zmid);
+      zs.click(zmid);
+      chk(zst("ui.view.hi").value().empty(), "a double-click follows the newest x again");
+    } else {
+      chk(zst("ui.view.span").value().empty(), "without x_zoom the wheel zooms nothing");
+      chk(zs.be.canvas_min.y < top - 0.5f,
+          "... and scrolls the window (" + std::to_string(top - zs.be.canvas_min.y) + " px)");
+    }
+  }
+  // An overview: a drag on its brush moves it (the view's hi set, held); a double-click follows.
+  {
+    ari::Widget oc = ari::chart("Overview", "", {{"ramp", "ramp", ""}}, 48.0);
+    oc.x_span = "40";
+    oc.x_view = "view";
+    oc.overview = true;
+    ari::Widget ow = ari::window("Overviewing", {oc});
+    ow.has_pos = true;
+    ow.size.w = {ari::Unit::Px, 600.0f};
+    ow.size.h = {ari::Unit::Px, 200.0f};
+    Session os(ow);
+    cvc::state &ost = cvc::state::instance(os.app);
+    ost("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    ost("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      os.frame();
+    const float w = os.be.canvas_max.x - os.be.canvas_min.x;
+    const ImVec2 in(os.be.canvas_min.x + 0.8f * w,
+                    0.5f * (os.be.canvas_min.y + os.be.canvas_max.y));
+    os.move(in);
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    os.frame();
+    os.move(ImVec2(in.x - 0.2f * w, in.y));
+    os.frame();
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    os.frame();
+    const std::string hi = ost("ui.view.hi").value();
+    chk(!hi.empty() && std::stod(hi) < 90.0,
+        "a drag on the overview's brush moves it back and holds it (" + hi + ")");
+    chk(ost("ui.view.span").value() == "40", "... as wide as it was");
+    os.click(in);
+    os.click(in);
+    chk(ost("ui.view.hi").value().empty(), "a double-click on the overview follows again");
+  }
+  // A labelled plot's tooltip: its own `tooltip:`, and the value under the pointer where the plot
+  // is too low to draw it. Over the graph and over the label, as on one item.
+  for (const bool own : {true, false}) {
+    ari::Widget p = ari::plot("Load", "load", 0.0, 5.0, "", own ? 40.0 : 16.0);
+    if (own)
+      p.tooltip = "one minute's average";
+    ari::Widget pw = ari::window("Plots", {p});
+    pw.has_pos = true;
+    pw.size.w = {ari::Unit::Px, 600.0f};
+    pw.size.h = {ari::Unit::Px, 400.0f};
+    Session ps(pw);
+    cvc::state::instance(ps.app)("ui.load").value("1,2,4,3");
+    for (int f = 0; f < 3; ++f)
+      ps.frame();
+    const float mid_y = 0.5f * (ps.be.plot_min.y + ps.be.plot_max.y);
+    const auto tip_at = [&](float x) {
+      ps.move(ImVec2(x, mid_y));
+      ps.frame(); // a tooltip appears the frame after it is asked for
+      const ImGuiWindow *t = ImGui::FindWindowByName("##Tooltip_00");
+      return t && t->Active;
+    };
+    const std::string which = own ? "its own tooltip" : "a low plot's value";
+    chk(ps.be.plot_max.x - ps.be.plot_min.x > 400.0f, "a plot's item is its box and its label");
+    chk(tip_at(ps.be.plot_min.x + 60.0f), which + " shows over the graph");
+    chk(tip_at(ps.be.plot_max.x - 3.0f) == own,
+        which + (own ? ", and" : ", not") + " over the label");
+    chk(!tip_at(ps.be.plot_max.x + 30.0f), "... and none beside it");
+  }
   // A theme's look (docs/roadmap/ARIADNE_THEMES.md 5.2): its slots are the series' and a plot's.
   {
     ari::Widget lc = ari::chart("Rates", "", {{"a", "A", "#ff8000"}, {"b", "B", ""}});
@@ -222,9 +417,9 @@ int main() {
     const auto drew = [&](ImU32 c) { return ls.be.colors.count(c) != 0; };
     const auto plotted = [&](ImU32 c) { return ls.be.plot_colors.count(c) != 0; };
     const ImGuiStyle &ms = ImGui::GetStyle();
-    chk(std::fabs(ls.be.plot_label.y - ls.be.plot_at.y - ms.FramePadding.y) < 0.5f,
-        "a plot's label is on the line a slider's is on (" +
-            std::to_string(ls.be.plot_label.y - ls.be.plot_at.y) + " below its box's top)");
+    chk(std::fabs(ls.be.plot_label_y - ms.FramePadding.y) < 0.5f,
+        "a plot's label is on the line a slider's is on (" + std::to_string(ls.be.plot_label_y) +
+            " below its box's top)");
     chk(!plotted(ImGui::GetColorU32(ImGuiCol_Border)), "no frame in ImGui's own style");
     chk(plotted(ImGui::GetColorU32(ImGuiCol_PlotLines)), "... whose own colour its line has");
     chk(ls.be.ui_look() != nullptr, "the document's look reaches the backend");

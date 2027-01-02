@@ -83,6 +83,13 @@ struct ChartDraw {
   std::uint64_t data = 0;
   ChartCanvasKept chart, legend;
   float legend_w = 0.0f; // the top legend's width as last laid out (its rows), 0 none yet
+  // x_zoom: a pan under way, the window's right edge where it began and the plot's x a px then.
+  bool pan = false;
+  double pan_hi = 0.0, pan_x_per_px = 0.0;
+  // overview: a brush drag under way (1 moves it, 2 its left edge, 3 its right edge), and the
+  // brush where it began.
+  int brush_drag = 0;
+  double brush_lo = 0.0, brush_hi = 0.0;
   std::unordered_set<std::string> &hidden_set() { return hidden ? *hidden : own_hidden; }
 };
 
