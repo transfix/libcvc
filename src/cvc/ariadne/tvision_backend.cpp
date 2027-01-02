@@ -69,7 +69,7 @@ TvisionBackend::TvisionBackend(Options opts)
         opts.host_draws_context_menu = true; // a popup of tvision's own (Host::show_context)
         // Bodies at full colour: tvision draws each as the nearest the terminal has (§5.26).
         if (opts.palette == Options::Palette::Auto)
-          opts.palette = Options::Palette::TrueColor;
+          opts.palette = Options::Palette::Rgb24;
         return opts;
       }()) {}
 
@@ -342,7 +342,73 @@ class HostStatusLine : public TStatusLine {
 public:
   HostStatusLine(const TRect &r, TStatusDef &d) : TStatusLine(r, d) {}
   const char *hint(ushort) override { return tip.c_str(); } // the focused widget's tooltip
+  // The columns the hint has after the items, as TStatusLine::drawSelect lays them out.
+  int hint_cols() const {
+    int i = 0;
+    for (const TStatusItem *t = items; t; t = t->next)
+      if (t->text)
+        i += cstrlen(t->text) + 2;
+    return size.x - i - 2;
+  }
   std::string tip;
+};
+
+// §10.2 a tooltip too long for the status line: word-wrapped to the screen's columns
+// (FtxuiBackend::tooltip_rows) on the rows just above the line, in its colours, at most half the
+// screen. A tooltip with options is drawn there too, from the cells FTXUI renders for it
+// (FtxuiBackend::render_tooltip): its colours, frame and picture. It takes no input: the pointer's
+// events go on to what is under it.
+class TipView : public TView {
+public:
+  explicit TipView(const TRect &r) : TView(r) {}
+  void draw() override {
+    const TColorAttr c = TProgram::statusLine ? TProgram::statusLine->getColor(1) : getColor(1);
+    for (int y = 0; y < size.y; ++y) {
+      TDrawBuffer b;
+      b.moveChar(0, ' ', c, static_cast<ushort>(size.x));
+      if (!cells.empty()) {
+        if (y < static_cast<int>(cells.size()))
+          draw_cells(b, cells[static_cast<std::size_t>(y)], c);
+      } else if (y < static_cast<int>(rows.size())) {
+        b.moveStr(1, rows[static_cast<std::size_t>(y)], c);
+      }
+      writeLine(0, static_cast<short>(y), static_cast<short>(size.x), 1, b);
+    }
+  }
+  void handleEvent(TEvent &ev) override {
+    if (!(ev.what & positionalEvents) || !owner)
+      return;
+    hide(); // out of the way, so the group finds the view under the pointer
+    owner->TGroup::handleEvent(ev);
+    if (shown()) // still wanted (the event may have changed the focus)
+      show();
+  }
+  bool shown() const { return !rows.empty() || !cells.empty(); }
+  std::vector<std::string> rows; // empty while hidden or drawn from cells
+  std::string text;              // what they wrap
+  TermRows cells;                // a tooltip with options' cells, else empty
+
+private:
+  // One row of cells in their colours over the status line's (`normal`), as ContentView draws a
+  // window's: a wide glyph is drawn whole across the cells after it, which are empty.
+  void draw_cells(TDrawBuffer &b, const std::vector<TermCell> &row, TColorAttr normal) {
+    for (int x = 0; x < size.x && x < static_cast<int>(row.size()); ++x) {
+      const TermCell &t = row[static_cast<std::size_t>(x)];
+      if (t.ch.empty())
+        continue;
+      TColor fg = sgr_color(t.fg, normal.getForeground());
+      TColor bg = sgr_color(t.bg, normal.getBackground());
+      if (t.inverted)
+        std::swap(fg, bg);
+      const ushort style =
+          (t.bold ? slBold : 0) | (t.italic ? slItalic : 0) | (t.underlined ? slUnderline : 0);
+      int n = 1;
+      while (x + n < size.x && x + n < static_cast<int>(row.size()) &&
+             row[static_cast<std::size_t>(x + n)].ch.empty())
+        ++n;
+      b.moveStr(static_cast<ushort>(x), t.ch, TColorAttr(fg, bg, style), static_cast<ushort>(n));
+    }
+  }
 };
 
 // §5.22 the tray, over the right end of the menu bar's row, where tvision's own demo puts its
@@ -452,12 +518,19 @@ struct Host {
   std::vector<std::string> menu_items; // command cmAriMenuBase + k -> item id
   std::string menu_signature;
   TrayView *tray = nullptr; // §5.22, made at the first sync with a tray
+  // §10.2 a tooltip too long for the status line, made for the first one
+  TipView *tip_view = nullptr;
   TPoint mouse{-1, -1};     // where the pointer last was (screen), for the tray's tooltip
   bool dirty = true; // a sync is due (after input, or the redraw tick)
   // §5.28 / §5.30 the context menu last shown (FtxuiBackend::HostedContextMenu::serial), whether
   // its popup is up now (its own event loop runs then; the redraw tick still syncs).
   long context_shown = 0;
   bool in_context = false;
+  // ARIADNE_SHELL_SH20.md 5.4 the main view has the focus: tell_focus reports no window. Set by the
+  // Runtime's ask (take_main_view_focus) and by a press on the bare desktop; cleared as tvision
+  // selects a window (a click on one, a raise's select(), its own reselection).
+  bool main_focus = false;
+  TView *seen_current = nullptr;
   std::chrono::steady_clock::time_point last_sync{};
   std::chrono::steady_clock::time_point burst_start{};
   int burst = 0;
@@ -505,7 +578,12 @@ struct Host {
   void tell_focus() {
     TDeskTop *desk = TProgram::deskTop;
     std::string focused, hovered;
-    if (auto *w = dynamic_cast<ContentWindow *>(desk->current))
+    if (desk->current != seen_current) { // tvision selected another window
+      seen_current = desk->current;
+      if (dynamic_cast<ContentWindow *>(desk->current))
+        main_focus = false;
+    }
+    if (auto *w = dynamic_cast<ContentWindow *>(desk->current); w && !main_focus)
       focused = w->id;
     const TPoint at = desk->makeLocal(mouse);
     for (TView *v = desk->first(); v && hovered.empty(); v = v->nextView())
@@ -527,6 +605,16 @@ struct Host {
     dirty = true;
   }
 
+  // Of the windows `ids`, the one furthest back on the desktop: null when none is there.
+  TView *furthest_back(const std::vector<std::string> &ids) {
+    TView *back = nullptr;
+    for (TView *v = TProgram::deskTop->first(); v != nullptr; v = v->nextView()) // front to back
+      for (const std::string &id : ids)
+        if (const auto w = windows.find(id); w != windows.end() && w->second == v)
+          back = v;
+    return back;
+  }
+
   // One walk, then make the desktop match it. `may_popup`: after an event, where a context menu
   // the event opened is shown (show_context); not from the idle tick.
   void sync(bool may_popup = false) {
@@ -538,6 +626,8 @@ struct Host {
     be.set_screen_size(desk->size.x, desk->size.y);
     tell_focus();
     rt.render();
+    if (be.take_main_view_focus()) // SH20 the Runtime gave the main view the focus
+      main_focus = true;
     dirty = false;
     last_sync = std::chrono::steady_clock::now();
 
@@ -555,7 +645,10 @@ struct Host {
         auto *win = new ContentWindow(r, *this, hw.id, hw.title, hw.closable, hw.resizable);
         win->shown_title = hw.title;
         win->user_sized = hw.user_sized; // reopened after the user resized it: still theirs
-        desk->insert(win);
+        if (TView *const over = furthest_back(hw.behind)) // behind it: before the next one down
+          desk->insertBefore(win, over->nextView());
+        else
+          desk->insert(win);
         it = windows.emplace(hw.id, win).first;
       } else if (ContentWindow *win = it->second;
                  !win->user_sized && !(win->state & sfDragging) && want != win->size) {
@@ -563,8 +656,10 @@ struct Host {
         TRect r(win->origin.x, win->origin.y, win->origin.x + want.x, win->origin.y + want.y);
         win->locate(r);
       }
-      if (hw.raise) // picked in the Windows menu, or raised by the document (tree.<id>.raise)
+      if (hw.raise) { // picked in the Windows menu, or raised by the document (tree.<id>.raise)
         it->second->select();
+        main_focus = false;
+      }
       if (ContentWindow *win = it->second; ((win->flags & wfGrow) != 0) != hw.resizable) {
         win->flags ^= wfGrow; // a new document made it resizable, or not
         win->frame->drawView();
@@ -577,6 +672,7 @@ struct Host {
         win->frame->drawView();
       }
     }
+    TView *const current_was = desk->current;
     for (auto it = windows.begin(); it != windows.end();) {
       if (seen.count(it->first)) {
         ++it;
@@ -584,6 +680,12 @@ struct Host {
       }
       TObject::destroy(it->second); // the document stopped drawing it (e.g. closed)
       it = windows.erase(it);
+    }
+    // SH20 F4a the current window went and tvision selected another: its pick, not the user's. No
+    // window is reported until the Runtime's successor is raised (or the main view kept).
+    if (desk->current != current_was) {
+      seen_current = desk->current;
+      main_focus = true;
     }
 
     // Widgets outside every window live on a view just in front of the desktop's background.
@@ -605,12 +707,21 @@ struct Host {
       if (tip.empty() && tray && (tray->state & sfVisible))
         if (const FtxuiBackend::HostedTrayIcon *t = tray->at(mouse))
           tip = t->tooltip; // the tray icon under the pointer
-      if (tip.empty())
+      // §10.2 whether it is a widget's tooltip with options
+      bool styled = false;
+      if (tip.empty()) {
         tip = be.tooltip();
-      if (tip != status->tip) {
-        status->tip = tip;
+        styled = be.tooltip_styled();
+      }
+      // §10.2 one that does not fit the line goes above it, wrapped, and the line shows none; so
+      // does one with options, drawn as they say.
+      const bool fits = !styled && tip.find('\n') == std::string::npos &&
+                        static_cast<int>(strwidth(tip.c_str())) <= status->hint_cols();
+      if ((fits ? tip : std::string()) != status->tip) {
+        status->tip = fits ? tip : std::string();
         status->drawView();
       }
+      sync_tip(fits ? std::string() : tip, styled);
     }
     for (auto &[id, w] : windows)
       w->content->drawView();
@@ -659,7 +770,7 @@ struct Host {
     const std::vector<FtxuiBackend::HostedMenu> menus = be.hosted_menus();
     std::string sig;
     for (const auto &m : menus) {
-      sig += m.label + '\x1f';
+      sig += m.label + (m.attention ? "!" : "") + '\x1f';
       for (const auto &i : m.items)
         sig += i.id + (i.checked ? "+" : "-") + std::to_string(i.depth) + i.label + '\x1e';
     }
@@ -673,8 +784,13 @@ struct Host {
       // collapsed bar's, §5.23) has no such key.
       const unsigned char c0 = m.label.empty() ? 0 : static_cast<unsigned char>(m.label[0]);
       const char hot = c0 >= 0x80 ? 0 : static_cast<char>(std::toupper(c0));
-      auto *sub = new TSubMenu(hot ? "~" + m.label.substr(0, 1) + "~" + m.label.substr(1) : m.label,
-                               hot ? TKey(hot, kbAltShift) : TKey(kbNoKey));
+      // SH20 F2 an application waiting for the focus: the mark after its title.
+      const std::string mark = !m.attention          ? std::string()
+                               : be.unicode_glyphs() ? " \xE2\x80\xA2"
+                                                     : " *";
+      auto *sub = new TSubMenu(
+          (hot ? "~" + m.label.substr(0, 1) + "~" + m.label.substr(1) : m.label) + mark,
+          hot ? TKey(hot, kbAltShift) : TKey(kbNoKey));
       TMenuItem **inner = &sub->subMenu->items;
       std::size_t k = 0;
       menu_items_of(m.items, k, 0, cmAriMenuBase, menu_items, inner);
@@ -695,7 +811,7 @@ struct Host {
       return;
     int used = 1; // TMenuBar draws " Title " from its second column
     for (const FtxuiBackend::HostedMenu &m : be.hosted_menus())
-      used += strwidth(m.label) + 2;
+      used += strwidth(m.label) + 2 + (m.attention ? 2 : 0);
     const int room = bar->size.x - used - 1;
     const int n = static_cast<int>(icons.size());
     int fit = 0, w = 0;
@@ -749,6 +865,56 @@ struct Host {
       tray->changeBounds(r);
     tray->show();
     tray->drawView();
+  }
+
+  // §10.2 the tooltip too long for the status line (empty: none), on the rows above it; or, when
+  // `styled`, the widget's tooltip with options, from its cells (render_tooltip), as wide as they.
+  void sync_tip(const std::string &text, bool styled = false) {
+    const TStatusLine *line = TProgram::statusLine;
+    const auto hide_tip = [&] {
+      if (tip_view && tip_view->shown()) {
+        tip_view->rows.clear();
+        tip_view->text.clear();
+        tip_view->cells.clear();
+        tip_view->hide();
+      }
+    };
+    if ((text.empty() && !styled) || !line) {
+      hide_tip();
+      return;
+    }
+    const int cols = line->size.x;
+    const int most = std::max(1, std::min(TProgram::application->size.y / 2, line->origin.y - 1));
+    if (!tip_view) {
+      tip_view = new TipView(TRect(0, 0, 1, 1));
+      TProgram::application->insert(tip_view); // over the desktop's windows
+    }
+    int n = 0, w = cols;
+    if (styled) { // drawn again each sync: its colours and picture may follow state
+      tip_view->cells = be.render_tooltip(cols, most);
+      tip_view->rows.clear();
+      tip_view->text.clear();
+      if (tip_view->cells.empty()) {
+        hide_tip();
+        return;
+      }
+      n = static_cast<int>(tip_view->cells.size());
+      w = static_cast<int>(tip_view->cells.front().size());
+    } else {
+      if (tip_view->text == text && !tip_view->rows.empty() && tip_view->cells.empty() &&
+          tip_view->size.x == cols)
+        return;
+      tip_view->cells.clear();
+      tip_view->text = text;
+      tip_view->rows = FtxuiBackend::tooltip_rows(text, std::max(1, cols - 2), most,
+                                                  be.unicode_glyphs() ? "\xE2\x80\xA6" : "...");
+      n = static_cast<int>(tip_view->rows.size());
+    }
+    const TRect r(line->origin.x, line->origin.y - n, line->origin.x + w, line->origin.y);
+    if (r != tip_view->getBounds())
+      tip_view->changeBounds(r);
+    tip_view->show();
+    tip_view->drawView();
   }
 
   // The menu items from items[k] on that are `depth` submenus deep, each picked item's command
@@ -1024,6 +1190,30 @@ void App::getEvent(TEvent &ev) {
   TApplication::getEvent(ev);
   if (ev.what & evMouse)
     host_.mouse = ev.mouse.where; // the tray's tooltip follows the pointer (§5.22)
+  // ARIADNE_SHELL_SH20.md F3 a press on the bare desktop puts the focus on the main view; one on a
+  // window, on that window. The menu bar and the status line are the host's: they move nothing, and
+  // so are a menu's, the tray's and a context menu's boxes over the desktop, which their own loop
+  // (execView) puts in front of it: the press is the desktop's only when the desktop is the
+  // application's frontmost view under it, and no other view's loop runs.
+  const TView *top = TopView();
+  TView *under = nullptr;
+  if (ev.what == evMouseDown && deskTop)
+    for (TView *v = first(); v && !under; v = v->nextView())
+      if ((v->state & sfVisible) && v->getBounds().contains(makeLocal(ev.mouse.where)))
+        under = v;
+  if (ev.what == evMouseDown && deskTop && under == deskTop && (top == nullptr || top == this)) {
+    const TPoint at = deskTop->makeLocal(ev.mouse.where);
+    if (deskTop->getExtent().contains(at)) {
+      bool over = false;
+      for (TView *v = deskTop->first(); v && !over; v = v->nextView())
+        over = dynamic_cast<ContentWindow *>(v) && (v->state & sfVisible) &&
+               v->getBounds().contains(at);
+      host_.main_focus = !over;
+      if (!over) // the Runtime hears it, whatever window tvision reported before (none too)
+        host_.be.main_view_pressed();
+      host_.dirty = true;
+    }
+  }
   if (ev.what == evKeyDown &&
       (ev.keyDown.keyCode == kbCtrlC || ev.keyDown.charScan.charCode == '\x1c')) {
     host_.interrupt(ev.keyDown.keyCode == kbCtrlC ? "SIGINT" : "SIGQUIT");

@@ -201,9 +201,20 @@ struct SceneWorldBody {
 };
 
 // The physics world's inputs (world_inputs.h), under its stats key (the mount's physics): whether
-// it steps, how often it publishes, and whether it publishes the state's hash. Its stats.* are
-// the world's.
-inline constexpr std::string_view kPhysicsInputs[] = {"enabled", "telemetry_hz", "hash"};
+// it steps, how often it publishes, whether it publishes the state's hash, and the poses a
+// document gives its nodes' kinematic bodies (ARIADNE_SPEC.md `body:`). Its stats.* are the
+// world's.
+inline constexpr std::string_view kPhysicsInputs[] = {"enabled",
+                                                      "telemetry_hz",
+                                                      "hash",
+                                                      "bodies.{node}.pose.x",
+                                                      "bodies.{node}.pose.y",
+                                                      "bodies.{node}.pose.z",
+                                                      "bodies.{node}.pose.heading",
+                                                      "bodies.{node}.pose.pitch",
+                                                      "bodies.{node}.pose.roll",
+                                                      "bodies.{node}.pose.t",
+                                                      "bodies.{node}.pose.matrix"};
 // The worlds' input, under scene.world: which world is on (a menu or the Source combo writes it).
 // The rest (sources, id, digest, node, kind, on.*, grid.*, ready, status, rev) is the world's.
 inline constexpr std::string_view kSceneWorldInputs[] = {"source"};
@@ -395,6 +406,10 @@ public:
   // does. Either may be null (no grid yet, no terrain); a grid is made once per world revision.
   void vehicle_ground(std::shared_ptr<const cvc::nav::world_grid> &grid,
                       std::shared_ptr<const cvc::height_field> &terrain);
+  // The surfaces of that terrain's cells by id (its geometry's surface registry): the names of the
+  // world materials add_world_geometry made of them (a robot's ground friction, avatar_humanoid::
+  // terrain_surfaces). Empty without a generated world's terrain.
+  std::vector<std::string> terrain_surfaces();
   // The world on made again with `seed`, when it is a generated world this world runs (from_scene)
   // and that is not its seed now: each of its generated_world nodes' seed key is set (exactly:
   // world::world_seed_text) and its request key asks for a new world, which the next sync() makes.

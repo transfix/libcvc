@@ -825,7 +825,7 @@ clone:
 |---|---|---|
 | `state-data-set` | stores an isolating copy, an object instance by its class's names (DI-3); `state-data-get` keeps its copy on the way out (`intrinsic_state_data_get`, a share-mode copy that rebuilds each instance with the reader's class, DI-1..DI-6) | 0 (built); instances: the data-channel item (built) |
 | A host `post_message` to another group | the host hands the value over (moved in); the router makes an isolating copy for each extra receiving group | 1-2 |
-| A cross-group `msg-send` | the payload is a string or bytes (`as_string_or_bytes`, `intrinsics.cpp:966`); each receiving group gets a fresh 4-entry envelope | 2 |
+| A cross-group `msg-send` | the payload is a string, bytes, another immutable value, or a list or dict freshly decoded from the CBOR the send makes for the state bus (`intrinsic_msg_send`), which nothing else holds; a closure, native function, generator or host object is refused; each receiving group gets a fresh 4-entry envelope | 2 |
 | `execute(value_t)` into a group | `exec_group::execute` copies the AST's lists and dicts, keeping their sharing, since `quote` returns the AST's own node; it copies always, as the caller's reference is always there (4.12). `async_scheduler::execute` is unchanged. Scripts are read inside their process already | 1a (built) |
 | `ExecPool.run_all` inputs and results | strings in; results rendered as strings, as `Exec.run` renders them | 1a (built) |
 | `spawn-isolated` arguments | isolating copy | 3 |
@@ -2203,7 +2203,7 @@ above alone. An attached group ignores it (`exec_pool.h`, `run_on_host`).
 | | `notify`, `notify-read`, `notify-clear`, `notify-read-all`, `notify-clear-all`, `notify-status`, `notify-list` (master's #1241) | `host_proxied` | the feed locks, but `cvc::notify` mirrors it into the app's `notify.*` subtree raw on the caller's thread (4.8). What they capture (the program's scope, the source the feed names for it and a copy of the mounts' names) is taken on the host thread when its context is made (`notify_scope`); a spawned child binds from its parent's copy, as `mount_names` is the host thread's |
 | cvcGL media and stream verbs (`media_verbs.cpp`, `stream_verbs.cpp`) | `stream-capture-camera`, `stream-capture-audio`, `stream-play-audio`, `stream-set-muted`, `gl-bind-stream` | `host_only` (one-argument form) | SDL's camera and audio on their owner thread, GL on the render thread |
 | contours and point classes (`install_contour_intrinsics`, `install_point_class_intrinsics`; master's #1156 and #1160) | `contours.info`, `point-classes.add`, `-remove`, `-points`, `-info`, and the param verbs `params.defaults` and `params.check` (`register_param_intrinsics`) | `any` | a stack or point-classes argument is a data object (shared under its read-only contract, 4.3) or a path read through `job_call::input_any`, which holds the node it reads (`findThroughLinksShared`, as `state-get` does; it walked raw before) and copies its data under the node's lock; an edit changes its own copy and returns a new data object; the param verbs read the app's parameter registry, locked (`param_dsl.cpp`), whose tables' `defaults` and `check` are pure. The body binds these natives and re-registers the two tables under the registry's locks; `install_*` made the registry, so on a worker that creates nothing and fires no app signal (`AriadneIsolatedDocs.ContoursAndPointClassesKeepAnAnyGroup`) |
-| skeletons and segmentation (`add_skeleton_intrinsics`, master's #1171; `install_segmentation_intrinsics`, master's #1252) | the job ops `skeleton.compute`, `segment.seeded`, `segment.critical-points` and `segment.surfaces` (and their `-async` and `-start` forms), `job.cancel` and the param verbs (`register_job_op`, `register_job_intrinsics`) | `host_only` (registered without a kind; not yet audited) | they bind into every env, so in an app that installs them an isolated document is placed in a host-affinity group (`host_only_bindings`); their path inputs read through the held node (`job_call::input_any`), and what is left to audit is the job forms' scheduling (`schedule_sliced_job`, `job_keys`, `stop_sliced_job`) and their settle on `*ictx.host` |
+| skeletons and segmentation (`add_skeleton_intrinsics`, master's #1171; `install_segmentation_intrinsics`, master's #1252) | the job ops `skeleton.compute`, `segment.seeded`, `segment.critical-points` and `segment.surfaces` (and their `-async` and `-start` forms), `job.cancel` and the param verbs (`register_job_op`, `register_job_intrinsics`) | `host_only` (audited, registered with the kind) | the three job forms start the job's sliced task from the calling step (`schedule_sliced_job`), which sweeps and `execute`s on group 0's scheduler (`app.exec_scheduler()`: `get_process_info`, `reap`, `drain_ingress`, `execute`), while `exec_pump_frame`'s caller may be pumping group 0 (`host_first`) beside the helpers: `execute` and `reap` keep the pump owner's rule (S1-Q4), an abort under `CVC_EXEC_VERIFY` and a race on group 0's tables otherwise. `-start` also writes its node keys through raw walks (`job_keys`: `childThroughLinks`), in the call and then from the task's steps in group 0 while the document's groups step, and a start it can't make posts to the feed (`cvc::notify`, a raw mirror). The rest would be `any`: the path inputs read through the held node (`job_call::input_any`); the task's `on_done` settles the call from group 0 under `call_link`'s mutex, which orders it with the call's cancel hook, through `async_host::finish`, which is thread-safe; `job.cancel` (`stop_sliced_job`) takes the task registry's lock and calls `sliced_job::cancel()`, thread-safe by its contract; the param verbs are the contours' row's. So in an app that installs either one an isolated document is placed in a host group (`host_only_bindings`; `AriadneIsolatedDocs.SkeletonAndSegmentationKeepAHostGroup`). `any` needs the task started off the worker: the two async forms hop to the host thread to schedule it, as `file-pick` opens its picker (`exec_pool::run_on_host`), `-start`, which returns the pid, goes to a `host_proxied` provider of its own, and `job_keys` writes through pinned walks; or the task runs in the calling program's own group, which changes where 4.12 says a document's sliced jobs run (a follow-up, 7) |
 
 - **Provider rules.**
   - A provider's body runs where the env is built: on the host thread for an action, a resident,
@@ -3870,9 +3870,10 @@ entry (a posted process, below), which the target creates at its next drain.
 arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
 - **The child's options** are a plain spawn's (`child_options`): its name and priority (clamped as
   `spawn`'s, the clamp counted only once the spawn goes ahead), and the caller's uid, owner, owner
-  root, pid as its parent, and floor. Its frame account is its own (none): no account is charged
-  from two threads (`frame_account::charge` is a plain load and store), and a mount's budget does
-  not extend to an isolated child.
+  root, pid as its parent, floor and caps (each its own, as a forked child's are: the guide's
+  section 7), which the target group holds it to. Its frame account is its own (none): no account
+  is charged from two threads (`frame_account::charge` is a plain load and store), and a mount's
+  budget does not extend to an isolated child.
 - **`args`.** Given (a fourth argument, nil included), it goes through the isolating copy
   (`make_copy_job(v, copy_mode::isolate, "spawn-isolated")`, wrapped so that the copy job's memo
   drops its owners of the copy before the child is posted) as the caller's data work
@@ -5501,7 +5502,12 @@ audit and the thread-affine declarations; `uri_state`'s and streams' pin vectors
   - the subscriber audit's (4.8): `state_sync_adapter`'s pinned walks and atomic `_attached`;
     the settings classes and render-thread subscribers moving out of arigl's document prefix;
     volren's and volslice's settings; `state_object`'s teardown against a slot on another thread,
-    which covers the two-scenes read in `GraphicsNode`.
+    which covers the two-scenes read in `GraphicsNode`;
+  - the job forms of `register_job_op` (the skeleton and segmentation providers, 4.9) start their
+    sliced task on group 0's scheduler from the calling step, so their providers stay `host_only`
+    until the start leaves the worker (a hop to the host thread for the async forms, `-start` in a
+    `host_proxied` provider, `job_keys` through pinned walks) or the task runs in the calling
+    program's own group.
 
 **Stage 2: continuous pool, router and control** (3-4 weeks). The plan (`threaded-impl/S2.md`)
 splits it in three PRs (S2-Q1): S2a, the continuous pool; S2b, the router and process control;

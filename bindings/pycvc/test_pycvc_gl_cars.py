@@ -9,7 +9,8 @@ Headless, in this process (no GL):
   3. rollout, local_raster and CarsLog (npz and csv), on states from arrays (state_from);
   4. the template, run headless (its cars the document's world's, HostCars): it logs states,
      commands, coefficients, rasters and the effective settings; it drives on a generated world and
-     on a city loaded by --uri; --min-arrivals and a controller that raises set the exit code;
+     on a local city bundle loaded by --uri (no network: not the document's Austin); --min-arrivals
+     and a controller that raises set the exit code;
      --copy writes cars.py and cars.ari; CoPH's fleet (--controller coph, CophControl) drives the
      cars and logs each car's account;
   5. the pieces another host reuses: cars.ari's panels come from cars_panels.ari by cvc://, a
@@ -185,11 +186,21 @@ try:
         and abs(w["bounds"][2] - w["bounds"][0] - 300.0) < 20.0,
         f"a generated world, its params logged ({w})",
     )
+    # A local city bundle, 200 m across: the world must be this one, not the document's own
+    # data: city (Austin, 600 m of it, from cvcpkg.org), so the step needs no network.
+    town = city_bundle(os.path.join(TMP, "town"))
     out = os.path.join(TMP, "town.npz")
-    rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "10", "--uri",
-                                             os.path.join(TMP, "town"), "--log", out])  # fmt: skip
-    meta = json.loads(str(np.load(out)["meta"]))
-    check(rc == 0 and meta["world"]["source"] == "data", "a city loaded by --uri")
+    rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "10", "--uri", town,
+                                             "--log", out])  # fmt: skip
+    check(rc == 0 and os.path.exists(out), f"a city loaded by --uri (exit {rc})")
+    w = json.loads(str(np.load(out)["meta"]))["world"]
+    check(
+        w["source"] == "data"
+        and w.get("uri") == town
+        and abs(w["bounds"][2] - w["bounds"][0] - 200.0) < 20.0
+        and abs(w["bounds"][3] - w["bounds"][1] - 200.0) < 20.0,
+        f"the world is the local bundle, not the document's Austin ({w})",
+    )
     rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "5", "--world", "flat",
                                              "--min-arrivals", "999"])  # fmt: skip
     check(rc == 3, f"--min-arrivals unmet: exit 3 ({rc})")
@@ -199,18 +210,22 @@ try:
 
     rc = C.run(broken, T.PARAMS, argv=["--headless", "--frames", "5", "--world", "flat"])
     check(rc == 1, f"a controller that raises: exit 1 ({rc})")
+    # Each run logs to a file of its own: a check never reads an earlier step's log.
+    out = os.path.join(TMP, "navigator.npz")
     rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "20", "--world", "flat",
                                              "--controller", "navigator", "--log", out])  # fmt: skip
     check(rc == 0 and "coef_alpha" in np.load(out).files, "the navigator's coefficients logged")
     if hasattr(pycvc, "NavCophDriver"):
         # CoPH's fleet from the cars' state (CophControl), headless, its accounts logged as the
         # coefficients.
+        out = os.path.join(TMP, "coph.npz")
         rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "40", "--world", "flat",
                                                  "--cars", "2", "--controller", "coph", "--log",
                                                  out])  # fmt: skip
+        check(rc == 0, f"--controller coph runs headless ({rc})")
         z = np.load(out)
-        check(rc == 0 and json.loads(str(z["meta"]))["controller"] == "coph"
-              and "coef_alloc_residual" in z.files, f"--controller coph runs headless ({rc})")  # fmt: skip
+        check(json.loads(str(z["meta"]))["controller"] == "coph"
+              and "coef_alloc_residual" in z.files, "and logs each car's account")  # fmt: skip
     mine = os.path.join(TMP, "mine")
     check(C.run(T.controller, T.PARAMS, argv=["--copy", mine]) == 0, "--copy")
     check(
@@ -347,12 +362,14 @@ scene:
             check(set(r[2]["coeffs"]) == {"alloc_residual", "work", "risk_cost", "coph_steps"}
                   and float(np.min(d0 - s.goal_dist)) > 0.0,
                   f"CophControl drives the gym's cars toward their goals ({s.goal_dist})")  # fmt: skip
+            out = os.path.join(TMP, "gym_coph.npz")
             rc = C.run(T.controller, T.PARAMS,
                        argv=["--headless", "--frames", "20", "--gym", gym_doc, "--cars", "2",
                              "--controller", "coph", "--log", out])  # fmt: skip
+            check(rc == 0, f"--gym --controller coph ({rc})")
             z = np.load(out)
-            check(rc == 0 and json.loads(str(z["meta"]))["controller"] == "coph"
-                  and "coef_alloc_residual" in z.files, f"--gym --controller coph ({rc})")  # fmt: skip
+            check(json.loads(str(z["meta"]))["controller"] == "coph"
+                  and "coef_alloc_residual" in z.files, "and logs each car's account")  # fmt: skip
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

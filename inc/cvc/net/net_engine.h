@@ -32,7 +32,7 @@
 //     and a pin are done there too, all before `connected` is posted. From then on it is a
 //     connection like an accepted one: the same framing, output, groups and closes.
 //
-// The pycvc binding is N2 (bindings/pycvc/pycvc_net.i); it has no connect() yet. UDP is still to
+// The pycvc binding (bindings/pycvc/pycvc_net.i) has N2 to N4, connect() included. UDP is still to
 // come. Not available in a browser build: listen() and connect() fail there.
 
 #include <array>

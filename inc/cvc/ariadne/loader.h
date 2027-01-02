@@ -113,6 +113,19 @@ struct ChannelDecl {
   std::string name;
   bool shared = false;
   bool global = false;
+  // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): `capacity:` (messages, or bytes when
+  // capacity_bytes: `64KiB`) and `full:` (what a send finds when there is no room: "drop",
+  // "refuse" or "wait"). 0 and "" when not written. Either declares the channel's policy
+  // (has_flow), whose unwritten half is the undeclared rule's: 1024 messages, drop. A bad value
+  // of either leaves both out (0 and "").
+  std::size_t capacity = 0;
+  bool capacity_bytes = false;
+  std::string full;
+  // IO-1b (ARIADNE_STDIO.md 5.5.1): `tee:`, the channels that each get a copy of every message
+  // this one takes, each written as a program names a channel (`x`, or `/x` for a declared
+  // global). At most 8; empty when not written.
+  std::vector<std::string> tee;
+  bool has_flow() const { return capacity != 0 || !full.empty() || !tee.empty(); }
 };
 
 // §12 lint / correctness policy (a document-level `lint:` block — part of a broader lint effort,

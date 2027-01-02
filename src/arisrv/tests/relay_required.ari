@@ -26,6 +26,6 @@ on_tick: |
           (print (str-concat "relay_required: joined, relay.joins " (state-get "relay.joins")
                              ", and the relay answered the call"))
           (quit 0)))
-      #f)
+      nil)
 root:
   - text: '(str (state-get "relay.status"))'

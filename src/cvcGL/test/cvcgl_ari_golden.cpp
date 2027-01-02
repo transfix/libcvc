@@ -130,6 +130,15 @@ const GoldenCase kCases[] = {
     // Right-click the card (button 1, ImGui's right): its menu opens on the release and stays open.
     {"context_menu",
      {{1, 60.0f, 109.0f, -1, false}, {2, 60.0f, 109.0f, 1, true}, {3, 60.0f, 109.0f, 1, false}}},
+    // CV8a: the pointer over the first chart's plot: its crosshair, each series' nearest point and
+    // the readout, drawn by the core on the canvas's primitives.
+    {"charts", {{1, 300.0f, 190.0f, -1, false}}},
+    // CV8b: the pointer on the first heatmap's cell (alpha, bravo): its fainter outline and its
+    // tooltip, with the picked cell's outline beside it.
+    {"heatmap", {{1, 123.0f, 130.0f, -1, false}}},
+    // CV8c: the pointer on the first editor's empty canvas: the histogram bin under it lit and the
+    // axis's value there (its readout waits longer than the capture).
+    {"tf_editor", {{1, 276.0f, 140.0f, -1, false}}},
     // SH17d-8 (ARIADNE_SHELL_SH17.md 4.6): the same two applications, each in a process of its own
     // (processes: own), where their scenes' sources are read and their data decoded; the shell
     // draws them as it does when they run in its own process.
@@ -295,6 +304,11 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   cvc::app app;
   cvc::gl::ImGuiOverlay::setUiFontPath(app, font.string()); // before the overlay is constructed
+  // Code runs and `font: mono` in a pinned monospace font too, not the machine's: cvcGL's bundled
+  // DejaVu Sans Mono, or the UI font where the source tree's fonts are not beside the goldens.
+  const fs::path mono =
+      (goldenDir / ".." / ".." / "fonts" / "DejaVuSansMono.ttf").lexically_normal();
+  cvc::gl::ImGuiOverlay::setMonoFontPath(app, fs::exists(mono) ? mono.string() : font.string());
   // stb_truetype and the pinned font alone, as the goldens were drawn: FreeType hints and
   // antialiases differently, and the fallback fonts would add glyphs a machine has or lacks.
   cvc::gl::ImGuiOverlay::setUiFontFallbacks(app, false);

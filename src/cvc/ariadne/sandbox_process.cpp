@@ -277,12 +277,19 @@ std::filesystem::path sandbox_binary(std::string_view variant) {
       lib.clear();
   }
 #endif
+  const std::filesystem::path self = cvc::process::self_path();
   if (lib.empty())
-    lib = cvc::process::self_path(); // libcvc linked into the program
+    lib = self; // libcvc linked into the program
   if (lib.empty())
     return {};
   const std::filesystem::path dir = lib.parent_path();
-  for (const std::filesystem::path &c : {dir / name, dir.parent_path() / "bin" / name}) {
+  // Then beside the program, where its package installed it: macOS's dyld names each library by
+  // its real path, so a libcvc reached through a link (a prefix whose lib/ is one) names a
+  // directory the variant need not be beside (SH17d-7b; Linux and the BSDs name it as found).
+  std::vector<std::filesystem::path> where = {dir / name, dir.parent_path() / "bin" / name};
+  if (!self.empty())
+    where.push_back(self.parent_path() / name);
+  for (const std::filesystem::path &c : where) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(c, ec))
       return std::filesystem::weakly_canonical(c, ec);
@@ -373,9 +380,8 @@ struct SandboxProcess::Impl {
   // SH17d-7b where its players' messages go, as they come.
   SandboxProcess::PlayerSink player_sink;
   // SH17e its confinement (4.7): started confined (opt.confine, where the platform can), and
-  // whether the shell's check at its Hello found it so; win32k lockdown, which ari-sandbox-media
-  // goes without (sandbox_confine.h).
-  bool confining = false, confined = false, win32k = false;
+  // whether the shell's check at its Hello found it so.
+  bool confining = false, confined = false;
   // SH17e its memory limit (4.8): the cap asked for, its base (its private memory at its Hello),
   // and what the OS holds it to now (cap plus base; 0 for none).
   std::uint64_t mem_cap = 0, mem_base = 0, mem_limit = 0;
@@ -498,14 +504,7 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
     if (check && !sealed) {
       ask_kill("ari-sandbox could not be confined (" + not_confined + ")");
     } else if (ours) {
-#if defined(_WIN32)
-      // 4.7: confined only when every part held, win32k lockdown included. ari-sandbox-media goes
-      // without it until cvcpkg's ffmpeg-lgpl imports neither user32 nor gdi32: it runs with the
-      // rest applied and checked, and its application keeps "not isolated".
-      confined = sealed && win32k;
-#else
       confined = sealed;
-#endif
       hello_seen = true; // running once its pipe has recorded the Hello (reader_loop)
       mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here
@@ -1008,7 +1007,7 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   sandbox_confine::WinPlan plan;
   if (confining) {
     std::string why;
-    if (!sandbox_confine::plan(binary.stem().wstring(), plan, why)) {
+    if (!sandbox_confine::plan(plan, why)) {
       err = "ari-sandbox could not be confined (" + why + ")";
       return false;
     }
@@ -1149,7 +1148,6 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   CloseHandle(pi.hThread);
   std::lock_guard<std::mutex> l(p.mu);
   p.confining = confining;
-  p.win32k = confining && plan.win32k;
   p.process = pi.hProcess;
   p.job = job;
   p.to_child = shell_out;
@@ -1237,15 +1235,13 @@ void os_close(Proc &p) {
 bool os_seal(Proc &p, std::string &why) {
   HANDLE process = nullptr, job = nullptr;
   DWORD pid = 0;
-  bool win32k = false;
   {
     std::lock_guard<std::mutex> l(p.mu);
     process = p.process;
     job = p.job;
     pid = static_cast<DWORD>(p.os_pid);
-    win32k = p.win32k;
   }
-  return sandbox_confine::seal_and_check(process, pid, job, win32k, why);
+  return sandbox_confine::seal_and_check(process, pid, job, why);
 }
 
 #elif defined(CVC_SANDBOX_SPAWNS)
@@ -1350,10 +1346,17 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     limits.cpus = p.opt.cpus > 0 ? p.opt.cpus : p.opt.cpus < 0 ? 0.0 : default_cpus();
     cgroup = cgroups.make("p" + std::to_string(p.slot), limits, cgroup_why);
   }
-  if (!cgroup.empty() && pipe2(hold, O_CLOEXEC) != 0) {
-    cgroup_why = std::string("its cgroup's pipe: ") + std::strerror(errno);
-    sandbox_confine::remove_cgroup(cgroup);
-    cgroup.clear();
+  if (!cgroup.empty()) {
+    if (pipe2(hold, O_CLOEXEC) == 0)
+      hold[0] = high_fd(hold[0]); // past 0-4, which the child fills
+    if (hold[0] < 0) {
+      cgroup_why = std::string("its cgroup's pipe: ") + std::strerror(errno);
+      if (hold[1] >= 0)
+        ::close(hold[1]);
+      hold[1] = -1;
+      sandbox_confine::remove_cgroup(cgroup);
+      cgroup.clear();
+    }
   }
 #else
   cgroup_why = "this platform has none";
@@ -1400,12 +1403,6 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
 #else
     (void)parent;
 #endif
-    if (hold[0] >= 0) { // SH17e-3: until the shell has moved it into its cgroup (EOF)
-      ::close(hold[1]);
-      char c = 0;
-      while (::read(hold[0], &c, 1) < 0 && errno == EINTR) {
-      }
-    }
     setsid(); // a session of its own: a Ctrl-C at the terminal reaches the shell alone
     sigset_t none;
     sigemptyset(&none);
@@ -1414,13 +1411,26 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     dup2(child_log, 1);
     dup2(child_log, 2);
     dup2(child_sock, 3);
+    const bool waits = hold[0] >= 0;
+    if (waits)
+      dup2(hold[0], 4);
+    // Every other descriptor goes before the wait below. A launcher that forks at the same moment
+    // leaves this child the write end of its own child's `hold`: two children that each waited
+    // with the other's still open would both wait until they were killed.
+    const int first = waits ? 5 : 4;
     bool closed = false;
 #if defined(__linux__) && defined(SYS_close_range)
-    closed = syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+    closed = syscall(SYS_close_range, static_cast<unsigned>(first), ~0u, 0u) == 0;
 #endif
     if (!closed)
-      for (long fd = 4; fd < max_fd; ++fd)
+      for (long fd = first; fd < max_fd; ++fd)
         ::close(static_cast<int>(fd));
+    if (waits) { // SH17e-3: until the shell has moved it into its cgroup (EOF)
+      char c = 0;
+      while (::read(4, &c, 1) < 0 && errno == EINTR) {
+      }
+      ::close(4);
+    }
     if (!dir.empty() && chdir(dir.c_str()) != 0)
       _exit(127);
     execve(av[0], av, envp.data());

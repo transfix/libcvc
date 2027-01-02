@@ -149,5 +149,23 @@ double SdlGamepad::input(const std::string &name) const {
   return 0.0;
 }
 
+std::map<std::string, double> SdlGamepad::held() const {
+  std::map<std::string, double> out;
+#ifdef CVC_ENABLE_SDL
+  if (!pad_)
+    return out;
+  const auto add = [&](std::string_view n) {
+    std::string name(n);
+    if (const double v = input(name); v != 0.0)
+      out.emplace(std::move(name), v);
+  };
+  for (const auto &b : kButtons)
+    add(b.first);
+  for (const auto &a : kAxes)
+    add(a.first);
+#endif
+  return out;
+}
+
 } // namespace gl
 } // namespace cvc

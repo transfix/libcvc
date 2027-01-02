@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cvc/ariadne/bind.h>
 #include <cvc/core/app.h>
@@ -237,8 +238,11 @@ std::string canvas_tooltip_tokens(const std::string &tmpl, const CanvasPointerEv
 
 // The text form (section 3.6), every backend's until it draws a canvas of its own: the label, the
 // canvas's size and shapes, then a line for each shape with a tip or a text, at most 32. Where the
-// canvas takes the pointer, each line is an item a click (or Enter) fires on its shape.
+// canvas takes the pointer, each line is an item a click (or Enter) fires on its shape. A fixed
+// widget's canvas (CV8a) draws the widget's own text form instead.
 CanvasEvent Backend::canvas(const char *label, const CanvasSpec &spec) {
+  if (spec.text_form)
+    return spec.text_form(*this, label);
   CanvasEvent ev;
   if (label && *label)
     text_line(label);
@@ -283,6 +287,17 @@ std::array<float, 2> Backend::measure_text(const std::string &text, float size_p
   return canvas_measure_default(text, size_px);
 }
 
+std::array<float, 2> Backend::measure_styled_text(const std::string &text, float size_px,
+                                                  unsigned) const {
+  return measure_text(text, size_px);
+}
+
+// CV8c: a backend without a clock of its own (a terminal) times a fixed widget's hover delays on
+// the steady clock.
+double Backend::ui_seconds() const {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   const CanvasOptions &o = w.canvas;
   const std::string base =
@@ -317,6 +332,10 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     vw = c.box_w;
     vh = c.box_h;
   }
+  if (ctx.box_w > 0.0f && ctx.box_h > 0.0f) { // the main window's: the display, every frame
+    bw = vw = ctx.box_w;
+    bh = vh = ctx.box_h;
+  }
   if (!have_view)
     view = CanvasView{0.0, 0.0, vw, vh};
   const bool y_up = o.y_up;
@@ -329,8 +348,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   float text_rgb[3] = {1.0f, 1.0f, 1.0f};
   ctx.backend.text_rgb(text_rgb);
   const float text_size = ctx.backend.canvas_text_size();
-  const bool style_changed =
-      text_size != c.text_size || y_up != c.y_up || !std::equal(text_rgb, text_rgb + 3, c.text_rgb);
+  const float text_probe = canvas_text_probe(ctx.backend, text_size);
+  const bool style_changed = text_size != c.text_size || text_probe != c.text_probe ||
+                             y_up != c.y_up || !std::equal(text_rgb, text_rgb + 3, c.text_rgb);
   const bool list_moved = !c.built || c.live || gen != c.gen;
   const bool rescale = c.built && (scale > 2.0 * c.px_per_unit || scale < 0.5 * c.px_per_unit);
   if (list_moved || rescale || style_changed) {
@@ -355,6 +375,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     opt.text_color = CanvasColor{text_rgb[0], text_rgb[1], text_rgb[2], 1.0f};
     Backend &be = ctx.backend;
     opt.measure = [&be](const std::string &t, float px) { return be.measure_text(t, px); };
+    opt.measure_styled = [&be](const std::string &t, float px, unsigned style) {
+      return be.measure_styled_text(t, px, style);
+    };
     if (style_changed)
       c.builder.clear();
     std::vector<std::string> warns;
@@ -364,6 +387,7 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     c.pictures = pictures_of(c.geo);
     c.px_per_unit = scale;
     c.text_size = text_size;
+    c.text_probe = text_probe;
     std::copy(text_rgb, text_rgb + 3, c.text_rgb);
     c.y_up = y_up;
     c.revision = canvas_geometry_hash(c.geo.prims); // moves only when what is drawn changed
@@ -412,7 +436,7 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       write<std::string>(ctx.app, at + ".error", error);
   }
 
-  const CanvasEvent e = ctx.backend.canvas(w.label.c_str(), spec);
+  const CanvasEvent e = ctx.draw ? ctx.draw(spec) : ctx.backend.canvas(w.label.c_str(), spec);
   if (!e.warning.empty())
     ctx.warn_once("ari: canvas '" + w.label + "': " + e.warning);
   // Hit where the backend drew: the spec's view in the box it laid out (map_for), whether the
@@ -424,6 +448,8 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   if (mw != vw || mh != vh)
     map = spec.map_for(mw, mh);
   CanvasEmitted out;
+  out.status = status;
+  out.error = error;
   if (ctx.disabled) {
     c.pressing = false;
     return out;
@@ -545,7 +571,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       if (is_expr(tip))
         tip = ctx.eval_or_literal(tip);
     }
-    if (!tip.empty())
+    if (!tip.empty() && ctx.show_tooltip)
+      ctx.show_tooltip(tip); // with the widget's options (§10.2)
+    else if (!tip.empty())
       ctx.backend.set_tooltip(tip.c_str());
   }
   out.over = over;
@@ -553,6 +581,16 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   out.cx = hit.cx;
   out.cy = hit.cy;
   return out;
+}
+
+float canvas_text_probe(const Backend &backend, float size_px) {
+  constexpr unsigned kStyles[] = {0u, text_style::bold, text_style::italic,
+                                  text_style::bold | text_style::italic, text_style::code};
+  const std::string sample = "Hamburgefonstiv 0123, ilW";
+  float w = 0.0f;
+  for (const unsigned st : kStyles)
+    w = 1.5f * w + backend.measure_styled_text(sample, size_px, st)[0]; // each counts by its place
+  return w;
 }
 
 void sweep_canvas_caches(std::unordered_map<std::string, CanvasCache> &caches, std::uint64_t frame,

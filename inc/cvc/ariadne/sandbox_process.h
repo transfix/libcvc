@@ -13,8 +13,8 @@
 //
 // The shell starts `ari-sandbox` (src/ari-sandbox) for an application whose principal is file:
 // or remote:, when its slot's processes: setting says so. What SH17a builds:
-//   - the binary, found next to the libcvc library the shell loaded (or in ../bin beside it), never
-//     on PATH;
+//   - the binary, found next to the libcvc library the shell loaded (or in ../bin beside it, or
+//     next to the program: sandbox_binary), never on PATH;
 //   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS (no
 //     console at all, SH17e) on Windows. A Ctrl-C at the terminal reaches the shell alone;
 //   - only its pipe inherited: a socketpair as fd 3 on POSIX, two anonymous pipes through
@@ -46,9 +46,8 @@
 // sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
 // confined (<what>)". confined() is then true, and the shell badges the application "not
 // isolated" only where it is false: every platform but Windows, Linux and macOS until their own
-// SH17e parts, and ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg
-// imports user32 and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked
-// there.
+// SH17e parts. ari-sandbox-media is confined as ari-sandbox is, win32k lockdown included on
+// Windows: its FFmpeg (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4) imports neither user32, gdi32 nor ole32.
 //
 // On Linux (SH17e-2) it is started in user, mount, PID, network, IPC and UTS namespaces of its own
 // where the kernel makes them; ari-sandbox is then its PID namespace's init, and forks the process
@@ -166,7 +165,9 @@ cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, cons
 std::string sandbox_kind(const cvc::state_exec::value_t &msg);
 
 // ari-sandbox where the shell looks for it: next to the libcvc library that holds this code (or the
-// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists. `name`:
+// program, when libcvc is linked in), else in ../bin beside it, else next to the program. Empty
+// when none exists. The last is for macOS, whose dyld names a library by its real path: through a
+// prefix whose lib/ is a link, libcvc names a directory the variant need not be beside. `name`:
 // one of its variants (SH17-Q17), such as ari-sandbox-media, the one with players; ".exe" is added
 // on Windows.
 std::filesystem::path sandbox_binary(std::string_view name = "ari-sandbox");
@@ -226,6 +227,12 @@ struct SandboxOptions {
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
+  // SH17e-6: whether the platform confines the processes this shell starts
+  // (sandbox_processes_confined()). Where it does, a slot's processes.own is on by default, and a
+  // document refused when it would run not isolated may start a process, to be checked at its
+  // Hello. A test sets it to stand for the platform it is not on; only a build with the tests
+  // (CVC_BUILD_TESTS: CVC_SANDBOX_TEST_HOOKS) reads it, and any other takes the platform's answer.
+  bool platform_confines = sandbox_processes_confined();
 };
 
 class SandboxLauncher;
@@ -255,10 +262,10 @@ public:
   std::filesystem::path binary() const;
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
-  // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
-  // lockdown until cvcpkg's ffmpeg-lgpl fix, on Linux (SH17e-2) and on macOS (SH17e-4); false
-  // elsewhere until SH17e confines it there, and with SandboxOptions::confine off. The shell badges
-  // an application whose process is not confined "not isolated".
+  // is running. True on Windows (SH17e-1), ari-sandbox-media's included, on Linux (SH17e-2) and on
+  // macOS (SH17e-4); false elsewhere until SH17e confines it there, and with
+  // SandboxOptions::confine off. The shell badges an application whose process is not confined "not
+  // isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;

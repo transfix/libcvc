@@ -138,7 +138,7 @@ struct E2eeGroupSealed {
 
 // What open() made of a message.
 struct E2eeOpened {
-  enum class Status {
+  enum class OpenStatus {
     ok,         // opened now
     cached,     // opened before (or our own send, kept by remember())
     own,        // our own send, not kept here: nothing to open it with
@@ -146,12 +146,12 @@ struct E2eeOpened {
     no_session, // no session for it and no envelope: its keys are on another device
     failed,     // it does not open (tampered, out of the session's window, keys we lack)
   };
-  Status status = Status::failed;
+  OpenStatus status = OpenStatus::failed;
   std::string text;
   std::string attachments = "[]"; // the payload's attachments, as JSON
   std::string error;              // why, for failed and no_session; never quotes a key
 };
-const char *to_string(E2eeOpened::Status s);
+const char *to_string(E2eeOpened::OpenStatus s);
 
 // A passphrase backup: the PUT /e2ee/backup body, as GET /e2ee/backup returns it.
 struct E2eeBackup {

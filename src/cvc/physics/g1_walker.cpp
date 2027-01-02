@@ -28,6 +28,11 @@ namespace {
 // 60 degrees.
 constexpr double kFallHeight = 0.5;
 constexpr double kFallUpZ = 0.5; // cos 60 degrees
+// Standing again after getting up: the pelvis over the ground, the torso's up (cos 26 degrees),
+// the pelvis's speed (m/s).
+constexpr double kStandHeight = 0.70;
+constexpr double kStandUpZ = 0.9;
+constexpr double kStandSpeed = 0.3;
 constexpr double kPi = 3.14159265358979323846;
 // MuJoCo steps per control period: 10 of 2 ms.
 constexpr int kSubsteps =
@@ -49,6 +54,7 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.floor_height = o.floor_height;
   r.timestep = g1_walk_policy::physics_step;
   r.energy = o.energy;
+  r.contact_slots = o.contact_slots;
   r.keyframe = ""; // the model's qpos0, with every joint at the stand pose below
   r.x = o.x;
   r.y = o.y;
@@ -57,10 +63,19 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.rest_on_terrain = true;   // feet on the ground, not dropped onto it
   r.mode = actuator_mode::position;
   r.clamp_targets = s.clamp_targets;
+  if (o.battery.mass != 0.0) // a negative one is refused with the robot's options
+    r.payloads.push_back(o.battery);
+  // A network that swings the arms starts, and stands, with them at their walking pose.
+  g1_joints pose = s.pose;
+  const bool arms =
+      o.network != nullptr && o.network->outputs == g1_leg_joint_count + g1_walk_policy::arm_count;
+  for (int k = 0; arms && k < g1_walk_policy::arm_count; ++k)
+    pose[g1_walk_policy::arm_joints()[static_cast<std::size_t>(k)]] =
+        g1_walk_policy::arm_pose()[static_cast<std::size_t>(k)];
   for (int i = 0; i < g1_joint_count; ++i) {
     mujoco_joint_setting j;
     j.joint = g1_joint_name(i);
-    j.angle = s.pose[i];
+    j.angle = pose[i];
     j.armature = s.armature;
     j.frictionloss = s.frictionloss;
     j.kp = s.kp[i];
@@ -79,11 +94,23 @@ constexpr double kElbowB = 0.3942, kWristPitchB = 0.3768;
 // the waist scaled to the same loss at their peak torque.
 constexpr double kArm25B = (kShoulderPitchB + kShoulderRollB + kShoulderYawB + kElbowB) / 4.0;
 constexpr double copper_at(double tau_max) { return kArm25B * (25.0 / tau_max) * (25.0 / tau_max); }
-// The idle draw: 135 W (a G1 standing, Deniz et al.) less the 28.3 W the motors draw here standing
-// in the stand mode (all of it copper: G1Walker.DrawsWhatAG1Draws).
-constexpr double kIdle = 106.7;
+// The idle draw: 135 W (a G1 standing, Deniz et al.) less the 27.8 W the motors draw here standing
+// in the stand mode with its battery (all of it copper: G1Walker.DrawsWhatAG1Draws).
+constexpr double kIdle = 107.2;
 
 } // namespace
+
+mujoco_payload g1_battery() {
+  mujoco_payload b;
+  b.body = "torso_link";
+  b.name = "battery";
+  b.mass = 35.0 - 33.341142; // the G1 with its battery, less the Menagerie's bodies
+  // The torso's shell spans x -0.067 .. 0.084, y -0.108 .. 0.108 and z 0 .. 0.31 m in its frame,
+  // its centre of mass at z 0.185.
+  b.pos = {-0.03, 0.0, 0.15};
+  b.half = {0.03, 0.08, 0.06};
+  return b;
+}
 
 g1_power_model g1_power_unitree() {
   g1_power_model m;
@@ -107,14 +134,21 @@ g1_power_model g1_power_unitree() {
 bool g1_walker::available() { return mujoco_robot::available() && g1_walk_policy::available(); }
 
 g1_walker::g1_walker(const g1_walker_options &o)
-    : _robot(robot_options(o)), _ctl(o.limits, o.correction, o.stand), _terrain(o.terrain),
-      _floor_height(o.terrain ? 0.0 : o.floor_height), _power_model(o.power) {
+    : _robot(robot_options(o)),
+      _ctl(o.limits, o.correction, o.stand, o.network ? *o.network : g1_network_rlgym()),
+      _terrain(o.terrain), _floor_height(o.terrain ? 0.0 : o.floor_height), _power_model(o.power),
+      _getup_settle(o.getup_settle) {
   bool power_ok = o.power.idle >= 0.0 && std::isfinite(o.power.idle);
   for (const double b : o.power.copper)
     power_ok = power_ok && b >= 0.0 && std::isfinite(b);
   if (!power_ok)
     throw cvc::physics_error("g1_walker: the power model's idle draw and copper losses must be "
                              "finite and >= 0");
+  if (o.getup) {
+    if (!(o.getup_settle >= 0.0 && std::isfinite(o.getup_settle)))
+      throw cvc::physics_error("g1_walker: getup_settle must be finite and >= 0");
+    _getup.emplace(*o.getup);
+  }
   for (int i = 0; i < g1_joint_count; ++i) {
     const int a = _robot.actuator(g1_joint_name(i));
     if (a < 0 || _robot.mode(a) != actuator_mode::position)
@@ -144,6 +178,8 @@ g1_walker::g1_walker(const g1_walker_options &o)
 void g1_walker::reset(double x, double y, double yaw) {
   _robot.reset(x, y, yaw);
   _ctl.reset();
+  _rising = false;
+  _rise_time = _risen = 0.0;
   _steps = 0;
   _energy = {};
   _power = 0.0;
@@ -168,10 +204,21 @@ void g1_walker::advance(int steps) {
   std::vector<double> v0 = _robot.qvel();
   for (int i = 0; i < steps; ++i) {
     if (_steps % kSubsteps == 0) {
-      const g1_joints targets = _ctl.control(observe());
+      // Fallen, it gets up from where it lies, on the get-up policy's servos.
+      if (_getup && !_rising && fallen()) {
+        _rising = true;
+        _rise_time = _risen = 0.0;
+        _getup->reset(joint_angles());
+        const walk_servo &servo = g1_walk_policy::servo();
+        for (int j = 0; j < g1_joint_count; ++j)
+          if (_robot.kp(_act[j]) != servo.kp[j] || _robot.kd(_act[j]) != servo.kd[j])
+            _robot.set_gains(_act[j], servo.kp[j], servo.kd[j]);
+      }
+      const g1_joints targets = _rising ? rise() : _ctl.control(observe());
       for (int j = 0; j < g1_joint_count; ++j)
         _robot.command(_act[j], targets[j]);
-      stand_gains();
+      if (!_rising)
+        stand_gains();
     }
     _robot.step();
     ++_steps;
@@ -212,6 +259,34 @@ void g1_walker::stand_gains() {
     if (_robot.kp(_act[j]) != kp || _robot.kd(_act[j]) != kd)
       _robot.set_gains(_act[j], kp, kd);
   }
+}
+
+g1_joints g1_walker::rise() {
+  const double dt = g1_walk_policy::control_period;
+  const walk_observation o = observe();
+  _rise_time += dt;
+  const vec3 p = _robot.base_position(), v = _robot.base_velocity();
+  const double ground = ground_at(p.x, p.y);
+  const quat r = _robot.body_rotation(_torso);
+  const bool up = std::isfinite(ground) && p.z - ground > kStandHeight &&
+                  1.0 - 2.0 * (r.x * r.x + r.y * r.y) > kStandUpZ &&
+                  std::sqrt(dot(v, v)) < kStandSpeed;
+  _risen = up ? _risen + dt : 0.0;
+  if (_risen < _getup_settle || !up)
+    return _getup->act(o);
+  // Up: the walking controller again, from its start, standing (in the stand mode) in the stance
+  // the robot got up into, eased into from the get-up policy's last leg targets; with the command
+  // it was given.
+  _rising = false;
+  _rise_time = _risen = 0.0;
+  const vec3 target = _ctl.target();
+  g1_legs legs{};
+  for (int j = 0; j < g1_leg_joint_count; ++j) // the get-up policy drives the legs first, in order
+    legs[j] = g1_walk_policy::servo().pose[j] +
+              g1_getup_policy::action_scale * _getup->last_action()[static_cast<std::size_t>(j)];
+  _ctl.reset_standing(o, legs);
+  _ctl.set_command(target.x, target.y, target.z);
+  return _ctl.control(o);
 }
 
 void g1_walker::step(int periods) {
@@ -268,12 +343,44 @@ g1_joints g1_walker::joint_angles() const {
   return a;
 }
 
+void g1_walker::pose(const vec3 &pelvis, const quat &rotation, const g1_joints &q,
+                     const vec3 &velocity, const vec3 &spin, const g1_joints *rates) {
+  std::vector<double> x = _robot.qpos(); // the robot's, then the slots'
+  x.resize(static_cast<std::size_t>(_robot.nq()));
+  std::vector<double> v(static_cast<std::size_t>(_robot.nv()), 0.0);
+  const std::size_t b = static_cast<std::size_t>(_robot.base_qpos()); // the pelvis's free joint
+  const std::size_t bv = static_cast<std::size_t>(_robot.base_qvel());
+  x[b] = pelvis.x, x[b + 1] = pelvis.y, x[b + 2] = pelvis.z;
+  x[b + 3] = rotation.w, x[b + 4] = rotation.x, x[b + 5] = rotation.y, x[b + 6] = rotation.z;
+  for (int i = 0; i < g1_joint_count; ++i)
+    x[static_cast<std::size_t>(_qpos[i])] = q[i];
+  v[bv] = velocity.x, v[bv + 1] = velocity.y, v[bv + 2] = velocity.z;
+  // A free joint's angular velocity is in its body's frame: the world's SPIN turned by ROTATION's
+  // conjugate (w, r): v + 2 r x (r x v + w v).
+  const double n = std::sqrt(rotation.w * rotation.w + rotation.x * rotation.x +
+                             rotation.y * rotation.y + rotation.z * rotation.z);
+  if (n > 0.0) {
+    const double w = rotation.w / n, rx = -rotation.x / n, ry = -rotation.y / n,
+                 rz = -rotation.z / n;
+    const double cx = ry * spin.z - rz * spin.y + w * spin.x,
+                 cy = rz * spin.x - rx * spin.z + w * spin.y,
+                 cz = rx * spin.y - ry * spin.x + w * spin.z;
+    v[bv + 3] = spin.x + 2.0 * (ry * cz - rz * cy);
+    v[bv + 4] = spin.y + 2.0 * (rz * cx - rx * cz);
+    v[bv + 5] = spin.z + 2.0 * (rx * cy - ry * cx);
+  }
+  if (rates)
+    for (int i = 0; i < g1_joint_count; ++i)
+      v[static_cast<std::size_t>(_qvel[i])] = (*rates)[i];
+  _robot.set_state(x, v);
+}
+
 vec3 g1_walker::pelvis_position() const { return _robot.base_position(); }
 quat g1_walker::pelvis_rotation() const { return _robot.base_rotation(); }
 double g1_walker::time() const { return _robot.time(); }
 
 g1_walker::snapshot g1_walker::save() const {
-  return {_robot.save(), _ctl, _steps, _energy, _power};
+  return {_robot.save(), _ctl, _steps, _energy, _power, _getup, _rising, _rise_time, _risen};
 }
 
 std::uint64_t g1_walker::digest() const {
@@ -291,6 +398,12 @@ std::uint64_t g1_walker::digest() const {
   mix(s.kp.data(), s.kp.size() * sizeof(double));
   mix(s.kd.data(), s.kd.size() * sizeof(double));
   mix(&_steps, sizeof _steps);
+  if (_getup) { // only with a get-up network, so other walkers' digests are as before
+    mix(&_rising, sizeof _rising);
+    mix(&_rise_time, sizeof _rise_time);
+    mix(&_risen, sizeof _risen);
+    h = _getup->digest(h);
+  }
   return _ctl.digest(h);
 }
 
@@ -300,6 +413,11 @@ void g1_walker::restore(const snapshot &s) {
   _steps = s.steps;
   _energy = s.energy;
   _power = s.power;
+  if (_getup && s.getup && &_getup->network() == &s.getup->network())
+    _getup = s.getup;
+  _rising = _getup && s.rising;
+  _rise_time = _rising ? s.rise_time : 0.0;
+  _risen = _rising ? s.risen : 0.0;
 }
 
 } // namespace physics

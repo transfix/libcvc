@@ -1,10 +1,14 @@
+#include "snapshot_intrinsics.h" // restore_options, register_snapshot_intrinsics
+
 #include <algorithm> // §12 enforce_channel_policy: std::find over the declared/global channel lists
+#include <array>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/make_shared.hpp>
 #include <boost/property_tree/json_parser/error.hpp>
 #include <cassert>
+#include <cctype> // msg-send: a content type's case
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -17,6 +21,7 @@
 #include <cvc/state/state_exec/async_scheduler.h> // ps: the caller's group, left out of its merge
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h> // payload_type_name
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
@@ -28,6 +33,8 @@
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8: state-info, state-set-typed
+#include <cvc/state/state_exec/stdio_pump.h>    // IO-2: default_stdio_policy
+#include <cvc/state/state_exec/value_cbor.h>    // msg-send: a value that is data, as CBOR
 #include <cvc/state/state_json.h>
 #include <iostream>
 #include <limits>
@@ -63,18 +70,6 @@ const std::string &as_string(const value_t &v, const char *name) {
     return *s;
   throw std::runtime_error(std::string(name) + ": expected string, got " + v.type_name());
 }
-
-// A message payload may be TEXT (string) or BINARY (bytes); both are std::string byte buffers under
-// the hood. Return the raw bytes of either and reject anything else. `is_bytes_value` distinguishes
-// the two so a caller can tag the content type / route to the bytes wire field.
-const std::string &as_string_or_bytes(const value_t &v, const char *name) {
-  if (auto *s = std::get_if<std::string>(&v.v))
-    return *s;
-  if (auto *b = std::get_if<bytes_value>(&v.v))
-    return b->data;
-  throw std::runtime_error(std::string(name) + ": expected string or bytes, got " + v.type_name());
-}
-bool is_bytes_value(const value_t &v) { return std::get_if<bytes_value>(&v.v) != nullptr; }
 
 int64_t as_int(const value_t &v, const char *name) {
   if (auto *i = std::get_if<int64_t>(&v.v))
@@ -335,51 +330,62 @@ value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> a
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 
-// (state-incr path [delta]): adds `delta` (default 1) to the node's number and returns the new one.
-// An absent or empty node counts as 0. The node's text is read as a DSL number token
-// (detail::read_number_text); anything else is a ValueError and the node is left as it was. An int
-// plus an int stays an int (an overflow is an ArithmeticError); otherwise the sum is a float,
-// stored in its shortest round-trip form. The node keeps a type the sum still fits
+// (state-incr path [delta]): adds `delta` (default 1) to the node's number and returns the new one;
+// (state-fetch-incr path [delta]) does the same and returns the number it held before (x++ on
+// @path, where state-incr is ++x). An absent or empty node counts as 0. The node's text is read as
+// a DSL number token (detail::read_number_text); anything else is a ValueError and the node is left
+// as it was. An int plus an int stays an int (an overflow is an ArithmeticError); otherwise the sum
+// is a float, stored in its shortest round-trip form. The node keeps a type the sum still fits
 // (atomic_value_type): an int counter stays an int, and one bumped by 0.5 becomes text.
-value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> args) {
+static value_t state_add(intrinsics_context *ctx, std::span<const value_t> args, const char *who,
+                         bool fetch) {
   if (args.empty() || args.size() > 2)
-    throw std::runtime_error("state-incr: expected 1 or 2 argument(s), got " +
+    throw std::runtime_error(std::string(who) + ": expected 1 or 2 argument(s), got " +
                              std::to_string(args.size()));
-  require_root(ctx, "state-incr");
-  const auto &path = as_string(args[0], "state-incr");
+  require_root(ctx, who);
+  const auto &path = as_string(args[0], who);
   value_t delta(int64_t(1));
   if (args.size() == 2) {
     if (!std::holds_alternative<int64_t>(args[1].v) && !std::holds_alternative<double>(args[1].v))
-      throw dsl_error("ValueError",
-                      "state-incr: the delta must be a number, got " + args[1].type_name());
+      throw dsl_error("ValueError", std::string(who) + ": the delta must be a number, got " +
+                                        args[1].type_name());
     delta = args[1];
   }
-  value_t result;
+  value_t result, before; // the sum, and the number it was added to
   chain_pins pins(ctx->pin_scratch);
   const auto add = [&](const std::string &old) {
     value_t cur(int64_t(0));
     if (!old.empty()) {
       std::optional<value_t> number = detail::read_number_text(old);
       if (!number)
-        throw dsl_error("ValueError", "state-incr: not a number: '" + old + "'");
+        throw dsl_error("ValueError", std::string(who) + ": not a number: '" + old + "'");
       cur = std::move(*number);
     }
+    before = cur;
     const auto *a = std::get_if<int64_t>(&cur.v);
     const auto *b = std::get_if<int64_t>(&delta.v);
     if (a && b) {
       if ((*b > 0 && *a > std::numeric_limits<int64_t>::max() - *b) ||
           (*b < 0 && *a < std::numeric_limits<int64_t>::min() - *b))
-        throw dsl_error("ArithmeticError",
-                        "state-incr: integer overflow: " + old + " + " + std::to_string(*b));
+        throw dsl_error("ArithmeticError", std::string(who) + ": integer overflow: " + old + " + " +
+                                               std::to_string(*b));
       result = value_t(*a + *b);
       return std::to_string(*a + *b);
     }
-    const double sum = as_number(cur, "state-incr") + as_number(delta, "state-incr");
+    const double sum = as_number(cur, who) + as_number(delta, who);
     result = value_t(sum);
     return format_number_shortest(sum);
   };
   atomic_node(ctx, path, pins)->updateValue(add, atomic_value_type);
-  return result;
+  return fetch ? before : result;
+}
+
+value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> args) {
+  return state_add(ctx, args, "state-incr", false);
+}
+
+value_t intrinsic_state_fetch_incr(intrinsics_context *ctx, std::span<const value_t> args) {
+  return state_add(ctx, args, "state-fetch-incr", true);
 }
 
 value_t intrinsic_state_children(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -546,9 +552,11 @@ value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   // is opaque octets backed by std::string, the sanctioned home for HTTP octet-stream bodies).
   if (const std::string *s = boost::any_cast<std::string>(&d))
     return make_bytes(*s);
+  // A volume or a mesh is named as the verbs that make one name it ("cvc::volume",
+  // "cvc::geometry"); type-of names its kind (data_kind.h).
   auto obj = std::make_shared<data_object>();
   obj->payload = d;
-  obj->type_name = d.type().name();
+  obj->type_name = payload_type_name(d);
   return value_t(std::move(obj));
 }
 
@@ -1008,10 +1016,10 @@ value_t intrinsic_state_unwatch(intrinsics_context *ctx, std::span<const value_t
 // ---------------------------------------------------------------------------
 
 // A spawned child's options from its parent's call (`who` names the intrinsic): its name and
-// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, parent,
-// clamped priority and floor (design 7.2). `share_account`: the parent's frame account too (spawn);
-// a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was clamped,
-// which the caller counts (note_priority_clamped) once the spawn goes ahead.
+// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, caps,
+// parent, clamped priority and floor (design 7.2). `share_account`: the parent's frame account too
+// (spawn); a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was
+// clamped, which the caller counts (note_priority_clamped) once the spawn goes ahead.
 execute_options child_options(intrinsics_context *ctx, std::span<const value_t> args,
                               const char *who, bool share_account, bool &clamped) {
   execute_options opts;
@@ -1022,16 +1030,24 @@ execute_options child_options(intrinsics_context *ctx, std::span<const value_t> 
   opts.uid = ctx->uid;
   // A child keeps its parent's owner (design 7.2; td 5 item 6), so a host's kill_owner reaps it.
   const process_ptr &running = ctx->sched->current_process();
-  if (running) {
-    opts.owner = running->owner;
-    opts.owner_root = running->owner_root;
+  const process *parent = running ? running.get() : ctx->proc.get();
+  if (parent) {
+    opts.owner = parent->owner;
+    opts.owner_root = parent->owner_root;
+    opts.stdio = parent->stdio; // IO-2: its stdin, stdout and stderr (spawn-opts overrides)
     if (share_account)
-      opts.account = running->account; // and its frame budget (an Ariadne mount's)
-  } else if (ctx->proc) {
-    opts.owner = ctx->proc->owner;
-    opts.owner_root = ctx->proc->owner_root;
-    if (share_account)
-      opts.account = ctx->proc->account;
+      opts.account = parent->account; // and its frame budget (an Ariadne mount's)
+    // And its caps, each as the child's own, counted from nothing, as fork copies them: a capped
+    // program can't leave its caps by spawning, and no argument of either spawn sets one. The
+    // charge rate of its async calls too, which a cheaper rate would stretch max_steps by.
+    // max_alloc_bytes and heap_check_steps are the tree's, as for any process the scheduler takes.
+    opts.max_steps = parent->max_steps;
+    opts.max_time = parent->max_time;
+    opts.max_step_time = parent->max_step_time;
+    opts.max_memory = parent->max_memory;
+    opts.max_messages = parent->max_messages;
+    opts.max_message_bytes = parent->max_message_bytes;
+    opts.async_steps_per_cpu_ms = parent->async_steps_per_cpu_ms;
   }
   // Its parent, and its priority and floor (design 7.2). A host's spawn, with no process
   // stepping, is unchecked, as a host's calls are.
@@ -1055,19 +1071,20 @@ execute_options child_options(intrinsics_context *ctx, std::span<const value_t> 
   return opts;
 }
 
-value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) {
-  expect_min(args, 1, "spawn");
-  require_sched(ctx, "spawn");
-  auto &script = as_string(args[0], "spawn");
-  bool clamped = false;
-  execute_options opts = child_options(ctx, args, "spawn", /*share_account=*/true, clamped);
+// spawn's child once its options are made.
+value_t spawn_with(intrinsics_context *ctx, const std::string &script, execute_options opts,
+                   bool clamped) {
   if (clamped)
     ctx->sched->note_priority_clamped();
   // The host's spawn context (td 4.15) gives the child an environment and a context of its own,
-  // which the child's process keeps alive. Without one the child gets the bare builtins.
+  // which the child's process keeps alive. Without one the child gets the bare builtins, unless
+  // its stdio is bound: the bare builtins' print never reads a binding, so that child gets the
+  // plain intrinsics' context (as spawn-isolated's child does), and its print goes where it was
+  // sent.
   std::function<void(int)> spawned;
-  if (ctx->spawn_context) {
-    spawn_setup s = ctx->spawn_context(*ctx);
+  const bool bound = opts.stdio && opts.stdio->any_bound();
+  if (ctx->spawn_context || bound) {
+    spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
     opts.env = std::move(s.env);
     opts.keep_alive = std::move(s.context);
     opts.root_path = ctx->root_path;
@@ -1077,6 +1094,74 @@ value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) 
   if (spawned && pid >= 0)
     spawned(pid);
   return value_t(static_cast<int64_t>(pid));
+}
+
+value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_min(args, 1, "spawn");
+  require_sched(ctx, "spawn");
+  auto &script = as_string(args[0], "spawn");
+  bool clamped = false;
+  execute_options opts = child_options(ctx, args, "spawn", /*share_account=*/true, clamped);
+  return spawn_with(ctx, script, std::move(opts), clamped);
+}
+
+// IO-2: spawn-opts' and spawn-isolated-opts' options dict (IO-Q1 (a)): {stdio name priority},
+// and args for spawn-isolated-opts. Anything else raises: a misspelt option never passes unseen.
+struct spawn_opts_given {
+  const value_t *stdio = nullptr;
+  std::optional<std::string> name;
+  std::optional<int64_t> priority;
+  const value_t *args = nullptr;
+};
+
+spawn_opts_given read_spawn_opts(const value_t &o, const char *who, bool isolated) {
+  const dict_ptr *d = std::get_if<dict_ptr>(&o.v);
+  if (!d)
+    throw dsl_error("TypeError",
+                    std::string(who) + ": expected its options dict first, got " + o.type_name());
+  spawn_opts_given out;
+  if (*d)
+    for (const auto &[k, v] : **d) {
+      if (k == "stdio")
+        out.stdio = &v;
+      else if (k == "name")
+        out.name = as_string(v, who);
+      else if (k == "priority")
+        out.priority = as_int(v, who);
+      else if (k == "args" && isolated)
+        out.args = &v;
+      else
+        throw dsl_error(
+            "ValueError",
+            std::string(who) + ": unknown option '" + k + "' (it takes " +
+                (isolated ? "stdio, name, priority and args" : "stdio, name and priority") + ")");
+    }
+  return out;
+}
+
+// child_options' arguments from the options: (script [name] [priority]), as spawn's.
+std::vector<value_t> spawn_opts_args(const value_t &script, const spawn_opts_given &o) {
+  std::vector<value_t> args{script};
+  if (o.name || o.priority)
+    args.emplace_back(o.name.value_or(std::string()));
+  if (o.priority)
+    args.emplace_back(*o.priority);
+  return args;
+}
+
+// (spawn-opts opts script) (IO-2): spawn with options. opts' "stdio" rebinds the child's names
+// (parse_spawn_stdio); "name" and "priority" are spawn's.
+value_t intrinsic_spawn_opts(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 2, "spawn-opts");
+  require_sched(ctx, "spawn-opts");
+  const spawn_opts_given o = read_spawn_opts(args[0], "spawn-opts", /*isolated=*/false);
+  const std::string &script = as_string(args[1], "spawn-opts");
+  const std::vector<value_t> cargs = spawn_opts_args(args[1], o);
+  bool clamped = false;
+  execute_options opts = child_options(ctx, cargs, "spawn-opts", /*share_account=*/true, clamped);
+  if (o.stdio)
+    opts.stdio = parse_spawn_stdio(ctx, *o.stdio, opts.stdio, "spawn-opts");
+  return spawn_with(ctx, script, std::move(opts), clamped);
 }
 
 namespace {
@@ -1161,8 +1246,9 @@ environment_ptr isolated_args_base(scheduler_base &sched) {
 // get that too, so the two give the same results, SI-1). Its account is its own, and it never
 // moves (no rebind, whatever spawn_setup::movable says).
 int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, execute_options opts,
-                        std::optional<value_t> args) {
-  note_isolated_fallback(ctx->sched->resolved(), opts.owner);
+                        std::optional<value_t> args, bool bound = false) {
+  if (!bound)
+    note_isolated_fallback(ctx->sched->resolved(), opts.owner);
   spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
   opts.env = std::move(s.env);
   opts.keep_alive = std::move(s.context);
@@ -1187,6 +1273,33 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
 // as state-data-set copies (the caller's data work: a closure at any depth raises before anything
 // is drawn or posted, IS-4). With a spawn set for the caller's owner the set places it in one of
 // its groups; without one it runs here. The pid comes back at once, or when the copy ends.
+// spawn-isolated's child once its options are made: placed by its owner's spawn set, else here,
+// with `child_args` copied first (when given). A child bound to a channel (IO-2) runs here too:
+// its keys are this group's, and a set would place it in another.
+value_t spawn_isolated_with(intrinsics_context *ctx, exec_context *cx, const std::string &script,
+                            execute_options opts, bool clamped, const value_t *child_args) {
+  const bool bound = opts.stdio && (opts.stdio->in.k == stdio_slot::kind::channel ||
+                                    opts.stdio->out.k == stdio_slot::kind::channel ||
+                                    opts.stdio->err.k == stdio_slot::kind::channel);
+  auto place = [ctx, script = script, opts = std::move(opts), clamped,
+                bound](std::optional<value_t> copied) mutable -> value_t {
+    if (clamped)
+      ctx->sched->note_priority_clamped();
+    exec_router *const router = ctx->sched->app_router();
+    if (router && !opts.owner.empty() && !bound)
+      if (const std::shared_ptr<detail::spawn_targets> set = router->spawn_targets_of(opts.owner))
+        return value_t(static_cast<int64_t>(set->place(
+            detail::spawn_request{std::move(script), std::move(opts), std::move(copied), ctx})));
+    return value_t(static_cast<int64_t>(
+        spawn_isolated_here(ctx, script, std::move(opts), std::move(copied), bound)));
+  };
+  if (!child_args)
+    return place(std::nullopt);
+  return run_data_job(
+      cx, std::make_unique<isolated_args_job>(*child_args),
+      [place = std::move(place)](value_t copy) mutable { return place(std::move(copy)); });
+}
+
 value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
   expect_min(args, 1, "spawn-isolated");
   if (args.size() > 4)
@@ -1197,38 +1310,47 @@ value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
   bool clamped = false;
   execute_options opts =
       child_options(ctx, args, "spawn-isolated", /*share_account=*/false, clamped);
-  auto place = [ctx, script = script, opts = std::move(opts),
-                clamped](std::optional<value_t> copied) mutable -> value_t {
-    if (clamped)
-      ctx->sched->note_priority_clamped();
-    exec_router *const router = ctx->sched->app_router();
-    if (router && !opts.owner.empty())
-      if (const std::shared_ptr<detail::spawn_targets> set = router->spawn_targets_of(opts.owner))
-        return value_t(static_cast<int64_t>(set->place(
-            detail::spawn_request{std::move(script), std::move(opts), std::move(copied), ctx})));
-    return value_t(
-        static_cast<int64_t>(spawn_isolated_here(ctx, script, std::move(opts), std::move(copied))));
-  };
-  if (args.size() < 4)
-    return place(std::nullopt);
-  return run_data_job(
-      args.context(), std::make_unique<isolated_args_job>(args[3]),
-      [place = std::move(place)](value_t copy) mutable { return place(std::move(copy)); });
+  return spawn_isolated_with(ctx, args.context(), script, std::move(opts), clamped,
+                             args.size() < 4 ? nullptr : &args[3]);
 }
 
-value_t intrinsic_fork(intrinsics_context *ctx, std::span<const value_t> args) {
+// (spawn-isolated-opts opts script) (IO-2): spawn-isolated with options: spawn-opts' and "args",
+// bound as `args` in the child's fresh env (copied as spawn-isolated copies its fourth argument).
+value_t intrinsic_spawn_isolated_opts(intrinsics_context *ctx, call_args args) {
+  expect_exact(args, 2, "spawn-isolated-opts");
+  require_sched(ctx, "spawn-isolated-opts");
+  const spawn_opts_given o = read_spawn_opts(args[0], "spawn-isolated-opts", /*isolated=*/true);
+  const std::string &script = as_string(args[1], "spawn-isolated-opts");
+  const std::vector<value_t> cargs = spawn_opts_args(args[1], o);
+  bool clamped = false;
+  execute_options opts =
+      child_options(ctx, cargs, "spawn-isolated-opts", /*share_account=*/false, clamped);
+  if (o.stdio)
+    opts.stdio = parse_spawn_stdio(ctx, *o.stdio, opts.stdio, "spawn-isolated-opts");
+  return spawn_isolated_with(ctx, args.context(), script, std::move(opts), clamped, o.args);
+}
+
+value_t intrinsic_fork(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 0, "fork");
   require_sched(ctx, "fork");
   // The running process forks (td B28): its context's pid only when no step runs (a host's
   // context, as pycvc's and Ariadne's, has a placeholder pid).
   int pid = ctx->sched->current_pid();
-  if (pid < 0)
+  const bool stepping = pid >= 0;
+  if (!stepping)
     pid = ctx->pid;
   // Inside with-lock the child would run in sections it doesn't hold (design 5.11). The mirror is
   // read directly: asking for the home would make one for a scheduler that never locked.
   if (const process_ptr &p = ctx->sched->current_process(); p && detail::lock_home::holds_locks(*p))
     throw dsl_error("LockError", "fork: not inside with-lock", "dsl",
                     {{"reason", value_t(std::string("fork"))}});
+  // Inside a data job's step (a native's job calling fork on the native stack, as a host's script
+  // slice can, or a generator's body): the running process's top frame waits on that job, which
+  // a child could not finish, so the child would finish the call with 0 and run the rest of the
+  // program a second time. The schedulers refuse it too (fork returns -1); this says why.
+  if (const exec_context *cx = args.context(); stepping && cx && cx->data_jobs > 0)
+    throw dsl_error("RuntimeError", "fork: not inside a native function's data job", "dsl",
+                    {{"reason", value_t(std::string("data-job"))}});
   int child = ctx->sched->fork(pid);
   if (child >= 0 && ctx->on_child)
     ctx->on_child(child);
@@ -1875,6 +1997,12 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
   if (granted_read_only)
     *granted_read_only = false;
   const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
+  // IO-1: `<key>#send` is where a sender parked on a full channel waits (channel_flow.h): the
+  // scheduler's own, so no program may send, receive, count or close on it.
+  if (detail::is_send_wait_key(key))
+    throw dsl_error("ValueError", "msg-*: '" + channel +
+                                      "' is the key a sender parked on a full channel waits on "
+                                      "(it ends in #send), which only the scheduler uses");
   // Only a private-by-prefix channel (not a '#'-runtime channel, not a '/'-global, non-empty root)
   // can carry a planted grant link; if one is planted, follow it to the granted target's key.
   if (ctx && ctx->root && !ctx->root_path.empty() && channel.find('#') == std::string::npos &&
@@ -1911,6 +2039,8 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
     return;
   if (channel.find('#') != std::string::npos)
     return; // runtime-internal channel (tick/key/pointer) — never enforced
+  if (is_stdio_name(channel))
+    return; // IO-2: stdin, stdout and stderr are reserved, bound or not (ARIADNE.md §8)
   const channel_policy &p = *ctx->channels;
   if (!channel.empty() && channel.front() == '/') {
     const std::string g = channel.substr(1);
@@ -1932,10 +2062,400 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
                            "' (add it to the channels: block, or relax lint.channels)");
 }
 
-value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> args) {
+// What msg-send can't carry in `v`, after encode_cbor refused it: the type of its first closure,
+// native function, generator or host object, with " (nested in a list)" or " (nested in a dict)"
+// below the top; or empty when the refusal was the nesting itself, past kMaxCborDepth (a list that
+// holds itself is one). The walk keeps encode_cbor's order, so it names what that met first, and it
+// stops at the depth encode_cbor stops at.
+std::optional<std::string> unsendable_part(const value_t &v, const char *in, int depth) {
+  if (depth > kMaxCborDepth)
+    return std::string();
+  if (const list_ptr *l = std::get_if<list_ptr>(&v.v)) {
+    if (*l)
+      for (const value_t &e : **l)
+        if (std::optional<std::string> why = unsendable_part(e, "list", depth + 1))
+          return why;
+    return std::nullopt;
+  }
+  if (const dict_ptr *d = std::get_if<dict_ptr>(&v.v)) {
+    if (*d)
+      for (const auto &kv : **d)
+        if (std::optional<std::string> why = unsendable_part(kv.second, "dict", depth + 1))
+          return why;
+    return std::nullopt;
+  }
+  if (std::holds_alternative<closure_ptr>(v.v) || std::holds_alternative<native_fn>(v.v) ||
+      std::holds_alternative<generator_ptr>(v.v) || std::holds_alternative<data_object_ptr>(v.v))
+    return v.type_name() + (in ? std::string(" (nested in a ") + in + ")" : std::string());
+  return std::nullopt;
+}
+
+// Whether a media type names CBOR: application/cbor, or any type with the +cbor suffix (RFC 6839).
+// Case is ignored, and so are parameters after a ';'.
+bool is_cbor_media_type(std::string_view type) {
+  type = type.substr(0, type.find(';'));
+  while (!type.empty() && (type.back() == ' ' || type.back() == '\t'))
+    type.remove_suffix(1);
+  std::string t(type);
+  std::transform(t.begin(), t.end(), t.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return t == "application/cbor" || (t.size() > 5 && t.ends_with("+cbor"));
+}
+
+// IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
+// capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
+// A document that declares none costs one empty() check. IO-1b: its copies' own policies go
+// first, so a `wait` copy no program has named yet paces the first send. The copies were checked
+// once, in the declaring document's scope, when it loaded (Runtime::set_channel_flow): a program
+// that sends here, a sandboxed one through a grant included, gets them, and its send is never
+// refused for one.
+void declare_flow(intrinsics_context *ctx, const std::string &key) {
+  if (!ctx->channels || ctx->channels->flow.empty())
+    return;
+  const auto &flow = ctx->channels->flow;
+  for (const auto &[k, policy] : flow)
+    if (k == key) {
+      for (const std::string &c : policy.copies) {
+        for (const auto &[ck, cp] : flow)
+          if (ck == c) {
+            ctx->sched->declare_channel(c, cp);
+            break;
+          }
+      }
+      ctx->sched->declare_channel(key, policy);
+      return;
+    }
+}
+
+// {status "error" path reason <why>}: a send a channel refused (IO-1: closed or full), or the
+// key's home did (ingress full). `path` is the channel as the program named it.
+value_t refused_send(const std::string &path, const char *why) {
+  return make_dict({{"status", value_t(std::string("error"))},
+                    {"path", value_t(path)},
+                    {"reason", value_t(std::string(why))}});
+}
+
+// What a msg-send sends, made and checked before anything is sent or counted: on a channel, and
+// through a bound stdout or stderr (IO-2), the same rule. A string is text, bytes are bytes, and
+// any other value that is data (nil, bool, int, float, symbol, list, dict, and strings and bytes
+// inside them) is its CBOR (value_cbor.h, symbols as themselves), labelled application/cbor.
+struct sent_payload {
+  const value_t &value;     // the call's argument
+  std::string cbor;         // its CBOR; empty for a string or bytes
+  std::string content_type; // the call's, or the default for its type
+  // What a receiver gets as the envelope's payload: the value sent, with its type. A list or dict
+  // is the one its CBOR decodes to, not the sender's: a receiver gets what a receiver across the
+  // state bus would, shares nothing with the sender, and may run on another group's thread (a key
+  // homed elsewhere is posted there as it is).
+  value_t received;
+
+  bool text() const { return std::holds_alternative<std::string>(value.v); }
+  // What the state bus carries, a byte capacity counts and max_message_bytes adds.
+  const std::string &bytes() const {
+    if (const auto *s = std::get_if<std::string>(&value.v))
+      return *s;
+    if (const auto *b = std::get_if<bytes_value>(&value.v))
+      return b->data;
+    return cbor;
+  }
+};
+
+// (msg-send channel payload [content-type])'s payload. A closure, native function, generator or
+// host object is not data: a TypeError. A list or dict nested too deep, and a content type that
+// doesn't say CBOR for a value sent as CBOR, are a ValueError.
+sent_payload payload_to_send(call_args args) {
+  sent_payload p{args[1], {}, {}, args[1]};
+  const bool raw = std::holds_alternative<bytes_value>(p.value.v);
+  const bool typed = !p.text() && !raw;
+  if (typed) {
+    const cbor_options opts{/*handles=*/nullptr, /*symbols=*/true};
+    try {
+      p.cbor = encode_cbor(p.value, opts);
+      // Now, not once it is sent: the decoder refuses a symbol at the depth the encoder allows.
+      if (std::holds_alternative<list_ptr>(p.value.v) ||
+          std::holds_alternative<dict_ptr>(p.value.v))
+        p.received = decode_cbor(p.cbor, opts);
+    } catch (const std::invalid_argument &e) {
+      const std::optional<std::string> part = unsendable_part(p.value, nullptr, 0);
+      if (part && !part->empty())
+        throw dsl_error("TypeError", "msg-send: a " + *part +
+                                         " can't be sent: a message is data (nil, bool, int, "
+                                         "float, string, bytes, symbol, list or dict)");
+      throw dsl_error("ValueError", std::string("msg-send: ") + e.what());
+    }
+  }
+  p.content_type = p.text() ? "text/plain" : raw ? "application/octet-stream" : "application/cbor";
+  if (args.size() > 2) {
+    p.content_type = as_string(args[2], "msg-send");
+    if (typed && !is_cbor_media_type(p.content_type))
+      throw dsl_error("ValueError", "msg-send: a " + p.value.type_name() +
+                                        " is sent as CBOR, so its content type is "
+                                        "application/cbor or ends in +cbor, not '" +
+                                        p.content_type + "'");
+  }
+  return p;
+}
+
+// Why a send of `bytes` on `key` (`path` as the program named it) waits. IO-1b's default 12:
+// for a channel with tee: copies, which one is full, by its key, or the senders parked before it;
+// any other channel is full itself (IO-1's D6b text).
+std::string why_send_waits(const scheduler_base &sched, const std::string &key,
+                           const std::string &path, std::size_t bytes) {
+  const std::string full = "the channel '" + path + "' is full and waits for room (full: wait)";
+  const channel_stats ps = sched.get_channel_stats(key);
+  if (ps.policy.copies.empty())
+    return full;
+  const auto no_room = [bytes](const channel_stats &s) {
+    if (s.closed || !s.declared || s.policy.full != channel_full::wait || s.queued == 0)
+      return false;
+    return s.policy.bytes ? s.bytes + bytes > s.policy.capacity : s.queued >= s.policy.capacity;
+  };
+  if (no_room(ps))
+    return full;
+  for (const std::string &c : ps.policy.copies)
+    if (no_room(sched.get_channel_stats(c)))
+      return "the channel '" + path + "' copies (tee:) into '" + c +
+             "', which is full and waits for room (full: wait)";
+  return "senders parked before this one wait on the channel '" + path +
+         "' (full: wait, here or in a tee: copy)";
+}
+
+// ---------------------------------------------------------------------------
+// IO-2: stdin, stdout and stderr (stdio_binding.h; docs/roadmap/ARIADNE_STDIO.md 5.1, 5.2)
+// ---------------------------------------------------------------------------
+
+// The binding of the process an intrinsic speaks for (running_process), or null: today's path.
+stdio_ptr binding_of(const intrinsics_context *ctx) {
+  const process *p = running_process(ctx);
+  return p ? p->stdio : nullptr;
+}
+
+// A slot's use: a host-owned key's first declares design 6.4's default policy on it (so a program
+// that never touches a name keeps IO-1's undeclared path, R8); a document's own channel gets its
+// declared policy, as a msg verb's use does (declare_flow).
+void use_slot(intrinsics_context *ctx, const stdio_binding &b, stdio_name n) {
+  const stdio_slot &s = b[n];
+  if (s.k != stdio_slot::kind::channel || !ctx->sched)
+    return;
+  if (s.host_owned) {
+    if (b.mark_used(n))
+      ctx->sched->declare_channel(s.key, default_stdio_policy(n));
+    return;
+  }
+  b.mark_used(n);
+  declare_flow(ctx, s.key);
+}
+
+// A msg verb's channel `name` when it is a stdio name this process has bound: its slot, with
+// `which` and `hold` (the binding, kept alive) set. Null for every other name, and for a name
+// that keeps today's path: an ordinary channel under the process's root.
+const stdio_slot *bound_name(const intrinsics_context *ctx, const std::string &name,
+                             stdio_name &which, stdio_ptr &hold) {
+  if (!parse_stdio_name(name, which))
+    return nullptr;
+  hold = binding_of(ctx);
+  if (!hold || !(*hold)[which].bound())
+    return nullptr;
+  return &(*hold)[which];
+}
+
+// Through a bound name stdout and stderr are send-only, stdin receive-only (5.3 item 3).
+[[noreturn]] void wrong_direction(const char *verb, stdio_name n) {
+  throw dsl_error("PermissionError",
+                  std::string(verb) + ": this process's " + to_string(n) +
+                      (n == stdio_name::in ? " is bound for reading: it receives, never sends"
+                                           : " is bound for writing: it sends, never receives"));
+}
+
+// Count a message against the process's limits (max_messages, max_message_bytes), as msg-send
+// counts its own.
+void count_message(intrinsics_context *ctx, std::size_t bytes) {
+  process *proc = nullptr;
+  if (ctx->sched && ctx->sched->current_process())
+    proc = ctx->sched->current_process().get();
+  if (proc) {
+    proc->message_count++;
+    proc->message_bytes += bytes;
+  }
+  if (ctx->proc && ctx->proc.get() != proc) {
+    ctx->proc->message_count++;
+    ctx->proc->message_bytes += bytes;
+  }
+}
+
+// What its time limit leaves the stepping process, for a park (6.1).
+std::optional<double> park_time_left(intrinsics_context *ctx) {
+  const process_ptr &p = ctx->sched->current_process();
+  return p ? p->time_left(std::chrono::steady_clock::now()) : std::nullopt;
+}
+
+// (msg-send "stdout" payload [content-type]) through a bound name: the scheduler bus only (IO-Q7
+// (a): no state node), the envelope msg-send makes, and msg-send's replies. A null slot takes it
+// and drops it.
+value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string &path,
+                      const stdio_binding &b, stdio_name n) {
+  if (n == stdio_name::in)
+    wrong_direction("msg-send", n);
+  const sent_payload sent = payload_to_send(args);
+  const std::string &payload = sent.bytes();
+  const stdio_slot &slot = b[n];
+  if (slot.k == stdio_slot::kind::null)
+    return make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
+  require_sched(ctx, "msg-send");
+  use_slot(ctx, b, n);
+  const std::string &key = slot.key;
+  const send_gate gate = ctx->sched->check_send(key, payload.size());
+  if (gate == send_gate::closed)
+    return refused_send(path, "closed");
+  if (gate == send_gate::full)
+    return refused_send(path, "full");
+  int park_pid = -1;
+  if (gate == send_gate::park) {
+    park_pid = ctx->sched->current_pid();
+    if (park_pid < 0 || !can_await(args.context()))
+      throw dsl_error("RuntimeError",
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
+  }
+  count_message(ctx, payload.size());
+  value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                {"path", value_t(key)},
+                                {"content_type", value_t(sent.content_type)},
+                                {"payload", sent.received}});
+  value_t reply =
+      make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(key)}});
+  if (park_pid >= 0) {
+    if (!ctx->sched->park_sender(park_pid, key, std::move(envelope), std::move(reply),
+                                 park_time_left(ctx), nullptr)) // no state node (IO-Q7 (a))
+      throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
+    request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
+    return nil_value();
+  }
+  if (ctx->sched->deliver_to_receivers(key, envelope) == -1)
+    return make_dict({{"status", value_t(std::string("error"))},
+                      {"path", value_t(key)},
+                      {"reason", value_t(std::string("ingress full"))}});
+  return reply;
+}
+
+// print's or eprint's line (`which`: stdout or stderr) through a bound slot: one text/plain
+// message with its newline, as msg-send's envelope. A closed channel raises RuntimeError with its
+// code (IO-Q2 (a)); a full `wait` one parks the process, whose call raises the same way if the
+// channel closes first; where it can't park (a generator's body, a host's own call) the line goes
+// past the capacity (IO-Q3 (a)). A `drop` channel drops it and counts it; a `refuse` one raises.
+// Not counted against the message limits: print is not a message the program sends.
+void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b, stdio_name which,
+               std::string line) {
+  const stdio_slot &slot = b[which];
+  if (slot.k != stdio_slot::kind::channel || !ctx->sched)
+    return; // null
+  const char *verb = which == stdio_name::err ? "eprint" : "print";
+  use_slot(ctx, b, which);
+  const std::string &key = slot.key;
+  line += '\n';
+  const std::size_t bytes = line.size();
+  const send_gate gate = ctx->sched->check_send(key, bytes);
+  if (gate == send_gate::closed) {
+    const channel_end *end = ctx->sched->channel_closed(key);
+    throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}}));
+  }
+  if (gate == send_gate::full)
+    throw dsl_exception(stdio_refused_error(verb, key));
+  value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                {"path", value_t(key)},
+                                {"content_type", value_t(std::string("text/plain"))},
+                                {"payload", value_t(std::move(line))}});
+  if (gate == send_gate::park) {
+    const int pid = ctx->sched->current_pid();
+    if (pid >= 0 && cx && can_await(cx)) {
+      // Parked behind the room a receive makes. The symbol reply (scheduler_base::park_sender)
+      // gives the call nil once its line is queued, and raises at a close.
+      if (!ctx->sched->park_sender(pid, key, std::move(envelope), value_t(symbol{verb}),
+                                   park_time_left(ctx), nullptr)) // no state node (IO-Q7 (a))
+        throw std::runtime_error("cannot suspend process " + std::to_string(pid));
+      request_await(cx, {detail::send_wait_key(key), verb, value_t()});
+      return;
+    }
+    ctx->sched->deliver_past_capacity(key, envelope);
+    return;
+  }
+  ctx->sched->deliver_to_receivers(key, envelope);
+}
+
+// (read-line): the next stdin message's payload (a line, or a chunk in bytes mode), nil at
+// stdin's end (after a done close, or a null slot), or with no binding (today's path: a host that
+// gives a program no stdin). After any other close it raises RuntimeError with the code and
+// reason. With nothing queued it parks the process until a line comes; where it can't park (a
+// generator's body, a host's own call) it raises.
+value_t intrinsic_read_line(intrinsics_context *ctx, call_args args) {
+  expect_exact(args, 0, "read-line");
+  const stdio_ptr b = binding_of(ctx);
+  if (!b || b->in.k != stdio_slot::kind::channel || !ctx->sched)
+    return nil_value();
+  use_slot(ctx, *b, stdio_name::in);
+  const std::string &key = b->in.key;
+  const auto payload = [](const value_t &msg) -> value_t {
+    if (const dict_ptr *d = std::get_if<dict_ptr>(&msg.v)) {
+      if (*d)
+        for (const auto &[k, v] : **d)
+          if (k == "payload")
+            return v;
+      return nil_value();
+    }
+    return msg;
+  };
+  if (const std::optional<value_t> pending = ctx->sched->pop_pending_message(key))
+    return payload(*pending);
+  if (const channel_end *end = ctx->sched->channel_closed(key)) {
+    if (end->code == "done")
+      return nil_value();
+    throw dsl_exception(channel_closed_error("read-line", *end));
+  }
+  const int pid = ctx->sched->current_pid();
+  if (pid < 0 || !can_await(args.context()))
+    throw dsl_error("RuntimeError", "read-line: no line waits on stdin, and a read here can't wait "
+                                    "(in a generator's body, a native function's call, or a "
+                                    "host's own call)");
+  if (!ctx->sched->receive_message(pid, key))
+    throw std::runtime_error("cannot suspend process " + std::to_string(pid));
+  detail::await_request r{key, "read-line", value_t()};
+  r.project = "payload";
+  request_await(args.context(), std::move(r));
+  return nil_value();
+}
+
+// (stdio): the process's binding as a dict (stdio_dict).
+value_t intrinsic_stdio(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 0, "stdio");
+  return stdio_dict(binding_of(ctx));
+}
+
+// msg-stats for a null slot: nothing queued, nothing sent, never closed.
+value_t null_slot_stats() {
+  const auto zero = value_t(int64_t{0});
+  return make_dict({{"queued", zero},
+                    {"bytes", zero},
+                    {"capacity", zero},
+                    {"unit", value_t(std::string("messages"))},
+                    {"full", value_t(std::string("drop"))},
+                    {"declared", value_t(false)},
+                    {"closed", value_t(false)},
+                    {"code", value_t()},
+                    {"reason", value_t()},
+                    {"null", value_t(true)}});
+}
+
+value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   expect_min(args, 2, "msg-send");
-  require_root(ctx, "msg-send");
   auto &path = as_string(args[0], "msg-send");
+  {
+    stdio_name which;
+    stdio_ptr hold;
+    if (bound_name(ctx, path, which, hold))
+      return send_on_bound(ctx, args, path, *hold, which);
+  }
+  require_root(ctx, "msg-send");
   // §12 runtime enforcement (strict policy → throw if undeclared)
   enforce_channel_policy(ctx, path, "msg-send");
   // A channel the mount granted read-only is the document's to receive on, not to send on: refused
@@ -1946,16 +2466,31 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     throw dsl_error("PermissionError", "msg-send: the channel '" + path +
                                            "' was granted read-only (mode: ro): this document "
                                            "may receive on it, not send on it");
-  auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
-  const bool binary = is_bytes_value(args[1]);
-  std::string content_type = binary ? "application/octet-stream" : "text/plain";
-  if (args.size() > 2)
-    content_type = as_string(args[2], "msg-send");
-  // The node, made when absent so we can send to it, held with its chain across sendMessage
-  // (which reads its fullName()).
-  chain_pins pins(ctx->pin_scratch);
-  const state_ptr node = make_node(ctx, path, pins.get());
-  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
+  const sent_payload sent = payload_to_send(args);
+  const std::string &payload = sent.bytes();
+  const std::string &content_type = sent.content_type;
+  const bool text = sent.text();
+  // IO-1: a channel with a policy or an end answers first. Closed or full (refuse) is refused
+  // before anything is sent on either bus or counted; full (wait) parks the sender below, once
+  // its message is made. A key with neither is open, after one check.
+  send_gate gate = send_gate::open;
+  if (ctx->sched) {
+    declare_flow(ctx, key);
+    gate = ctx->sched->check_send(key, payload.size());
+    if (gate == send_gate::closed)
+      return refused_send(path, "closed");
+    if (gate == send_gate::full)
+      return refused_send(path, "full");
+  }
+  int park_pid = -1;
+  if (gate == send_gate::park) {
+    park_pid = ctx->sched->current_pid();
+    if (park_pid < 0 || !can_await(args.context()))
+      throw dsl_error("RuntimeError",
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
+  }
   // Update message counters on the currently executing process.
   process *proc = nullptr;
   if (ctx->sched && ctx->sched->current_process())
@@ -1969,22 +2504,86 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     ctx->proc->message_count++;
     ctx->proc->message_bytes += payload.size();
   }
+  if (park_pid >= 0) {
+    // IO-1: parked behind the room a receive makes. Its message goes on the state bus only once
+    // it is admitted (admit, below), so a bus subscriber never sees one a close, a kill or the
+    // time limit drops. Its msg-send returns {status, path} once the message is queued, or
+    // closed at a close; with a time limit it waits at most what is left of it, and its process
+    // then ends time_limit_exceeded (the action lane's cap, 6.1).
+    //
+    // The node is made now, as a send makes it, and held with its chain and the context's root
+    // until the admission, which may come in another process's step (a data job holds its pins
+    // the same way).
+    auto pins = std::make_shared<cvc::pin_vector>(root_chain(ctx));
+    const state_ptr node = make_node(ctx, path, pins.get());
+    value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                  {"path", value_t(path)},
+                                  {"content_type", value_t(content_type)},
+                                  {"payload", sent.received}}); // as an open send's (below)
+    value_t reply =
+        make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
+    // At its admission the state bus gets what an open send gives it: the text or the bytes the
+    // envelope carries, or, for any other value, the CBOR made above, which the admission keeps
+    // (the envelope then carries a value, not its bytes).
+    send_admit_fn admit = [node, pins, content_type, binary = !text,
+                           cbor = sent.cbor](value_t &msg, value_t &ack) {
+      std::string status = "error";
+      std::string resolved;
+      try {
+        const std::string *bus = &cbor;
+        if (const value_t *body = field(msg, "payload"); body && cbor.empty()) {
+          if (const auto *str = std::get_if<std::string>(&body->v))
+            bus = str;
+          else if (const auto *b = std::get_if<bytes_value>(&body->v))
+            bus = &b->data;
+        }
+        const auto result = node->sendMessage(*bus, content_type, /*hop_budget=*/64, binary);
+        status = result.status == cvc::state::send_message_result::status_kind::delivered
+                     ? "delivered"
+                     : "error";
+        resolved = result.resolved_path;
+      } catch (const std::exception &) {
+        // The state bus's send failed (an allocation): the scheduler's message still goes, as a
+        // send whose state-bus status is "error" does.
+      }
+      if (!resolved.empty()) {
+        set_field(msg, "path", value_t(resolved));
+        set_field(ack, "path", value_t(resolved));
+      }
+      set_field(msg, "status", value_t(status));
+      set_field(ack, "status", value_t(status));
+    };
+    process *proc_now =
+        ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
+    const std::optional<double> left =
+        proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
+    if (!ctx->sched->park_sender(park_pid, key, std::move(envelope), std::move(reply), left,
+                                 std::move(admit)))
+      throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
+    request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
+    return nil_value();
+  }
+  // The node, made when absent so we can send to it, held with its chain across sendMessage
+  // (which reads its fullName()).
+  chain_pins pins(ctx->pin_scratch);
+  const state_ptr node = make_node(ctx, path, pins.get());
+  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/!text);
   const std::string status_str =
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
 
-  // Deliver an ENVELOPE to receivers on this channel: {status, path, content_type, payload}. The
-  // payload keeps the ORIGINAL value type — a string stays a string, bytes stay bytes — so a
-  // (msg-recv) on this channel gets the actual binary/text data (not just the {status,path} ack it
-  // used to get). The SCHEDULER key is chroot-scoped (resolve_channel); the state-side sendMessage
-  // above stays on the raw path — the two buses are independent, as before.
+  // Deliver an ENVELOPE to receivers on this channel: {status, path, content_type, payload}, the
+  // payload as sent_payload::received has it: a string stays a string, bytes stay bytes, an int
+  // an int, and a list or dict is a copy the sender does not share. The SCHEDULER key is
+  // chroot-scoped (resolve_channel); the state-side sendMessage above stays on the raw path — the
+  // two buses are independent, as before.
   bool refused = false;
   if (ctx->sched) {
     std::vector<std::pair<std::string, value_t>> env_entries;
     env_entries.emplace_back("status", value_t(status_str));
     env_entries.emplace_back("path", value_t(result.resolved_path));
     env_entries.emplace_back("content_type", value_t(content_type));
-    env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
+    env_entries.emplace_back("payload", sent.received);
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
     refused = ctx->sched->deliver_to_receivers(key, make_dict(std::move(env_entries))) == -1;
   }
@@ -2014,8 +2613,19 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
     ch = *fchan;
   } else {
     const std::string &raw = as_string(args[0], "msg-recv");
-    enforce_channel_policy(ctx, raw, "msg-recv");
-    ch = resolve_channel(ctx, raw);
+    stdio_name which;
+    stdio_ptr hold;
+    if (const stdio_slot *slot = bound_name(ctx, raw, which, hold)) {
+      if (which != stdio_name::in)
+        wrong_direction("msg-recv", which);
+      if (slot->k == stdio_slot::kind::null)
+        return nil_value(); // stdin's end
+      use_slot(ctx, *hold, which);
+      ch = slot->key;
+    } else {
+      enforce_channel_policy(ctx, raw, "msg-recv");
+      ch = resolve_channel(ctx, raw);
+    }
   }
 
   int pid = ctx->sched->current_pid();
@@ -2027,55 +2637,313 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   else if (ctx->proc)
     proc = ctx->proc.get();
 
-  return park_on_channel(ctx->sched, proc, pid, ch);
+  return park_on_channel(ctx->sched, proc, pid, ch, "msg-recv");
 }
 
 value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "msg-pending");
   require_sched(ctx, "msg-pending");
   const std::string &raw = as_string(args[0], "msg-pending");
+  stdio_name which;
+  stdio_ptr hold;
+  if (const stdio_slot *slot = bound_name(ctx, raw, which, hold)) {
+    if (which != stdio_name::in)
+      wrong_direction("msg-pending", which);
+    if (slot->k == stdio_slot::kind::null)
+      return value_t(int64_t{0});
+    use_slot(ctx, *hold, which);
+    return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(slot->key)));
+  }
   enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
   const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
   return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
 }
 
+// (msg-close ch [code [reason]]) (IO-1, channel_flow.h): end the channel with room-stream-close's
+// code (done unless given) and reason. Receivers drain what is queued; then msg-recv gives nil
+// after done, and raises RuntimeError with the code and reason after any other code. Every
+// process parked on it wakes, and a later send returns {status "error" reason "closed"}. #t when
+// it was open, #f when it was closed already.
+value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> args) {
+  if (args.empty() || args.size() > 3)
+    throw dsl_error("TypeError",
+                    "msg-close: expected 1 to 3 arguments, got " + std::to_string(args.size()));
+  require_sched(ctx, "msg-close");
+  const std::string &raw = as_string(args[0], "msg-close");
+  stdio_name which;
+  stdio_ptr hold;
+  const stdio_slot *slot = bound_name(ctx, raw, which, hold);
+  if (slot && slot->k == stdio_slot::kind::null)
+    return value_t(false); // nothing to close
+  bool granted_read_only = false;
+  std::string key;
+  if (slot) {
+    if (slot->read_only) // spawn-opts gave it a read-only grant as stdin: no more than its owner
+      throw dsl_error("PermissionError",
+                      "msg-close: this process's " + raw +
+                          " is a channel granted read-only (mode: ro): it may be received on, "
+                          "not closed");
+    use_slot(ctx, *hold, which);
+    key = slot->key;
+  } else {
+    enforce_channel_policy(ctx, raw, "msg-close");
+    key = resolve_channel(ctx, raw, &granted_read_only);
+  }
+  if (granted_read_only)
+    throw dsl_error("PermissionError", "msg-close: the channel '" + raw +
+                                           "' was granted read-only (mode: ro): this document "
+                                           "may receive on it, not close it");
+  if (key.find('#') != std::string::npos)
+    throw dsl_error("ValueError", "msg-close: '" + raw +
+                                      "' is a runtime channel (it has a '#'), which can't be "
+                                      "closed");
+  const std::string code = args.size() > 1 ? as_string(args[1], "msg-close") : "done";
+  if (!is_channel_close_code(code))
+    throw dsl_error("ValueError", "msg-close: the code '" + code +
+                                      "' is not one of done, refused, flow, gone, limit, error");
+  const std::string reason = args.size() > 2 ? as_string(args[2], "msg-close") : std::string();
+  declare_flow(ctx, key);
+  const int r = ctx->sched->close_channel(key, code, reason);
+  if (r < 0)
+    throw dsl_error("RuntimeError", "msg-close: the channel '" + raw +
+                                        "' is kept by another group (its home), so it can't be "
+                                        "closed from here");
+  return value_t(r == 1);
+}
+
+// (msg-stats ch) (IO-1): {queued bytes capacity unit full declared closed code reason}, and
+// {sent dropped refused waited senders} once the channel has a policy or an end; only
+// {queued remote #t} for a key another group keeps.
+value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "msg-stats");
+  require_sched(ctx, "msg-stats");
+  const std::string &raw = as_string(args[0], "msg-stats");
+  stdio_name which;
+  stdio_ptr hold;
+  std::string key;
+  if (const stdio_slot *slot = bound_name(ctx, raw, which, hold)) {
+    if (slot->k == stdio_slot::kind::null)
+      return null_slot_stats();
+    use_slot(ctx, *hold, which);
+    key = slot->key;
+  } else {
+    enforce_channel_policy(ctx, raw, "msg-stats");
+    key = resolve_channel(ctx, raw);
+  }
+  declare_flow(ctx, key);
+  const channel_stats st = ctx->sched->get_channel_stats(key);
+  const auto count = [](std::uint64_t n) { return value_t(static_cast<int64_t>(n)); };
+  if (st.remote) // its policy and end are at its home: only its queue is known here
+    return make_dict({{"queued", count(st.queued)}, {"remote", value_t(true)}});
+  std::vector<std::pair<std::string, value_t>> out;
+  out.emplace_back("queued", count(st.queued));
+  out.emplace_back("bytes", count(st.bytes));
+  out.emplace_back("capacity", count(st.policy.capacity));
+  out.emplace_back("unit", value_t(std::string(st.policy.bytes ? "bytes" : "messages")));
+  out.emplace_back("full", value_t(std::string(to_string(st.policy.full))));
+  out.emplace_back("copies", count(st.policy.copies.size())); // IO-1b: its tee's
+  out.emplace_back("declared", value_t(st.declared));
+  out.emplace_back("closed", value_t(st.closed));
+  out.emplace_back("code", st.closed ? value_t(st.end.code) : value_t());
+  out.emplace_back("reason", st.closed ? value_t(st.end.reason) : value_t());
+  if (st.state) {
+    out.emplace_back("sent", count(st.sent));
+    out.emplace_back("dropped", count(st.dropped));
+    out.emplace_back("refused", count(st.refused));
+    out.emplace_back("waited", count(st.waited));
+    out.emplace_back("senders", count(st.senders));
+  }
+  return make_dict(std::move(out));
+}
+
 } // anonymous namespace
+
+execute_options detail::restore_options(intrinsics_context *ctx, std::span<const value_t> args,
+                                        bool &clamped) {
+  return child_options(ctx, args, "restore", /*share_account=*/true, clamped);
+}
+
+// ---------------------------------------------------------------------------
+// IO-2: the binding's dict, spawn-opts' "stdio", and the bound print
+// ---------------------------------------------------------------------------
+
+value_t stdio_dict(const stdio_ptr &b) {
+  const auto one = [&b](stdio_name n) -> value_t {
+    if (!b)
+      return value_t();
+    const stdio_slot &s = (*b)[n];
+    switch (s.k) {
+    case stdio_slot::kind::null:
+      return value_t(std::string("null"));
+    case stdio_slot::kind::channel:
+      return value_t(s.key);
+    case stdio_slot::kind::host:
+      break;
+    }
+    return value_t();
+  };
+  return make_dict({{"stdin", one(stdio_name::in)},
+                    {"stdout", one(stdio_name::out)},
+                    {"stderr", one(stdio_name::err)}});
+}
+
+stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
+                            const char *who) {
+  const dict_ptr *d = std::get_if<dict_ptr>(&opt.v);
+  if (!d)
+    throw dsl_error("TypeError", std::string(who) +
+                                     ": its \"stdio\" option is a dict of stdin, stdout and "
+                                     "stderr, got " +
+                                     opt.type_name());
+  const auto writes = [](stdio_name n) { return n != stdio_name::in; };
+  stdio_slot slots[3];
+  if (parent)
+    for (const stdio_name n : {stdio_name::in, stdio_name::out, stdio_name::err})
+      slots[static_cast<int>(n)] = (*parent)[n];
+  bool changed = false;
+  if (*d)
+    for (const auto &[k, v] : **d) {
+      stdio_name n;
+      if (!parse_stdio_name(k, n))
+        throw dsl_error("ValueError",
+                        std::string(who) + ": '" + k + "' is not one of stdin, stdout and stderr");
+      const std::string where = std::string(who) + ": " + k;
+      if (v.is_nil())
+        continue; // the caller's slot, as (stdio) gives a slot that keeps today's path
+      const std::string *name = std::get_if<std::string>(&v.v);
+      if (!name)
+        throw dsl_error("TypeError", where +
+                                         " takes \"inherit\", \"null\", a stdio name or a "
+                                         "channel name, got " +
+                                         v.type_name());
+      if (*name == "inherit")
+        continue;
+      stdio_slot &slot = slots[static_cast<int>(n)];
+      changed = true;
+      if (*name == "null") {
+        slot = stdio_slot::null();
+        continue;
+      }
+      // The caller's own slot, by its name: the same direction only (stdin reads; stdout and
+      // stderr write).
+      if (stdio_name from; parse_stdio_name(*name, from)) {
+        if (writes(from) != writes(n))
+          throw dsl_error("PermissionError", where + " can't be the caller's " + *name +
+                                                 " (stdin reads; stdout and stderr write)");
+        slot = parent ? (*parent)[from] : stdio_slot::host();
+        continue;
+      }
+      // A key of the caller's own binding, as (stdio) gives it: taken back as that slot, of the
+      // same direction, so it widens nothing (S2).
+      bool own = false;
+      if (parent)
+        for (const stdio_name m : {stdio_name::in, stdio_name::out, stdio_name::err}) {
+          const stdio_slot &ps = (*parent)[m];
+          if (ps.k != stdio_slot::kind::channel || ps.key != *name)
+            continue;
+          if (writes(m) != writes(n))
+            throw dsl_error("PermissionError", where + " can't be '" + *name + "', the caller's " +
+                                                   to_string(m) +
+                                                   " (stdin reads; stdout and stderr write)");
+          slot = ps;
+          own = true;
+          break;
+        }
+      if (own)
+        continue;
+      // A channel the caller could use that way, checked as msg-send and msg-recv check it.
+      if (name->find('#') != std::string::npos)
+        throw dsl_error("ValueError", where + " can't be '" + *name +
+                                          "': a runtime channel (it has a '#') is the "
+                                          "runtime's, never a child's stdio");
+      enforce_channel_policy(ctx, *name, who);
+      bool granted_read_only = false;
+      std::string key = resolve_channel(ctx, *name, &granted_read_only);
+      if (granted_read_only && writes(n))
+        throw dsl_error("PermissionError", where + " can't be '" + *name +
+                                               "': it was granted read-only (mode: ro), so the "
+                                               "caller may receive on it, never send on it");
+      // A read-only grant may be stdin, and stays read-only there: the child can't close it.
+      slot = stdio_slot::channel(std::move(key), /*host_owned=*/false, granted_read_only);
+    }
+  if (!changed)
+    return parent; // the same binding: its slots' first uses are recorded once
+  if (!slots[0].bound() && !slots[1].bound() && !slots[2].bound())
+    return nullptr; // today's path
+  return std::make_shared<const stdio_binding>(slots[0], slots[1], slots[2]);
+}
+
+native_fn make_stdio_print(intrinsics_context *ctx, stdio_name which, print_sink unbound) {
+  return [ctx, which, unbound = std::move(unbound)](call_args args) -> value_t {
+    stdio_ptr b = binding_of(ctx);
+    if (!b || !(*b)[which].bound())
+      return print_line(args, unbound); // today's path (R7)
+    if ((*b)[which].k == stdio_slot::kind::null)
+      return nil_value();
+    exec_context *cx = args.context();
+    return print_line(args, [ctx, cx, which, b = std::move(b)](std::string line) {
+      send_line(ctx, cx, *b, which, std::move(line));
+    });
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
+namespace {
+// constexpr, so read-only data with no guard: no process-wide state (tools/singleton_scan).
+constexpr std::array<std::string_view, 6> kSpawnVerbs = {
+    "spawn", "spawn-opts", "fork", "restore", "spawn-isolated", "spawn-isolated-opts"};
+} // namespace
+
+std::span<const std::string_view> spawn_verbs() noexcept { return kSpawnVerbs; }
+
+bool is_spawn_verb(std::string_view name) noexcept {
+  return std::find(kSpawnVerbs.begin(), kSpawnVerbs.end(), name) != kSpawnVerbs.end();
+}
+
+bool is_isolated_spawn_verb(std::string_view name) noexcept {
+  return name == "spawn-isolated" || name == "spawn-isolated-opts";
+}
+
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
-  auto reg = [&](const std::string &name, auto fn) {
-    builtins::register_fn(env, name, [ctx, fn](call_args args) { return fn(ctx, args); });
+  // `paths` marks the arguments that are state paths (path_native): @a.b written there is the
+  // path, not a read of the node.
+  auto reg = [&](const std::string &name, auto fn, std::uint32_t paths = 0) {
+    builtins::register_fn(
+        env, name, with_path_args([ctx, fn](call_args args) { return fn(ctx, args); }, paths));
   };
+  constexpr std::uint32_t kPath = 1; // argument 0 is a state path
 
   // State tree
-  reg("state-get", intrinsic_state_get);
-  reg("state-set", intrinsic_state_set);
-  reg("state-children", intrinsic_state_children);
-  reg("state-exists", intrinsic_state_exists);
-  reg("state-child-names", intrinsic_state_child_names);
-  reg("state-info", intrinsic_state_info);
-  reg("state-set-typed", intrinsic_state_set_typed);
-  reg("state-ref", intrinsic_state_ref);
-  reg("state-put", intrinsic_state_put);
-  reg("state-delete", intrinsic_state_delete);
-  reg("state-data-get", intrinsic_state_data_get);
-  reg("state-data-set", intrinsic_state_data_set);
-  reg("state-json", intrinsic_state_json);
-  reg("state-from-json", intrinsic_state_from_json);
-  reg("state-set-tree", intrinsic_state_set_tree);
+  reg("state-get", intrinsic_state_get, kPath);
+  reg("state-set", intrinsic_state_set, kPath);
+  reg("state-children", intrinsic_state_children, kPath);
+  reg("state-exists", intrinsic_state_exists, kPath);
+  reg("state-child-names", intrinsic_state_child_names, kPath);
+  reg("state-info", intrinsic_state_info, kPath);
+  reg("state-set-typed", intrinsic_state_set_typed, kPath);
+  reg("state-ref", intrinsic_state_ref, kPath);
+  reg("state-put", intrinsic_state_put, kPath);
+  reg("state-delete", intrinsic_state_delete, kPath);
+  reg("state-data-get", intrinsic_state_data_get, kPath);
+  reg("state-data-set", intrinsic_state_data_set, kPath);
+  reg("state-json", intrinsic_state_json, kPath);
+  reg("state-from-json", intrinsic_state_from_json, kPath);
+  reg("state-set-tree", intrinsic_state_set_tree, kPath);
   reg("state-root-path", intrinsic_state_root_path);
-  reg("state-watch", intrinsic_state_watch);
+  reg("state-watch", intrinsic_state_watch, kPath);
   reg("state-unwatch", intrinsic_state_unwatch);
-  reg("state-incr", intrinsic_state_incr);
-  reg("state-cas", intrinsic_state_cas);
-  reg("state-swap", intrinsic_state_swap);
+  reg("state-incr", intrinsic_state_incr, kPath);
+  reg("state-cas", intrinsic_state_cas, kPath);
+  reg("state-swap", intrinsic_state_swap, kPath);
 
   // Scheduler
   reg("spawn", intrinsic_spawn);
   reg("spawn-isolated", intrinsic_spawn_isolated);
+  reg("spawn-opts", intrinsic_spawn_opts);                   // IO-2
+  reg("spawn-isolated-opts", intrinsic_spawn_isolated_opts); // IO-2
   reg("fork", intrinsic_fork);
   reg("self-pid", intrinsic_self_pid);
   reg("self-uid", intrinsic_self_uid);
@@ -2108,22 +2976,40 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("node-id", intrinsic_node_id);
   reg("scheduler-stats", intrinsic_scheduler_stats);
 
+  // @path++ and @path--: state-incr giving the number before
+  reg("state-fetch-incr", intrinsic_state_fetch_incr, kPath);
+
   // Expiry
-  reg("state-expire", intrinsic_state_expire);
-  reg("state-expire-at", intrinsic_state_expire_at);
-  reg("state-has-expiry", intrinsic_state_has_expiry);
-  reg("state-is-expired", intrinsic_state_is_expired);
-  reg("state-clear-expiry", intrinsic_state_clear_expiry);
-  reg("state-sweep-expired", intrinsic_state_sweep);
+  reg("state-expire", intrinsic_state_expire, kPath);
+  reg("state-expire-at", intrinsic_state_expire_at, kPath);
+  reg("state-has-expiry", intrinsic_state_has_expiry, kPath);
+  reg("state-is-expired", intrinsic_state_is_expired, kPath);
+  reg("state-clear-expiry", intrinsic_state_clear_expiry, kPath);
+  reg("state-sweep-expired", intrinsic_state_sweep, kPath);
 
   // Messaging
-  reg("msg-send", intrinsic_msg_send);
-  reg("msg-recv", intrinsic_msg_recv);
-  reg("msg-pending", intrinsic_msg_pending);
+  reg("msg-send", intrinsic_msg_send, kPath);
+  reg("msg-recv", intrinsic_msg_recv, kPath);
+  reg("msg-pending", intrinsic_msg_pending, kPath);
+  reg("msg-close", intrinsic_msg_close, kPath); // IO-1
+  reg("msg-stats", intrinsic_msg_stats, kPath); // IO-1
+
+  // stdin, stdout and stderr (IO-2): print and eprint over the builtins, through the binding
+  builtins::register_fn(env, "print", make_stdio_print(ctx, stdio_name::out, [](std::string l) {
+                          print_to_stdout(std::move(l));
+                        }));
+  builtins::register_fn(env, "eprint", make_stdio_print(ctx, stdio_name::err, [](std::string l) {
+                          print_to_stderr(std::move(l));
+                        }));
+  reg("read-line", intrinsic_read_line);
+  reg("stdio", intrinsic_stdio);
 
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
   detail::register_lock_intrinsics(env, ctx);
+
+  // A process moved by a program: snapshot, restore (docs/STATE_EXEC_DEVELOPER_GUIDE.md 9)
+  detail::register_snapshot_intrinsics(env, ctx);
 }
 
 std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
@@ -2170,7 +3056,8 @@ std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     register_intrinsics(env, child.get());
     if (after_register)
       after_register(env, *child);
-    return spawn_setup{env, child, {}, movable};
+    intrinsics_context *const own = child.get();
+    return spawn_setup{env, std::move(child), {}, movable, own};
   };
 }
 
@@ -2329,6 +3216,31 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
     refuse("is outside its scope");
 }
 
+std::string copy_target_refusal(const channel_policy &policy, const std::string &channel) {
+  // The checks msg-send makes of the channel a program names, with the declaration enforced.
+  channel_policy p;
+  p.enforce = true;
+  p.declared = policy.declared;
+  p.global = policy.global;
+  p.sandbox = policy.sandbox;
+  p.own_hash = policy.own_hash;
+  intrinsics_context ctx;
+  ctx.channels = &p;
+  try {
+    enforce_sandbox_channel(&ctx, channel, /*resolved=*/false, "tee");
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  try {
+    enforce_channel_policy(&ctx, channel, "tee");
+  } catch (const std::exception &) {
+    return !channel.empty() && channel.front() == '/'
+               ? "'" + channel + "' is not a declared global (declare it with global: true)"
+               : "'" + channel + "' is not a declared channel (declare it in channels:)";
+  }
+  return {};
+}
+
 value_t make_future(const std::string &channel) {
   return make_dict({{"__future__", value_t(channel)}});
 }
@@ -2349,6 +3261,11 @@ std::optional<std::string> future_channel_of(const value_t &v) {
 }
 
 value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch) {
+  return park_on_channel(sched, proc, pid, ch, nullptr);
+}
+
+value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch,
+                        const char *verb) {
   // A message that arrived before the park is returned without suspending: first the process inbox,
   // then the scheduler's per-channel pending queue.
   if (proc && !proc->inbox.empty()) {
@@ -2358,6 +3275,13 @@ value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std
   }
   if (const std::optional<value_t> pending = sched->pop_pending_message(ch))
     return *pending;
+  // IO-1: a closed channel, drained, gives nil after done and raises after any other code.
+  if (verb)
+    if (const channel_end *end = sched->channel_closed(ch)) {
+      if (end->code == "done")
+        return nil_value();
+      throw dsl_exception(channel_closed_error(verb, *end));
+    }
 
   // A park needs an ENCLOSING frame to receive the value deliver_to_receivers patches in. During
   // the native call the apply frame is on top of the stack; size 1 means it is the ONLY frame — a

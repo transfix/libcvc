@@ -60,8 +60,9 @@ void set_replicated(cvc::app &app, const std::string &path, const std::string &v
   n.touch();
   n.value(val);
 }
+// Pinned: a connection's thread may be applying a peer's deletes.
 std::string read_str(cvc::app &app, const std::string &path) {
-  cvc::state *n = app.root().findDescendant(path);
+  const cvc::state::state_ptr n = app.root().findDescendantShared(path);
   return n ? n->value() : std::string();
 }
 int read_int(cvc::app &app, const std::string &path) {
@@ -203,16 +204,13 @@ void room_relay_tick(cvc::app &app, const std::string &room_id, sx::stream_relay
   for (const room_participant &part : room_roster(app, room_id)) {
     const std::string streams_path =
         room_participant_path(room_id, part.pid) + cvc::state::SEPARATOR + "streams";
-    cvc::state *streams = app.root().findDescendant(streams_path);
+    // Pinned: a client may delete its own streams, on its connection's thread.
+    const cvc::state::state_ptr streams = app.root().findDescendantShared(streams_path);
     if (!streams)
       continue;
     const std::string sprefix = streams_path + cvc::state::SEPARATOR;
-    for (const std::string &sfull : streams->children()) {
-      if (sfull.rfind(sprefix, 0) != 0)
-        continue;
-      const std::string kind = sfull.substr(sprefix.size());
-      if (kind.find(cvc::state::SEPARATOR) != std::string::npos)
-        continue; // an immediate child (the kind), not a deeper descriptor field
+    for (const std::string &kind : streams->childNames()) {
+      const std::string sfull = sprefix + kind;
       const std::string key = part.pid + "/" + kind;
       if (relayed.count(key))
         continue;
