@@ -80,7 +80,11 @@ functions: |
                       (if (= system "")
                         "This host cannot tell whether the system is dark or light."
                         (str-concat "The system is " system ".")))
-    (appearance-write (str-concat at ".terminal") (appearance-look "terminal"))
+    ; The look follows a choice a frame later, so what was chosen is shown, not what was drawn.
+    (set terminal (appearance-key (str-concat to ".terminal")))
+    (appearance-write (str-concat at ".terminal")
+                      (if (or (= terminal "own") (= terminal "theme")) terminal
+                        (appearance-look "terminal")))
     (set scale (appearance-look "scale"))
     (appearance-write (str-concat at ".size")
                       (if (= scale "") "100" (str (int (+ (* (float scale) 100) 0.5)))))
