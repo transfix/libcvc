@@ -1,0 +1,292 @@
+# ph_microgrid_lab.ari — a REUSABLE Ariadne component: the C-PHAST microgrid lab's windows
+# (docs/CPHAST_LAB.md). One decision on a DC microgrid, end to end: the operator's measured
+# history, the state estimated from it, two candidate changes (a fifth DGU joining at bus 0 or at
+# bus 2) predicted, carded and ranked with their bounds, the choice executed in the truth, and the
+# predicted future drawn over the actual one. The runs are libcvc's (ph.lab-microgrid,
+# cvc/ph/lab_intrinsics.h; cvc::ph::run_microgrid_lab), so it needs a host that installs them:
+# arigl, ariglx or ari.
+#
+# Use it:
+#     import: [cvc://components/ph/ph_microgrid_lab.ari]
+#     requires: [canvas, {name: chart, optional: true}]
+#     on_tick: (ph-mg-step "phlab.mg.job" "phlab.mg.view")
+#     windows:
+#       - include: ph_mg_controls       # each takes args { job, view } (these defaults)
+#       - include: ph_mg_network
+#       - include: ph_mg_cards
+#       - include: ph_mg_history
+#       - include: ph_mg_future
+#
+# The keys: JOB.preset (honest | certifying), JOB.seed, JOB.autorun (1: a run at the start;
+# execute: and the choice executed once it lands), JOB.group (voltage | dgu_current |
+# line_current, the futures shown), JOB.executed (1 once the choice is executed); the run's keys
+# under JOB (busy, status, progress, pid) and its view under VIEW (the dict
+# cvc::ph::microgrid_lab_view makes: scenario, fit, outcome_text, candidates, pairs, graph,
+# charts), with VIEW.focus.<i> the futures the Futures window draws.
+
+functions: |
+  ; KEY under JOB set to VALUE when it holds nothing yet.
+  (defun ph-lab-default (job key value)
+    (if (= (or (state-get (str-concat job "." key)) "") "") (state-set (str-concat job "." key) value) nil))
+  ; JOB's settings, each seeded when unset: the honest preset, seed 1, the bus voltages.
+  (defun ph-mg-seed (job)
+    (ph-lab-default job "preset" "honest")
+    (ph-lab-default job "seed" "1")
+    (ph-lab-default job "group" "voltage")
+    (ph-lab-default job "executed" "0"))
+  ; Start a run with JOB.preset and JOB.seed: its pid; JOB.busy, .status and .progress, and the
+  ; view on the data channel at JOB.result once it is done.
+  (defun ph-mg-run (job)
+    (ph-mg-seed job)
+    (set p (dict))
+    (set-attr p "preset" (state-get (str-concat job ".preset")))
+    (set-attr p "seed" (int (state-get (str-concat job ".seed"))))
+    (state-set (str-concat job ".executed") "0")
+    (ph.lab-microgrid-start p job))
+  ; The futures the Futures window draws (VIEW.focus.<i>, one per candidate): the group JOB.group,
+  ; the truth's future in them once JOB.executed is 1.
+  (defun ph-mg-show (job view)
+    (set r (state-data-get (str-concat job ".result")))
+    (if r
+      (begin
+        (set charts (get-attr r "charts"))
+        (set runs (get-attr charts (if (= (or (state-get (str-concat job ".executed")) "") "1")
+                                       "future" "predicted")))
+        (set group (state-get (str-concat job ".group")))
+        (set out (list))
+        (for c runs (append out (get-attr c group)))
+        (state-set-tree (str-concat view ".focus") out))
+      nil))
+  ; Execute the choice: the truth's run of it (and, for comparison, of every other candidate)
+  ; drawn over the predictions.
+  (defun ph-mg-execute (job view)
+    (state-set (str-concat job ".executed") "1")
+    (ph-mg-show job view))
+  ; JOB.autorun (set it with --set): 1 starts a run on the first tick; execute also executes the
+  ; choice once its view lands. For a first look, stills and recordings.
+  (defun ph-mg-autorun (job view)
+    (set a (or (state-get (str-concat job ".autorun")) ""))
+    (set st (or (state-get (str-concat job ".autorun_state")) ""))
+    (if (or (= a "") (= a "0") (= st "done"))
+      nil
+      (if (= st "")
+        (begin
+          (ph-mg-run job)
+          (state-set (str-concat job ".autorun_state") "running"))
+        (if (!= (or (state-get (str-concat view ".focus.0.s.0.label")) "") "")
+          (begin
+            (if (= a "execute") (ph-mg-execute job view) nil)
+            (state-set (str-concat job ".autorun_state") "done"))
+          nil))))
+  ; From on_tick: once the run JOB last started is done, its view under VIEW.
+  (defun ph-mg-step (job view)
+    (ph-mg-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (or (state-get (str-concat job ".busy")) "") "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (state-set-tree view r)
+            (ph-mg-show job view))
+          nil))
+      nil)
+    (ph-mg-autorun job view))
+
+units:
+  ph_mg_controls:
+    args: { job: phlab.mg.job, view: phlab.mg.view, title: "Microgrid lab: the decision", id: ph_mg_controls }
+    window: "{title}"
+    id: "{id}"
+    size: [420, 430]
+    children:
+      - text: "A DC microgrid of four DGUs on a chain. Should a fifth join at bus 0 or at bus 2?"
+      - combo: Preset
+        bind: "{job}.preset"
+        options: ["honest: noisy bus voltages only", "certifying: every current measured too"]
+        values: [honest, certifying]
+        tooltip: "honest is the lab's default, where most seeds abstain; certifying measures a better-instrumented network"
+      - slider_int: Seed
+        bind: "{job}.seed"
+        lo: 1
+        hi: 12
+        def: 1
+        tooltip: "the scenario: the true start, the loads and sources, the added DGU and the noise"
+      - type: group
+        layout: { kind: grid, col_widths: [190, 190] }
+        children:
+          - button: "1. Decide"
+            on: (ph-mg-run "{job}")
+            disabled_when: (= (or (state-get "{job}.busy") "") "1")
+            tooltip: "a run: the history measured, the state estimated, both candidates predicted, carded and ranked"
+          - button: "2. Execute"
+            on: (ph-mg-execute "{job}" "{view}")
+            disabled_when: |
+              (or (= (or (state-get "{job}.busy") "") "1") (= (or (state-get "{view}.outcome") "") "")
+                (= (or (state-get "{job}.executed") "") "1"))
+            tooltip: "run the chosen candidate in the truth and draw it over the prediction (on an abstain, every candidate's truth, for comparison)"
+      - progress: run
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: ""
+        bind: "{job}.status"
+      - separator
+      - text: ""
+        bind: "{view}.scenario.text"
+      - text: ""
+        bind: "{view}.scenario.limit"
+      - text: ""
+        bind: |
+          (if (= (or (state-get "{view}.fit.text") "") "") "" (string.join (list "Estimate: " (or (state-get "{view}.fit.text") "")) ""))
+      - separator
+      - text: ""
+        bind: "{view}.outcome_text"
+      - text: ""
+        bind: |
+          (if (= (or (state-get "{view}.outcome") "") "") ""
+            (string.join (list "Chosen: " (if (= (or (state-get "{view}.chosen") "") "") "none" (or (state-get "{view}.chosen") ""))) ""))
+      - text: ""
+        visible_when: (= (or (state-get "{job}.executed") "") "1")
+        bind: |
+          (string.join (list "The truth's best: " (or (state-get "{view}.true_best") "") "; regret: " (or (state-get "{view}.regret") "")) "")
+      - text: ""
+        visible_when: (= (or (state-get "{job}.executed") "") "1")
+        bind: "{view}.certificates"
+
+  ph_mg_network:
+    args: { view: phlab.mg.view, title: "Microgrid lab: the network", id: ph_mg_network }
+    window: "{title}"
+    id: "{id}"
+    size: [560, 360]
+    children:
+      - text: "Buses B0..B3 hold a DGU each, on lines of the given resistance; B4 is the DGU a candidate adds."
+      - canvas: Network
+        id: "{id}_canvas"
+        bind: "{view}.graph"
+        size: [520, 260]
+        view: [0, 0, 10, 5]
+        background: { color: "#11151c" }
+        pointer: "{view}.graph_hover"
+      - text: ""
+        bind: |
+          (if (= (or (state-get "{view}.graph_hover") "") "") "solid: chosen; green: admitted; grey: unresolved; red: rejected"
+            (string.join (list "under the pointer: " (or (state-get "{view}.graph_hover") "")) ""))
+
+  ph_mg_card:
+    args: { view: phlab.mg.view, c: 0 }
+    type: group
+    visible_when: (!= (or (state-get "{view}.candidates.{c}.name") "") "")
+    children:
+      - text: ""
+        bind: |
+          (string.join (list (or (state-get "{view}.candidates.{c}.name") "") ": " (or (state-get "{view}.candidates.{c}.title") "")
+            (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") "  (CHOSEN)" "")) "")
+      - text: ""
+        bind: "{view}.candidates.{c}.feasible_text"
+      - text: ""
+        bind: |
+          (string.join (list "score (energy lost): " (or (state-get "{view}.candidates.{c}.score") "")) "")
+      - table: Card
+        id: "ph_mg_card_{c}"
+        columns: { bind: "{view}.card_columns" }
+        rows: 5
+        cells: { bind: "{view}.candidates.{c}.rows" }
+      - text: ""
+        bind: |
+          (string.join (list "truth: score " (or (state-get "{view}.candidates.{c}.true_score") "") "; "
+            (or (state-get "{view}.candidates.{c}.covered") "")) "")
+      - text: ""
+        bind: |
+          (string.join (list "predicted vs actual: " (or (state-get "{view}.candidates.{c}.errors") "")) "")
+
+  ph_mg_cards:
+    args: { view: phlab.mg.view, title: "Microgrid lab: action cards and the certified ranking", id: ph_mg_cards }
+    window: "{title}"
+    id: "{id}"
+    size: [760, 560]
+    children:
+      - text: "Each card: the model's prediction from the estimate, its sampled bound, and the truth's value."
+      - text: "A pair is certified when one score's whole bound lies below the other's; otherwise it is inconclusive."
+      - separator
+      - include: ph_mg_card
+        args: { view: "{view}", c: 0 }
+      - separator
+      - include: ph_mg_card
+        args: { view: "{view}", c: 1 }
+      - separator
+      - text: "The pairs:"
+      - type: group
+        repeat: "{view}.pairs"
+        layout: { kind: grid, col_widths: [110, 330, 260] }
+        children:
+          - text: ""
+            bind: "{view}.pairs.{i}.verdict"
+          - text: ""
+            bind: "{view}.pairs.{i}.text"
+          - text: ""
+            bind: "{view}.pairs.{i}.truth"
+
+  ph_mg_history:
+    args: { view: phlab.mg.view, title: "Microgrid lab: the measured history", id: ph_mg_history }
+    window: "{title}"
+    id: "{id}"
+    size: [520, 420]
+    children:
+      - text: "The last second before the decision: the samples the operator has (points), the truth, and the fit through them (dashed)."
+      - type: group
+        visible_when: (has? "chart")
+        children:
+          - chart: Bus voltages (V)
+            bind: "{view}.charts.history"
+            legend: right
+            x_label: time from the decision (s)
+            height: 150
+          - chart: Measured currents (mA)
+            visible_when: (= (or (state-get "{view}.charts.currents_measured") "") "true")
+            bind: "{view}.charts.history_currents"
+            legend: right
+            x_label: time from the decision (s)
+            height: 150
+
+  ph_mg_future_chart:
+    args: { view: phlab.mg.view, c: 0 }
+    type: group
+    visible_when: (!= (or (state-get "{view}.candidates.{c}.name") "") "")
+    children:
+      - text: ""
+        bind: |
+          (string.join (list (or (state-get "{view}.candidates.{c}.name") "")
+            (if (= (or (state-get "{view}.candidates.{c}.chosen") "") "true") " (chosen, executed)" " (what-if)")) "")
+      - chart: Future
+        bind: "{view}.focus.{c}"
+        legend: right
+        x_label: time from the decision (s)
+        height: 170
+
+  ph_mg_future:
+    args: { job: phlab.mg.job, view: phlab.mg.view, title: "Microgrid lab: predicted against actual", id: ph_mg_future }
+    window: "{title}"
+    id: "{id}"
+    size: [760, 520]
+    children:
+      - combo: Channels
+        bind: "{job}.group"
+        options: [bus voltages (V), DGU currents (mA), line currents (mA)]
+        values: [voltage, dgu_current, line_current]
+        on: (ph-mg-show "{job}" "{view}")
+      - text: ""
+        bind: |
+          (if (= (or (state-get "{job}.executed") "") "1")
+            "Solid: the truth (before and after the decision); dashed: the model's prediction, in the band its posterior draws span; points: the measured samples."
+            "Dashed: the model's prediction, in the band its posterior draws span; solid: the truth up to the decision. Execute to see what happens.")
+      - type: group
+        visible_when: (has? "chart")
+        children:
+          - include: ph_mg_future_chart
+            args: { view: "{view}", c: 0 }
+          - include: ph_mg_future_chart
+            args: { view: "{view}", c: 1 }

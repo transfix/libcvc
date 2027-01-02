@@ -361,3 +361,18 @@ TEST(AriglTest, TheHlsSurfaceDemoDrawsBothSurfacesAtTheirLevels) {
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
 }
+
+// The C-PHAST lab (examples/ariadne/documents/cphast_lab.ari), from the source tree: its tests run
+// the microgrid lab and, where libcvc has MuJoCo and the Menagerie (CVC_MUJOCO_MENAGERIE), the Go2
+// push lab, its Go2 posed in the scene; without them the Go2's run fails and says why.
+TEST(AriglTest, TheCphastLabRunsBothScenes) {
+  REQUIRE_ARIGL();
+  const fs::path src(ARIGL_SOURCE_DIR);
+  const fs::path doc = src / ".." / ".." / "examples" / "ariadne" / "documents" / "cphast_lab.ari";
+  if (!fs::is_regular_file(doc))
+    GTEST_SKIP() << "the lab is not at " << doc.string();
+  const AriRun r = arigl("test --timeout 600 --width 800 --height 600 --component-path " +
+                         quoted(src / ".." / "cvc" / "ariadne") + " " + quoted(doc));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
+}

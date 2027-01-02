@@ -44,6 +44,9 @@ collections:
   - collection: dev
     index: dev/INDEX.ari
     for: "tools for working on a document: the running programs, a Python console, the state inspector and the exec console"
+  - collection: ph
+    index: ph/INDEX.ari
+    for: "the C-PHAST lab (cvc::ph): the microgrid lab (its decision, network, action cards and certified ranking, history and futures) and the Go2 push lab (its decision, timeline, cards and ranking, and the forecast against MuJoCo, joints and energy books)"
   - collection: params
     index: params/INDEX.ari
     for: "a panel for each cvc::param_table, generated from the table: a port's window starts from one (its INDEX.ari is generated too)"

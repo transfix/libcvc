@@ -1,0 +1,89 @@
+# ph/INDEX.ari — the cvc::ph collection of the Ariadne component library (docs/ARIADNE.md §6.5):
+# the C-PHAST lab's windows (docs/CPHAST_LAB.md), the decision loop of Bhardwaj and Bajaj's
+# compositional port-Hamiltonian world models run on libcvc's port (cvc::ph): estimate, predict,
+# card and rank the candidates with their bounds, execute the choice, and draw the predicted
+# future over the actual one.
+#
+# Import a component by its path in the collection and include its units:
+#
+#     import: cvc://components/ph/<file>.ari
+#     windows:
+#       - include: <unit>            # or, parametrized:  { include: <unit>, args: { job: ... } }
+#
+# This file is in the top INDEX.ari's shape, and data-only like it: each catalog: entry's file: is
+# relative to this directory, and `nodes:` lists the scene node types the component can drive (any
+# one of them; [] for none). The top INDEX.ari's collections: lists this collection.
+
+meta:
+  name: "Ariadne components: ph"
+  description: The C-PHAST lab's components shipped with libcvc (import via cvc://components/ph/…).
+  min_libcvc: 4.0.24
+
+catalog:
+  - component: ph_mg_controls
+    file: ph_microgrid_lab.ari
+    unit: ph_mg_controls
+    nodes: []
+    binds: "<prefix>.{job}.* (preset, seed, group, executed; busy, status, progress, phase, pid, result) and {view}.* (scenario, fit, outcome, outcome_text, chosen, true_best, regret, certificates)"
+    for: "the microgrid lab's decision: the preset (honest or certifying) and the seed, a run (ph.lab-microgrid-start: measure, estimate, predict, card and rank), Execute, and the outcome, the choice and the certificates checked against the truth"
+    args: { job: phlab.mg.job, view: phlab.mg.view, title: "Microgrid lab: the decision", id: ph_mg_controls }   # defaults
+    note: "no node: call (ph-mg-step JOB VIEW) from on_tick, which writes a finished run's view (cvc::ph::microgrid_lab_view) under VIEW; needs a host that installs the ph.lab-* runs (arigl, ariglx, ari)"
+    demos: [cphast_lab.ari, cphast_microgrid_lab.ari]
+  - component: ph_mg_network
+    file: ph_microgrid_lab.ari
+    unit: ph_mg_network
+    nodes: []
+    binds: "<prefix>.{view}.graph.shapes.* (a canvas display list) and {view}.graph_hover"
+    for: "the microgrid as a graph: the four buses with their estimated voltages, the lines with their resistance and estimated current, and each candidate's added DGU, coloured by its feasibility verdict, the chosen one solid"
+    args: { view: phlab.mg.view, title: "Microgrid lab: the network", id: ph_mg_network }   # defaults
+  - component: ph_mg_cards
+    file: ph_microgrid_lab.ari
+    unit: ph_mg_cards
+    nodes: []
+    binds: "<prefix>.{view}.candidates.<i>.* (name, title, feasible_text, score, true_score, covered, errors, rows.<r>.<c>) and {view}.pairs.<j>.* (verdict, text, truth)"
+    for: "each candidate's action card (predicted, its bound, the truth's value, the limit and whether it holds) and the ranking pair by pair: certified or inconclusive, and whether the truth agrees"
+    args: { view: phlab.mg.view, title: "Microgrid lab: action cards and the certified ranking", id: ph_mg_cards }   # defaults
+  - component: ph_mg_history
+    file: ph_microgrid_lab.ari
+    unit: ph_mg_history
+    nodes: []
+    binds: "<prefix>.{view}.charts.history and history_currents (chart subtrees)"
+    for: "the measured history: each sample, the truth and the fit through the samples over the window before the decision"
+    args: { view: phlab.mg.view, title: "Microgrid lab: the measured history", id: ph_mg_history }   # defaults
+  - component: ph_mg_future
+    file: ph_microgrid_lab.ari
+    unit: ph_mg_future
+    nodes: []
+    binds: "<prefix>.{job}.group and {view}.focus.<i> (chart subtrees, from {view}.charts.predicted / future)"
+    for: "the predicted future drawn over the actual one, per candidate: the model's prediction dashed in the band of its posterior draws, the truth solid once executed, the samples as points; bus voltages, DGU currents or line currents"
+    args: { job: phlab.mg.job, view: phlab.mg.view, title: "Microgrid lab: predicted against actual", id: ph_mg_future }   # defaults
+  - component: ph_go2_controls
+    file: ph_go2_lab.ari
+    unit: ph_go2_controls
+    nodes: []
+    binds: "<prefix>.{job}.* (preset, seed, fast, executed, cand, step, playing, leg; busy, status, progress, phase, pid; result and run on the data channel) and {view}.* (scenario, estimate, outcome_text, chosen, executed, true_best, regret, certificates, summary, replayed, table12)"
+    for: "the Go2 push lab's decision: the preset, the seed and the forecasts' speed, a run (ph.lab-go2-start: MuJoCo's run-up and push, the estimate, nine candidates forecast, carded and ranked), Execute in MuJoCo, and the outcome, the certificates checked against MuJoCo, and Table 12's rows for the scenario"
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: the decision", id: ph_go2_controls }   # defaults
+    note: "the scene's Go2 is posed by (ph-go2-tick JOB VIEW PREFIX) from on_tick, on nodes PREFIX t_base, t_rod_{0..11}, t_foot_{0..3}, p_* and push (cphast_lab.ari's scene); needs a host that installs the ph.lab-* runs and a libcvc built with MuJoCo"
+    demos: [cphast_lab.ari]
+  - component: ph_go2_playback
+    file: ph_go2_lab.ari
+    unit: ph_go2_playback
+    nodes: []
+    binds: "<prefix>.{job}.step and playing; {view}.pose.{time,phase}"
+    for: "the timeline: the control step shown, play and pause; MuJoCo's Go2 waits at the decision until the choice is executed, while C-PHAST's forecast plays over the hold"
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: the timeline", id: ph_go2_playback }   # defaults
+  - component: ph_go2_cards
+    file: ph_go2_lab.ari
+    unit: ph_go2_cards
+    nodes: []
+    binds: "<prefix>.{view}.candidates.<i>.* (name, command, feasible, score, true_score, truth, chosen), {view}.sel.* (the picked candidate's card rows and texts), {view}.order_columns and order (the pairwise order)"
+    for: "the nine candidates' verdicts and scores (a row picks the one shown), the picked candidate's action card (predicted, its bound, MuJoCo's value, the limit), and the ranking's pairwise order: certified better or worse, or ? where the bounds overlap"
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: action cards and the certified ranking", id: ph_go2_cards }   # defaults
+  - component: ph_go2_charts
+    file: ph_go2_lab.ari
+    unit: ph_go2_charts
+    nodes: []
+    binds: "<prefix>.{job}.leg and {view}.focus.* (joints, base, books, residual, energy: chart subtrees) and {view}.sel.books_*"
+    for: "the picked candidate predicted against MuJoCo: a leg's joint angles, the base's height and tilt against the failure limits, and the energy books per control step (MuJoCo's own energy change, mjENBL_ENERGY, and its actuators', contacts' and joints' work against C-PHAST's), their residual, and the totals over the hold"
+    args: { job: phlab.go2.job, view: phlab.go2.view, title: "Go2 push lab: predicted against MuJoCo", id: ph_go2_charts }   # defaults

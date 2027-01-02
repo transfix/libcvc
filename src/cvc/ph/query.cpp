@@ -182,7 +182,14 @@ history_fit_result fit_history(const composite &s, const history &h, const histo
   const int N = s.state_dim();
   if (static_cast<int>(o.prior_mean.size()) != N || static_cast<int>(o.prior_scale.size()) != N)
     bad("fit_history: the prior needs state_dim means and scales");
-  const double w = 1.0 / std::max(o.noise, o.noise_floor);
+  if (!o.channel_noise.empty() && o.channel_noise.size() != h.channels.size())
+    bad("fit_history: channel_noise needs one standard deviation per measured channel");
+  vecd w(h.channels.size(), 1.0 / std::max(o.noise, o.noise_floor));
+  for (size_t c = 0; c < o.channel_noise.size(); ++c) {
+    if (!(o.channel_noise[c] >= 0) || !std::isfinite(o.channel_noise[c]))
+      bad("fit_history: a channel's noise must be finite and non-negative");
+    w[c] = 1.0 / std::max(o.channel_noise[c], o.noise_floor);
+  }
   const int data_rows = static_cast<int>(h.samples.size() * h.channels.size());
   const int rows = data_rows + N;
 
@@ -207,7 +214,7 @@ history_fit_result fit_history(const composite &s, const history &h, const histo
     int k = 0;
     for (size_t j = 0; j < y.size(); ++j)
       for (size_t c = 0; c < h.channels.size(); ++c)
-        r[k++] = w * (y[j][c] - h.samples[j][c]);
+        r[k++] = w[c] * (y[j][c] - h.samples[j][c]);
     for (int i = 0; i < N; ++i)
       r[data_rows + i] = xi[i];
     for (double v : r)

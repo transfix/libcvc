@@ -275,11 +275,13 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # components' DSL, the dev tools, the data browser...; each document's header says what it
   # tests). A document given tests: later is registered at the next build. Not these: the grants
   # and sandbox documents, run alone and mounted below, the sandboxed video, which ari-media runs
-  # below, and the HLS demo, whose tests need its scene (arigl_test_command_test runs them).
+  # below, and the HLS demo and the C-PHAST lab, whose tests need their scenes
+  # (arigl_test_command_test runs them).
   ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                          EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
                                  tests/sandbox_media.ari tests/proc_run.ari
                                  ../../examples/ariadne/documents/hls_surface.ari
+                                 ../../examples/ariadne/documents/cphast_lab.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
   # The host-verb stub library (cvc://testing/stubs.ari, room.ari; docs/ARIADNE.md §13): the

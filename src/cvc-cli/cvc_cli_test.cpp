@@ -2989,6 +2989,23 @@ TEST_F(CvcCliTest, PhLegLandsOnCompliantGround) {
   EXPECT_NE(0, cvc("ph leg \"" + leg + "\" --leg XX").exit_code);
 }
 
+// The microgrid lab (docs/CPHAST_LAB.md): the honest preset abstains on seed 1, the certifying one
+// certifies there, and --paths carries the futures; a bad preset or measurement is refused.
+TEST_F(CvcCliTest, PhLabMicrogridRunsItsPresets) {
+  auto honest = cvc("ph lab microgrid --seed 1");
+  ASSERT_EQ(0, honest.exit_code) << honest.output;
+  EXPECT_NE(std::string::npos, honest.output.find("ranking")) << honest.output;
+  EXPECT_NE(std::string::npos, honest.output.find("abstain")) << honest.output;
+  auto certifying = cvc("ph lab microgrid --seed 1 --preset certifying --json --paths");
+  ASSERT_EQ(0, certifying.exit_code) << certifying.output;
+  EXPECT_NE(std::string::npos, certifying.output.find("\"outcome\":\"certified\""))
+      << certifying.output.substr(0, 400);
+  EXPECT_NE(std::string::npos, certifying.output.find("\"measure\":\"all_currents\""));
+  EXPECT_NE(std::string::npos, certifying.output.find("\"predicted_path\""));
+  EXPECT_NE(0, cvc("ph lab microgrid --preset kind").exit_code);
+  EXPECT_NE(0, cvc("ph lab microgrid --measure power").exit_code);
+}
+
 // ===========================================================================
 // ph-train: the learned port-Hamiltonian vehicle (cvc::ph) from plant logs
 // ===========================================================================
