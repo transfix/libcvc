@@ -1,3 +1,5 @@
+#include "blended_picture.h" // the quad: blended over the opaque layer, then its depth
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -54,20 +56,62 @@ namespace {
 // renderer, which fills its window, and a view's rect where it draws into the
 // window under the UI (viewProp's views, onViewShader). The quad's program is
 // shared by every renderer that draws it, so each draw sets every one of these.
-const char *kDepthUniformsDec = "uniform sampler2D volrenDepthTex;\n"
-                                "uniform sampler2D volrenColorTex;\n"
-                                "uniform vec3 volrenViewport;\n"
-                                "uniform vec3 volrenOrigin;\n"
-                                "uniform float volrenNear;\n"
-                                "uniform float volrenFar;\n"
-                                "uniform int volrenPersp;\n"
-                                "//VTK::CustomUniforms::Dec\n";
+//
+// volrenRight, volrenUp and volrenForward span the view: the fragment at (x, y) in
+// [-1, 1] looks along forward + x right + y up (perspective), or along forward
+// from x right + y up (parallel), from the eye. volrenBoxLo and volrenBoxHi are the
+// corners of the volumes' box in the world, from the eye too. cvcPicturePass says
+// which of the picture's two draws this is (BlendedPicture).
+const char *kDepthUniformsDec =
+    "uniform sampler2D volrenDepthTex;\n"
+    "uniform sampler2D volrenColorTex;\n"
+    "uniform vec3 volrenViewport;\n"
+    "uniform vec3 volrenOrigin;\n"
+    "uniform float volrenNear;\n"
+    "uniform float volrenFar;\n"
+    "uniform int volrenPersp;\n"
+    "uniform int cvcPicturePass;\n"
+    "uniform vec3 volrenRight;\n"
+    "uniform vec3 volrenUp;\n"
+    "uniform vec3 volrenForward;\n"
+    "uniform vec3 volrenBoxLo;\n"
+    "uniform vec3 volrenBoxHi;\n"
+    // The nearest hit among the texels the colour's bilinear read takes in, or 1e38 for none. The
+    // colour at a silhouette is part volume and part miss, and the volume's part has a depth.
+    "float volrenHitDepth(vec2 uv) {\n"
+    "  ivec2 size = textureSize(volrenDepthTex, 0);\n"
+    "  vec2 p = uv * vec2(size) - 0.5;\n"
+    "  vec2 f = fract(p);\n"
+    "  ivec2 i = ivec2(floor(p));\n"
+    "  float d = 1.0e38;\n"
+    "  for (int k = 0; k < 4; ++k) {\n"
+    "    ivec2 o = ivec2(k % 2, k / 2);\n"
+    "    vec2 w = mix(1.0 - f, f, vec2(o));\n"
+    "    if (w.x * w.y > 0.01)\n"
+    "      d = min(d, texelFetch(volrenDepthTex, clamp(i + o, ivec2(0), size - 1), 0).r);\n"
+    "  }\n"
+    "  return d;\n"
+    "}\n"
+    // Where the fragment's line of sight enters the volumes' box: the depth of a haze too thin to
+    // have a hit. No nearer than the near plane (a camera inside the box).
+    "float volrenBoxDepth(vec2 uv) {\n"
+    "  vec3 across = (2.0 * uv.x - 1.0) * volrenRight + (1.0 - 2.0 * uv.y) * volrenUp;\n"
+    "  vec3 from = volrenPersp == 1 ? vec3(0.0) : across;\n"
+    "  vec3 along = volrenPersp == 1 ? volrenForward + across : volrenForward;\n"
+    "  along = mix(along, vec3(1.0e-6), lessThan(abs(along), vec3(1.0e-6)));\n"
+    "  vec3 t = min((volrenBoxLo - from) / along, (volrenBoxHi - from) / along);\n"
+    "  return max(max(t.x, max(t.y, t.z)), volrenNear);\n"
+    "}\n"
+    "//VTK::CustomUniforms::Dec\n";
 
 // GLSL injected at //VTK::Depth::Impl: convert the raycaster's eye-space
 // depth to window z with the LIVE camera's clip range (VTK refits the range
-// every frame, so this must use uniforms, not baked values).  Misses carry
-// +inf eye depth -> clamps to 1.0, and their alpha-0 texels are discarded by
-// the template's alpha test anyway.
+// every frame, so this must use uniforms, not baked values).  Where no texel
+// under the fragment has a hit -- the raycaster records one where it met an
+// isosurface or gathered depth_alpha_threshold of opacity -- the haze it may
+// still show is blended at the depth where the view enters the volumes' box, so
+// that what stands in front of the volume hides it; the second draw, for depth
+// alone, leaves such a fragment at the far plane, where it hides nothing.
 //
 // The anchor is re-emitted FIRST (same reason as above) so any mapper-supplied
 // depth code still runs; ours follows and therefore wins the gl_FragDepth
@@ -85,7 +129,9 @@ const char *kDepthImpl =
     // corner only for a renderer that fills it.
     "  vec2 vrFrag = gl_FragCoord.xy - volrenOrigin.xy;\n"
     "  vec2 vrUV = vec2(vrFrag.x, volrenViewport.y - vrFrag.y) / volrenViewport.xy;\n"
-    "  float vrEyeDepth = texture(volrenDepthTex, vrUV).r;\n"
+    "  float vrEyeDepth = volrenHitDepth(vrUV);\n"
+    "  if (cvcPicturePass == 0 && vrEyeDepth > 1.0e37)\n"
+    "    vrEyeDepth = volrenBoxDepth(vrUV);\n"
     "  float vrZ;\n"
     "  if (volrenPersp == 1)\n"
     "    vrZ = volrenFar / (volrenFar - volrenNear) * (1.0 - volrenNear / vrEyeDepth);\n"
@@ -93,44 +139,73 @@ const char *kDepthImpl =
     "    vrZ = (vrEyeDepth - volrenNear) / (volrenFar - volrenNear);\n"
     "  gl_FragDepth = clamp(vrZ, 0.0, 1.0);\n";
 
-// GLSL injected at //VTK::TCoord::Impl: undo the PREMULTIPLIED alpha of the
-// raycast texture, after VTK has sampled and modulated it.
+// GLSL injected at //VTK::TCoord::Impl: the raycast picture itself, its alpha
+// PREMULTIPLIED as the raycaster wrote it (its background is forced to black, so
+// frame::color's RGB is the volume's color already multiplied by its own alpha).
+// The upload is verbatim because bilinear interpolation is only linear in
+// premultiplied space.  Filtered straight alpha reads the RGB=0 of a transparent
+// texel as if it were black paint, so every silhouette picks up a dark fringe:
+// minified (resolution_scale > 1) a half-covered screen pixel gets half the
+// volume's color at half alpha and composites at a QUARTER, magnified (scale < 1)
+// the same halo appears smeared over several pixels.
 //
-// The raycaster's background is forced to black, so frame::color's RGB is the
-// volume's color already multiplied by its own alpha.  Uploading that verbatim
-// and dividing here -- rather than un-premultiplying on the CPU before the
-// upload -- is what makes the GL texture FILTER correct: bilinear interpolation
-// is only linear in premultiplied space.  Filtered straight alpha reads the
-// RGB=0 of a transparent texel as if it were black paint, so every silhouette
-// picks up a dark fringe: minified (resolution_scale > 1) a half-covered screen
-// pixel gets half the volume's color at half alpha and composites at a QUARTER,
-// magnified (scale < 1) the same halo appears smeared over several pixels.
+// The first draw writes that premultiplied color as it is, and BlendedPicture
+// blends it with (ONE, ONE_MINUS_SRC_ALPHA).  The second keeps the fragments that
+// cover half or more, opaque and with alpha divided back out: its color is masked
+// off, and only its depth stays -- but picking and a shadow map's bake take this
+// draw alone, color and all.
 //
-// The anchor is re-emitted first (GeometryNode registers replacements with
-// replaceFirst=true, so dropping it would delete VTK's own texture sampling),
-// and the divide is by the FINAL fragment alpha -- which is the texture's alpha
-// exactly because the node draws this quad unlit at opacity 1 (see the
-// constructor).  A quad at any other opacity would have that opacity divided
-// straight back out.
-const char *kUnpremultiplyImpl =
+// The anchor is re-emitted first: GeometryNode registers replacements with
+// replaceFirst=true, so dropping it would delete VTK's own texture sampling.
+const char *kPictureImpl =
     "//VTK::TCoord::Impl\n"
     // Sample the raycast colour OURSELVES from the same screen-space UV, rather
     // than leaning on VTK's texture path: the wasm/GLES mapper leaves this
     // actor's //VTK::TCoord::Dec/Impl empty, so VTK never sampled the image at
-    // all (the quad showed flat material colour).  Straight-alpha result; the
-    // premultiplied RGB is divided back out here (bilinear filtering is only
-    // linear in premultiplied space -- see the note below).  Alpha-0 texels are
-    // discarded by the template's alpha test that follows.
+    // all (the quad showed flat material colour).
     "  vec2 vrFragC = gl_FragCoord.xy - volrenOrigin.xy;\n"
     "  vec2 vrUVc = vec2(vrFragC.x, volrenViewport.y - vrFragC.y) / volrenViewport.xy;\n"
     "  vec4 vrCol = texture(volrenColorTex, vrUVc);\n"
-    // Opaque quad (see the ForceOpaqueOn below): alpha-test the silhouette and
-    // emit full coverage. Emitting the raycast alpha here instead would let the
-    // opaque pass composite half-covered edge texels at fractional coverage over
-    // black -- a dark fringe the premultiplied blend never had (cvcgl_volren_node
-    // guards this). The color is the straight (un-premultiplied) volume colour.
-    "  if (vrCol.a < 0.5) discard;\n"
-    "  gl_FragData[0] = vec4(vrCol.rgb / vrCol.a, 1.0);\n";
+    "  if (cvcPicturePass == 0) {\n"
+    "    if (vrCol.a <= 0.0) discard;\n"
+    "    gl_FragData[0] = vrCol;\n"
+    "  } else {\n"
+    "    if (vrCol.a < 0.5) discard;\n"
+    "    gl_FragData[0] = vec4(vrCol.rgb / vrCol.a, 1.0);\n"
+    "  }\n";
+
+// What the shader needs to know of a view's lines of sight and the volumes' box
+// (kDepthUniformsDec).
+struct sight_lines {
+  using vec = std::array<float, 3>;
+  vec right{}, up{}, forward{}, lo{}, hi{};
+};
+
+sight_lines sight_lines_of(const cvc::volren::camera &cam, const cvc::bounding_box &box) {
+  const bool persp = cam.projection == cvc::volren::camera::projection_type::perspective;
+  const cvc::volren::view_basis basis = cam.basis();
+  const cvc::volren::vec3d forward = -basis.back;
+  const double half_h = persp ? std::tan(0.5 * cam.vfov_degrees * 3.14159265358979323846 / 180.0)
+                              : cam.parallel_scale;
+  const double half_w = half_h * cam.aspect();
+  const auto as_floats = [](const cvc::volren::vec3d &v) {
+    return sight_lines::vec{float(v.x), float(v.y), float(v.z)};
+  };
+  sight_lines s;
+  s.right = as_floats(basis.right * half_w);
+  s.up = as_floats(basis.true_up * half_h);
+  s.forward = as_floats(forward);
+  // From the eye, taken off in double: a float keeps little of a small box far from the origin.
+  // One raycast texel wider than the box, whose outermost texels are drawn half a texel past it.
+  const cvc::volren::vec3d eye(cam.eye);
+  const cvc::volren::vec3d centre{0.5 * (box.minx + box.maxx), 0.5 * (box.miny + box.maxy),
+                                  0.5 * (box.minz + box.maxz)};
+  const double reach = persp ? std::max(0.0, dot(centre - eye, forward)) : 1.0;
+  const double pad = 2.0 * half_h * reach / std::max(1, cam.height);
+  s.lo = as_floats(cvc::volren::vec3d{box.minx - pad, box.miny - pad, box.minz - pad} - eye);
+  s.hi = as_floats(cvc::volren::vec3d{box.maxx + pad, box.maxy + pad, box.maxz + pad} - eye);
+  return s;
+}
 
 cvc::volren::mat4 to_mat4(vtkMatrix4x4 *m) {
   cvc::volren::mat4 out;
@@ -186,7 +261,8 @@ void apply_look(const VolumeLook &look, const cvc::volume &vol, cvc::volren::vol
 
 } // namespace
 
-// A view's quad (VolRenNode::viewProp). Two things set it apart from a plain vtkActor:
+// A view's quad (VolRenNode::viewProp). It is drawn as the node's own is (BlendedPicture), and two
+// more things set it apart from a plain vtkActor:
 //  - its draw's shader textures (the view's own picture and depth map, bound by onViewShader)
 //    let go of their texture units once the draw is done, as the node's own actor's do
 //    (GeometryNode::bindShaderTextures);
@@ -194,16 +270,18 @@ void apply_look(const VolumeLook &look, const cvc::volume &vol, cvc::volren::vol
 //    whole frustum, so as bounds it would frame a view's camera on the frustum and keep the
 //    culler from ever leaving it out; the box is what the view shows, and the quad (at the box's
 //    centre along the view direction) lies inside the clipping range a renderer fits to it.
-class VolRenViewActor : public vtkOpenGLActor {
+class VolRenViewActor : public vtkOpenGLActor, public BlendedPicture {
 public:
   static VolRenViewActor *New();
   vtkTypeMacro(VolRenViewActor, vtkOpenGLActor);
   void Render(vtkRenderer *ren, vtkMapper *mapper) override {
-    vtkOpenGLActor::Render(ren, mapper);
-    for (auto &t : Bound)
-      if (t)
-        t->Deactivate();
-    Bound.clear();
+    drawPicture(ren, *this, [&] {
+      vtkOpenGLActor::Render(ren, mapper);
+      for (auto &t : Bound)
+        if (t)
+          t->Deactivate();
+      Bound.clear();
+    });
   }
   using vtkOpenGLActor::GetBounds;
   double *GetBounds() override { return VolumeBounds; }
@@ -212,7 +290,7 @@ public:
   double VolumeBounds[6] = {-1.0, 1.0, -1.0, 1.0, -1.0, 1.0};
 
 protected:
-  VolRenViewActor() = default;
+  VolRenViewActor() { isPicture = true; }
   ~VolRenViewActor() override = default;
 
 private:
@@ -233,6 +311,7 @@ struct VolRenNode::view_quad {
   vtkSmartPointer<vtkPolyData> poly;
   vtkSmartPointer<vtkCallbackCommand> shader_cb;
   vtkSmartPointer<vtkTextureObject> color, depth;
+  sight_lines sight; // the view's camera and the volumes' box, for the shader
 
   std::uint64_t applied_version = ~0ull;
   std::array<double, 16> applied_matrix{};
@@ -736,7 +815,7 @@ VolRenNode::VolRenNode(cvc::app &ctx, const std::string &statePath, const std::s
 
   addFragmentShaderReplacement("//VTK::CustomUniforms::Dec", kDepthUniformsDec);
   addFragmentShaderReplacement("//VTK::Depth::Impl", kDepthImpl);
-  addFragmentShaderReplacement("//VTK::TCoord::Impl", kUnpremultiplyImpl);
+  addFragmentShaderReplacement("//VTK::TCoord::Impl", kPictureImpl);
   setShaderUniformf("volrenNear", 0.1f);
   setShaderUniformf("volrenFar", 1000.f);
   setShaderUniformi("volrenPersp", 1);
@@ -744,16 +823,16 @@ VolRenNode::VolRenNode(cvc::app &ctx, const std::string &statePath, const std::s
   // view sets its own (onViewShader).
   setShaderUniform3f("volrenOrigin", 0.f, 0.f, 0.f);
 
-  // Write depth (occlude the scene) rather than sort as a translucent actor.
-  // The raycaster already composited the volume's own translucency into this
-  // image; the quad just needs to occupy the depth buffer at the volume's
-  // front-surface depth so scene geometry -- notably the translucent world-grid
-  // GL_LINES -- composites against the bunny by DEPTH, not draw order (the
-  // translucent pass masks depth writes, so a translucent quad silently drew
-  // over any line the sort placed behind it). gl_FragDepth is written; alpha-0
-  // background texels are discarded by the template's alpha test.
-  if (auto *actor = vtkActor::SafeDownCast(getProp()))
-    actor->ForceOpaqueOn();
+  // The quad draws in the OPAQUE layer, after everything else there, blended over it, and leaves
+  // its depth behind (BlendedPicture). The raycaster already composited the volume's own
+  // translucency into this image, so what is left is one blend over the scene behind it -- and
+  // the depth has to be there before the translucent layer, or the scene's translucent lines (the
+  // world grid) would composite by draw order and not by depth: that layer masks depth writes, so
+  // a quad drawn in it silently let any line VTK's sort placed after it draw over the volume.
+  // Nothing is drawn until a picture has landed (applyFrame).
+  drawAsPicture(false);
+  // A picture raycast for the viewer's camera is no shadow seen from a light: it casts none.
+  setPropCastsShadow(ctx, getProp(), false);
 }
 
 VolRenNode::~VolRenNode() { m_worker.reset(); }
@@ -1217,6 +1296,7 @@ void VolRenNode::pushDepthUniforms() {
   setShaderUniformf("volrenNear", float(clip[0]));
   setShaderUniformf("volrenFar", float(clip[1]));
   setShaderUniformi("volrenPersp", cam->GetParallelProjection() ? 0 : 1);
+  drawPicturesLast(m_renderer);
   if (const int *sz = m_renderer->GetSize())
     setShaderUniform3f("volrenViewport", float(std::max(1, sz[0])), float(std::max(1, sz[1])), 0.f);
 }
@@ -1318,11 +1398,9 @@ void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap, b
 
   // Color: copy the frame VERBATIM into the persistent aliased buffer.  The
   // raycaster's background is black, so its RGB is already premultiplied by
-  // alpha, and kUnpremultiplyImpl divides it back out in the fragment shader --
-  // AFTER the texture filter, which is the only place the division is
-  // interpolation-correct.  (The buffer is aliased zero-copy by the texture,
-  // so this writes through it rather than re-creating a texture per frame; the
-  // frame itself is a temporary the worker hands over.)
+  // alpha, which is how the quad blends it (kPictureImpl).  (The buffer is aliased zero-copy by the
+  // texture, so this writes through it rather than re-creating a texture per frame; the frame
+  // itself is a temporary the worker hands over.)
   if (m_colorImage.width() != w || m_colorImage.height() != h) {
     m_colorImage = cvc::image(w, h, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
     std::memset(m_colorImage.data(), 0, m_colorImage.size_bytes());
@@ -1365,6 +1443,7 @@ void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap, b
       m_colorTexObj->SetMinificationFilter(vtkTextureObject::Linear);
       m_colorTexObj->SetMagnificationFilter(vtkTextureObject::Linear);
       setShaderTexture("volrenColorTex", m_colorTexObj);
+      drawAsPicture(true);
     }
   }
 
@@ -1380,9 +1459,9 @@ void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap, b
 }
 
 // A view's raycast landed: its picture and depth map, as applyFrame's for the node's own quad
-// (RGBA8 premultiplied, sampled linear and un-premultiplied in the shader; eye-space depth as R32F,
-// sampled nearest), in textures of its own on the view's render window. Not `final`: the picture
-// so far of a raycast still running (its preview, filling in), shown but not counted.
+// (RGBA8 premultiplied, sampled linear; eye-space depth as R32F, read texel by texel), in textures
+// of its own on the view's render window. Not `final`: the picture so far of a raycast still
+// running (its preview, filling in), shown but not counted.
 void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &snap, bool final) {
   view_quad *v = nullptr;
   for (auto &q : m_views)
@@ -1489,6 +1568,15 @@ bool VolRenNode::tick() {
     // Keep the billboard hugging the LIVE camera every frame, decoupled from
     // raycast arrival, so motion never shows a skewed/edge-visible quad.
     poseQuad(snap);
+    const sight_lines sight = sight_lines_of(snap.cam, getWorldBoundingBox());
+    const auto set3f = [this](const char *name, const sight_lines::vec &v) {
+      setShaderUniform3f(name, v[0], v[1], v[2]);
+    };
+    set3f("volrenRight", sight.right);
+    set3f("volrenUp", sight.up);
+    set3f("volrenForward", sight.forward);
+    set3f("volrenBoxLo", sight.lo);
+    set3f("volrenBoxHi", sight.hi);
 
     const bool camera_changed = snap.camera_key != m_appliedCamera ||
                                 snap.cam.width != m_appliedW || snap.cam.height != m_appliedH;
@@ -1573,7 +1661,7 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
     vtkActor *own = actor();
     q->actor->SetShaderProperty(own->GetShaderProperty()); // the depth and colour replacements
     q->actor->SetProperty(own->GetProperty());             // unlit white, as the node's
-    q->actor->ForceOpaqueOn();                             // writes depth (see the constructor)
+    q->actor->ForceOpaqueOn();                             // that layer (see the constructor)
     q->actor->SetPickable(false);
     // A picture raycast for the view's camera is no shadow seen from a light: it casts none.
     GraphicsNode::setPropCastsShadow(app(), q->actor, false);
@@ -1586,6 +1674,7 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
     v = m_views.back().get();
   }
   v->drawn = true;
+  drawPicturesLast(view);
   vtkActor *own = actor();
   if (v->actor->GetShaderProperty() != own->GetShaderProperty())
     v->actor->SetShaderProperty(own->GetShaderProperty());
@@ -1618,6 +1707,7 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
       std::copy(b, b + 6, v->actor->VolumeBounds);
       v->actor->Modified();
     }
+    v->sight = sight_lines_of(snap.cam, bb);
   }
 
   // What it shows is what this snapshot would raycast: the same camera and raster, transform,
@@ -1711,18 +1801,24 @@ void VolRenNode::onViewShader(vtkObject *caller, unsigned long, void *clientData
     if (program->IsUniformUsed(name))
       program->SetUniformf(name, x);
   };
-  const auto set3f = [program](const char *name, float x, float y) {
-    const float xyz[3] = {x, y, 0.f};
+  const auto set3f = [program](const char *name, const sight_lines::vec &xyz) {
     if (program->IsUniformUsed(name))
-      program->SetUniform3f(name, xyz);
+      program->SetUniform3f(name, xyz.data());
   };
   setf("volrenNear", static_cast<float>(clip[0]));
   setf("volrenFar", static_cast<float>(clip[1]));
   if (program->IsUniformUsed("volrenPersp"))
     program->SetUniformi("volrenPersp", cam->GetParallelProjection() ? 0 : 1);
-  set3f("volrenViewport", static_cast<float>(std::max(1, vp[2])),
-        static_cast<float>(std::max(1, vp[3])));
-  set3f("volrenOrigin", static_cast<float>(vp[0]), static_cast<float>(vp[1]));
+  if (program->IsUniformUsed(BlendedPicture::kPassUniform))
+    program->SetUniformi(BlendedPicture::kPassUniform, v->actor->pass);
+  set3f("volrenViewport",
+        {static_cast<float>(std::max(1, vp[2])), static_cast<float>(std::max(1, vp[3])), 0.f});
+  set3f("volrenOrigin", {static_cast<float>(vp[0]), static_cast<float>(vp[1]), 0.f});
+  set3f("volrenRight", v->sight.right);
+  set3f("volrenUp", v->sight.up);
+  set3f("volrenForward", v->sight.forward);
+  set3f("volrenBoxLo", v->sight.lo);
+  set3f("volrenBoxHi", v->sight.hi);
   if (v->color && v->depth)
     v->node->bindShaderTextures(program,
                                 {{"volrenDepthTex", v->depth}, {"volrenColorTex", v->color}},

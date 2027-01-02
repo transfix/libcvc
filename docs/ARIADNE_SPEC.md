@@ -874,10 +874,11 @@ Each top-level key the schema allows has an entry here. **Schema** names its str
 **Schema:** `$defs/document/properties/meta`. **When:** load step 2.
 
 Provenance and the version gate. `name` names the document: as an application (the guide's
-§5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
-and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
-the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
-gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
+§5.25) and in process views, and the host writes it to `ariadne.name` (and its own libcvc version
+to `ariadne.libcvc`). `author`, `description` and `version` are provenance only; a reader MUST NOT
+change behaviour by them. `min_libcvc` is the gate, and `schema` the schema version the document is
+written to (§3). A fragment's `meta:` gates the fragment. `test_only`, a flag, marks a library only
+a test run imports (`import:`).
 **Guide:** §5.2, §13.
 
 #### `dsl:`
@@ -2698,7 +2699,9 @@ scene keeps the host's setting. **Guide:** §5.4.
 **Schema:** `$defs/scene/properties/background`. **When:** start step 8.
 
 What the view clears to: `[r, g, b]`, or `{top, bottom}`, a vertical gradient. Left out, the main
-view keeps the host's background. **Guide:** §5.4.
+view keeps the host's background. The key `viewers.main.background`, `r,g,b` with each 0 to 1,
+takes its place in the main view while it holds a colour; emptied, the scene's own comes back. A
+value that is not a colour leaves the view as it is. **Guide:** §5.4, §5.17.
 
 #### `label:` and `entity_labels:`
 
@@ -4451,6 +4454,12 @@ is its title. It draws nothing of its own.
 - A pick writes the file's handle (`file:N`, never a path) to `bind:`, or `""` when cancelled,
   writes `0` to `show:`, then queues `on:` in the widget's scope. `(file-info H)` reads the file's
   name and size, and `(data-open NAME H)` reads it into a dataset.
+- With `save: true` it asks for a place to save a file, starting with the name at `name:` (a text,
+  or an expression read as it opens). A name without an extension takes `accept:`'s first, one
+  `accept:` does not take is refused, and a file already there is asked about before it is
+  answered with. The handle written to `bind:` is a place `(data-save PATH H)` writes, for programs
+  of the document's principal only; nothing reads it. In a browser page it is one of the private
+  files, or a download. `name:` without `save:` warns.
 - `show:` turning false first closes it with no answer and runs nothing. A sandboxed document with
   no files of its own gets a warning and the answer `""`.
 - A missing `show:` warns: the dialog never opens.
@@ -5909,7 +5918,7 @@ action, not `init:`.
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
 | `file-pick` (async) | [`{accept multiple title dir}`] | a list of `{handle name size type}`; `()` when the user cancels | a picker already open; 256 handles held; no window |
-| `file-dialog` (async) | [`{accept multiple title dir}`] | as `file-pick`'s, from the Runtime's own file dialog within the document's file access | bad options; 256 handles held; no window; a sandboxed document with no files of its own |
+| `file-dialog` (async) | [`{accept multiple title dir save name}`] | as `file-pick`'s, from the Runtime's own file dialog within the document's file access; with `save`, a list of one dict for the place to save a file at (its `size` 0), which `data-save` writes | bad options; 256 handles held; no window; a sandboxed document with no files of its own |
 | `message-box` (async) | text [`{title kind buttons input password}`] | the label of the button pressed; `""` for the box's close button | bad arguments; no window |
 | `file-info` | handle | `{handle name size type}`, or nil | |
 | `file-forget` | handle | true when the handle was held, which it drops | |
@@ -5960,7 +5969,7 @@ has stopped a call is a `RuntimeError`.
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
 | `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
-| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError` |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError`. `file` may be the handle, or the dict, a `file-dialog` with `save` gave: the call waits until a browser page has written it, and a handle that is no place this document was given is a `ValueError` |
 | `data-save-files` | name target [exports] | where it wrote; for a sandboxed caller, a `target` outside its own directory is a `PermissionError` |
 | `data-status` | name | the dataset's status text, `""` when unknown |
 | `data-files` | name | a list of the dataset's file paths |
@@ -6541,6 +6550,8 @@ An input is a data object or a state path holding one. A path with no such data 
 | Verb | Inputs | Result |
 |---|---|---|
 | `cocone.tight` | geometry | `{surface triangles surface_points points duplicates robust_dropped cells inside_cells warnings}` |
+| `skeleton.compute` | geometry (its points) | `{strands sheets helix polylines clusters sheet_clusters warnings}` |
+| `tiler.tile` | contour stack | `{surfaces warnings}`; `surfaces` has a geometry for each component's name |
 | `hls.surface` | geometry (its points) or molecule (its atoms) | `{volume isovalue source inputs iterations dims offset min max band time}` |
 | `mol.hls` | molecule | as `hls.surface` |
 | `segment.seeded` | volume, point classes | `{labels classes border class_names class_voxels automatic_seeds classified_seeds t_low_normalized t_high_normalized warnings}` |
@@ -6553,6 +6564,7 @@ Plain verbs of the same families:
 
 | Verb | Arguments | Result |
 |---|---|---|
+| `contours.info` | contour stack | `{first last slices polygons vertices z_spacing z_origin components}`; `components` is a list of `{name color visible polygons}` |
 | `grid-contours.info` | curves | `{frame curves points objects}` |
 | `grid-contours.stack` | curves [axis] | a contour stack; `axis` is `x`, `y` or `z` (the default) |
 | `grid-contours.from-stack` | stack frame [axis] | grid contours |
@@ -6561,8 +6573,8 @@ Plain verbs of the same families:
 | `params.defaults` | table | a dict of the table's defaults |
 | `params.check` | table dict | a list of problems; `()` when there are none |
 
-libcvc also has installers that no shipped host calls: `contours.info`; `skeleton.compute`;
-`tiler.tile`; `point-classes.add`, `.remove`, `.points` and `.info`. A host MAY register them.
+libcvc also has an installer that no shipped host calls: `point-classes.add`, `.remove`, `.points`
+and `.info`. A host MAY register them.
 
 **Guide:** §5.4.
 

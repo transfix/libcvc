@@ -431,6 +431,13 @@ protected:
                           vtkObject *drawingMapper = nullptr,
                           std::vector<vtkWeakPointer<vtkTextureObject>> *bound = nullptr);
 
+  // Draws this node as a picture already rendered, for good: in the opaque layer after everything
+  // else there (in a renderer given to drawPicturesLast), blended over it, then again for its
+  // depth alone. Its fragment shader reads `uniform int cvcPicturePass`: 0, write the premultiplied
+  // colour; 1, write the part that hides what is behind it, and its depth
+  // (src/cvcGL/blended_picture.h). Nothing is drawn while it is not `ready`: no picture yet.
+  void drawAsPicture(bool ready);
+
   // Shader replacements a SUBCLASS needs for itself. Kept out of reach of the
   // public add*ShaderReplacement / clearShaderReplacements (see there), and
   // composed with a caller's replacement on the same anchor. `text` must

@@ -66,10 +66,12 @@
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/ariadne/mesh_nodes.h>
+#include <cvc/gl/ariadne/node_data.h> // source: { data }: a lab's dataset, followed
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/tf_binding.h> // the isovalue as an editable transfer-function isocontour
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/state/followed_key.h>
 #include <cvc/state/state.h>
 #include <cvc/tf/model.h>            // field colours: a transfer function's colour ramp
 #include <cvc/tf/overlay_tasks.h>    // ... the spectrum / tree an editor asks for, on the scheduler
@@ -78,6 +80,7 @@
 #include <cvc/volume/contour_mesh.h> // ... computed on the field's mesh
 #include <cvc/volume/resize_stepper.h> // a volume source resampled a range at a time
 #include <cvc/volume/volume.h>
+#include <cvc/volume/volume_slice.h> // volume_payload
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -721,6 +724,7 @@ std::string take_request(cvc::app &a, const std::string &key) {
 struct SourceSpec {
   std::string type; // fe_lab: sdf | volume; mesh_lab: mesh
   std::string file;
+  std::string state;     // no file: the state key of the dataset it works on (LabData)
   int dim = 0;           // sdf: the grid's N; volume: resample to N^3 (0 = as stored)
   std::string algorithm; // sdf: v1 | v2 | igl
   char up = 'z';         // the dataset's up axis, turned to +z
@@ -741,13 +745,72 @@ struct SourceSpec {
   double resolution = 1.0;
   double isovalue = 1.0;
   bool hydrogens = false;
+  // What a status line calls it: the file, or the dataset's key.
+  const std::string &name() const { return file.empty() ? state : file; }
   std::string sig() const {
-    return type + "|" + file + "|" + std::to_string(dim) + "|" + algorithm + "|" + up + "|" +
-           (flip ? "1" : "0") + "|" + std::to_string(height) + "|" + base_dir + "|" +
+    return type + "|" + file + "|" + state + "|" + std::to_string(dim) + "|" + algorithm + "|" +
+           up + "|" + (flip ? "1" : "0") + "|" + std::to_string(height) + "|" + base_dir + "|" +
            std::to_string(blobbiness) + "|" + std::to_string(resolution) + "|" +
            std::to_string(isovalue) + "|" + (hydrogens ? "1" : "0") + "|" + process;
   }
 };
+
+// --- a lab's dataset -----------------------------------------------------------------------------
+//
+// A lab's source may be data the app holds on the state tree (docs/roadmap/
+// DATA_FROM_STATE_TREE.md) in place of a file: source.state names the key that holds them, seeded
+// from the document's source: { data: <name> }, { state: <key> } or { node: <id>, key }
+// (node_data_source). While source.file is empty the node follows that key: it takes the data once
+// they are there and again each time they change, between its own jobs, and keeps the last ones it
+// took while the key holds nothing (a dataset loading again, or closed). Until the first arrive the
+// node is empty, its status says what it waits for, and a request waits in its key with it.
+struct LabData {
+  std::string scope;            // the document's scope, which a relative key resolves in
+  std::vector<std::string> own; // the keys this node publishes its results at: never its source
+  std::shared_ptr<const ari::ScopePrincipal> sandbox; // SceneNode::sandbox: its own scope's only
+  cvc::followed_key seen;
+  std::string path;     // the absolute path of the data last taken ("" before the first)
+  std::string said;     // the last status follow_lab_data wrote, written once
+  bool refused = false; // what the key holds now is not data the node takes: it waits for a change
+};
+
+// Whether the key at `path` (through links) holds data now.
+bool holds_data(cvc::app &a, const std::string &path) {
+  cvc::state *s = path.empty() ? nullptr : a.root().findThroughLinks(path);
+  return s && !s->data().empty();
+}
+
+// A change at the key `state` names, into `d`. Writes at `status_key` why there is none to take
+// while the node has nothing yet (`empty`): `what` ("a mesh") not there.
+bool lab_data_changed(cvc::app &a, LabData &L, const std::string &state,
+                      cvc::followed_key::pointee_fn pointee, const std::string &status_key,
+                      const char *what, bool empty, boost::any &d) {
+  const auto say = [&](const std::string &s) {
+    if (s != L.said)
+      ari::write<std::string>(a, status_key, s);
+    L.said = s;
+  };
+  const std::string path = ari::resolve_bind(L.scope, state);
+  if (std::find(L.own.begin(), L.own.end(), path) != L.own.end()) {
+    L.refused = true;
+    say("error: source.state names this node's own result");
+    return false;
+  }
+  // A scene's text is checked as it mounts (sandbox_scene_refusal); the key can change later.
+  if (L.sandbox && !L.sandbox->local() && path.rfind(L.scope + cvc::state::SEPARATOR, 0) != 0) {
+    L.refused = true;
+    say("error: source.state: " + ari::sandbox_root_refusal(L.sandbox->principal, state, "read"));
+    return false;
+  }
+  if (L.seen.changed(a.root(), path, d, pointee) && !d.empty()) {
+    L.refused = false;
+    L.said.clear();
+    return true;
+  }
+  if (empty && !L.refused && !holds_data(a, path))
+    say(std::string("waiting for ") + what + " at " + state);
+  return false;
+}
 
 ari::SceneSourceOrigin origin_of(const SourceSpec &s) {
   ari::SceneSourceOrigin o;
@@ -837,6 +900,26 @@ cvc::geometry load_source_mesh(cvc::app &app, const SourceSpec &s) {
                      : turn_up(g, s.up, s.flip);
   if (g.const_normals().size() != g.const_points().size())
     cvc::compute_vertex_normals(g);
+  return g;
+}
+
+// A dataset's mesh as the node works on it: the very geometry the app holds when it needs nothing
+// (already z-up, no fit, a normal per vertex), else one placed as a file's is, which shares the
+// arrays that stay the same. Points alone (no faces) are a mesh too: the skeleton and the other
+// tools read only the vertices.
+std::shared_ptr<const cvc::geometry> place_data_mesh(std::shared_ptr<const cvc::geometry> in,
+                                                     const SourceSpec &s) {
+  const bool placed = s.up != 'z' || s.flip || s.height > 0.0;
+  const bool normals =
+      tri_count(*in) == 0 || in->const_normals().size() == in->const_points().size();
+  if (!placed && normals)
+    return in;
+  auto g = std::make_shared<cvc::geometry>(
+      !placed          ? *in
+      : s.height > 0.0 ? fit_to_ground(*in, s.up, s.flip, static_cast<float>(s.height))
+                       : turn_up(*in, s.up, s.flip));
+  if (tri_count(*g) > 0 && g->const_normals().size() != g->const_points().size())
+    cvc::compute_vertex_normals(*g);
   return g;
 }
 
@@ -963,6 +1046,7 @@ struct MeshParams {
   int mode = 1;                                        // modes: which eigenfunction
   std::shared_ptr<const cvc::fem::eigen_result> eigen; // cached for this mesh version, or null
   SourceSpec src;                                      // load
+  std::shared_ptr<const cvc::geometry> data;           // load: src.state's mesh
 };
 
 // The lane -> tick handoff. Results are written before `done` is set and read after.
@@ -1090,7 +1174,7 @@ struct MeshKeys {
   std::string smooth_method, smooth_iterations, smooth_lambda, smooth_fix_boundary;
   std::string target_faces, weld, remove_degenerate, remove_unreferenced, orient;
   std::string color_mode, colormap, color_min, color_max, geodesic_source, mode_index;
-  std::string source_file, source_up, source_flip, source_height, work_ms;
+  std::string source_file, source_state, source_up, source_flip, source_height, work_ms;
   std::string source_blobbiness, source_resolution, source_isovalue, source_hydrogens;
 };
 
@@ -1105,6 +1189,9 @@ struct MeshLabRT {
   bool single_color = true; // the material's use_single_color, restored when no field shows
   std::shared_ptr<const cvc::geometry> source, current; // immutable snapshots
   std::string source_sig;    // the source keys `source` was read from ("" for a primitive)
+  LabData follow;            // source.state, followed while source.file is empty
+  std::shared_ptr<const cvc::geometry> data; // the dataset's mesh last taken from it, unplaced
+  std::string mesh_key;                      // <node>.mesh: the shown mesh on the data channel
   std::uint64_t version = 0; // bumps on every mesh change
   cvc::index_t top_vertex = 0;
   std::string field_sig; // "<version>|<mode>[|<source or index>]" the shown colour was made for
@@ -1157,6 +1244,8 @@ SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   SourceSpec s;
   s.type = "mesh";
   s.file = ari::read_or<std::string>(a, rt.k.source_file, "");
+  if (s.file.empty())
+    s.state = ari::read_or<std::string>(a, rt.k.source_state, "");
   s.up = up_axis(ari::read_or<std::string>(a, rt.k.source_up, "z"));
   s.flip = ari::read_bool_or(a, rt.k.source_flip, 0) != 0;
   const double h = ari::read_or<double>(a, rt.k.source_height, 0.0);
@@ -1178,14 +1267,18 @@ void run_mesh_job(cvc::app &app, MeshJob &job, const cvc::geometry &in, const Me
     if (job.cancel) {
       job.status = "cancelled";
     } else if (job.op == "load") {
-      auto g = std::make_shared<cvc::geometry>(load_source_mesh(app, p.src));
-      if (tri_count(*g) == 0)
+      std::shared_ptr<const cvc::geometry> g =
+          p.data ? place_data_mesh(p.data, p.src)
+                 : std::make_shared<const cvc::geometry>(load_source_mesh(app, p.src));
+      if (!p.data && tri_count(*g) == 0)
         throw std::runtime_error("'" + p.src.file + "' has no triangles");
-      job.status = "loaded " + p.src.file + ": " + std::to_string(g->const_points().size()) +
+      job.status = "loaded " + p.src.name() + ": " + std::to_string(g->const_points().size()) +
                    " vertices, " + std::to_string(tri_count(*g)) + " faces (" +
                    fmt_ms(ms_since(t0)) + " ms)";
       job.source_sig = p.src.sig();
       job.geom = g;
+    } else if (tri_count(in) == 0) { // points alone, a dataset's
+      throw std::runtime_error("the mesh has no triangles");
     } else if (job.op == "color") {
       if (p.color_mode == "geodesic") {
         std::shared_ptr<const cvc::geodesic_solver> s = p.solver;
@@ -1301,8 +1394,11 @@ void launch_mesh_job(MeshLabRT &rt, const std::string &op) {
   p.mode = mode_index(a, rt.k.mode_index);
   if (rt.eigen && rt.eigen_version == rt.version)
     p.eigen = rt.eigen;
-  if (op == "load")
+  if (op == "load") {
     p.src = mesh_source_from_keys(rt);
+    if (!p.src.state.empty())
+      p.data = rt.data;
+  }
 
   auto job = std::make_shared<MeshJob>();
   job->op = op;
@@ -1311,7 +1407,7 @@ void launch_mesh_job(MeshLabRT &rt, const std::string &op) {
   ari::write<int>(a, rt.k.busy, 1);
   if (op != "color")
     ari::write<std::string>(a, rt.k.status,
-                            op == "load" ? "loading " + p.src.file + "..." : op + "...");
+                            op == "load" ? "loading " + p.src.name() + "..." : op + "...");
   std::shared_ptr<const cvc::geometry> in = rt.current;
   if (!rt.lane->submit([app = rt.app, job, in, p]() { run_mesh_job(*app, *job, *in, p); })) {
     job->status = "error: the mesh_lab lane is stopped";
@@ -2018,6 +2114,9 @@ void publish_mesh_stats(MeshLabRT &rt) {
   ari::write<double>(*rt.app, rt.k.nf, static_cast<double>(tri_count(*rt.current)));
 }
 
+// Whether the node has a mesh: not before the first from its dataset (source.state) has come.
+bool have_mesh(const MeshLabRT &rt) { return !rt.current->const_points().empty(); }
+
 // Make `g` the current mesh (its stats published), without touching the node.
 void adopt_mesh(MeshLabRT &rt, std::shared_ptr<const cvc::geometry> g) {
   rt.current = std::move(g);
@@ -2028,12 +2127,24 @@ void adopt_mesh(MeshLabRT &rt, std::shared_ptr<const cvc::geometry> g) {
     if (P[i][2] > P[rt.top_vertex][2])
       rt.top_vertex = static_cast<cvc::index_t>(i);
   publish_mesh_stats(rt);
+  // The shown mesh itself, for other nodes and programs (source: { node }, state-data-get).
+  try {
+    ari::write_node(*rt.app, rt.mesh_key)
+        .data(have_mesh(rt) ? boost::any(rt.current) : boost::any());
+  } catch (const std::exception &) {
+  }
 }
 
 void set_mesh(MeshLabRT &rt, GeometryNode &node, std::shared_ptr<const cvc::geometry> g) {
   adopt_mesh(rt, std::move(g));
   hide_field(node, rt.single_color); // the colour follower recomputes it for the new mesh
-  swap_geometry(node, *rt.current);
+  // A dataset may be quads or an element mesh where the last one was triangles: a filled mode
+  // follows the faces, and the points or wireframe the user picked stay.
+  const GeometryRenderMode mode = node.getRenderMode();
+  const bool filled = mode != GeometryRenderMode::POINTS && mode != GeometryRenderMode::LINES;
+  const bool faces = tri_count(*rt.current) > 0 || !rt.current->const_tets().empty() ||
+                     !rt.current->const_hexs().empty();
+  swap_geometry(node, *rt.current, !(filled && faces));
   clear_skeleton(rt);
   clear_pockets(rt);
   clear_secondary(rt);
@@ -2067,6 +2178,8 @@ void apply_mesh_job(MeshLabRT &rt, GeometryNode &node, MeshJob &j) {
       rt.source = j.geom;
       rt.source_sig = j.source_sig;
       set_mesh(rt, node, rt.source);
+    } else {
+      rt.follow.refused = true; // a dataset that could not be placed: wait for its next change
     }
   } else if (j.geom) {
     set_mesh(rt, node, j.geom);
@@ -2131,8 +2244,12 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
     // load reads the source.* keys again only when they changed; otherwise it is a reset, so a
     // gallery stepping between items of one mesh never re-reads its file.
     const SourceSpec s = mesh_source_from_keys(rt);
-    if (s.file.empty()) {
+    if (s.name().empty()) {
       ari::write<std::string>(a, rt.k.status, "source.file is empty: nothing to load");
+    } else if (!s.state.empty() &&
+               (!rt.data || rt.follow.path != ari::resolve_bind(rt.follow.scope, s.state))) {
+      // The tick takes the dataset once it is there (follow_mesh_data).
+      ari::write<std::string>(a, rt.k.status, "waiting for a mesh at " + s.state);
     } else if (req == "reload" || s.sig() != rt.source_sig) {
       launch_mesh_job(rt, "load");
       return true;
@@ -2170,6 +2287,43 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
   return false;
 }
 
+// The dataset source.state names, while source.file is empty: its mesh, taken once it is there and
+// again each time it changes, with no job or tool running (they read the mesh shown). The same mesh
+// written again changes nothing. True when it started a load.
+bool follow_mesh_data(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  const std::string state = ari::read_or<std::string>(a, rt.k.source_state, "");
+  if (state.empty() || !ari::read_or<std::string>(a, rt.k.source_file, "").empty()) {
+    rt.follow.seen.reset(); // a file: an emptied source.file takes the dataset up again
+    return false;
+  }
+  boost::any d;
+  if (!lab_data_changed(a, rt.follow, state, geometry_payload_pointee, rt.k.status, "a mesh",
+                        !have_mesh(rt), d))
+    return false;
+  const SourceSpec s = mesh_source_from_keys(rt);
+  const std::shared_ptr<const cvc::geometry> g = geometry_payload(d);
+  if (!g || g->const_points().empty()) {
+    rt.follow.refused = true;
+    ari::write<std::string>(a, rt.k.status,
+                            "error: " + s.state + (g ? " holds an empty mesh" : " holds no mesh"));
+    return false;
+  }
+  rt.follow.path = ari::resolve_bind(rt.follow.scope, s.state);
+  if (g == rt.data && s.sig() == rt.source_sig)
+    return false;
+  rt.data = g;
+  rt.work.start();
+  launch_mesh_job(rt, "load");
+  return true;
+}
+
+// Whether the node waits for its dataset's first mesh (the requests wait with it).
+bool awaiting_mesh(const MeshLabRT &rt) {
+  return !have_mesh(rt) && ari::read_or<std::string>(*rt.app, rt.k.source_file, "").empty() &&
+         !ari::read_or<std::string>(*rt.app, rt.k.source_state, "").empty();
+}
+
 void tick_mesh_lab(MeshLabRT &rt) {
   std::shared_ptr<GeometryNode> node = rt.node.lock();
   if (!node)
@@ -2194,6 +2348,14 @@ void tick_mesh_lab(MeshLabRT &rt) {
     std::shared_ptr<MeshJob> j = std::move(rt.job);
     apply_mesh_job(rt, *node, *j);
   }
+  if (!tool_running(rt) && follow_mesh_data(rt))
+    return;
+  if (awaiting_mesh(rt)) {
+    std::string rest; // a stop drops what waits
+    if (first_word(ari::read_or<std::string>(a, rt.k.request, ""), &rest) == "stop")
+      ari::write<std::string>(a, rt.k.request, std::string());
+    return;
+  }
   // Instant commands run back to back; one that starts a job leaves the rest waiting, and so does
   // a skeleton, pockets or secondary structures running (each reads the mesh shown).
   for (int i = 0; i < 16 && !tool_running(rt); ++i) {
@@ -2212,6 +2374,11 @@ void tick_mesh_lab(MeshLabRT &rt) {
 // request waiting, a job, a skeleton, pockets or secondary structures running, a colour not made
 // for the mesh and mode shown yet.
 bool mesh_lab_settling(MeshLabRT &rt) {
+  if (awaiting_mesh(rt)) // its dataset there, and not taken yet (wait_for_datasets: loading)
+    return rt.job || (!rt.follow.refused &&
+                      holds_data(*rt.app, ari::resolve_bind(rt.follow.scope,
+                                                            ari::read_or<std::string>(
+                                                                *rt.app, rt.k.source_state, ""))));
   return rt.job || tool_running(rt) ||
          !ari::read_or<std::string>(*rt.app, rt.k.request, "").empty() ||
          mesh_color_signature(rt) != rt.field_sig;
@@ -2226,11 +2393,16 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
       warnings->push_back("ari: mesh_lab '" + n.id + "': " + m);
   };
   // A file source is read through the same path a `load` request takes (a relative path resolves
-  // against the document's directory); a primitive or heightfield like a geometry node.
-  const bool from_file = n.source_primitive.empty() && !n.has_heightfield && !n.source_file.empty();
+  // against the document's directory); a primitive or heightfield like a geometry node. A dataset
+  // (source: { data }, { state } or { node, key }) is followed: its mesh comes on a tick, and the
+  // node is empty until then.
+  const NodeDataSource data = node_data_source(sg, out, n, "geometry", "mesh");
+  const bool from_file =
+      !data && n.source_primitive.empty() && !n.has_heightfield && !n.source_file.empty();
   SourceSpec spec;
   spec.type = "mesh";
   spec.file = from_file ? n.source_file : std::string();
+  spec.state = data.path;
   spec.up = cvc::ariadne::fit_up_axis(n);
   spec.flip = n.fit_flip;
   spec.height = n.has_fit ? n.fit_height : 0.0;
@@ -2250,10 +2422,10 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
       warn(e.what());
       return nullptr;
     }
-  } else if (!read_node_geometry(sg, n, geom, warnings)) {
+  } else if (!data && !read_node_geometry(sg, n, geom, warnings)) {
     return nullptr;
   }
-  if (tri_count(geom) == 0) {
+  if (!data && tri_count(geom) == 0) {
     warn("the source has no triangles");
     return nullptr;
   }
@@ -2287,6 +2459,11 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   k.nf = ari::resolve_bind(base, "stats.faces");
   k.work_ms = ari::resolve_bind(base, "stats.work_ms");
   k.source_file = seed_str(a, base, "source.file", spec.file);
+  k.source_state = seed_str(a, base, "source.state", spec.state);
+  rt->follow.scope = out.bind_prefix;
+  rt->mesh_key = g->stateName("mesh");
+  rt->follow.own = {rt->mesh_key};
+  rt->follow.sandbox = n.sandbox;
   k.source_up = seed_str(a, base, "source.up", std::string(1, spec.up));
   k.source_flip = seed_bool(a, base, "source.flip", spec.flip);
   k.source_height = seed_num(a, base, "source.height", spec.height);
@@ -2476,8 +2653,9 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   read_tool_params(*rt, cu);
   read_tool_params(*rt, st);
   // Keys written before the scene was realized (an init: program) name another source: read it
-  // first; a request waiting (an init:'s "skeleton") runs after it.
-  if (from_file && mesh_source_from_keys(*rt).sig() != rt->source_sig) {
+  // first; a request waiting (an init:'s "skeleton") runs after it. (A dataset is followed anyway.)
+  const SourceSpec now = mesh_source_from_keys(*rt);
+  if ((from_file || (data && !now.file.empty())) && now.sig() != rt->source_sig) {
     const std::string waiting = ari::read_or<std::string>(a, k.request, "");
     std::string rest;
     const std::string first = first_word(waiting, &rest);
@@ -2525,6 +2703,7 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
     const std::shared_ptr<MeshLabRT> r = wrt.lock();
     return r && mesh_lab_settling(*r);
   });
+  wait_for_datasets(out, a, g, {data});
   return g;
 }
 
@@ -2803,6 +2982,7 @@ struct FeParams {
   int mode = 1;                                        // modes: which eigenmode (>= 1)
   std::shared_ptr<const cvc::fem::eigen_result> eigen; // cached for this mesh, or null
   SourceSpec source;                                   // load
+  std::shared_ptr<const cvc::volume> data;             // load: source.state's volume
 };
 
 // A loaded source: the volume, where its elements go, and the box shown until the first mesh.
@@ -2812,6 +2992,7 @@ struct FeLoaded {
   Placement place;
   cvc::geometry placeholder;
   std::string sig, status;
+  bool dataset = false; // the volume came from source.state, not a file
 };
 
 struct FeJob {
@@ -2851,9 +3032,9 @@ struct CutJob {
 
 struct FeKeys {
   std::string request, status, tets, hexes, nv, quality_min, quality_mean, field_min, field_max,
-      work_ms, last_mesh;
-  std::string source_type, source_file, source_dim, source_algorithm, source_up, source_flip,
-      source_height, auto_mesh, auto_solve;
+      work_ms, last_mesh, mesh_rev;
+  std::string source_type, source_file, source_state, source_dim, source_algorithm, source_up,
+      source_flip, source_height, auto_mesh, auto_solve;
   std::string region, isovalue, isovalue2, inside, improve, improve_iterations, elements;
   std::string problem, poisson_f, heat_kappa, heat_dt, heat_steps, mode_index;
   std::string colormap, show_surface, show_slice, slice_axis, slice_offset, surface_opacity;
@@ -2879,6 +3060,14 @@ struct FeLabRT {
   std::shared_ptr<const cvc::geometry> input; // an SDF source's own (fitted) mesh, or null
   std::string source_sig;                     // the source keys `volume` was loaded from
   std::uint64_t source_version = 0;
+  LabData follow;                          // source.state, followed while source.file is empty
+  std::shared_ptr<const cvc::volume> data; // the dataset's volume last taken from it
+  // A dataset's isovalues while the document gives none and no one has set them: the first volume
+  // sets them (apply_fe_loaded). Known here, not by an empty key: a slider on it seeds it with 0.
+  bool iso_open = false, iso2_open = false;
+  double iso2_set = 0.0;                  // the second bound this node last set itself
+  std::string elements_key, boundary_key; // <node>.elements, .boundary: the data channel
+  std::uint64_t mesh_rev = 0;             // the meshes made (fe.mesh_rev)
   std::shared_ptr<const cvc::geometry> tetmesh, surface;
   bool hex = false;
   std::shared_ptr<const Transfer> transfer;    // the boundary's field onto `smooth`, or null
@@ -2943,7 +3132,7 @@ std::shared_ptr<FeLoaded> loaded_fe_volume(const SourceSpec &s,
                                            std::shared_ptr<const cvc::volume> v) {
   auto L = std::make_shared<FeLoaded>();
   L->place = fit_box(v->boundingBox(), s.up, s.flip, s.height);
-  L->status = "loaded: " + s.file + " (" + std::to_string(v->XDim()) + "x" +
+  L->status = "loaded: " + s.name() + " (" + std::to_string(v->XDim()) + "x" +
               std::to_string(v->YDim()) + "x" + std::to_string(v->ZDim()) + ")";
   L->volume = std::move(v);
   L->placeholder = box_lines(L->volume->boundingBox());
@@ -3335,12 +3524,17 @@ private:
   void mesh_step(std::size_t) {}
 #endif
 
-  // load_fe_source's volume file: read in one step, then resampled to source.dim^3 when asked
-  // (cvc::resize_stepper, resize()'s voxels a range at a time).
+  // load_fe_source's volume file, read in one step, or a dataset's volume as the app holds it; then
+  // resampled to source.dim^3 when asked (cvc::resize_stepper, resize()'s voxels a range at a
+  // time).
   void load_volume_step(std::size_t budget) {
     if (!_resize) {
-      cvc::volume v = read_fe_volume(*_app, _p.source);
       const int d = _p.source.dim;
+      if (_p.data && d <= 0) {
+        finish_volume(_p.data);
+        return;
+      }
+      cvc::volume v = _p.data ? *_p.data : read_fe_volume(*_app, _p.source);
       if (d <= 0) {
         finish_volume(std::make_shared<const cvc::volume>(v));
         return;
@@ -3359,8 +3553,10 @@ private:
   }
 
   void finish_volume(std::shared_ptr<const cvc::volume> v) {
-    _job->loaded = loaded_fe_volume(_p.source, std::move(v));
-    _job->status = _job->loaded->status;
+    const std::shared_ptr<FeLoaded> L = loaded_fe_volume(_p.source, std::move(v));
+    L->dataset = _p.data != nullptr;
+    _job->loaded = L;
+    _job->status = L->status;
     finish();
   }
 
@@ -3579,6 +3775,10 @@ SourceSpec fe_source_from_keys(const FeLabRT &rt) {
   SourceSpec s;
   s.type = ari::read_or<std::string>(a, rt.k.source_type, "sdf");
   s.file = ari::read_or<std::string>(a, rt.k.source_file, "");
+  if (s.file.empty())
+    s.state = ari::read_or<std::string>(a, rt.k.source_state, "");
+  if (!s.state.empty())
+    s.type = "volume";
   s.dim = to_int_clamped(ari::read_or<double>(a, rt.k.source_dim, 0.0), 0, 1024, 0);
   s.algorithm = ari::read_or<std::string>(a, rt.k.source_algorithm, "v2");
   s.up = up_axis(ari::read_or<std::string>(a, rt.k.source_up, "z"));
@@ -3635,12 +3835,15 @@ void launch_fe_job(FeLabRT &rt, const std::string &op) {
   p.heat.steps = to_int_clamped(ari::read_or<double>(a, rt.k.heat_steps, 100), 1, 1000000, 100);
   p.mode = mode_index(a, rt.k.mode_index);
   p.eigen = rt.eigen;
-  if (op == "load")
+  if (op == "load") {
     p.source = fe_source_from_keys(rt);
+    if (!p.source.state.empty())
+      p.data = rt.data;
+  }
 
   auto job = std::make_shared<FeJob>();
   job->op = op;
-  job->running = op == "load"   ? "loading " + p.source.file + "..."
+  job->running = op == "load"   ? "loading " + p.source.name() + "..."
                  : op == "mesh" ? "meshing..."
                                 : p.problem + "...";
   rt.job = job;
@@ -3695,6 +3898,19 @@ void publish_fe_stats(FeLabRT &rt, double quality_min, double quality_mean) {
   }
 }
 
+// The element mesh and its boundary surface on the data channel, for other nodes and programs
+// (source: { node }, state-data-get), or nothing.
+void publish_fe_mesh(FeLabRT &rt) {
+  const std::pair<const std::string *, std::shared_ptr<const cvc::geometry>> parts[] = {
+      {&rt.elements_key, rt.tetmesh}, {&rt.boundary_key, rt.surface}};
+  for (const auto &p : parts) {
+    try {
+      ari::write_node(*rt.app, *p.first).data(p.second ? boost::any(p.second) : boost::any());
+    } catch (const std::exception &) {
+    }
+  }
+}
+
 // Drop the mesh and everything made from it (a new source, or a failed load of one).
 void clear_fe_mesh(FeLabRT &rt) {
   rt.tetmesh.reset();
@@ -3709,6 +3925,7 @@ void clear_fe_mesh(FeLabRT &rt) {
   ++rt.mesh_version;
   clear_field(rt);
   publish_fe_stats(rt, 0.0, 0.0);
+  publish_fe_mesh(rt);
 }
 
 // The source volume's value range: [0, 1] before one has loaded, at least 1 wide.
@@ -3762,6 +3979,27 @@ void apply_fe_loaded(FeLabRT &rt, const FeLoaded &L) {
   rt.source_sig = L.sig;
   ++rt.source_version;
   clear_fe_mesh(rt);
+  // A dataset's values have whatever range they have: an isovalue nobody set (a document that
+  // gives none), or a solid mesh's that this volume never reaches, goes to the middle of it, and
+  // a second bound nobody set to its default with it.
+  if (L.dataset) {
+    cvc::app &a = *rt.app;
+    double lo = 0.0, hi = 1.0;
+    fe_value_range(rt, lo, hi);
+    const double v = ari::read_or<double>(a, rt.k.isovalue, 0.0);
+    const double v2 = ari::read_or<double>(a, rt.k.isovalue2, 0.0);
+    const bool solid = ari::read_or<std::string>(a, rt.k.region, "solid") != "interval";
+    const bool empty = ari::read_or<std::string>(a, rt.k.isovalue, "").empty();
+    rt.iso2_open = rt.iso2_open && // else someone set it
+                   (v2 == 0.0 || std::fabs(v2 - rt.iso2_set) <= 1e-9 * std::fabs(rt.iso2_set));
+    if (empty || (rt.iso_open && v == 0.0) || (solid && !(v >= lo && v <= hi)))
+      ari::write<double>(a, rt.k.isovalue, 0.5 * (lo + hi));
+    if (rt.iso2_open) {
+      rt.iso2_set = default_isovalue2(rt);
+      ari::write<double>(a, rt.k.isovalue2, rt.iso2_set);
+    }
+    rt.iso_open = false;
+  }
   // An SDF computed after realize: mesh.isovalue2's default needed its range (realize_fe_lab).
   if (ari::read_or<std::string>(*rt.app, rt.k.isovalue2, "").empty())
     ari::write<double>(*rt.app, rt.k.isovalue2, default_isovalue2(rt));
@@ -3790,6 +4028,8 @@ void apply_fe_mesh(FeLabRT &rt, const FeJob &j) {
   const std::size_t n = rt.hex ? rt.tetmesh->const_hexs().size() : rt.tetmesh->const_tets().size();
   rt.mesh_summary = std::to_string(n) + (rt.hex ? " hexes" : " tets");
   publish_fe_stats(rt, j.quality_min, j.quality_mean);
+  publish_fe_mesh(rt);
+  ari::write<double>(*rt.app, rt.k.mesh_rev, static_cast<double>(++rt.mesh_rev)); // last: all is in
 }
 
 // After a load (or a load that found its source unchanged), unless a request already waits:
@@ -4180,7 +4420,11 @@ void run_fe_request(FeLabRT &rt, const std::string &req) {
     // load reads the source.* keys again only when they changed, so stepping between problems
     // on one dataset keeps its volume (and, with auto.mesh, its mesh).
     const SourceSpec s = fe_source_from_keys(rt);
-    if (req == "reload" || s.sig() != rt.source_sig) {
+    if (!s.state.empty() &&
+        (!rt.data || rt.follow.path != ari::resolve_bind(rt.follow.scope, s.state))) {
+      // The tick takes the dataset once it is there (follow_fe_data).
+      ari::write<std::string>(a, rt.k.status, "waiting for a volume at " + s.state);
+    } else if (req == "reload" || s.sig() != rt.source_sig) {
       launch_fe_job(rt, "load");
     } else {
       ari::write<std::string>(
@@ -4210,6 +4454,46 @@ void run_fe_request(FeLabRT &rt, const std::string &req) {
   } else {
     ari::write<std::string>(a, rt.k.status, "unknown request '" + req + "'");
   }
+}
+
+// The dataset source.state names, while source.file is empty: its volume, taken once it is there
+// and again each time it changes, with no job running. The same volume written again changes
+// nothing. True when it started a load.
+bool follow_fe_data(FeLabRT &rt) {
+  cvc::app &a = *rt.app;
+  const std::string state = ari::read_or<std::string>(a, rt.k.source_state, "");
+  if (state.empty() || !ari::read_or<std::string>(a, rt.k.source_file, "").empty()) {
+    rt.follow.seen.reset(); // a file: an emptied source.file takes the dataset up again
+    return false;
+  }
+  boost::any d;
+  if (!lab_data_changed(a, rt.follow, state, cvc::volume_payload_pointee, rt.k.status, "a volume",
+                        !rt.have_volume, d))
+    return false;
+  std::shared_ptr<cvc::slice_source> planes;
+  std::shared_ptr<const cvc::volume> v;
+  if (!cvc::volume_payload(d, planes, v) || !v) {
+    rt.follow.refused = true;
+    ari::write<std::string>(a, rt.k.status,
+                            "error: " + state +
+                                (planes ? " is a file read plane by plane: the mesher needs the "
+                                          "whole volume in memory"
+                                        : " holds no volume"));
+    return false;
+  }
+  rt.follow.path = ari::resolve_bind(rt.follow.scope, state);
+  if (v == rt.data && fe_source_from_keys(rt).sig() == rt.source_sig)
+    return false;
+  rt.data = std::move(v);
+  rt.work.start();
+  launch_fe_job(rt, "load");
+  return true;
+}
+
+// Whether the node waits for its dataset's first volume (the requests wait with it).
+bool awaiting_volume(const FeLabRT &rt) {
+  return !rt.have_volume && ari::read_or<std::string>(*rt.app, rt.k.source_file, "").empty() &&
+         !ari::read_or<std::string>(*rt.app, rt.k.source_state, "").empty();
 }
 
 void tick_fe_lab(FeLabRT &rt) {
@@ -4252,6 +4536,12 @@ void tick_fe_lab(FeLabRT &rt) {
     rt.load_pending = false;
     rt.work.start();
     launch_fe_job(rt, "load");
+  } else if (follow_fe_data(rt)) {
+    // its dataset changed: loading it
+  } else if (awaiting_volume(rt)) {
+    std::string rest; // a stop drops what waits
+    if (first_word(ari::read_or<std::string>(a, rt.k.request, ""), &rest) == "stop")
+      ari::write<std::string>(a, rt.k.request, std::string());
   } else {
     // Instant commands run back to back; one that starts a job leaves the rest waiting.
     for (int i = 0; i < 16 && !rt.job; ++i) {
@@ -4293,8 +4583,11 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
     if (warnings)
       warnings->push_back("ari: fe_lab '" + n.id + "': " + m);
   };
-  if (n.source_file.empty() && n.source_sdf_mesh.empty()) {
-    warn("has no source (a volume file or { sdf: { mesh, dim } })");
+  // A dataset (source: { data }, { state } or { node, key }) is followed: its volume comes on a
+  // tick, and the node is empty until then.
+  const NodeDataSource data = node_data_source(sg, out, n, "volume", "volume");
+  if (!data && n.source_file.empty() && n.source_sdf_mesh.empty()) {
+    warn("has no source (a volume file, { sdf: { mesh, dim } } or { data: <name> })");
     return nullptr;
   }
   auto rt = std::make_shared<FeLabRT>(sg.appContext());
@@ -4302,17 +4595,23 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   // whole, and for an SDF only its mesh -- the field itself, the slow part, is computed by the
   // first tick's load on the lane, so the document shows at once. A `load` request reads the
   // source.* keys again on the lane.
-  const SourceSpec spec = fe_source_from_node(n);
+  SourceSpec spec = fe_source_from_node(n);
+  if (data) {
+    spec.type = "volume";
+    spec.file.clear();
+    spec.state = data.path;
+  }
   try {
-    const std::shared_ptr<FeLoaded> loaded =
-        spec.type == "sdf" ? frame_sdf_source(*rt->app, spec) : load_fe_source(*rt->app, spec);
+    const std::shared_ptr<FeLoaded> loaded = data                 ? std::make_shared<FeLoaded>()
+                                             : spec.type == "sdf" ? frame_sdf_source(*rt->app, spec)
+                                                                  : load_fe_source(*rt->app, spec);
     if (loaded->volume) {
       rt->volume = *loaded->volume;
       rt->shared_volume = loaded->volume;
       rt->have_volume = true;
       rt->source_sig = loaded->sig;
     } else {
-      rt->load_pending = true;
+      rt->load_pending = !data;
     }
     rt->input = loaded->input;
     rt->place = loaded->place;
@@ -4374,8 +4673,15 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   k.field_max = ari::resolve_bind(base, "field.max");
   k.work_ms = ari::resolve_bind(base, "stats.work_ms");
   k.last_mesh = ari::resolve_bind(base, "last_mesh");
+  k.mesh_rev = ari::resolve_bind(base, "mesh_rev");
   k.source_type = seed_str(a, base, "source.type", spec.type);
   k.source_file = seed_str(a, base, "source.file", spec.file);
+  k.source_state = seed_str(a, base, "source.state", spec.state);
+  rt->follow.scope = out.bind_prefix;
+  rt->elements_key = g->stateName("elements");
+  rt->boundary_key = g->stateName("boundary");
+  rt->follow.own = {rt->elements_key, rt->boundary_key};
+  rt->follow.sandbox = n.sandbox;
   k.source_dim = seed_num(a, base, "source.dim", spec.dim);
   k.source_algorithm = seed_str(a, base, "source.algorithm", spec.algorithm);
   k.source_up = seed_str(a, base, "source.up", std::string(1, spec.up));
@@ -4403,7 +4709,12 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   }
   k.region =
       seed_str(a, base, "mesh.region", prop_str(pr, "region", ivl_region ? "interval" : "solid"));
-  k.isovalue = seed_num(a, base, "mesh.isovalue", pr.num("isovalue", ivl_bounds ? ivl[0] : 0.0));
+  // (A dataset's with none given is the middle of its range, set as it comes: apply_fe_loaded.)
+  if (data && !pr.find("isovalue") && !ivl_bounds) {
+    k.isovalue = ari::resolve_bind(base, "mesh.isovalue");
+    rt->iso_open = ari::read_or<std::string>(a, k.isovalue, "").empty();
+  } else
+    k.isovalue = seed_num(a, base, "mesh.isovalue", pr.num("isovalue", ivl_bounds ? ivl[0] : 0.0));
   k.inside = seed_str(a, base, "mesh.inside",
                       prop_str(pr, "inside", n.source_sdf_mesh.empty() ? "above" : "below"));
   // The second bound: the prop, the b of `interval: [a, b]`, or default_isovalue2 -- which needs
@@ -4412,8 +4723,10 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   if (pr.find("isovalue2") || ivl_bounds || rt->have_volume)
     k.isovalue2 = seed_num(a, base, "mesh.isovalue2",
                            pr.num("isovalue2", ivl_bounds ? ivl[1] : default_isovalue2(*rt)));
-  else
+  else {
     k.isovalue2 = ari::resolve_bind(base, "mesh.isovalue2");
+    rt->iso2_open = data && ari::read_or<std::string>(a, k.isovalue2, "").empty();
+  }
   k.improve = seed_num(a, base, "mesh.improve", pr.num("improve", 0));
   k.improve_iterations =
       seed_num(a, base, "mesh.improve_iterations", pr.num("improve_iterations", 1));
@@ -4440,8 +4753,15 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   k.range_max = seed_num(a, base, "view.range_max", pr.num("range_max", 1.0));
   rt->keys->idle();
   publish_fe_stats(*rt, 0.0, 0.0);
-  ari::write<std::string>(
-      a, k.status, rt->load_pending ? "loading " + spec.file + "..." : std::string("volume ready"));
+  ari::write<std::string>(a, k.status,
+                          data               ? "waiting for a volume at " + spec.state
+                          : rt->load_pending ? "loading " + spec.file + "..."
+                                             : std::string("volume ready"));
+  ari::write<double>(a, k.mesh_rev, 0.0);
+  // The count starts again: fe-controls-step's mark of the last mesh it took does too.
+  if (const std::string stored = ari::resolve_bind(base, "stored");
+      !ari::read_or<std::string>(a, stored, "").empty())
+    ari::write<std::string>(a, stored, std::string());
   ari::write<std::string>(a, k.field_min, "-");
   ari::write<std::string>(a, k.field_max, "-");
   ari::write<std::string>(a, k.last_mesh, std::string());
@@ -4451,7 +4771,9 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
     s->setColorTable(rt->fc.table, rt->fc.alpha);
   // Keys written before the scene was realized (an init: program) name another source: load it
   // first. A seeded request (auto_mesh) runs after it. (A pending load reads the keys anyway.)
-  if (!rt->load_pending && fe_source_from_keys(*rt).sig() != rt->source_sig) {
+  // A dataset is followed anyway, unless they name a file.
+  const SourceSpec now = fe_source_from_keys(*rt);
+  if (!rt->load_pending && (!data || !now.file.empty()) && now.sig() != rt->source_sig) {
     const std::string waiting = ari::read_or<std::string>(a, k.request, "");
     ari::write<std::string>(a, k.request, waiting.empty() ? "load" : "load " + waiting);
   }
@@ -4497,6 +4819,7 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
     };
     attach_transfer_function(out, g, tf_target::fe_lab, rt->volume, std::move(o), warnings);
   }
+  wait_for_datasets(out, a, g, {data});
   return g;
 }
 
@@ -4505,8 +4828,10 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
 
 void register_mesh_node_types(cvc::app &app) {
 #ifdef CVC_ENABLE_LIBIGL
-  register_scene_node_type(app, "mesh_lab", realize_mesh_lab);
-  register_scene_node_type(app, "fe_lab", realize_fe_lab);
+  NodeTypeOptions reads_data;
+  reads_data.reads_data = true; // source: { data } is the mesh or volume the lab works on
+  register_scene_node_type(app, "mesh_lab", realize_mesh_lab, reads_data);
+  register_scene_node_type(app, "fe_lab", realize_fe_lab, reads_data);
 #else
   (void)app;
 #endif

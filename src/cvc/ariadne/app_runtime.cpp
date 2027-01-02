@@ -20,6 +20,7 @@
 #include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
+#include <cvc/ariadne/sandbox_calls.h> // sandbox_file_handle: a handle from a file's name
 #include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_geometry.h> // SH17d-6 a mount's scene parsed in its process
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
@@ -896,7 +897,8 @@ void AppRuntime::ensure_intrinsics() {
         // program's; its own dropped from the store), (data-status NAME),
         // (data-files NAME), (data-file NAME PATH) (its bytes, or nil), (data-save PATH FILE
         // [AS]) (what a state key's data channel holds, written beside the calling document, a
-        // mount's in its own directory, or in a browser downloaded: data_save) and (data-save-files
+        // mount's in its own directory, or in a browser downloaded: data_save; or where the user
+        // picked, FILE the handle (file-dialog (dict "save" #t)) gave) and (data-save-files
         // NAME TARGET [EXPORTS]) (the whole dataset as its files: a directory, or a zip for
         // TARGET.zip and in a browser; EXPORTS adds a world's files for other software; returns
         // where: data_save_files). The store first: it is reset when this runtime dies, and only
@@ -1114,24 +1116,100 @@ void AppRuntime::ensure_intrinsics() {
             if (const std::string why = sandbox_write_refusal(who, file, base); !why.empty())
               throw se::dsl_error("PermissionError", std::string(fn) + ": " + why);
         };
+        // The place to save at that an argument names: a handle file-dialog gave with `save`, or
+        // the dict that holds it. Null for a file's name. Only where the user let this document's
+        // programs write, and only while it is held.
+        const auto target = [app, prefix](const se::value_t &v,
+                                          const char *fn) -> std::shared_ptr<FileTarget> {
+          std::string handle;
+          if (const auto *s = std::get_if<std::string>(&v.v)) {
+            handle = *s;
+          } else if (const auto *d = std::get_if<se::dict_ptr>(&v.v); d && *d) {
+            for (const auto &[k, h] : **d)
+              if (k == "handle")
+                if (const auto *s = std::get_if<std::string>(&h.v))
+                  handle = *s;
+            if (!sandbox_file_handle(handle))
+              throw se::dsl_error("TypeError",
+                                  std::string(fn) + ": the dict is not one file-dialog returned");
+          }
+          if (!sandbox_file_handle(handle))
+            return nullptr;
+          std::shared_ptr<FileTarget> t =
+              picked_files(*app).find_target(handle, scope_principal(*app, prefix).principal);
+          if (!t)
+            throw se::dsl_error(
+                "ValueError",
+                std::string(fn) + ": '" + handle +
+                    "' is no place to save that this document was given (a handle "
+                    "(file-dialog (dict \"save\" #t)) returned, not forgotten since)");
+          return t;
+        };
+        // The program's own host parks it while a browser page writes one of its private files; the
+        // file is written, or the call raises, by the time data-save returns.
+        se::async_host &save_host = ictx.host ? *ictx.host : app->exec_async_host();
         se::builtins::register_fn(
             env, "data-save",
-            [app, text, key, writable, base](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, key, prefix, writable, target, base,
+             &save_host](se::call_args a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError", "data-save: expected PATH FILE [AS], got " +
                                                      std::to_string(a.size()) + " args");
               const std::string path = key(text(a, 0, "data-save"), "data-save");
-              const std::string file = text(a, 1, "data-save");
-              writable(file, "data-save");
+              const std::shared_ptr<FileTarget> to = target(a[1], "data-save");
+              const std::string as = a.size() > 2 ? text(a, 2, "data-save") : std::string();
+              if (!to) {
+                const std::string file = text(a, 1, "data-save");
+                writable(file, "data-save");
+                try {
+                  data_save(*app, path, file, as, base);
+                } catch (const se::dsl_error &) {
+                  throw;
+                } catch (const std::exception &e) {
+                  throw se::dsl_error("RuntimeError", std::string("data-save: ") + e.what());
+                }
+                return se::value_t(true);
+              }
+              // Where a sandboxed one may write now. The refusal names the file, never its path,
+              // which the program was not told.
+              if (const ScopePrincipal who = scope_principal(*app, prefix);
+                  !to->path().empty() && !sandbox_write_refusal(who, to->path(), base).empty())
+                throw se::dsl_error("PermissionError",
+                                    "data-save: '" + to->name() +
+                                        "' is outside the files this document may write (" +
+                                        who.principal + "; ARIADNE_SHELL.md 4.12)");
+              std::string bytes;
               try {
-                data_save(*app, path, file, a.size() > 2 ? text(a, 2, "data-save") : std::string(),
-                          base);
+                bytes = data_encode(*app, path, to->name(), as);
               } catch (const se::dsl_error &) {
                 throw;
               } catch (const std::exception &e) {
                 throw se::dsl_error("RuntimeError", std::string("data-save: ") + e.what());
               }
-              return se::value_t(true);
+              if (!to->writes_async()) {
+                std::string why;
+                to->write(std::move(bytes), [&why](std::string error) { why = std::move(error); });
+                if (!why.empty())
+                  throw se::dsl_error("RuntimeError", "data-save: " + why);
+                return se::value_t(true);
+              }
+              se::async_work work; // no kernel: a program that can't park can't wait for the page
+              work.start = [to, held = std::make_shared<std::string>(std::move(bytes)),
+                            fin = save_host.make_finisher()](
+                               const std::shared_ptr<se::async_call> &call) {
+                to->write(std::move(*held), [fin, call](std::string error) {
+                  if (call->cancel_requested())
+                    return; // its host may be gone
+                  std::exception_ptr failure;
+                  if (!error.empty())
+                    failure = std::make_exception_ptr(std::runtime_error("data-save: " + error));
+                  if (call->settle(error.empty() ? se::value_t(true) : se::value_t(), failure))
+                    fin.finish(call);
+                });
+              };
+              se::async_options io;
+              io.io = true;
+              return save_host.call(a.context(), "data-save", std::move(work), io, false);
             });
         se::builtins::mark_path_args(env, "data-save", 1); // PATH: @a.b is the path
         se::builtins::register_fn(
@@ -1145,6 +1223,10 @@ void AppRuntime::ensure_intrinsics() {
               DataSaveOptions o;
               o.exports = a.size() > 2 && a[2].is_truthy();
               const std::string target = text(a, 1, "data-save-files");
+              if (sandbox_file_handle(target))
+                throw se::dsl_error(
+                    "ValueError", "data-save-files: TARGET is a directory's or a .zip's name, not "
+                                  "a handle (data-save takes one)");
               writable(target, "data-save-files");
               try {
                 return se::value_t(

@@ -40,8 +40,9 @@
 //           otherwise input_int, clamped to whichever ends the table has;
 //   number  slider_float. Over the table's range when it has both ends (log when the low end is
 //           above 0 and the high end at least 1000 times it). A table with an open end (no bound,
-//           or the 1e300 stand-in) gives no range to draw, so the generator makes one up from the
-//           default and says so in the tooltip; the schema has no input_float until SDK-5.
+//           or a stand-in for none, 1e100 or more) gives no range to draw, so the generator makes
+//           one up from the default and says so in the tooltip; the schema has no input_float
+//           until SDK-5.
 //           Each slider takes `fmt: "%g"`; the schema has no step. A number whose default is
 //           infinite or NaN (a threshold that is off) is an input_text instead: no slider holds
 //           it, and the widget seeds the key with its default.

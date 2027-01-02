@@ -107,6 +107,46 @@ scene:
   rt.step(1.0 / 30.0);
   chk(sg.getAllGraphics().size() == before, "the same nodes after a reload as before it");
 
+  // viewers.main.background: a colour in place of the scene's own background, while it is set.
+  std::printf("== the background as a key ==\n");
+  cvc::state &picked =
+      cvc::state::instance(app)(cvc::ariadne::resolve_bind(rt.prefix(), "viewers.main.background"));
+  const auto cleared_to = [&](bool gradient, double r, double g, double b) {
+    double at[3] = {0, 0, 0};
+    view.renderer()->GetBackground(at);
+    return view.renderer()->GetGradientBackground() == gradient && std::abs(at[0] - r) < 1e-6 &&
+           std::abs(at[1] - g) < 1e-6 && std::abs(at[2] - b) < 1e-6;
+  };
+  chk(cleared_to(true, 0.1, 0.9, 0.1), "a's gradient, with no colour picked");
+  picked.value(std::string("0.25,0.5,0.75"));
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(false, 0.25, 0.5, 0.75), "the colour picked, in place of a's gradient");
+  picked.value(std::string("blue"));
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(false, 0.25, 0.5, 0.75), "what is not a colour changes nothing");
+  picked.value(std::string());
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(true, 0.1, 0.9, 0.1), "an empty key: a's gradient again");
+  // A node that tints the scene's background each frame, from what it was at its first (as
+  // cloud_sky does toward the fog's colour): the colour picked goes over it, and never into it.
+  picked.value(std::string("0.25,0.5,0.75"));
+  rt.step(1.0 / 30.0);
+  double own[3] = {-1, 0, 0};
+  const_cast<cvc::gl::ariadne::RealizedScene *>(rt.realized())
+      ->custom_ticks.push_back([&own](vtkRenderer *r) {
+        if (own[0] < 0)
+          r->GetBackground(own);
+        r->SetBackground(0.5 * own[0], 0.5 * own[1], 0.5 * own[2]);
+      });
+  rt.step(1.0 / 30.0);
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(false, 0.25, 0.5, 0.75), "the colour picked stays, over a node that tints");
+  picked.value(std::string());
+  rt.step(1.0 / 30.0);
+  chk(cleared_to(true, 0.05, 0.45, 0.05), "an empty key: a's own gradient, as the node tints it");
+  picked.value(std::string("0.25,0.5,0.75"));
+  rt.step(1.0 / 30.0);
+
   std::printf("== load b in its place ==\n");
   rt.load(b);
   rt.step(1.0 / 30.0);
@@ -124,7 +164,7 @@ scene:
   }
   chk(!gradient && std::abs(bg[0] - 0.2) < 1e-6 && std::abs(bg[1] - 0.3) < 1e-6 &&
           std::abs(bg[2] - 0.4) < 1e-6,
-      "the host's background is back (no gradient from a)");
+      "the host's background is back (no gradient from a, nor the colour picked over it)");
   chk(sg.shadowsEnabled() == shadows_before, "shadows are as the host had them");
   chk(!ui.phoneHidesPanels(), "a document with a scene: a phone starts with its panels shown");
 

@@ -22,11 +22,14 @@
 
 // extensions.cpp — the cvcGL → Ariadne extension bundle (see extensions.h).
 
+#include <cvc/geometry/contour_intrinsics.h>              // install_contour_intrinsics
 #include <cvc/geometry/pocket_tunnel_intrinsics.h>        // install_pocket_tunnel_intrinsics
 #include <cvc/geometry/secondary_structures_intrinsics.h> // install_secondary_structures_intrinsics
+#include <cvc/geometry/skeleton_intrinsics.h>             // add_skeleton_intrinsics
 #include <cvc/geometry/super_secondary_intrinsics.h>      // install_super_secondary_intrinsics
 #include <cvc/geometry/surface_curation_intrinsics.h>     // install_surface_curation_intrinsics
 #include <cvc/geometry/tight_cocone_intrinsics.h> // install_tight_cocone_intrinsics
+#include <cvc/geometry/tiler_intrinsics.h>        // add_tiler_intrinsics
 #include <cvc/gl/ariadne/contour_lab_nodes.h>
 #include <cvc/gl/ariadne/entity_view.h> // register_entity_node_types
 #include <cvc/gl/ariadne/extensions.h>
@@ -72,6 +75,9 @@ void register_cvcgl_extensions(cvc::app &app) {
   cvc::install_volume_filter_intrinsics(app); // (volume.filter vol) in its documents' programs
   cvc::install_material_classes_intrinsics(app); // (volume.materials vol): EM material classes
   register_contour_lab_node_type(app);  // "contour_lab"
+  cvc::install_contour_intrinsics(app); // (contours.info stack) in its documents' programs
+  cvc::add_tiler_intrinsics(app);       // (tiler.tile stack) likewise: the contour tiler
+  cvc::add_skeleton_intrinsics(app);    // (skeleton.compute g) likewise
   cvc::install_tight_cocone_intrinsics(app); // (cocone.tight g) in its documents' programs
   cvc::install_pocket_tunnel_intrinsics(app);        // (pocket-tunnel.compute g) likewise
   cvc::install_secondary_structures_intrinsics(app); // (secondary-structures.compute g) likewise

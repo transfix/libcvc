@@ -21,6 +21,15 @@
 # solve keeps its field so far, a load, mesh or other solve keeps nothing (the node keeps what it
 # had). Needs a libcvc built with CVC_ENABLE_LIBIGL (and CVC_ENABLE_MESHER for tet meshing).
 #
+# A node whose source: is a volume the app holds ({ data: <name> }, { state } or { node, key })
+# follows it with File empty: a new volume there is taken by itself, and with no isovalue given the
+# mesh starts at the middle of its range. A file named in File is read in its place until File is
+# emptied again.
+#
+# The meshes as datasets: (fe-controls-step NODE RESULT), called from on_tick, puts each mesh the
+# node makes in the dataset RESULT (data-put), as its outputs `elements` (the tetrahedra or
+# hexahedra) and `boundary` (their outer surface, triangles), for scene nodes, other tools and Save.
+#
 #   Poisson: -lap u = f inside, u = 0 on the whole boundary.
 #   Heat:    u_t = k lap u from u = 0, the bottom 5% of the boundary held at 1 (a hot floor), the
 #            rest insulated. The diffusivity is relative to the domain (k x extent^2 per unit time),
@@ -44,6 +53,19 @@
 #           source: { sdf: { mesh: stanford.bunny, dim: 32 } }
 #           # interval: [-0.02, 0]   # start with a shell: region interval, isovalue, isovalue2
 
+functions: |
+  ; From on_tick: NODE's mesh, once for each it makes (fe.mesh_rev counts them, fe.stored names the
+  ; last taken in), as RESULT's outputs elements and boundary.
+  (defun fe-controls-step (node result)
+    (set base (str-concat "graphics.root.children." node))
+    (set rev (or (state-get (str-concat base ".fe.mesh_rev")) "0"))
+    (if (or (= rev "0") (= rev (or (state-get (str-concat base ".fe.stored")) ""))) nil
+      (begin
+        (state-set (str-concat base ".fe.stored") rev)
+        (for part (list "elements" "boundary")
+          (set v (state-data-get (str-concat base "." part)))
+          (if (is-null v) nil (data-put result part v))))))
+
 units:
   fe_controls:
     args: { node: domain, title: Finite elements, id: fe_controls }
@@ -65,6 +87,10 @@ units:
         overlay: graphics.root.children.{node}.fe.phase
       - separator
       - text: "0. Source"
+      - text: "dataset"
+        bind: graphics.root.children.{node}.fe.source.state
+        visible_when: (and (!= (or (state-get "graphics.root.children.{node}.fe.source.state") "") "") (= (or (state-get "graphics.root.children.{node}.fe.source.file") "") ""))
+        tooltip: "the volume comes from this key on the state tree, and follows it; name a File to read one in its place"
       - combo: Source
         bind: graphics.root.children.{node}.fe.source.type
         options: [Signed distance field of a mesh, Volume file]

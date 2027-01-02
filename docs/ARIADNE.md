@@ -3990,6 +3990,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
 | `source.blobbiness`, `source.resolution`, `source.isovalue`, `source.hydrogens` | a molecule file's surface: its atoms blurred (`cvc::mol::blur`, TexMol's GOABlur: each atom adds exp(B (r²/R² − 1)), B the blobbiness, negative) on a grid of this spacing in Å, then the isosurface at `isovalue`; hydrogens left out unless `source.hydrogens`. The defaults (−2.3442, 1, 1) are TexMol's, a surface near the atoms' van der Waals spheres; a blobbiness nearer 0 and a higher isovalue give a low-resolution map's surface, where a helix reads as a rod (the skeleton lab uses −0.2, 2 Å, 10) | `blobbiness`, `resolution`, `isovalue`, `hydrogens` |
 | `source.up`, `source.flip`, `source.height` | the `fit:` `load` applies: up axis `x`/`y`/`z`, upside down, height (0 = no fit) | `fit:` |
+| `source.state` | while `source.file` is empty, the state key of a mesh the app holds, which the node follows (**A lab's dataset**, below) | `source: { data }`, `{ state }` or `{ node, key }` |
 | `smooth.method` | `cotan` (implicit) / `uniform` / `taubin` | `smooth_method` |
 | `smooth.iterations`, `smooth.lambda`, `smooth.fix_boundary` | `cvc::smooth_params` | `smooth_iterations`, `smooth_lambda`, `fix_boundary` |
 | `decimate.target_faces` | triangle target for `cvc::simplify` | `target_faces` |
@@ -4041,6 +4042,32 @@ when a `source.*` key changed since the last load; otherwise it goes back to the
 (undoing a smooth or a decimate), and keeps those caches when that mesh is still the one
 shown. `reload` always reads it. A failed load says why in `status` and keeps the mesh.
 
+**A lab's dataset.** `mesh_lab` and `fe_lab` view data the app holds on the state tree when
+`source:` names them, as a `volren` does: `{ data: <name>, item: <output> }` (an entry of `data:` or
+a dataset a program made; the item defaults to `geometry` for a mesh_lab, `volume` for an fe_lab),
+`{ state: <key> }`, or `{ node: <id>, key: <key> }` (another node's published data; the key defaults
+to `mesh` and `volume`). The key it names is `source.state`, and while `source.file` is empty the
+node follows it: it takes the mesh or volume once it is there, and again each time it changes,
+between its own jobs (an operation, a skeleton, a mesh or a solve ends first), and keeps the last it
+took while the key holds nothing. The same data written again change nothing. `source.up`, `.flip`
+and `.height` place them as they place a file's; when they ask for nothing, a mesh_lab works on the
+very geometry the app holds, and no operation changes the dataset's. Before the first data the node is
+empty, `status` says what it waits for (`waiting for a mesh at data.surface.geometry`), and a
+request waits with it, which `stop` drops. A file named in `source.file` is read by `load` in the
+dataset's place, until `source.file` is emptied again. A mesh_lab takes points alone too (the
+skeleton and the other tools read only the vertices); an fe_lab needs the whole volume in memory. An
+fe_lab given no isovalue meshes at the middle of the volume's range, and moves a solid mesh's there
+again when a new volume never reaches it (a 0 in the key before the first volume is a slider's seed,
+not a choice). A sandboxed document's lab follows keys in the document's own scope only.
+
+The results go back the same way. A mesh_lab's shown mesh is on the data channel at `<node>.mesh`,
+and an fe_lab's at `<node>.elements` (the tetrahedra or hexahedra) and `<node>.boundary` (their outer
+surface), for another node's `source: { node, key }` and for `state-data-get`. The components put them
+in a dataset of the app's (`data-put`): from `on_tick`, `(mesh-tools-step NODE RESULT)` puts each
+skeleton, pockets, structures, curation or segments run that ended, and
+`(fe-controls-step NODE RESULT)` each element mesh; `(mesh-tools-keep NODE RESULT)`, the **Keep as a
+dataset** button, puts the mesh shown now (`cvcgl_lab_datasets`).
+
 **The skeleton.** `skeleton` runs `cvc::skeletonize` ([`skeleton.h`](../inc/cvc/geometry/skeleton.h),
 the VolumeRover Skeletonization port) on the shown mesh's vertices as a sliced task on the app's
 scheduler: a few milliseconds a frame on single-threaded wasm, pool chunks where there are
@@ -4090,7 +4117,8 @@ mesh_tools has a section for each (`cvcgl_mesh_features`). The same cores run ov
 app holds through the `pocket_tunnel`, `secondary_structures`, `curation` and `super_secondary`
 components (§6.5).
 
-**`type: fe_lab`** reads a volume like a `volren` node (`source: { file }` or `{ sdf }`) and
+**`type: fe_lab`** reads a volume like a `volren` node (`source: { file }`, `{ sdf }`, or a volume
+the app holds: **A lab's dataset**, above) and
 meshes it with the in-tree LBIE mesher (`CVC_ENABLE_MESHER`): tetrahedra
 (`cvc::tetrahedralize`, or `tetrahedralize_interval` for the shell between two isovalues) or
 hexahedra (`cvc::hexahedralize`). It solves linear (P1) finite-element problems on the
@@ -4132,6 +4160,8 @@ Keys under `<node>.fe.*`:
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
 | `stoppable` | published: 1 while a job runs (the Stop button's `enabled_when`), else 0 | — |
 | `last_mesh` | published: the region and bounds the last mesh job started with (`solid <isovalue>` or `interval <lo> <hi>`), `""` before the first | — |
+| `mesh_rev` | published: how many meshes the node has made; it counts one once the mesh is at `<node>.elements` and `.boundary` | — |
+| `source.state` | while `source.file` is empty, the state key of a volume the app holds, which the node follows (**A lab's dataset**, above) | `source: { data }`, `{ state }` or `{ node, key }` |
 | `source.type` | `sdf` (the signed distance field of a mesh) or `volume` (a volume file) | `source:` |
 | `source.file` | the mesh or the volume: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in) | `source.sdf.mesh` / `source.file` |
 | `source.dim` | `sdf`: the grid's N; `volume`: resampled to N³ (0 = as stored) | `source.sdf.dim` / `resample` |
@@ -6121,7 +6151,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `city_bundle` | `world` (a `world_geometry`), `terrain`, `buildings` (a `cvc::geometry`), `buildings_error`, `bounds.min_x` ... `max_y`, `satellite` (`satellite.png` decoded: the image on `data()`, its file path as the value); for a version 2 bundle also `version`, `hash` (its content hash), `water_level`, `region` (`min_x` ... `max_y`, when it is cut to one) and `generator` (its name; `version`, `seed`, `params`) |
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
-| `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
+| `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive (a `.zip` of the series, or its directory) or the page's preload, and a `.ser` with none of them is an error |
 | `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain by its whole name (`chain`), however long. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
@@ -6150,9 +6180,9 @@ when it registers their schema (§14.5).
 
 | encoder | Writes |
 |---|---|
-| `bytes` | the bytes (a `DataBytes` or a string) as they are |
+| `bytes` | the bytes (a `DataBytes` or a string) as they are, or a program's text (`(state-data-set "map" (state-json "settings"))`) as UTF-8 |
 | `volume` | a `cvc::volume`, in the format FILE's extension names (`.rawiv`, `.mrc`, ...); or a `std::vector<cvc::volume>` as one file's variables, in a format that holds several (`.rawv`) |
-| `mesh` | a `cvc::geometry` (a surface, a point set, lines), in the format FILE's extension names (`.off`, `.ply`, `.raw`, ...), as the `mesh` decoder reads it back |
+| `mesh` | a `cvc::geometry` (a surface, a point set, lines), in the format FILE's extension names (`.off`, `.raw`, `.rawn`, `.rawc` or `.rawnc`), as the `mesh` decoder reads it back |
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
@@ -6284,7 +6314,8 @@ or host can write as well.
 - `(data-save PATH FILE [AS])` saves what the state key PATH (relative to the document, a leading
   `/` the root's) holds on its data channel as FILE, through the encoder AS (else the payload's
   type picks one), and returns `#t`; it raises, saying why, when PATH holds nothing, no encoder
-  takes it, or the file can't be written.
+  takes it, or the file can't be written. FILE is a name, or the place the user picked: the handle
+  (or the dict) of a `file-dialog` asked with `save` (§5.32), whose name picks the format.
 - `(data-save-files NAME TARGET [EXPORTS])` saves the dataset's files as a directory TARGET, or a
   zip for `TARGET.zip` (in a browser, a zip download), with a world's `export/` files when EXPORTS
   is true, and returns where it wrote; it raises, saying why, when the dataset has no files yet.
@@ -6350,7 +6381,7 @@ windows:
 | `scene` | The scene it shows: a `scenes:` entry's name (below). Unset (or `""`): the document's `scene:`. |
 | `shadows` | `true` (the default) draws the scene's shadows from the maps the scene's own renderer bakes. `own` bakes maps of its own from what this view draws, so a node it leaves out casts nothing there and a node the main view leaves out still casts; it costs one more bake. `false` draws none. |
 | `chrome` | `false` leaves out the scene's grid, axes and bounding box. Defaults to `true`. |
-| `clear_color` | `[r, g, b]` in 0..1, what the view clears to (one colour, never the scene's gradient). Defaults to the main view's background. (`background:` on a widget is the §5.12 backdrop key.) |
+| `clear_color` | `[r, g, b]` in 0..1, what the view clears to (one colour, never the scene's gradient). Defaults to the main view's background. (`background:` on a widget is the §5.12 backdrop key. The main view's own colour is a key, `viewers.main.background`: `r,g,b`, each 0 to 1, in place of the scene's `background:` while it is set, and the scene's own again when it is empty. A mounted document's is under its own prefix, and another document loaded in its place starts without one.) |
 | `azimuth`, `elevation`, `zoom` | Where its own orbit camera starts once the view is framed: the orbit's azimuth and elevation in degrees, and a zoom factor on the framed distance (2 is twice as close). |
 | `position`, `target`, `up`, `fov`, `near`, `far`, `orthographic`, `height` | Its own camera's authored viewpoint and lens, as a named camera's (Cameras, below). |
 | `override` | Per-view restyling, and moving, turning or scaling, below. |
@@ -6576,7 +6607,8 @@ How each kind does it:
 A `volren` node draws in every view, `camera: main` ones too. Its picture is raycast for one camera
 at one size, so each view raycasts the volume for its own camera at its own size times
 `volren.resolution_scale` (`VolRenNode::viewProp`), and draws it on a quad of its own, depth-tested
-against what the view draws with that camera's near and far. A view raycasts again only when its
+against what the view draws with that camera's near and far and blended over it by the volume's own
+opacity (the node's own picture too), so a faint volume shows what is behind it. A view raycasts again only when its
 camera or size, the node's transform or clip planes, or the node's settings change (every frame it
 draws, with `volren.continuous`), never while it is hidden, and no more often than it draws, so a
 view with `refresh_hz` raycasts at most that many times a second. Each view that shows the node
@@ -7441,6 +7473,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
   already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")
   "0")`.
+- **`ariadne.libcvc`**: the libcvc version the host runs (`4.0.25`), written beside
+  `ariadne.mounted` for the outermost document and each mounted one. An About window shows it:
+  `text: (string.join (list "libcvc" (state-get "ariadne.libcvc")) " ")`. What a document *needs* is
+  its `min_libcvc:` (§5.2), which the loader checks; a program never has to compare this one.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
@@ -7541,7 +7577,9 @@ colour off. A `color` picker's key (`"r,g,b"`) can colour another widget directl
   `color` is the last widget type the loader looks for, `color:` beside `button:` is that button's
   colour. The picker shows a field per channel; with `fmt: hex` it shows one `#rrggbb` field beside
   its swatch instead (`Backend::color_hex`; a backend without one draws the default picker), as the
-  `volume_grid` component's class tables do. Its key holds `r,g,b` either way.
+  `volume_grid` component's class tables do. Its key holds `r,g,b` either way. Its first frame seeds
+  an empty key with `def:` (white when it has none); `def: ""` leaves the key empty until a colour
+  is picked, for a key whose being empty means something (`viewers.main.background`).
 
 **Backends.**
 
@@ -8437,6 +8475,44 @@ dialog, declared: its label is the title, with `accept:` and `dir:`. It opens wh
 true, as a message box does, and writes the picked file's handle (`""` when cancelled) to
 `bind:` before `on:` runs. `(file-info H)` gives the file's name and size.
 
+**A place to save.** With `save`, the same dialog asks where to save a file, in every backend:
+`(file-dialog (dict "save" #t "name" "mesh.off" "accept" (list ".off" ".raw")))`, or `save: true`
+and `name:` (a text, or an expression read as it opens) on a `file_dialog:` widget. Its title is
+`Save as` unless given, and the answer is the same: a list of one `{handle name size type}` (size
+0), empty when cancelled. The handle names the place, never as a path, and `(data-save PATH H)`
+writes there (§5.17):
+
+```yaml
+- file_dialog: Save the surface
+  save: true
+  name: surface.off
+  accept: [.off, .raw, .rawn]
+  show: ui.save_open
+  bind: ui.place
+  on: |
+    (if (!= (state-get "ui.place") "")
+        (data-save "data.surface.geometry" (state-get "ui.place")))
+```
+
+- The name field starts with `name`, and keeps it as the user walks the folders. A name typed
+  without an extension takes `accept`'s first, and one of another kind is refused. The name's
+  extension is the format `data-save` writes.
+- A file that is there when the place is picked is asked about (`surface.off is there already.
+  Replace it?`), and is picked only after **Replace**. Picking the place writes nothing, and a save
+  that fails part way leaves the old file as it was.
+- It stays within the document's file access, as opening does: a sandboxed `file:` document saves
+  among its own files only, and no link leads out of them. A `remote:` one has none to write, and
+  the dialog raises rather than open.
+- In a browser page Save puts the file among the page's private files, where the open dialog lists
+  it, and a **Download** button answers with a download instead. `data-save` waits for the page to
+  have written it, and raises when it could not.
+- The handle is good for more than one save, so a program can offer Save beside Save as, until
+  `(file-forget H)`. Only programs that run as the principal that asked may write there or forget it
+  (local documents all run as one, `local`): to another's it names nothing. It reads nothing:
+  `data-open` and `http-upload` refuse it.
+- An application in a process of its own asks with the verb: a handle a `file_dialog:` widget
+  writes to its `bind:`, to open or to save, is not one that process was given.
+
 **Stacking.** A dialog opened while another is open goes over it: the one under it is drawn
 disabled until the top one is answered. A dialog is over every window of the document, a modal
 one included. A killed program closes its dialog, unanswered.
@@ -8449,7 +8525,9 @@ name. Each app keeps its own dialogs.
 lists node's disk). It covers the verbs' answers, a field editing its key, Enter and the close
 box, misused options, and a modal window blocking the others and the menu bar. It also covers the
 modal window opened last being on top, a dialog over a modal window and over another dialog, a
-sandboxed document kept to its files, and the widgets opening and closing with their keys. The
+sandboxed document kept to its files, and the widgets opening and closing with their keys. Saving
+is there too: a place picked and written, a file replaced only when the user says so, names
+completed and refused, a sandboxed document's own files, and a place that answers later. The
 data side is (data-open) (§5.17): the same test opens a picked volume, one whose reads answer
 later from another thread, a reload, and a document's File > Open end to end.
 `arigl_web_smoke.mjs`'s *a picked volume opens into a dataset* opens a RawIV the page's picker
@@ -8877,7 +8955,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 
 | component | drives |
 |---|---|
-| `viewer_settings` | a viewer (arg `viewer`, default `main`): the frame-rate readout, UI size, grid / origin axis / scene bounds, camera and shadows in one window |
+| `viewer_settings` | a viewer (arg `viewer`, default `main`): the frame-rate readout, UI size, grid / origin axis / scene bounds, the main view's background colour, camera and shadows in one window |
 | `stage_lighting`, `scene_controls`, `camera_controls` | a `rig:` light, `shadows:`, a viewer's camera (arg `viewer`) |
 | `display_toggles`, `sim_transport`, `raster_view` | `show.*` layer keys, `sim.*` + host verbs, a host-published image (arg `keys`, default `raster`) |
 | `nav_lab_stats`, `nav_lab_ledger` | several navigation policies side by side: their Stats and Ledger from a run log at a tick, written by cvc::nav's `publish_tables` / `publish_charts` (host verbs `arms.retarget`, `arms.seek`; [NAV_LAB.md](NAV_LAB.md)) |
@@ -8895,8 +8973,8 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `boat_controls` | a `boat` node's helm: drive, throttle, rudder, goal, and what it does (arg `keys`, default `boat`: the node's id or `keys:`) |
 | `weather_controls` | a `weather` node: the weather now, a storm started upwind or overhead, the sky cleared, the weather's time scale, the rain's effects, the lightning and the wet friction (arg `keys`, default `weather`) |
 | `wind_controls` | the scene's one wind (`wind.speed`, `wind.dir`, `wind.gustiness`; §5.4 "Wind") |
-| `mesh_tools` (`mesh/`) | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
-| `fe_controls` (`mesh/`) | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
+| `mesh_tools` (`mesh/`) | a `mesh_lab` node (§5.4; args `node`, default `mesh`, and `result`, the dataset its "Keep as a dataset" button puts the shown mesh in, default none: no button). Its functions put results in a dataset: `(mesh-tools-step NODE RESULT)`, from `on_tick`, each finished skeleton (`strands`, `sheets`), pockets (`pockets`), structures (`helices`, `beta_sheets`), curation (`curated`) and segments (`segments`, `watertight`), and `(mesh-tools-keep NODE RESULT)` the mesh itself (`mesh`) |
+| `fe_controls` (`mesh/`) | an `fe_lab` node (§5.4; arg `node`, default `domain`). `(fe-controls-step NODE RESULT)`, from `on_tick`, puts each new mesh in a dataset: its tetrahedra (`elements`) and its boundary (`boundary`) |
 | `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `tight_cocone` (`mesh/`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
@@ -13183,7 +13261,8 @@ context menu does (§5.29).
 `(file-dialog [OPTS])` takes the same options and gives the same answer, from the Runtime's own
 file dialog in every backend (never the system's): a listing within the document's file access,
 and in a browser page the page's private files with its picker (§5.32). `(data-open NAME H)`
-reads the file a handle names into a dataset (§5.17).
+reads the file a handle names into a dataset (§5.17). With `save` it asks for a place to save one,
+which `(data-save PATH H)` writes.
 
 ---
 

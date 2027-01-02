@@ -2754,6 +2754,7 @@ CVC_ARI_NOINLINE void parse_color(Ctx &ctx, const YAML::Node &n, const std::stri
   const std::string bind = str(n, "bind");
   check_bind(ctx, "color", label, bind);
   w = color_widget(label, bind, str(n, "default", str(n, "def")));
+  w.keep_empty = w.sdef.empty() && (n["default"] || n["def"]);
   w.on = action(n);
   // fmt: rgb (a field per channel, the default) or hex (one "#rrggbb" field).
   w.fmt = str(n, "fmt", "rgb");
@@ -2887,7 +2888,8 @@ CVC_ARI_NOINLINE void parse_scalar_widget(const YAML::Node &n, Widget &w) {
 // §5.32 a message box or a file dialog: the Runtime shows it, modal, while its `show:` key is true,
 // writes the answer to `bind:` and runs `on:`. A message box's label is its text (an expression is
 // read when it opens), and its buttons are `buttons:` (default OK); a file dialog's label is its
-// title, and `accept:` what it takes (a list, or one comma-separated text).
+// title, `accept:` what it takes (a list, or one comma-separated text), and with `save:` it asks
+// for a place to save a file, starting with the name at `name:` (a text, or an expression).
 CVC_ARI_NOINLINE void parse_dialog(Ctx &ctx, const YAML::Node &n, const std::string &type,
                                    const std::string &label, Widget &w) {
   const bool box = type == "message_box";
@@ -2934,6 +2936,10 @@ CVC_ARI_NOINLINE void parse_dialog(Ctx &ctx, const YAML::Node &n, const std::str
     w.options = words(n["buttons"]);
   } else {
     w.dialog.dir = str(n, "dir");
+    w.dialog.save = flag(n, "save", false);
+    w.dialog.name = str(n, "name");
+    if (!w.dialog.save && !w.dialog.name.empty())
+      ctx.warn("ari: file_dialog '" + label + "' name: is for a dialog that saves (save: true)");
     w.options = words(n["accept"]);
   }
 }

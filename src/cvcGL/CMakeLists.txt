@@ -1049,6 +1049,14 @@ add_test(NAME cvcgl_volren_node COMMAND cvcgl_volren_node)
 # outlier, so scope the override to it rather than loosening the lane budget.
 set_tests_properties(cvcgl_volren_node PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 
+# How that node's picture meets the scene: fog blended over what is behind it, by its alpha and
+# whatever the order the two were added in; hidden by what stands in front; a solid volume against
+# translucent geometry by depth; two volumes, far to near.
+add_executable(cvcgl_volren_blend test/cvcgl_volren_blend.cpp)
+target_link_libraries(cvcgl_volren_blend PRIVATE cvcGL)
+add_test(NAME cvcgl_volren_blend COMMAND cvcgl_volren_blend)
+set_tests_properties(cvcgl_volren_blend PROPERTIES TIMEOUT 900)
+
 # The same node with no render thread (CVC_SLICED_THREADING=cooperative, the way single-threaded
 # wasm runs it): tick() marches the raycast a slice at a time, the preview first, the job keys
 # report it, a moving camera stops the fill-in, and the picture is the threaded node's. Its
@@ -1497,6 +1505,12 @@ add_executable(cvcgl_mesh_features test/cvcgl_mesh_features.cpp)
 target_link_libraries(cvcgl_mesh_features PRIVATE cvcGL)
 target_compile_definitions(cvcgl_mesh_features PRIVATE CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 add_test(NAME cvcgl_mesh_features COMMAND cvcgl_mesh_features)
+# mesh_lab's and fe_lab's dataset source (source: { data }, { state }, { node, key }) followed on the
+# state tree: the wait, a new mesh or volume, a file in its place, what they refuse, the results on
+# the data channel, two apps; headless.
+add_executable(cvcgl_lab_datasets test/cvcgl_lab_datasets.cpp)
+target_link_libraries(cvcgl_lab_datasets PRIVATE cvcGL)
+add_test(NAME cvcgl_lab_datasets COMMAND cvcgl_lab_datasets)
 # The `molecule` node type (cvc/gl/ariadne/molecule_nodes.h): 1GRL from the source tree followed on
 # the state tree, its view built as a sliced job (and again cooperatively, as single-threaded wasm
 # runs it), picks, two apps; then impostor and tessellated spheres drawn offscreen (skipped where
@@ -2238,6 +2252,7 @@ list(REMOVE_ITEM _cvcgl_gl_tests
   cvcgl_fe_interval # LBIE + cvc::fem + an fe_lab node's state, never renders
   cvcgl_mesh_skeleton cvcgl_mesh_skeleton_cooperative # a mesh_lab node's state, never renders
   cvcgl_mesh_features # a mesh_lab node's state, never renders
+  cvcgl_lab_datasets # the lab nodes' datasets on the state tree, never renders
   cvcgl_smoke cvcgl_metadata_mirror cvcgl_volume_range cvcgl_traversal cvcgl_x11_macros
   cvcgl_grid_bounds cvcgl_bounds_walk cvcgl_scene_chrome cvcgl_remove
   cvcgl_teardown cvcgl_light_state_thread cvcgl_unattached_node_thread cvcgl_pose_echo

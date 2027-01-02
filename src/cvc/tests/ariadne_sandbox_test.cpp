@@ -335,6 +335,11 @@ TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {
   remote.files_root = app;
   EXPECT_EQ(sandbox_uri_refusal(remote, "main.ari", app), "");
   EXPECT_NE(sandbox_uri_refusal(remote, "../secret.ari", app), "");
+  // What it fetched is not its to write; a file: document writes among its own files.
+  EXPECT_EQ(sandbox_write_root(remote), "");
+  EXPECT_NE(sandbox_write_refusal(remote, "x.txt", app), "");
+  EXPECT_EQ(sandbox_write_root(file), sandbox_files_root(file));
+  EXPECT_EQ(sandbox_write_refusal(file, "x.txt", app), "");
   // A local principal reads anything.
   EXPECT_EQ(sandbox_uri_refusal(as("local"), (dir / "secret.ari").string(), ""), "");
   fs::remove_all(dir);

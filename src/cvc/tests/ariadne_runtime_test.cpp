@@ -5487,6 +5487,35 @@ TEST(AriadneRuntime, ColorWidgetReadsAndWritesCsv) {
   EXPECT_EQ(cvc::state::instance(app)("tint").value(), "0.1,0.5,0.9");
 }
 
+// def: "" keeps an empty key empty until a colour is picked, for a key whose being empty means
+// something (viewers.main.background: the scene's own); without it the first frame seeds the key.
+TEST(AriadneRuntime, ColorWidgetWithAnEmptyDefLeavesAnEmptyKeyAlone) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  const LoadResult r =
+      load_string(app, "meta: { min_libcvc: \"0.0.0\" }\nwindows:\n  - window: W\n    children:\n"
+                       "      - color: Kept\n        bind: kept\n        def: \"\"\n"
+                       "      - color: Seeded\n        bind: seeded\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << r.warnings.front();
+  mb.color_ret = ColorEdit{/*drawn*/ true, /*changed*/ false, /*committed*/ false, {0, 0, 0}};
+  rt.set_root(r.root);
+  rt.render();
+  rt.render();
+  EXPECT_TRUE(mb.saw("color:Kept"));
+  EXPECT_EQ(cvc::state::instance(app)("kept").value(), "");
+  EXPECT_EQ(cvc::state::instance(app)("seeded").value(), "1,1,1");
+  mb.color_ret = ColorEdit{true, true, true, {0.1f, 0.5f, 0.9f}};
+  rt.render();
+  EXPECT_EQ(cvc::state::instance(app)("kept").value(), "0.1,0.5,0.9");
+  cvc::state::instance(app)("kept").value(std::string()); // a button's reset stays reset
+  mb.color_ret = ColorEdit{true, false, false, {0, 0, 0}};
+  rt.render();
+  EXPECT_EQ(cvc::state::instance(app)("kept").value(), "");
+}
+
 // fmt: hex draws the picker as one "#rrggbb" field (Backend::color_hex), reading and writing the
 // same "r,g,b" key; fmt: rgb (the default) the per-channel picker; another fmt warns.
 TEST(AriadneRuntime, ColorWidgetFmtHexDrawsTheHexPicker) {

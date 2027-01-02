@@ -1312,7 +1312,7 @@
     },
     "w_file_dialog": {
       "type": "object",
-      "description": "A file dialog the Runtime shows, modal, while show: is true (§5.32): a listing within the document's file access (a browser page's private files and its picker); the picked file's handle (\"\" when cancelled) goes to bind:, show: is cleared and on: runs.",
+      "description": "A file dialog the Runtime shows, modal, while show: is true (§5.32): a listing within the document's file access (a browser page's private files and its picker); the picked file's handle (\"\" when cancelled) goes to bind:, show: is cleared and on: runs. With save: true it asks for a place to save a file, which data-save writes.",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
         "file_dialog": {"$ref": "#/$defs/label", "description": "Its title."},
@@ -1321,6 +1321,8 @@
           "description": "What it takes: .ext, type/subtype and type/* (a list, or one comma-separated text); default any file."
         },
         "dir": {"$ref": "#/$defs/string", "description": "The folder it starts in."},
+        "save": {"$ref": "#/$defs/flag", "description": "Ask for a place to save a file instead of one to open."},
+        "name": {"$ref": "#/$defs/string", "description": "With save: the name it starts with, a text or an expression."},
         "show": {"$ref": "#/$defs/string", "description": "The state key that opens it while true."},
         "bind": {"$ref": "#/$defs/string", "description": "The state key the handle is written to."},
         "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the handle is written."}
@@ -4953,7 +4955,7 @@
     },
     "n_fe_lab": {
       "type": "object",
-      "description": "type: fe_lab: a volume or a mesh's signed distance field (source: { file } or { sdf }) meshed into tetrahedra or hexahedra by the LBIE mesher, with a Poisson, heat or eigenmode problem solved on the tetrahedra by cvc::fem and drawn on the boundary and a cut, or the elements themselves cut away; each prop seeds a key under <node>.fe (libigl builds only; cvcGL mesh_nodes.cpp).",
+      "description": "type: fe_lab: a volume or a mesh's signed distance field (source: { file }, { sdf }, or a volume the app holds, followed: { data }, { state } or { node, key }) meshed into tetrahedra or hexahedra by the LBIE mesher, with a Poisson, heat or eigenmode problem solved on the tetrahedra by cvc::fem and drawn on the boundary and a cut, or the elements themselves cut away; each prop seeds a key under <node>.fe (libigl builds only; cvcGL mesh_nodes.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "resample": {
@@ -5275,7 +5277,7 @@
     },
     "n_mesh_lab": {
       "type": "object",
-      "description": "type: mesh_lab: a triangle mesh from source: that cvc::mesh_ops smooths, decimates, repairs and orients on request, coloured by curvature, geodesic distance or a Laplace-Beltrami eigenfunction, with its skeleton drawn on request; each prop seeds a key under <node>.mesh_ops (libigl builds only; cvcGL mesh_nodes.cpp).",
+      "description": "type: mesh_lab: a triangle mesh from source: (a file, a primitive, or a mesh the app holds, followed: { data }, { state } or { node, key }) that cvc::mesh_ops smooths, decimates, repairs and orients on request, coloured by curvature, geodesic distance or a Laplace-Beltrami eigenfunction, with its skeleton drawn on request; each prop seeds a key under <node>.mesh_ops (libigl builds only; cvcGL mesh_nodes.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "blobbiness": {

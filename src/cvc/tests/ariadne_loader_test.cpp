@@ -9389,10 +9389,16 @@ windows:
     collect_key_strings(*windows[i], keys);
     for (const std::string &want :
          {v + "hud.enabled", v + "hud.fps", v + "ui.scale", v + "ui.scroll_friction",
-          v + "camera.settings.move_speed", std::string("graphics.root.children.grid.visible"),
+          v + "background", v + "camera.settings.move_speed",
+          std::string("graphics.root.children.grid.visible"),
           std::string("graphics.root.children.axis.visible"),
           std::string("graphics.root.show_bbox"), std::string("shadows.enabled")})
       EXPECT_NE(std::find(keys.begin(), keys.end(), want), keys.end()) << want;
+    // Opening the window picks no background: an empty key is the scene's own.
+    std::vector<const Widget *> colours;
+    collect(*windows[i], Kind::Color, colours);
+    for (const Widget *c : colours)
+      EXPECT_TRUE(c->bind != v + "background" || c->keep_empty) << c->label;
     for (const std::string &k : keys)
       EXPECT_EQ(k.find('{'), std::string::npos) << k;
   }

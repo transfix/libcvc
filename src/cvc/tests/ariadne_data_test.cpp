@@ -751,6 +751,26 @@ TEST(AriadneData, TheSandboxedFormatsNeverReachATemporaryDirectory) {
   EXPECT_EQ(root(series + ".contours").value(), "3") << "the sections beside the series";
   for (const char *name : {"c.cvcc", "c.contour"})
     EXPECT_EQ(root(load((t.dir / name).generic_string()) + ".contours").value(), "3") << name;
+  // A .ser opened without its sections says so; it would read as an empty stack.
+  {
+    DataSpec spec;
+    spec.as = "contours";
+    spec.uri = "s.ser";
+    std::vector<ar::file> alone{
+        {"s.ser", std::make_shared<std::string>(slurp(t.dir / "series" / "s.ser"))},
+        {"s.notes", std::make_shared<std::string>("no section")}};
+    try {
+      cvc::ariadne::run_data_decoder(app, spec, "work.alone", alone);
+      ADD_FAILURE() << "a .ser with no sections was read";
+    } catch (const std::exception &e) {
+      EXPECT_NE(std::string(e.what()).find("s.ser: a series' contours are in the section files"),
+                std::string::npos)
+          << e.what();
+    }
+    alone.push_back({"s.0", std::make_shared<std::string>(slurp(t.dir / "series" / "s.0"))});
+    cvc::ariadne::run_data_decoder(app, spec, "work.alone", alone);
+    EXPECT_EQ(root("work.alone.contours").value(), "1") << "the one section that came";
+  }
 
   EXPECT_EQ(cvc::ariadne::data_decode_spills(app), 0u);
 

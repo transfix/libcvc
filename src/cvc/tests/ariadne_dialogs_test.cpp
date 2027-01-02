@@ -862,3 +862,368 @@ TEST(AriadneDataOpen, ADocumentsFileDialogOpensTheVolumeThePersonPicks) {
   EXPECT_EQ(v->XDim(), 6u);
   EXPECT_EQ(sval(d.app, "ui.doc.data.vol.uri"), "picked:1/ct.rawiv");
 }
+
+// ---- (file-dialog (dict "save" #t ...)) and (data-save PATH HANDLE)
+// ------------------------------
+
+namespace {
+
+// A DataDoc whose programs run while its frames are drawn, as a dialog needs.
+struct SaveDoc : DataDoc {
+  using DataDoc::DataDoc;
+  std::string how;
+  void text_at(const std::string &path, const std::string &bytes) {
+    cvc::state::instance(app)(path).data(boost::any(bytes));
+  }
+  void begin(const std::string &program) {
+    how = "running";
+    art->run_program(program, [this](const std::string &h) { how = h; });
+    draw(3);
+  }
+  void draw(int n) {
+    for (int i = 0; i < n; ++i) {
+      art->runtime().render();
+      art->drain();
+    }
+  }
+  void type(const std::string &name) { // in the name field, then Enter
+    mb.message_ret.submitted = true;
+    mb.message_ret.value = name;
+    draw(2);
+  }
+  void press(const std::string &button) {
+    mb.click = button;
+    art->runtime().render();
+    mb.click.clear();
+    draw(2);
+  }
+  // Until the program has ended: "" when it ended well, else how it failed.
+  std::string end() {
+    drain_until(*art, [&] {
+      art->runtime().render();
+      return how != "running";
+    });
+    return how;
+  }
+  std::string read(const std::string &name) const { return read_all(path_utf8(dir.path / name)); }
+  std::string val(const std::string &key) { return sval(app, "ui.doc." + key); }
+};
+
+// Save work.note where the user says, and note what the program saw.
+std::string save_note(const std::string &dir, const std::string &options = std::string()) {
+  return "(begin (set r (file-dialog (dict \"save\" #t \"name\" \"note.txt\" \"accept\" \".txt\" "
+         "\"dir\" " +
+         lit(dir) + " " + options +
+         "))) (state-set \"n\" (length r)) (if (> (length r) 0) (begin "
+         "(state-set \"h\" (get-attr (nth r 0) \"handle\")) "
+         "(state-set \"name\" (get-attr (nth r 0) \"name\")) "
+         "(state-set \"saved\" (if (data-save \"work.note\" (nth r 0)) \"yes\" \"no\")))))";
+}
+
+// A place whose writes answer later, from a thread: as a browser page's private files do.
+class LaterTarget : public FileTarget {
+public:
+  explicit LaterTarget(std::string error) : error_(std::move(error)) {}
+  ~LaterTarget() override {
+    for (std::thread &t : threads_)
+      t.join();
+  }
+  std::string name() const override { return "later.txt"; }
+  std::string type() const override { return "text/plain"; }
+  bool writes_async() const override { return true; }
+  void write(std::string bytes, WriteDone done) override {
+    threads_.emplace_back([this, bytes = std::move(bytes), done = std::move(done)] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      written = bytes;
+      done(error_);
+    });
+  }
+  std::string written;
+
+private:
+  std::string error_;
+  std::vector<std::thread> threads_;
+};
+
+} // namespace
+
+TEST(AriadneSaveDialog, APlaceToSaveIsAHandleAndDataSaveWritesThere) {
+  SaveDoc d("save");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.text_at("ui.doc.work.note", "hello");
+  d.dir.write("out/old.txt", "old");
+  d.begin(save_note(d.dir.str()));
+  ASSERT_TRUE(d.mb.shows("Save as"));
+  EXPECT_EQ(d.mb.picker_asked, 0);
+  EXPECT_TRUE(d.mb.said("Folder: " + d.dir.str()));
+  // Into a folder, and the name stays: Save takes it there.
+  d.type("out");
+  EXPECT_TRUE(d.mb.said("out"));
+  d.press("Save");
+  EXPECT_EQ(d.end(), "");
+  EXPECT_FALSE(d.mb.shows("Save as"));
+  EXPECT_EQ(d.val("n"), "1");
+  EXPECT_EQ(d.val("name"), "note.txt");
+  EXPECT_EQ(d.val("saved"), "yes");
+  EXPECT_EQ(d.read("out/note.txt"), "hello");
+  EXPECT_EQ(all_values(cvc::state::instance(d.app)).find(d.dir.str()), std::string::npos)
+      << "no host path reaches the program";
+  // The handle saves there again without asking, says what it is, and reads nothing.
+  d.text_at("ui.doc.work.note", "again");
+  const std::string h = d.val("h");
+  EXPECT_EQ(h.rfind("file:", 0), 0u) << h;
+  EXPECT_EQ(d.run("(data-save \"work.note\" " + lit(h) + ")"), "");
+  EXPECT_EQ(d.read("out/note.txt"), "again");
+  EXPECT_EQ(d.run("(state-set \"info\" (get-attr (file-info " + lit(h) + ") \"name\"))"), "");
+  EXPECT_EQ(d.val("info"), "note.txt");
+  EXPECT_FALSE(picked_files(d.app).find(h));
+  EXPECT_NE(d.run("(data-open \"v\" " + lit(h) + ")").find("no file this app holds"),
+            std::string::npos);
+  EXPECT_NE(d.run("(data-save-files \"v\" " + lit(h) + ")").find("not a handle"),
+            std::string::npos);
+  // Forgotten, it is no place any more, and makes no file of its own name.
+  EXPECT_EQ(d.run("(file-forget " + lit(h) + ")"), "");
+  EXPECT_NE(d.run("(data-save \"work.note\" " + lit(h) + ")").find("no place to save"),
+            std::string::npos);
+  // Cancelled: nothing picked, nothing written.
+  d.begin(save_note(d.dir.str()));
+  d.press("Cancel");
+  EXPECT_EQ(d.end(), "");
+  EXPECT_EQ(d.val("n"), "0");
+  EXPECT_FALSE(fs::exists(d.dir.path / "note.txt"));
+}
+
+TEST(AriadneSaveDialog, AFileThereIsReplacedOnlyOnceTheUserSaysSo) {
+  SaveDoc d("replace");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.text_at("ui.doc.work.note", "new");
+  d.dir.write("note.txt", "old");
+  d.dir.write("sub.txt/inner.txt", "x");
+  d.begin(save_note(d.dir.str()));
+  d.press("Replace"); // no such button before the question
+  ASSERT_TRUE(d.mb.shows("Save as"));
+  d.press("Save");
+  ASSERT_TRUE(d.mb.shows("Save as")) << "it asks first";
+  EXPECT_TRUE(d.mb.said("note.txt is there already. Replace it?"));
+  d.press("Keep it");
+  EXPECT_FALSE(d.mb.said("is there already"));
+  EXPECT_EQ(d.how, "running");
+  // Names it does not take, and one it completes.
+  d.type("note.pdf");
+  EXPECT_TRUE(d.mb.said("note.pdf is not one of: .txt"));
+  d.type("none/x.txt");
+  EXPECT_TRUE(d.mb.said("No such folder: none/x.txt"));
+  d.type("note");
+  EXPECT_TRUE(d.mb.said("note.txt is there already")) << ".txt was added";
+  EXPECT_EQ(d.read("note.txt"), "old");
+  // Another name typed ends the question.
+  d.mb.message_ret.changed = true;
+  d.mb.message_ret.value = "other.txt";
+  d.draw(2);
+  EXPECT_FALSE(d.mb.said("is there already"));
+  // A file picked from the list is asked about too.
+  ASSERT_EQ(d.mb.listed.size(), 3u); // "..", sub.txt/, note.txt
+  d.mb.radio_ret = {true, true, 2};
+  d.draw(2);
+  d.press("Save");
+  EXPECT_TRUE(d.mb.said("note.txt is there already"));
+  d.press("Replace");
+  EXPECT_EQ(d.end(), "");
+  EXPECT_EQ(d.val("saved"), "yes");
+  EXPECT_EQ(d.read("note.txt"), "new");
+}
+
+TEST(AriadneSaveDialog, ASandboxedDocumentSavesOnlyAmongItsFilesAndWhereItWasLet) {
+  SaveDoc d("sandbox");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.dir.write("mod/mine.txt", "mine");
+  const fs::path outside = d.dir.path / "outside.txt";
+  const std::string local =
+      picked_files(d.app).add_target(local_file_target(path_utf8(outside)), "local");
+  ScopePrincipal p;
+  p.principal = "file:" + path_utf8(d.dir.path / "mod");
+  p.host_verbs = {"file-dialog", "data-save", "file-forget"};
+  ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
+  d.text_at("ui.doc.work.note", "note");
+  // A place the user picked for another document is none of this one's.
+  EXPECT_NE(d.run("(data-save \"work.note\" " + lit(local) + ")").find("no place to save"),
+            std::string::npos);
+  // Nor is one outside its files, had it been given one.
+  const std::string out =
+      picked_files(d.app).add_target(local_file_target(path_utf8(outside)), p.principal);
+  const std::string why = d.run("(data-save \"work.note\" " + lit(out) + ")");
+  EXPECT_NE(why.find("'outside.txt' is outside the files"), std::string::npos) << why;
+  EXPECT_EQ(why.find(path_utf8(outside.parent_path())), why.find(p.principal.substr(5)))
+      << "it names no folder but its own principal's: " << why;
+  EXPECT_FALSE(fs::exists(outside));
+  // Nor does it let go of the other document's place.
+  EXPECT_EQ(d.run("(state-set \"gone\" (if (file-forget " + lit(local) + ") \"yes\" \"no\"))"), "");
+  EXPECT_EQ(d.val("gone"), "no");
+  EXPECT_NE(picked_files(d.app).find_target(local, "local"), nullptr);
+  d.begin("(begin (set r (file-dialog (dict \"save\" #t \"name\" \"a.txt\"))) "
+          "(state-set \"saved\" (if (data-save \"work.note\" (nth r 0)) \"yes\" \"no\")))");
+  ASSERT_TRUE(d.mb.shows("Save as"));
+  for (const std::string &bad : {std::string("../outside.txt"), path_utf8(outside)}) {
+    d.type(bad);
+    EXPECT_TRUE(d.mb.said("That is outside this document's files")) << bad;
+  }
+  d.type("b.txt");
+  EXPECT_EQ(d.end(), "");
+  EXPECT_EQ(d.val("saved"), "yes");
+  EXPECT_EQ(d.read("mod/b.txt"), "note");
+  EXPECT_FALSE(fs::exists(outside));
+}
+
+// A document whose files were fetched has no folder of its own to write in: it is told so as the
+// dialog would open, and no place is asked for.
+TEST(AriadneSaveDialog, ARemoteDocumentIsNotAskedForAPlaceItMayNotWrite) {
+  SaveDoc d("remote");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.dir.write("cache/main.txt", "fetched");
+  ScopePrincipal p;
+  p.principal = "remote:https://apps.example.org";
+  p.files_root = path_utf8(d.dir.path / "cache");
+  p.host_verbs = {"file-dialog", "data-save"};
+  ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
+  d.text_at("ui.doc.work.note", "note");
+  d.begin("(file-dialog (dict \"save\" #t \"name\" \"a.txt\"))");
+  EXPECT_FALSE(d.mb.shows("Save as"));
+  const std::string why = d.end();
+  EXPECT_NE(why.find("no directory of its own to save in"), std::string::npos) << why;
+  EXPECT_EQ(why.find("cache"), std::string::npos) << why;
+}
+
+// A save goes into a new file that takes the old one's place once it is whole, so one that fails
+// part way leaves the old file: another name for the old file still reads what it held.
+TEST(AriadneSaveDialog, ASaveReplacesTheFileOnceItIsWhole) {
+  const TempDir dir("whole");
+  dir.write("a.txt", "old");
+  std::error_code ec;
+  fs::create_hard_link(dir.path / "a.txt", dir.path / "was.txt", ec);
+  const bool linked = !ec;
+  const auto save = [&](const fs::path &at, const std::string &bytes) {
+    std::string why = "not answered";
+    local_file_target(path_utf8(at))->write(bytes, [&](std::string e) { why = std::move(e); });
+    return why;
+  };
+  EXPECT_EQ(save(dir.path / "a.txt", "new"), "");
+  EXPECT_EQ(read_all(path_utf8(dir.path / "a.txt")), "new");
+  if (linked) {
+    EXPECT_EQ(read_all(path_utf8(dir.path / "was.txt")), "old");
+  }
+  EXPECT_EQ(save(dir.path / "b.txt", "first"), "");
+  EXPECT_EQ(read_all(path_utf8(dir.path / "b.txt")), "first");
+  EXPECT_NE(save(dir.path / "none" / "c.txt", "x"), "") << "a folder that is not there";
+  // A file that may not be written stays as it is.
+  fs::permissions(dir.path / "b.txt",
+                  fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                  fs::perm_options::remove, ec);
+  if (!std::ofstream(dir.path / "b.txt", std::ios::app)) { // root writes it all the same
+    EXPECT_NE(save(dir.path / "b.txt", "second"), "");
+    EXPECT_EQ(read_all(path_utf8(dir.path / "b.txt")), "first");
+  }
+  fs::permissions(dir.path / "b.txt", fs::perms::owner_write, fs::perm_options::add, ec);
+  int files = 0;
+  for (const auto &e : fs::directory_iterator(dir.path)) {
+    EXPECT_EQ(path_utf8(e.path().filename()).find(".saving-"), std::string::npos);
+    ++files;
+  }
+  EXPECT_EQ(files, linked ? 3 : 2);
+}
+
+TEST(AriadneSaveDialog, AProgramWaitsForAPlaceThatAnswersLater) {
+  SaveDoc d("later");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.text_at("ui.doc.work.note", "later");
+  const auto good = std::make_shared<LaterTarget>("");
+  const auto bad = std::make_shared<LaterTarget>("later.txt: the disk is full");
+  const std::string g = picked_files(d.app).add_target(good, "local");
+  const std::string b = picked_files(d.app).add_target(bad, "local");
+  EXPECT_EQ(
+      d.run("(state-set \"ok\" (if (data-save \"work.note\" " + lit(g) + ") \"yes\" \"no\"))"), "");
+  EXPECT_EQ(d.val("ok"), "yes");
+  EXPECT_EQ(good->written, "later") << "written by the time the verb returned";
+  const std::string why = d.run("(data-save \"work.note\" " + lit(b) + ")");
+  EXPECT_NE(why.find("the disk is full"), std::string::npos) << why;
+}
+
+// An app's settings as a file, the way VolumeRover's property map goes: a subtree as JSON text
+// through data-save, and back through data-open, each key with its type.
+TEST(AriadneSaveDialog, ASettingsSubtreeGoesToAFileAndBack) {
+  SaveDoc d("settings");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const fs::path file = d.dir.path / "map.json";
+  const std::string to =
+      picked_files(d.app).add_target(local_file_target(path_utf8(file)), "local");
+  EXPECT_EQ(d.run("(begin (state-put \"settings.iso\" 0.25) (state-put \"settings.steps\" 12) "
+                  "(state-put \"settings.view.grid\" #t) "
+                  "(state-put \"settings.name\" \"caf\xc3\xa9 \\\"1\\\"\") "
+                  "(state-data-set \"work.map\" (state-json \"settings\")) "
+                  "(data-save \"work.map\" " +
+                  lit(to) + "))"),
+            "");
+  ASSERT_NE(d.read("map.json").find("\"iso\""), std::string::npos) << d.read("map.json");
+  // Changed since, and one key is gone.
+  EXPECT_EQ(d.run("(begin (state-put \"settings.iso\" 0.75) (state-delete \"settings.view\") "
+                  "(state-set \"settings.name\" \"x\"))"),
+            "");
+  const std::string from = picked_files(d.app).add(local_file_source(path_utf8(file)));
+  EXPECT_EQ(d.run("(data-open \"map\" " + lit(from) + " \"text\")"), "");
+  ASSERT_TRUE(DataStore::of(d.app)->wait("ui.doc.data.map", 30.0))
+      << sval(d.app, "ui.doc.data.map.error");
+  EXPECT_EQ(d.run("(state-from-json \"settings\" (state-get \"data.map.text\"))"), "");
+  EXPECT_EQ(d.run("(state-set \"same\" (if (and (= (state-ref \"settings.iso\") 0.25) "
+                  "(= (state-ref \"settings.steps\") 12) (state-ref \"settings.view.grid\") "
+                  "(= (state-ref \"settings.name\") \"caf\xc3\xa9 \\\"1\\\"\")) \"yes\" \"no\"))"),
+            "");
+  EXPECT_EQ(d.val("same"), "yes") << d.val("settings.iso") << " " << d.val("settings.steps") << " "
+                                  << d.val("settings.view.grid") << " " << d.val("settings.name");
+}
+
+TEST(AriadneSaveDialog, TheWidgetAsksForAPlaceWithTheNameItsExpressionGives) {
+  SaveDoc d("widget");
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.dir.write("doc.ari", "meta: {min_libcvc: 4.0.0}\n"
+                         "windows:\n"
+                         "  - file_dialog: Save the note\n"
+                         "    save: true\n"
+                         "    name: '(string.join (list (state-get \"ui.what\") \".txt\") \"\")'\n"
+                         "    accept: [.txt]\n"
+                         "    dir: " +
+                             d.dir.str() +
+                             "\n"
+                             "    show: ui.open\n"
+                             "    bind: ui.place\n"
+                             "    on: (if (!= (state-get \"ui.place\") \"\") (data-save "
+                             "\"work.note\" (state-get \"ui.place\")))\n"
+                             "  - window: Note\n"
+                             "    children: [ { text: x } ]\n");
+  d.art = std::make_unique<AppRuntime>(d.app, "ui.doc");
+  d.art->set_backend(d.mb);
+  for (const std::string &w : d.art->load(path_utf8(d.dir.path / "doc.ari")))
+    ADD_FAILURE() << w; // the schema knows save: and name:
+  d.text_at("ui.doc.work.note", "widget");
+  EXPECT_EQ(d.run("(begin (state-set \"ui.what\" \"draft\") (state-set \"ui.open\" #t))"), "");
+  d.draw(3);
+  ASSERT_TRUE(d.mb.shows("Save the note"));
+  d.press("Save");
+  ASSERT_TRUE(drain_until(*d.art, [&] { return fs::exists(d.dir.path / "draft.txt"); }))
+      << "ui.place " << d.val("ui.place") << ", ui.open " << d.val("ui.open") << ": "
+      << ::testing::PrintToString(d.mb.texts);
+  d.draw(2);
+  EXPECT_EQ(d.read("draft.txt"), "widget");
+  EXPECT_EQ(d.val("ui.open"), "0");
+  // Closed without one: "" at its bind:, and nothing is written.
+  EXPECT_EQ(d.run("(begin (state-set \"ui.what\" \"second\") (state-set \"ui.open\" #t))"), "");
+  d.draw(3);
+  d.press("Cancel");
+  EXPECT_EQ(d.val("ui.place"), "");
+  EXPECT_FALSE(fs::exists(d.dir.path / "second.txt"));
+}

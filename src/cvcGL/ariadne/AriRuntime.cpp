@@ -5,6 +5,7 @@
 // draw) live here.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>                              // std::getenv: CVC_ARIGL_LOD
 #include <cvc/ariadne/ariadne.h>                // Runtime::document_scope()
@@ -39,8 +40,10 @@
 #include <cvc/gl/ariadne/ui_theme_imgui.h>   // ui_page_look: the page's variables (5.3)
 #include <cvc/state/state.h>                 // cvc::state::instance: <prefix>.ariadne.scene
 #include <cvc/state/state_exec/intrinsics.h> // document_scope::slot
+#include <locale> // BackgroundKey: a key's numbers read with a '.', whatever the user's locale
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -139,6 +142,77 @@ bool apply_background(vtkRenderer *r, const ari::Scene &scene) {
   return true;
 }
 
+// The colour a view clears to, as a key (viewers.<view>.background, "r,g,b", each 0 to 1), in place
+// of its scene's own background, which comes back when the key is empty. A value that is not a
+// colour changes nothing. The scene's nodes tick between give_back and follow, over its own
+// background: one that changes it (a cloud_sky, toward the fog's colour) finds and changes that.
+class BackgroundKey {
+public:
+  // A scene just realized on the renderer: the key is read afresh.
+  void restart() {
+    seen_.clear();
+    wanted_ = shown_ = false;
+  }
+  // The scene's own again, while a colour is in its place.
+  void give_back(vtkRenderer *r) {
+    if (!shown_ || !r)
+      return;
+    r->SetBackground(bottom_);
+    r->SetBackground2(top_);
+    r->SetGradientBackground(gradient_);
+    shown_ = false;
+  }
+  // The colour the key holds, if any, over the scene's own, which `r` has now.
+  void follow(cvc::app &app, const std::string &scene_prefix, vtkRenderer *r) {
+    if (!r)
+      return;
+    const std::string now =
+        ari::read_or<std::string>(app, scene_prefix + ".viewers.main.background", "");
+    if (now != seen_) {
+      seen_ = now;
+      if (now.empty())
+        wanted_ = false;
+      else
+        parse(now);
+    }
+    if (!wanted_)
+      return;
+    r->GetBackground(bottom_);
+    r->GetBackground2(top_);
+    gradient_ = r->GetGradientBackground();
+    r->SetGradientBackground(false);
+    r->SetBackground(colour_[0], colour_[1], colour_[2]);
+    shown_ = true;
+  }
+
+  void forget(cvc::app &app, const std::string &scene_prefix) {
+    if (!seen_.empty())
+      ari::write<std::string>(app, scene_prefix + ".viewers.main.background", "");
+    *this = BackgroundKey{};
+  }
+
+private:
+  void parse(const std::string &text) {
+    std::array<double, 3> c{};
+    std::istringstream in(text);
+    in.imbue(std::locale::classic());
+    char comma = ',';
+    for (std::size_t k = 0; k < 3; ++k)
+      if ((k > 0 && (!(in >> comma) || comma != ',')) || !(in >> c[k]))
+        return;
+    for (std::size_t k = 0; k < 3; ++k)
+      colour_[k] = std::clamp(c[k], 0.0, 1.0);
+    wanted_ = true;
+  }
+
+  double bottom_[3] = {0.0, 0.0, 0.0}, top_[3] = {0.0, 0.0, 0.0}; // the scene's own, while shown_
+  bool gradient_ = false;
+  std::array<double, 3> colour_{};
+  bool wanted_ = false; // the key holds a colour
+  bool shown_ = false;  // the renderer has it
+  std::string seen_;
+};
+
 class GlSceneAdapter : public ari::SceneAdapter, public StreamBindingSink {
 public:
   GlSceneAdapter(SceneRenderer &view, CameraController &cam) : view_(&view), cam_(&cam) {}
@@ -181,6 +255,7 @@ public:
     std::vector<std::unique_ptr<OtherScene>> scenes;
     SceneAssetCache assets;
     bool hold = false; // its world holds while no view draws it (hold_mount)
+    BackgroundKey background;
   };
   const MountedScene *mounted(const std::string &id) const {
     const auto it = mounts_.find(id);
@@ -311,6 +386,7 @@ public:
       s->realized.follow_clock = true; // the mount's scene drives the clock they share
       m->scenes.push_back(std::move(s));
     }
+    m->background.restart();
     mounts_[id] = std::move(m);
     return true;
   }
@@ -418,7 +494,9 @@ public:
     }
     // The scene's background (a view property): a solid colour, or a top-to-bottom gradient set on
     // the renderer (SceneRenderer exposes only a flat setBackground).
+    background_key_.give_back(view_->renderer());
     apply_background(view_->renderer(), scene);
+    background_key_.restart();
   }
 
   // The document's other scenes: each realized into a SceneGraph of its own, under state
@@ -480,6 +558,8 @@ public:
     lights_.clear();
     realized_ = RealizedScene{};
     haveScene_ = false;
+    // A colour picked for this document's scene goes with it: the next one starts with its own.
+    background_key_.forget(sg.appContext(), sg.getStatePrefix());
     if (vtkRenderer *r = view_->renderer())
       r->SetGradientBackground(false);
     view_->setBackground(background_[0], background_[1], background_[2]);
@@ -731,7 +811,10 @@ public:
   void tick() override {
     if (haveScene_) { // declarative stream / volren / volslice service, and the scene clock
       realized_.world_hidden = worldHidden_;
+      background_key_.give_back(view_->renderer());
       tick_scene(realized_, view_->renderer(), tick_dt_);
+      background_key_.follow(view_->scene().appContext(), view_->scene().getStatePrefix(),
+                             view_->renderer());
     }
     if (!scenes_.empty() && !view_->isClosed()) {
       // One scene drives the document's clock: its main scene when that runs on the clock, else
@@ -753,7 +836,10 @@ public:
         if (!vm.hasViewport(m->anchor))
           continue;
         m->realized.held = m->hold && !(drawn_ && drawn_("mount:" + id));
+        m->background.give_back(vm.viewport(m->anchor).renderer());
         tick_scene(m->realized, vm.viewport(m->anchor).renderer(), tick_dt_);
+        m->background.follow(view_->scene().appContext(), m->sg->getStatePrefix(),
+                             vm.viewport(m->anchor).renderer());
         for (auto &s : m->scenes)
           if (vm.hasViewport(s->anchor))
             tick_scene(s->realized, vm.viewport(s->anchor).renderer(), tick_dt_);
@@ -882,6 +968,7 @@ private:
   // The view before the first realize(): what clear() restores.
   bool viewSaved_ = false;
   double background_[3] = {0.0, 0.0, 0.0};
+  BackgroundKey background_key_; // viewers.main.background
   bool shadows_ = false, chrome_ = true;
   // (gl-bind-stream) bindings, keyed by node id (one per node; a rebind replaces). Owned here — a
   // per-document instance member on the scene seam, NOT realized_.custom_ticks (rebuilt on reload)

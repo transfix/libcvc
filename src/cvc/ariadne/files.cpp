@@ -12,6 +12,7 @@
 #ifdef __EMSCRIPTEN__
 #include <chrono>
 #include <cstdlib>
+#include <cvc/ariadne/media_save.h> // browser_save_file: a target the page downloads
 #include <emscripten.h>
 #include <memory>
 #include <thread>
@@ -145,6 +146,72 @@ private:
   std::string type_;
 };
 
+// Write `bytes` at `path`: "" or why not. They go into a new file beside it, which then takes its
+// place, so a write that fails part way (a full disk) leaves what was there. A link is written
+// through, and a file keeps its permissions. What no file can take the place of (a device), and a
+// file in a folder that takes no new one, are written in place.
+std::string write_whole(const std::filesystem::path &path, const std::string &bytes) {
+  namespace fs = std::filesystem;
+  const auto put = [&bytes](const fs::path &at) {
+    std::ofstream out(at, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return static_cast<bool>(out);
+  };
+  const std::string no = "can't write it there";
+  std::error_code ec;
+  fs::path target = path;
+  if (fs::is_symlink(path, ec))
+    if (const fs::path at = fs::canonical(path, ec); !ec)
+      target = at;
+  const fs::file_status was = fs::status(target, ec);
+  if (fs::exists(was) && !fs::is_regular_file(was))
+    return !fs::is_directory(was) && put(target) ? std::string() : no;
+  // A file that may not be written is not replaced either.
+  if (fs::exists(was) && !std::ofstream(target, std::ios::binary | std::ios::app))
+    return no;
+  // A name no other save in this folder is using.
+  fs::path part;
+  for (int i = 0; i < 100 && part.empty(); ++i) {
+    fs::path p = target;
+    p += ".saving-" + std::to_string(i);
+    if (!fs::exists(fs::symlink_status(p, ec)))
+      part = std::move(p);
+  }
+  if (part.empty() || !std::ofstream(part, std::ios::binary))
+    return put(target) ? std::string() : no;
+  const bool written = put(part);
+  if (written && fs::exists(was))
+    fs::permissions(part, was.permissions(), ec);
+  ec.clear();
+  if (written)
+    fs::rename(part, target, ec);
+  if (written && !ec)
+    return std::string();
+  std::error_code gone;
+  fs::remove(part, gone);
+  return ec ? no + ": " + ec.message() : no;
+}
+
+// A file on disk to write.
+class LocalTarget : public FileTarget {
+public:
+  explicit LocalTarget(std::filesystem::path path)
+      : path_(std::move(path)), name_(path_utf8(path_.filename())), type_(guess_mime_type(name_)) {}
+  std::string name() const override { return name_; }
+  std::string type() const override { return type_; }
+  std::string path() const override { return path_utf8(path_); }
+  void write(std::string bytes, WriteDone done) override {
+    const std::string why = write_whole(path_, bytes);
+    done(why.empty() ? std::string() : name_ + ": " + why);
+  }
+
+private:
+  std::filesystem::path path_;
+  std::string name_;
+  std::string type_;
+};
+
 } // namespace
 
 std::string guess_mime_type(const std::string &name) {
@@ -190,6 +257,12 @@ std::shared_ptr<FileSource> local_file_source(const std::string &path, std::stri
     return nullptr;
   }
   return std::make_shared<LocalFile>(std::filesystem::absolute(p, ec), size);
+}
+
+std::shared_ptr<FileTarget> local_file_target(const std::string &path) {
+  std::error_code ec;
+  const std::filesystem::path p = utf8_path(path), abs = std::filesystem::absolute(p, ec);
+  return std::make_shared<LocalTarget>(ec ? p : abs);
 }
 
 std::shared_ptr<FileSource> memory_file_source(std::string name, std::string bytes,
@@ -248,11 +321,27 @@ std::vector<std::string> accepted_extensions(const std::vector<std::string> &acc
 
 std::string PickedFiles::add(std::shared_ptr<FileSource> file) {
   std::lock_guard<std::mutex> lock(m_);
-  if (files_.size() >= kMaxFiles)
+  if (files_.size() + targets_.size() >= kMaxFiles)
     return std::string();
   std::string handle = "file:" + std::to_string(next_++);
   files_.emplace(handle, std::move(file));
   return handle;
+}
+
+std::string PickedFiles::add_target(std::shared_ptr<FileTarget> target, std::string principal) {
+  std::lock_guard<std::mutex> lock(m_);
+  if (files_.size() + targets_.size() >= kMaxFiles)
+    return std::string();
+  std::string handle = "file:" + std::to_string(next_++);
+  targets_.emplace(handle, Target{std::move(target), std::move(principal)});
+  return handle;
+}
+
+std::shared_ptr<FileTarget> PickedFiles::find_target(const std::string &handle,
+                                                     const std::string &principal) const {
+  std::lock_guard<std::mutex> lock(m_);
+  const auto it = targets_.find(handle);
+  return it == targets_.end() || it->second.principal != principal ? nullptr : it->second.to;
 }
 
 std::shared_ptr<FileSource> PickedFiles::find(const std::string &handle) const {
@@ -263,12 +352,20 @@ std::shared_ptr<FileSource> PickedFiles::find(const std::string &handle) const {
 
 bool PickedFiles::forget(const std::string &handle) {
   std::lock_guard<std::mutex> lock(m_);
-  return files_.erase(handle) != 0;
+  return files_.erase(handle) + targets_.erase(handle) != 0;
+}
+
+bool PickedFiles::forget(const std::string &handle, const std::string &principal) {
+  std::lock_guard<std::mutex> lock(m_);
+  if (const auto it = targets_.find(handle);
+      it != targets_.end() && it->second.principal != principal)
+    return false;
+  return files_.erase(handle) + targets_.erase(handle) != 0;
 }
 
 std::size_t PickedFiles::size() const {
   std::lock_guard<std::mutex> lock(m_);
-  return files_.size();
+  return files_.size() + targets_.size();
 }
 
 PickedFiles &picked_files(cvc::app &app) { return app.slot<PickedFiles>(); }
@@ -283,6 +380,9 @@ PickedFiles &picked_files(cvc::app &app) { return app.slot<PickedFiles>(); }
 // five minutes hidden), which held an upload to a chunk or two a second. An answer the page has
 // before it returns comes from a microtask, after this side's call is over.
 // clang-format off
+// What the bodies below call, whatever else the program links.
+EM_JS_DEPS(cvc_files, "$UTF8ToString,$stringToUTF8,$lengthBytesUTF8");
+
 EM_JS(int, cvc_files_pick, (const char *accept, int multiple, void *ctx), {
   if (typeof document === 'undefined' || !document.body) return 0;
   var reg = Module.cvcFiles = Module.cvcFiles || {next: 1, op: 1, files: {}, ops: {}};
@@ -526,6 +626,49 @@ EM_JS(int, cvc_opfs_keep, (int id, const char *dir, void *ctx), {
   });
   return op;
 });
+
+// Write a private file whole, in a folder that is there. The bytes are copied before this returns
+// (slice, so they leave a threaded build's shared heap too). What was there stays until the new
+// file is complete: createWritable writes a copy, which close() puts in its place. A new file whose
+// write fails goes again, rather than stay there empty.
+EM_JS(int, cvc_opfs_write, (const char *path, const unsigned char *bytes, double n, void *ctx), {
+  var reg = Module.cvcFiles = Module.cvcFiles || {next: 1, op: 1, files: {}, ops: {}};
+  var op = reg.op++;
+  var st = reg.ops[op] = {done: false, ids: []};
+  var data = HEAPU8.slice(bytes, bytes + n);
+  var parts = UTF8ToString(path).split('/').filter(function(p) { return p.length > 0; });
+  var name = parts.pop();
+  var walk = function(d, i) {
+    return i >= parts.length ? d : d.getDirectoryHandle(parts[i]).then(function(n) {
+      return walk(n, i + 1);
+    });
+  };
+  var made = null;
+  navigator.storage.getDirectory().then(function(root) { return walk(root, 0); }).then(function(d) {
+    return d.getFileHandle(name).catch(function() {
+      return d.getFileHandle(name, {create: true}).then(function(h) {
+        made = d;
+        return h;
+      });
+    });
+  }).then(function(h) {
+    if (typeof h.createWritable !== 'function') throw new Error('this browser cannot write them');
+    return h.createWritable();
+  }).then(function(w) {
+    return w.write(data).then(function() { return w.close(); });
+  }).catch(function(e) {
+    st.error = String((e && e.message) || e) || 'the file could not be written';
+    return made ? made.removeEntry(name).catch(function() {}) : null;
+  }).then(function() {
+    st.done = true;
+    _cvc_files_settled(ctx, op);
+  });
+  return op;
+});
+
+EM_JS(int, cvc_files_have_page, (), {
+  return typeof document !== 'undefined' && document.body ? 1 : 0;
+});
 // clang-format on
 
 namespace {
@@ -671,6 +814,62 @@ struct PendingPick : PendingOp {
   }
 };
 
+// A write out: the page calls back once the file is there, or with why it is not.
+struct PendingWrite : PendingOp {
+  FileTarget::WriteDone done;
+  std::string name;
+  void settled(int op) override {
+    const std::string error = take_js_string(cvc_files_op_error(op));
+    cvc_files_op_free(op);
+    done(error.empty() ? error : name + ": " + error);
+  }
+};
+
+// One of the page's private files, to write.
+class BrowserTarget : public FileTarget {
+public:
+  explicit BrowserTarget(std::string path)
+      : path_(std::move(path)), name_(path_.substr(path_.find_last_of('/') + 1)),
+        type_(guess_mime_type(name_)) {}
+  std::string name() const override { return name_; }
+  std::string type() const override { return type_; }
+  bool writes_async() const override { return true; }
+  // From any thread: the page copies the bytes before this returns, and answers on its own thread.
+  void write(std::string bytes, WriteDone done) override {
+    auto write = std::make_unique<PendingWrite>();
+    write->done = std::move(done);
+    write->name = name_;
+    PendingWrite *const ctx = write.release(); // the page's until it settles (cvc_files_settled)
+    at_page([&] {
+      cvc_opfs_write(path_.c_str(), reinterpret_cast<const unsigned char *>(bytes.data()),
+                     static_cast<double>(bytes.size()), ctx);
+    });
+  }
+
+private:
+  std::string path_;
+  std::string name_;
+  std::string type_;
+};
+
+// A download: the page saves it where the browser does, or asks.
+class DownloadTarget : public FileTarget {
+public:
+  explicit DownloadTarget(std::string name)
+      : name_(std::move(name)), type_(guess_mime_type(name_)) {}
+  std::string name() const override { return name_; }
+  std::string type() const override { return type_; }
+  void write(std::string bytes, WriteDone done) override {
+    bool ok = false;
+    at_page([&] { ok = browser_save_file(name_, type_, bytes); });
+    done(ok ? std::string() : name_ + ": this page cannot download it");
+  }
+
+private:
+  std::string name_;
+  std::string type_;
+};
+
 // A listing out: the page calls back with the folder's entries.
 struct PendingList : PendingOp {
   BrowserListDone done;
@@ -726,6 +925,15 @@ bool browser_keep_file(const std::shared_ptr<FileSource> &file, const std::strin
   return true;
 }
 
+std::shared_ptr<FileTarget> browser_file_target(const std::string &path) {
+  return browser_files_available() ? std::make_shared<BrowserTarget>(path) : nullptr;
+}
+
+std::shared_ptr<FileTarget> browser_download_target(const std::string &name) {
+  return on_page_thread() && cvc_files_have_page() ? std::make_shared<DownloadTarget>(name)
+                                                   : nullptr;
+}
+
 bool browser_pick_files(const FilePickRequest &req, FilePickDone done) {
   std::string accept;
   for (const std::string &a : req.accept)
@@ -748,6 +956,8 @@ bool browser_open_file(const std::string &, FilePickDone) { return false; }
 bool browser_keep_file(const std::shared_ptr<FileSource> &, const std::string &, FilePickDone) {
   return false;
 }
+std::shared_ptr<FileTarget> browser_file_target(const std::string &) { return nullptr; }
+std::shared_ptr<FileTarget> browser_download_target(const std::string &) { return nullptr; }
 
 #endif
 

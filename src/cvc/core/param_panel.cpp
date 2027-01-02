@@ -23,8 +23,9 @@ namespace cvc {
 
 namespace {
 
-// A bound the table really gives: finite, and not the 1e300 that stands in for none.
-constexpr double kStandIn = 1e300;
+// A bound the table really gives: finite, and not one that stands in for none: 1e300, or the 1e150
+// that keeps a number's square finite. No slider spans either.
+constexpr double kStandIn = 1e100;
 
 bool real_bound(double v) { return std::isfinite(v) && std::fabs(v) < kStandIn; }
 
