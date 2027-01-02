@@ -1282,8 +1282,9 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's programs are written, its program blocks and its widgets',
-menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks, the code in its tests
+(a scripted test's `run:` steps and `wait:` expressions too, §13), and its widgets', menus',
+keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -14136,7 +14137,7 @@ Each step is a map of one key:
 | `hover: TARGET` | moves the pointer there |
 | `wheel: {at: TARGET, down: N}` (or `up: N`) | turns the wheel N notches there (one down when neither is given) |
 | `wait: N`, `wait: {frames: N}` | lets N frames go by |
-| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
+| `wait: (EXPR)`, `wait: @PATH`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
 | `wait: {text: TEXT}`, `{gone: TEXT}`, `{id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
 | `run: PROGRAM` | runs a program as a test does, and waits for it to end; one that raises fails the test |
 
@@ -14159,8 +14160,27 @@ document's tests, which share one state tree, so a later test sees what an earli
 Under `--mounted`, waits read the application's scope and `run:` runs in it. A script has no map
 form, so no `max_steps:` of its own: its `run:` steps run under the run's cap (`--max-steps`).
 
+A step's code is written as the rest of the document's programs are. Under `dsl: clew`
+([CLEW.md](CLEW.md)), a `run:` step's program and a `wait:` step's expression are clew, and a
+`!clew` tag makes one clew in any document. The keys, typed text, targets and numbers of the
+steps are not code, and stay as written in either; a `wait:` that is a whole number counts
+frames.
+
+```yaml
+dsl: clew
+tests:
+  by_pointer:
+    - click: card
+    - wait: '@ui.cards == 2'
+    - run: assert {@ui.name == "Grace"} "the name was typed"
+```
+
+Written as s-expressions, a `wait:` expression is in parentheses, or is a state path
+(`wait: '@ui.done'`, which is how `(ref "ui.done")` is printed).
+
 A step that does not happen fails its test. The report gives the step (its number, and the step
-as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:
+as written, a clew `wait:` in clew; a `run:` step by its kind alone), why, and the screen as it
+was last laid out:
 
 ```
 FAIL tests/counter.ari (1 test, 0.58 s)

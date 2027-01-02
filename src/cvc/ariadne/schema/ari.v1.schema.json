@@ -432,7 +432,7 @@
         "wait": {
           "anyOf": [
             {"type": "integer", "minimum": 0},
-            {"type": "string", "pattern": "^\\("},
+            {"type": "string", "pattern": "^[(@]"},
             {
               "type": "object",
               "properties": {
@@ -446,7 +446,7 @@
               "additionalProperties": false
             }
           ],
-          "description": "Frames to wait, an expression to wait for, or {frames:}, {until:}, {text:}, {gone:} or {id:}."
+          "description": "Frames to wait, an expression to wait for (in ( ) or @path; clew under dsl: clew), or {frames:}, {until:}, {text:}, {gone:} or {id:}."
         },
         "run": {"type": "string", "minLength": 1, "description": "A program, run as a test is."}
       },
