@@ -5264,6 +5264,97 @@ TEST(AriadneFtxui, TheWheelZoomsAnXZoomChartNotItsWindow) {
   EXPECT_FALSE(n.shows("TOP")) << "without x_zoom the wheel scrolls the window\n" << n.screen;
 }
 
+// An overview (a range selector) on a terminal without colour: one line, its brush's range of the
+// data's, above the chart sharing its x_view. FTXUI's window body, then tvision's. In colour, a
+// drag on the brush moves it: the view's hi set, the window held.
+namespace {
+std::vector<Widget> overview_and_chart() {
+  Widget o = chart("Overview", "", {{"rps", "all", ""}});
+  o.x_time = "utc";
+  o.x_span = "1800";
+  o.x_view = "view";
+  o.overview = true;
+  o.plot_height = 48.0;
+  Widget c = window_chart();
+  c.x_view = "view";
+  return {o, c};
+}
+const std::vector<std::string> kOverviewBody = {
+    "Overview: 14:30..15:00 UTC of 14:00..15:00 UTC",
+    "Requests (14:30..15:00 UTC)",
+    "all: [_    .    -     =    +    *    #] 12 (6..12)",
+};
+} // namespace
+
+TEST(AriadneFtxui, AnOverviewIsALineAboveItsChart) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", overview_and_chart())}), text_charts());
+  seed_window_chart(t.app);
+  t.width = 60;
+  t.height = 7;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kOverviewBody) << t.screen;
+}
+
+TEST(AriadneTvision, AnOverviewIsALineAboveItsChart) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be(text_charts());
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_window_chart(app);
+  rt.set_root(group({window("Traffic", overview_and_chart())}));
+  be.render_to_string(rt, 60, 9);
+  const TermRows rows = be.render_window("Traffic", 58, 5);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kOverviewBody);
+}
+
+TEST(AriadneFtxui, AnOverviewsBrushTakesADrag) {
+  REQUIRE_FTXUI();
+  Widget w = window("Traffic", overview_and_chart());
+  w.size.w = Extent{Unit::Px, 480}; // 60 columns
+  Term t(group({w}), picture_charts());
+  seed_window_chart(t.app);
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Overview", x, y)) << t.screen;
+  // The brush covers the right half of the strip (14:30..15:00 of 14:00..15:00): press in it, two
+  // rows down, and drag it left.
+  const int bx = x + 44, by = y + 1;
+  t.mouse(TermEvent::Mouse::Press, bx, by);
+  t.mouse(TermEvent::Mouse::Move, bx - 12, by);
+  t.mouse(TermEvent::Mouse::Release, bx - 12, by);
+  t.draw();
+  cvc::state &s = cvc::state::instance(t.app);
+  const std::string hi = s("view.hi").value();
+  ASSERT_FALSE(hi.empty()) << t.screen;
+  EXPECT_LT(std::stod(hi), 1796742000.0) << "held before 15:00";
+  EXPECT_EQ(s("view.span").value(), "1800");
+}
+
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
 // group a "[title]" line (a "reset all" while a key under it can be reset), each key its editor
 // labelled with its path under the root, a reset beside a changed one. The golden is the

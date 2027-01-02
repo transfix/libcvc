@@ -259,6 +259,11 @@ struct ChartSpec {
   bool x_zoom = false;
   bool x_follow = false;
   double x_first = 0.0, x_last = 0.0;
+  // overview: the chart is a range selector: the whole x extent (its series uncut, has_x_window
+  // false) under a brush over [x_lo, x_hi], the x_view's window (the extent, with none). Dragging
+  // the brush moves it, an edge resizes it, a press outside centres it there and a double-click
+  // follows the newest x again (ChartEvent::view).
+  bool overview = false;
   // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
   // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
   ChartDraw *draw = nullptr;

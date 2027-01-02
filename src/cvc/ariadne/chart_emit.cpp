@@ -494,6 +494,21 @@ ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown) 
 // backend without canvases), as every backend without a chart of its own drew it before CV8a.
 void chart_text_form(Backend &bk, const char *label, const ChartSpec &spec) {
   const ChartBounds b = chart_bounds(spec);
+  if (spec.overview) { // its brush's range of the data's: "Overview: x 60..100 of 0..100"
+    const bool timed = spec.x_time != ChartTime::Off;
+    const auto range = [&](double lo, double hi) {
+      return timed ? chart_time_range(lo, hi, spec.x_time)
+                   : short_number(lo) + ".." + short_number(hi);
+    };
+    std::string line = label && *label ? std::string(label) + ": " : std::string();
+    if (!b.ok)
+      line += "no data";
+    else
+      line += (timed ? std::string() : (spec.x_label.empty() ? "x" : spec.x_label) + " ") +
+              range(spec.x_lo, spec.x_hi) + " of " + range(b.x0, b.x1);
+    bk.text_line(line.c_str());
+    return;
+  }
   std::string head = label ? label : "";
   std::string notes;
   if (spec.log_y)
@@ -632,24 +647,31 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
     }
   }
   const bool log_y = chart_log_y(ctx, w);
-  const auto kept_view = w.x_zoom && w.x_view.empty() ? ctx.views.find(key) : ctx.views.end();
+  const bool asks_view = w.x_zoom || w.overview; // it can ask for a view (ChartEvent::view)
+  const auto kept_view = asks_view && w.x_view.empty() ? ctx.views.find(key) : ctx.views.end();
   const ChartXWindow win =
       chart_x_window(ctx, w, cache, kept_view != ctx.views.end() ? &kept_view->second : nullptr);
-  if (changed || log_y != cache.log_y || win != cache.window) {
+  // An overview draws the whole extent, its window the brush: its series are not cut.
+  const ChartXWindow cut = w.overview ? ChartXWindow{} : win;
+  if (changed || log_y != cache.log_y || cut != cache.window) {
     cache.spec.series.clear();
     for (const ChartCache::Source &src : cache.sources) {
       ChartSeries s = for_axis(src.series, log_y);
-      cache.spec.series.push_back(win.on ? chart_cut_to_window(s, win.lo, win.hi, log_y)
+      cache.spec.series.push_back(cut.on ? chart_cut_to_window(s, cut.lo, cut.hi, log_y)
                                          : std::move(s));
     }
     cache.spec.markers = cache.markers;
     cache.log_y = cache.spec.log_y = log_y;
-    cache.window = win;
-    cache.spec.has_x_window = win.on;
-    cache.spec.x_lo = win.lo;
-    cache.spec.x_hi = win.hi;
+    cache.window = cut;
+    cache.spec.has_x_window = cut.on;
+    cache.spec.x_lo = cut.lo;
+    cache.spec.x_hi = cut.hi;
     cache.built = true;
     ++cache.draw.data;
+  }
+  if (w.overview) { // the brush: the window, or the whole extent with none
+    cache.spec.x_lo = win.on ? win.lo : cache.oldest_x;
+    cache.spec.x_hi = win.on ? win.hi : cache.newest_x;
   }
 
   ChartSpec &spec = cache.spec;
@@ -667,7 +689,8 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
   spec.x_label = w.x_label;
   spec.x_time = chart_x_time(ctx, w);
   spec.x_zoom = w.x_zoom;
-  spec.x_follow = win.on && win.follow;
+  spec.overview = w.overview;
+  spec.x_follow = w.overview ? !win.on || win.follow : win.on && win.follow;
   spec.x_first = cache.has_newest ? cache.oldest_x : 0.0;
   spec.x_last = cache.has_newest ? cache.newest_x : 0.0;
   spec.height = static_cast<float>(w.plot_height);
@@ -689,9 +712,9 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
     if (!w.on.empty()) // after the write, so its handler reads the picked x
       ctx.enqueue(w.on);
   }
-  // x_zoom: the window the user asked for, its view from the next frame on: in the x_view, where
-  // other charts and the document read it, else kept for this chart.
-  if (e.view && w.x_zoom && e.span > 0.0 && std::isfinite(e.span)) {
+  // x_zoom or an overview's brush: the window the user asked for, its view from the next frame on:
+  // in the x_view, where other charts and the document read it, else kept for this chart.
+  if (e.view && asks_view && e.span > 0.0 && std::isfinite(e.span)) {
     if (!w.x_view.empty()) {
       const std::string view = ctx.resolve(w.x_view);
       write<std::string>(ctx.app, view + ".span", format_number(e.span));

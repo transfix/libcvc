@@ -337,6 +337,40 @@ int main() {
           "... and scrolls the window (" + std::to_string(top - zs.be.canvas_min.y) + " px)");
     }
   }
+  // An overview: a drag on its brush moves it (the view's hi set, held); a double-click follows.
+  {
+    ari::Widget oc = ari::chart("Overview", "", {{"ramp", "ramp", ""}}, 48.0);
+    oc.x_span = "40";
+    oc.x_view = "view";
+    oc.overview = true;
+    ari::Widget ow = ari::window("Overviewing", {oc});
+    ow.has_pos = true;
+    ow.size.w = {ari::Unit::Px, 600.0f};
+    ow.size.h = {ari::Unit::Px, 200.0f};
+    Session os(ow);
+    cvc::state &ost = cvc::state::instance(os.app);
+    ost("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    ost("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      os.frame();
+    const float w = os.be.canvas_max.x - os.be.canvas_min.x;
+    const ImVec2 in(os.be.canvas_min.x + 0.8f * w,
+                    0.5f * (os.be.canvas_min.y + os.be.canvas_max.y));
+    os.move(in);
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    os.frame();
+    os.move(ImVec2(in.x - 0.2f * w, in.y));
+    os.frame();
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    os.frame();
+    const std::string hi = ost("ui.view.hi").value();
+    chk(!hi.empty() && std::stod(hi) < 90.0,
+        "a drag on the overview's brush moves it back and holds it (" + hi + ")");
+    chk(ost("ui.view.span").value() == "40", "... as wide as it was");
+    os.click(in);
+    os.click(in);
+    chk(ost("ui.view.hi").value().empty(), "a double-click on the overview follows again");
+  }
   // A labelled plot's tooltip: its own `tooltip:`, and the value under the pointer where the plot
   // is too low to draw it. Over the graph and over the label, as on one item.
   for (const bool own : {true, false}) {

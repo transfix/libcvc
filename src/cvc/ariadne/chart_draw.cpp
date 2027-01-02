@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,6 +64,8 @@ constexpr float kLineW = 2.0f;    // a series' line
 constexpr float kPointR = 2.5f;   // a points series' dots
 constexpr float kCursorW = 2.0f, kCursorR = 5.0f;
 constexpr float kNear = 6.0f; // a marker this near the pointer is read out
+constexpr float kGrab = 6.0f; // an overview's brush edge this near a press is resized
+constexpr float kHandleW = 4.0f; // an overview's brush handle
 // The width a terminal's window that fits its content gives a chart and a plot (60 and 32
 // columns of 8 px).
 constexpr float kChartW = 480.0f, kPlotW = 256.0f;
@@ -443,7 +446,7 @@ float right_legend_w(const Backend &b, const Look &lk, const ChartSpec &spec) {
 }
 
 bool with_legend(const ChartSpec &spec) {
-  return spec.legend != ChartLegend::Off && spec.series.size() >= 2;
+  return !spec.overview && spec.legend != ChartLegend::Off && spec.series.size() >= 2;
 }
 
 // The chart in a box of bw x bh px: its layout and its shapes (without the pointer's).
@@ -485,11 +488,15 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
   L.xlo = xlo, L.xhi = xhi, L.ylo = ylo - pad, L.yhi = yhi + pad;
 
   const float lh = lk.lh;
-  const float bottom = lh + kTickGap + (spec.x_label.empty() ? 0.0f : lh);
-  const float plot_h = std::max(bh - kTop - bottom, lh);
+  // An overview is a strip: no y axis, no x label, no markers or cursor; its brush over all.
+  const bool strip = spec.overview;
+  const float bottom = lh + kTickGap + (spec.x_label.empty() || strip ? 0.0f : lh);
+  const float plot_h = std::max(bh - kTop - bottom, strip ? 4.0f : lh);
   // A y tick about every 2.2 text sizes (as the ImGui chart spaced them by its font's).
-  const std::vector<ChartAxisTick> yt = chart_axis_ticks(
-      L.ylo, L.yhi, spec.log_y, std::max(2, static_cast<int>(plot_h / (2.2f * lk.ts))));
+  const std::vector<ChartAxisTick> yt =
+      strip ? std::vector<ChartAxisTick>{}
+            : chart_axis_ticks(L.ylo, L.yhi, spec.log_y,
+                               std::max(2, static_cast<int>(plot_h / (2.2f * lk.ts))));
   float left = 0.0f;
   for (const ChartAxisTick &t : yt)
     left = std::max(left, text_w(b, lk, t.text));
@@ -525,7 +532,7 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
       sh.text(x, L.y1 + 2.0f, t.text, lk.muted, CanvasAnchor::Middle);
   }
   sh.rect(L.x0, L.y0, L.x1 - L.x0, L.y1 - L.y0, nullptr, &grid);
-  if (!spec.x_label.empty())
+  if (!spec.x_label.empty() && !strip)
     sh.text(0.5 * (L.x0 + L.x1), L.y1 + 2.0f + lh, spec.x_label, lk.muted, CanvasAnchor::Middle);
 
   // Bands under the lines: for each run of points that have one, its hi edge and back along lo.
@@ -660,6 +667,21 @@ ChartLayout chart_shapes(const Backend &b, const Look &lk, const ChartSpec &spec
     CanvasShape &d = sh.add(CanvasKind::Path);
     d.path = std::move(blobs);
     Shapes::paint(d, &c, nullptr);
+  }
+
+  if (strip) { // the brush: what lies outside it dimmed, its frame and a handle at either edge
+    const float bx0 = std::clamp(L.X(spec.x_lo), L.x0, L.x1);
+    const float bx1 = std::clamp(L.X(spec.x_hi), L.x0, L.x1);
+    const CanvasColor shade = alpha(lk.text, 0.2f * lk.text.a);
+    if (bx0 > L.x0)
+      sh.rect(L.x0, L.y0, bx0 - L.x0, L.y1 - L.y0, &shade, nullptr);
+    if (bx1 < L.x1)
+      sh.rect(bx1, L.y0, L.x1 - bx1, L.y1 - L.y0, &shade, nullptr);
+    sh.rect(bx0, L.y0, std::max(bx1 - bx0, 1.0f), L.y1 - L.y0, nullptr, &lk.text);
+    const float my = 0.5f * (L.y0 + L.y1), hh = std::min(6.0f, 0.5f * (L.y1 - L.y0));
+    for (const float bx : {bx0, bx1})
+      sh.rect(bx - kHandleW * 0.5f, my - hh, kHandleW, 2.0f * hh, &lk.text, nullptr, 1.0f);
+    return L;
   }
 
   // The markers: a rule in the text colour, its pattern saying its kind, its label at the top.
@@ -899,6 +921,65 @@ void zoom_and_pan(const ChartSpec &spec, const ChartLayout &L, const CanvasEvent
   }
 }
 
+// An overview's brush (ChartSpec::overview): the window `out` asks for. A press on the brush moves
+// it, on either edge (within kGrab px) resizes it, elsewhere centres it there first; a
+// double-click follows the newest x again. It stays within the data's extent, at least a
+// thousandth of it wide, and follows the newest x while its right edge is there.
+void drag_brush(const ChartSpec &spec, const ChartLayout &L, const CanvasEvent &e, ChartDraw &d,
+                ChartEvent &out) {
+  const double first = spec.x_first, last = spec.x_last, extent = last - first;
+  if (!(extent > 0.0))
+    return;
+  const double x_per_px = (L.xhi - L.xlo) / std::max(L.x1 - L.x0, 1.0f);
+  const double least = 1e-3 * extent;
+  const auto ask = [&](double lo, double hi) {
+    out.view = true;
+    out.span = hi - lo;
+    out.follow = !(hi < last);
+    out.hi = out.follow ? last : hi;
+  };
+  const auto moved = [&](double hi0, double span) { // the brush moved to end at hi0, kept wide
+    const double hi = std::clamp(hi0, std::min(first + span, last), last);
+    return std::make_pair(hi - span, hi);
+  };
+  const bool over =
+      e.hovered && e.x >= L.x0 - kGrab && e.x <= L.x1 + kGrab && e.y >= L.y0 && e.y <= L.y1;
+  if (e.drag_started && e.clicks >= 2 && over) {
+    ask(last - (spec.x_hi - spec.x_lo), last);
+    return;
+  }
+  if (e.drag_started && over) {
+    const float bx0 = L.X(spec.x_lo), bx1 = L.X(spec.x_hi);
+    d.brush_lo = spec.x_lo;
+    d.brush_hi = spec.x_hi;
+    if (std::fabs(e.x - bx1) <= kGrab) { // the right edge first: a brush at the end grows left
+      d.brush_drag = 3;
+    } else if (std::fabs(e.x - bx0) <= kGrab) {
+      d.brush_drag = 2;
+    } else {
+      d.brush_drag = 1;
+      if (e.x < bx0 || e.x > bx1) { // centred at the press, then moved from there
+        const double span = d.brush_hi - d.brush_lo;
+        std::tie(d.brush_lo, d.brush_hi) = moved(L.x_at(e.x) + 0.5 * span, span);
+        ask(d.brush_lo, d.brush_hi);
+      }
+    }
+  }
+  if (d.brush_drag == 0 || !(e.dragging || e.drag_ended))
+    return;
+  const double dx = e.dx * x_per_px;
+  if (d.brush_drag == 1) {
+    const auto [lo, hi] = moved(d.brush_hi + dx, d.brush_hi - d.brush_lo);
+    ask(lo, hi);
+  } else if (d.brush_drag == 2) {
+    ask(std::clamp(d.brush_lo + dx, first, d.brush_hi - least), d.brush_hi);
+  } else {
+    ask(d.brush_lo, std::clamp(d.brush_hi + dx, d.brush_lo + least, last));
+  }
+  if (e.drag_ended)
+    d.brush_drag = 0;
+}
+
 // ---- plot -----------------------------------------------------------------------------------
 
 // A plot in a box of bw x bh px: its frame, its curve and its overlay; under the pointer the value
@@ -1115,6 +1196,8 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
                           std::to_string(static_cast<int>(spec.x_time)) + "|" + spec.x_label;
   if (spec.has_cursor)
     fixed_key += "|c" + exact(spec.cursor);
+  if (spec.overview) // its brush
+    fixed_key += "|b" + exact(spec.x_lo) + "," + exact(spec.x_hi);
   const auto key_of = [&] {
     std::string k = fixed_key + "|";
     for (char s : shown)
@@ -1188,14 +1271,15 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
     cs.h = std::max(cs.h, static_cast<float>(n) * (lk.lh + kRowSpace));
   cs.line_width = true;
   cs.id = canvas_id;
-  cs.takes_wheel = spec.x_zoom; // x_zoom: the wheel zooms the window, not the page
+  cs.takes_wheel =
+      spec.x_zoom && !spec.overview; // x_zoom: the wheel zooms the window, not the page
   std::string tip; // the readout, where the chart has no room for it
   cs.prims_for = [&](const CanvasEvent &ev, std::uint64_t &rev) {
     return kept_prims(
         d.chart, data, key_of() + "|" + box_key(ev.box_w, ev.box_h), *this, lk,
         [&](Shapes &sh) { return chart_shapes(*this, lk, spec, shown, ev.box_w, ev.box_h, sh); },
         [&](Shapes &sh, const ChartLayout &L) {
-          if (ev.hovered && L.ok && L.inside(ev.x, ev.y))
+          if (ev.hovered && L.ok && L.inside(ev.x, ev.y) && !spec.overview)
             tip = chart_pointer(sh, *this, lk, spec, shown, L, ev.x, ev.y);
         },
         rev);
@@ -1235,7 +1319,9 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
       out.x = x;
     }
   }
-  if (spec.x_zoom && L.ok)
+  if (spec.overview && L.ok)
+    drag_brush(spec, L, e, d, out);
+  else if (spec.x_zoom && L.ok)
     zoom_and_pan(spec, L, e, d, out);
   return out;
 }

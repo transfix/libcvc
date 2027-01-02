@@ -25,7 +25,8 @@
 //      an expression (docs/ARIADNE.md §4). The terminal must show each host's name as its chart's
 //      title and its name and "tx" as its plot's, and no expression's text.
 //   5. And app/chart_window.ari, the page run with --graphics mono (/mono/, its config's flags): a
-//      chart with an x window (x_span:) is the text chart, and its heading the window's range.
+//      chart with an x window (x_span:) is the text chart, and its heading the window's range; the
+//      overview above it (a range selector on the same x_view) is that range of the data's.
 //
 // --isolated serves the pages cross-origin isolated, for a threaded (wasm-mt) package. Exit status
 // 0 when every step passes.
@@ -382,8 +383,10 @@ try {
     await page.send('Page.navigate', {url: `${ORIGIN}/mono/ari.html?src=chart_window.ari`});
     const ranged = await until('ari\'s page shows the window\'s range', async () =>
       (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running' &&
-      (await text()).includes('Requests (14:30..15:00 UTC)'), 60000).catch(() => false);
-    step(ranged, 'ari\'s page heads a windowed chart with the window\'s range' +
+      (await text()).includes('Requests (14:30..15:00 UTC)') &&
+      (await text()).includes('Overview: 14:30..15:00 UTC of 14:00..15:00 UTC'), 60000)
+      .catch(() => false);
+    step(ranged, 'ari\'s page heads a windowed chart and its overview with the window\'s range' +
                  (ranged ? '' : ': ' + JSON.stringify(await text()).slice(0, 600)));
   }
 } catch (e) {
