@@ -375,9 +375,10 @@ struct CredentialStore::Shared {
     std::vector<std::pair<std::string, std::shared_ptr<CredentialRenewer>>> renewers;
   };
 
-  explicit Shared(std::string p) : path(std::move(p)) {}
+  Shared(std::string p, bool s) : path(std::move(p)), sync(s) {}
 
   const std::string path;
+  const bool sync;  // a write waits for the file to reach the disk
   std::mutex mutex; // everything below
   std::vector<Entry> entries;
   std::map<std::string, Own> own; // by principal
@@ -414,13 +415,13 @@ struct CredentialStore::Shared {
       if (e.kept)
         text += encode_principal(e.principal) + " " + e.name + " " + e.from.str() + " " + e.token +
                 "\n";
-    return private_file::write(fs::path(path), text, "the credential store", error);
+    return private_file::write(fs::path(path), text, "the credential store", error, sync);
 #endif
   }
 };
 
-CredentialStore::CredentialStore(std::string path)
-    : shared_(std::make_shared<Shared>(std::move(path))), principal_(kLocalPrincipal) {}
+CredentialStore::CredentialStore(std::string path, bool sync)
+    : shared_(std::make_shared<Shared>(std::move(path), sync)), principal_(kLocalPrincipal) {}
 
 CredentialStore::CredentialStore(std::shared_ptr<Shared> shared, std::string principal)
     : shared_(std::move(shared)), principal_(std::move(principal)) {}
@@ -433,6 +434,8 @@ std::shared_ptr<CredentialStore> CredentialStore::for_principal(const std::strin
 }
 
 const std::string &CredentialStore::path() const { return shared_->path; }
+
+bool CredentialStore::syncs() const { return shared_->sync; }
 
 bool CredentialStore::valid_name(const std::string &name) {
   return !name.empty() && name.size() <= 64 && std::all_of(name.begin(), name.end(), name_char);

@@ -6159,8 +6159,10 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 50
   return pred();
 }
 
-// The budget of a wait that includes a credential store's save. The save syncs its file, which a
-// busy runner's disk can hold up for many seconds. Only a wait that fails takes this long.
+// The budget of a wait that includes a credential store's save. The tests' stores are temporary
+// files that skip the sync (NetHostConfig::sync_credential_store false): a busy sanitizer runner
+// held one sync up for over 100 s, past this budget. The write and the rename still go to its
+// disk. Only a wait that fails takes this long.
 constexpr int kDiskWriteBudgetMs = 60000;
 
 // Give every program's context `host` as its async host (ictx.host, td 4.9), as an isolated
@@ -7191,6 +7193,7 @@ TEST(AriadneNetHost, APersistedCredentialSurvivesARestart) {
   const std::filesystem::path file = dir / "credentials";
   NetHostConfig config = allow({api.origin()});
   config.credential_store = file.string();
+  config.sync_credential_store = false; // a temporary file
   {
     cvc::app app;
     ASSERT_EQ(enable_net(app, config), "");
@@ -7658,6 +7661,7 @@ TEST(AriadneNetHost, AnEnvironmentTokenNeedsABindingAndIsNeverWritten) {
   config.enabled = true;
   config.policy_files = {policy.string()};
   config.credential_store = (dir / "credentials").string();
+  config.sync_credential_store = false; // a temporary file
   config.credential_env = {{"cvcpkg", "CVC_ARIADNE_TEST_TOKEN"}};
 
   set_env("CVC_ARIADNE_TEST_TOKEN", kApiToken.c_str());
@@ -13887,6 +13891,7 @@ TEST(AriadneOidc, AKeptSessionResumesAndEndsWhenTheProviderEndsIt) {
   const std::string store = (dir / "credentials").string();
   NetHostConfig c = oidc_config(op);
   c.credential_store = store;
+  c.sync_credential_store = false; // a temporary file
   {
     cvc::app app;
     OidcGuard guard(app);
@@ -14043,6 +14048,7 @@ TEST(AriadneNetL4, AnOidcSessionRenewsWithoutBlockingAFrame) {
     NetHostConfig c;
     c.enabled = true;
     c.credential_store = store.string();
+    c.sync_credential_store = false; // a temporary file
     c.oidc.issuers = {"https://op.test"};
     ASSERT_EQ(enable_net(app, c), "");
     Runtime rt(app, "");
@@ -18772,7 +18778,9 @@ TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
                   "    catalog:\n      - \"") +
           feed.generic_string() + "\"\n");
   cvc::app app;
-  ASSERT_EQ(enable_net(app, allow({"https://tx.wtf"})), ""); // the shell's own: not nicotina's site
+  NetHostConfig shell_net = allow({"https://tx.wtf"}); // the shell's own: not nicotina's site
+  shell_net.sync_credential_store = false;             // and nicotina's store a temporary file
+  ASSERT_EQ(enable_net(app, shell_net), "");
   AppRuntime art(app, "ui.shell");
   TrayBackend be;
   art.set_backend(be);
@@ -18800,6 +18808,7 @@ TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
   const std::optional<NetAccess> own = cvc::ariadne::net_host_access(app, scope);
   ASSERT_TRUE(own && own->credentials);
   EXPECT_EQ(fs::path(own->credentials->path()), store);
+  EXPECT_FALSE(own->credentials->syncs()) << "the launcher's sync_credential_store";
   // The login saves the credential to `store`'s file, which a busy runner's disk can hold up.
   ASSERT_EQ(run_in_mount(rt, scope, login_program(api), kDiskWriteBudgetMs), "");
   EXPECT_EQ(sval(app, "ui.shell.includes.nicotina.login.captured"), "true");

@@ -264,6 +264,7 @@ TEST(AriadneNetPrincipal, TheCredentialFileKeepsEachPrincipalsOwn) {
   const fs::path file = dir.path / "credentials";
   NetHostConfig config = allow({api.origin()});
   config.credential_store = file.string();
+  config.sync_credential_store = false; // a temporary file
   const std::string feed = "shell.includes.feed", stranger = "shell.includes.stranger";
   const std::string remote = "remote:" + own.origin();
   {
@@ -406,7 +407,9 @@ TEST(AriadneNetPrincipal, NicotinaWithItsOwnPolicyAndStoreSignsInAndPosts) {
                         << txwtf.origin() << "\n";
   const fs::path store = dir.path / "nicotina" / "credentials";
   cvc::app app;
-  ASSERT_EQ(enable_net(app, allow({elsewhere.origin()})), ""); // the shell's own, in memory
+  NetHostConfig shell = allow({elsewhere.origin()}); // the shell's own, in memory
+  shell.sync_credential_store = false;               // and nicotina's store a temporary file
+  ASSERT_EQ(enable_net(app, shell), "");
   ScopePrincipal nicotina;
   nicotina.net_policy = policy.string();
   nicotina.credential_store = store.string();

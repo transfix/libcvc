@@ -39,6 +39,7 @@ struct NetHost {
   // so two that name one file share it.
   std::map<std::string, NetAccess> by_key;
   std::map<std::string, std::shared_ptr<cvc::net::CredentialStore>> own_stores;
+  bool sync_stores = true; // NetHostConfig::sync_credential_store, for own_stores too
 };
 
 // What enable_net turned on for an app.
@@ -126,7 +127,7 @@ std::shared_ptr<cvc::net::CredentialStore> own_store(NetHost &h, const std::stri
     return h.access.credentials; // the launcher's own file: its local view
   if (const auto it = h.own_stores.find(path); it != h.own_stores.end())
     return it->second;
-  auto store = std::make_shared<cvc::net::CredentialStore>(path);
+  auto store = std::make_shared<cvc::net::CredentialStore>(path, h.sync_stores);
   if (!store->load(&why)) {
     why = "credential_store: " + why;
     return nullptr;
@@ -263,7 +264,7 @@ std::string enable_net(cvc::app &app, const NetHostConfig &config) {
              "' in (set XDG_CONFIG_HOME or HOME, or give a path)";
 #endif
   }
-  auto store = std::make_shared<cvc::net::CredentialStore>(path);
+  auto store = std::make_shared<cvc::net::CredentialStore>(path, config.sync_credential_store);
   for (const auto &[name, origins] : policy->credential_bindings())
     store->bind(name, origins);
   if (!store->load(&why))
@@ -327,6 +328,7 @@ std::string enable_net(cvc::app &app, const NetHostConfig &config) {
     net_host_slot &s = app.slot<net_host_slot>();
     std::lock_guard<std::mutex> lock(s.m);
     s.host = NetHost{std::move(live), std::move(status), std::move(access), {}, {}};
+    s.host.sync_stores = config.sync_credential_store;
   }
   // A mount's principal is checked as the Runtime records it: a local application's own policy
   // and stores must open, or the mount is refused (rather than run without its network).

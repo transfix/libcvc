@@ -1024,6 +1024,39 @@ TEST(NetCredentials, PersistsOwnerOnlyAndRoundTrips) {
   EXPECT_FALSE(empty.has("txwtf"));
 }
 
+// A store that does not sync (a test's temporary file) writes the same file, owner-only, and the
+// next store reads it back. A store syncs unless it is told not to.
+TEST(NetCredentials, AStoreThatDoesNotSyncWritesTheSameFile) {
+  TempDir dir;
+  const fs::path file = dir.path / "unsynced" / "credentials";
+  const Origin tx = origin("https://tx.wtf");
+  EXPECT_TRUE(CredentialStore().syncs());
+  EXPECT_TRUE(CredentialStore(file.string()).syncs());
+  {
+    CredentialStore store(file.string(), /*sync=*/false);
+    EXPECT_FALSE(store.syncs());
+    std::string why;
+    ASSERT_TRUE(store.capture("txwtf", tx, kToken, &why)) << why;
+    EXPECT_TRUE(why.empty()) << why;
+    EXPECT_FALSE(store.for_principal("file:/home/joe")->syncs()) << "every view of it";
+  }
+  const std::string text = read_file(file);
+  EXPECT_NE(text.find("txwtf https://tx.wtf " + kToken + "\n"), std::string::npos) << text;
+#if !defined(_WIN32)
+  struct stat st {};
+  ASSERT_EQ(::stat(file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600u);
+#endif
+  std::size_t files = 0;
+  for (const fs::directory_entry &e : fs::directory_iterator(file.parent_path()))
+    files += e.is_regular_file() ? 1 : 0;
+  EXPECT_EQ(files, 1u) << "no temporary file left beside it";
+  CredentialStore again(file.string());
+  std::string why;
+  ASSERT_TRUE(again.load(&why)) << why;
+  EXPECT_EQ(again.token_for("txwtf", tx), kToken);
+}
+
 // --credential-env's tokens: bound names only, ahead of the file's token for the run, never
 // written, and replaced by a capture.
 TEST(NetCredentials, AProvidedTokenIsHeldForTheRunAndNeverWritten) {
