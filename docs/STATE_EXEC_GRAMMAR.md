@@ -511,11 +511,25 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
     job's inputs and its `-start` target, `data-save`'s path, and the data argument of the
     `mol.*`, `point-classes.*`, `grid-contours.*` and `contours.info` functions that take a path.
     `(state-get @cfg)` is `(state-get "cfg")`, and `(msg-send @jobs.inbox x)` sends to
-    `jobs.inbox`.
+    `jobs.inbox`;
+  - an argument of a function of the program's whose parameter is written `@name`, in a call
+    that names the function: after `(defun relay (@in @out f) ...)`, `(relay @p.in @p.up f)`
+    binds `in` to `"p.in"` (2026-12-31).
 
   Written anywhere else, `@x` reads the node. Inside another expression,
-  `(state-get (or @cfg "ui.default"))` reads `cfg` and gets the node its value names. A segment, `(ref "t" @i)`, reads `i`. A function of the
-  program's gets the value, so after `(defun g (p) (state-get p))`, `(g @cfg)` reads `cfg` first.
+  `(state-get (or @cfg "ui.default"))` reads `cfg` and gets the node its value names. A segment, `(ref "t" @i)`, reads `i`. A function's
+  plain parameter gets the value, so after `(defun g (p) (state-get p))`, `(g @cfg)` reads `cfg`
+  first.
+- **Path parameters.** In a `lambda` or `defun` parameter list, `@name` reads as
+  `(ref "name")` like any `@x`, and the form takes it as a parameter `name` that takes a state
+  path. The reader has no rule of its own for it, so the printer, `ari fmt` and
+  `cvc exec --print` write it back as `@name`, in both dialects. `name` must be one token that
+  reads as a symbol: `@a.b`, `@42` and `@"a b"` are errors when the form runs. A string argument
+  there is the path, and any other value is a `TypeError` naming the parameter. The string must
+  be a path the tree reads as itself: `""`, an empty segment (`"a..b"`, `"cache."`) or a
+  space-padded one is a `ValueError` naming the parameter. In the body the path is `name` and
+  its node `@{name}`; `@name` there is the node "name", which the loader and `cvc exec` warn
+  about ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) 11.2).
   A host marks its own natives' path arguments (`builtins::mark_path_args`,
   [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md)). Until 2026-12-27 a built-in got
   the node's value here too; no script in the repository passed `@x` to one.

@@ -957,7 +957,11 @@ capacity, full, tee}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
-  use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`.
+  use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`. A use is a
+  channel written out (`"jobs"` or `@jobs`) as a `msg-*` verb's first argument, or as an
+  argument of a defun's `@name` parameter that the defun uses as a channel (§11.2):
+  `(relay @p.in @p.up string.upper)` uses `p.in` and `p.up`. Every top-level form of a program
+  is read, in either dialect; a quoted form (`'(msg-send "x" 1)`) is data, not a use.
 - At run time, a program's `msg-send`, `msg-recv`, `msg-pending`, `msg-close` and `msg-stats` on
   an undeclared channel fail. Channels starting with `#` (the runtime's own), declared globals and
   channels a mount grants are always allowed.
@@ -4840,10 +4844,13 @@ is a binding the state verbs add, and a program may rebind it.
   - `with-lock`'s `key`, or an element of a `(list …)` there, and `lock-query`'s prefix (§11.6);
   - the first argument of every `state-*` and `msg-*` verb that takes a path;
   - `data-save`'s path, the inputs of a job's verb and the target of its `-start` form, and the
-    data arguments of the `mol.*` and `grid-contours.*` verbs that take a path (§11.7).
+    data arguments of the `mol.*`, `grid-contours.*` and `point-classes.*` verbs and of
+    `contours.info` that take a path (§11.7);
+  - an argument of a function of the program's own whose parameter is written `@name` (`lambda`,
+    below), in a call that names the function: `(relay @p.in @p.up string.upper)`.
 
   Anywhere else it reads the node: inside another expression (`(state-get (or @cfg "ui"))` gets the
-  node that `cfg` names), in a segment, or as an argument of a function of the program's own.
+  node that `cfg` names), in a segment, or as an argument of a function's plain parameter.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
   binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
   `TypeError`.
@@ -4852,6 +4859,45 @@ is a binding the state verbs add, and a program may rebind it.
   of arguments is a `TypeError`.
 - `&rest` in a parameter list makes the function take any number of arguments, bound as one list
   to the last parameter. A document SHOULD write it only as `(&rest name)`.
+- A parameter written `@name` takes a state path, as a verb's path argument does (2026-12-31):
+  `(defun relay (@in @out f) …)`, or in clew `defun relay (@in @out f)`. The body sees `in` bound
+  to the path, a string, so `(msg-recv in)` and `@{in}` use it.
+  - In a call that names the function, `@a.b`, `@a.{i}` or `(ref seg…)` written directly in that
+    argument passes the path `"a.b"`; its segments are evaluated, and the node is not read, so it
+    need not exist. A lambda takes paths when it is called by a name bound to it,
+    `(<- f (lambda (@p) …))` then `(f @a.b)`; `((lambda (@p) …) @a.b)` reads the node.
+  - Any other argument is evaluated as usual. A string is the path, so a variable holding
+    `"a.b"`, or a path built with `string.join`, passes as `@a.b` does. Any other value there is
+    a `TypeError` that names the parameter: `@in: expected a state path (a string), got int`.
+  - The string must be a well-formed path, one the tree reads as itself. `""` (the scope root)
+    is a `ValueError` naming the parameter, and so is a path with an empty or space-padded
+    segment, which the tree would read as another one: `"a..b"` as `"a.b"`, and `@cache.{k}`
+    with `k` = `""` as all of `cache`. The error gives that reading:
+    `@in: "cache." is not a well-formed state path (an empty or space-padded segment): the tree
+    would read it as "cache"`. A leading `/` (an app-root channel, §12) is part of its segment.
+  - In the body, the parameter is written `in`, its path, or `@{in}`, the node: `@{in}` and
+    `(state-ref in)` read its typed value, and `(state-get in)` its text, as for any path. `@in`
+    there is the node named "in", whatever the caller passed: the loader and `cvc exec` warn about
+    it, naming the function and what to write (`send: @ch in the body is the state node "ch", not
+    the parameter @ch: write ch for its path, or @{ch} for its node`). `@in.x` warns too, and
+    `@{in}.x` is the node under the path.
+  - The path is used where the function uses it, in the caller's process, so it is relative to
+    the caller's root: under a mount or a chroot `(relay @p.in …)` names the same node as
+    `(msg-recv @p.in)` written in the caller.
+  - `name` is one symbol: `@a.b`, `@42` or `@"a b"` as a parameter is a `TypeError`, as are `@`
+    on a parameter past the 31st and `@` with `&rest`. A method of a class (`defclass`) takes no
+    `@` parameters.
+  - The function keeps its `@` parameters when it is copied: by a snapshot or a restore of its
+    process, or by `spawn` of the function. A spawn's arguments are values, evaluated in the
+    parent: `(spawn-opts (dict "args" (list "p.in" "p.up")) …)` passes the paths as strings,
+    and `@p.in` there reads the node.
+  - `with-lock` takes a path forwarded this way: `(defun guarded (@k) (with-lock k …))` then
+    `(guarded @acct.s)` locks `acct.s`. With a plain `k`, the call reads the node and locks the
+    key its text names ([STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) 4.1).
+  - A channel lint (§12) counts an argument passed to an `@` parameter that the function uses as
+    a channel (as a `msg-*` verb's first argument, or by passing it on to another such
+    parameter, written `out` or `@{out}`): `(relay @p.in @p.up string.upper)` uses `p.in` and
+    `p.up`. Only `defun` is followed: a `lambda` bound with `<-` is left to the run-time check.
 - `(defun name (param…) body…)`: `lambda`, and binds `name` to the closure in the current scope.
   It gives the closure.
 - `(return e)`: leaves the innermost function call with the value of `e`.

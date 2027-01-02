@@ -3079,6 +3079,16 @@ se::builtins::mark_path_args(env, "sim.load", 1);  // argument 0 is a state path
   read watch and the server document's client-writer gate do.
 - A lint that reads a path from a program's text uses `se::literal_state_path(arg)`: it reads
   `"a.b"`, `@a.b` and `(ref "a" 3)`, and gives nothing for a computed path.
+- A program's own function marks its path parameters by writing them `@name`
+  (`(defun relay (@in @out f) ...)`, ARIADNE_SPEC.md 11.2). `se::read_closure_params` reads such a
+  list into `closure::path_params`, a mask like `path_native::paths`, and the evaluators ask
+  `se::callee_path_args(callee)`, which reads either kind of callee. `se::check_path_params`
+  refuses a non-string there before the call binds it. The snapshot codec writes the mask as
+  `__path_params__`, so a snapshot, a restore and a spawned copy keep it.
+- A lint that needs the channels a program names calls `se::static_channel_refs(programs)`: each
+  `msg-*` verb's literal first argument, and each literal argument of a defun's `@name`
+  parameter that the defun uses as a channel. The `.ari` loader's channel lint and the Runtime's
+  isolation check both do.
 
 ### Async Functions (`register_async_fn`)
 

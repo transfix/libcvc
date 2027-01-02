@@ -4383,6 +4383,14 @@ std::vector<FunctionDef> parse_functions(Ctx &ctx, const YAML::Node &node,
                clip_form(form));
       continue;
     }
+    // A parameter list the defun refuses when it runs (@a.b, @ with &rest, ...): said at load.
+    try {
+      se::closure params;
+      se::read_closure_params((**l)[2], "defun", params);
+    } catch (const std::exception &e) {
+      ctx.warn("ari: " + where + "functions: '" + name->name + "': " + e.what() +
+               " (it fails when the function is defined)");
+    }
     const auto same = std::find_if(out.begin(), out.end(),
                                    [&](const FunctionDef &f) { return f.name == name->name; });
     if (same != out.end()) {
@@ -7970,67 +7978,60 @@ std::vector<CustomRequirement> parse_customs(Ctx &ctx, const YAML::Node &c) {
 // §12 channel lint (A) — the fail-fast, load-time pass over a document's STATIC msg-* channel
 // references, gated on the document declaring a `channels:` block. Only literal channel names are
 // visible here; a dynamic `(msg-recv (expr))` name is the runtime policy's job (a follow-up).
-// Walk a parsed script's value_t tree, collecting the string-literal FIRST arg of every
-// (msg-send|msg-recv|msg-pending …) call — the static channel references — in source order.
-// The walk keeps its open lists on a heap stack, so any depth the parser accepts is linted.
-void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
-  using namespace cvc::state_exec;
-  struct open_list {
-    const std::vector<value_t> *elems;
-    std::size_t next;
-  };
-  std::vector<open_list> stack;
-  auto enter = [&](const value_t &e) {
-    const auto *lp = std::get_if<list_ptr>(&e.v);
-    if (!lp || !*lp)
-      return;
-    const std::vector<value_t> &lst = **lp;
-    if (!lst.empty()) {
-      if (const auto *head = std::get_if<symbol>(&lst[0].v)) {
-        if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
-             head->name == "msg-close" || head->name == "msg-stats") &&
-            lst.size() >= 2)
-          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
-            out.push_back(std::move(*s)); // "chan" or @chan
-      }
-    }
-    stack.push_back({&lst, 0});
-  };
-  enter(v);
-  while (!stack.empty()) {
-    open_list &top = stack.back();
-    if (top.next == top.elems->size()) {
-      stack.pop_back();
-      continue;
-    }
-    enter((*top.elems)[top.next++]); // may push, invalidating top
-  }
-}
-// Collect static channel refs from one script string. Only an s-expr (a program, first non-space
-// '(') can hold a msg-* call; a bare event name or empty script has none. A syntactically-invalid
-// script is skipped here — its parse error surfaces at run time (run_init / drain), not the lint.
-void refs_from_script(const std::string &script, std::vector<std::string> &out) {
+// The references are static_channel_refs': each msg-* verb's literal first argument, and each
+// literal argument of a defun's @name parameter that the defun uses as a channel (relay @p.in).
+// One script string parsed onto `out`, every top-level form of it as one value (parse_program).
+// Only an s-expr (a program, first non-space '(') can hold a msg-* call; a bare event name or
+// empty script has none. A clew field is s-expressions by now (read_clew_field). A
+// syntactically-invalid script is skipped here — its parse error surfaces at run time (run_init /
+// drain), not the lint.
+void program_of_script(const std::string &script, std::vector<cvc::state_exec::value_t> &out) {
   const std::size_t i = script.find_first_not_of(" \t\r\n");
   if (i == std::string::npos || script[i] != '(')
     return;
   try {
-    collect_channel_refs(cvc::state_exec::parse(script), out);
+    out.push_back(cvc::state_exec::parse_program(script));
   } catch (...) {
   }
 }
-// Walk the widget tree collecting each widget's action-program (`on:`) channel refs, and each
-// mount's on_tick:, in tree order. A loop over a list of the widgets still to visit, not a call a
-// level (§6.7).
-void refs_from_widget(const Widget &root, std::vector<std::string> &out) {
+// Each widget's action program (`on:`) and each mount's on_tick:, parsed onto `out` in tree
+// order. A loop over a list of the widgets still to visit, not a call a level (§6.7).
+void programs_of_widget(const Widget &root, std::vector<cvc::state_exec::value_t> &out) {
   std::vector<const Widget *> todo{&root};
   while (!todo.empty()) {
     const Widget *w = todo.back();
     todo.pop_back();
-    refs_from_script(w->on, out);
-    refs_from_script(w->tick_script, out);
+    program_of_script(w->on, out);
+    program_of_script(w->tick_script, out);
     for (auto c = w->children.rbegin(); c != w->children.rend(); ++c)
       todo.push_back(&*c);
   }
+}
+
+// Every program of the document that can hold a call, parsed: its init:, residents, tests:,
+// functions:, key bindings and widget handlers.
+std::vector<cvc::state_exec::value_t> document_programs(const LoadResult &r) {
+  std::vector<cvc::state_exec::value_t> programs;
+  program_of_script(r.init_script, programs);
+  program_of_script(r.on_tick_script, programs);
+  program_of_script(r.on_key_script, programs);
+  program_of_script(r.on_pointer_script, programs);
+  program_of_script(r.on_signal_script, programs);
+  for (const TestSpec &t : r.tests)
+    program_of_script(t.program, programs);
+  for (const FunctionDef &f : r.functions)
+    program_of_script(f.source, programs);
+  for (const KeyBinding &k : r.keys)
+    program_of_script(k.on, programs);
+  programs_of_widget(r.root, programs);
+  return programs;
+}
+
+// A function that writes one of its own @name parameters as @name in its body names a node of
+// that name, not the path it was passed (ARIADNE_SPEC.md 11.2): a warning, whatever lint: says.
+void lint_path_params(Ctx &ctx, const LoadResult &r) {
+  for (const std::string &w : cvc::state_exec::path_param_warnings(document_programs(r)))
+    ctx.warn("ari: " + w);
 }
 
 // Run the §12 channel lint against a fully-built LoadResult (root + scripts populated). Sets
@@ -8049,19 +8050,11 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   if (warn_only && !r.lint.quiet)
     ctx.warn("ari: channel lint is in WARN mode (lint.channels: warn) — undeclared channel use "
              "warns instead of failing the load");
+  const std::vector<cvc::state_exec::value_t> programs = document_programs(r);
   std::vector<std::string> refs;
-  refs_from_script(r.init_script, refs);
-  refs_from_script(r.on_tick_script, refs);
-  refs_from_script(r.on_key_script, refs);
-  refs_from_script(r.on_pointer_script, refs);
-  refs_from_script(r.on_signal_script, refs);
-  for (const TestSpec &t : r.tests)
-    refs_from_script(t.program, refs);
-  for (const FunctionDef &f : r.functions)
-    refs_from_script(f.source, refs);
-  for (const KeyBinding &k : r.keys)
-    refs_from_script(k.on, refs);
-  refs_from_widget(r.root, refs);
+  for (std::vector<std::string> &each : cvc::state_exec::static_channel_refs(programs))
+    refs.insert(refs.end(), std::make_move_iterator(each.begin()),
+                std::make_move_iterator(each.end()));
   for (const ChannelDecl &d : r.channels) // IO-1b: each tee: target is a channel the doc sends on
     refs.insert(refs.end(), d.tee.begin(), d.tee.end());
   for (const std::string &ch : refs) {
@@ -8521,6 +8514,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   }
   // §12 channel lint (A): now that root + all scripts are populated, scan static msg-* refs
   // (only if the doc declared channels:). A strict violation fails the load (r.error set).
+  lint_path_params(ctx, r);
   lint_channels(ctx, r);
   if (!r.error.empty()) {
     r.warnings = std::move(ctx.warnings); // keep the warnings gathered before the violation

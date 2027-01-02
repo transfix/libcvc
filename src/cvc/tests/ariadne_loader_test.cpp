@@ -8722,6 +8722,70 @@ TEST(AriadneChannelLint, AnAtPathChannelIsLinted) {
   EXPECT_NE(r.error.find("'b'"), std::string::npos) << r.error;
 }
 
+// A channel passed to a defun's @name parameter that the defun uses as a channel is linted as if
+// it were written in the msg-* call: (relay @pin @pup f) uses pin and pup.
+TEST(AriadneChannelLint, AChannelPassedToAnAtParameterIsLinted) {
+  SKIP_WITHOUT_YAML();
+  const std::string functions = "functions: |\n"
+                                "  (defun relay (@in @out f) (msg-send out (f (msg-recv in))))\n"
+                                "  (defun note (@at) (state-set at \"1\"))\n";
+  LoadResult ok = fresh_load("channels:\n  - pin\n  - pup\n" + functions +
+                             "init: '(begin (relay @pin @pup string.upper) (note @n.p))'\n"
+                             "windows: []\n");
+  ASSERT_TRUE(ok.ok) << ok.error << ": n.p is a state path, not a channel";
+  LoadResult bad = fresh_load("channels:\n  - pin\n" + functions +
+                              "init: '(relay @pin @pup string.upper)'\nwindows: []\n");
+  EXPECT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("'pup'"), std::string::npos) << bad.error;
+}
+
+// The lint reads every form of a program, not only its first: a call on the second line is
+// checked, in s-expressions and in clew, and a quoted call is data, not a use.
+TEST(AriadneChannelLint, EveryFormOfAProgramIsLinted) {
+  SKIP_WITHOUT_YAML();
+  const std::string functions = "functions: |\n"
+                                "  (defun relay (@in @out f) (msg-send out (f (msg-recv in))))\n";
+  LoadResult sexp = fresh_load("channels:\n  - pin\n" + functions +
+                               "init: |\n  (set x 1)\n  (relay @pin @pup string.upper)\n"
+                               "windows: []\n");
+  EXPECT_FALSE(sexp.ok);
+  EXPECT_NE(sexp.error.find("'pup'"), std::string::npos) << sexp.error;
+  LoadResult direct = fresh_load("channels:\n  - pin\n"
+                                 "init: |\n  (set x 1)\n  (msg-send \"pup\" 1)\n"
+                                 "windows: []\n");
+  EXPECT_FALSE(direct.ok) << "a msg-send in the second form";
+  LoadResult clew = fresh_load("dsl: clew\nchannels:\n  - pin\n" + functions +
+                               "init: |\n  x <- 1\n  relay @pin @pup string.upper\n"
+                               "windows: []\n");
+  EXPECT_FALSE(clew.ok);
+  EXPECT_NE(clew.error.find("'pup'"), std::string::npos) << clew.error;
+  LoadResult quoted = fresh_load("channels:\n  - pin\n"
+                                 "init: |\n  (set y '(msg-send \"pup\" 1))\n  (set x 1)\n"
+                                 "windows: []\n");
+  EXPECT_TRUE(quoted.ok) << quoted.error << ": quoted data is not a use";
+}
+
+// A functions: defun whose parameter list it refuses when it runs is warned about at load.
+TEST(AriadneChannelLint, ABadAtParameterInFunctionsWarnsAtLoad) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("functions: |\n  (defun f (@a.b) 1)\nwindows: []\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "functions: 'f': ")) << "no warning";
+  EXPECT_TRUE(has_warning(r, "@a.b: a path parameter is @ and a name"));
+}
+
+// A function that writes its own @ parameter as @name in its body is warned about, with or
+// without a channels: block; the document still loads.
+TEST(AriadneChannelLint, AnAtParameterWrittenInItsBodyWarns) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("functions: |\n"
+                            "  (defun send (@ch v) (msg-send @ch v))\n"
+                            "init: '(send @jobs \"x\")'\nwindows: []\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "send: @ch in the body is the state node \"ch\"")) << "no warning";
+  EXPECT_TRUE(has_warning(r, "@{ch} for its node"));
+}
+
 // A combo's options: may be a list or a reactive expression (a string the read lane evaluates, e.g.
 // (string.split (state-get "cam.devices") "\n")). The Layer-2 schema accepts both.
 TEST(AriadneLoader, ComboOptionsMayBeAReactiveExpression) {

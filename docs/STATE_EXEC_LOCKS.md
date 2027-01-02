@@ -280,6 +280,11 @@ An unknown option, an option given twice, or `:else` without `:if-available` rai
   the key that the node `a` holds. `lock-query`'s prefix is a path argument:
   `(lock-query @accounts)` is `(lock-query "accounts")`
   ([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)).
+- **A forwarded path.** A function that takes a lock key from its caller declares the parameter
+  `@k`, so the caller's `@acct.s` arrives as the path `"acct.s"`:
+  `(defun guarded (@k) (with-lock k ...))` then `(guarded @acct.s)` locks `acct.s`. With a plain
+  `k`, `(guarded @acct.s)` reads the node first and locks the key its text names (`"100"` after
+  `(state-set "acct.s" 100)`) ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) 11.2).
 - **Segments.** A key is split on `.`, segments trimmed and empty ones dropped, as the tree does
   (`state.cpp:1058-1100`). `""`, `"."` and any key containing `#` raise `ValueError`.
 - **Scope.** A key is relative to the caller's chroot (`root_path + "." + key`), with no `channels`

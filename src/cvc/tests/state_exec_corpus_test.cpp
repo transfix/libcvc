@@ -477,6 +477,19 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
 }
 
 // Each atom is written so it reads back as itself: a string with escapes, a float as a float.
+// @name parameters (ARIADNE_SPEC.md 11.2) read as (ref "name") in both dialects, and the printer
+// writes them back as @name in each.
+TEST(StateExecPrinter, AnAtParameterReadsBackInBothDialects) {
+  const std::string classic = "(defun relay (@in @out f) (msg-send out (f (msg-recv in))))";
+  const se::value_t form = se::parse(classic);
+  EXPECT_EQ(se::print_source(form), classic);
+  const std::string clew = se::to_clew(form);
+  EXPECT_NE(clew.find("defun relay (@in @out f)"), std::string::npos) << clew;
+  EXPECT_EQ(se::clew_to_sexp(clew), classic + "\n");
+  EXPECT_EQ(se::clew_to_sexp("defun relay (@in @out f)\n  msg-send out (f (msg-recv in))\n"),
+            classic + "\n");
+}
+
 TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
   const std::vector<std::pair<se::value_t, std::string>> atoms = {
       {se::value_t(), "nil"},

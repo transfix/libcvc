@@ -1886,36 +1886,6 @@ int spawn_groups_on(cvc::state &root) {
   return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
-// The channels a program names statically: the first argument of each (msg-send ...),
-// (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...) written as a string or a
-// literal @path (literal_state_path), as the loader's channel lint reads them. The walk
-// keeps its open lists on a heap stack, so any depth the parser accepts is read.
-void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
-  namespace se = cvc::state_exec;
-  std::vector<std::pair<const std::vector<se::value_t> *, std::size_t>> stack;
-  const auto enter = [&](const se::value_t &e) {
-    const auto *lp = std::get_if<se::list_ptr>(&e.v);
-    if (!lp || !*lp)
-      return;
-    const std::vector<se::value_t> &l = **lp;
-    if (l.size() >= 2)
-      if (const auto *head = std::get_if<se::symbol>(&l[0].v))
-        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
-            head->name == "msg-close" || head->name == "msg-stats")
-          if (std::optional<std::string> s = se::literal_state_path(l[1]))
-            out.push_back(std::move(*s));
-    stack.emplace_back(&l, 0);
-  };
-  enter(v);
-  while (!stack.empty()) {
-    auto &[elems, next] = stack.back();
-    if (next == elems->size()) {
-      stack.pop_back();
-      continue;
-    }
-    enter((*elems)[next++]); // may push, invalidating the reference
-  }
-}
 } // namespace
 
 namespace {
@@ -17795,19 +17765,28 @@ std::string Runtime::Impl::isolation_verdict(bool &host_affinity) const {
     for (auto c = w.children.rbegin(); c != w.children.rend(); ++c)
       todo.push_back(&*c);
   }
-  std::string oidc_use;
+  // The channels each program names statically (static_channel_refs, as the loader's channel lint
+  // reads them): a msg-* verb's literal first argument, or a literal argument of a defun's @name
+  // parameter that it uses as a channel, the defun in any of them.
+  std::vector<const std::string *> texts;
+  std::vector<se::value_t> parsed;
   for (const std::string *p : programs) {
-    if (!oidc_use.empty())
-      break;
     if (!is_expr(*p))
       continue;
-    std::vector<std::string> channels;
     try {
-      static_channels(se::parse(*p), channels);
+      parsed.push_back(se::parse_program(*p)); // every form, one value per text
     } catch (const std::exception &) {
       continue; // its parse error shows when it runs
     }
-    for (const std::string &c : channels)
+    texts.push_back(p);
+  }
+  const std::vector<std::vector<std::string>> refs = se::static_channel_refs(parsed);
+  std::string oidc_use;
+  for (std::size_t i = 0; i < texts.size(); ++i) {
+    if (!oidc_use.empty())
+      break;
+    const std::string *p = texts[i];
+    for (const std::string &c : refs[i])
       // oidc's completions go to "oidc#NAME" on group 0 (oidc_host.cpp)
       if (oidc_use.empty() && c.rfind("oidc#", 0) == 0)
         oidc_use = "it waits on oidc's channel '" + c + "'";

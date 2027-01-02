@@ -495,6 +495,19 @@ INSTANTIATE_TEST_SUITE_P(Schedulers, LocksSmoke, ::testing::Values("sync", "asyn
                          [](const auto &info) { return info.param; });
 } // namespace
 
+// A function forwards a lock key with an @ parameter: the caller's @acct.s is the path, so the
+// lock is acct.s; a plain parameter gets the node's text, and locks the key it names
+// (ARIADNE_SPEC.md 11.2, STATE_EXEC_LOCKS.md 4.1).
+TEST_P(LocksSmoke, AnAtParameterForwardsALockPath) {
+  w.run(R"((state-set "acct.s" 100))");
+  const std::string held = to_string(
+      w.run(R"((begin (defun guarded (@k) (with-lock k (locks-held))) (guarded @acct.s)))"));
+  EXPECT_NE(held.find("acct.s"), std::string::npos) << held;
+  const std::string plain = to_string(
+      w.run(R"((begin (defun guarded2 (k) (with-lock k (locks-held))) (guarded2 @acct.s)))"));
+  EXPECT_EQ(plain.find("acct.s"), std::string::npos) << plain << ": a plain k is the node's text";
+}
+
 TEST_P(LocksSmoke, ValueAndLocksHeld) {
   const auto r = as_list(w.run(R"((list (with-lock "k" (list (locks-held) 7)) (locks-held)))"));
   ASSERT_EQ(r.size(), 2u);

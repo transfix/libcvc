@@ -286,7 +286,8 @@ void join_path_args(std::vector<value_t> &args, std::size_t segments, const char
 constexpr const char *kPathPlace = "%path-place";
 
 // Whether `form` is the argument `call` evaluates now, and `call` an ordinary call (no special
-// form) whose callee declares that argument a state path (path_native).
+// form) whose callee declares that argument a state path (path_native, or a closure's @name
+// parameter).
 bool path_argument(const eval_frame &call, const std::vector<value_t> *form) {
   if (call.phase != eval_phase::eval_args)
     return false;
@@ -302,22 +303,22 @@ bool path_argument(const eval_frame &call, const std::vector<value_t> *form) {
   const auto *arg = std::get_if<list_ptr>(&call.extra_vals[i].v);
   if (!arg || arg->get() != form)
     return false;
-  const value_t *callee = callee_of(call, head->name);
-  const auto *fn = callee ? std::get_if<native_fn>(&callee->v) : nullptr;
-  return fn && is_path_arg(path_args_of(*fn), i, call.extra_vals.size());
+  const value_t *callee = callee_of(call, head->name); // a native, or a closure's @name params
+  return callee && is_path_arg(callee_path_args(*callee), i, call.extra_vals.size());
 }
 
 // Whether the top frame's ref form, `@a.b` or `(ref seg ...)`, names a path where it stands, so
 // its segments are evaluated and joined and its node isn't read (docs/STATE_EXEC_GRAMMAR.md,
 // State references):
-// - an argument a native declares a state path (path_native): the frame below is an ordinary
-//   call evaluating that argument, and this form is it (path_argument);
+// - an argument a native or a closure declares a state path (path_native, an @name parameter):
+//   the frame below is an ordinary call evaluating that argument, and this form is it
+//   (path_argument);
 // - a with-lock KEY (STATE_EXEC_LOCKS.md 4.1), or an element of a `(list ...)` KEY: the frame
 //   below is the lock form evaluating KEY (lock_enter at index 0, KEY in extra_lists[0][0]) and
 //   KEY is this form; or the frame below is KEY's call of `list`, evaluating its arguments, and
 //   the one below that the lock form.
-// A ref anywhere else (a segment of one of these, an argument a native takes as a value, an
-// argument of a function of the program's) reads its node.
+// A ref anywhere else (a segment of one of these, an argument a function takes as a value) reads
+// its node.
 bool path_place(const evaluator_state &state) {
   const std::size_t n = state.stack.size();
   const auto key_of = [&](std::size_t i) -> const std::vector<value_t> * {
@@ -821,6 +822,7 @@ void unwind_jump(evaluator_state &state, bool is_return, value_t value) {
 // a block and binding nodes of `ctx`'s scope cache.
 environment_ptr bind_closure_args(exec_context &ctx, const closure_ptr &cls,
                                   std::span<const value_t> args) {
+  check_path_params(*cls, args); // an @name parameter takes a string
   auto local = environment::extend(cls->env_snapshot, ctx);
   if (cls->variadic) {
     if (cls->params.empty())
@@ -1670,23 +1672,8 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   case detail::special_form::lambda: {
     if (args.size() < 2)
       throw dsl_error("TypeError", "lambda: expected at least 2 args");
-    std::vector<symbol> params;
-    bool variadic = false;
-    if (auto *pl = std::get_if<list_ptr>(&args[0].v); pl && *pl) {
-      for (auto &p : **pl) {
-        auto *ps = std::get_if<symbol>(&p.v);
-        if (!ps)
-          throw dsl_error("TypeError", "lambda: param must be symbol");
-        if (ps->name == "&rest") {
-          variadic = true;
-          continue;
-        }
-        params.push_back(*ps);
-      }
-    }
     auto cls = std::make_shared<closure>();
-    cls->params = std::move(params);
-    cls->variadic = variadic;
+    read_closure_params(args[0], "lambda", *cls); // symbols, &rest, @name
     cls->body = std::vector<value_t>(args.begin() + 1, args.end());
     cls->body_expr = detail::shared_body_expr(ctx(), lp->get(), cls->body);
     if (coverage()) [[unlikely]] // DSL coverage: a body that starts with an atom
@@ -1759,23 +1746,8 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     if (!name_sym)
       throw dsl_error("TypeError", "defun: first arg must be symbol");
     // Build closure directly
-    std::vector<symbol> params;
-    bool variadic = false;
-    if (auto *pl = std::get_if<list_ptr>(&args[1].v); pl && *pl) {
-      for (auto &p : **pl) {
-        auto *ps = std::get_if<symbol>(&p.v);
-        if (!ps)
-          throw dsl_error("TypeError", "defun: param must be symbol");
-        if (ps->name == "&rest") {
-          variadic = true;
-          continue;
-        }
-        params.push_back(*ps);
-      }
-    }
     auto cls = std::make_shared<closure>();
-    cls->params = std::move(params);
-    cls->variadic = variadic;
+    read_closure_params(args[1], "defun", *cls); // symbols, &rest, @name
     cls->body = std::vector<value_t>(args.begin() + 2, args.end());
     cls->body_expr = detail::shared_body_expr(ctx(), lp->get(), cls->body);
     if (coverage()) [[unlikely]] // DSL coverage: a body that starts with an atom
