@@ -334,6 +334,65 @@ void test_implicit_follow_keep() {
   check(!ari::entity_nodes_changed(w.rs), "keep: a camera a metre on keeps who is promoted");
 }
 
+// The nodes a hidden world leaves out of the views (world_entity_nodes,
+// RealizedScene::world_hidden): each vehicle drawn as its own node and the groups its entity view
+// draws under, the implicit one's or each declared layer's, and none of the document's other nodes;
+// a vehicle the camera follows comes in with its node.
+void test_world_entity_nodes() {
+  std::printf("world entity nodes\n");
+  const auto names = [](const ari::RealizedScene &rs) {
+    std::vector<std::shared_ptr<GraphicsNode>> nodes;
+    ari::world_entity_nodes(rs, nodes);
+    std::set<std::string> out;
+    for (const std::shared_ptr<GraphicsNode> &n : nodes)
+      out.insert(n->getName());
+    return std::make_pair(nodes.size(), out);
+  };
+  {
+    world_run w(world_doc({{"city", 40}}), false);
+    if (!w.ok || !check(w.settle(40), "world nodes: the view takes all 40"))
+      return;
+    const auto [count, got] = names(w.rs);
+    std::size_t vehicles = 0;
+    for (const std::string &n : got)
+      vehicles += n.rfind("vehicle_", 0) == 0 ? 1 : 0;
+    check(vehicles == own_nodes(w.rs) && vehicles == 8,
+          "world nodes: each vehicle drawn as its own node", std::to_string(vehicles));
+    check(got.count("entities") == 1, "world nodes: the implicit layer's group");
+    check(count == got.size() && count == vehicles + 1, "world nodes: nothing else",
+          std::to_string(count));
+    check(!got.count("square") && w.sg.getGraphics("square") != nullptr,
+          "world nodes: not the document's ground");
+    // The farthest one followed: its node is made, and is among them.
+    double eye[3];
+    w.sr->renderer()->GetActiveCamera()->GetPosition(eye);
+    std::uint64_t far = 0;
+    double far_d = -1.0;
+    for (const ca::entity_info &e : w.entities())
+      if (const double d = std::hypot(e.x - eye[0], e.y - eye[1]); d > far_d) {
+        far_d = d;
+        far = e.id;
+      }
+    cvc::state::instance(w.app)(w.sg.getStatePrefix() + ".viewers.main.camera.track.target")
+        .value("vehicle_" + std::to_string(far));
+    w.frame();
+    w.frame();
+    check(names(w.rs).second.count("vehicle_" + std::to_string(far)) == 1,
+          "world nodes: a vehicle followed comes in with its node");
+  }
+  {
+    world_run w(world_doc({{"city", 40}}, R"(    - { node: bodies, type: entity_layer }
+    - { node: dots, type: entity_layer, layer: dots, lift: 50 }
+)"),
+                false);
+    if (!w.ok || !check(w.settle(40), "world nodes: the declared layer takes all 40"))
+      return;
+    const auto [count, got] = names(w.rs);
+    check(got.count("bodies") == 1 && got.count("dots") == 1 && !got.count("entities"),
+          "world nodes: each declared layer's group, and no implicit one");
+  }
+}
+
 void test_threshold() {
   std::printf("threshold\n");
   world_run w(world_doc({{"city", 24}}), false);
@@ -1107,6 +1166,7 @@ int main() {
     return finish("cvcgl_ariadne_entities");
   }
   test_implicit_follow_keep();
+  test_world_entity_nodes();
   test_threshold();
   test_of_fleet();
   test_overlays();
