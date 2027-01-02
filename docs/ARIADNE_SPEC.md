@@ -106,13 +106,13 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
   reads each clew text as the s-expressions it reads into, in place, before the schema check
   (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
-### 2.3 The root, and the three uses of a file
+### 2.3 The root, and the four uses of a file
 
 The root of a file is a map, which is a document, or a sequence, which is a list of widgets and
 means the same as a document holding only `root:` with that list. A reader warns about a scalar
 root and loads nothing from it.
 
-The same file shape serves three uses, and each reads a different part of it.
+The same file shape serves four uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
@@ -131,6 +131,10 @@ The same file shape serves three uses, and each reads a different part of it.
   `saved:` warns and is ignored (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for
   `ari test --mounted` (§8.3); and a host that reads `world:` reads a fragment's for its scene
   (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its other blocks are ignored.
+- **Run as a test suite** (its top-level `target:`, §8.3). A file of tests kept apart from the
+  document they test, which `target:` names. Only its `meta:`, `dsl:`, `target:`, `import:`,
+  `functions:` and `tests:` are read, and the document it names runs as the document, with those
+  added. Only a test run loads one.
 
 ### 2.4 Extension keys
 
@@ -189,6 +193,11 @@ A reader loads a document in these steps. A refused step ends the load.
     `on_signal:`, `keys:`, `tests:`. None runs yet.
 11. **The channel lint** (§8, `channels:`). A violation under `strict` refuses.
 12. **Host blocks** (§4.6): each registered block's parser runs on its value.
+
+A test suite (§8.3, `target:`) is loaded as its target in these steps: after the suite's own
+version gate, its target is read in step 1; in step 3 the suite's clew texts are read and it is
+checked too; in step 6 the suite's imports and functions come after the target's; and in step 10
+the suite's tests come after the target's.
 
 The order the top-level keys are written in does not matter, with three exceptions:
 
@@ -897,7 +906,8 @@ the widgets, menu items, key bindings and scene nodes under the blocks that hold
 such as `state:` is read as written. A text tagged `!clew` is clew in any file. A
 reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
 check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
-governs only that file: a library it imports and a fragment it mounts say their own.
+governs only that file: a library it imports and a fragment it mounts say their own, and a test
+suite and the document it tests (`target:`) each say their own.
 **Guide:** §5.1.
 
 #### `customs:`
@@ -1267,6 +1277,36 @@ of one key:
   the screen too.
 - A step that does not parse (an unknown key name or step, a map of two keys, a bad target) warns
   at load, naming the test and the step's number, and the test is ignored.
+
+**Guide:** §13.
+
+#### `target:`
+
+**Schema:** `$defs/document/properties/target`. **When:** load step 1; only in a test run.
+
+The URI (§4.4) of the document this file's tests are for, resolved against this file's directory.
+A file with a `target:` is a **test suite** (§2.3): a document's tests kept in a file, and a
+directory, of their own. It holds only `meta:`, `dsl:`, `target:`, `import:`, `functions:`,
+`tests:` and extension keys (§2.4); the schema check warns about any other block.
+
+- Only a test run loads a suite. A reader that is not testing refuses one, so a suite's functions
+  never replace a document's, or a host's verbs, in a running document. Validating a suite loads
+  it as a test run does.
+- The suite's `meta:` gates the suite (§3). Then its target is read, gated, and loaded as the
+  document, in the steps of §4.1, from the target's own directory and by the target's own `dsl:`.
+  A target that cannot be found or read refuses, and so does a target that is itself a suite.
+- The suite's texts are read by its own `dsl:` and checked against the schema, with the suite's
+  file and lines. Its `import:` (resolved against the suite's directory) and its `functions:` are
+  added after the target's (load step 6), so a suite's function replaces the target's of the same
+  name for every program of the document, `init:` included: a suite may stub a verb.
+- The target's `tests:` run first, in their order, then the suite's. A suite's test with the name
+  of one of the target's warns, and is ignored. The run is the suite's: a report names the suite's
+  file, and coverage counts each test in the file it is written in.
+- A `mounts:` entry may name a suite in a test run, where its target is mounted with the suite's
+  functions and tests in the mount's scope (`ari test --mounted`). A `load:` of one refuses. The
+  target runs as it would mounted itself: a suite from a file opens a target the document holding
+  the slot may read, and the target runs as its own directory's `file:` principal, while the
+  suite's imports are read as the suite's (ARIADNE_SHELL.md 4.12).
 
 **Guide:** §13.
 

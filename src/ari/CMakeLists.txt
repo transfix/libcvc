@@ -282,6 +282,21 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
+  # The examples' test suites (examples/ariadne/tests, §13 "Tests in a suite of their own"): each
+  # names the document it tests with target:, and is named for it, so as ari_suite_<name>. The
+  # directory runs as one too, as `ari test DIR` finds it, and the suites mounted.
+  ari_add_document_tests(GLOB ../../examples/ariadne/tests/*.ari PREFIX ari_suite_
+                         ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                         OUT_VAR _ari_suite_tests)
+  add_test(NAME ari_suites_directory
+           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/tests"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_suites_mounted
+           COMMAND ari test --mounted --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/tests"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  list(APPEND _ari_doc_tests ${_ari_suite_tests} ari_suites_directory ari_suites_mounted)
   # The host-verb stub library (cvc://testing/stubs.ari, room.ari; docs/ARIADNE.md §13): the
   # pattern above runs tests/stubs_library.ari as ari_stubs_library; here it runs mounted too, and
   # `ari check`, which runs no tests, skips the test-only import.

@@ -17,6 +17,9 @@ struct TestSpec {
   // runs under in place of the run's (ariadne.limits.action_max_steps, which `--max-steps`
   // sets), 0 for none. Empty when it gives none.
   std::optional<std::uint64_t> max_steps;
+  // The file it is written in, when a test suite's load gathered it (§13: the suite's, or its
+  // target's, whose tests run first); empty for a document's own load, whose tests are all its.
+  std::string source;
 };
 
 } // namespace ariadne

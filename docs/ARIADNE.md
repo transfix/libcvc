@@ -14073,8 +14073,57 @@ released `arigl` package runs it, so an application that lives in its own reposi
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
+**Tests in a suite of their own: `target:`.** A document's tests needn't be in the document. A
+*test suite* is an `.ari` file of tests whose `target:` names the document they are for, by a
+path relative to the suite (or a `cvc://` URI), so the tests can live in a directory of their own
+and the document ships without them.
+[`examples/ariadne/tests/json_feed.ari`](../examples/ariadne/tests/json_feed.ari) tests
+`examples/ariadne/documents/json_feed.ari`:
+
+```yaml
+meta:
+  name: JSON feed tests
+  min_libcvc: 4.0.24
+target: ../documents/json_feed.ari
+dsl: clew
+functions: |
+  defun likes (i)
+    int @feed.items.{i}.likes
+tests:
+  counts_the_likes: |
+    assert {(likes 1) == 12} "grace's post"
+  shows_a_row_per_post:
+    - wait: {text: "ada: hello from the fediverse"}
+```
+
+`ari test examples/ariadne/tests/json_feed.ari` runs the document as itself: its own imports and
+`data:` from its own directory, its `init:`, its widgets, and its own `tests:` first, if it has
+any. Then it runs the suite's tests. The suite adds its `import:` (from the suite's directory) and
+its `functions:` after the document's, so a suite's function of the same name replaces the
+document's for every program, `init:` included: a suite may stub a verb the document calls
+without the document knowing. Each file is read in its own `dsl:` (the suite above is clew; the
+document it tests is s-expressions). A suite holds only `meta:`, `dsl:`, `target:`, `import:`,
+`functions:` and `tests:`; anything else is a schema warning, which fails the run.
+
+- The report names the suite's file (`ok   examples/ariadne/tests/json_feed.ari (3 tests, …)`) and
+  each failure its test, as for a document. A suite test with the name of one of the document's
+  warns and is dropped: rename one.
+- Only a test run loads a suite: `ari run`, `snapshot` and `check` refuse one, so its stubs never
+  play in an application. `ari validate` checks it as a test run loads it, and `ari fmt` converts
+  the suite's own texts.
+- `ari test --mounted suite.ari` mounts the suite's document as the one application of a shell,
+  with the suite's functions and tests in the mount's scope. The document runs sandboxed to its
+  own directory, as it would mounted itself, even though the suite is in another.
+- A suite's target may not be a suite.
+
+**`ari test DIR`.** A directory given to `ari test` (or `arigl test`) stands for every test suite
+and every document with `tests:` under it, found recursively, in path order, skipping hidden
+directories: `ari test examples/ariadne/tests` runs a directory of suites with no build system.
+A directory that holds none is a usage error (exit 2). Directories and files mix on one command
+line.
+
 **Registering a document's tests with ctest.** libcvc's build registers documents' `tests:`
-blocks with [`CMake/AriDocumentTests.cmake`](../CMake/AriDocumentTests.cmake):
+blocks, and test suites, with [`CMake/AriDocumentTests.cmake`](../CMake/AriDocumentTests.cmake):
 
 ```cmake
 ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
@@ -14082,12 +14131,15 @@ ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                        ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
 ```
 
-adds a ctest for each document the patterns match that has a top-level `tests:` block. It runs
-`<HOST> test <ARGS>... <document>` (`HOST` defaults to `ari`) and is named `<host>_<stem>`
-(`ari_chat_component`), or as `PREFIX` or `NAME` say. Documents with no `tests:` are skipped, so
-a pattern may take a whole directory, and a document given `tests:` later is registered at the
-next build. `src/ari/CMakeLists.txt` registers `src/ari/tests/` and `examples/ariadne/documents/`
-this way. A document whose tests run some other way names the tests that run it:
+adds a ctest for each document the patterns match that has a top-level `tests:` block, and each
+test suite (a top-level `target:`). It runs `<HOST> test <ARGS>... <document>` (`HOST` defaults
+to `ari`) and is named `<host>_<stem>` (`ari_chat_component`), or as `PREFIX` or `NAME` say.
+Documents with neither are skipped, so a pattern may take a whole directory, and a document given
+`tests:` later is registered at the next build. `src/ari/CMakeLists.txt` registers
+`src/ari/tests/` and `examples/ariadne/documents/` this way, and the suites of
+`examples/ariadne/tests/` in a call of their own, `PREFIX ari_suite_`: a suite is usually named
+for its document, and one call refuses two documents of one name. A document whose tests run
+some other way names the tests that run it:
 `ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)` (a relay pair, a
 gtest). One that should not run says why: `ari_document_tests_exclude(<document> REASON "...")`.
 

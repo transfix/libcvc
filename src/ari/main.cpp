@@ -558,7 +558,11 @@ Validated validate_document(cvc::app &app, const std::string &path, bool structu
     for (ari::SchemaIssue &i : v.issues)
       i.source = v.path;
   if (!structural_only) {
+    // A test suite (§13) is loaded as a test run loads it, which is the only run that does.
+    const bool suite = path != "-" && ari::test_file_kind(path) == ari::TestFileKind::suite;
+    ari::set_test_run(app, suite);
     const ari::LoadResult r = path == "-" ? ari::load_string(app, text) : ari::load_file(app, path);
+    ari::set_test_run(app, false);
     // The load names the document by its canonical path; this run, as it was given.
     std::error_code ec;
     for (ari::SchemaIssue i : r.schema_issues) {

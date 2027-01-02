@@ -1805,6 +1805,9 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)
                                               : lr.error);
+  // docs/ARIADNE.md §13 a test suite runs its target: from here on, the document is the target.
+  if (!lr.target.empty())
+    path = lr.target;
   ensure_intrinsics(); // the (data-*) verbs are every document's, each its own
   rt_.refresh_program_names();
   run_script_blocks(lr, path);            // a scripting host's python: block, before requires:

@@ -227,6 +227,11 @@ struct LoadResult {
   // A tests: case written as a list of steps (§13 scripted input), by its name: its entry in
   // `tests` has an empty program, and `ari test` plays this script in its place.
   std::map<std::string, InputScript> test_inputs;
+  // A test suite's load (§13: a file whose top-level target: names the document it tests): the
+  // document's canonical path. The result is that document's, with the suite's functions after its
+  // own and the suite's tests after its own, each TestSpec naming the file it is written in. Empty
+  // for a document's own load.
+  std::string target;
   // The document's functions (docs/ARIADNE.md §6.6): the ones its imports declare, then its own
   // `functions:` block's (defun ...) forms, a later one of the same name replacing an earlier one.
   // root.functions holds the same as a FunctionScope; a mount's are on its wrapper widget.
@@ -282,9 +287,21 @@ struct LoadResult {
 // warnings; a missing meta block is a warning, not an error. The document is checked against
 // `app`'s registries: its widget types, .ari blocks (whose parsers run here) and data decoders.
 LoadResult load_string(cvc::app &app, const std::string &yaml);
+// ... as if read from the file at `path`: its relative URIs resolve against that file's directory,
+// and the load names it as that file. An empty `path` is load_string(app, yaml).
+LoadResult load_string(cvc::app &app, const std::string &yaml, const std::string &path);
 
-// Parse a .ari document from a file path, against `app`'s registries. Never throws.
+// Parse a .ari document from a file path, against `app`'s registries. Never throws. A test suite
+// (docs/ARIADNE.md §13: a top-level target:) loads only in a test run (set_test_run), as its target
+// with its functions and tests (LoadResult::target); anywhere else its load is refused.
 LoadResult load_file(cvc::app &app, const std::string &path);
+
+// What a test run makes of a file (docs/ARIADNE.md §13), for `ari test DIR` and `ari validate`: a
+// test suite (a top-level target:), a document with a top-level tests:, neither, or a file YAML
+// cannot read (which a run reports rather than passing over). A path that is not a file is none.
+// Never throws.
+enum class TestFileKind { none, document, suite, unreadable };
+TestFileKind test_file_kind(const std::string &path);
 
 // docs/ARIADNE.md §13: whether `app` runs documents' tests. DocumentTest (ari test, arigl test)
 // turns it on before it loads a document; a C++ test that loads one to run its tests may too.
@@ -323,6 +340,12 @@ struct MountRequest {
   // Where a sandboxed document's local files are: "" takes a file:<dir> principal's directory and
   // gives a remote: one none. SH13's fetcher sets it to a remote document's fetched set.
   std::string files_root;
+  // Who the document that holds the slot runs as, and its files_root ("": not said). A test suite
+  // (docs/ARIADNE.md §13) mounted from a file opens its target as the target would run mounted
+  // itself, as its own directory's file: principal, when this principal may read it; not said, the
+  // target must be one the suite's own principal may read.
+  std::string parent_principal;
+  std::string parent_files_root;
 };
 // ARIADNE_SHELL.md 4.12 (SH13): where a mount's document came from when a link named it, for the
 // shell's badge: <entry>.source.* as the Runtime publishes it.

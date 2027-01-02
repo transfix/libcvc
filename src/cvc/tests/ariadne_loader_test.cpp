@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cvc/ariadne/ariadne.h> // register_widget_type (customs gate tests)
+#include <cvc/ariadne/doc_coverage.h> // census_file, of a test suite
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
@@ -9871,6 +9872,8 @@ TEST(AriadneComponents, ShippedExamplesDeclareWhatTheyNeed) {
     if (!e.is_regular_file() || e.path().extension() != ".ari")
       continue;
     const std::string name = e.path().lexically_relative(dir).generic_string();
+    // A test suite (§13, examples/ariadne/tests) loads only in a test run, as its target.
+    set_test_run(app, test_file_kind(e.path().string()) == TestFileKind::suite);
     LoadResult r = load_file(app, e.path().string());
     ASSERT_TRUE(r.ok) << name << ": " << r.error;
     ++seen;
@@ -10015,6 +10018,87 @@ TEST(AriadneFunctions, ATestOnlyLibraryIsImportedOnlyIntoATestRun) {
   EXPECT_FALSE(has_warning(r, "test-only"));
   cvc::app other;
   EXPECT_FALSE(test_run(other)) << "an app's own";
+}
+
+// §13 a test suite, in a directory of its own: loaded in a test run, it is its target: (whose
+// relative import resolves where the target is) with the suite's import: (resolved where the suite
+// is) and functions: after the target's, the suite's replacing the target's of the same name, and
+// the target's tests, then the suite's, each naming its file. Each file's dsl: is its own. Outside
+// a test run it is refused; a coverage census reads it as a test run would.
+TEST(AriadneFunctions, ATestSuiteLoadsAsItsTargetInATestRun) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const TempPath root("ariadne_test_suite");
+  fs::create_directories(root / "app");
+  fs::create_directories(root / "tests");
+  const auto write = [&](const std::string &name, const std::string &text) {
+    std::ofstream(root / name, std::ios::binary) << text;
+    return fs::weakly_canonical(root / name).string();
+  };
+  write("app/lib.ari", "functions: |\n  (defun twice (n) (* 2 n))\n");
+  const std::string target = write("app/doc.ari", "meta: { name: Doc, min_libcvc: \"0.0.0\" }\n"
+                                                  "import: lib.ari\n"
+                                                  "functions: |\n"
+                                                  "  (defun greeting () \"hello\")\n"
+                                                  "root: [ { text: hi } ]\n"
+                                                  "tests:\n"
+                                                  "  own: (assert true)\n");
+  write("tests/helpers.ari", "functions: |\n  (defun forty-two () 42)\n");
+  const std::string suite = write("tests/doc.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                                   "target: ../app/doc.ari\n"
+                                                   "dsl: clew\n"
+                                                   "import: helpers.ari\n"
+                                                   "functions: |\n"
+                                                   "  defun greeting () \"stubbed\"\n"
+                                                   "tests:\n"
+                                                   "  mine: assert {(twice 2) == 4}\n"
+                                                   "  steps:\n"
+                                                   "    - wait: '@ui.ready'\n");
+  cvc::app app;
+  const LoadResult refused = load_file(app, suite);
+  EXPECT_FALSE(refused.ok);
+  EXPECT_NE(refused.error.find("is a test suite of ../app/doc.ari, which only a test run loads"),
+            std::string::npos)
+      << refused.error;
+  set_test_run(app, true);
+  const LoadResult r = load_file(app, suite);
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const auto same = [](const std::string &a, const std::string &b) {
+    std::error_code ec;
+    return fs::equivalent(a, b, ec);
+  };
+  EXPECT_TRUE(same(r.target, target)) << r.target;
+  EXPECT_EQ(r.meta.name, "Doc") << "the target's";
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"twice", "greeting", "forty-two"}));
+  for (const FunctionDef &f : r.functions)
+    if (f.name == "greeting")
+      EXPECT_NE(f.source.find("stubbed"), std::string::npos) << "the suite's, read as clew";
+  ASSERT_EQ(r.tests.size(), 3u);
+  EXPECT_EQ(r.tests[0].name, "own");
+  EXPECT_TRUE(same(r.tests[0].source, target)) << r.tests[0].source;
+  EXPECT_EQ(r.tests[1].name, "mine");
+  EXPECT_EQ(r.tests[1].program.rfind("(assert (", 0), 0u)
+      << "clew, by the suite's dsl: " << r.tests[1].program;
+  EXPECT_TRUE(same(r.tests[1].source, suite)) << r.tests[1].source;
+  EXPECT_EQ(r.tests[2].name, "steps");
+  ASSERT_EQ(r.test_inputs.count("steps"), 1u);
+  EXPECT_EQ(test_file_kind(suite), TestFileKind::suite);
+  EXPECT_EQ(test_file_kind(target), TestFileKind::document);
+  EXPECT_EQ(test_file_kind((root / "app" / "lib.ari").string()), TestFileKind::none);
+  EXPECT_EQ(test_file_kind((root / "nowhere.ari").string()), TestFileKind::none);
+  // The document alone is as it was: its own greeting, its own test.
+  const LoadResult alone = load_file(app, target);
+  ASSERT_TRUE(alone.ok) << alone.error;
+  EXPECT_TRUE(alone.target.empty());
+  ASSERT_EQ(alone.tests.size(), 1u);
+  EXPECT_TRUE(alone.tests[0].source.empty());
+  // A census of the suite lists its own file's elements.
+  cvc::app walker;
+  const doc_census c = census_file(walker, suite);
+  EXPECT_TRUE(c.error.empty()) << c.error;
+  EXPECT_FALSE(c.elements.empty());
 }
 
 // The shipped stubs (src/cvc/ariadne/testing): cvc://testing/stubs.ari and room.ari import clean
