@@ -5,7 +5,7 @@ head of transfix/libcvc#2207 (branch `tfx/stdio-io9b-stream`); line numbers are 
 are marked as its. Implementers re-check each one before editing. Nothing here was built or run.
 Where a claim rests on reading alone, or on a library's or Microsoft's documentation, it says so,
 and section 10 lists what is unverified. Section 11 says how the facts were gathered. Section 8
-marks the questions Joe has answered. Revised twice:*
+marks the questions Joe has answered. Revised three times:*
 
 - *The same day, Joe asked that the terminal widget lean on existing implementations that the
   licence policy allows. So 4.2 surveys them against that policy.*
@@ -14,6 +14,14 @@ marks the questions Joe has answered. Revised twice:*
   those, as a reading of the two answers that it states. cvcpkg facts are from its master,
   cy-pca/cvcpkg@592e7cdc (2026-12-31), except where 2.3 says otherwise. The first reading was of a
   local checkout 478 commits behind master.*
+- *Later on 2027-01-01 Joe took the recommendations for TS-Q17 and TS-Q18, fallbacks included.
+  cvcpkg moves `zig` to 0.17.1. Ghostty 1.4.0 needs GTK 4.18 and libadwaita 1.7, which cvcpkg
+  lacks, so TS-Q17's fallback applies from the start: `ghostty` stays at 1.3.1 on Zig 0.15.2
+  until cvcpkg's GTK stack moves. libcvc links a `ReleaseSafe` libghostty-vt with SIMD, or
+  `ReleaseFast` if TS-4 finds that too slow, and its CPU-feature caches are an exception to the
+  policy (4.2.3). cvcpkg's master was then e885243d, seven commits past 592e7cdc, with no change
+  to `zig`, `ghostty`, `tvision`, `llvm`, `llvm20` or the GTK recipes, and no open pull request
+  touched any of them.*
 
 ## 0. What is asked
 
@@ -43,6 +51,9 @@ Clew code drives a session without blocking. Everything stays inside the project
 - no singletons: every table is the app's;
 - a library fix goes in its cvcpkg recipe, never as a process-wide workaround in libcvc.
 
+Two exceptions that Joe took are written beside the licence policy (4.2.3): libghostty-vt and
+tvterm miss wasm-mt for now (TS-Q1), and libghostty-vt keeps CPU-feature caches (TS-Q18).
+
 ## 1. The answer in one screen
 
 - **One session shape for all three.** Three openers give the same dict:
@@ -69,8 +80,13 @@ Clew code drives a session without blocking. Everything stays inside the project
   - The emulator is **libghostty-vt** (MIT), Ghostty's parser and screen. It has its own
     scrollback, selection and search, and encoders for keys, the mouse and paste. Its C ABI has
     been stable since vt-1.0.0.
-  - It builds with Zig 0.17, and cvcpkg's `zig` recipe is 0.15.2. How cvcpkg gets 0.17.1 is
-    TS-Q17.
+  - It builds with Zig 0.17, and cvcpkg's `zig` recipe is 0.15.2. TS-3 moves `zig` to 0.17.1
+    (Joe's answer to TS-Q17). `ghostty` 1.4.0 needs GTK 4.18 and libadwaita 1.7 first, so until
+    cvcpkg has them, `ghostty` 1.3.1 keeps Zig 0.15.2 (TS-Q17's fallback).
+  - libcvc links a `ReleaseSafe` build with SIMD, so an index out of bounds or an overflow in its
+    Zig code panics instead of being undefined behaviour. The C++ inside it has no such checks.
+    If TS-4 finds `ReleaseSafe` too slow, the recipe falls back to `ReleaseFast` (Joe's answer to
+    TS-Q18).
   - In `ari --backend tvision`, a window whose body is one terminal shows it in **tvterm**'s
     view (MIT). tvterm's libvterm adapter is ported onto libghostty-vt, with tvterm's notice.
     tvterm links tvision, so it comes only where tvision does.
@@ -120,8 +136,8 @@ Clew code drives a session without blocking. Everything stays inside the project
   - A serial device has no credit unless RTS/CTS or XON/XOFF is on, so there a copy drops and
     counts rather than stalls.
 - **Migration** is refused while a session is live, as IO-P7 refuses a live `proc:N`.
-- **Size.** TS-1 to TS-10 are 61-92 engineer-days (section 9). A local shell and ssh in a widget,
-  driven from clew, is TS-1 to TS-5: 26-41.
+- **Size.** TS-1 to TS-10 are 62-93 engineer-days (section 9). A local shell and ssh in a widget,
+  driven from clew, is TS-1 to TS-5: 27-42.
 
 ## 2. What exists
 
@@ -197,7 +213,7 @@ Clew code drives a session without blocking. Everything stays inside the project
   - `proc-run`'s path check refuses a Windows device name, `COM3` among them, so that a program
     can't be handed a serial port as a file (`ARIADNE_STDIO.md:924-927`).
 - **No ssh client in libcvc.** cvcpkg packages OpenSSH's programs (read in the stale checkout's
-  `recipes/` on 2026-12-31, and master's `openssh` again in the revision), under the licence
+  `recipes/` on 2026-12-31, and master's `openssh` again in the second revision), under the licence
   `SSH-OpenSSH`:
   - `openssh`, portable 10.4p1 (`upstream_version: "10.4.1"`): ssh, scp, sftp, the agent and sshd;
   - `openssh-win`, PowerShell/openssh-portable built with MSVC against cvcpkg's OpenSSL.
@@ -293,7 +309,7 @@ ARIADNE_STDIO_CATALOGUE.md covers stdio. Terminals add these lessons:
 - **TR8. Secrets stay with the host.** Keys, passwords and passphrases never reach a document, the
   state tree or a log.
 - **TR9. No singletons.** Every table is on `cvc::app`. No process-wide handler is installed: not
-  SIGCHLD, not SIGWINCH.
+  SIGCHLD, not SIGWINCH. That is libcvc's own code; a linked library's exceptions are in 4.2.3.
 - **TR10. Every platform says what it gets** (6.3): Windows and the six POSIX systems of
   ARIADNE_STDIO.md 6.5.
 
@@ -336,16 +352,19 @@ Three of these need a word:
   statics show up there only when its headers or templates put them into libcvc's objects, or
   when its sources are compiled into a libcvc target, as ImGui's backends are (`scan.py:83-90`).
   So a library from cvcpkg is checked by reading its sources, as 4.2.3 does for each one it
-  takes.
+  takes. The rule itself is the same roadmap's §1.3, whose list includes static caches
+  (`:305-317`). What may stay process-wide is its section 9, item 5 (`:1970-1977`), which Joe
+  settled on 2026-11-14.
 - **"Never vendored" is about libraries.** Code bundled or ported with its notice has precedent:
   XmlRpc++'s sources and kazlib's dictionary (`THIRD_PARTY_NOTICES.md:415, 490`).
   `ScreenEmulator`, ported from tvterm's adapter (4.2.3), is that case.
-- **Some linked code has no entry.** tvision's archive is compiled into the shared libcvc
+- **Some linked code had no entry.** tvision's archive is compiled into the shared libcvc
   (`src/cvc/CMakeLists.txt:2743-2756`), and into the static one for wasm (`:2719-2739`). Yet
-  `THIRD_PARTY_NOTICES.md` names neither tvision nor Borland. Nor does it name FTXUI, linked into
-  `cvc` (`src/cvc/CMakeLists.txt:2702`), or Dear ImGui, whose OpenGL 3 backend is compiled into
-  cvcGL (`src/cvcGL/CMakeLists.txt:313-314`); ImGui appears only in its fonts' line (`:70`).
-  These gaps are older than this design, and are fixed apart from it (section 9).
+  `THIRD_PARTY_NOTICES.md` at master 8872362c4 named neither tvision nor Borland. Nor did it name
+  FTXUI, linked into `cvc` (`src/cvc/CMakeLists.txt:2702`), or Dear ImGui, whose OpenGL 3 backend
+  is compiled into cvcGL (`src/cvcGL/CMakeLists.txt:313-314`); ImGui appeared only in its fonts'
+  line (`:70`). These gaps were older than this design. transfix/libcvc#2231 (295fc6dce,
+  2027-01-02) added the three entries.
 
 Two more decisions bear on a terminal:
 
@@ -361,7 +380,7 @@ Two more decisions bear on a terminal:
 |---|---|---|---|---|
 | **libvterm** (Paul Evans) | MIT | yes | A parser and a screen: damage, the alternate screen, reflow, and key, mouse and paste encoding (`vterm_keyboard_key`, `vterm_keyboard_unichar`, `vterm_keyboard_start_paste`, `vterm_mouse_move`, `vterm_mouse_button`). It hands each line that scrolls off to the embedder (`sb_pushline4`, with a continuation flag) and takes lines back on a resize (`sb_popline`). C99, with no dependencies. Vim, Neovim (a copy in its tree), emacs-libvterm, Qt Creator and tvterm embed it | It keeps no scrollback and no selection itself. 0.3.3 (2023-08) is its last release; `sb_pushline4` is on upstream's head (2024-07-16). Its build generates its encoding tables with Perl. Not taken: libghostty-vt has what it has, and the tvterm recipe builds without it (4.2.3) |
 | **tvterm-core** (magiblot) | MIT | as tvision is: optional, behind `CVC_ARIADNE_TVISION`, after the recipe's patches; never for wasm-mt | A libvterm adapter, `source/tvterm-core/vtermemu.cc` (744 lines): up to 10,000 scrollback lines, each with its continuation flag; a selection in absolute rows across the scrollback and the screen, and its text; the wheel over the scrollback; keys to libvterm's; `TERM=xterm-256color` and `COLORTERM=truecolor` (`vtermemu.cc:249-250`). Behind an emulator interface of its own (`TerminalEmulator`, `termemu.h:249-284`): a tvision view with selection and a scroll bar, a window and a frame. A pty layer for POSIX and for ConPTY | Its types are tvision's (`TDrawSurface` and `TEvent` in `include/tvterm/termemu.h`, `TClipboard` in its sources), so it comes only with tvision. Its controller always makes its own pty and two threads; its pty layer keeps process-wide statics; it builds libvterm in. The recipe's patches remove those (4.2.3). No tags; its CI is two Ubuntu jobs |
-| **libghostty-vt** (Ghostty) | MIT. Inside it: uucode (MIT and Unicode-3.0); highway (Apache-2.0 or BSD-3-Clause); simdutf and wuffs (Apache-2.0 or MIT); translate_c (MIT) (`deps/libghostty-vt-third-party.json`) | yes, but for wasm-mt, which is unproven, and its CPU-feature caches (TS-Q18) | A parser and a screen with compressed scrollback, reflow, selection, search, key, mouse, focus and paste encoding, kitty graphics, a snapshot of the whole state, and a render state with dirty rows (`include/ghostty/vt/`). No threads, an allocator given per handle, and callbacks with a userdata per terminal. Its C ABI is stable from vt-1.0.0 (2026-11-06); vt-1.1.0 is of 2026-12-10. Its CI builds it for Windows (GNU's ABI and MSVC's), macOS, Linux, FreeBSD, Android and wasm32-freestanding | It needs Zig 0.17, and cvcpkg's `zig` is 0.15.2. Upstream builds no archive for Emscripten. Some parts bring process-wide state: SIMD brings simdutf's and Highway's CPU-dispatch caches, kitty graphics a counter, `ghostty_sys_set` global hooks, and some aarch64 builds a `memset` cache. 4.2.3 builds kitty graphics out, never sets the hooks, and asks about the caches (TS-Q18) |
+| **libghostty-vt** (Ghostty) | MIT. Inside it: uucode (MIT and Unicode-3.0); highway (Apache-2.0 or BSD-3-Clause); simdutf and wuffs (Apache-2.0 or MIT); translate_c (MIT) (`deps/libghostty-vt-third-party.json`) | yes, but for wasm-mt, which is unproven (an exception, TS-Q1), and its CPU-feature caches (an exception, TS-Q18) | A parser and a screen with compressed scrollback, reflow, selection, search, key, mouse, focus and paste encoding, kitty graphics, a snapshot of the whole state, and a render state with dirty rows (`include/ghostty/vt/`). No threads, an allocator given per handle, and callbacks with a userdata per terminal. Its C ABI is stable from vt-1.0.0 (2026-11-06); vt-1.1.0 is of 2026-12-10. Its CI builds it for Windows (GNU's ABI and MSVC's), macOS, Linux, FreeBSD, Android and wasm32-freestanding | It needs Zig 0.17, and cvcpkg's `zig` is 0.15.2 until TS-3 moves it (TS-Q17). Upstream builds no archive for Emscripten. Some parts bring process-wide state: SIMD brings simdutf's and Highway's CPU-dispatch caches, kitty graphics a counter, `ghostty_sys_set` global hooks, and some aarch64 builds a `memset` cache. 4.2.3 builds kitty graphics out and never sets the hooks. The caches are an exception (TS-Q18) |
 | **libtsm** (Aetf's fork, used by kmscon) | MIT, except its hash table: CCAN's, LGPL-2.1-or-later (`LICENSE_htable`) | not as it stands: LGPL is libcvc's own licence, but it is not on the list | A parser and a screen with scrollback and selection, and keys through xkbcommon's keysyms | Meson, not CMake. Its Windows build is unknown. The hash table would need replacing, or Joe's yes |
 | **libtmt** (Rob King) | BSD-3-Clause | its licence, yes | One C file: a screen image, VT100 and part of xterm | Its README lists no scrollback. It decodes with the C library's multibyte functions, so by the process's locale, which is process-wide state. Unchanged since 2023 |
 | **HexeTerminal** | MIT (from st) | its licence, yes | st's emulator with its globals made members, and an ImGui view as its reference | Marked work in progress, and unchanged since 2020-11. A second emulator beside libghostty-vt |
@@ -411,17 +430,35 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
   (`build.zig.zon:7`; `src/build/zig.zig:5-18`). Zig 0.17.1 came out on 2026-11-02, with
   binaries for Windows, macOS, Linux, FreeBSD, NetBSD and OpenBSD. ziglang.org ships none that
   runs on Haiku.
-- **How cvcpkg gets it is TS-Q17.** The recommendation is to move `zig` to 0.17.1 and `ghostty`
-  to 1.4.0 in one change, since Ghostty 1.4.0 needs 0.17.0 (`build.zig.zon:6` at `v1.4.0`). A
-  comment in the zig recipe asks for that: bump it together with the recipes that build with it
-  (`recipes/zig/recipe.yaml:4-7`). The other options keep 0.15.2 for `ghostty` 1.3.1 beside
-  0.17.1, as `llvm20` stays beside `llvm`.
-- **It stays a repackaged binary.** Zig 0.15.2's source build needs an LLVM 20 with all 18 of the
-  targets it names (its `cmake/Findllvm.cmake:86-93`), and cvcpkg's `llvm` builds three
-  (`recipes/llvm/build.sh:45`). Zig 0.17's LLVM was not read.
+- **How cvcpkg gets it: `zig` moves to 0.17.1** (Joe's answer to TS-Q17). The answer took the
+  recommendation to move `ghostty` to 1.4.0 in the same change, as a comment in the zig recipe
+  asks: bump it together with the recipes that build with it (`recipes/zig/recipe.yaml:4-7`).
+  Ghostty 1.4.0 needs Zig 0.17.0 (`build.zig.zon:6` at `v1.4.0`).
+  - But its build needs work first, so the answer's fallback, TS-Q17's (b), applies from the
+    start. Ghostty 1.4.0's GTK front end refuses GTK older than 4.18 and libadwaita older than
+    1.7 (`src/apprt/gtk/gtk_version.zig:18-29`, `adw_version.zig:19-30` at `v1.4.0`), and cvcpkg
+    has 4.16.7 and 1.6.10 (`recipes/gtk4/recipe.yaml:4`, `recipes/libadwaita/recipe.yaml:8`).
+    GTK 4.18 needs pango 1.56 and wayland-protocols 1.41 (its `meson.build:18, 27`), and cvcpkg
+    has 1.54.0 and 1.38.
+  - So TS-3 moves `zig` alone, and `ghostty` 1.3.1 keeps Zig 0.15.2: through a new `zig015`
+    recipe, as `llvm20` stays beside `llvm`, or through its exact `==0.15.2` pin if that still
+    installs the published package (section 10).
+  - `ghostty` 1.4.0 follows once cvcpkg's GTK stack reaches 4.18, and then `zig015` goes. That is
+    the cvcpkg group's work, off TS-3's path (section 9). Past the GTK floor, its recipe changes
+    little but its pins: its GTK and libadwaita floors (`recipes/ghostty/recipe.yaml:89-94`), 37
+    packages instead of 36, one new (`aro`) from Codeberg, and a static `libghostty-vt.a` to
+    leave out.
+- **The bump is more than six hashes and their signatures.** The recipe's test program writes
+  through `std.fs.File` (`recipes/zig/test.sh:80`), which 0.17 replaced with `std.Io.File`. Its
+  macOS arm64 workaround is for a 0.15.2 bug that 0.16.0 fixed
+  (`recipes/zig/recipe.yaml:131-146`). Each of its six rows is built and tested again.
+- **Zig 0.17.1 stays a repackaged binary,** as 0.15.2 is. 0.15.2's source build needs an LLVM 20
+  with all 18 of the targets it names (its `cmake/Findllvm.cmake:86-93`), and cvcpkg's `llvm`
+  builds three (`recipes/llvm/build.sh:45`). Zig 0.17's LLVM was not read.
 - **What Zig puts into libghostty-vt** is its standard library and its compiler_rt, and in a
-  static build ubsan_rt too (`src/build/GhosttyLibVt.zig:281-282`). All are under Zig's MIT
-  licence, though compiler_rt has files ported from LLVM's (section 10).
+  static build, except on Windows, ubsan_rt too (`src/build/GhosttyLibVt.zig:276-283, 291-294`).
+  In `ReleaseSafe` it also links std's debug machinery (`src/lib_vt.zig:467-478`). All are under
+  Zig's MIT licence, though compiler_rt has files ported from LLVM's (section 10).
 
 ##### The libghostty-vt recipe (TS-3)
 
@@ -433,9 +470,10 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
   - Their hashes are pinned when the recipe is written. Neither was fetched for this document,
     which read GitHub's archive of the tag. That archive is not the release tarball: it has no
     `LIB_VERSION`, so its `build.zig` reads `1.1.0-dev` (`PACKAGING-LIBGHOSTTY.md:87-97`).
-- **Build:** `zig build --system <deps> -Doptimize=ReleaseFast -Dcpu=baseline`, offline, as
-  upstream asks packagers to build it (`PACKAGING-LIBGHOSTTY.md:117-142`). TS-Q18 asks whether
-  libcvc's build is `ReleaseSafe` instead.
+- **Build:** `zig build --system <deps> -Doptimize=ReleaseSafe -Dcpu=baseline`, offline (Joe's
+  answer to TS-Q18). Upstream asks packagers for `ReleaseFast` instead
+  (`PACKAGING-LIBGHOSTTY.md:117-142, 241-244`). Why libcvc's build keeps the safety checks is
+  under "A panic", below.
   - `ZIG_GLOBAL_CACHE_DIR` is a new, empty directory: Zig 0.17's `--system` crashes on a cache
     that holds the archive of an optional package (`PACKAGING-LIBGHOSTTY.md:179-187`).
   - Windows names its ABI, `-Dtarget=x86_64-windows-gnu`, because the sources disagree on the
@@ -456,15 +494,19 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
   - Linking it statically into libcvc would be worse, for three reasons:
     - its `ghostty_*` functions are exported with default visibility (`src/lib_vt.zig:195` on),
       so libcvc's ELF library would export the whole C API unless it hid an archive's symbols;
-    - on some aarch64 targets the archive carries a `memset` of its own, which would take over
-      the host's (`src/quirks_memset.zig:173-190`);
+    - on every target but x86_64, Apple's and Windows', the archive carries a `memset` of its
+      own, which would take over the host's (`src/quirks_memset.zig:1-3, 142-149, 173-190`);
     - a GNU-ABI archive doesn't link with link.exe (`README-windows.md:59-61`), and upstream
       links its SIMD archive with link.exe nowhere: its Visual Studio static example turns SIMD
       off (`example/c-vt-cmake-static/CMakeLists.txt:9`).
-- **Options:** `-Dvt-features=-kitty-graphics` (below), and SIMD as TS-Q18 decides.
+- **Options:** `-Dvt-features=-kitty-graphics` (below). SIMD stays on (TS-Q18).
   - Upstream asks a general-purpose package to keep SIMD and every feature
     (`PACKAGING-LIBGHOSTTY.md:268-269, 285`).
-  - cvcpkg's prefixes are shared, so the recipe's notes say what it leaves out, and why.
+  - cvcpkg's prefixes are shared, so the recipe's notes say what it leaves out, that it is built
+    `ReleaseSafe`, and why.
+  - It keeps the library's debug info (no `-Dstrip`, `PACKAGING-LIBGHOSTTY.md:255-258`), and on
+    Windows it ships `bin/ghostty-vt.pdb` beside the DLL (`dist/libghostty-vt/README-windows.md:15,
+    25-26`), so a panic's stack trace names its functions.
 - **Platforms:**
   - Linux, macOS, FreeBSD and Windows come first. Upstream builds all four
     (`test.yml:918-935, 1486`).
@@ -477,9 +519,9 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
   - **Licences.** Nothing inside is GPL or LGPL, and nothing is under Apache-2.0 alone: highway
     offers BSD-3-Clause, and simdutf and wuffs MIT (`deps/libghostty-vt-third-party.json:15-62`).
     translate_c (MIT) is linked too (`:34-43`). So the notices that join libghostty-vt's are
-    uucode's MIT and Unicode-3.0, translate_c's, Zig's (above), and with SIMD, highway's and
-    simdutf's. The manifest describes the default build; which entries an option drops is read
-    from `src/build/GhosttyZig.zig:196-213`.
+    uucode's MIT and Unicode-3.0, translate_c's, Zig's (above), and highway's and simdutf's,
+    which SIMD brings. The manifest describes the default build; which entries an option drops
+    is read from `src/build/GhosttyZig.zig:196-213`.
   - **`ghostty_sys_set`** installs process-wide hooks (a PNG decoder, logging, secure random),
     and is not thread-safe (`include/ghostty/vt/sys.h:18-25`). Their storage is in every build
     (`src/terminal/c/sys.zig:91`). libcvc never sets them: kitty pictures are built out, and with
@@ -490,16 +532,33 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
     decoding them from a remote host is attack surface with no use.
   - **CPU-feature caches.**
     - SIMD brings simdutf's chosen implementation (`pkg/simdutf/vendor/simdutf.cpp:11346-11359`,
-      at file scope as this build compiles it, `:10559-10565`), Highway's chosen target and its
-      masks (`pkg/highway/src/cpp/targets.cpp:44-52, 70-73`), and Highway's warn and abort
-      hooks, which libcvc never sets (`abort.cc:36-50`).
-    - Without SIMD, aarch64 builds with no libc still cache `dc zva`'s block size in the
-      library's `memset` (`src/quirks_memset.zig:173-180, 501-504`).
-    - Each cache is written once, from the CPU, and is the same in every app. But each is
-      mutable and process-wide, so TS-Q18 asks whether such caches are an exception to the
-      policy.
+      at file scope as this build compiles it, `:10559-10565`), and Highway's chosen target and
+      its masks (`pkg/highway/src/cpp/targets.cpp:44-52, 70-73`).
+    - On aarch64 the library's own `memset` caches `dc zva`'s block size
+      (`src/quirks_memset.zig:353-354, 378, 501-520`). There is none on Apple's systems, for
+      MSVC's ABI, or where the library forwards to a shared glibc (`:173-180, 281-296`). That
+      forwarding needs libc, which SIMD links (`GhosttyZig.zig:178`). So libcvc's build has the
+      cache on none of the zig recipe's rows (`recipes/zig/recipe.yaml:46-63`): arm64 Linux
+      forwards to glibc, macOS is Apple's, and the rest are x86_64. An aarch64 FreeBSD, musl or
+      Windows build would have it, as would NetBSD or OpenBSD on arm64, if tried.
+    - Each cache is written once, from the CPU, and is the same in every app. Each is still
+      mutable and process-wide, so they break 4.2.1's rule. Joe took them as an exception with
+      TS-Q18.
+    - Highway's warn and abort hooks (`abort.cc:36-50`), like `ghostty_sys_set`'s, are never set
+      by libcvc, so they keep their first values. They are not part of the exception.
+    - `ReleaseSafe` also brings Zig's debug machinery, which `ReleaseFast` leaves out
+      (`src/lib_vt.zig:467-478`): the panic handler is `std.debug.defaultPanic` (`:485-486`), and
+      std's debug I/O is `std.Io.Threaded.global_single_threaded` (`:508-509`). What state those
+      keep is in Zig's standard library, which was not read (section 10). If it keeps any off the
+      panic path, that goes to Joe with TS-Q18.
+    - **Where the exception is written.** TS-3 adds the caches to the list of what may stay
+      process-wide (`VOLROVER-LIBRARY-PORTS-ROADMAP.md:1970-1977`), which already names curl's,
+      ImageMagick's, Jolt's, HDF5's and gRPC's global state, with why they stay, since §1.3
+      forbids static caches (`:315`). It notes them under the ports' rules (`:269-276`), with
+      TS-Q1's wasm-mt exception. The scan gets no allowlist line: it doesn't read the library
+      (4.2.1), and it only counts third-party statics (`tools/singleton_scan/allowlist.txt:6`).
   - **The allocator.** `TerminalScreen` passes none, so the library uses its default: the C
-    library's malloc where libc is linked, which SIMD brings, and otherwise Zig's SMP allocator
+    library's malloc, since SIMD links libc; without libc it would be Zig's SMP allocator
     (`src/lib/allocator.zig:64-78`; `GhosttyZig.zig:174-178`). Either is a heap, as malloc is,
     not an app's state. Screen and scrollback pages come from the system's page allocator,
     whatever is passed (`src/terminal/PageList.zig:579-599`).
@@ -507,11 +566,28 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
     `terminal.h:2036-2041`). So answers and titles reach their own session with no global.
   - **Threads.** It starts none. A terminal is used from one thread at a time
     (`dist/doxygen/pages/conventions.md:79-96`), which `TerminalScreen`'s lock gives.
-- **A panic** prints and traps (`src/lib_vt.zig:480-488`), which ends the host.
-  - But `ReleaseFast` turns safety checks off (`PACKAGING-LIBGHOSTTY.md:241-242`). There an
-    index out of bounds or an overflow is undefined behaviour, not a trap.
-  - So the fuzz job links a `ReleaseSafe` build (TS-S6), and TS-Q18 asks whether libcvc's build
-    is `ReleaseSafe` too.
+- **A panic** ends the host. In `ReleaseSafe` the handler is Zig's `std.debug.defaultPanic`,
+  which prints a stack trace (`src/lib_vt.zig:474-478, 485-486`). How it ends the process is in
+  Zig's standard library, which was not read. `ReleaseFast`'s handler prints and traps
+  (`:480-488, 529-551`).
+  - `ReleaseFast` turns safety checks off (`PACKAGING-LIBGHOSTTY.md:241-242`). There an index out
+    of bounds or an overflow is undefined behaviour, not a panic.
+  - So libcvc's build is `ReleaseSafe` (TS-Q18), and the fuzz job links that same build (TS-S6).
+  - Its checks stop at the C++ inside it. simdutf and Highway are built with
+    `-fno-sanitize=undefined` on every target (`pkg/simdutf/build.zig:44-48`;
+    `pkg/highway/build.zig:95-97`). libghostty-vt's own SIMD C++, which decodes the stream's
+    UTF-8 through simdutf (`src/simd/vt.cpp:174-209`), turns UBSan off only on Windows
+    (`src/build/SharedDeps.zig:990-997, 1004-1013`). Elsewhere it takes Zig's `ReleaseSafe`
+    default for C, which was not read (section 10).
+  - Upstream's CI builds `ReleaseSafe` only for two freestanding targets (`test.yml:975-1020`), so
+    a hosted `ReleaseSafe` library is untested upstream. Upstream's packaging note for the Ghostty
+    program prefers a safe build but finds it too slow today (`PACKAGING.md:118-122`). That note
+    is about the whole program, renderer included, but it makes the fallback a real prospect.
+  - **The fallback.** If TS-4's flood measurement shows `ReleaseSafe` can't keep a 64 KiB chunk
+    within a frame's budget where `ReleaseFast` does, the recipe builds `ReleaseFast`, as
+    upstream asks. Such a bug is then undefined behaviour again, and the fuzz job needs a
+    `ReleaseSafe` build of its own: a second cvcpkg recipe that never shares a prefix with the
+    first, as `llvm20` doesn't with `llvm` (`recipes/llvm20/recipe.yaml:147-153`).
 - **Fuzzing.** `TerminalScreen` is fuzzed in the tree (`fuzz_tty_screen`, TS-S6).
   - libFuzzer likely sees no coverage inside a library Zig built, so it finds crashes there by
     volume (an inference, section 10).
@@ -533,6 +609,8 @@ Line numbers below are at libghostty-vt's `vt-1.1.0`, tvterm's `210eb235`, cvcpk
     (`THIRD_PARTY_NOTICES.md:44-50`).
   - That archive is a recipe patch, and unproven. TS-9 takes it if it works. Otherwise the page
     draws cells the host sends, and runs no emulator (5.9).
+  - It is built as the native library is (`ReleaseSafe`, or `ReleaseFast` if TS-4 falls back), or
+    TS-9 says why not.
   - So libghostty-vt misses 4.2.1's wasm-mt rule for now, and tvterm never meets it (below).
     Joe's answers take both anyway; TS-Q1's row in section 8 names the exception.
 
@@ -1361,10 +1439,13 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
   - a query whose answer would carry the host's data (a font, a window's place on the screen) is
     answered with fixed values or not at all.
 - **TS-S6. The emulator faces untrusted bytes** from a remote host or a device.
-  - It is fuzzed (`fuzz_tty_screen`, with a `ReleaseSafe` libghostty-vt linked into the fuzz
-    job), resizes included, since libghostty-vt reflows on a resize.
-  - A panic inside it traps, so it ends the host. In a `ReleaseFast` build, what `ReleaseSafe`
-    would trap on is undefined behaviour instead (4.2.3; TS-Q18).
+  - It is fuzzed (`fuzz_tty_screen`, on the `ReleaseSafe` libghostty-vt that libcvc links, or on
+    a `ReleaseSafe` build of its own if the recipe falls back to `ReleaseFast`, 4.2.3), resizes
+    included, since libghostty-vt reflows on a resize.
+  - A panic inside it ends the host. In libcvc's `ReleaseSafe` build, an index out of bounds or an
+    overflow in its Zig code panics too, where `ReleaseFast` would leave it undefined behaviour.
+    If the recipe falls back (4.2.3), such a bug is undefined again. The C++ inside it has no
+    such checks (4.2.3).
   - Sizes are capped: 1000 columns, 500 rows, the scrollback in lines and in bytes, and an OSC or
     DCS string at 4 KiB.
   - Nothing on the input path recurses.
@@ -1418,8 +1499,8 @@ This follows ARIADNE_STDIO.md section 7. Its S1-S16 still hold, and these are ad
 | **TS-Q14** | ConPTY on Windows before 24H2 | (a) the system's conhost; (b) Microsoft's OpenConsole redistributable (MIT) from a cvcpkg recipe | **(a)**, and (b) only if the system's conhost's bugs show up in TS-1 |
 | **TS-Q15** | Where this is tracked | (a) state-exec-lang, where this document was recorded; (b) ariadne-stdio, where IO-9 is; (c) a workstream of its own | **(b)**: TS-1 and TS-2 are IO-9b's next steps |
 | **TS-Q16** | How tvterm's adapter arrives | (a) ported into `TerminalScreen`, with its MIT notice in `THIRD_PARTY_NOTICES.md`; (b) asked upstream for a core free of tvision's types, then packaged in cvcpkg; (c) a reference only, with our adapter written fresh | **Answered by Joe: port tvterm's adapter with its notice, and take tvterm itself as a dependency.** With libghostty-vt as the emulator (TS-Q1), the two answers are read together in 4.2.3. tvterm is linked in the tvision backend, and its adapter is ported onto libghostty-vt as `ScreenEmulator`, with tvterm's notice. An emulator of the same form over a terminal of its own is offered upstream. If that reading is wrong, 4.2.3's third part is what changes |
-| **TS-Q17** | Zig in cvcpkg | (a) `zig` to 0.17.1, with `ghostty` to 1.4.0 in the same change; (b) `zig` to 0.17.1, keeping a `zig015` for `ghostty` 1.3.1, as `llvm20` stays beside `llvm`; (c) a `zig017` beside `zig` 0.15.2 | **(a)**, as the zig recipe's own note asks: one Zig. (b) if ghostty 1.4.0's build needs work first (4.2.3) |
-| **TS-Q18** | libghostty-vt's build | (a) `ReleaseFast` without SIMD (`-Dsimd=false`): simdutf's and Highway's caches go, but aarch64 builds keep a `dc zva` cache, and it is much slower; (b) `ReleaseFast` with SIMD, as upstream asks packagers, with its CPU-feature caches named as an exception to the policy; (c) as (b), but `ReleaseSafe`, so a bug on untrusted bytes traps instead of being undefined | **(c)**, and (b) if TS-4's flood measurement shows `ReleaseSafe` costs too much. (a) doesn't reach zero process-wide state, and each cache is written once, from the CPU, the same in every app (4.2.3). The first recommendation was (a), before aarch64's cache was found |
+| **TS-Q17** | Zig in cvcpkg | (a) `zig` to 0.17.1, with `ghostty` to 1.4.0 in the same change; (b) `zig` to 0.17.1, keeping a `zig015` for `ghostty` 1.3.1, as `llvm20` stays beside `llvm`; (c) a `zig017` beside `zig` 0.15.2 | **Answered by Joe: (a), as recommended, with (b) while ghostty 1.4.0's build needs work.** It does: Ghostty 1.4.0 needs GTK 4.18 and libadwaita 1.7, which cvcpkg lacks, so (b) applies from the start, and `ghostty` moves once cvcpkg's GTK stack does (4.2.3) |
+| **TS-Q18** | libghostty-vt's build | (a) `ReleaseFast` without SIMD (`-Dsimd=false`): simdutf's and Highway's caches go, but aarch64 builds keep a `dc zva` cache, and it is much slower; (b) `ReleaseFast` with SIMD, as upstream asks packagers, with its CPU-feature caches named as an exception to the policy; (c) as (b), but `ReleaseSafe`, so a bug on untrusted bytes traps instead of being undefined | **Answered by Joe: (c), as recommended, and (b) if TS-4's flood measurement shows `ReleaseSafe` costs too much.** Either way the CPU-feature caches are an exception to the policy. `ReleaseSafe`'s checks cover the Zig code, not the C++ inside it, and it also links Zig's debug machinery (4.2.3). (a) would not have reached zero process-wide state, since its aarch64 cache stays on builds other than Apple's and MSVC's, and each cache is written once, from the CPU, the same in every app. The first recommendation was (a), before aarch64's cache was found |
 
 ## 9. Phases
 
@@ -1430,23 +1511,26 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
 | **TS-0** | This document | — | 1 |
 | **TS-1** | The pty mode in `cvc::process::Stream`. POSIX: the `openpty` configure check and the `posix_openpt` fallback, `setsid` and `TIOCSCTTY`, `TIOCSWINSZ`, the master as both ways, `EIO` as the end, SIGHUP by closing. Windows: ConPTY found at run time, the attribute, resize, the close on another thread, the job. Resize and signals (as typed, and `direct`). `proc_echo`'s tty mode; `ariadne_proc_test`'s cases on three systems | #2207 merged | 6-9 |
 | **TS-2** | The DSL: `proc-spawn`'s `tty`, `tty-resize`, `tty-signal`, `tty-close`. `allow-tty` lines, `--proc-allow-tty`, the `proc.tty` grant. `is_proc_verb`'s list. `TERM`. The migration refusal. Stubs in `cvc://testing/stubs.ari`; an `ari_tty_spawn` document test | IO-9b's parts 2-4; TS-1 | 4-6 |
-| **TS-3** | The emulator (4.2.3). In cvcpkg: Zig 0.17.1 (TS-Q17); a `libghostty-vt` recipe from its signed release and dependency tarballs, offline, a shared library on Linux, macOS, FreeBSD and Windows (GNU's ABI), built as TS-Q18 decides and without kitty graphics, its licences in `share/licenses/`; NetBSD and OpenBSD tried. In libcvc: `TerminalScreen` over it, with a userdata per session: cells, damage by update number for any number of viewers, the scrollback and its caps, the viewport, the selection and its text, the key, mouse, focus and paste encoders, the answers, TS-S5's filters; its notice in `THIRD_PARTY_NOTICES.md`; `fuzz_tty_screen` on a `ReleaseSafe` build, resizes included; `xterm-256color`'s entry checked with `infocmp` against what it parses; capture tests: byte files in, screens out | — (beside TS-1) | 7-12 |
-| **TS-4** | The `terminal:` widget: the schema, ARIADNE_SPEC.md and lint; `Backend::terminal` and its text form; ImGui and FTXUI drawing; the size that follows the focused widget; focus, the escape key, keys, the copy and paste keys, paste, mouse, the selection's gestures and copy; Ctrl-C and Ctrl-\ through to a focused terminal in tvision (`tvision_backend.cpp:1217-1221`), and how FTXUI receives Ctrl-C; `tty-screen` and `tty-expect`. The flood measurement: 64 KiB chunks against a frame's budget, and `ReleaseSafe`'s cost (TS-Q18). GL goldens, and tmux runs on FTXUI and tvision | TS-2, TS-3 | 7-11 |
+| **TS-3** | The emulator (4.2.3). In cvcpkg: `zig` to 0.17.1, with `ghostty` 1.3.1 kept on Zig 0.15.2 until its GTK stack moves (TS-Q17's (b)); a `libghostty-vt` recipe from its signed release and dependency tarballs, offline, a shared library on Linux, macOS, FreeBSD and Windows (GNU's ABI), `ReleaseSafe` with SIMD (TS-Q18) and without kitty graphics, its debug info kept, its licences in `share/licenses/`; NetBSD and OpenBSD tried. In libcvc: `TerminalScreen` over it, with a userdata per session: cells, damage by update number for any number of viewers, the scrollback and its caps, the viewport, the selection and its text, the key, mouse, focus and paste encoders, the answers, TS-S5's filters; its notice in `THIRD_PARTY_NOTICES.md`; the two exceptions written beside the policy (TS-Q1's wasm-mt, for libghostty-vt and tvterm; TS-Q18's CPU-feature caches); `fuzz_tty_screen` on that build, resizes included; `xterm-256color`'s entry checked with `infocmp` against what it parses; capture tests: byte files in, screens out | — (beside TS-1) | 8-13 |
+| **TS-4** | The `terminal:` widget: the schema, ARIADNE_SPEC.md and lint; `Backend::terminal` and its text form; ImGui and FTXUI drawing; the size that follows the focused widget; focus, the escape key, keys, the copy and paste keys, paste, mouse, the selection's gestures and copy; Ctrl-C and Ctrl-\ through to a focused terminal in tvision (`tvision_backend.cpp:1217-1221`), and how FTXUI receives Ctrl-C; `tty-screen` and `tty-expect`. The flood measurement: 64 KiB chunks against a frame's budget, on `ReleaseSafe` and on a local `ReleaseFast` build (TS-Q18). The recipe falls back if `ReleaseSafe` can't keep a chunk within a frame's budget where `ReleaseFast` does; TS-4 then switches it and adds the fuzz job's `ReleaseSafe` recipe (4.2.3), work its size doesn't count. GL goldens, and tmux runs on FTXUI and tvision | TS-2, TS-3 | 7-11 |
 | **TS-5** | ssh under a pty: the docs, the `BatchMode` lines, `SSH_AUTH_SOCK`, a test against cvcpkg's `sshd` on loopback | TS-2 | 2-3 |
 | **TS-6** | Serial: `serial-open`, `serial-set`, `serial-status`; the host's lines; the `serial.open` grant; Asio and each platform's extras; the exclusive open. Tests on a pty pair (POSIX); by hand on Windows | TS-2, for the session's shape | 6-9 |
 | **TS-7** | ssh, embedded: a libssh2 recipe; `ssh-open`; `--ssh-allow` with pins, `--ssh-known-hosts`, `--ssh-identity`; the agent; the host's prompts; the policy-checked connect; `window-change`, `signal`, the exit status; the limits. Tests against `sshd` | TS-2; TS-Q2 | 10-14 |
 | **TS-8** | Sandboxed documents: the sheet's `tty:`, `ssh:` and `serial:` rows; the kept grants; view-only and `drive`; the call gate; the badge | IO-9c, IO-5, TS-4 | 5-7 |
 | **TS-9** | Sharing a session through a room (IO-7), the widget in a browser on a shared session, and remote input that the session's owner grants. In the page, one of two forks: libghostty-vt's Emscripten archive (a recipe patch, single-threaded, and with atomics for arigl-web's wasm-mt; unproven, not sized), or the widget drawing cells the host sends (2-3 of these days) | IO-7, TS-4 | 7-11 |
-| **TS-10** | tvterm in the tvision backend (4.2.3). In cvcpkg: a `tvterm` recipe at `210eb235` against cvcpkg's `tvision`, static and position-independent, with five upstream-ready patches (a controller over the embedder's connection, no pty layer, no libvterm, tvision through pkg-config, a paste event), offered to magiblot. In libcvc: `ScreenEmulator`, tvterm's adapter ported onto `TerminalScreen` with tvterm's notice; a window whose body is one terminal shows tvterm's view in libcvc's `ContentWindow`; `App::idle`'s broadcast; command ids below 1000; tvterm's notice in `THIRD_PARTY_NOTICES.md`. tmux runs of a tvterm view | TS-4; tvision's notice entry (below) | 7-10 |
+| **TS-10** | tvterm in the tvision backend (4.2.3). In cvcpkg: a `tvterm` recipe at `210eb235` against cvcpkg's `tvision`, static and position-independent, with five upstream-ready patches (a controller over the embedder's connection, no pty layer, no libvterm, tvision through pkg-config, a paste event), offered to magiblot. In libcvc: `ScreenEmulator`, tvterm's adapter ported onto `TerminalScreen` with tvterm's notice; a window whose body is one terminal shows tvterm's view in libcvc's `ContentWindow`; `App::idle`'s broadcast; command ids below 1000; tvterm's notice in `THIRD_PARTY_NOTICES.md`. tmux runs of a tvterm view | TS-4 | 7-10 |
 
-- **Total for TS-1 to TS-10:** 61-92 engineer-days. The Emscripten archive of libghostty-vt is
+- **Total for TS-1 to TS-10:** 62-93 engineer-days. The Emscripten archive of libghostty-vt is
   not sized (TS-9).
-- **The shortest useful path** is TS-1 to TS-5, 26-41: a local shell and ssh in a widget, driven
+- **The shortest useful path** is TS-1 to TS-5, 27-42: a local shell and ssh in a widget, driven
   from clew, for local documents. TS-3 can run beside TS-1 and TS-2. TS-10 can run beside TS-5 to
   TS-9.
-- **Apart from these phases:** the entries `THIRD_PARTY_NOTICES.md` lacks today, for tvision,
-  FTXUI and Dear ImGui (4.2.1). They are a change of their own, and tvision's comes before TS-10
-  adds tvterm's.
+- **Apart from these phases:**
+  - `THIRD_PARTY_NOTICES.md`'s entries for tvision, FTXUI and Dear ImGui (4.2.1) landed in
+    transfix/libcvc#2231, so tvision's is there before TS-10 adds tvterm's.
+  - In cvcpkg, `ghostty` 1.4.0, after gtk4 4.18, libadwaita 1.7, pango 1.56 and wayland-protocols
+    1.41, with TS-Q17's fallback then dropped (4.2.3). It is the cvcpkg group's work and off
+    TS-3's path, since libghostty-vt needs Zig 0.17, not Ghostty 1.4.0: an estimate of 4-7 days.
 - **Work in flight this must not collide with:**
   - IO-9b's PRs: #2207, then the channel ends, the host handles, the verbs and `tee:`. They edit
     `cvc/core/process.*`, the schedulers and `proc_host.*`. TS-1 and TS-2 come after the PRs they
@@ -1454,8 +1538,10 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
   - IO-9c (`sandbox.cpp`, `sandbox_programs.cpp`) and IO-5 (the SH17 pipe) come before TS-8.
   - `ftxui_backend.cpp` and `ImGuiBackend.cpp` are edited often (themes, tooltip fonts). TS-4
     checks the open PRs when it starts, and TS-10 does the same for `tvision_backend.cpp`.
-  - In cvcpkg, TS-3's Zig reaches `ghostty` if TS-Q17's (a) is taken. Both recipes are the
-    cvcpkg group's, who see the change first.
+  - In cvcpkg, TS-3 moves `zig` and keeps `ghostty` 1.3.1 on 0.15.2 (TS-Q17's (b)); `ghostty`
+    1.4.0 comes after the GTK stack above. pango is also weasyprint's, and wayland-protocols
+    glfw's, SDL's and xkbcommon's. All are the cvcpkg group's, who see the change first. On
+    2027-01-01 no open pull request touched any of them.
   - ariadne-coverage: each new verb needs its coverage entry, stubs and a document test.
 
 ## 10. Unverified
@@ -1466,7 +1552,13 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
     Zig 0.15.2 made wasm single-threaded by default; 0.17's default was not read;
   - its GNU-ABI DLL beside libcvc's MSVC CRT. Upstream's CI runs a Visual Studio program against
     it, but not libcvc;
-  - how much slower it is without SIMD on a flood, and what `ReleaseSafe` costs (TS-Q18);
+  - what `ReleaseSafe` costs on a flood against `ReleaseFast` (TS-Q18). It also zeroes each new
+    page (`src/terminal/PageList.zig:775-781`), which the measurement includes;
+  - how much slower it is without SIMD, as TS-Q18's (a) says; nothing measured it;
+  - a `ReleaseSafe` shared library on Linux, macOS, FreeBSD and Windows. Upstream's CI builds
+    `ReleaseSafe` only for two freestanding targets (`test.yml:975-1020`). Zig's C sanitizer
+    default in `ReleaseSafe` for the library's own SIMD C++ off Windows, and whether that needs
+    ubsan_rt in a shared library, were not read;
   - the release and dependency tarballs' hashes, and that `release.files.ghostty.org` serves
     them. Neither was fetched;
   - its builds on NetBSD and OpenBSD, which its tiers don't list;
@@ -1475,7 +1567,7 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
 
   That it keeps no other process-wide state is a reading of the statics named in 4.2.3, and a
   checker's search of the top-level `var`s in its Zig sources, not a scan. Zig's standard
-  library's were not searched.
+  library's were not searched, including the panic and debug-I/O code `ReleaseSafe` links.
 - **libFuzzer on a prebuilt Zig library** likely gets no coverage inside it. That is an inference
   from how libFuzzer is instrumented; TS-3 sees what the fuzzer reaches. Upstream's AFL++ harness
   does get coverage, through LLVM bitcode (4.2.3).
@@ -1491,7 +1583,15 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
     reading of `termctrl.cc`.
   - Its statics are a reading of its sources, not a scan.
 - **Zig:** 0.17.1's binaries' hashes are from `index.json`, not rehashed, and their minisign
-  signatures are to be checked when they are pinned. Zig 0.17's LLVM was not read.
+  signatures are to be checked when they are pinned. Zig 0.17's LLVM was not read. Whether
+  `ghostty` 1.3.1's `zig ==0.15.2` build pin (`recipes/ghostty/recipe.yaml:63-65`) still installs
+  the published 0.15.2 once `zig` moves was not read. If it does, TS-Q17's (b) needs no `zig015`
+  recipe until 0.15.2 itself needs a new build.
+- **`ghostty` 1.4.0 in cvcpkg:** not built. Unproven: that GTK 4.18.x, its declared floor, is
+  enough; that its build escapes Zig 0.17's `--system` crash, since it builds in the cache it
+  fetched into (`recipes/ghostty/build.sh:61-63, 106`; `PACKAGING-LIBGHOSTTY.md:181-186`), which a
+  new, empty cache for the build step avoids; and that the builders reach codeberg.org for its
+  new `aro` package.
 - **libtsm's Windows build**, and whether its hash table can be replaced without a fork.
 - **`xterm-256color`** as the `TERM` that best matches libghostty-vt's repertoire, which has no
   Sixel (5.4). tvterm sets it,
@@ -1541,14 +1641,14 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
   ARIADNE_STDIO.md were read with `gh pr view` and `gh pr diff`.
 - **cvcpkg:** at first, the `recipes/` folder of a local checkout 478 commits behind master
   (openssh, openssh-win, openssl, perl, ftxui, tvision, imgui, rust). That checkout lacked the
-  `zig` and `ghostty` recipes. The revision read master, cy-pca/cvcpkg@592e7cdc, from the same
-  clone's `origin/master`:
+  `zig` and `ghostty` recipes. The second revision read master, cy-pca/cvcpkg@592e7cdc, from the
+  same clone's `origin/master`:
   - the recipe list;
   - `zig`, `ghostty`, `tvision`, `rust`, `go`, `llvm` and `llvm20`;
   - the recipe schema and the authoring docs;
   - the toolchain notes in `docs/roadmap/`.
-- **The revision's sources** (4.2.3, read on 2026-12-31 and 2027-01-01, with `gh api` and from
-  source archives unpacked, not built, in the session's scratch folder):
+- **The second revision's sources** (4.2.3, read on 2026-12-31 and 2027-01-01, with `gh api` and
+  from source archives unpacked, not built, in the session's scratch folder):
   - tvterm at `210eb235`:
     - `CMakeLists.txt`, `deps/CMakeLists.txt` and `.gitmodules`;
     - every header in `include/tvterm/`;
@@ -1566,6 +1666,26 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
     - `test.yml`, `release-lib-vt.yml` and `test/fuzz-libghostty/`.
   - Ghostty's `build.zig.zon` at `v1.4.0`; cy-pca/cvcpkg#475 and #478; Zig 0.15.2's
     `cmake/Findllvm.cmake` and `src/target.zig`.
+  - For Joe's answers to TS-Q17 and TS-Q18 (the third revision):
+    - cvcpkg at e885243d: its diff from 592e7cdc for `zig`, `ghostty`, `tvision`, `llvm`,
+      `llvm20` and the GTK recipes; the `zig`, `ghostty`, `gtk4`, `gtk4-src`, `libadwaita`,
+      `pango`, `wayland-protocols` and `llvm20` recipes; a search of every recipe's dependencies;
+      and its open pull requests, with `gh`;
+    - Ghostty at `v1.3.1` and `v1.4.0`: `build.zig.zon.json`, `PACKAGING.md`, `build.zig`,
+      `src/build/` and `src/apprt/gtk/{gtk,adw}_version.zig`; GTK's `meson.build` at 4.18.0,
+      4.18.6 and 4.20.0, pango's at 1.56.0 and libadwaita's `src/meson.build` at 1.7.0, from
+      GitHub's GNOME mirrors; Zig 0.17.1's `lib/std/fs.zig`, `lib/std/Io/File.zig`,
+      `lib/std/start.zig` and `src/print_env.zig`, from Codeberg;
+    - libghostty-vt at `vt-1.1.0`: `src/quirks_memset.zig`, `src/lib_vt.zig`,
+      `src/build/GhosttyZig.zig`, `GhosttyLibVt.zig` and `SharedDeps.zig`, `pkg/simdutf` and
+      `pkg/highway`'s `build.zig`, `src/simd/vt.cpp`, `src/terminal/PageList.zig`, `PACKAGING.md`,
+      `dist/libghostty-vt/README-windows.md` and `test.yml`;
+    - in libcvc, `VOLROVER-LIBRARY-PORTS-ROADMAP.md` §1.3 and section 9's item 5, and
+      `tools/singleton_scan/allowlist.txt`.
+    - Three checkers read that revision (the document's consistency, libghostty-vt's sources, and
+      the cvcpkg change's cost), and a fourth re-read their findings at their sources. Their
+      corrections are in it; the GTK floor and the `ReleaseSafe` facts were read again before
+      writing.
   - [Zig's download index](https://ziglang.org/download/index.json) and its signing key.
   - In libcvc: `tvision_backend.cpp`, the hosted API in `ftxui_backend.h`,
     `tools/singleton_scan/scan.py`, `THIRD_PARTY_NOTICES.md`'s Clipper2, MuJoCo, XmlRpc++ and
@@ -1582,11 +1702,11 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
     `src/*.c` for file-level statics and their uses;
   - [tvterm](https://github.com/magiblot/tvterm): its README, `COPYRIGHT`, the headers in
     `include/tvterm/`, and `source/tvterm-core/vtermemu.cc` and `pty.cc`; and its
-    [libvterm fork](https://github.com/magiblot/libvterm)'s commits (the revision read more,
+    [libvterm fork](https://github.com/magiblot/libvterm)'s commits (the second revision read more,
     above);
   - [libghostty-vt](https://github.com/ghostty-org/ghostty/blob/main/include/ghostty/vt.h), on `main`:
     `vt.h`, the names in `include/ghostty/vt/`, the top `CMakeLists.txt`, the CI's job list in
-    `.github/workflows/test.yml`, and the `vt-*` tags' dates (and, in the revision, above);
+    `.github/workflows/test.yml`, and the `vt-*` tags' dates (and, in the second revision, above);
   - [libtsm, Aetf's fork](https://github.com/Aetf/libtsm): `COPYING` and `LICENSE_htable`;
   - [libtmt](https://github.com/deadpixi/libtmt): its README;
   - [HexeTerminal](https://github.com/FredrikAleksander/HexeTerminal) and
