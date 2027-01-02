@@ -302,7 +302,11 @@ public:
                           host_sent_fn done);
   /// Take a host's parked send out of `key`'s FIFO: false when it is not there (it was told, or
   /// cancelled, already).
-  bool cancel_host(const std::string &key, std::uint64_t ticket);
+  bool cancel_host(const std::string &key, std::uint64_t ticket) {
+    return take_host(key, ticket).has_value();
+  }
+  /// The same, with what was parked.
+  std::optional<parked> take_host(const std::string &key, std::uint64_t ticket);
   /// Record in `e` that a host waits to receive: its ticket.
   std::uint64_t wait_host(entry &e, host_take_fn take);
   /// Take that back: false when `ticket` waits on `key` no more. Its bare entry goes too.

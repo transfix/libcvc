@@ -203,9 +203,16 @@ std::uint64_t channel_table::park_host(const std::string &key, value_t msg, std:
   return ticket;
 }
 
-bool channel_table::cancel_host(const std::string &key, std::uint64_t ticket) {
-  entry *const e = ticket != 0 ? find(key) : nullptr;
-  return e && std::erase_if(e->senders, [ticket](const parked &p) { return p.host == ticket; }) > 0;
+std::optional<channel_table::parked> channel_table::take_host(const std::string &key,
+                                                              std::uint64_t ticket) {
+  if (entry *const e = ticket != 0 ? find(key) : nullptr)
+    for (auto it = e->senders.begin(); it != e->senders.end(); ++it)
+      if (it->host == ticket) {
+        std::optional<parked> taken(std::move(*it));
+        e->senders.erase(it);
+        return taken;
+      }
+  return std::nullopt;
 }
 
 std::uint64_t channel_table::wait_host(entry &e, host_take_fn take) {

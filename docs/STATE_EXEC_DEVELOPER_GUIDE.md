@@ -2916,6 +2916,9 @@ host_receive_result m = sched.host_receive(key, [](const value_t *msg, const cha
   back. It is given one message, or the end, and then is over. A message that comes back from a
   receiver in another group that ended meanwhile reaches it too.
 - `cancel_host_send(key, ticket)` and `cancel_host_receive(key, ticket)` take either back.
+- `admit_host_send(key, ticket)` lets a parked send go at once, past the channel's capacity: for the
+  last of what a host sends, when what made it has ended and no reader may ever make room. The
+  capacity doesn't bound such sends, so the host does.
 - While either waits, the key's state can't be released, and a process with that channel can't move.
 - On a key homed in another exec group both answer `remote`, and nothing waits: a host serves a
   channel where it is homed.
