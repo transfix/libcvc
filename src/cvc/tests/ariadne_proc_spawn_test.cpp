@@ -113,6 +113,7 @@ struct Doc {
   std::mutex m;
   std::vector<std::string> lines;
   std::shared_ptr<void> log;
+  steady::duration pause = 2ms; // between two looks; Windows makes it 15 ms and more
   int asked = 0;
 
   explicit Doc(const ari::ProcHostConfig &config = any_echo()) {
@@ -147,7 +148,7 @@ struct Doc {
         return true;
       if (steady::now() >= end)
         return false;
-      std::this_thread::sleep_for(2ms);
+      std::this_thread::sleep_for(pause);
     }
   }
   // Start `body`, whose value (made a string) is kept at the key it returns.
@@ -418,6 +419,7 @@ TEST(ProcSpawn, ToAnUndeclaredChannelNeverStallsTheProgram) {
   ari::ProcHostConfig c = any_echo();
   c.limits.channel_capacity = 1024; // what one message carries at most
   Doc d(c);
+  d.pause = 0ms; // some 2000 messages, one a look
   EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"out\" \"2000000\")"
                   " (dict \"stdio\" (dict \"stdout\" (dict \"to\" \"log\")))))"),
             "0 - ended");
