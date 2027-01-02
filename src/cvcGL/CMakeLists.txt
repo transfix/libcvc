@@ -1358,9 +1358,12 @@ target_compile_definitions(cvcgl_imgui_tooltip PRIVATE
   CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 add_test(NAME cvcgl_imgui_tooltip COMMAND cvcgl_imgui_tooltip)
 # The main window's canvas's tooltip (§8.4): over a shape and no window, the canvas: widget's,
-# for the document's own canvas and an application's in front; over a window, none. No GL.
+# for the document's own canvas and an application's in front; over a window, none; a map's font:
+# in its face (copies of the bundled font under faces' names) and at its size. No GL.
 add_executable(cvcgl_imgui_main_canvas_tooltip test/cvcgl_imgui_main_canvas_tooltip.cpp)
 target_link_libraries(cvcgl_imgui_main_canvas_tooltip PRIVATE cvcGL)
+target_compile_definitions(cvcgl_imgui_main_canvas_tooltip PRIVATE
+  CVC_UI_FONTS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 add_test(NAME cvcgl_imgui_main_canvas_tooltip COMMAND cvcgl_imgui_main_canvas_tooltip)
 # A picture's badge: (§5.11): the picture dimmed and the text centred on it, on the window's draw
 # list, so a tap on the label is the picture's click. No window, no GL.
