@@ -2349,6 +2349,18 @@ bool async_scheduler::cancel_host_send(const std::string &key, std::uint64_t tic
   return true;
 }
 
+bool async_scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  check_not_in_kernel("async_scheduler::admit_host_send");
+  verify_pump_owner(*this, "async_scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_home(key, next->msg, /*uncapped=*/true, /*tee=*/true);
+  if (next->done)
+    next->done(true);
+  return true;
+}
+
 host_receive_result async_scheduler::host_receive(const std::string &key, host_take_fn take) {
   check_not_in_kernel("async_scheduler::host_receive");
   verify_pump_owner(*this, "async_scheduler::host_receive");
