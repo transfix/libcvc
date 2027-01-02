@@ -2770,7 +2770,8 @@ TEST_F(CvcCliTest, ExecParseArgsSaysItsPartAfterTheScriptsOutput) {
   EXPECT_EQ(0u, help.output.find("\"before\"\nusage: cvc exec -f ")) << help.output;
   auto bad = cvc("exec -f " + file + " --n many");
   EXPECT_EQ(2, bad.exit_code) << bad.output;
-  EXPECT_EQ(0u, bad.output.find("\"before\"\ncvc exec: " + file + ": --n: 'many' is not an int\n"
+  EXPECT_EQ(0u, bad.output.find("\"before\"\ncvc exec: " + file +
+                                ": --n: 'many' is not an int\n"
                                 "\nusage: cvc exec -f "))
       << bad.output;
   EXPECT_EQ(std::string::npos, (help.output + bad.output).find("after\"")) << bad.output;

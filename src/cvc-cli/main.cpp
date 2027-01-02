@@ -42,7 +42,7 @@
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/pose_stream.h>
-#include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/proc_host.h>   // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/script_args.h> // cvc exec: the script's argv and parse-args
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
@@ -104,7 +104,7 @@
 #include <cvc/state/state_exec/intrinsics.h> // cvc exec: the state intrinsics
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h>
-#include <cvc/state/state_exec/printer.h> // cvc exec --print
+#include <cvc/state/state_exec/printer.h>          // cvc exec --print
 #include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stdio_edge.h> // cvc exec: the script's stdin, stdout and stderr
