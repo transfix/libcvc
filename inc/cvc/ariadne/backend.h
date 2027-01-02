@@ -222,6 +222,9 @@ struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
   std::vector<double> lo, hi; // a band about the line: empty, or one each for each y
+  // Points the core added where the line crosses an x window's edge (ChartSpec::has_x_window):
+  // empty, or one flag for each y. Drawn, never read out or picked.
+  std::vector<char> edge;
   ChartLine line = ChartLine::Solid;
   int color = -1;       // a palette slot (`cN`); -1: the series' place in the list
   bool has_rgb = false; // `#rrggbb`: this colour rather than a slot's
@@ -245,6 +248,22 @@ struct ChartSpec {
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
   float height = 160.0f; // px, where the backend has pixels
+  // An x window (x_span:, x_view:): the x axis spans [x_lo, x_hi] whatever the data's extent, so
+  // a live series scrolls in from the right at one scale. The core has already cut each series to
+  // it, with a point at each edge a line crosses (ChartSeries::edge); y fits what shows.
+  bool has_x_window = false;
+  double x_lo = 0.0, x_hi = 0.0;
+  // x_zoom: the wheel over the plot zooms the window, a drag pans it, a double-click follows the
+  // newest x again (ChartEvent::view). `x_follow`: the window ends at the newest x; `x_first` and
+  // `x_last`: the data's x extent, which a zoom and a pan keep to.
+  bool x_zoom = false;
+  bool x_follow = false;
+  double x_first = 0.0, x_last = 0.0;
+  // overview: the chart is a range selector: the whole x extent (its series uncut, has_x_window
+  // false) under a brush over [x_lo, x_hi], the x_view's window (the extent, with none). Dragging
+  // the brush moves it, an edge resizes it, a press outside centres it there and a double-click
+  // follows the newest x again (ChartEvent::view).
+  bool overview = false;
   // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
   // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
   ChartDraw *draw = nullptr;
@@ -254,12 +273,17 @@ struct ChartSpec {
 struct ChartEvent {
   bool picked = false;
   double x = 0.0;
+  // x_zoom: the window the user asked for this frame (a zoom, a pan, a double-click): `span` wide,
+  // ending at the newest x when `follow`, else at `hi`. The core keeps it as the chart's view.
+  bool view = false;
+  double span = 0.0, hi = 0.0;
+  bool follow = true;
 };
 
-// The box a chart's data fills: x over the finite points of the series and the markers' x, y over
-// the finite values and bands (only those > 0 on a log axis, as their logs when `log`). `shown`
-// (one flag for each series; empty: all of them) leaves the hidden ones out. `ok` false: nothing
-// to show.
+// The box a chart's data fills: x over the finite points of the series and the markers' x (the
+// x window, where the spec has one), y over the finite values and bands (only those > 0 on a log
+// axis, as their logs when `log`). `shown` (one flag for each series; empty: all of them) leaves
+// the hidden ones out. `ok` false: nothing to show.
 struct ChartBounds {
   bool ok = false;
   double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
@@ -530,6 +554,9 @@ struct CanvasEvent {
   bool drag_started = false;        // a press on the box began this frame
   bool dragging = false;            // the press goes on, the pointer moved
   bool drag_ended = false;          // the press ended this frame
+  // The notches the wheel turned over the box this frame, + away from the user (up), where the
+  // spec takes the wheel (CanvasSpec::takes_wheel); else 0, and it scrolls the window as before.
+  float wheel = 0.0f;
   int button = 0;                   // from 1; 0 for none
   bool held = false;                // CV8c: the press that began on it goes on, dragged or not
   // CV8c: the press that began this frame (drag_started) is the user's how-manyth in a row at one
@@ -607,6 +634,12 @@ struct CanvasSpec {
   // in no window), and no text field has the keyboard, reach CanvasEvent::key: a selected node is
   // deleted under the pointer, and never by a key typed for another window or application.
   bool hover_keys = false;
+  // The wheel over the box is the canvas's (CanvasEvent::wheel): it does not scroll the window.
+  bool takes_wheel = false;
+  // Its identity where its label is not one (empty: the label): a chart's or a plot's title may be
+  // computed each frame (docs/ARIADNE.md §4), and a backend keys what it keeps (ImGui's id, a
+  // terminal's press, layout and picture) on this, so a title that changes keeps them.
+  std::string id;
   // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
   // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a
   // chart lays its axes out for the box it gets, and draws its crosshair under the pointer with
@@ -1207,9 +1240,11 @@ public:
   // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. No backend draws
   // it itself (CV8a, chart_draw.cpp): it is a canvas the line's width, its label beside it, that
   // reads out the value under the pointer, through Backend::canvas; its text form, where no
-  // picture is drawn, a text sparkline of the last 32 with the newest value and the range.
+  // picture is drawn, a text sparkline of the last 32 with the newest value and the range. ID is
+  // its identity (CanvasSpec::id): the title as written, where LABEL is the one computed this
+  // frame; null, LABEL.
   virtual void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                          const std::string &overlay, double height);
+                          const std::string &overlay, double height, const char *id);
   // Read-only curves (Kind::Chart), `spec.height` pixels tall where the backend has pixels; see
   // ChartSpec. Returns a pick when the user clicked an x. No backend draws it itself (CV8a,
   // chart_draw.cpp): the core lays out its axes, curves, markers, cursor and legend as canvases
@@ -1218,8 +1253,9 @@ public:
   // Backend::canvas. Its text form, where no picture is drawn: a heading with the x
   // range, a 32-column sparkline for each series binned on the shared x and y with its newest
   // value and its range, a gap for a column with no finite value, then a line for each marker and
-  // for the cursor, so every backend has one. Defined in chart_draw.cpp (its text form in
-  // chart_emit.cpp).
+  // for the cursor, so every backend has one. LABEL is the title as shown this frame (computed,
+  // where the document's is an expression); its canvases keep spec.draw's id whatever it reads.
+  // Defined in chart_draw.cpp (its text form in chart_emit.cpp).
   virtual ChartEvent chart(const char *label, const ChartSpec &spec);
   // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. No
   // backend draws it itself (CV8b, heatmap_draw.cpp): the core lays out its cells, labels, marks,

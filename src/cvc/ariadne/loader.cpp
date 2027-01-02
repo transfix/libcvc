@@ -2088,12 +2088,31 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   } else if (v) {
     ctx.warn("ari: chart '" + label + "' x_time: must be utc, local, a flag or a key — ignored");
   }
+  // x_span: the width of an x window ending at the newest x: a number, or a state path / computed
+  // expression read each frame. x_view: a key holding a view of it (span, hi).
+  if (const YAML::Node v = n["x_span"]; v && v.IsScalar()) {
+    double span = 0.0;
+    if (number_into(v, span) && !(span > 0.0 && std::isfinite(span)))
+      ctx.warn("ari: chart '" + label + "' x_span: must be > 0 — ignored");
+    else
+      w.x_span = v.Scalar();
+  } else if (v) {
+    ctx.warn("ari: chart '" + label + "' x_span: must be a number or a key — ignored");
+  }
+  w.x_view = str(n, "x_view");
+  w.x_zoom = flag(n, "x_zoom", false); // the wheel zooms the window, a drag pans it
+  // overview: a range selector, a strip of the whole extent with a brush on the x_view's window.
+  w.overview = flag(n, "overview", false);
+  if (w.overview && w.x_view.empty())
+    ctx.warn("ari: chart '" + label + "' overview: has no x_view: — it moves no other chart");
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
-  const double height = num(n, "height", 160.0);
+  const double dflt_height = w.overview ? 48.0 : 160.0;
+  const double height = num(n, "height", dflt_height);
   if (!(height > 0.0))
-    ctx.warn("ari: chart '" + label + "' height must be > 0 — 160");
-  w.plot_height = height > 0.0 ? height : 160.0;
+    ctx.warn("ari: chart '" + label + "' height must be > 0 — " +
+             std::to_string(static_cast<int>(dflt_height)));
+  w.plot_height = height > 0.0 ? height : dflt_height;
   w.on = action(n); // optional: fired after a pick's write
 }
 
@@ -7687,19 +7706,11 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     error = "ari: args: must be a map of name -> {type:, default:, help:, required:, positional:}";
     return out;
   }
-  bool optional_positional = false;
   for (const auto &kv : a) {
     ArgSpec spec;
     spec.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-    if (!valid_arg_name(spec.name)) {
-      error = "ari: args: '" + spec.name +
-              "' is not a valid argument name (a letter, then letters, digits, '-' or '_'; "
-              "'help' is reserved)";
-      return out;
-    }
-    if (std::any_of(out.begin(), out.end(),
-                    [&](const ArgSpec &x) { return x.name == spec.name; })) {
-      error = "ari: args: '" + spec.name + "' is declared more than once";
+    if (std::string why = check_arg_name(spec.name, out); !why.empty()) {
+      error = "ari: args: " + why;
       return out;
     }
     const YAML::Node &e = kv.second;
@@ -7728,41 +7739,18 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
       error = "ari: args." + spec.name + ": must be a type name or a map";
       return out;
     }
-    if (type == "string")
-      spec.type = ArgSpec::Type::String;
-    else if (type == "bool")
-      spec.type = ArgSpec::Type::Boolean;
-    else if (type == "int")
-      spec.type = ArgSpec::Type::Int;
-    else if (type == "float")
-      spec.type = ArgSpec::Type::Float;
-    else {
+    if (!arg_type_named(type, spec.type)) {
       error =
           "ari: args." + spec.name + ": unknown type '" + type + "' (string, bool, int or float)";
       return out;
     }
-    if (spec.has_default) {
-      std::string canonical;
-      if (!canonical_arg_value(spec.type, spec.default_value, canonical)) {
-        error = "ari: args." + spec.name + ": default '" + spec.default_value + "' is not " +
-                (spec.type == ArgSpec::Type::Int ? "an " : "a ") + arg_type_name(spec.type);
-        return out;
-      }
-      spec.default_value = canonical;
-      if (spec.required)
-        ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
-    }
-    if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Boolean) {
-        error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
-        return out;
-      }
-      const bool optional = !spec.required || spec.has_default;
-      if (!optional && optional_positional) {
-        error = "ari: args." + spec.name + ": a required positional cannot follow an optional one";
-        return out;
-      }
-      optional_positional = optional_positional || optional;
+    std::string note;
+    const std::string why = check_arg_rules(spec, out, note);
+    if (!note.empty())
+      ctx.warn("ari: args." + spec.name + ": " + note);
+    if (!why.empty()) {
+      error = "ari: args." + spec.name + ": " + why;
+      return out;
     }
     out.push_back(std::move(spec));
   }

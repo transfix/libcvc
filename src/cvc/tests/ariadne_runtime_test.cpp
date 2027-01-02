@@ -9673,6 +9673,59 @@ TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
                                                << mb.dump();
 }
 
+// §5.9 the Windows menu lists each window by the title its title bar shows: its bind:'s (a state
+// path, or an expression, read in the window's scope), else its label. nicotina's sign-in window
+// is labelled "Sign in to TX.WTF" and bound to the site it is for; its title bar names the site,
+// and so does the menu, in the document's own tree and per instance of a repeated mount.
+TEST(AriadneRuntime, WindowsMenuListsEachWindowByItsTitleBarsTitle) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.app.signin_title").value(std::string("Sign in to noc (noc.example)"));
+  st("ui.demo.status").value(std::string("up"));
+  Widget signin = window_with_id("Sign in to TX.WTF", "signin", true);
+  signin.bind = "app.signin_title";
+  Widget status = window_with_id("Status", "status", true);
+  status.bind = "(string.join (list \"Status:\" (state-get \"status\")) \" \")";
+  Widget unset = window_with_id("Plain", "plain", true);
+  unset.bind = "app.no_title"; // nothing there: its label
+  Widget site = window_with_id("TX.WTF", "app", true);
+  site.bind = "title"; // each instance's own
+  Widget sites = group({site});
+  sites.repeat = "(int 2)";
+  sites.scope = "includes.site";
+  sites.app_name = "Site";
+  st("ui.demo.includes.site.0.title").value(std::string("ann.example"));
+  rt.set_root(group({menubar({menu("File", {})}), signin, status, unset, sites}));
+  rt.render();
+  ASSERT_GE(log_index(mb, "begin_menu:Windows"), 0) << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:Sign in to noc (noc.example)")) << mb.dump();
+  EXPECT_FALSE(mb.saw("toggle:Sign in to TX.WTF")) << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:Status: up")) << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:Plain")) << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:ann.example")) << "instance 0's, in its scope\n" << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:TX.WTF")) << "instance 1 has none: its label\n" << mb.dump();
+  // It follows the title, as the title bar does.
+  st("ui.demo.app.signin_title").value(std::string("Sign in to other.example"));
+  st("ui.demo.includes.site.1.title").value(std::string("cy.example"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("toggle:Sign in to other.example")) << mb.dump();
+  EXPECT_TRUE(mb.saw("toggle:cy.example")) << mb.dump();
+  EXPECT_FALSE(mb.saw("toggle:TX.WTF")) << mb.dump();
+  // Picked by its title, it opens the window it names.
+  st("ui.demo.tree.signin.open").value(std::string("0"));
+  mb.click_toggle = "Sign in to other.example";
+  mb.log.clear();
+  rt.render();
+  mb.click_toggle.clear();
+  EXPECT_EQ(sval(app, "ui.demo.tree.signin.open"), "1");
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    ADD_FAILURE() << "nothing warns: " << e.text;
+}
+
 // §5.25 a mount's name: names its application, worked out each frame in the loader's scope: one
 // instance each with {i} filled in, and a name given twice told apart by a number. An instance
 // with no name keeps "<name> N".
@@ -18662,7 +18715,9 @@ root:
 
 // Run `program` as a program of the mount at `scope` (start_process with its chroot) and pump
 // frames until it ends: "" or why not.
-std::string run_in_mount(Runtime &rt, const std::string &scope, const std::string &program) {
+// `budget_ms`: kDiskWriteBudgetMs for a program that saves a credential to its store's file.
+std::string run_in_mount(Runtime &rt, const std::string &scope, const std::string &program,
+                         int budget_ms = 20000) {
   bool ended = false;
   std::string how = "unset";
   LaneProcess p;
@@ -18674,7 +18729,7 @@ std::string run_in_mount(Runtime &rt, const std::string &scope, const std::strin
     how = h;
   };
   rt.start_process(std::move(p));
-  return pump_until(rt, [&] { return ended; }, 20000) ? how : "timed out";
+  return pump_until(rt, [&] { return ended; }, budget_ms) ? how : "timed out";
 }
 
 } // namespace
@@ -18790,7 +18845,8 @@ TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
   const std::optional<NetAccess> own = cvc::ariadne::net_host_access(app, scope);
   ASSERT_TRUE(own && own->credentials);
   EXPECT_EQ(fs::path(own->credentials->path()), store);
-  ASSERT_EQ(run_in_mount(rt, scope, login_program(api)), "");
+  // The login saves the credential to `store`'s file, which a busy runner's disk can hold up.
+  ASSERT_EQ(run_in_mount(rt, scope, login_program(api), kDiskWriteBudgetMs), "");
   EXPECT_EQ(sval(app, "ui.shell.includes.nicotina.login.captured"), "true");
   std::ostringstream text;
   {

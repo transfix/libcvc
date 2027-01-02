@@ -1,5 +1,5 @@
 // pycvc_net.i — cvc::net, the connection engine (inc/cvc/net/net_engine.h;
-// docs/roadmap/ARIADNE_NET_ENGINE.md §2.7, parts N2 and N3), in pycvc as it is in C++.
+// docs/roadmap/ARIADNE_NET_ENGINE.md §2.7, parts N2 to N4), in pycvc as it is in C++.
 //
 // DIRECT WRAP: net_engine.h is %include'd, so Python has the engine's whole API under its C++
 // names: net_engine, engine_options, listener_options, framing, inbound_limits, conn_info,
@@ -7,8 +7,10 @@
 // net_event's types (close_reason_slow_reader, net_event.type_frames, framing.mode_delimiter, as
 // SWIG spells a C++ enum class), and N3's TLS: tls_options (listener_options.tls), tls_protocol
 // (tls_protocol_tls1_3), listener_options.detect_tls, conn_info's tls_* members, tls_available,
-// reload_tls, tls_keyprint and net_event.type_tls_reloaded. What Python needs beyond the C++ is
-// added here, no more:
+// reload_tls, tls_keyprint and net_event.type_tls_reloaded, and N4's clients: client_options,
+// client_tls_options (client_options.tls), tls_verify (tls_verify_ca_file),
+// net_event.type_connected and the client close reasons (close_reason_connect_failed,
+// close_reason_pin_mismatch). What Python needs beyond the C++ is added here, no more:
 //
 //  * BYTES. send, send_many and broadcast take any bytes-like object (bytes, bytearray, memoryview)
 //    or a str (sent as UTF-8), and copy it once, as the C++ does. framing.delimited also takes a
@@ -32,6 +34,11 @@
 //  * The GIL. wait() and poll() release it (wait() blocks); so do stop() and the engine's
 //    destruction, which join the I/O threads. set_notify(fn) takes a Python callable, which an I/O
 //    thread calls with the GIL taken: keep it tiny, or use the waker below.
+//  * connect(host, port, options=None, **fields) returns a net_client, the connection's id, at
+//    once (its connect runs on an I/O thread: `connected` or `closed` follows), and raises OSError
+//    (with the C++ error) for what is wrong before any I/O. client_options.address_filter stays
+//    C++. A net_client's asyncio callbacks (on_connect, on_frames, on_close, on_writable) run on
+//    the engine's loop as a listener's do (THE ASYNCIO LOOP, below).
 //  * net_engine.from_capsule(capsule): a host's engine (arisrvx's "cvc.net.net_engine",
 //    _arihost.net()), which Python uses and never destroys or stops.
 //
@@ -173,8 +180,9 @@ PyObject *frame_list(PyTypeObject *t, PyObject *owner, const cvc::net::net_event
 }
 
 // net_batch's event list for the asyncio waker, in delivery order:
-//   (accepts, frames, writables, closes, errors, reloads)
+//   (accepts, connects, frames, writables, closes, errors, reloads)
 //   accepts:   [(listener, conn, conn_info)], each conn_info made by `info_of`
+//   connects:  [(conn, conn_info)]: client connections now connected (their listener is 0)
 //   frames:    {listener: [(conn, [memoryview, ...]), ...]}, a connection once per listener, in the
 //              order its first frames came
 //   writables: [(listener, conn)]
@@ -185,19 +193,21 @@ PyObject *frame_list(PyTypeObject *t, PyObject *owner, const cvc::net::net_event
 PyObject *dispatch_lists(const cvc::net::net_batch &batch, PyTypeObject *frame_type,
                          PyObject *(*info_of)(const cvc::net::conn_info &)) {
   using T = cvc::net::net_event::type;
-  PyObject *owner = nullptr, *accepts = nullptr, *frames = nullptr, *writables = nullptr,
-           *closes = nullptr, *errors = nullptr, *reloads = nullptr, *out = nullptr;
+  PyObject *owner = nullptr, *accepts = nullptr, *connects = nullptr, *frames = nullptr,
+           *writables = nullptr, *closes = nullptr, *errors = nullptr, *reloads = nullptr,
+           *out = nullptr;
   // Where each connection's frame list is in its listener's list, so a connection's later frames
   // join its first entry.
   std::unordered_map<cvc::net::conn_id, PyObject *> conn_frames; // borrowed, from `frames`
   owner = new_owner(batch);
   accepts = PyList_New(0);
+  connects = PyList_New(0);
   frames = PyDict_New();
   writables = PyList_New(0);
   closes = PyList_New(0);
   errors = PyList_New(0);
   reloads = PyList_New(0);
-  if (!owner || !accepts || !frames || !writables || !closes || !errors || !reloads)
+  if (!owner || !accepts || !connects || !frames || !writables || !closes || !errors || !reloads)
     goto fail;
   for (const cvc::net::net_event &ev : batch.events) {
     PyObject *item = nullptr;
@@ -268,8 +278,15 @@ PyObject *dispatch_lists(const cvc::net::net_batch &batch, PyTypeObject *frame_t
       if (item == nullptr || PyList_Append(reloads, item) < 0)
         goto fail_item;
       break;
-    case T::connected: // a client connection's (N4): Python has no connect() yet
+    case T::connected: { // a client connection's (N4)
+      PyObject *info = info_of(ev.info);
+      if (info == nullptr)
+        goto fail;
+      item = Py_BuildValue("(KN)", static_cast<unsigned long long>(ev.conn), info);
+      if (item == nullptr || PyList_Append(connects, item) < 0)
+        goto fail_item;
       break;
+    }
     }
     Py_XDECREF(item);
     continue;
@@ -277,10 +294,11 @@ PyObject *dispatch_lists(const cvc::net::net_batch &batch, PyTypeObject *frame_t
     Py_XDECREF(item);
     goto fail;
   }
-  out = PyTuple_Pack(6, accepts, frames, writables, closes, errors, reloads);
+  out = PyTuple_Pack(7, accepts, connects, frames, writables, closes, errors, reloads);
 fail:
   Py_XDECREF(owner);
   Py_XDECREF(accepts);
+  Py_XDECREF(connects);
   Py_XDECREF(frames);
   Py_XDECREF(writables);
   Py_XDECREF(closes);
@@ -435,6 +453,9 @@ std::function<void()> notify_callback(PyObject *fn) {
 PYCVC_NET_VALUE(cvc::net::listener_options, cvc::net::framing, frames)
 PYCVC_NET_VALUE(cvc::net::listener_options, cvc::net::inbound_limits, limits)
 PYCVC_NET_VALUE(cvc::net::listener_options, cvc::net::tls_options, tls)
+PYCVC_NET_VALUE(cvc::net::client_options, cvc::net::framing, frames)
+PYCVC_NET_VALUE(cvc::net::client_options, cvc::net::inbound_limits, limits)
+PYCVC_NET_VALUE(cvc::net::client_options, cvc::net::client_tls_options, tls)
 PYCVC_NET_VALUE(cvc::net::net_event, cvc::net::conn_info, info)
 PYCVC_NET_VALUE(cvc::net::net_stats, cvc::net::net_counters, engine)
 PYCVC_NET_VALUE(cvc::net::net_stats, cvc::net::net_counters, clients)
@@ -498,11 +519,10 @@ PYCVC_NET_VALUE(cvc::net::net_stats::listener_stats, cvc::net::net_counters, cou
 %ignore cvc::net::net_engine::listen;
 %ignore cvc::net::net_engine::reload_tls; // reload_tls(listener, tls=None), below
 %ignore cvc::net::net_engine::set_notify(std::function<void()>);
-// Client connections (N4) come to Python later, with their own options' keywords.
+// Client connections (N4): connect(host, port, options=None, **fields), below. A client's
+// address_filter (called on an I/O thread) stays C++.
 %ignore cvc::net::net_engine::connect;
-%ignore cvc::net::client_options;
-%ignore cvc::net::client_tls_options;
-%ignore cvc::net::tls_verify;
+%ignore cvc::net::client_options::address_filter;
 %rename(_stop) cvc::net::net_engine::stop;
 // The payload overloads: Python bytes are copied once either way, by the string_view ones.
 %ignore cvc::net::net_engine::send(conn_id, payload);
@@ -535,6 +555,16 @@ PYCVC_NET_NOGIL(cvc::net::net_engine::~net_engine)
 %include "cvc/net/net_engine.h"
 
 %exception cvc::net::net_engine::_listen {
+  try {
+    $action
+  } catch (const std::system_error &e) {
+    PyErr_SetString(PyExc_OSError, e.what());
+    SWIG_fail;
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception cvc::net::net_engine::_connect {
   try {
     $action
   } catch (const std::system_error &e) {
@@ -580,6 +610,20 @@ PYCVC_NET_NOGIL(cvc::net::net_engine::~net_engine)
     return id;
   }
 
+  // The connection's id at once (the connect itself runs on an I/O thread: `connected`, or
+  // `closed` with why not, follows); std::system_error (OSError) with the engine's reason for what
+  // is wrong before any I/O (a stopped engine, TLS without libssl, a bad pin or CA file).
+  cvc::net::conn_id _connect(const std::string &host, std::uint16_t port,
+                             const cvc::net::client_options &options) {
+    std::string error;
+    const cvc::net::conn_id id = $self->connect(host, port, options, &error);
+    if (id == 0)
+      throw std::system_error(std::make_error_code(std::errc::invalid_argument),
+                              "net_engine.connect " + host + ":" + std::to_string(port) + ": " +
+                                  error);
+    return id;
+  }
+
   // reload_tls's two forms; std::system_error (OSError) with the engine's reason when they fail.
   void _reload_tls(cvc::net::listener_id listener) {
     std::string error;
@@ -616,6 +660,22 @@ PYCVC_NET_NOGIL(cvc::net::net_engine::~net_engine)
         elif fields:
             raise TypeError("net_engine.listen: give options or fields, not both")
         return net_listener(self._listen(options), self)
+
+    def connect(self, host, port, options=None, **fields):
+        """Connect to ``host`` (a name, or an IPv4 or IPv6 address) at ``port`` with ``options`` (a
+        client_options), or one made of ``fields`` (its members as keywords: name, frames,
+        max_frame, max_queued, limits, no_delay, flush_timeout, connect_timeout, tls). Returns a
+        net_client, the connection's id, at once: the resolution, the connect and any TLS handshake
+        happen on an I/O thread, then a ``connected`` event comes (net_event.type_connected, with
+        its conn_info), or ``closed`` with why it never was (connect_failed, connect_timeout,
+        resolve_failed, tls_handshake, tls_verify, pin_mismatch). Sends may be issued at once.
+        Raises OSError for what is wrong before any I/O (a stopped engine, TLS without libssl, a
+        pin that is not a keyprint, a CA file that does not load)."""
+        if options is None:
+            options = client_options(**fields)
+        elif fields:
+            raise TypeError("net_engine.connect: give options or fields, not both")
+        return net_client(self._connect(host, port, options), self)
 
     def reload_tls(self, listener, tls=None):
         """Load a TLS listener's certificate and key files again, or ``tls``'s (a tls_options, which
@@ -760,7 +820,8 @@ def _net_keywords(cls):
     cls.__init__ = __init__
 
 
-for _c in (engine_options, listener_options, inbound_limits, framing, tls_options):
+for _c in (engine_options, listener_options, inbound_limits, framing, tls_options, client_options,
+           client_tls_options):
     _net_keywords(_c)
 del _c
 
@@ -817,6 +878,43 @@ class net_listener(int):
         return self._on("tls_reload", fn)
 
 
+class net_client(int):
+    """A client connection's id (an int, as send, close and the rest take), and its asyncio
+    callbacks, each a decorator, run on the engine's loop as a listener's are: on_connect(conn,
+    info), on_frames(batch) ([(conn, [memoryview, ...])], this connection's), on_close(conn,
+    reason[, message]) and on_writable(conn). Register them in the same step as connect() (before
+    the loop runs again), so none of its events goes by first. After on_close its callbacks go."""
+
+    def __new__(cls, ident, engine):
+        self = super().__new__(cls, ident)
+        self.engine = engine
+        return self
+
+    def send(self, data):
+        """net_engine.send on this connection."""
+        self.engine.send(self, data)
+
+    def close(self, flush=True):
+        """net_engine.close on this connection."""
+        self.engine.close(self, flush)
+
+    def _on(self, what, fn):
+        _net_waker_of(self.engine).register_client(int(self), what, fn)
+        return fn
+
+    def on_connect(self, fn):
+        return self._on("connect", fn)
+
+    def on_frames(self, fn):
+        return self._on("frames", fn)
+
+    def on_close(self, fn):
+        return self._on("close", fn)
+
+    def on_writable(self, fn):
+        return self._on("writable", fn)
+
+
 def _net_arity(fn):
     import inspect
 
@@ -840,6 +938,7 @@ class _NetWaker:
         self.engine = engine
         self.loop = None
         self.callbacks = {}  # listener id -> {what: fn}
+        self.clients = {}  # client connection id -> {what: fn}
         self.tasks = set()
         self.thread = None
         self.closing = threading.Event()
@@ -855,11 +954,17 @@ class _NetWaker:
                 self._start()
 
     def register(self, listener, what, fn):
+        self._register(self.callbacks, listener, what, fn, "net_listener")
+
+    def register_client(self, conn, what, fn):
+        self._register(self.clients, conn, what, fn, "net_client")
+
+    def _register(self, table, key, what, fn, kind):
         if not callable(fn):
-            raise TypeError(f"net_listener.on_{what}: expected a callable")
+            raise TypeError(f"{kind}.on_{what}: expected a callable")
         with self.lock:
             entry = (fn, _net_arity(fn)) if what == "close" else (fn, 0)
-            self.callbacks.setdefault(listener, {})[what] = entry
+            table.setdefault(key, {})[what] = entry
             if self.loop is None:
                 import asyncio
 
@@ -867,7 +972,7 @@ class _NetWaker:
                     self.loop = asyncio.get_running_loop()
                 except RuntimeError:
                     raise RuntimeError(
-                        f"net_listener.on_{what}: no asyncio loop to run it on: call "
+                        f"{kind}.on_{what}: no asyncio loop to run it on: call "
                         "engine.attach_loop(loop) first (pycvc.ariadne's host.net is attached)"
                     ) from None
             self._start()
@@ -879,6 +984,7 @@ class _NetWaker:
             return
         self.closing.clear()
         self.thread = threading.Thread(target=self._wake, name="pycvc-net-waker", daemon=True)
+        _net_waker_threads.add(self.thread)
         self.thread.start()
 
     def close(self, timeout=5.0):
@@ -942,9 +1048,10 @@ class _NetWaker:
 
     def _deliver(self, batch, taken):
         try:
-            accepts, frames, writables, closes, errors, reloads = _net_batch_dispatch(
+            accepts, connects, frames, writables, closes, errors, reloads = _net_batch_dispatch(
                 batch, _pycvc._net_frame)
             cbs = self.callbacks
+            clients = self.clients
             refused = set()
             for listener, conn, info in accepts:
                 fn = cbs.get(listener, {}).get("accept")
@@ -956,7 +1063,17 @@ class _NetWaker:
                 if why:
                     refused.add(conn)
                     self.engine.close(conn, False)
+            for conn, info in connects:
+                fn = clients.get(conn, {}).get("connect")
+                if fn is not None:
+                    self._call(fn[0], conn, info)
+            for conn, fs in frames.get(0, ()):  # client connections' frames, each its own
+                fn = clients.get(conn, {}).get("frames")
+                if fn is not None:
+                    self._call(fn[0], [(conn, fs)])
             for listener, entries in frames.items():
+                if listener == 0:
+                    continue
                 fn = cbs.get(listener, {}).get("frames")
                 if fn is None:
                     continue
@@ -965,11 +1082,16 @@ class _NetWaker:
                 if entries:
                     self._call(fn[0], entries)
             for listener, conn in writables:
-                fn = cbs.get(listener, {}).get("writable")
+                table = clients.get(conn, {}) if listener == 0 else cbs.get(listener, {})
+                fn = table.get("writable")
                 if fn is not None:
                     self._call(fn[0], conn)
             for listener, conn, reason, message in closes:
-                fn = cbs.get(listener, {}).get("close")
+                if listener == 0:
+                    with self.lock:
+                        fn = self.clients.pop(conn, {}).get("close")
+                else:
+                    fn = cbs.get(listener, {}).get("close")
                 if fn is None:
                     continue
                 if fn[1] >= 3:
@@ -994,6 +1116,27 @@ class _NetWaker:
 
 
 _net_wakers = {}  # engine address -> _NetWaker
+
+
+import atexit as _net_atexit  # noqa: E402
+import weakref as _net_weakref  # noqa: E402
+
+_net_waker_threads = _net_weakref.WeakSet()  # every waker's thread, until it is gone
+
+
+def _net_close_wakers():
+    # At exit, while other threads may still take the GIL: each waker's thread ends (its wait()
+    # returns within 200 ms) and is joined, a stopped engine's too. One left running could drop
+    # the last reference to an engine during finalization, where the engine's destructor, which
+    # releases the GIL, would end the thread in std::terminate as it took it back.
+    for w in list(_net_wakers.values()):
+        w.closing.set()
+    for t in list(_net_waker_threads):
+        if t.is_alive():
+            t.join(5.0)
+
+
+_net_atexit.register(_net_close_wakers)
 
 
 def _net_waker_of(engine):

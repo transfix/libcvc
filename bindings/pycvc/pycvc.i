@@ -5023,6 +5023,14 @@ def register_intrinsics(env, ctx):
 // asyncio loop (docs/roadmap/ARIADNE_NET_ENGINE.md §2.7). pycvc.ariadne.net is the same names.
 %include "pycvc_net.i"
 
+// pycvc.HttpRequest, http_send, make_http_client and NetPolicy: cvc::net's HTTP client
+// (inc/cvc/net/http_client.h), each request with the GIL released.
+%include "pycvc_http.i"
+
+// pycvc.RunRequest and process_run: cvc::process::run, a program run to completion with no shell
+// (inc/cvc/core/process.h), with the GIL released while it runs.
+%include "pycvc_process.i"
+
 // pycvc.ari: an Ariadne document run from a Python program (Host; ARIADNE.md §9.3, §9.6), which
 // needs pycvc_gl only for a window or offscreen Host. Its source is bindings/pycvc/pymod/ari.py,
 // installed beside this module as _pycvc_ari.py; pycvc_gl.ariadne is the same module.
