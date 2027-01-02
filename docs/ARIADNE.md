@@ -6063,6 +6063,25 @@ The same params from the same directory name the same dataset: a relative path i
 documents in different directories get a dataset each. A host adds generators with
 `register_data_generator`.
 
+The built-in `real_place` makes the ground of a real place from public data, as a version 2 city
+bundle ([REAL-PLACES.md](roadmap/REAL-PLACES.md); terrain only so far):
+
+```yaml
+data:
+  austin:
+    generate: real_place
+    params:
+      bbox: { south: 30.25, west: -97.76, north: 30.27, east: -97.74 }   # WGS 84 degrees
+      cell_m: 1                                                          # the terrain's spacing
+```
+
+Its elevation is USGS 3DEP's, fetched under the rules a `uri:` is: the host's network must be on
+and its policy must allow `https://elevation.nationalmap.gov`, and a sandboxed document's request
+is refused. A reply is kept in the data cache, so a place fetched once builds again with the
+network off. A browser does not fetch it: make the bundle natively and load that by its `uri:`.
+The world's x and y are metres east and north of the box's centre, and `world.json`'s `geo` says
+where that is.
+
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
 `rev` one higher, and its `body:` is that dataset's world, as a data node's is.
@@ -6111,7 +6130,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 A host adds its own with `register_data_decoder`.
 
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
-`generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
+`generated_world` (core: a world, as a version 2 city bundle), `real_place` (core: a real place's
+ground, fetched from public data) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
