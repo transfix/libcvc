@@ -38,6 +38,7 @@
 #include <cvc/volume/level_set_params.h>
 #include <cvc/volume/volume.h>
 #include <filesystem>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
@@ -266,8 +267,8 @@ TEST_P(LevelSetIntrinsics, TheStartFormPublishesTheLabelsSoFar) {
   })) << key("job.status");
   EXPECT_EQ(key("job.busy"), "0");
   EXPECT_EQ(key("job.pid"), key("r.pid"));
-  // At most every 100 ms, so how many a run shows is the machine's; each is a label volume.
-  EXPECT_GE(seen.size(), 1u) << "a run of a good part of a second shows its labels";
+  // At most every 100 ms and, on a thread, between its chunks, so how many a run shows is the
+  // machine's (none when it is over in a chunk; the run below is not); each is a label volume.
   EXPECT_EQ(last, std::to_string(seen.size()));
   for (const auto &l : seen) {
     ASSERT_TRUE(l);
@@ -527,7 +528,6 @@ TEST(LevelSetComponent, RunsInTwoAppsAndPutsTheLabelsAsTheyCome) {
     } else {
       EXPECT_FALSE(a.output("regions", "phi_1"));
     }
-    EXPECT_GE(x.labels.size(), 2u) << "labels while it ran, then the result's";
     EXPECT_EQ(a.at("ls.info.iterations"), "8");
     EXPECT_EQ(a.at("ls.info.mode"), cvc::to_string(p.mode));
     EXPECT_EQ(a.at("ls.info.changed"), std::to_string(want.changed));
@@ -543,6 +543,31 @@ TEST(LevelSetComponent, RunsInTwoAppsAndPutsTheLabelsAsTheyCome) {
             << a.at("ls.info.list");
       }
     EXPECT_EQ(a.at("ls.info.phases"), std::to_string(phases));
+    // A long run shows its labels as they come, and Stop leaves the last.
+    const auto until = [&](const std::function<bool()> &f) {
+      const auto from = steady::now();
+      while (!f()) {
+        if (std::chrono::duration<double>(steady::now() - from).count() > 120.0)
+          return false;
+        a.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      return true;
+    };
+    a.set("ls.params.iterations", "5000");
+    a.be.click = "Run";
+    ASSERT_TRUE(until([&] { return a.output("regions", "labels") != labels; }))
+        << a.at("ls.status");
+    EXPECT_EQ(a.at("ls.busy"), "1") << a.at("ls.status");
+    a.be.click = "Stop";
+    ASSERT_TRUE(until([&] { return a.at("ls.busy") == "0"; })) << a.at("ls.status");
+    EXPECT_EQ(a.at("ls.status"), "cancelled");
+    a.tick();
+    const auto last = a.output("regions", "labels");
+    ASSERT_TRUE(last);
+    EXPECT_NE(last, labels);
+    EXPECT_EQ(last->XDim(), a.ct->XDim());
+    EXPECT_EQ(a.at("ls.info.iterations"), "8") << "the numbers stay the last whole run's";
     // The volume it read is as it was.
     ASSERT_TRUE(a.output("ct", "volume"));
     EXPECT_TRUE(same_voxels(*a.output("ct", "volume"), *a.ct));

@@ -744,6 +744,45 @@ void labels_from_elsewhere() {
   cvc::state::instance(a.app)("tool.labels").data(boost::any());
   a.d->tick(2);
   check(seg.shownLabels() == own, "taken away, the seeded result draws again");
+  put(a, first);
+  put(a, halves(a.app, N + 2, 6));
+  check(seg.shownLabels() == own && layer->isVisible(),
+        "labels of other dims do not hide the seeded result");
+  check(val(a.app, k + ".status").find("not drawn") != std::string::npos, "and the status says so",
+        val(a.app, k + ".status"));
+  // The key names nothing any more (a dataset closed), or is emptied.
+  for (const char *gone : {"/tool.nothing_here", ""}) {
+    set(a.app, k + ".source.labels", "/tool.labels");
+    put(a, first);
+    check(seg.shownLabels() == first, "the labels draw from their key");
+    set(a.app, k + ".source.labels", gone);
+    a.d->tick(2);
+    check(seg.shownLabels() == own, "a key that names nothing draws no labels of its own", gone);
+  }
+  set(a.app, k + ".source.labels", "/tool.labels");
+
+  // Another volume of the same dims elsewhere: the labels move with the planes.
+  one &b = apps[1];
+  put(b, halves(b.app, N, 12));
+  const auto moved_layer = b.g->segmentation().labelsOverlay(cvc::slice_axis::z);
+  const auto lowest_x = [&] {
+    double x = 1e30;
+    for (const auto &p : moved_layer->getGeometry()->points())
+      x = std::min(x, double(p[0]));
+    return x;
+  };
+  check(moved_layer && moved_layer->isVisible() && lowest_x() < 1.0,
+        "the second app's labels lie on its volume");
+  cvc::volume far_off = blobs(b.app);
+  far_off.boundingBox() = cvc::bounding_box(100.0, 0.0, 0.0, 100.0 + N - 1.0, N - 1.0, N - 1.0);
+  cvc::state::instance(b.app)("vols.b").data(
+      boost::any(std::make_shared<const cvc::volume>(far_off)));
+  for (int n = 0; n < 200 && lowest_x() < 90.0; ++n) {
+    b.d->tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  check(lowest_x() > 90.0, "with a volume of another box they move to it",
+        std::to_string(lowest_x()));
 
   if (!cvcgl_test::renderAvailable(a.app))
     return;
@@ -771,6 +810,20 @@ void labels_from_elsewhere() {
         "label 0 leaves the plane as it is");
   check(apart(one_c, clear) > 60 && apart(two_c, clear) > 60 && apart(one_c, two_c) > 60,
         "labels 1 and 2 each draw in a colour of their own");
+  // The palette has eight colours: label 9 is its first, darker.
+  const auto nine = std::make_shared<cvc::volume>(*first);
+  for (int z = 0; z < N; ++z)
+    for (int y = N / 2; y < N; ++y)
+      for (int x = 12; x < N; ++x)
+        (*nine)(x, y, z, 9);
+  put(a, nine);
+  a.d->tick();
+  const cvcgl_test::Frame f9 = cvcgl_test::grab(sr);
+  const auto p1 = cvcgl_test::toPx(sr, 22.0, 2.0, 12.0),
+             p9 = cvcgl_test::toPx(sr, 22.0, 22.0, 12.0);
+  const unsigned char *c1 = f9.at(int(p1[0]), int(p1[1])), *c9 = f9.at(int(p9[0]), int(p9[1]));
+  const int apart_9 = std::abs(c1[0] - c9[0]) + std::abs(c1[1] - c9[1]) + std::abs(c1[2] - c9[2]);
+  check(apart_9 > 15, "labels 1 and 9 differ too", std::to_string(apart_9));
 }
 
 // Rendered (offscreen): each class's labels show over the plane in its colour, the plane's grey

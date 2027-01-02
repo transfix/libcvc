@@ -8,7 +8,8 @@
 # next step. From on_tick, (level-set-step) puts what it makes on the same tree, as outputs of the
 # result dataset (data-put):
 #   labels        each voxel's phase (two_phase and higher_order: 1 inside, 0 outside; multiphase:
-#                 0 .. 2^functions - 1), after every step while the run goes on, and at its end
+#                 0 .. 2^functions - 1), as the run goes on (at most ten times a second) and at
+#                 its end
 #   phi           the level-set function at the end, whose isosurface at 0 is the boundary
 #                 (multiphase: function 0, and phi_1, phi_2, ... the others)
 # so a view of them draws the boundary as it moves. A volume_grid draws the labels over its slices,
@@ -18,7 +19,7 @@
 #       source: { data: ct }
 #       labels: { data: ct_regions }          # item labels
 # Each run replaces them (a multiphase run of fewer functions than the one before leaves that one's
-# last phi_<n>). A stopped run leaves the labels of its last step.
+# last phi_<n>). A stopped run leaves the last labels it showed.
 #
 # The parameters are level_set_params' (cvc/volume/level_set_params.h), under <job>.params.*, in
 # PP1's generated panel (cvc://components/params/level_set_panel.ari), seeded from the op's table
@@ -28,7 +29,7 @@
 #   level_set   the window
 #       args: data (volume)     the dataset whose volume is split (data.<data>.volume)
 #             result (regions)  the dataset the labels and functions go in: one of the app's own
-#                               (data-new), so the volume's other views do not redraw with each step
+#                               (data-new), so the volume's other views do not redraw as it runs
 #             job (level_set)   the state prefix of the job's keys: busy, stoppable, status,
 #                               progress, phase, pid, live, result (cvc/core/job_keys.h), params.*,
 #                               info.*
@@ -165,7 +166,7 @@ units:
           - button: Stop
             on: (job.cancel (int (state-get "{job}.pid")))
             enabled_when: (= (state-get "{job}.stoppable") "1")
-            tooltip: "end the run at its next step; the labels of its last step stay"
+            tooltip: "end the run at its next step; the last labels it showed stay"
           - button: Defaults
             on: (level-set-defaults "{job}")
             disabled_when: (= (state-get "{job}.busy") "1")

@@ -1008,6 +1008,16 @@ static int cmd_levelset(cvc::app &app, int argc, char **argv) {
     throw std::runtime_error("cvc levelset: " + pr.message());
 
   const std::string output = vm["output"].as<std::string>(), phi = vm["phi"].as<std::string>();
+  const int functions = pr.value.mode == cvc::level_set_mode::multiphase ? pr.value.functions : 1;
+  const auto phi_path = [&](int n) {
+    std::filesystem::path p(phi);
+    if (functions > 1)
+      p.replace_filename(p.stem().string() + "_" + std::to_string(n) + p.extension().string());
+    return p;
+  };
+  for (int n = 0; !phi.empty() && n < functions; ++n)
+    if (std::filesystem::weakly_canonical(phi_path(n)) == std::filesystem::weakly_canonical(output))
+      throw std::runtime_error("cvc levelset: --phi would write over the labels in " + output);
   cvc::level_set_stepper stepper(app, cvc::volume(app, vm["input"].as<std::string>()), pr.value);
   const double every = vm["seconds"].as<double>();
   auto last = std::chrono::steady_clock::now();
@@ -1025,11 +1035,9 @@ static int cmd_levelset(cvc::app &app, int argc, char **argv) {
   for (std::size_t n = 0; n < r.counts.size(); ++n)
     std::cout << "  " << n << ": " << r.counts[n] << " voxels, mean " << r.means[n] << "\n";
   for (std::size_t n = 0; !phi.empty() && n < r.fields.size(); ++n) {
-    std::filesystem::path p(phi);
-    if (r.fields.size() > 1)
-      p.replace_filename(p.stem().string() + "_" + std::to_string(n) + p.extension().string());
-    r.fields[n].write(p.string());
-    std::cout << "Wrote its level-set function to " << p.string() << "\n";
+    const std::string path = phi_path(int(n)).string();
+    r.fields[n].write(path);
+    std::cout << "Wrote its level-set function to " << path << "\n";
   }
   return 0;
 }

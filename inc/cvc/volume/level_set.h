@@ -65,7 +65,8 @@
 //     the right-hand difference along the face as 0, and multiphase started only its first
 //     function's faces as outside (the others' were uninitialised). Here every function's faces
 //     start outside, and a face voxel is updated like any other, its missing neighbours taken as
-//     itself;
+//     itself (higher_order's spline has coefficients of 0 past the faces, as the legacy's had);
+//   - the intensities are scaled in double, so a range far from 0 keeps its contrast;
 //   - a voxel at exactly 0 with a flat neighbourhood made the legacy's sweep divide 0 by 0;
 //     here it stays 0;
 //   - the functions are re-initialised once more at the end, so their isosurface at 0 is smooth:
@@ -162,7 +163,8 @@ struct level_set_result {
 
 // Segment `v`. Throws level_set_error for parameters that are not valid, a value that is not
 // finite, a volume of one value, or one too small for a starting ball; std::bad_alloc for one too
-// large (a run needs about 4 + 8 bytes a voxel for each function, 4 more in higher_order).
+// large (a run needs about 4 + 8 bytes a voxel for each function, 4 more in higher_order, and while
+// it makes the result another 4 for each function and 2 for the labels).
 level_set_result level_set_segmentation(app &ctx, const volume &v,
                                         const level_set_params &params = {});
 
@@ -193,7 +195,9 @@ public:
 
 private:
   struct impl;
+  struct shared; // cancel() and the live labels: kept apart from impl, which take() frees
   std::unique_ptr<impl> _impl;
+  std::shared_ptr<shared> _shared;
 };
 
 std::unique_ptr<result_job<level_set_result>> level_set_job(app &ctx, const volume &v,

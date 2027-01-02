@@ -1,7 +1,7 @@
 # component.ari — level_set_intrinsics_test's document: the level_set component
 # (cvc://components/volume/level_set.ari) over a volume the app makes (the test's generator, a ball
 # in noise), its job under `ls`. The test clicks Run once the volume is ready; on_tick puts the
-# labels in the app's own dataset `regions` after each step, and the level-set functions there at
+# labels in the app's own dataset `regions` as it runs, and the level-set functions there at
 # the end.
 
 meta:

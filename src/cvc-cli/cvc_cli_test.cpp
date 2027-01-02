@@ -3677,6 +3677,13 @@ TEST_F(CvcCliTest, LevelsetOfABall) {
   EXPECT_TRUE(std::filesystem::exists(path("m_0.rawiv")));
   EXPECT_TRUE(std::filesystem::exists(path("m_1.rawiv")));
 
+  // --phi naming the labels' file is refused before anything is written.
+  r = cvc("levelset \"" + in + "\" \"" + path("same.rawiv") + "\" --phi \"" + path("same.rawiv") +
+          "\"" + balls);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--phi would write over")) << r.output;
+  EXPECT_FALSE(std::filesystem::exists(path("same.rawiv")));
+
   auto bad = cvc("levelset \"" + in + "\" \"" + path("b.rawiv") + "\" --functions 9");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("functions")) << bad.output;

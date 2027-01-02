@@ -90,7 +90,7 @@ catalog:
     binds: "<prefix>.data.{data}.volume (read), <prefix>.data.{result}.labels, .phi and .phi_<n> (put) and <prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, live, result, shown, stored, params.*, info.*)"
     for: "VolumeRover2's MSLevelSet, HOLevelSet and MultiPhase segmentations (cvc::level_set_segmentation) on a volume the app holds (data.{data}.volume): two regions, or 2^n phases, of like values with a smooth boundary, run as segment.level-set-start beside the frame, with PP1's parameter panel, Run, Stop, Defaults and each phase's voxels and mean"
     args: { data: volume, result: regions, job: level_set, title: Level-set segmentation, id: level_set }   # defaults
-    note: "no node: call (level-set-step JOB RESULT) from on_tick, which puts the labels in the dataset RESULT (data-new makes one) after every step and at the end, and the level-set functions at the end (phi, its isosurface at 0 the boundary); a volume_grid draws them over its slices as they move (labels: { data: RESULT })"
+    note: "no node: call (level-set-step JOB RESULT) from on_tick, which puts the labels in the dataset RESULT (data-new makes one) as it runs and at the end, and the level-set functions at the end (phi, its isosurface at 0 the boundary); a volume_grid draws them over its slices as they move (labels: { data: RESULT })"
     demos: [level_set.ari]   # the Visible Human CT's body, the labels growing on the slices
   - component: hls_surface
     file: hls_surface.ari

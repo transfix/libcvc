@@ -98,6 +98,7 @@ public:
   void volumeChanged();
   // What grid.source.labels holds now (null: nothing).
   void setSourceLabels(std::shared_ptr<const cvc::volume> labels);
+  bool hasSourceLabels() const { return static_cast<bool>(m_sourceLabels); }
   // Drive the run (progress, live labels, the result when it ends), apply the keys, and redraw the
   // label layers and surfaces that changed. On the owner thread, after the planes' own tick.
   // Returns true when the drawing changed.
@@ -147,6 +148,7 @@ private:
   std::size_t m_surfaceKeys = 0;                           // grid.segment.surfaces.<n> written
 
   // grid.source.labels' volume, its labels' colours, and whether it came after the result.
+  bool fits(const cvc::volume &labels) const; // the grid's volume has these dims
   std::shared_ptr<const cvc::volume> m_sourceLabels;
   std::vector<cvc::segment_class_row> m_sourceRows;
   bool m_sourceLast = false;

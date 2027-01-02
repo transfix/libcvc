@@ -725,6 +725,16 @@ settings as a state subtree.
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.
+  - *what parity shows (2027-01-01), for Joe's decision:* every tool in §5.2 has a test in
+    arirov's parity run but V5, V7, V8 and V9, which wait for the licence ruling (§9 item 3).
+    - **VolumeRover2.** Its releases are built with `DISABLE_CGAL=ON`, without MMHLS and CUDA, so no
+      shipped VolumeRover2 has V5's, V7's or V8's tools. What it has that arirov lacks is V9's
+      aspect-ratio histograms of a hex mesh (arirov makes the mesh), beside §2.3's list.
+    - **The libraries under `src/`.** VolumeRover2 alone links them: volrover3 builds on the libcvc
+      SDK. The waiting ports and the A/B goldens read them from git history (`volrover.sha`), so
+      they need a tag, not a place on master.
+    - **volrover3.** arirov lacks its Tools › Signed distance function, Isosurface and Generate
+      (shapes), the thread monitor, and its example scripts but the L-system forest.
 - **AR4 a shared scene (M):** arirov's clients in one room on an arisrvx at paladin.sublevels.net,
   every client a guest with a stable id (its verified device tag): datasets pulled from the server
   and pushed back within roles and caps, a shared view, and following one another's cameras.

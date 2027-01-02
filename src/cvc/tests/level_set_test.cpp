@@ -16,6 +16,7 @@
 #include "resumable_harness.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -294,6 +296,42 @@ TEST(LevelSet, TheInputsUnitsDoNotMatter) {
   for (int k = 0; k < 2; ++k)
     if (x.counts[k])
       EXPECT_NEAR(y.means[k], x.means[k] / 1000.0 - 5.0, 1e-9);
+  // Far from 0, where float has no room for the values' differences, and across its whole range.
+  for (const auto &[scale, offset] : {std::pair(0.05, 1e9), std::pair(4e36, -4e38)}) {
+    for (std::size_t i = 0; i < 24u * 24u * 24u; ++i)
+      b(i, a(i) * scale + offset);
+    EXPECT_TRUE(same_voxels(x.labels, cvc::level_set_segmentation(app, b, p).labels))
+        << "times " << scale << " plus " << offset;
+  }
+}
+
+// cancel() and live_labels() may be called while another thread takes the result.
+TEST(LevelSet, CancelAndLiveLabelsWhileItIsTaken) {
+  cvc::app app;
+  const cvc::volume v = ball(app, 24, 7.0, 30.0, 200.0, 20.0);
+  const level_set_params p = small_start(level_set_mode::two_phase, 1);
+  const level_set_result want = cvc::level_set_segmentation(app, v, p);
+  for (int round = 0; round < 20; ++round) {
+    cvc::level_set_stepper s(app, v, p);
+    ASSERT_TRUE(s.step(0));
+    std::atomic<bool> reading{false}, taken{false};
+    std::thread other([&] {
+      while (!taken) {
+        s.cancel();
+        const auto l = s.live_labels();
+        if (l)
+          EXPECT_EQ(l->XDim(), 24u);
+        reading = true;
+      }
+    });
+    while (!reading)
+      std::this_thread::yield();
+    const level_set_result r = s.take();
+    taken = true;
+    other.join();
+    EXPECT_TRUE(same_voxels(r.labels, want.labels));
+    EXPECT_FALSE(s.live_labels()) << "let go of with the run";
+  }
 }
 
 // ---- T5: bad input -----------------------------------------------------------------------------
@@ -308,6 +346,10 @@ TEST(LevelSet, BadInputThrowsWithAUsefulMessage) {
   cvc::volume nan = v;
   nan(3, 4, 5, std::numeric_limits<double>::quiet_NaN());
   EXPECT_NE(run(nan, p).find("finite"), std::string::npos) << run(nan, p);
+  cvc::volume wide(app, v.voxel_dimensions(), cvc::Double, v.boundingBox());
+  wide(0, 0, 0, -1.5e308);
+  wide(1, 0, 0, 1.5e308);
+  EXPECT_NE(run(wide, p).find("too far apart"), std::string::npos) << run(wide, p);
   const std::string flat = run(ball(app, 24, 6.0, 5.0, 5.0, 0.0), p);
   EXPECT_NE(flat.find("value"), std::string::npos) << flat;
   level_set_params big = p;

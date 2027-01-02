@@ -132,7 +132,18 @@ std::shared_ptr<GeometryNode> VolumeGridSegmentation::labelsOverlay(cvc::slice_a
 std::shared_ptr<const cvc::volume> VolumeGridSegmentation::shownLabels() const {
   if (m_job && m_live && m_view.live)
     return m_live;
-  return m_sourceLast ? m_sourceLabels : m_labels;
+  return m_sourceLast && fits(*m_sourceLabels) ? m_sourceLabels : m_labels;
+}
+
+bool VolumeGridSegmentation::fits(const cvc::volume &l) const {
+  for (cvc::slice_axis a : {cvc::slice_axis::x, cvc::slice_axis::y, cvc::slice_axis::z}) {
+    const std::shared_ptr<VolumeSliceNode> plane = m_grid.slice(a);
+    if (const std::shared_ptr<cvc::slice_source> src = plane ? plane->source() : nullptr) {
+      const cvc::dimension &d = src->grid().dim;
+      return l.XDim() == d.xdim && l.YDim() == d.ydim && l.ZDim() == d.zdim;
+    }
+  }
+  return true; // no volume yet: nothing is drawn
 }
 
 void VolumeGridSegmentation::setSourceLabels(std::shared_ptr<const cvc::volume> labels) {
@@ -141,7 +152,8 @@ void VolumeGridSegmentation::setSourceLabels(std::shared_ptr<const cvc::volume> 
   m_sourceRows.clear();
   if (!m_sourceLabels)
     return;
-  // A colour for each label, as the classes of points are coloured; 0 is the background.
+  // A colour for each label, as the classes of points are coloured: the palette's eight, then the
+  // same eight darker each time round. 0 is the background.
   const double most = m_sourceLabels->max();
   const int rows = most > 0.0 ? static_cast<int>(std::min(most, 254.0)) + 1 : 1;
   for (int n = 0; n < rows; ++n) {
@@ -149,7 +161,8 @@ void VolumeGridSegmentation::setSourceLabels(std::shared_ptr<const cvc::volume> 
     r.visible = n > 0;
     if (n > 0) {
       const std::vector<double> c = cvc::point_class_palette(static_cast<std::size_t>(n - 1));
-      r.color = {c[0], c[1], c[2]};
+      const double shade = 1.0 / (1.0 + 0.35 * ((n - 1) / 8));
+      r.color = {c[0] * shade, c[1] * shade, c[2] * shade};
     }
     m_sourceRows.push_back(r);
   }
@@ -469,9 +482,14 @@ bool VolumeGridSegmentation::syncLayers() {
       const cvc::slice_grid &g = src->grid();
       want = lab->XDim() == g.dim.xdim && lab->YDim() == g.dim.ydim && lab->ZDim() == g.dim.zdim;
     }
-    const std::string sig = want ? common + '|' + std::to_string(static_cast<int>(sd->axis)) + ',' +
-                                       std::to_string(sd->index)
-                                 : std::string("hidden");
+    std::string sig = "hidden";
+    if (want) {
+      sig = common + '|' + std::to_string(static_cast<int>(sd->axis)) + ',' +
+            std::to_string(sd->index);
+      // Where the plane lies: another volume of the same dims may have another box.
+      for (int k = 0; k < 3; ++k)
+        sig += ',' + num(src->grid().lo(k)) + ',' + num(src->grid().hi(k));
+    }
     if (sig == m_layerSignature[ax])
       continue;
     m_layerSignature[ax] = sig;

@@ -32,8 +32,9 @@
 //   "counts", "means"   per phase, its voxels and their mean intensity: lists
 //   "mode", "iterations", "changed"
 //                       the mode's name, the steps taken, and the voxels the last one moved
-// A failure (a volume of one value or too small for a starting ball, a bad parameter) raises at the
-// call.
+// A bad parameter raises at the call. So does a volume of one value, or one too small for a
+// starting ball, from segment.level-set; -async raises that at the await, and -start writes it to
+// `target.status` ("error: ...").
 
 #ifndef CVC_VOLUME_LEVEL_SET_INTRINSICS_H
 #define CVC_VOLUME_LEVEL_SET_INTRINSICS_H

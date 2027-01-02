@@ -251,6 +251,12 @@ const char *to_string(level_set_mode m) {
   }
 }
 
+struct level_set_stepper::shared {
+  std::atomic<bool> cancel{false};
+  mutable std::mutex live_mutex;
+  std::shared_ptr<const volume> live;
+};
+
 struct level_set_stepper::impl {
   app *ctx;
   volume input;
@@ -280,10 +286,8 @@ struct level_set_stepper::impl {
 
   std::vector<unsigned char> labels;
   std::size_t changed = 0;
-  mutable std::mutex live_mutex;
-  std::shared_ptr<const volume> live;
 
-  std::atomic<bool> cancel{false};
+  std::shared_ptr<shared> shown = std::make_shared<shared>();
   bool failed = false;
   std::exception_ptr error;
   std::size_t units = 0;
@@ -349,10 +353,28 @@ struct level_set_stepper::impl {
 
   // normalizeVolume: to [0, 255].
   void normalise() {
+    if (!(hi > lo))
+      fail("the volume has one value only: there is nothing to tell apart");
+    if (quirks())
+      return normalise_as_legacy();
+    // In double, from the input: values far from 0 and close together (1e9 .. 1e9 + 20) are one
+    // value in float.
+    const double factor = 255.0 / (hi - lo);
+    if (!(factor > 0.0) || !std::isfinite(factor))
+      fail("the volume's values are too close together, or too far apart, to scale");
+    m.start({"normalising", g.lines(),
+             [this, factor](std::size_t u) {
+               for (std::size_t at = u * g.nx, end = at + g.nx; at < end; ++at)
+                 intensity[at] = float((input(at) - lo) * factor);
+             },
+             [this] { start_balls(); }});
+  }
+
+  void normalise_as_legacy() { // all in float
     const float low = lo, high = hi;
     const float factor = 255.0 / (high - low);
-    if (!(hi > lo) || !std::isfinite(factor))
-      fail("the volume has one value only: there is nothing to tell apart");
+    if (!(factor > 0.0f) || !std::isfinite(factor))
+      fail("the volume's values are too close together, or too far apart, to scale in float");
     m.start({"normalising", g.lines(),
              [this, low, factor](std::size_t u) {
                float *row = intensity.data() + u * g.nx;
@@ -664,8 +686,8 @@ struct level_set_stepper::impl {
              [this, then = std::move(then)] {
                auto v = std::make_shared<const volume>(label_volume());
                {
-                 std::lock_guard<std::mutex> lock(live_mutex);
-                 live = std::move(v);
+                 std::lock_guard<std::mutex> lock(shown->live_mutex);
+                 shown->live = std::move(v);
                }
                then();
              }});
@@ -749,7 +771,7 @@ struct level_set_stepper::impl {
 };
 
 level_set_stepper::level_set_stepper(app &ctx, const volume &v, level_set_params params)
-    : _impl(std::make_unique<impl>(ctx, v, std::move(params))) {}
+    : _impl(std::make_unique<impl>(ctx, v, std::move(params))), _shared(_impl->shown) {}
 level_set_stepper::~level_set_stepper() = default;
 level_set_stepper::level_set_stepper(level_set_stepper &&) noexcept = default;
 level_set_stepper &level_set_stepper::operator=(level_set_stepper &&) noexcept = default;
@@ -759,7 +781,7 @@ bool level_set_stepper::step(std::size_t budget) {
     return true;
   impl &m = *_impl;
   if (m.failed) {
-    if (m.cancel.load(std::memory_order_acquire))
+    if (m.shown->cancel.load(std::memory_order_acquire))
       return true;
     std::rethrow_exception(m.error);
   }
@@ -768,7 +790,7 @@ bool level_set_stepper::step(std::size_t budget) {
   try {
     std::size_t left = budget == 0 ? SIZE_MAX : budget;
     while (left > 0) {
-      if (m.cancel.load(std::memory_order_acquire)) {
+      if (m.shown->cancel.load(std::memory_order_acquire)) {
         m.error = std::make_exception_ptr(level_set_error("level_set: cancelled"));
         m.failed = true;
         m.let_go();
@@ -836,15 +858,15 @@ std::string level_set_stepper::status() const {
 }
 
 void level_set_stepper::cancel() {
-  if (_impl)
-    _impl->cancel.store(true, std::memory_order_release);
+  if (_shared)
+    _shared->cancel.store(true, std::memory_order_release);
 }
 
 std::shared_ptr<const volume> level_set_stepper::live_labels() const {
-  if (!_impl)
+  if (!_shared)
     return nullptr;
-  std::lock_guard<std::mutex> lock(_impl->live_mutex);
-  return _impl->live;
+  std::lock_guard<std::mutex> lock(_shared->live_mutex);
+  return _shared->live;
 }
 
 level_set_result level_set_stepper::take() {
@@ -853,6 +875,10 @@ level_set_result level_set_stepper::take() {
   if (!_impl || !_impl->ready)
     throw level_set_error("level_set: take() before the stepper is done");
   level_set_result r = std::move(*_impl->result);
+  {
+    std::lock_guard<std::mutex> lock(_shared->live_mutex);
+    _shared->live.reset();
+  }
   _impl.reset();
   return r;
 }

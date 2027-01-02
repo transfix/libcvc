@@ -6,7 +6,7 @@
 # Starting balls all over the volume grow, merge and move until each side of the boundary holds like
 # values. The run starts by itself, as a job beside the frame, and the phases draw over the slices
 # as they move: the component (cvc://components/volume/level_set.ari) puts the labels in the
-# dataset `regions` after each step, and the grid's `labels:` draws them there. At the end the
+# dataset `regions` as it runs, and the grid's `labels:` draws them there. At the end the
 # boundary itself, the level-set function's surface at 0, shows in the window on the right.
 #
 # In the Level-set window, set mode to multiphase with 2 functions for four phases (bone, soft
