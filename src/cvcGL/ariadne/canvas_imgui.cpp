@@ -759,6 +759,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
       ev.key = "Backspace";
   }
   ev.input = true; // prims_for gets this whole event
+  // The wheel over a box that takes it is its own: its window does not scroll with it.
+  if (spec.takes_wheel && ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY))
+    ev.wheel = io.MouseWheel;
   if (spec.interactive)
     keepTouchDrag();
 

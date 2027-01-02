@@ -286,6 +286,57 @@ int main() {
     chk(wst("ui.seek").value() == "30",
         "held at the view's hi, the window's middle is 30 (" + wst("ui.seek").value() + ")");
   }
+  // x_zoom: the wheel over the plot zooms its window, and the window it is in keeps its scroll
+  // (the chart stays put); without x_zoom the same wheel scrolls that window. A drag pans the
+  // window (its view's hi set); a double-click follows the newest x again.
+  for (const bool zoom : {true, false}) {
+    ari::Widget zc = ari::chart("Zoom", "", {{"ramp", "ramp", ""}}, 120.0);
+    zc.x_span = "40";
+    zc.x_view = "view";
+    zc.x_zoom = zoom;
+    std::vector<ari::Widget> kids{zc};
+    for (int i = 0; i < 40; ++i)
+      kids.push_back(ari::text("row " + std::to_string(i)));
+    ari::Widget zw = ari::window("Zooming", kids);
+    zw.has_pos = true;
+    zw.size.w = {ari::Unit::Px, 600.0f};
+    zw.size.h = {ari::Unit::Px, 300.0f};
+    Session zs(zw);
+    cvc::state &zst = cvc::state::instance(zs.app);
+    zst("ui.ramp.x").value("0,10,20,30,40,50,60,70,80,90,100");
+    zst("ui.ramp.y").value("0,1,2,3,4,5,6,7,8,9,10");
+    for (int f = 0; f < 3; ++f)
+      zs.frame();
+    const ImVec2 zmid(0.5f * (zs.be.canvas_min.x + zs.be.canvas_max.x),
+                      0.5f * (zs.be.canvas_min.y + zs.be.canvas_max.y));
+    const float top = zs.be.canvas_min.y;
+    zs.move(zmid);
+    ImGui::GetIO().AddMouseWheelEvent(0.0f, -1.0f); // a notch towards the user: out
+    zs.frame();
+    zs.frame();
+    if (zoom) {
+      chk(zst("ui.view.span").value() == "50",
+          "x_zoom: a notch out widens the window by 1.25 (" + zst("ui.view.span").value() + ")");
+      chk(std::fabs(zs.be.canvas_min.y - top) < 0.5f, "... and its window does not scroll");
+      zs.move(zmid);
+      ImGui::GetIO().AddMouseButtonEvent(0, true);
+      zs.frame();
+      zs.move(ImVec2(zmid.x + 60.0f, zmid.y));
+      zs.frame();
+      ImGui::GetIO().AddMouseButtonEvent(0, false);
+      zs.frame();
+      const std::string hi = zst("ui.view.hi").value();
+      chk(!hi.empty() && std::stod(hi) < 100.0,
+          "a drag right pans to older x and holds it (" + hi + ")");
+      zs.click(zmid);
+      zs.click(zmid);
+      chk(zst("ui.view.hi").value().empty(), "a double-click follows the newest x again");
+    } else {
+      chk(zst("ui.view.span").value().empty(), "without x_zoom the wheel zooms nothing");
+      chk(zs.be.canvas_min.y < top - 0.5f,
+          "... and scrolls the window (" + std::to_string(top - zs.be.canvas_min.y) + " px)");
+    }
+  }
   // A labelled plot's tooltip: its own `tooltip:`, and the value under the pointer where the plot
   // is too low to draw it. Over the graph and over the label, as on one item.
   for (const bool own : {true, false}) {

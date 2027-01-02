@@ -713,6 +713,7 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   x_time: utc                  # optional: x is Unix seconds, shown as times (utc | local)
   x_span: 1800                 # optional: the last 30 minutes, ending at the newest x
   x_view: views.loss           # optional: the view in state (span, hi), to share or hold still
+  x_zoom: true                 # optional: the wheel zooms the window, a drag pans it
   cursor: play.t               # a vertical play-head at this x
   pick: play.seek              # a click writes the nearest x here, then on: runs
   on: seek
@@ -801,6 +802,19 @@ cursor: Dec 08 14:45 UTC
     repeat: (int (state-get "hosts.n"))
   ```
 
+- **`x_zoom: true`** lets the user scale and move the window on the chart itself. The wheel over
+  the plot (a trackpad's pinch, in a browser) zooms the span by 1.25 a notch: about the x under
+  the pointer, or, while the window follows the newest x, keeping its right edge there. The span
+  stays between a thousandth of the data's x extent and all of it. A drag pans the window, which
+  holds it still, until its right edge is dragged back to the newest x. A double-click follows the
+  newest x again. The view goes to the `x_view` (its `span`, and its `hi`, empty while following),
+  so every chart sharing it moves together, and the document reads it like any key. A chart with
+  no `x_view` keeps its view in the Runtime, by the chart. The wheel over such a chart is its own:
+  the window it is in does not scroll under the pointer, which is why `x_zoom` is off by default
+  (a long list of charts scrolls past them). A click is still a `pick:`; a drag is no click. ImGui
+  (and arigl-web) and a terminal that draws the chart as a picture take the wheel, the drag and
+  the double-click; the text chart takes none, and the document's own controls on the `x_view`
+  still work there.
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.

@@ -1434,6 +1434,10 @@
           "$ref": "#/$defs/string",
           "description": "A key holding the chart's view: <x_view>.span (over x_span) and <x_view>.hi, a right edge that holds the window still (empty: it follows the newest x)."
         },
+        "x_zoom": {
+          "$ref": "#/$defs/flag",
+          "description": "The wheel over the plot zooms the x window, a drag pans it (holding it still) and a double-click follows the newest x again, written to the x_view."
+        },
         "cursor": {"$ref": "#/$defs/string"},
         "pick": {"$ref": "#/$defs/string"},
         "height": {"type": "number", "exclusiveMinimum": 0},

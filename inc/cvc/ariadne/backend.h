@@ -253,6 +253,12 @@ struct ChartSpec {
   // it, with a point at each edge a line crosses (ChartSeries::edge); y fits what shows.
   bool has_x_window = false;
   double x_lo = 0.0, x_hi = 0.0;
+  // x_zoom: the wheel over the plot zooms the window, a drag pans it, a double-click follows the
+  // newest x again (ChartEvent::view). `x_follow`: the window ends at the newest x; `x_first` and
+  // `x_last`: the data's x extent, which a zoom and a pan keep to.
+  bool x_zoom = false;
+  bool x_follow = false;
+  double x_first = 0.0, x_last = 0.0;
   // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
   // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
   ChartDraw *draw = nullptr;
@@ -262,6 +268,11 @@ struct ChartSpec {
 struct ChartEvent {
   bool picked = false;
   double x = 0.0;
+  // x_zoom: the window the user asked for this frame (a zoom, a pan, a double-click): `span` wide,
+  // ending at the newest x when `follow`, else at `hi`. The core keeps it as the chart's view.
+  bool view = false;
+  double span = 0.0, hi = 0.0;
+  bool follow = true;
 };
 
 // The box a chart's data fills: x over the finite points of the series and the markers' x (the
@@ -538,6 +549,9 @@ struct CanvasEvent {
   bool drag_started = false;        // a press on the box began this frame
   bool dragging = false;            // the press goes on, the pointer moved
   bool drag_ended = false;          // the press ended this frame
+  // The notches the wheel turned over the box this frame, + away from the user (up), where the
+  // spec takes the wheel (CanvasSpec::takes_wheel); else 0, and it scrolls the window as before.
+  float wheel = 0.0f;
   int button = 0;                   // from 1; 0 for none
   bool held = false;                // CV8c: the press that began on it goes on, dragged or not
   // CV8c: the press that began this frame (drag_started) is the user's how-manyth in a row at one
@@ -615,6 +629,8 @@ struct CanvasSpec {
   // in no window), and no text field has the keyboard, reach CanvasEvent::key: a selected node is
   // deleted under the pointer, and never by a key typed for another window or application.
   bool hover_keys = false;
+  // The wheel over the box is the canvas's (CanvasEvent::wheel): it does not scroll the window.
+  bool takes_wheel = false;
   // Its identity where its label is not one (empty: the label): a chart's or a plot's title may be
   // computed each frame (docs/ARIADNE.md §4), and a backend keys what it keeps (ImGui's id, a
   // terminal's press, layout and picture) on this, so a title that changes keeps them.

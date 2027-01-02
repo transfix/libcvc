@@ -2904,6 +2904,8 @@ struct Runtime::Impl {
   std::unordered_map<std::string, ChartCache> chart_caches;
   // The series each chart's legend hides, by the chart's key (never swept; ChartContext::hidden).
   std::unordered_map<std::string, std::unordered_set<std::string>> chart_hidden;
+  // x_zoom's view of each chart with no x_view (ChartContext::views), kept as chart_hidden is.
+  std::unordered_map<std::string, ChartView> chart_views;
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
@@ -6857,6 +6859,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,
                      chart_hidden,
+                     chart_views,
                      chart_frame};
     emit_chart(ctx, w);
     break;

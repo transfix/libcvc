@@ -747,7 +747,9 @@ struct WidgetNode {
   // state path or computed expression read each frame whose value says which. `x_span` is the
   // width of an x window ending at the newest x (a number, or a state path or computed expression
   // read each frame; "" none), and `x_view` a state key holding a view of it (<x_view>.span over
-  // x_span; <x_view>.hi, a right edge that holds it still).
+  // x_span; <x_view>.hi, a right edge that holds it still). `x_zoom`: the wheel over the plot zooms
+  // the window, a drag pans it and a double-click follows the newest x again, into the x_view (or
+  // a view the Runtime keeps for the chart, without one).
   std::vector<ChartSeriesBind> chart_series;
   std::string log_y = "0";
   ChartLegend legend = ChartLegend::Top;
@@ -755,6 +757,7 @@ struct WidgetNode {
   std::string x_time;
   std::string x_span;
   std::string x_view;
+  bool x_zoom = false;
   std::string cursor;
   std::string pick;
 
@@ -1262,7 +1265,7 @@ inline Widget plot(std::string label, std::string bind, double lo = 0.0, double 
 
 // Read-only curves (Kind::Chart): the plot subtree at `bind` (host.set_plot's), and/or `series`
 // entries, `height` pixels tall where the backend has pixels. Set log_y / legend / x_label /
-// x_time / x_span / x_view / cursor / pick on the result.
+// x_time / x_span / x_view / x_zoom / cursor / pick on the result.
 inline Widget chart(std::string label, std::string bind, std::vector<ChartSeriesBind> series = {},
                     double height = 160.0) {
   Widget w;

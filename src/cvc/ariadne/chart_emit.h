@@ -34,10 +34,19 @@ namespace ariadne {
 struct ChartXWindow {
   bool on = false;
   double lo = 0.0, hi = 0.0;
+  bool follow = false; // it ends at the newest x
   bool operator==(const ChartXWindow &o) const {
     return on == o.on && (!on || (lo == o.lo && hi == o.hi));
   }
   bool operator!=(const ChartXWindow &o) const { return !(*this == o); }
+};
+
+// The view x_zoom keeps for a chart with no x_view (the Runtime keeps it by the chart's key, as it
+// does the series its legend hides): a span > 0, and a right edge unless it follows.
+struct ChartView {
+  double span = 0.0;
+  bool follow = true;
+  double hi = 0.0;
 };
 
 // One chart instance's parse cache (keyed by the instance: its resolved bind, label and series
@@ -53,8 +62,8 @@ struct ChartCache {
   std::vector<ChartMarker> markers;
   bool log_y = false;
   bool built = false;
-  bool has_newest = false; // the sources' largest finite x, where a following x window ends
-  double newest_x = 0.0;
+  bool has_newest = false; // the sources' x extent: where a following x window ends (newest)
+  double newest_x = 0.0, oldest_x = 0.0;
   ChartXWindow window;    // the x window the spec's series were cut to
   ChartSpec spec;         // what the backend is handed
   ChartDraw draw;         // what its drawing keeps (spec.draw; CV8a)
@@ -75,6 +84,8 @@ struct ChartContext {
   // The series each chart's legend hides, by the chart's key: never swept, so a chart drawn again
   // after a while (its window closed and opened) still hides them (CV8a; ChartDraw::hidden).
   std::unordered_map<std::string, std::unordered_set<std::string>> &hidden;
+  // The view x_zoom keeps for each chart with no x_view, by the chart's key; never swept either.
+  std::unordered_map<std::string, ChartView> &views;
   std::uint64_t frame = 0;
 };
 
