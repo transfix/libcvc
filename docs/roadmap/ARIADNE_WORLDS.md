@@ -1171,6 +1171,50 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `WorldVehicles::set_movers`, which a holon running the world fills with its avatars before
   each step; a car on `nav@1` swings 3.1 m past a person standing in its lane and drives on,
   where without avoiding it carries them 34 m down the road (`AriadneOneWorld`).
+- **Who is sent the entities' poses.** Every participant of the room (the roster) is a viewer of
+  the pose stream (`room_pose_relay`), sent the entities in its area of interest (section 18.7).
+  **Built (2026-12-25): watchers.** A host that only draws the room's vehicles, a `relay:`
+  document's with `entities: true` (ARIADNE.md section 9.8.3), is a viewer without being a
+  participant: its session writes its own `conf.rooms.<room>.participants.<pid>.watch.entities`
+  = "1" (`room_watch`) and never `presence`, so the roster never lists it and the server holon
+  never spawns it. arisrv lists the room's watchers (`room_watchers`, each only while a link
+  holds its pid) in its ~1 s link pass and hands them to `room_pose_relay::set_watchers`; a
+  watcher is sent the entities alone, no participant, on its connection (never a pose lane). A
+  connection that closes is forgotten at once (`room_pose_relay::forget`), so one back on its pid
+  starts with a keyframe; `room_departures` keeps a connected watcher's node, which holds its
+  leaf, and removes it after the grace once its connection has gone. The client writes the leaf
+  again on every join. `relay_session` plays the entities out (`entity_playout`, fed by the
+  entity-only `apply_pose_snapshot`) and arigl draws them with `room_view::update_entities`
+  (`relay_entities_view`). Tests: `RoomEntities.AWatcherIsSentEveryEntityAndNoParticipant`,
+  `RoomEntities.AWatcherAloneIsSent`, `RoomEntities.AWatcherNoLongerListedIsForgotten`,
+  `RoomEntities.AParticipantThatWatchesGetsOneStream`,
+  `HolonSyncTest.TheEntitiesAloneArePlayedOutFromTheStream`,
+  `HolonSyncTest.AWatcherIsListedApartFromTheRoster`,
+  `RoomRelayLoopbackTest.ARelaySessionWatchingPlaysOutTheServerWorldsVehicles`, and the ctests
+  `arisrv_vehicles_watch_arigl_grpc` and `_ws`.
+  **Built (2026-12-25): addressing the drawn vehicles.** A document reaches them as its own
+  nodes. By name: `room_view::update_entities` keeps a SceneGraph alias `entity:<name>` on each
+  vehicle's own `entity_<id>` node (`SceneGraph::setAlias`, which `getGraphics` consults only
+  after a miss; the alias is not a node, so removing by it unlinks nothing), clears it when the
+  node goes or the name changes, and promotes past 32 the vehicle the main camera follows by
+  name; so a viewport's `track: "entity:ALPHA 1"` follows a callsign across the world's
+  rebuilds, where `entity_<id>` would not. By tag: `room_view::set_entity_tags` (default none,
+  so a conference client's view of the room is as it was unless its host asks) lists each own
+  node in `entity_tagged()` with the tags plus `team<N>`, and the host hands that list to
+  `AriRuntime::set_scene_extras` (held weakly); `SceneSlot::extra` carries it to the views,
+  whose `show:` / `hide:`, `override:`, `main_view:` and framing walks take it with the realized
+  scene's nodes. `relay_entities_view` tags them `entities`, and so does arigl's world link for a
+  document whose `relay:` block asked for `entities: true`; arigl's conference mode keeps the
+  aliases only, so a conference document's `show:` lists draw the room's vehicles as before. The
+  instanced batch past 32 (`room_entities`) is left untagged, since a
+  `transform:` override on it would scale the positions in it too. A view writes how many nodes
+  its `override:` entries reach to `viewers.<view>.override_nodes`. Tests: `cvcgl_remove` (the
+  alias), `cvcgl_room_view` (alias and tags through renames, rebuilds and drops),
+  `cvcgl_ariadne_views` (a host's tagged node in `show:`, `hide:` and `override:`, and counted
+  in `override_nodes`), and `arisrv_vehicles_watch_arigl_grpc` / `_ws`, end to end: the client
+  document's viewport tracks `entity:BRAVO 1`, a parked vehicle, and looks where the server
+  parks it, and its viewports' `override:` entries reach the vehicles by `entities` (all four)
+  and `team1` (that one).
 
 ### 18.5 Clients: the same world, predicted where it is yours
 
@@ -1712,6 +1756,10 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
   Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
   many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
+  A watcher (section 18.4: a host that draws the room's vehicles without being in the room)
+  stands nowhere, so it has no area of interest and no distance tiers: it is sent every entity
+  at `entity_interval_ticks`, keyframed every `keyframe_ticks`, and costs the relay a viewer's
+  encoding of the whole table. arisrv has no cap on watchers yet.
 
 ### 18.8 World contents: a generated world is a bundle
 
@@ -2894,9 +2942,17 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
 **As built (humanoid@1).**
 
 - **The controller.** `humanoid@1 { kernel: humanoid, version: 1, params: { max_vx, max_vy,
-  max_wz, k_yaw, walk_speed } }`.
+  max_wz, k_yaw, walk_speed, walk_policy, get_up } }`.
   - The knobs must lie within what the policy tracks: max_vx above 0 and at most 1 m/s, max_vy
     0 to 0.5 m/s, max_wz 0 to 1 rad/s, k_yaw above 0 (2 by default).
+  - `walk_policy` picks the robot's walking network (2026-12-27): 0, unitree_rl_gym's, trained
+    on flat ground (the default); 1, the same network trained on in MuJoCo over rough and sloped
+    ground (`g1_network_rough`, docs/MUJOCO.md, "Rough ground"); 2, that one trained on to
+    swing its arms as it walks (`g1_network_arms`, "Arm swing").
+  - `get_up` (2026-12-27): a fallen robot gets up with the get-up network
+    (`g1_network_getup`, `g1_walker_options::getup`, docs/MUJOCO.md, "Getting up") for up to
+    that many seconds, then stands again where it fell as before; 0, the default, stands it
+    again at once.
   - `controller_kernel_known` knows it in every build, so a client without MuJoCo takes the
     world's rules and predicts with the walker.
   - The archetype's `body` is the box nav and the other bodies see: about the G1's 1.32 m and
@@ -2912,14 +2968,39 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     robot's best ground (docs/MUJOCO.md). A height field with holes or of more than 2048 x 2048
     samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
     robots on it, and a start off the terrain's extent is held to it.
-  - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
-    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
-    robot is at each drive. What touched it in the last step (the world's contact events, which
-    a world reporting none reports from its first robot on) changed its velocity; that change,
-    less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
-    So the coupling is two-way: a car knocks the robot over and goes on with the robot's share of
-    its momentum gone, a wall stops it, and two robots push each other. The water does not push
-    the proxy (the robot has no swimming).
+  - It meets the world's dynamic and kinematic bodies (a vehicle's chassis, a prop, another
+    avatar's box), the static ones' surfaces near it (a wall, a building's faces; not the ground
+    it stands on) and the other robots in its own MuJoCo, through its contact slots
+    (`avatar_humanoid::contact_slots`, the controller's `contact_slots` param, 12 by default;
+    docs/MUJOCO.md "Contact with the world"): each drive puts the nearest into slots, each as its
+    shape, mass and inertia, moving as it moves (another robot's links as their own geoms with
+    their apparent masses, once a tick, by the robot that drives first), and what the robot's
+    contacts gave each comes back as an impulse (`physics::world::add_outside_contact`, which the
+    step reports as a contact, so a vehicle's plant takes it) or, for another robot, a push on
+    its links over its next drive. So the coupling is two-way, body against body: a car knocks
+    the robot over and goes on with the robot's share of its momentum gone, the robot pushes a
+    crate along with its own hands and shins, two robots push each other, and a wall stops it at
+    its face. Each slot gives back its material's restitution against the robot's (the world's
+    combine rule; Jolt's max by default), at least the 4.8% the 2 ms step leaves (docs/MUJOCO.md
+    "Contact with the world"). On a client, a peer's avatar (a kinematic body there, moved to the
+    relay's poses) is met as the relay has it: dynamic, of the avatar's mass, not pushed; a
+    peer's robot of the client's own model by its links, posed from the relay's joint blocks on
+    a stand-in robot and moving as its last two blocks say (`avatar_world::set_peer_joints`).
+    Any host can couple a MuJoCo robot to its world the same way
+    (`physics::mujoco_world_contact`).
+  - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its model
+    with its battery, 35 kg), standing 0.15 m over the feet so it does not rub the ground, set where
+    the robot is at each drive, meeting nothing (`world::set_meets_moving` and `set_meets_statics`,
+    off): the slots meet the world for it, and rays still find it. With `contact_slots` 0 the proxy
+    meets everything: what touched it in the last step (the world's contact events, which a world
+    reporting none reports from its first robot on) changed its velocity, and that change, less
+    gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps. The water
+    does not push the proxy (the robot has no swimming).
+  - Its feet slide on the terrain's own friction: `avatar_humanoid::terrain_surfaces` names the
+    world material of each of the terrain's cell surfaces (the holon gives them with the terrain:
+    a generated world's surface classes, the statics geometry's, a terrain body's own material),
+    and each MuJoCo step every collision geom of the robot takes the friction that material has
+    now for the cell under it (docs/MUJOCO.md "Ground friction").
   - A drive maps the intent with mjchar's `from_intent` (`humanoid_command`): the move is turned
     into the robot's heading frame and cut to max_vx and max_vy; the turn is k_yaw times the
     wrapped error to the intent's facing, cut to max_wz.
@@ -2928,7 +3009,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
   - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
     MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
-    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 345 W walking at
     0.8 m/s. Its battery (the reserve) pays the draw, and refills from the room's shared reserve
     as a person's does (section 18.13): the draw comes off both. A robot whose battery runs out
     stands. The controller's `charge: 0` only shows the draw.

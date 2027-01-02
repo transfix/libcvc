@@ -35,7 +35,7 @@ menubar:
   - menu: File
     items:
       - menu_item: Open...
-        on: (state-set "ui.open" #t)
+        on: (state-set "ui.open" true)
       - menu_item: Reload
         on: (begin (state-set "ui.alerted" "0") (data-reload "vol"))
       - separator
@@ -70,7 +70,7 @@ windows:
         bind: data.vol.rev
         tooltip: "up one each time the volume is opened or reloaded"
       - button: Open...
-        on: (state-set "ui.open" #t)
+        on: (state-set "ui.open" true)
 
 scene:
   chrome: false

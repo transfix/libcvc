@@ -12,14 +12,15 @@
 // and ari-sandbox: it starts and answers; on Windows it imports no user32 or gdi32; another
 // build is refused; it dies with the shell, and lives on after the thread that started it ends; a
 // crash, a crash at start-up, an exit, no Hello and a pipe it stops reading each stop it with the
-// reason; the 17th is refused; its pid range; its log; the idle process's memory.
+// reason; the 17th is refused; its pid range; its log; the idle process's memory; a variant found
+// from an install's prefix whose lib/ is a link.
 //
 // Most tests start ari-sandbox-test, the same program with test hooks (src/ari-sandbox), from
 // beside this test. The import check and the memory reading use ari-sandbox itself.
 //
 // Run with --sh17-helper, this program is the tests' stand-in shell: it starts a sandbox process
 // from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
-// killed.
+// killed. Run with --sh17-where NAME, it prints where the shell finds the variant NAME.
 
 #include "temp_path.h"
 
@@ -53,6 +54,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -69,6 +71,7 @@
 #include <cerrno>
 #include <csignal>
 #include <unistd.h>
+extern char **environ;
 #endif
 
 namespace ca = cvc::ariadne;
@@ -176,6 +179,14 @@ int run_helper() {
   std::fflush(stdout);
   for (;;)
     std::this_thread::sleep_for(1h);
+}
+
+// --sh17-where NAME: where the shell would find the sandbox variant NAME (sandbox_binary), from
+// wherever this copy of the program runs ("" for nowhere).
+int run_where(const char *name) {
+  std::printf("%s\n", cvc::process::path_utf8(ca::sandbox_binary(name)).c_str());
+  std::fflush(stdout);
+  return 0;
 }
 
 #if defined(_WIN32)
@@ -569,6 +580,63 @@ TEST(AriSandbox, TheShellFindsItNextToLibcvcAndItAnswers) {
   EXPECT_TRUE(p->ping(10.0));
 }
 
+// SH17d-7b a variant installed with its host is found from an install's prefix whose lib/ is a
+// link to the libcvc the host runs with, as publish-cvcpkg.yml's ari-media check lays one out:
+// bin/ with the program and the variant, libcvc's directory linked in as lib/, first on the
+// loader's path. A copy of this program, run there with --sh17-where, finds the variant beside
+// itself. macOS's dyld names libcvc by its real path, past the link, so looking beside libcvc
+// alone found nothing there, and the shell started ari-sandbox, with no players (ari-media 4.0.21
+// to 4.0.24 published no macOS package). The variant's name is made up: the build tree may hold
+// ari-sandbox-media beside libcvc itself.
+TEST(AriSandbox, AVariantInstalledBesideTheProgramIsFoundThroughALinkedLib) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "a Windows install has cvc.dll in bin/, beside the program";
+#else
+  namespace fs = std::filesystem;
+  const fs::path libdir = fs::canonical(CVC_TEST_LIBCVC_DIR); // libcvc's, from the build
+  const fs::path self = cvc::process::self_path();
+  ASSERT_FALSE(self.empty());
+  const fs::path prefix = cvc_test::own_temp_path("sh17_prefix");
+  fs::create_directories(prefix / "bin");
+  fs::create_directory_symlink(libdir, prefix / "lib");
+  const fs::path program = prefix / "bin" / self.filename();
+  fs::copy_file(self, program);
+  fs::permissions(program, fs::perms::owner_all, fs::perm_options::add);
+  const char *name = "ari-sandbox-prefix-probe";
+  std::ofstream(prefix / "bin" / name) << "a stand-in: only found, never run\n";
+  const std::string want = cvc::process::path_utf8(fs::canonical(prefix / "bin" / name));
+
+  cvc::process::RunRequest req;
+  req.program = program;
+  req.args = {"--sh17-where", name};
+  req.timeout = 120;
+  const std::string lib = cvc::process::path_utf8(prefix / "lib");
+  const std::vector<std::string> loader = {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"};
+  for (char **e = environ; e && *e; ++e) {
+    const std::string kv = *e;
+    const std::string::size_type eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0)
+      continue;
+    const std::string key = kv.substr(0, eq);
+    if (std::find(loader.begin(), loader.end(), key) == loader.end())
+      req.env.emplace_back(key, kv.substr(eq + 1));
+  }
+  for (const std::string &key : loader) {
+    const char *was = std::getenv(key.c_str());
+    req.env.emplace_back(key, was && *was ? lib + ":" + was : lib);
+  }
+  const cvc::process::RunResult r = cvc::process::run(req);
+  std::error_code ec;
+  fs::remove_all(prefix, ec);
+  ASSERT_TRUE(r.started) << r.error;
+  ASSERT_EQ(r.code, 0) << r.signal << " " << r.err;
+  std::string got = r.out;
+  while (!got.empty() && (got.back() == '\n' || got.back() == '\r'))
+    got.pop_back();
+  EXPECT_EQ(got, want) << "libcvc is at " << libdir << "; the program at " << program;
+#endif
+}
+
 // 4.2, 4.7: win32k lockdown (SH17e) needs a process that loads neither user32 nor gdi32. Its
 // import closure has neither (each DLL that would load them delay-loaded by libcvc), and once it
 // has warmed up and answered, neither is loaded in it.
@@ -844,6 +912,30 @@ TEST(AriSandbox, EachDrawsItsPidsFromARangeOfItsOwn) {
   }
 }
 
+// SH17e-3: launchers of one shell program that fork at the same moment. A child in a cgroup of its
+// own waits until the shell has moved it there; one that waited while it held another's pipe open
+// kept that one waiting too, so neither said Hello. Each launcher's scope is open first, so the
+// starts that follow fork together.
+TEST(AriSandbox, LaunchersThatForkAtOnceAllStart) {
+  constexpr int kLaunchers = 4, kRounds = 4;
+  std::vector<std::unique_ptr<ca::SandboxLauncher>> launchers;
+  std::vector<std::shared_ptr<ca::SandboxProcess>> ps;
+  for (int i = 0; i < kLaunchers; ++i) {
+    launchers.push_back(std::make_unique<ca::SandboxLauncher>(test_options()));
+    ps.push_back(launchers.back()->start("first"));
+  }
+  for (const auto &p : ps)
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  for (int round = 0; round < kRounds; ++round) {
+    ps.clear();
+    for (const auto &l : launchers)
+      ps.push_back(l->start("together"));
+    for (const auto &p : ps)
+      ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0))
+          << "round " << round << ": " << p->reason();
+  }
+}
+
 TEST(AriSandbox, ItsOutputGoesToItsLogRateLimited) {
   ca::SandboxOptions o = test_options();
   o.extra_args = {"--test-print", "3"};
@@ -904,6 +996,9 @@ struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles; // label -> the tick it was drawn with
   std::set<std::string> titles;        // every window title drawn
+  // Each window told to open behind others (next_window_behind), by its id: which, each time.
+  std::map<std::string, std::vector<std::vector<std::string>>> behind;
+  std::vector<std::string> behind_next;
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
@@ -914,10 +1009,14 @@ struct ShellBackend : ca::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *id, const ca::Size &, float, bool *) override {
     titles.insert(title);
+    if (!behind_next.empty())
+      behind[id].push_back(std::move(behind_next));
+    behind_next.clear();
     return false;
   }
+  void next_window_behind(const std::vector<std::string> &ids) override { behind_next = ids; }
   void end_window() override {}
   void push_id(const char *) override {}
   void pop_id() override {}
@@ -1064,15 +1163,23 @@ struct OwnProcessShell : ::testing::Test {
   }
   // The shell, with its processes: setting `own` (and `max`, when not 0).
   void start(bool own = true, ca::SandboxOptions o = test_options(), int max = 0) {
+    start_leaf(own ? "1" : "0", o, max);
+  }
+  // The same, with `own` as the leaf holds it: 1, 0, confined, or nullptr for none (its default).
+  void start_leaf(const char *own, ca::SandboxOptions o = test_options(), int max = 0) {
     const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
     art = std::make_unique<ca::AppRuntime>(app, "ui.shell", scene.get());
     art->set_backend(be);
     art->runtime().set_sandbox_options(o);
     cvc::state &tree = cvc::state::instance(app);
-    tree("ui.shell.settings.processes.own").value(own ? "1" : "0");
+    if (own)
+      tree("ui.shell.settings.processes.own").value(own);
     if (max > 0)
       tree("ui.shell.settings.processes.max").value(std::to_string(max));
     art->load(shell.string());
+  }
+  void set(const std::string &leaf, const std::string &v) {
+    cvc::state::instance(app)("ui.shell.settings.processes." + leaf).value(v);
   }
   ca::Runtime &rt() { return art->runtime(); }
   template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
@@ -1132,8 +1239,12 @@ root:
   - mounts: apps
     processes: { bind: s.processes, own: true, max: 4 }
   - mounts: more
-    processes: { own: maybe, max: lots, colour: blue }
+    processes: { own: maybe, refuse_unconfined: often, max: lots, colour: blue }
   - mounts: none
+  - mounts: confined
+    processes: { own: confined, refuse_unconfined: true }
+  - mounts: never
+    processes: { own: false }
 )");
   ASSERT_TRUE(r.ok) << r.error;
   std::map<std::string, const ca::Widget *> slots;
@@ -1146,23 +1257,35 @@ root:
     for (const ca::Widget &c : w->children)
       todo.push_back(&c);
   }
-  ASSERT_EQ(slots.size(), 3u);
+  ASSERT_EQ(slots.size(), 5u);
+  using Own = ca::ProcessesSpec::Own;
   const ca::ProcessesSpec *a = slots["apps"]->mounts->processes.get();
   ASSERT_NE(a, nullptr);
   EXPECT_EQ(a->bind, "s.processes");
-  EXPECT_TRUE(a->own);
+  EXPECT_EQ(a->own, Own::on);
+  EXPECT_FALSE(a->refuse_unconfined) << "off by default";
   EXPECT_EQ(a->max, 4);
   const ca::ProcessesSpec *b = slots["more"]->mounts->processes.get();
   ASSERT_NE(b, nullptr) << "a bad block keeps the defaults";
-  EXPECT_FALSE(b->own);
+  EXPECT_EQ(b->own, Own::confined) << "SH17e-6: on by default where the platform confines it";
+  EXPECT_FALSE(b->refuse_unconfined);
   EXPECT_EQ(b->max, 16);
   EXPECT_EQ(slots["none"]->mounts->processes, nullptr) << "no block: every document in process";
+  const ca::ProcessesSpec *c = slots["confined"]->mounts->processes.get();
+  ASSERT_NE(c, nullptr);
+  EXPECT_EQ(c->own, Own::confined);
+  EXPECT_TRUE(c->refuse_unconfined);
+  ASSERT_NE(slots["never"]->mounts->processes, nullptr);
+  EXPECT_EQ(slots["never"]->mounts->processes->own, Own::off);
   std::string warnings;
   for (const std::string &w : r.warnings)
     warnings += w + "\n";
-  EXPECT_TRUE(contains(warnings, "processes: own: is true or false")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: own: is true, false or confined")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: refuse_unconfined: is true or false")) << warnings;
   EXPECT_TRUE(contains(warnings, "processes: max: is a whole number")) << warnings;
-  EXPECT_TRUE(contains(warnings, "processes: 'colour' is not one of bind, own, max")) << warnings;
+  EXPECT_TRUE(
+      contains(warnings, "processes: 'colour' is not one of bind, own, refuse_unconfined, max"))
+      << warnings;
 }
 
 // The schema (ari.v1.schema.json, with #1663's rules) takes the block as the loader does, and
@@ -1178,6 +1301,8 @@ root:
     processes: { bind: s.processes, own: true, max: 4 }
   - mounts: more
     processes: { own: false }
+  - mounts: most
+    processes: { own: confined, refuse_unconfined: true }
 )");
   std::string issues;
   for (const ca::SchemaIssue &i : good.issues)
@@ -1187,13 +1312,14 @@ root:
       ca::validate_string(app, R"(meta: { name: S, min_libcvc: "0.0.0" }
 root:
   - mounts: apps
-    processes: { own: maybe, max: 200, colour: blue }
+    processes: { own: maybe, refuse_unconfined: often, max: 200, colour: blue }
 )");
   ASSERT_TRUE(bad.checked) << bad.error;
   std::set<std::string> pointers;
   for (const ca::SchemaIssue &i : bad.issues)
     pointers.insert(i.pointer);
-  for (const char *p : {"/root/0/processes/own", "/root/0/processes/max"})
+  for (const char *p :
+       {"/root/0/processes/own", "/root/0/processes/refuse_unconfined", "/root/0/processes/max"})
     EXPECT_TRUE(pointers.count(p)) << p << " in" << [&] {
       std::string s;
       for (const std::string &q : pointers)
@@ -1203,12 +1329,153 @@ root:
   EXPECT_FALSE(bad.ok());
 }
 
-TEST_F(OwnProcessShell, TheSettingIsOffByDefault) {
+TEST_F(OwnProcessShell, OffItRunsInThisProcess) {
   start(false);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   EXPECT_EQ(open("boxed", doc), "open") << "in this process, at once";
   EXPECT_EQ(key("boxed", "ran"), "1");
   EXPECT_EQ(process("boxed"), nullptr);
+}
+
+// SH17e-6 (SH17-Q10): own is on by default where the platform confines the processes the shell
+// starts. SandboxOptions::platform_confines stands for that platform where this one is not; its
+// processes are still this platform's (confine off: unconfined, so badged on every platform).
+TEST_F(OwnProcessShell, ItsOwnIsOnByDefaultWhereThePlatformConfinesItsProcesses) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = true;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("boxed", doc), "starting") << "no own leaf: its own process";
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  ASSERT_TRUE(process("boxed"));
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated") << "its process is unconfined";
+  // `confined`, the leaf's third value, is the default written down; 0 and 1 are kept as chosen.
+  set("own", "confined");
+  EXPECT_EQ(open("again", write_doc(dir, "apps/again.ari", boxed_doc("Again"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("again") == "open"; })) << error("again");
+  EXPECT_TRUE(process("again"));
+  set("own", "0");
+  EXPECT_EQ(open("here", write_doc(dir, "apps/here.ari", boxed_doc("Here"))), "open");
+  EXPECT_EQ(process("here"), nullptr) << "0 keeps it in this process";
+  EXPECT_EQ(val(app, "ui.shell.apps.here.badge"), "");
+}
+
+// SH17e-6: where the platform confines none, own is off by default: such a document runs in this
+// process, unbadged as before SH17e, and a document runs in a process of its own (badged not
+// isolated) only where own says 1. A shell that starts no process at all is the same.
+TEST_F(OwnProcessShell, ItsOwnIsOffByDefaultWhereThePlatformConfinesNone) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = false;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "open")
+      << "no own leaf: in this process, at once";
+  EXPECT_EQ(key("boxed", "ran"), "1");
+  EXPECT_EQ(process("boxed"), nullptr);
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
+  set("own", "confined");
+  EXPECT_EQ(open("same", write_doc(dir, "apps/same.ari", boxed_doc("Same"))), "open");
+  EXPECT_EQ(process("same"), nullptr);
+  set("own", "1");
+  EXPECT_EQ(open("own", write_doc(dir, "apps/own.ari", boxed_doc("Own"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("own") == "open"; })) << error("own");
+  EXPECT_TRUE(process("own"));
+  EXPECT_EQ(val(app, "ui.shell.apps.own.badge"), "not isolated");
+}
+
+// SH17e-6 (SH17-Q9): with refuse_unconfined, a document that would run not isolated is refused
+// instead, saying why and which setting refused it, before any of it runs. Here the platform
+// confines none (as the stand-in above), and the shell, in the second half, starts no process.
+// With own 0 nothing is badged, so nothing is refused; with the setting off it opens badged.
+TEST_F(OwnProcessShell, ADocumentThatWouldRunNotIsolatedIsRefusedWhereTheSettingSaysSo) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = false;
+  o.confine = false;
+  start_leaf("1", o);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "refused");
+  EXPECT_NE(error("boxed").find("this platform does not confine the processes the shell starts, "
+                                "and the shell refuses documents that would run not isolated "
+                                "(its Refuse documents that would run not isolated setting)"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_EQ(process("boxed"), nullptr) << "no process was started for it";
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it ran";
+  EXPECT_TRUE(posted(app, "Not opened: "));
+  set("own", "0");
+  EXPECT_EQ(open("here", write_doc(dir, "apps/here.ari", boxed_doc("Here"))), "open")
+      << "own off: in this process, as chosen";
+  set("own", "1");
+  set("refuse_unconfined", "0");
+  EXPECT_EQ(open("badged", write_doc(dir, "apps/badged.ari", boxed_doc("Badged"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("badged") == "open"; })) << error("badged");
+  EXPECT_EQ(val(app, "ui.shell.apps.badged.badge"), "not isolated");
+}
+
+TEST_F(OwnProcessShell, ADocumentIsRefusedWhenTheShellStartsNoProcessForIt) {
+  ca::SandboxOptions o = test_options();
+  o.available = false; // as a build without protobuf is
+  start_leaf(nullptr, o);
+  EXPECT_EQ(open("plain", write_doc(dir, "apps/plain.ari", boxed_doc("Plain"))), "open");
+  EXPECT_EQ(val(app, "ui.shell.apps.plain.badge"), "") << "own off by default: unbadged";
+  set("own", "1");
+  EXPECT_EQ(open("badged", write_doc(dir, "apps/badged.ari", boxed_doc("Badged"))), "open");
+  EXPECT_EQ(val(app, "ui.shell.apps.badged.badge"), "not isolated") << "in this process";
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "refused");
+  EXPECT_NE(error("boxed").find("this shell starts no process of its own for it, and the shell "
+                                "refuses documents that would run not isolated"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_TRUE(key("boxed", "ran").empty());
+}
+
+// SH17e-6: the platform confines its processes, so the document's process is started, but the one
+// that answers is not confined (here confine is off): in a slot that refuses such documents it is
+// closed at its Hello and the document refused, naming its binary, before any of it runs. The
+// shell applies none of its process's state, and shows none of its windows, before the refusal
+// (coordinator 2026-12-19): nothing of it reached the tree.
+TEST_F(OwnProcessShell, AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused) {
+  ca::SandboxOptions o = test_options();
+  o.platform_confines = true;
+  o.confine = false;
+  start_leaf(nullptr, o);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "starting")
+      << "its process starts: the platform confines them";
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "refused"; })) << status("boxed");
+  const std::string stem = test_options().binary.stem().string();
+  EXPECT_NE(error("boxed").find("its process is not confined (" + stem +
+                                "), and the shell refuses documents that would run not isolated"),
+            std::string::npos)
+      << error("boxed");
+  EXPECT_EQ(process("boxed"), nullptr) << "its process was closed";
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it ran";
+  pump_for(300ms); // and nothing of it comes after the refusal
+  cvc::state *under = cvc::state::instance(app).findDescendant("ui.shell.includes.boxed");
+  EXPECT_TRUE(!under || under->numChildren() == 0)
+      << "nothing of its process's state reached the tree: "
+      << ::testing::PrintToString(under ? under->children() : std::vector<std::string>{});
+  for (const std::string &t : be.titles)
+    EXPECT_EQ(t.find("Boxed"), std::string::npos) << "a window of it was shown: " << t;
+  EXPECT_EQ(status("boxed"), "refused");
+}
+
+// SH17e-6 on a platform that confines its processes: the default starts its own process, which
+// the OS confines, so it is not badged, and the setting that refuses documents that would run not
+// isolated lets it open.
+TEST_F(OwnProcessShell, WhereThePlatformConfinesItsProcessesTheDefaultOpensItConfined) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e): the stand-ins above "
+                    "cover it";
+  start_leaf(nullptr);
+  set("refuse_unconfined", "1");
+  EXPECT_EQ(open("boxed", write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"))), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  ASSERT_TRUE(process("boxed"));
+  EXPECT_TRUE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
 }
 
 TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
@@ -1239,6 +1506,143 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
+}
+
+// 4.2: the applications' windows stack in the order they were asked for, whichever process answers
+// first. The first one's process is held until the second is open: its window then opens behind the
+// second's, told so once. A window it opens later is told nothing, nor is an application asked for
+// after both, nor the first when it is opened again after Quit, which asks for it anew.
+TEST_F(OwnProcessShell, TheOneThatAnswersLastOpensBehindThoseAskedForAfterIt) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-hold", "first", (dir / "go").string()};
+  o.confine = false;
+  o.hello_timeout = 120.0;
+  start(true, o);
+  const std::string more = R"(  - window: Details
+    id: details
+    children:
+      - text: details
+)";
+  for (const char *as : {"first", "second", "third"}) {
+    write_doc(dir, std::string("apps/") + as + ".ari", boxed_doc(as) + more);
+    cvc::state::instance(app)(std::string("ui.shell.includes.") + as + ".tree.details.open")
+        .value("0");
+  }
+  EXPECT_EQ(open("first", dir / "apps/first.ari"), "starting");
+  open("second", dir / "apps/second.ari");
+  ASSERT_TRUE(pump_until([&] { return status("second") == "open"; })) << error("second");
+  pump_for(50ms);
+  EXPECT_EQ(status("first"), "starting") << "held";
+  EXPECT_TRUE(be.behind.empty()) << "nothing asked for after the second is open";
+
+  std::ofstream(dir / "go").put('1');
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open"; })) << error("first");
+  pump_for(50ms);
+  const std::string first = "main@ui.shell.includes.first",
+                    second = "main@ui.shell.includes.second";
+  ASSERT_EQ(be.behind.size(), 1u);
+  ASSERT_EQ(be.behind.count(first), 1u);
+  ASSERT_EQ(be.behind[first].size(), 1u) << "once, as it opens";
+  for (const std::string &id : be.behind[first][0])
+    EXPECT_EQ(id, second);
+  EXPECT_FALSE(be.behind[first][0].empty());
+
+  be.behind.clear();
+  cvc::state::instance(app)("ui.shell.includes.first.tree.details.open").value("1");
+  pump_for(50ms);
+  open("third", dir / "apps/third.ari");
+  ASSERT_TRUE(pump_until([&] { return status("third") == "open"; })) << error("third");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty());
+
+  const auto quit = process("first");
+  click_menu("Quit first");
+  ASSERT_TRUE(quit->wait(ca::SandboxState::stopped, 30.0));
+  pump_for(50ms);
+  tick("first");
+  ASSERT_TRUE(pump_until([&] { return process("first") && process("first") != quit; }));
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open" && be.toggles["first"]; }))
+      << status("first");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty()) << "asked for again, after the others";
+}
+
+// ... and the terminals draw them so: FTXUI by its own stack, tvision by where the host is told to
+// put the new window (HostedWindow::behind).
+TEST_F(OwnProcessShell, TheTerminalHostsStackThemInTheOrderTheyWereAskedFor) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const auto doc = [](const std::string &name) {
+    return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+root:
+  - window: Same
+    id: main
+    pos: [80, 80]
+    size: [320, 160]
+    children:
+      - text: body of )" +
+           name + "\n";
+  };
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    const fs::path at = dir / (tvision ? "tvision" : "ftxui");
+    const fs::path shell = write_doc(at, "shell.ari", kOwnShell);
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> be;
+    if (tvision)
+      be = std::make_unique<ca::TvisionBackend>();
+    else
+      be = std::make_unique<ca::FtxuiBackend>();
+    ca::SandboxOptions o = test_options();
+    o.extra_args = {"--test-hold", "first", (at / "go").string()};
+    o.confine = false;
+    o.hello_timeout = 120.0;
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*be);
+    term->runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(term_app);
+    tree("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    std::string screen;
+    std::vector<std::string> behind; // what the host is told of the first one's window
+    const auto draw = [&] {
+      screen = be->render_to_string(term->runtime(), 100, 30);
+      for (const ca::FtxuiBackend::HostedWindow &w : be->hosted_windows())
+        if (w.id == "main@ui.shell.includes.first" && !w.behind.empty())
+          behind = w.behind;
+      term->drain();
+    };
+    const auto opened = [&](const std::string &as) {
+      const auto end = std::chrono::steady_clock::now() + 60s;
+      while (std::chrono::steady_clock::now() < end &&
+             val(term_app, "ui.shell.apps." + as + ".status") != "open") {
+        draw();
+        std::this_thread::sleep_for(5ms);
+      }
+      for (int i = 0; i < 3; ++i)
+        draw();
+      return val(term_app, "ui.shell.apps." + as + ".status") == "open";
+    };
+    for (const char *as : {"first", "second"})
+      tree(std::string("ui.shell.apps.") + as + ".uri")
+          .value(write_doc(at, std::string(as) + ".ari", doc(as)).generic_string());
+    ASSERT_TRUE(opened("second"));
+    EXPECT_EQ(val(term_app, "ui.shell.apps.first.status"), "starting") << "held";
+    std::ofstream(at / "go").put('1');
+    ASSERT_TRUE(opened("first"));
+    if (tvision) {
+      ASSERT_FALSE(behind.empty());
+      for (const std::string &id : behind)
+        EXPECT_EQ(id, "main@ui.shell.includes.second");
+    } else {
+      EXPECT_TRUE(contains(screen, "body of second")) << screen;
+      EXPECT_FALSE(contains(screen, "body of first")) << "the second's window covers it\n"
+                                                      << screen;
+    }
+    term.reset();
+  }
 }
 
 // 4.7: an application whose process the OS does not confine (a platform SH17e has not reached, or,
@@ -1602,6 +2006,36 @@ TEST_F(OwnProcessShell, TheTerminalHostsRunItWithItsOwnProcess) {
 int main(int argc, char **argv) {
   if (argc >= 2 && std::string(argv[1]) == "--sh17-helper")
     return run_helper();
+  if (argc >= 3 && std::string(argv[1]) == "--sh17-where")
+    return run_where(argv[2]);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ARIADNE_SHELL_SH20.md F8 (section 6): a sandboxed application's program reads its own
+// ariadne.focused in its process: the shell's write crosses into the child's copy.
+TEST_F(OwnProcessShell, FocusedIsReadInTheChild) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/seer.ari", R"(meta: { name: Seer, min_libcvc: "0.0.0" }
+state: { seen: "" }
+on_tick: |
+  (state-set "seen" (if (is-null (state-get "ariadne.focused")) "" (state-get "ariadne.focused")))
+root:
+  - window: Seer
+    id: main
+    children:
+      - text: seeing
+)");
+  open("seer", doc);
+  ASSERT_TRUE(pump_until([&] { return status("seer") == "open"; })) << error("seer");
+  ASSERT_TRUE(process("seer")) << "in its own process";
+  const auto focus = [&](const std::string &as) {
+    bool ended = false;
+    art->run_program("(app-focus \"" + as + "\")", [&](const std::string &) { ended = true; });
+    return pump_until([&] { return ended; });
+  };
+  ASSERT_TRUE(focus("seer"));
+  EXPECT_TRUE(pump_until([&] { return key("seer", "seen") == "1"; }, 20000)) << key("seer", "seen");
+  ASSERT_TRUE(focus(""));
+  EXPECT_TRUE(pump_until([&] { return key("seer", "seen") == "0"; }, 20000)) << key("seer", "seen");
 }

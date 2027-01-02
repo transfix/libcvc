@@ -1,0 +1,88 @@
+# proc_run.ari — `ari test` for proc-run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the outermost
+# document runs proc_echo (src/cvc/tests/proc_echo.cpp) under the host's --proc-allow lines.
+# ctest runs it twice (src/ari/CMakeLists.txt):
+#   ari_proc_run      --set proc_echo=PATH and lines for PATH (print {word}, echo, exit {int},
+#                     sleep {int}, env {word}), --proc-env CVC_PROC_RUN_TEST=yes, and two values
+#                     outside Windows' ANSI code page: CVC_PROC_RUN_TEXT='café 日本' and
+#                     --proc-env=CVC_PROC_RUN_JOIN=Łęczyca
+#   ari_proc_run_off  no --proc-* flag: the host has no proc-run, so `ari test` refuses this
+#                     document, whose tests call it, and says so (the ctest checks that line).
+#                     ProcRunDocument.WithoutAFlagThereIsNoProcRun checks (has? "proc-run") is
+#                     false there.
+# A boolean false comes back as #f, but #f in a program reads as nil, so (= x #f) is never true:
+# the tests check (not x).
+#
+#   ari test --set proc_echo=build/bin/proc_echo --proc-allow 'build/bin/proc_echo print {word}' ...
+
+meta: { name: proc-run test, min_libcvc: 4.0.19 }
+
+functions: |
+  (defun on () (not (or (is-null (state-get "proc_echo")) (= (state-get "proc_echo") ""))))
+  (defun echo () (state-get "proc_echo"))
+  ; What THUNK raises, as "<class>: <message>", or "no error".
+  (defun raised (thunk)
+    (try (begin (thunk) "no error")
+      (catch (PermissionError e) (str-concat "PermissionError: " (get-attr e "message")))
+      (catch (TypeError e) (str-concat "TypeError: " (get-attr e "message")))
+      (catch (ValueError e) (str-concat "ValueError: " (get-attr e "message")))
+      (catch (Exception e) (str-concat "Exception: " (get-attr e "message")))))
+
+tests:
+  has_answers_what_the_host_allows: |
+    (assert (= (has? "proc-run") (on)) "proc-run is there exactly when a line allows a program")
+    (assert (not (has? "proc.any")) "no --proc-allow-any here")
+  a_matching_call_runs: |
+    (if (on)
+      (begin
+        (set r (proc-run (echo) (list "print" "hello")))
+        (assert (= (get-attr r "code") 0) (str r))
+        (assert (= (get-attr r "stdout") "hello\n") (str r))
+        (assert (= (get-attr r "stderr") "") (str r))
+        (assert (not (get-attr r "truncated")) (str r))
+        (assert (not (get-attr r "timed_out")) (str r))
+        (assert (is-null (get-attr r "signal")) (str r)))
+      #t)
+  stdin_reaches_it_and_its_exit_code_comes_back: |
+    (if (on)
+      (begin
+        (assert (= (get-attr (proc-run (echo) (list "echo") (dict "stdin" "abc")) "stdout") "abc"))
+        (assert (= (get-attr (proc-run (echo) (list "exit" "3")) "code") 3)))
+      #t)
+  what_no_line_allows_is_refused: |
+    (if (on)
+      (begin
+        (set m (raised (lambda () (proc-run (echo) (list "print" "-x")))))
+        (assert (string.contains m "PermissionError: proc-run: ") m)
+        (set m (raised (lambda () (proc-run (echo) (list "print" "a" "b")))))
+        (assert (string.contains m "PermissionError: ") m)
+        (set m (raised (lambda () (proc-run "sh" (list "-c" "echo hi")))))
+        (assert (string.contains m "PermissionError: ") m)
+        (set m (raised (lambda () (proc-run (echo) "print"))))
+        (assert (string.contains m "TypeError: ") m)
+        (set m (raised (lambda () (proc-run (echo) (list "print" "a") (dict "shell" #t)))))
+        (assert (string.contains m "ValueError: ") m))
+      #t)
+  a_timeout_stops_it: |
+    (if (on)
+      (begin
+        (set r (proc-run (echo) (list "sleep" "20000") (dict "timeout" 0.3)))
+        (assert (= (get-attr r "timed_out") #t) (str r))
+        (assert (is-null (get-attr r "code")) (str r)))
+      #t)
+  its_environment_is_the_hosts: |
+    (if (on)
+      (begin
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEST")) "stdout") "yes\n"))
+        ; On Windows the host's argv reads them 'caf\xe9 ??' and 'Leczyca': found again wide.
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEXT")) "stdout")
+                   "café 日本\n")
+                "a value outside the code page arrives as given")
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_JOIN")) "stdout")
+                   "Łęczyca\n")
+                "--proc-env=NAME=VALUE too, where the code page reads it as plain ASCII")
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEST")
+                                       (dict "env" (list "PATH")))
+                             "stdout")
+                   "<unset>\n")
+                "a call narrows it"))
+      #t)

@@ -258,3 +258,28 @@ TEST(CvcText, ARendererWithNoShapingDropsTheIgnorableAndComposesMarks) {
   EXPECT_EQ(text::compose(U'a', U'b'), 0u);
   EXPECT_EQ(text::compose(0x1100, 0x1161), 0u); // Hangul: by rule, not composed here
 }
+
+// for_each_drawable: the pieces such a renderer draws, given the glyphs its face has.
+TEST(CvcText, ARendererWithNoShapingDrawsWhatItsFaceHas) {
+  using Pieces = std::vector<std::pair<std::string, char32_t>>;
+  const auto latin1 = [](char32_t cp) { return cp < 0x100; }; // a face with Latin-1's glyphs only
+  const auto pieces = [](std::string_view t, auto has) {
+    Pieces out;
+    text::for_each_drawable(t, has, [&](std::string_view s, char32_t missing) {
+      out.emplace_back(std::string(s), missing);
+    });
+    return out;
+  };
+  // e and a combining acute: the face has e acute, so that one is drawn in their place.
+  EXPECT_EQ(pieces("cafe\xCC\x81!", latin1), (Pieces{{"caf", 0}, {"\xC3\xA9", 0}, {"!", 0}}));
+  // A ZWJ is never drawn.
+  const std::string zwj = "\xE2\x80\x8D";
+  EXPECT_EQ(pieces("a" + zwj + "b", latin1), (Pieces{{"a", 0}, {"b", 0}}));
+  // A character the face lacks is a box; a mark it lacks (e and a dot below make U+1EB9, which it
+  // lacks too) is left out.
+  EXPECT_EQ(pieces("x\xE6\x97\xA5y", latin1),
+            (Pieces{{"x", 0}, {"\xE6\x97\xA5", 0x65E5}, {"y", 0}}));
+  EXPECT_EQ(pieces("e\xCC\xA3", latin1), (Pieces{{"e", 0}}));
+  // ASCII is drawn as it is: the face is not asked.
+  EXPECT_EQ(pieces("abc", [](char32_t) { return false; }), (Pieces{{"abc", 0}}));
+}

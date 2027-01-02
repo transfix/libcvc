@@ -113,6 +113,14 @@ static void chk(bool ok, const std::string &w) {
     ++fails;
 }
 static bool approx(double a, double b) { return std::fabs(a - b) < 1e-3; }
+// A node by id: one the scene graph names, or one nested under them (a cloud_sky's near volumes
+// and far slices are under its group's frame, node_frame.h).
+static std::shared_ptr<cvc::gl::GraphicsNode> part(cvc::gl::SceneGraph &sg, const std::string &id) {
+  if (auto g = sg.getGraphics(id))
+    return g;
+  auto root = sg.getGraphicsRoot();
+  return root ? root->findChildByName(id) : nullptr;
+}
 
 // Counts vtkOpenGLState's "Hardware does not support the number of textures defined" (a draw
 // that ran out of texture units), and the shader errors VTK reports (vtkShaderProgram's failed
@@ -1742,26 +1750,27 @@ int main() {
       chk(op.size() >= 2 && std::fabs(op[op.size() - 2] - 255.0) < 1e-6,
           "wave_sea's opacity transfer function spans the bytes (its last point at 255)");
     }
-    chk(std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics("sky")) != nullptr,
-        "cloud_sky realized a VolumeNode");
-    // The deck: a pool of near volumes (the node's id is the first) and one mesh of far shells.
-    chk(std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics("sky_near3")) != nullptr &&
-            std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("sky_far")) != nullptr,
+    chk(sg.getGraphics("sky") &&
+            std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, "sky_near0")) != nullptr,
+        "cloud_sky realized its group, its first near volume a VolumeNode under it");
+    // The deck: a pool of near volumes under the node's group and one mesh of far shells.
+    chk(std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, "sky_near3")) != nullptr &&
+            std::dynamic_pointer_cast<cvc::gl::GeometryNode>(part(sg, "sky_far")) != nullptr,
         "cloud_sky realized its near volumes and its far shells");
     // The shells reach far past the ground (to the horizon): out of the bounds the camera frames.
-    chk(sg.getGraphics("sky_far") && !sg.getGraphics("sky_far")->contributesToSceneBounds(),
+    chk(part(sg, "sky_far") && !part(sg, "sky_far")->contributesToSceneBounds(),
         "cloud_sky's far shells are out of the scene's bounds");
     // So are the near volumes: they go wherever the clouds near the camera are, and in the bounds
     // they widened what Reset view (and the opening view) framed as the clouds drifted.
     {
       bool out = true;
-      for (const char *id : {"sky", "sky_near1", "sky_near2", "sky_near3"}) {
-        auto g = sg.getGraphics(id);
+      for (const char *id : {"sky_near0", "sky_near1", "sky_near2", "sky_near3"}) {
+        auto g = part(sg, id);
         out = out && g && !g->contributesToSceneBounds();
       }
       chk(out, "cloud_sky's near volumes are out of the scene's bounds");
       const cvc::bounding_box before = sg.computeGraphicsBounds();
-      auto near2 = sg.getGraphics("sky_near2");
+      auto near2 = part(sg, "sky_near2");
       if (near2) { // where a drifting cloud might take it: far off, and shown
         near2->setPosition(5000.0, -5000.0, 0.0);
         near2->setVisible(true);
@@ -1781,7 +1790,7 @@ int main() {
     }
     // ...and drawn with the volumes, after the water's, so a water volume below never covers them.
     {
-      auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("sky_far"));
+      auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(part(sg, "sky_far"));
       chk(far && far->drawsWithVolumes(), "cloud_sky's far shells draw in the volume layer");
     }
     // forest wind + sea refill + cloud drift each push a tick.
@@ -1875,8 +1884,8 @@ int main() {
       // density), VTK's dependent components, and the shells get the sun and the light's strength.
       int lit = 0;
       bool dependent = true;
-      for (const char *id : {"sky", "sky_near1", "sky_near2", "sky_near3"}) {
-        auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics(id));
+      for (const char *id : {"sky_near0", "sky_near1", "sky_near2", "sky_near3"}) {
+        auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, id));
         auto *vol = vn ? vtkVolume::SafeDownCast(vn->prop()) : nullptr;
         auto *im = vol ? vtkImageData::SafeDownCast(vol->GetMapper()->GetDataSetInput()) : nullptr;
         if (!im || im->GetNumberOfScalarComponents() != 2)
@@ -1892,7 +1901,7 @@ int main() {
 
       // The far clouds are view-aligned slices, as VolSliceNode draws a volume: every triangle
       // faces the camera, and they come far to near, so they blend back to front.
-      auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("sky_far"));
+      auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(part(sg, "sky_far"));
       vtkCamera *cam = view.renderer()->GetActiveCamera();
       auto farFaces = [&](const char *what) {
         tickSky();
@@ -1955,8 +1964,8 @@ int main() {
           if (!vtkVolume::SafeDownCast(p) || !p->GetVisibility())
             continue;
           bool isNear = false;
-          for (const char *id : {"sky", "sky_near1", "sky_near2", "sky_near3"})
-            if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics(id)))
+          for (const char *id : {"sky_near0", "sky_near1", "sky_near2", "sky_near3"})
+            if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, id)))
               isNear = isNear || vn->prop() == p;
           if (!isNear)
             continue;
@@ -1973,8 +1982,8 @@ int main() {
                                       what + ", " + std::to_string(nearAfter) + " shown)");
       };
       std::vector<std::array<double, 3>> centres;
-      for (const char *id : {"sky", "sky_near1", "sky_near2", "sky_near3"})
-        if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics(id)))
+      for (const char *id : {"sky_near0", "sky_near1", "sky_near2", "sky_near3"})
+        if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, id)))
           if (vtkProp *p = vn->prop(); p && p->GetVisibility()) {
             const double *b = p->GetBounds();
             centres.push_back({0.5 * (b[0] + b[1]), 0.5 * (b[2] + b[3]), 0.5 * (b[4] + b[5])});
@@ -1995,8 +2004,8 @@ int main() {
         tickSky();
       int shownNear = 0;
       double farthest = 0.0;
-      for (const char *id : {"sky", "sky_near1", "sky_near2", "sky_near3"})
-        if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics(id)))
+      for (const char *id : {"sky_near0", "sky_near1", "sky_near2", "sky_near3"})
+        if (auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, id)))
           if (vtkProp *p = vn->prop();
               p && p->GetVisibility() && view.renderer()->GetViewProps()->IsItemPresent(p)) {
             const double *b = p->GetBounds();
@@ -3204,7 +3213,7 @@ int main() {
         "a clear sky: no storms, the deck as authored");
     // The near volume's box: its top is the deck's.
     auto boxTop = [&]() {
-      auto v = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics("sky"));
+      auto v = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(part(sg, "sky_near0"));
       vtkImageData *img = v ? v->getImageData() : nullptr;
       // VolumeNode spaces its voxels a box's span over their count: the box's top is past the last.
       return img ? img->GetOrigin()[2] + img->GetSpacing()[2] * img->GetDimensions()[2] : -1.0;
@@ -3677,7 +3686,7 @@ int main() {
               boltFinite && std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]);
       }
       // The receivers and the far clouds share the sky's inputs: the far slices' are theirs.
-      if (auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("sky_far")))
+      if (auto far = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(part(sg, "sky_far")))
         if (auto in = far->sharedShaderInputs("cloud_sky"))
           if (in->f4.count("cloudFlash") && in->f4.at("cloudFlash")[3] > 0.0f)
             flashUniform = true;

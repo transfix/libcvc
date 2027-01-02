@@ -12,6 +12,8 @@ add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 # UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
 add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2).
+add_executable(ariadne_appearance_test ariadne_appearance_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 # ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
@@ -29,6 +31,11 @@ else()
   set_source_files_properties(ariadne_scene_world_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 add_executable(ariadne_scene_quality_test ariadne_scene_quality_test.cpp)
+# The scene as a neutral node tree for a renderer with no cvcGL (scene_mirror.h), and the camera
+# rig (camera_rig.h) and pose binding (physics/pose_binding.h) it shares with cvcGL.
+add_executable(ariadne_scene_mirror_test ariadne_scene_mirror_test.cpp)
+add_executable(ariadne_camera_rig_test ariadne_camera_rig_test.cpp)
+add_executable(physics_pose_binding_test physics_pose_binding_test.cpp)
 # A document's swarm of navigating vehicles, run headless (scene_swarm.h).
 add_executable(ariadne_scene_swarm_test ariadne_scene_swarm_test.cpp)
 add_executable(ariadne_server_document_test ariadne_server_document_test.cpp)
@@ -54,6 +61,20 @@ endif()
 # canvas_bench (plain main()): the canvas builder's work and time a frame (ARIADNE_CANVAS.md 13.4,
 # CV1b): times printed, never asserted.
 add_executable(canvas_bench canvas_bench.cpp)
+# Tierwall's arena kernel (docs/roadmap/ARIADNE_CANVAS_CV10.md 7.9, BK1): the rules, the step, the
+# codec and the levels. Built without FMA contraction, as the kernel's sources are.
+add_executable(arena_test arena_test.cpp)
+add_executable(arena_levels_test arena_levels_test.cpp)
+if(NOT MSVC)
+  set_source_files_properties(arena_test.cpp arena_levels_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(arena_test.cpp arena_levels_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+# arena_bench (plain main()): the arena step's time with 8 balls, 96 bricks and 4 paddles, and a
+# 16-step replay (ARIADNE_CANVAS_CV10.md 10.4, BK1): times printed, never asserted.
+add_executable(arena_bench arena_bench.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -225,8 +246,12 @@ add_executable(state_exec_priority_test state_exec_priority_test.cpp)
 # (state_exec_locks_model_test.cpp), one executable with two authors (locks plan L1.2, L1.3).
 add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
                                            state_exec_lock_table_test.cpp)
-add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp)
+# The intrinsics, and the snapshot verbs (state_exec_snapshot_verbs_test.cpp).
+add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp
+                                          state_exec_snapshot_verbs_test.cpp)
 add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
+add_executable(state_exec_stdio_test state_exec_stdio_test.cpp)
+add_executable(stdio_edge_test stdio_edge_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -361,6 +386,8 @@ add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CM
 cvc_setup_physics_replay(physics_replay_test)
 add_executable(plant_gate_test plant_gate.cpp) # plain main(), as physics_replay_test
 cvc_setup_physics_replay(plant_gate_test)
+add_executable(arena_gate_test arena_gate_test.cpp) # plain main(), as plant_gate_test
+cvc_setup_physics_replay(arena_gate_test)
 add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
 cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
@@ -407,6 +434,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# The Go2 lab (legged_policy.h, go2_gait.h, legged_robot.h, legged_plant.h): the checkpoint format
+# against torch (data/legged_policies, tools/legged_policies) in every lane; the Go2 on the
+# Menagerie's model with CVC_WITH_MUJOCO (skipped without). CVC_LEGGED_MEASURE=1 adds the
+# push-recovery table.
+add_executable(physics_legged_test physics_legged_test.cpp)
+target_compile_definitions(physics_legged_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
 target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
@@ -591,6 +624,7 @@ set(TEST_TARGETS
   ariadne_loader_test
   ariadne_schema_test
   ariadne_ui_theme_test
+  ariadne_appearance_test
   ariadne_doc_coverage_test
   ariadne_fmt_test
   ariadne_doc_fetch_test
@@ -598,6 +632,9 @@ set(TEST_TARGETS
   ariadne_runtime_test
   ariadne_scene_world_test
   ariadne_scene_quality_test
+  ariadne_scene_mirror_test
+  ariadne_camera_rig_test
+  physics_pose_binding_test
   ariadne_scene_swarm_test
   ariadne_server_document_test
   ariadne_bind_test
@@ -610,6 +647,9 @@ set(TEST_TARGETS
   ariadne_canvas_test
   ariadne_canvas_geometry_test
   canvas_bench
+  arena_test
+  arena_levels_test
+  arena_bench
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -755,6 +795,7 @@ set(TEST_TARGETS
   physics_parity_test
   physics_replay_test
   plant_gate_test
+  arena_gate_test
   world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
@@ -764,6 +805,7 @@ set(TEST_TARGETS
   physics_dyn_boat_plant_test
   physics_mujoco_robot_test
   physics_g1_walk_test
+  physics_legged_test
   geometry_height_field_test
   world_geometry_test
   nav_world_planes_test
@@ -928,6 +970,8 @@ list(APPEND TEST_TARGETS
   state_exec_priority_test
   state_exec_intrinsics_test
   state_exec_channel_flow_test
+  state_exec_stdio_test
+  stdio_edge_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -1109,6 +1153,14 @@ target_link_libraries(ariadne_ui_theme_test
 )
 target_compile_definitions(ariadne_ui_theme_test
   PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(ariadne_appearance_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_appearance_test
+  PRIVATE CVC_APPEARANCE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -1132,6 +1184,27 @@ target_link_libraries(ariadne_runtime_test
 )
 
 target_link_libraries(ariadne_scene_world_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_scene_mirror_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_camera_rig_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(physics_pose_binding_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1221,6 +1294,19 @@ target_link_libraries(ariadne_canvas_geometry_test
     GTest::gtest_main
 )
 target_link_libraries(canvas_bench PRIVATE cvc)
+target_link_libraries(arena_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(arena_levels_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(arena_bench PRIVATE cvc)
 # It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
 target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
@@ -1236,6 +1322,10 @@ target_compile_definitions(ariadne_ftxui_test PRIVATE
   CVC_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../examples")
 # ariadne_scene_world_test runs terrain_lab.ari's world headless (its boat on the lake).
 target_compile_definitions(ariadne_scene_world_test PRIVATE
+  CVC_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../examples")
+# ariadne_scene_mirror_test runs the nav documents (nav_city_drive, nav_fleet_swarm, nav_city_swarm)
+# headless into a scene mirror.
+target_compile_definitions(ariadne_scene_mirror_test PRIVATE
   CVC_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../examples")
 # room_scene_test pins the stock world documents to their C++ twins.
 target_compile_definitions(room_scene_test PRIVATE
@@ -1278,6 +1368,10 @@ target_link_libraries(ariadne_requires_test
     GTest::gtest
     GTest::gtest_main
 )
+# CVC_REQUIRE_WSS: relay.wss must hold, rather than only agree with the transport.
+if(CVC_REQUIRE_WSS AND CVC_ENABLE_WS AND NOT EMSCRIPTEN)
+  target_compile_definitions(ariadne_requires_test PRIVATE CVC_REQUIRE_WSS=1)
+endif()
 
 # Ariadne's registries are each app's own (P0a step 2): two apps, order, apps on threads.
 target_link_libraries(ariadne_registries_test
@@ -1355,6 +1449,13 @@ target_link_libraries(net_http_client_test
     GTest::gtest
     GTest::gtest_main
 )
+# Its own-CA cases serve https with a certificate made as they run (local_https_server.h, OpenSSL);
+# without libssl they are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_http_client_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_http_client_test PRIVATE CVC_HTTP_TEST_TLS=1)
+endif()
 
 target_link_libraries(ariadne_data_test
   PRIVATE
@@ -1416,8 +1517,11 @@ if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
   target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
-  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it. A copy of it
+  # runs from a prefix whose lib/ links libcvc's directory.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_compile_definitions(ariadne_sandbox_process_test PRIVATE
+                             CVC_TEST_LIBCVC_DIR="$<TARGET_FILE_DIR:cvc>")
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
@@ -1449,6 +1553,8 @@ if(TARGET ariadne_sandbox_process_test)
   endif()
   target_compile_features(ariadne_sandbox_confine_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_confine_test ari-sandbox-test)
+  # SH17g: the nicotina golden's applications run in processes of their own, ari-sandbox-test's.
+  add_dependencies(shell_remote_golden ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -1631,6 +1737,71 @@ target_link_libraries(x11_macro_headers_test
     GTest::gtest
     GTest::gtest_main
 )
+# x11_macro_headers_test includes every public Ariadne header (and, with cvcGL, every public cvcGL
+# header) after X11's headers. The lists are written here from inc/ at configure time, and
+# CONFIGURE_DEPENDS re-globs at build time, so a header added later is checked without an edit.
+# A list file is rewritten only when it changes, so the test does not rebuild on every configure.
+function(cvc_x11_write_list path)
+  list(JOIN ARGN "\n" _text)
+  set(_text "${_text}\n")
+  set(_old "")
+  if(EXISTS "${path}")
+    file(READ "${path}" _old)
+  endif()
+  if(NOT _old STREQUAL _text)
+    file(WRITE "${path}" "${_text}")
+  endif()
+endfunction()
+set(_x11_dir "${CMAKE_CURRENT_BINARY_DIR}/x11_macro_headers")
+file(GLOB_RECURSE _x11_ariadne CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+     "${PROJECT_SOURCE_DIR}/inc/cvc/ariadne/*.h")
+list(SORT _x11_ariadne)
+list(TRANSFORM _x11_ariadne REPLACE "^(.+)$" "#include <\\1>")
+cvc_x11_write_list("${_x11_dir}/x11_macro_headers_ariadne.inc" ${_x11_ariadne})
+target_include_directories(x11_macro_headers_test PRIVATE "${_x11_dir}")
+if(CVC_BUILD_CVCGL)
+  # cvcGL's headers come after the VTK headers they include, as in VTK's X11 render window
+  # (x11_macro_headers_gl_test.cpp says why). Those VTK includes are read at configure time: a
+  # local tree picks up a new one at its next configure; CI configures afresh every run.
+  file(GLOB_RECURSE _x11_gl CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+       "${PROJECT_SOURCE_DIR}/inc/cvc/gl/*.h")
+  list(SORT _x11_gl)
+  set(_x11_vtk "")
+  foreach(_h IN LISTS _x11_gl)
+    file(STRINGS "${PROJECT_SOURCE_DIR}/inc/${_h}" _h_vtk
+         REGEX "^[ \t]*#[ \t]*include[ \t]*<vtk[^>]*>")
+    foreach(_line IN LISTS _h_vtk)
+      string(REGEX REPLACE "^[ \t]*#[ \t]*include[ \t]*(<vtk[^>]*>).*$" "#include \\1"
+             _line "${_line}")
+      list(APPEND _x11_vtk "${_line}")
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _x11_vtk)
+  list(SORT _x11_vtk)
+  list(TRANSFORM _x11_gl REPLACE "^(.+)$" "#include <\\1>")
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl_vtk.inc" ${_x11_vtk})
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl.inc" ${_x11_gl})
+  target_sources(x11_macro_headers_test PRIVATE x11_macro_headers_gl_test.cpp)
+  target_link_libraries(x11_macro_headers_test PRIVATE cvcGL)
+endif()
+# Where CMake finds an X11 header (Linux, and emscripten's sysroot), the test requires it: the
+# macros it defines must be in effect after every libcvc header (x11_macro_headers_required.h),
+# so a build that lost X11 from the include path fails instead of passing unchecked. macOS is
+# left out: its builds do not use X11, and a Homebrew libx11 need not be on the include path.
+if(UNIX AND NOT APPLE)
+  foreach(_x11_h IN ITEMS X Xlib Xutil)
+    string(TOUPPER "${_x11_h}" _x11_id)
+    find_path(CVC_X11_${_x11_id}_H_DIR "X11/${_x11_h}.h"
+              DOC "Where x11_macro_headers_test requires <X11/${_x11_h}.h> from")
+    if(CVC_X11_${_x11_id}_H_DIR)
+      target_compile_definitions(x11_macro_headers_test PRIVATE CVC_X11_REQUIRE_${_x11_id}_H)
+      message(STATUS "x11_macro_headers_test: requires <X11/${_x11_h}.h> "
+                     "(found in ${CVC_X11_${_x11_id}_H_DIR})")
+    else()
+      message(STATUS "x11_macro_headers_test: <X11/${_x11_h}.h> not found, not required")
+    endif()
+  endforeach()
+endif()
 
 target_link_libraries(state_test
   PRIVATE
@@ -2820,6 +2991,19 @@ target_link_libraries(state_exec_channel_flow_test
     GTest::gtest_main
 )
 
+target_link_libraries(state_exec_stdio_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(stdio_edge_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
     cvc
@@ -3319,6 +3503,12 @@ target_link_libraries(physics_g1_walk_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(physics_legged_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(physics_pose_tracker_test
   PRIVATE
@@ -3430,6 +3620,31 @@ if(TARGET state_transport_grpc_test)
   list(APPEND TEST_TARGETS state_transport_grpc_test)
 endif()
 
+# arisrv's --tls-cert reload (state_tls_identity.h): which pairs the identity takes, and both gRPC
+# planes serving a replaced pair to new handshakes while open connections keep theirs. Its
+# certificates are OpenSSL's, made as it runs.
+if(CVC_ENABLE_GRPC)
+  find_package(OpenSSL QUIET COMPONENTS Crypto)
+  if(TARGET OpenSSL::Crypto)
+    add_executable(state_tls_identity_test state_tls_identity_test.cpp)
+    target_link_libraries(state_tls_identity_test
+      PRIVATE
+        cvc
+        OpenSSL::Crypto
+        GTest::gtest
+        GTest::gtest_main
+    )
+    target_compile_features(state_tls_identity_test PRIVATE cxx_std_17)
+    # The library loads a pair into an SSL context where it has libssl (src/cvc/CMakeLists.txt):
+    # its case runs where the same find_package finds it.
+    find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+    if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+      target_compile_definitions(state_tls_identity_test PRIVATE CVC_TLS_TEST_SSL=1)
+    endif()
+    list(APPEND TEST_TARGETS state_tls_identity_test)
+  endif()
+endif()
+
 if(TARGET state_transport_ws_test)
   target_link_libraries(state_transport_ws_test
     PRIVATE
@@ -3438,6 +3653,21 @@ if(TARGET state_transport_ws_test)
       GTest::gtest_main
   )
   target_compile_features(state_transport_ws_test PRIVATE cxx_std_17)
+  # Its wss:// cases end TLS in front of the relay with OpenSSL, under a certificate made as they
+  # run (local_https_server.h). Without libssl they are left out; without libcvc's wss:// (libcurl)
+  # they skip. With CVC_REQUIRE_WSS (CI's lanes) they fail rather than skip, and a configure that
+  # would leave them out stops.
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+    target_link_libraries(state_transport_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_WS_TEST_TLS=1)
+  elseif(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    message(FATAL_ERROR "CVC_REQUIRE_WSS: state_transport_ws_test's wss:// cases need OpenSSL's "
+                        "libssl, which this configure did not find")
+  endif()
+  if(NOT EMSCRIPTEN AND CVC_REQUIRE_WSS)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_REQUIRE_WSS=1)
+  endif()
   list(APPEND TEST_TARGETS state_transport_ws_test)
 endif()
 
@@ -3647,6 +3877,8 @@ target_compile_features(state_exec_locks_model_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_stdio_test PRIVATE cxx_std_20)
+target_compile_features(stdio_edge_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -3738,6 +3970,7 @@ target_compile_features(physics_dyn_4w_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_dyn_boat_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_mujoco_robot_test PRIVATE cxx_std_17)
 target_compile_features(physics_g1_walk_test PRIVATE cxx_std_20)
+target_compile_features(physics_legged_test PRIVATE cxx_std_17)
 target_compile_features(geometry_height_field_test PRIVATE cxx_std_17)
 target_compile_features(world_geometry_test PRIVATE cxx_std_17)
 target_compile_features(nav_world_planes_test PRIVATE cxx_std_17)
@@ -3880,6 +4113,38 @@ function(cvc_discover_tests target)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS ${target})
 endfunction()
 
+# docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a: OS programs run to completion (cvc/core/process.h,
+# cvc/core/proc_policy.h). The test runs proc_echo, built beside it, instead of cat or sh, so it runs
+# the same on every platform; proc_echo needs nothing but the C library at run time, since the
+# programs it is run as get a clean environment (no LD_LIBRARY_PATH).
+if(NOT EMSCRIPTEN)
+  add_executable(proc_echo proc_echo.cpp)
+  target_compile_features(proc_echo PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+    target_link_options(proc_echo PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+  if(WIN32)
+    target_link_libraries(proc_echo PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  add_executable(ariadne_proc_test ariadne_proc_test.cpp)
+  target_link_libraries(ariadne_proc_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(ariadne_proc_test PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  target_compile_features(ariadne_proc_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_test)
+  cvc_discover_tests(ariadne_proc_test)
+  # ... and the host side, proc-run itself (cvc/ariadne/proc_host.h): the --proc-* flags, the
+  # warnings and log lines, the verb from a script and from a document's programs.
+  add_executable(ariadne_proc_host_test ariadne_proc_host_test.cpp)
+  target_link_libraries(ariadne_proc_host_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_proc_host_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_host_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_host_test)
+  cvc_discover_tests(ariadne_proc_host_test)
+endif()
+
 cvc_discover_tests(app_test)
 foreach(_cvc_port_test IN LISTS CVC_PORT_TESTS)
   if(_cvc_port_test STREQUAL "segmentation_intrinsics_test" OR
@@ -3899,6 +4164,7 @@ cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_ui_theme_test)
+cvc_discover_tests(ariadne_appearance_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
@@ -3909,6 +4175,11 @@ cvc_discover_tests(ariadne_runtime_test)
 # the scene's wind runs as long: 900 s each, as the segmentation action test has.
 cvc_discover_tests(ariadne_scene_world_test PROPERTIES TIMEOUT 900)
 cvc_discover_tests(ariadne_scene_quality_test)
+# Its nav documents run a swarm of 800 and a fleet of 240 for a few hundred frames (seconds in a
+# Release build; the sanitizer lanes are slower).
+cvc_discover_tests(ariadne_scene_mirror_test PROPERTIES TIMEOUT 900)
+cvc_discover_tests(ariadne_camera_rig_test)
+cvc_discover_tests(physics_pose_binding_test)
 cvc_discover_tests(ariadne_scene_swarm_test)
 cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)
@@ -3919,11 +4190,15 @@ cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_canvas_test)
 # The terminals' canvas cases again under NO_COLOR (FTXUI then has no colours, read once): a
-# headless draw sets its palette for its own walk, and a press's walk must build what it drew.
+# headless draw sets its palette for its own walk, and a press's walk must build what it drew. The
+# charts and plots drawn as pictures (CV8a) are among them.
 add_test(NAME ariadne_canvas_test_no_color
          COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
 set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")
 cvc_discover_tests(ariadne_canvas_geometry_test)
+# arena_test's bot runs (test 7) play 10 minutes at 60, 120 and 240 Hz.
+cvc_discover_tests(arena_test PROPERTIES TIMEOUT 900)
+cvc_discover_tests(arena_levels_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
 cvc_discover_tests(ariadne_media_test)
@@ -4385,6 +4660,8 @@ cvc_discover_tests(state_exec_locks_model_test)
 cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
 cvc_discover_tests(state_exec_channel_flow_test)
+cvc_discover_tests(state_exec_stdio_test)
+cvc_discover_tests(stdio_edge_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)
@@ -4494,6 +4771,7 @@ cvc_discover_tests(physics_dyn_4w_plant_test)
 cvc_discover_tests(physics_dyn_boat_plant_test)
 cvc_discover_tests(physics_mujoco_robot_test)
 cvc_discover_tests(physics_g1_walk_test)
+cvc_discover_tests(physics_legged_test)
 cvc_discover_tests(geometry_height_field_test)
 cvc_discover_tests(world_geometry_test)
 cvc_discover_tests(nav_world_planes_test)
@@ -4514,8 +4792,39 @@ endif()
 if(TARGET state_transport_grpc_test)
   cvc_discover_tests(state_transport_grpc_test)
 endif()
+if(TARGET state_tls_identity_test)
+  cvc_discover_tests(state_tls_identity_test)
+endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+# A libcurl whose TLS can't take a CA from memory (transfix/libcvc#2098): with the system's GnuTLS
+# libcurl in place of the build's (with_gnutls_curl.py; Linux, through LD_LIBRARY_PATH), a wss://
+# dial and an https request with a CA of their own fail, saying why, and never verify against the
+# default roots instead. A machine without that libcurl skips, unless CVC_REQUIRE_WSS (CI's
+# lanes, on Ubuntu, where git's libcurl3t64-gnutls is it).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(Python3_EXECUTABLE)
+    set(_gnutls_tests)
+    set(_with_gnutls "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/with_gnutls_curl.py")
+    if(CVC_REQUIRE_WSS)
+      list(APPEND _with_gnutls --require) # no GnuTLS libcurl fails the run
+    endif()
+    if(TARGET state_transport_ws_test)
+      add_test(NAME state_transport_ws_gnutls_ca
+               COMMAND ${_with_gnutls} $<TARGET_FILE:state_transport_ws_test>
+                       --gtest_filter=*CantTakeIt*)
+      list(APPEND _gnutls_tests state_transport_ws_gnutls_ca)
+    endif()
+    add_test(NAME net_http_client_gnutls_ca
+             COMMAND ${_with_gnutls} $<TARGET_FILE:net_http_client_test> --gtest_filter=*CantTakeIt*)
+    list(APPEND _gnutls_tests net_http_client_gnutls_ca)
+    set_tests_properties(${_gnutls_tests} PROPERTIES TIMEOUT 120
+                         SKIP_REGULAR_EXPRESSION "no GnuTLS libcurl on this machine")
+  endif()
 endif()
 if(TARGET call_rooms_relay_test)
   cvc_discover_tests(call_rooms_relay_test)
@@ -4552,6 +4861,11 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
 add_test(NAME plant_gate_test COMMAND plant_gate_test ${CVC_PLANT_GATE_TRACE})
 set_tests_properties(plant_gate_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS plant_gate_test)
+# arena_gate_test (plain main()): the Tierwall kernel against its checked-in trace, the chain of
+# every step's hash at 60, 120 and 240 Hz every 120 ticks, and copies decoded mid-run
+# (ARIADNE_CANVAS_CV10.md 7.8, BK1). `arena_gate_test --record <trace>` records it.
+add_test(NAME arena_gate_test COMMAND arena_gate_test ${CVC_ARENA_GATE_TRACE})
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS arena_gate_test)
 # world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
 # its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
 add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test
@@ -4582,6 +4896,10 @@ endif()
 # on a build that did not do what its case expects (ARIADNE_CANVAS.md 13.4, CV1b).
 add_test(NAME canvas_bench_smoke COMMAND canvas_bench --smoke)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS canvas_bench)
+# arena_bench (plain main()): --smoke runs each case briefly and fails when the scene is not what
+# it claims (8 balls, 4 paddles, 96 bricks, no K-limit stop) (ARIADNE_CANVAS_CV10.md 10.4, BK1).
+add_test(NAME arena_bench_smoke COMMAND arena_bench --smoke)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS arena_bench)
 # relay_world_bench: --smoke runs one small scenario (20 kinematic vehicles, 2 people, 1 s) and
 # fails on implausible numbers, so the bench can't rot between real runs; 77 without yaml-cpp.
 if(TARGET relay_world_bench)
@@ -4654,6 +4972,9 @@ set(TEST_TARGETS_INTENTIONALLY_EXCLUDED
   # test guests runs (cvc_ariadne_wasm_transform), not a test. The tests whose guests it meters
   # depend on it, so `check` builds it anyway.
   ari_wasm_meter
+  # The program ariadne_proc_test runs (proc_echo.cpp), not a test. ariadne_proc_test depends on
+  # it, so `check` builds it anyway.
+  proc_echo
 )
 
 get_property(_cvc_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

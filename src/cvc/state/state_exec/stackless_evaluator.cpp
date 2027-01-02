@@ -48,9 +48,9 @@ stackless_evaluator::stackless_evaluator(environment_ptr global_env)
 namespace {
 // The special forms' names (read-only data).
 constexpr std::string_view kSpecialFormNames[] = {
-    "if",    "begin", "while", "for",      "set",  "quote", "lambda", "return",   "yield",
-    "break", "let",   "defun", "defmacro", "eval", "root",  "super",  "defclass", "try",
-    "raise", "and",   "or",    "<-",       "<<-",  "ref",   "&&",     "||"};
+    "if",  "begin", "while",    "for",  "set",  "quote", "lambda",   "return", "yield",  "break",
+    "let", "defun", "defmacro", "eval", "root", "super", "defclass", "try",    "raise",  "and",
+    "or",  "<-",    "<<-",      "ref",  "&&",   "||",    "++",       "--",     "post++", "post--"};
 } // namespace
 
 std::set<std::string> stackless_evaluator::all_special_forms() {
@@ -263,7 +263,8 @@ const value_t *callee_of(const eval_frame &frame, const std::string &name) {
 // A form call's native_site (S2a.7): the callee's name, as a string that outlives the step.
 const char *form_call_site(const std::string &callee) {
   for (const char *c :
-       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt})
+       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt,
+        detail::kStateIncr, detail::kStateFetchIncr, detail::kIncrAt, detail::kFetchIncrAt})
     if (callee == c)
       return c;
   return "native";
@@ -278,6 +279,75 @@ void join_path_args(std::vector<value_t> &args, std::size_t segments, const char
   value_t path(detail::join_state_path(std::span<const value_t>(args.data(), segments), form));
   args.erase(args.begin() + 1, args.begin() + static_cast<std::ptrdiff_t>(segments));
   args[0] = std::move(path);
+}
+
+// A ref frame's extra_strs[0] when the form names a path rather than reads it (path_place):
+// applying it gives the joined path and calls nothing. Not a name a program can bind or call.
+constexpr const char *kPathPlace = "%path-place";
+
+// Whether `form` is the argument `call` evaluates now, and `call` an ordinary call (no special
+// form) whose callee declares that argument a state path (path_native).
+bool path_argument(const eval_frame &call, const std::vector<value_t> *form) {
+  if (call.phase != eval_phase::eval_args)
+    return false;
+  const auto *expr = std::get_if<list_ptr>(&call.expr.v);
+  if (!expr || !*expr || (*expr)->empty())
+    return false;
+  const auto *head = std::get_if<symbol>(&(**expr)[0].v);
+  if (!head || detail::special_form_of(head->name) != detail::special_form::none)
+    return false;
+  const auto i = static_cast<std::size_t>(call.index);
+  if (i >= call.extra_vals.size())
+    return false;
+  const auto *arg = std::get_if<list_ptr>(&call.extra_vals[i].v);
+  if (!arg || arg->get() != form)
+    return false;
+  const value_t *callee = callee_of(call, head->name);
+  const auto *fn = callee ? std::get_if<native_fn>(&callee->v) : nullptr;
+  return fn && is_path_arg(path_args_of(*fn), i, call.extra_vals.size());
+}
+
+// Whether the top frame's ref form, `@a.b` or `(ref seg ...)`, names a path where it stands, so
+// its segments are evaluated and joined and its node isn't read (docs/STATE_EXEC_GRAMMAR.md,
+// State references):
+// - an argument a native declares a state path (path_native): the frame below is an ordinary
+//   call evaluating that argument, and this form is it (path_argument);
+// - a with-lock KEY (STATE_EXEC_LOCKS.md 4.1), or an element of a `(list ...)` KEY: the frame
+//   below is the lock form evaluating KEY (lock_enter at index 0, KEY in extra_lists[0][0]) and
+//   KEY is this form; or the frame below is KEY's call of `list`, evaluating its arguments, and
+//   the one below that the lock form.
+// A ref anywhere else (a segment of one of these, an argument a native takes as a value, an
+// argument of a function of the program's) reads its node.
+bool path_place(const evaluator_state &state) {
+  const std::size_t n = state.stack.size();
+  const auto key_of = [&](std::size_t i) -> const std::vector<value_t> * {
+    const eval_frame &f = state.stack[i];
+    if (f.phase != eval_phase::lock_enter || f.index != 0 || f.extra_lists.size() != 1 ||
+        f.extra_lists[0].empty())
+      return nullptr;
+    const auto *key = std::get_if<list_ptr>(&f.extra_lists[0][0].v);
+    return key && *key ? key->get() : nullptr;
+  };
+  const auto *form = n >= 2 ? std::get_if<list_ptr>(&state.stack[n - 1].expr.v) : nullptr;
+  if (!form || !*form)
+    return false;
+  if (const std::vector<value_t> *key = key_of(n - 2))
+    return key == form->get();
+  if (path_argument(state.stack[n - 2], form->get()))
+    return true;
+  if (n < 3 || state.stack[n - 2].phase != eval_phase::eval_args)
+    return false;
+  const std::vector<value_t> *key = key_of(n - 3);
+  const auto *call = std::get_if<list_ptr>(&state.stack[n - 2].expr.v);
+  if (!key || key->empty() || !call || call->get() != key)
+    return false;
+  const auto *head = std::get_if<symbol>(&(*key)[0].v);
+  if (!head || head->name != "list")
+    return false;
+  for (std::size_t i = 1; i < key->size(); ++i)
+    if (const auto *e = std::get_if<list_ptr>(&(*key)[i].v); e && e->get() == form->get())
+      return true;
+  return false;
 }
 
 // The state's result becomes `result`; the old one, in a slicing step, goes to its backlog.
@@ -804,11 +874,17 @@ struct step_depth_guard {
 
 // An await_call frame keeps
 //   extra_strs  = {the channel its process waits on, the function's name, "retry" or "",
-//                  the retried call's slot or ""},
+//                  the retried call's slot or "", and the field it projects when it has one},
 //   extra_vals  = {the handle of what it waits for (nil: a channel)},
 //   extra_lists = {the call's arguments},
 // and index 0 while it waits, 1 once delivered to (results = {what was}), 2 once timed out.
-enum await_slot_index : std::size_t { await_channel, await_function, await_retry, await_item };
+enum await_slot_index : std::size_t {
+  await_channel,
+  await_function,
+  await_retry,
+  await_item,
+  await_project
+};
 
 void begin_await(eval_frame &frame, detail::await_request r) {
   frame.phase = eval_phase::await_call;
@@ -819,6 +895,8 @@ void begin_await(eval_frame &frame, detail::await_request r) {
   frame.extra_strs = {std::move(r.channel), std::move(r.function),
                       r.retry ? std::string("retry") : std::string(),
                       r.slot ? std::to_string(*r.slot) : std::string()};
+  if (!r.project.empty()) // IO-2 (read-line): only a call that projects pays for the slot
+    frame.extra_strs.push_back(std::move(r.project));
   frame.extra_env = nullptr;
   if (r.ready) {
     frame.results.assign(1, std::move(*r.ready));
@@ -980,7 +1058,11 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     if (!call) {
       const std::size_t before = job.nodes();
       job.bind(&cx);
-      const bool finished = job.step(slicing ? data->remaining() : 0);
+      bool finished;
+      {
+        const detail::data_job_running running(cx);
+        finished = job.step(slicing ? data->remaining() : 0);
+      }
       count_data_nodes(&cx, job.nodes() - before);
       if (finished)
         break;
@@ -1002,6 +1084,7 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     await_slot parked(cx);
     state.native_site = "native"; // a function the job called: no call site at hand (S2a.7)
     {
+      const detail::data_job_running running(cx);
       native_call_scope scope(cx, data, waiting_env(state, *work));
       value = (*fn)(call_args(call->args, &cx));
     }
@@ -1532,7 +1615,37 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   }
   case detail::special_form::ref: { // (ref seg ...): (state-ref PATH)
     detail::check_ref(args);
+    if (path_place(state)) [[unlikely]] {
+      // A path where it stands (a path argument, a with-lock KEY): its segments are evaluated
+      // and joined (step_apply), and the node isn't read.
+      frame.callee = nullptr;
+      set_one_string(ctx(), frame.extra_strs, kPathPlace);
+      fill_values(ctx(), frame.extra_vals, args);
+      make_room(ctx(), frame.results, args.size());
+      frame.phase = eval_phase::eval_args;
+      frame.index = 0;
+      push_frame(state, frame.extra_vals[0], env); // last: the stack may move `frame`
+      return;
+    }
     begin_form_call(state, frame, detail::kStateRef, args, nullptr);
+    return;
+  }
+  case detail::special_form::incr:        // ++x, assign_forms.h (plan_step)
+  case detail::special_form::decr:        // --x
+  case detail::special_form::post_incr:   // x++
+  case detail::special_form::post_decr: { // x--
+    const bool up = form == detail::special_form::incr || form == detail::special_form::post_incr;
+    const bool post =
+        form == detail::special_form::post_incr || form == detail::special_form::post_decr;
+    const int64_t delta = up ? 1 : -1;
+    const char *spelled = detail::step_form_name(delta, post);
+    const detail::assign_plan plan = detail::plan_step(args, spelled, post);
+    if (plan.name) { // changed where it is bound, in this step
+      pop_frame(state, detail::step_name(*env, plan.name->name, delta, post, &ctx(), spelled));
+      return;
+    }
+    const value_t by(delta); // copied into the frame
+    begin_form_call(state, frame, plan.callee, plan.operands, &by);
     return;
   }
   case detail::special_form::quote: {
@@ -1853,10 +1966,21 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
       sf != detail::special_form::none) [[unlikely]] {
     name = &frame.extra_strs.at(0);
     site = form_call_site(*name);
-    if (sf == detail::special_form::ref)
+    if (sf == detail::special_form::ref) {
       join_path_args(evaled, evaled.size(), "ref");
-    else if (*name == detail::kStatePut)
+      if (*name == kPathPlace) { // a path where it stands (step_init): the path, not the node
+        value_t path = std::move(evaled[0]);
+        hand_up(ctx(), state, std::move(path));
+        return;
+      }
+    } else if (*name == detail::kStatePut)
       join_path_args(evaled, evaled.size() - 1, "<-");
+    else if (*name == detail::kStateIncr || *name == detail::kStateFetchIncr)
+      join_path_args(
+          evaled, evaled.size() - 1,
+          detail::step_form_name(
+              sf == detail::special_form::incr || sf == detail::special_form::post_incr ? 1 : -1,
+              *name == detail::kStateFetchIncr));
   }
 
   const value_t *func_val = callee_of(frame, *name);
@@ -2723,6 +2847,18 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
     return;
   }
   value_t value = awaited ? awaited->outcome() : std::move(frame.results[0]);
+  if (frame.extra_strs.size() > await_project && !frame.extra_strs[await_project].empty())
+    if (const auto *d = std::get_if<dict_ptr>(&value.v)) {
+      // IO-2 (await_request::project): the field of what was delivered, nil when it has none.
+      value_t field;
+      if (*d)
+        for (const auto &[k, v] : **d)
+          if (k == frame.extra_strs[await_project]) {
+            field = v;
+            break;
+          }
+      value = std::move(field);
+    }
   pop_frame(state, std::move(value));
 }
 

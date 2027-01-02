@@ -95,8 +95,9 @@ public:
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
-    // at TrueColor, and tvision draws each colour as the nearest the terminal has.
-    enum class Palette { Auto, TrueColor, Colors256, Colors16 };
+    // at Rgb24, and tvision draws each colour as the nearest the terminal has. Mono is a terminal
+    // with no colour, as FTXUI takes one under NO_COLOR: every cell in the terminal's own colours.
+    enum class Palette { Auto, Rgb24, Colors256, Colors16, Mono };
     Palette palette = Palette::Auto;
   };
 
@@ -134,6 +135,7 @@ public:
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
   void raise_next_window() override; // to the top, the focus left where it is (not hosted)
+  void next_window_behind(const std::vector<std::string> &ids) override; // hosted: ::behind
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
   // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
   // holding the focused widget, else the one last clicked or raised), the window under the
@@ -143,6 +145,17 @@ public:
   bool window_focused() const override;
   bool window_hovered() const override;
   bool item_has_keyboard() const override;
+  // ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: no window keeps it, a window's focused
+  // field blurred (committed), the main view's own field kept; hosted, the host is asked
+  // (take_main_view_focus). main_view_focused: once, after the host moved its focus off a drawn
+  // window to no window (its desktop), or said its main view was pressed (main_view_pressed).
+  void focus_main_view() override;
+  // F1 an application on no window: as focus_main_view, and every field blurred, the main view's
+  // own too, so the keys go to that application.
+  void focus_no_window() override;
+  bool main_view_focused() override;
+  // SH20 F2 an application's menu marked for attention: the mark after its title, outside it.
+  bool begin_menu_with(const char *label, const MenuItemLook &look) override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
   // §5.32 a modal window opens near the middle of the screen and stays at the front, with the
   // keyboard (hosted: the host raises it each frame).
@@ -162,6 +175,11 @@ public:
   void begin_disabled() override;
   void end_disabled() override;
   void set_tooltip(const char *text) override;
+  void begin_trailer() override; // CV8c: the item before them stays the last item
+  void end_trailer() override;
+  void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
+  // §8.4 the main window's canvas's, on the tooltip line as any other.
+  void set_main_window_tooltip(const char *text, const TooltipOptions *o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
@@ -176,11 +194,6 @@ public:
   // §5.26 the leaf between them in that colour (FTXUI picks the terminal's nearest).
   void begin_text_color(const float rgb[3]) override;
   void end_text_color() override;
-  // Kind::Heatmap: coloured cells (a value's text in black or white on its colour, a mark's corner
-  // glyph), the labels, the legend as a bar under the grid. The pointer's cell is the hovered one;
-  // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
-  // clicks it.
-  HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
   // Kind::Canvas (docs/roadmap/ARIADNE_CANVAS.md, CV3): the shapes as a picture of the box's cells
   // (half-blocks, or Kitty / Sixel / iTerm2 pixels), rasterized again only when what it shows
   // changed and only in a walk that is drawn; its texts as cells over it, upright. The box's px: a
@@ -193,6 +206,9 @@ public:
   std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
   float canvas_text_size() const override;    // a row at line height 1.2
   void text_rgb(float rgb[3]) const override; // a grey that draws in the terminal's own colour
+  // A fixed widget's colours (CV8a): text the terminal's own, muted and border greys, the chart
+  // slots as dark; no surface (the terminal's own background shows).
+  bool ui_rgba(UiRole role, float rgba[4]) const override;
   // How many times a canvas was rasterized (a test's counter: an unchanged one is not).
   std::uint64_t canvas_rasters() const;
   // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
@@ -223,6 +239,7 @@ public:
 
   bool item_clicked() override;
   bool item_hovered() override;
+  bool item_shows_tooltip() override; // §10.2
   bool item_dragged() override;
   bool item_drag_started() override;
   bool item_drag_ended() override;
@@ -319,7 +336,17 @@ public:
   // set_background's picture: a colour, a gradient (each half-block cell its place's blend) or a
   // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
   // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
+  // A canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1) is rasterized over the colour as a window's
+  // canvas is, across the screen's cells, its texts as cells over it.
   void draw_main_window(const MainWindowDraw &mw) override;
+  // The screen in a canvas's px (a column cell_px_w, a row a canvas row), and the pointer's
+  // (cell_px_w x cell_px_h a cell) per px across and down. None on a terminal without colour.
+  std::array<float, 4> main_window_area() const override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, in the top-right cells below the menu bar (a
+  // hosted backend: the desktop's top row), over the main window and under every window and menu,
+  // on cells cleared to the terminal's own colours. It takes no input. A terminal's frame is a
+  // repaint, at most RunOptions::fps a second.
+  void draw_frame_rate(const std::string &text) override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;
@@ -403,6 +430,7 @@ public:
     bool closable = false;
     bool resizable = true; // the user may resize it (§5.9 `resizable:`)
     bool raise = false;    // bring it to the front: the core raised it in this walk (§5.9)
+    std::vector<std::string> behind; // new, it goes behind these windows (next_window_behind)
     int x = 0, y = 0; // placement from the authored pos / persisted geometry / the host (cells)
     // Outer size per axis: the user's (user_sized), else the authored size, else 0 (fit the
     // content). A size the host gave the window to fit its content is never reported back here,
@@ -425,6 +453,7 @@ public:
   struct HostedMenu {
     std::string label;
     std::vector<HostedMenuItem> items;
+    bool attention = false; // SH20 F2 its application waits for the focus: a mark after its label
   };
   // §5.22 one of the tray's icons. A button's `id` is an item the host activates
   // (activate_menu_item); a menu's items are activated the same way.
@@ -440,6 +469,17 @@ public:
   std::vector<HostedTrayIcon> hosted_tray() const;  // its tray, left to right (§5.22)
   bool hosted_root() const;                         // whether body "" has any widgets
   std::string tooltip() const;                      // the focused / hovered widget's tooltip
+  // §10.2 a tooltip on a terminal: `text` word-wrapped to `cols` cells, its own line breaks kept,
+  // the space a row breaks at dropped and a word longer than `cols` cut. At most `max_rows` rows:
+  // when it needs more, the last row shown ends with `ellipsis`. At least one row.
+  static std::vector<std::string> tooltip_rows(const std::string &text, int cols, int max_rows,
+                                               const std::string &ellipsis);
+  // §10.2 whether this frame's tooltip has options (`tooltip:` as a map): a host draws it from
+  // render_tooltip's cells, above its status line, never in it.
+  bool tooltip_styled() const;
+  // §10.2 this frame's tooltip as cells, `cols` wide and as tall as it is, at most `max_rows`: its
+  // text wrapped to fit, in its colours, its frame and its picture in half blocks. Empty: none.
+  TermRows render_tooltip(int cols, int max_rows);
   // §5.28 / §5.30 the context menu open, for a host that shows it itself
   // (Options::host_draws_context_menu): `win`, its window ("" the body outside every window), the
   // cell it hangs from in that body, and its entries: the leaf's own (ids "ctx#<i>"), then the
@@ -491,6 +531,13 @@ public:
   // The window the host's keyboard focus is in and the one under its pointer ("" its desktop,
   // outside every window), for window_focused and window_hovered (4.6).
   void set_window_focus(const std::string &focused, const std::string &hovered);
+  // ARIADNE_SHELL_SH20.md 5.4: true once after the Runtime gave the main view the focus, for the
+  // host to select no window (tvision: its desktop).
+  bool take_main_view_focus();
+  // SH20 F3 the host's user pressed its main view (tvision: the bare desktop, or a widget drawn
+  // there): main_view_focused() answers true once, whatever window the host reported before (none
+  // too, as after the Runtime gave an application the focus on no window).
+  void main_view_pressed();
   // The host's screen size in cells, which percent sizes resolve against.
   void set_screen_size(int width, int height);
 

@@ -18,7 +18,10 @@
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/canvas.h>      // CanvasView, CanvasFit: a canvas's units (Kind::Canvas)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
+#include <cvc/ariadne/extent.h>      // Unit, Extent: a size along one axis (§3.0.3)
+#include <cvc/ariadne/tooltip_options.h> // TooltipSpec: `tooltip:` as a map (§10.2)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
+#include <cvc/ariadne/widget_font.h> // WidgetFont: `font:` (§10.2)
 #include <exception>
 #include <memory>
 #include <string>
@@ -193,22 +196,7 @@ struct Background {
   bool has_picture() const { return !src.empty() || !bind.empty(); }
 };
 
-// ---------------------------------------------------------------------------
-// Sizing & layout (roadmap §3.0.3 / §3.0.3b). A size or track value is one of:
-//   auto     — fit content
-//   px       — an absolute pixel count
-//   percent  — a fraction of the parent's content rect (a "50%" string, or a
-//              0..1 fraction the loader multiplies to 0..100)
-// ---------------------------------------------------------------------------
-enum class Unit { Auto, Px, Percent };
-
-// A size value along one axis. `value` is pixels (Px) or 0..100 (Percent);
-// unused for Auto.
-struct Extent {
-  Unit unit = Unit::Auto;
-  float value = 0.0f;
-  bool is_set() const { return unit != Unit::Auto; }
-};
+// Sizes (Unit, Extent) are in extent.h, and a `font:` (WidgetFont) in widget_font.h.
 
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
@@ -309,6 +297,9 @@ struct HostRequirement {
   std::string name;
   bool optional = false;
   std::vector<std::string> origins;
+  // proc.run's (docs/roadmap/ARIADNE_STDIO.md 5.10): the programs, or the host's lines as written,
+  // it asks to run ({name: proc.run, programs: [...]}).
+  std::vector<std::string> programs;
 };
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
@@ -362,6 +353,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
 
@@ -506,6 +498,9 @@ struct WidgetNode {
   // §4 read-lane: a hover tooltip. A literal string, OR (if it starts with '(') a computed
   // expression re-evaluated each frame. Empty = no tooltip.
   std::string tooltip;
+  // §10.2 `tooltip:` written as a map: its options beyond `text:` (which is `tooltip`). any()
+  // false: none, and the tooltip is drawn as text alone.
+  TooltipSpec tooltip_spec;
 
   // Kind::TrayIcon: the badge's tone, "info" (default), "warn" or "error", or an expression that
   // gives one each frame.
@@ -714,6 +709,9 @@ struct WidgetNode {
   // §5.12 a Window / Group's background picture (any() false: none).
   Background background;
 
+  // ARIADNE_SPEC.md 10.2 `font:` (any() false: the surrounding font).
+  WidgetFont font;
+
   // §5.13 Kind::Video / Kind::Audio: `src` (a URI, or a computed expression giving one) and
   // `media_auth` name the source; img_size / img_h / img_fit the picture's box; `bind` the state
   // prefix its player reports to and takes playing / seek / muted from; `poster` a picture (a URI)
@@ -746,12 +744,21 @@ struct WidgetNode {
   // each frame (a checkbox can switch it). `cursor` names the x of a play-head line and `pick` the
   // path a click writes the nearest x to (each a state path; the cursor may be an expression).
   // `x_time` is "" (plain numbers), "utc" or "local" (x is Unix seconds, shown as times), or a
-  // state path or computed expression read each frame whose value says which.
+  // state path or computed expression read each frame whose value says which. `x_span` is the
+  // width of an x window ending at the newest x (a number, or a state path or computed expression
+  // read each frame; "" none), and `x_view` a state key holding a view of it (<x_view>.span over
+  // x_span; <x_view>.hi, a right edge that holds it still). `x_zoom`: the wheel over the plot zooms
+  // the window, a drag pans it and a double-click follows the newest x again, into the x_view (or
+  // a view the Runtime keeps for the chart, without one).
   std::vector<ChartSeriesBind> chart_series;
   std::string log_y = "0";
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
   std::string x_time;
+  std::string x_span;
+  std::string x_view;
+  bool x_zoom = false;
+  bool overview = false; // a range selector over the x_view's window (ChartSpec::overview)
   std::string cursor;
   std::string pick;
 
@@ -887,6 +894,9 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
+  // docs/roadmap/ARIADNE_THEMES.md 4.1, on the document's root only: its `appearance:` block (null
+  // without one), the look the Runtime resolves when its leaves change.
+  std::shared_ptr<const AppearanceSpec> appearance;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
   // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
   // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
@@ -1033,11 +1043,17 @@ struct OpeningSpec {
 // from a file or the network runs in an OS process of its own (a sandbox process), and how many of
 // those may run at once. `bind` names the subtree read each time one opens (the shell's
 // shell.settings.processes); the literal fields are the defaults for the leaves it does not hold.
-//   own   1: such a document opens only once its sandbox process has started and answered
+//   own   1: such a document opens only once its sandbox process has started and answered; 0: it
+//         runs in the shell's process; `confined` (the default, SH17e-6, SH17-Q10): 1 where the
+//         platform confines the processes the shell starts (sandbox_processes_confined()), else 0
+//   refuse_unconfined  1: such a document that would run not isolated (SH17-Q9: its process is
+//         not confined, or the shell starts none) is refused instead, saying why
 //   max   the most sandbox processes at once (SH17-Q19: 16); past it, one is refused
 struct ProcessesSpec {
+  enum class Own { off, on, confined };
   std::string bind;
-  bool own = false;
+  Own own = Own::confined;
+  bool refuse_unconfined = false;
   int max = 16;
 };
 struct MountsSpec {
@@ -1250,7 +1266,7 @@ inline Widget plot(std::string label, std::string bind, double lo = 0.0, double 
 
 // Read-only curves (Kind::Chart): the plot subtree at `bind` (host.set_plot's), and/or `series`
 // entries, `height` pixels tall where the backend has pixels. Set log_y / legend / x_label /
-// x_time / cursor / pick on the result.
+// x_time / x_span / x_view / x_zoom / cursor / pick on the result.
 inline Widget chart(std::string label, std::string bind, std::vector<ChartSeriesBind> series = {},
                     double height = 160.0) {
   Widget w;
