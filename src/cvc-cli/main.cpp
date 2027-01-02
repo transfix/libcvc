@@ -83,9 +83,11 @@
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/go2_lab.h>
 #include <cvc/ph/go2_push.h>
 #include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
+#include <cvc/ph/microgrid_lab.h>
 #include <cvc/ph/se2_train.h>
 #include <cvc/ph/train.h>
 #include <cvc/physics/g1_walker.h>
@@ -5013,13 +5015,22 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "  go2-push <model>    the Go2 push study (C-PHAST Fig. 6, native; needs MuJoCo): MuJoCo's\n"
       "                      Go2 pushed under its stance servos, and the floating Go2's forecast\n"
       "                      from the measured state, joint by joint, with both energy books;\n"
-      "                      one JSON line per --pushes value, a summary on stderr\n\n"
+      "                      one JSON line per --pushes value, a summary on stderr\n"
+      "  lab microgrid       the C-PHAST lab loop on the four-DGU chain: estimate its state from\n"
+      "                      noisy bus voltages, card and rank adding a DGU at bus 0 or bus 2,\n"
+      "                      execute the choice in the truth (RK4 at dt / 16) and compare the\n"
+      "                      predicted future with the actual one (--seed, --noise, --json)\n"
+      "  lab go2 <model>     the C-PHAST lab loop on the Go2 (Table 12's command choice, native;\n"
+      "                      needs MuJoCo): MuJoCo's Go2 trotting under the stand-in is pushed,\n"
+      "                      nine recovery commands are forecast from the noisy measured state,\n"
+      "                      carded and ranked, and every one is executed in MuJoCo (--preset,\n"
+      "                      --push, --sign, --axis, --draws, --seed, --threads, --fast)\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
   std::string op, file, x0s, physical, us, csv, coupling, scheme, edges, line_r, line_l, dgu_kind;
   std::string v_hidden, m_hidden, d_hidden, order, test_n, observer, leg_name;
-  std::string pushes = "0.5,1,1.5,2.25,3", push_axis = "y";
+  std::string pushes = "0.5,1,1.5,2.25,3", push_axis = "y", scene, preset = "lateral";
   double forecast = 0.48;
   int train_n = 4, arm_train = 200, arm_test = 20, arm_steps = 200, context = 5, horizon = 50;
   double load = 20.0, stiffness = 2.0e4, contact_damping = 2.0e5, clearance = 0.02;
@@ -5034,8 +5045,9 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg or go2-push")
-    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write; go2-push: the Go2's scene.xml)")
+    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg, go2-push or lab")
+    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write; go2-push: the Go2's scene.xml; lab: microgrid or go2)")
+    ("scene", po::value<std::string>(&scene), "lab go2: the Go2's scene.xml (the third positional)")
     ("x0", po::value<std::string>(&x0s), "simulate: the start state, comma separated (default zeros)")
     ("physical", po::value<std::string>(&physical), "simulate: the start as every block's efforts instead (a DGU's v and i, a line's i), mapped to its state")
     ("u", po::value<std::string>(&us), "simulate: the inputs, one row held or one row per step (default zeros)")
@@ -5050,13 +5062,20 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("tol", po::value<double>(&tol)->default_value(1e-6), "simulate: Picard tolerance")
     ("csv", po::value<std::string>(&csv), "simulate: write t, the state, H and the books per step")
     ("samples", po::value<int>(&samples)->default_value(100), "check: random states")
-    ("seed", po::value<unsigned>(&seed)->default_value(1), "check: their seed")
+    ("seed", po::value<unsigned>(&seed)->default_value(1), "check: their seed; lab: the scenario's (go2: the sensor noise's)")
+    ("noise", po::value<double>()->default_value(0.005), "lab: the measured voltages' noise (V)")
+    ("json", po::bool_switch(), "lab: print one JSON object instead of the report")
+    ("preset", po::value<std::string>(&preset)->default_value(preset), "lab go2: the scenario to start from: lateral, lateral-mild, opposite, frontal or hard")
+    ("push", po::value<double>(), "lab go2: the body's velocity change (m/s; the preset's by default)")
+    ("sign", po::value<int>(), "lab go2: the push's sign, 1 or -1")
+    ("draws", po::value<int>(), "lab go2: the noise draws the bounds are sampled over")
+    ("fast", po::bool_switch(), "lab go2: feet-only contacts, for interactive use (the body points matter once it is down)")
     ("scale", po::value<double>(&scale)->default_value(1.0), "check: their standard deviation")
     ("updates", po::value<int>(&updates)->default_value(2000), "train-dgu: combined-loss updates (the paper: 100000, or 75000 after the constraint-first ones)")
     ("constraint-first", po::value<int>(&constraint_first)->default_value(0), "train-dgu: constraint-only updates before them (the paper's staged schedule: 25000)")
     ("batch", po::value<int>(&batch)->default_value(128), "train-dgu: samples per update")
     ("lr", po::value<double>(&lr)->default_value(1e-4), "train-dgu: Adam's step")
-    ("threads", po::value<int>(&threads)->default_value(1), "train-dgu: threads for the gradient")
+    ("threads", po::value<int>(&threads)->default_value(1), "train-dgu: threads for the gradient; lab go2: for the forecasts and branches (default the hardware's)")
     ("train-runs", po::value<int>(&train_runs)->default_value(32), "train-dgu: training trajectories")
     ("transitions", po::value<int>(&transitions)->default_value(200), "train-dgu: transitions per training trajectory")
     ("test-runs", po::value<int>(&test_runs)->default_value(16), "train-dgu: held-out trajectories")
@@ -5089,13 +5108,13 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("contact-damping", po::value<double>(&contact_damping)->default_value(2.0e5), "leg: its Hunt-Crossley damping (N s/m per m of compression)")
     ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)")
     ("pushes", po::value<std::string>(&pushes)->default_value(pushes), "go2-push: the body's velocity changes (m/s), comma separated")
-    ("axis", po::value<std::string>(&push_axis)->default_value(push_axis), "go2-push: along x or y (lateral, the paper's)")
+    ("axis", po::value<std::string>(&push_axis)->default_value(push_axis), "go2-push, lab go2: along x or y (lateral, the paper's)")
     ("forecast", po::value<double>(&forecast)->default_value(forecast), "go2-push: the forecast's horizon (s; a whole number of 0.02 s control steps)")
-    ("no-dry-friction", "go2-push: leave the joints' dry friction out of the model")
-    ("no-body-contacts", "go2-push: leave the body points' contacts out of the model (feet only)");
+    ("no-dry-friction", "go2-push, lab go2: leave the joints' dry friction out of the model")
+    ("no-body-contacts", "go2-push, lab go2: leave the body points' contacts out of the model (feet only)");
   // clang-format on
   po::positional_options_description pos;
-  pos.add("op", 1).add("file", 1);
+  pos.add("op", 1).add("file", 1).add("scene", 1);
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
   if (vm.count("help")) {
@@ -5103,6 +5122,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     return 0;
   }
   po::notify(vm);
+  if (!scene.empty() && !(op == "lab" && file == "go2"))
+    throw std::invalid_argument("ph " + op + ": an argument too many ('" + scene + "')");
 
   if (op == "train-dgu") {
     auto widths = [](const std::string &s, const char *what) {
@@ -5202,6 +5223,52 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     out << cvc::ph::system_json(g.system) << "\n";
     std::cout << cvc::ph::describe(g.system) << "  wrote " << file << "\n";
     return 0;
+  }
+  if (op == "lab" && file == "go2") {
+    if (scene.empty())
+      throw std::invalid_argument("lab go2: give the Go2's model, "
+                                  "<deps>/share/mujoco-menagerie/unitree_go2/scene.xml");
+    cvc::ph::go2_lab_scenario sc = cvc::ph::go2_lab_preset(preset, scene);
+    if (vm.count("push"))
+      sc.push = vm["push"].as<double>();
+    if (vm.count("sign"))
+      sc.sign = vm["sign"].as<int>();
+    if (!vm["axis"].defaulted()) {
+      if (push_axis != "x" && push_axis != "y")
+        throw std::invalid_argument("--axis is x or y, not " + push_axis);
+      sc.axis = push_axis == "x" ? 0 : 1;
+    }
+    if (vm.count("draws"))
+      sc.draws = sc.fast_draws = vm["draws"].as<int>();
+    if (!vm["seed"].defaulted())
+      sc.seed = seed;
+    sc.threads = vm["threads"].defaulted() ? 0 : threads;
+    if (!vm["substeps"].defaulted())
+      sc.substeps = substeps;
+    if (vm.count("no-dry-friction"))
+      sc.dry_friction = false;
+    if (vm.count("no-body-contacts"))
+      sc.body_contacts = false;
+    sc.fast = vm["fast"].as<bool>();
+    const cvc::ph::go2_lab_result r = cvc::ph::run_go2_lab(sc);
+    if (vm["json"].as<bool>())
+      std::cout << cvc::ph::go2_lab_json(r) << "\n";
+    else
+      std::cout << cvc::ph::go2_lab_report(r);
+    return r.wrong_orders == 0 && r.wrong_feasibility == 0 ? 0 : 1;
+  }
+  if (op == "lab") {
+    if (file != "microgrid")
+      throw std::invalid_argument("lab: '" + file + "' (the lab scenes are microgrid and go2)");
+    cvc::ph::microgrid_lab_scenario sc;
+    sc.seed = seed;
+    sc.noise = vm["noise"].as<double>();
+    const cvc::ph::microgrid_lab_result r = cvc::ph::run_microgrid_lab(sc);
+    if (vm["json"].as<bool>())
+      std::cout << cvc::ph::lab_json(r) << "\n";
+    else
+      std::cout << cvc::ph::lab_report(r);
+    return r.wrong_orders == 0 && r.wrong_feasibility == 0 ? 0 : 1;
   }
   if (op == "arm") {
     const cvc::ph::arm_params p;

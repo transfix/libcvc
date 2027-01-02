@@ -278,6 +278,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/ph/ad.h
   ../../inc/cvc/ph/compose.h
   ../../inc/cvc/ph/floating.h
+  ../../inc/cvc/ph/go2_lab.h
   ../../inc/cvc/ph/go2_push.h
   ../../inc/cvc/ph/mat3.h
   ../../inc/cvc/ph/mechanical.h
@@ -720,10 +721,14 @@ set(SOURCE_FILES
   nav/dyn4_ledger.cpp
   ph/compose.cpp
   ph/floating.cpp
+  ph/go2_lab.cpp
   ph/go2_push.cpp
   ph/mechanical.cpp
   ph/microgrid.cpp
+  ph/microgrid_lab.cpp
   ph/query.cpp
+  ph/query_io.cpp
+  ph/query_bounds.cpp
   ph/train.cpp
   ph/se2_data.cpp
   ph/se2_model.cpp
