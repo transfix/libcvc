@@ -12,8 +12,13 @@
 //
 // The file's layout is LieSPHGP's SE(2) checkpoint written out: the features (setup), the
 // parameters by subnetwork, the twist and control scales, the sample interval. Arrays are flat
-// and row-major. Numbers are written with 17 significant digits, so a save and load round-trips
-// every double exactly.
+// and row-major. Numbers are written with 17 significant digits in the classic locale, so a save
+// and load round-trips every double exactly whatever the locale.
+//
+// Reading is strict, as compose.cpp's is: a key that is there must hold a finite number (an
+// integer where one is meant), and an array's entries must all be. Only a missing optional key
+// (matern_smoothness, matern_length_scale, substeps) takes its default: "two", "1.5x", "nan", [2]
+// or 1.5 where an integer is meant is an error, not the default.
 //
 // A model with modulations (se2_setup::modulation_dim > 0) is written as "cvc-ph-se2/2": the same
 // layout plus "modulation_dim", with D's and G's features reading the twist and the modulations
@@ -31,6 +36,8 @@
 #include <cstdio>
 #include <cvc/ph/se2_vehicle.h>
 #include <fstream>
+#include <locale>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -57,12 +64,15 @@ std::array<double, 6> spd_level(double value) {
   return {l, l, l, 0.0, 0.0, 0.0};
 }
 
+// %.17g, in the classic locale (so a file written under a comma-decimal locale reads back).
 void put_number(std::ostringstream &o, double x) {
   if (!std::isfinite(x))
     throw std::runtime_error("se2_model: cannot write a non-finite number");
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "%.17g", x);
-  o << buf;
+  std::ostringstream s;
+  s.imbue(std::locale::classic());
+  s.precision(17);
+  s << x;
+  o << s.str();
 }
 
 template <class C> void put_array(std::ostringstream &o, const C &values) {
@@ -93,6 +103,60 @@ std::string quoted(const std::string &s) {
   return out + "\"";
 }
 
+// A finite number from a value's text (a JSON number, or a string holding one), read as the
+// property tree reads numbers: in the classic locale, a subnormal a number, surrounding space
+// allowed. False for anything else (trailing text, nan, inf, an overflow).
+bool finite_number(const std::string &text, double &d) {
+  std::istringstream in(text);
+  in.imbue(std::locale::classic());
+  in >> d;
+  if (in.fail())
+    return false;
+  in >> std::ws;
+  return in.eof() && std::isfinite(d);
+}
+
+// The same for an int: an optional sign and digits (1.5, 1e2 and an overflow are not).
+bool whole_number(const std::string &text, int &i) {
+  std::istringstream in(text);
+  in.imbue(std::locale::classic());
+  in >> i;
+  if (in.fail())
+    return false;
+  in >> std::ws;
+  return in.eof();
+}
+
+// The number at path; without a fallback the key must be there, and with one only a missing key
+// takes it (a value that is there but not a finite number is an error).
+double get_number(const pt::ptree &node, const std::string &path,
+                  std::optional<double> fallback = std::nullopt) {
+  const auto v = node.get_child_optional(path);
+  if (!v) {
+    if (fallback)
+      return *fallback;
+    throw std::runtime_error("se2_model: " + path + " is missing");
+  }
+  double d = 0;
+  if (!finite_number(v->data(), d))
+    throw std::runtime_error("se2_model: " + path + ": '" + v->data() + "' is not a finite number");
+  return d;
+}
+
+int get_integer(const pt::ptree &node, const std::string &path,
+                std::optional<int> fallback = std::nullopt) {
+  const auto v = node.get_child_optional(path);
+  if (!v) {
+    if (fallback)
+      return *fallback;
+    throw std::runtime_error("se2_model: " + path + " is missing");
+  }
+  int i = 0;
+  if (!whole_number(v->data(), i))
+    throw std::runtime_error("se2_model: " + path + ": '" + v->data() + "' is not an integer");
+  return i;
+}
+
 std::vector<double> get_array(const pt::ptree &node, const std::string &path,
                               std::size_t expect = 0) {
   const auto child = node.get_child_optional(path);
@@ -100,8 +164,15 @@ std::vector<double> get_array(const pt::ptree &node, const std::string &path,
     throw std::runtime_error(std::string("se2_model: ") + path + " is missing");
   std::vector<double> out;
   out.reserve(child->size());
-  for (const auto &kv : *child)
-    out.push_back(std::stod(kv.second.data()));
+  for (const auto &kv : *child) {
+    double d = 0;
+    if (!kv.first.empty())
+      throw std::runtime_error("se2_model: " + path + " is an object, not an array");
+    if (!finite_number(kv.second.data(), d))
+      throw std::runtime_error("se2_model: " + path + "[" + std::to_string(out.size()) + "]: '" +
+                               kv.second.data() + "' is not a finite number");
+    out.push_back(d);
+  }
   if (expect && out.size() != expect)
     throw std::runtime_error("se2_model: " + path + " has " + std::to_string(out.size()) +
                              " values, expected " + std::to_string(expect));
@@ -310,7 +381,8 @@ se2_model se2_model::from_json(const std::string &text) {
   const pt::ptree &node = root.get_child_optional("model") ? root.get_child("model") : root;
   const std::string format = node.get<std::string>("format", "");
   const bool v3 = format == kFormatPotential;
-  const bool modulated = format == kFormatModulated || (v3 && node.get<int>("modulation_dim") > 0);
+  const bool modulated =
+      format == kFormatModulated || (v3 && get_integer(node, "modulation_dim") > 0);
   if (format != kFormat && format != kFormatModulated && !v3)
     throw std::runtime_error(std::string("se2_model: not a ") + kFormat + ", " + kFormatModulated +
                              " or " + kFormatPotential + " model");
@@ -320,8 +392,8 @@ se2_model se2_model::from_json(const std::string &text) {
     throw std::runtime_error("se2_model: " + format + " needs D_input and G_input " + gp_in);
   se2_model m;
   se2_setup &s = m.setup;
-  s.control_dim = node.get<int>("control_dim");
-  s.modulation_dim = modulated ? node.get<int>("modulation_dim") : 0;
+  s.control_dim = get_integer(node, "control_dim");
+  s.modulation_dim = modulated ? get_integer(node, "modulation_dim") : 0;
   if (v3) {
     const std::string pot = node.get<std::string>("potential");
     if (pot == "none")
@@ -331,16 +403,16 @@ se2_model se2_model::from_json(const std::string &text) {
     else
       throw std::runtime_error("se2_model: " + format + "'s potential is none or terrain");
   }
-  s.features = node.get<int>("feature_count");
+  s.features = get_integer(node, "feature_count");
   if (s.control_dim < 1 || s.control_dim + s.modulation_dim > kSe2MaxControls || s.features < 1 ||
       (modulated && (s.modulation_dim < 1 || s.modulation_dim > kSe2MaxModulations)))
     throw std::runtime_error("se2_model: control_dim 1-4, modulation_dim 1-2 in a " +
                              std::string(kFormatModulated) +
                              " model, 4 inputs in all at most, and a positive feature count");
   s.v_gp = node.get<bool>("V_gp");
-  s.v_length = node.get<double>("V_length_scale");
-  s.matern_nu = node.get<double>("matern_smoothness", 2.5);
-  s.matern_length = node.get<double>("matern_length_scale", 1.0);
+  s.v_length = get_number(node, "V_length_scale");
+  s.matern_nu = get_number(node, "matern_smoothness", 2.5);
+  s.matern_length = get_number(node, "matern_length_scale", 1.0);
   s.D = get_rff(node, "D", s.gp_inputs(), s.features);
   s.G = get_rff(node, "G", s.gp_inputs(), s.features);
   s.V = get_rff(node, "V", 2, s.features);
@@ -360,8 +432,10 @@ se2_model se2_model::from_json(const std::string &text) {
   const auto ts = get_array(node, "twist_scale", 3);
   std::copy(ts.begin(), ts.end(), m.twist_scale.begin());
   m.control_scale = get_array(node, "control_scale", static_cast<std::size_t>(s.input_dim()));
-  m.interval = node.get<double>("interval");
-  m.substeps = node.get<int>("substeps", 1);
+  m.interval = get_number(node, "interval");
+  m.substeps = get_integer(node, "substeps", 1);
+  if (m.interval <= 0.0 || m.substeps < 1) // as initialize() refuses them
+    throw std::runtime_error("se2_model: interval and substeps must be positive");
   if (const auto prov = node.get_child_optional("provenance"))
     for (const auto &kv : *prov)
       m.provenance.emplace_back(kv.first, kv.second.data());

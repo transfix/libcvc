@@ -76,10 +76,11 @@ from a line at the line's first item.
 
 - **`dsl: clew`** at the top of a document makes its programs clew: its program blocks
   (`functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of
-  `tests:`), and the handlers and predicates of its widgets, menus, key bindings and scene nodes
-  (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*` fields that hold
-  a program, and `visible_when:`, `enabled_when:` and `disabled_when:`). `dsl: sexp` is the
-  default. Any other value refuses the load.
+  `tests:`), the code inside its tests (the `run:` of a test written as a map, and a scripted
+  test's `run:` steps and `wait:` expressions), and the handlers and predicates of its widgets,
+  menus, key bindings and scene nodes (`on:`, `on_click:`, `on_change:`, `on_select:`,
+  `on_pick:`, the other `on_*` fields that hold a program, and `visible_when:`, `enabled_when:`
+  and `disabled_when:`). `dsl: sexp` is the default. Any other value refuses the load.
 - **The YAML tag `!clew`** makes one text clew, in any document and in any field:
   `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
   nothing.
@@ -97,7 +98,17 @@ root:
     on: bump @count
   - text: ""
     bind: (str @count)
+tests:
+  adds_one:
+    - click: {text: Add}
+    - wait: '@count == 1'
+    - run: assert {@count == 1} "a click adds one"
 ```
+
+A scripted test's steps are input, so only their code is clew: a `run:` step's program, and a
+`wait:` step's expression, `wait: EXPR` or `wait: {until: EXPR}`. Its keys, typed text and
+targets are what they say, so `type: (hi)` types `(hi)`, and a `wait:` that is a whole number
+counts frames. A failed `wait:` is named in the report as it is written, in clew.
 
 A handler is looked for under the blocks that hold widgets, menus, keys and scenes (`root:`,
 `windows:`, `menubar:`, `keys:`, `scene:`, `units:` and the like). A data block such as `state:`
@@ -234,6 +245,7 @@ The text inside an item has the classic errors: an unclosed `(` or string, for i
 | a list element | `row[0] <- 1` | `(<- row[0] 1)` | the element (`set-nth`): `row[0]` is `(at row 0)` |
 | a dict entry | `cfg["w"] <- 640` | `(<- cfg["w"] 640)` | the entry (`set-attr`) |
 | a cell of a list of lists | `raster[x, y] <- 0xFF` | `(<- raster[x, y] 0xFF)` | `raster[x][y]`: `(at raster x y)` |
+| a voxel | `v[x, y, z] <- 1.0` | `(<- v[x, y, z] 1.0)` | the voxel, in this program's volume ([Volumes](#volumes)) |
 | `(nth xs i)`, `(get-attr d k)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the same, by its long name |
 
 A string is a value, not a place: `"ui.page" <- 2` is a `TypeError` that names `@ui.page`
@@ -320,8 +332,8 @@ mask <- ~(<< 1 0o4)
 ```
 
 - `x[i]` is `(at x i)`: a list's element at an int index or a dict's entry at a string key,
-  whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. The `[` touches what it indexes:
-  `row [0]` is an error.
+  whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. A volume takes its three at once,
+  `v[x, y, z]` ([Volumes](#volumes)). The `[` touches what it indexes: `row [0]` is an error.
 - Each index, and the inside of `{ }`, reads as a clew line: one item is that item, several are
   a call. So `row[+ i 1]` is `(at row (+ i 1))`, and `{f x}` is `(f x)` wherever a value goes.
 - `0xFF`, `0o17` and `0b1010` are integers; a hex one is a 64-bit pattern, so
@@ -332,6 +344,32 @@ mask <- ~(<< 1 0o4)
   In parentheses they are prefix calls, like every call: `(<< x 4)`, `(| a b)`. On a line and in
   `[ ]` and `{ }` they are infix ([Operators](#operators)). `~x` is `(~ x)`.
 - A comment inside `[ ]` or `{ }` is read, but converting the file refuses it: move it out.
+
+## Volumes
+
+A volume is a value: `v[x, y, z]` reads a voxel and `v[x, y, z] <- 1.0` writes one, so a filter can
+be a program. `x` varies fastest. This one averages each voxel with its neighbours along x:
+
+```clew
+defun blur-x (v)
+  out <- volume.copy v
+  d <- volume.dims v
+  for z (range d[2])
+    for y (range d[1])
+      for x (range 1 {d[0] - 1})
+        out[x, y, z] <- {v[x - 1, y, z] + v[x, y, z] + v[x + 1, y, z]} / 3
+  out
+```
+
+- A write changes the program's own volume, for every name that holds it, as `set-nth` changes a
+  list. A volume read from the state tree is copied on the first write, so the stored one changes
+  only when the program stores its own back: `state-data-set @ct v`.
+- A volume of floats reads floats and takes an int or a float. A volume of integers reads ints and
+  takes only an int in its range: `v[0, 0, 0] <- 300` in a volume of `unsigned char` is a
+  `ValueError`, neither clamped nor wrapped.
+- An index outside the volume is an `IndexError`.
+- `volume.new`, `volume.sample`, `volume.sub` and the rest of `volume.*` are in the guide's
+  [standard library](STATE_EXEC_DEVELOPER_GUIDE.md#module-volume-14-functions).
 
 The grammar's [Indexing and groups](STATE_EXEC_GRAMMAR.md#indexing-and-groups) section has the
 exact rules.
@@ -528,9 +566,11 @@ on one line. Converting the result back gives the same text, once blank lines ar
 
 - `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
   programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
-  `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates (`on:`,
-  `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other fields are
-  left alone unless one is tagged `!clew`.
+  `on_pointer:`, `on_signal:`, and each test of `tests:`), the code inside its tests (a test
+  map's `run:`, a step's `run:`, and a `wait:` step's expression), its handlers and predicates
+  (`on:`, `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other
+  fields, and a step's keys, text, targets and numbers, are left alone unless one is tagged
+  `!clew`.
 - `ari fmt --to clew doc.ari` writes the programs in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
   `dsl: clew`.

@@ -36,6 +36,14 @@ Compiled into libcvc:
   [libc++'s nth_element](#cdts-portable_nth_element-llvm-libc)) and
   [Shewchuk's predicates](#shewchuks-robust-predicates); and, in `cvc::planar` (built with all
   of Clipper2, CDT and Shewchuk's predicates), [Boost.Polygon's Voronoi diagram](#boostpolygon-voronoi-diagram)
+- [tvision](#tvision-turbo-vision), the Ariadne terminal backend's windowed desktop, when built
+  with `CVC_ARIADNE_TVISION` (default ON) and both tvision and FTXUI are found: into a shared
+  libcvc natively, and into the programs that link the static wasm libcvc
+
+Linked as its own library: [FTXUI](#ftxui-703) (MIT, Arthur Sonzogni), the Ariadne terminal
+backend, whenever the cvcpkg `ftxui` package is found (there is no option; without it the backend
+compiles to a stub). Natively it is linked, not compiled into libcvc; the static wasm libcvc links
+its static build, whose code is then compiled into the programs that link libcvc.
 
 Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Google DeepMind), for
 `cvc::physics::mujoco_robot` when built with `CVC_WITH_MUJOCO` (default OFF; docs/MUJOCO.md). It
@@ -65,6 +73,11 @@ Compiled into libcvc (its wave spectrum, `cvc/ocean/spectrum.h`, the wind's gust
 `cvc/world/cloud_layer.h`), cvcGL (the cloud deck's dark storm bases, the rain's streaks, the lightning bolts, the wind-blown spray) and the cvcGL examples:
 [ABYSSAL](#abyssal). Compiled into cvcGL (the hash of the spray's particles, the rain's streaks and
 the rain's rings on water): [Hash without Sine](#hash-without-sine-dave-hoskins).
+
+Compiled into cvcGL when built with `CVC_ENABLE_IMGUI` (default ON) and the cvcpkg `imgui-w32` or
+`imgui` package is found: [Dear ImGui](#dear-imgui-1929)'s OpenGL 3 renderer backend and, where
+FreeType is found too, its FreeType font loader. cvcGL links the ImGui library itself PUBLIC, so it
+reaches every program that links cvcGL.
 
 Installed with cvcGL (`share/libcvc/fonts`) and embedded in the browser hosts (arigl-web, cyprty):
 the fonts the ImGui overlay falls back on, [DejaVu Sans Mono](#dejavu-sans-mono-237) and
@@ -980,6 +993,184 @@ Also packaged but not reached: `exact_geodesic.cpp` and `tri_tri_intersect.h` (M
 `tinyply.h` (public domain) and `marching_cubes.cpp` (adapted from public-domain code). Their
 notices belong here once libcvc compiles them.
 
+## tvision (Turbo Vision)
+
+Not vendored: the static `tvision` library comes from the cvcpkg `tvision` package
+(github.com/magiblot/tvision, commit `b4831e2ca16652db327fb7cc964f1c8c2d512524`, as upstream tags no
+releases; source tarball sha256 `64de100a7d750ccdad9218fbb43dc711fe2928ca690e7ef8c532778868e14962`),
+magiblot's port of Borland's Turbo Vision. libcvc links it for the Ariadne terminal backend's
+windowed desktop (`src/cvc/ariadne/tvision_backend.cpp`) when built with `CVC_ARIADNE_TVISION`
+(default ON) and both tvision and FTXUI are found; otherwise that backend compiles to a stub. A
+shared libcvc links the static archive, so its code is compiled into libcvc: on Unix with the
+cvcpkg `ncurses` package's ncursesw, on Windows over the Win32 console. A static libcvc takes it
+only on wasm, from the package's wasm build, so its code is compiled into the programs that link
+libcvc. The recipe applies one patch, a console for a page's terminal (cvcpkg
+`recipes/tvision/emscripten-browser-console.patch`), which compiles only under `__EMSCRIPTEN__`, so
+only the wasm build differs from upstream.
+
+`CVC_ARIADNE_TVISION` is the escape the roadmap keeps for the Borland base's licensing
+(docs/roadmap/CVCGL-UI-DSL-ROADMAP.md §16.5, row 5): Borland published that code with the
+disclaimer below rather than a licence grant, and the MIT licence covers the changes and new code of
+magiblot and the other contributors. tvision's `COPYRIGHT`, which also carries the notices of three
+pieces of third-party code that tvision includes:
+
+```
+Borland International made the Turbo Vision source code public, accompanied
+by the following disclaimer:
+
+DISCLAIMER AND LIMITATION OF LIABILITY: Borland does not make
+or give any representation or warranty with respect to the
+usefulness or the efficiency of this software, it being
+understood that the degree of success with which equipment,
+software, modifications, and other materials can be applied to
+data processing is dependent upon many factors, many of which
+are not under Borland's control.  ACCORDINGLY, THIS SOFTWARE IS
+PROVIDED 'AS IS' WITHOUT EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING NO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, OR NONINFRINGEMENT.  THIS SOFTWARE IS
+PROVIDED GRATUITOUSLY AND, ACCORDINGLY, BORLAND SHALL NOT BE
+LIABLE UNDER ANY THEORY FOR ANY DAMAGES SUFFERED BY YOU OR ANY
+USER OF THE SOFTWARE.  BORLAND WILL NOT SUPPORT THIS SOFTWARE
+AND IS UNDER NO OBLIGATION TO ISSUE UPDATES TO THIS SOFTWARE.
+
+WITHOUT LIMITING THE GENERALITY OF THE FOREGOING, NEITHER
+BORLAND NOR ITS SUPPLIERS SHALL BE LIABLE FOR (a) INCIDENTAL,
+CONSEQUENTIAL, SPECIAL OR INDIRECT DAMAGES OF ANY SORT, WHETHER
+ARISING IN TORT, CONTRACT OR OTHERWISE, EVEN IF BORLAND HAS BEEN
+INFORMED OF THE POSSIBILITY OF SUCH DAMAGES, OR (b) FOR ANY
+CLAIM BY ANY OTHER PARTY.  SOME STATES DO NOT ALLOW THE
+EXCLUSION OR LIMITATION OF INCIDENTAL OR CONSEQUENTIAL DAMAGES,
+SO THIS LIMITATION AND EXCLUSION MAY NOT APPLY TO YOU.  Use,
+duplication or disclosure by the Government is subject to
+restrictions set forth in subparagraphs (a) through (d) of the
+Commercial Computer-Restricted Rights clause at FAR 52.227-19
+when applicable, or in subparagraph (c) (1) (ii) of the Rights
+in Technical Data and Computer Software clause at DFARS
+252.227-7013, and in similar clauses in the NASA AR Supplement.
+Contractor / manufacturer is Borland International, Inc.,
+100 Borland Way, Scotts Valley, CA 95066.
+
+The copyright below applies to the modifications made by magiblot and other
+contributors to the original source code and to the source code that has been
+written from scratch.
+
+MIT License
+
+Copyright 2019-2025 magiblot <magiblot@hotmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Below are the copyright notices of third-party components included in this
+project.
+
+## Fast utoa()
+## https://github.com/miloyip/itoa-benchmark
+
+Copyright (C) 2014 Milo Yip
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+## wcwidth() for Unicode 5.0
+## https://www.cl.cam.ac.uk/~mgk25/ucs/wcwidth.c
+
+Markus Kuhn -- 2007-05-26 (Unicode 5.0)
+
+Permission to use, copy, modify, and distribute this software
+for any purpose and without fee is hereby granted. The author
+disclaims all warranties with regard to this software.
+
+## Flexible and Economical UTF-8 Decoder
+## http://bjoern.hoehrmann.de/utf-8/decoder/dfa/
+
+Copyright (c) 2008-2010 Bjoern Hoehrmann <bjoern@hoehrmann.de>
+See http://bjoern.hoehrmann.de/utf-8/decoder/dfa/ for details.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+## FTXUI 7.0.3
+
+Not vendored: the `ftxui::screen`, `ftxui::dom` and `ftxui::component` libraries come from the
+cvcpkg `ftxui` package (github.com/ArthurSonzogni/FTXUI, tag `v7.0.3`, source tarball sha256
+`e7c62ffe19009759821b4f0f8df7f2a6fb83784c3a9f1477d81f56d3ee723c88`, Arthur Sonzogni), unmodified.
+libcvc links them privately for the Ariadne terminal backend (`src/cvc/ariadne/ftxui_backend.cpp`)
+whenever the package is found: there is no option, and without it the backend compiles to a stub.
+cvcpkg's native bundles build them shared, so natively they are linked, not compiled into libcvc;
+the static wasm libcvc links their static build, so their code is compiled into the programs that
+link libcvc. The package ships this text in `share/licenses/ftxui/`. FTXUI's `LICENSE`:
+
+```
+The MIT License
+
+Copyright (c) 2019 Arthur Sonzogni.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
 ## unitree_rl_gym's G1 walking policy
 
 `src/cvc/physics/g1_rlgym_weights.cpp` holds the weights of unitreerobotics/unitree_rl_gym's
@@ -1124,6 +1315,112 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Dear ImGui 1.92.9
+
+Not vendored: Dear ImGui (github.com/ocornut/imgui, tag `v1.92.9`, source tarball sha256
+`af97ed649182c39314320514a672b82008ab462b9293fe23d37b30bfa5d05519`, Omar Cornut) comes from the
+cvcpkg `imgui-w32` package, which cvcGL prefers, or from the `imgui` package. Both build that
+release: `imgui-w32`'s one patch sets a 32-bit `ImWchar` in `imconfig.h`, and `imgui` is
+unmodified. When cvcGL is built with `CVC_ENABLE_IMGUI` (default ON) and either package is found,
+for the overlay (`ImGuiOverlay`, which without a package compiles to no-ops):
+
+- cvcGL links the ImGui library PUBLIC, so the programs that link cvcGL link it too. The packages
+  build it static on Windows and wasm, so there its code is compiled into those programs.
+- The OpenGL 3 renderer backend, `backends/imgui_impl_opengl3.cpp`, which the packages ship as
+  source, is compiled into cvcGL, with the OpenGL loader it includes natively
+  (`backends/imgui_impl_opengl3_loader.h`; the browser builds use WebGL 2 instead).
+- Where FreeType is found too, the FreeType font loader, `misc/freetype/imgui_freetype.cpp`, which
+  `imgui-w32` ships as source, is compiled into cvcGL.
+
+ImGui's `LICENSE.txt`:
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2014-2026 Omar Cornut
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+ImGui's core compiles Sean Barrett's stb_rect_pack, stb_textedit and stb_truetype, in copies ImGui
+changes slightly (`imstb_rectpack.h`, `imstb_textedit.h`, `imstb_truetype.h`), under the same two
+licences as [stb_image](#stb_image-230-and-stb_image_write-116), whose notice is reproduced above.
+Its Japanese glyph ranges list the Joyo and Jinmeiyo kanji, which `imgui_draw.cpp` says are sourced
+from the Agency for Cultural Affairs' and the Ministry of Justice's lists under CC BY 4.0. And
+`imgui_draw.cpp` embeds its two default fonts, marked:
+
+```
+// MIT License / Copyright (c) 2004, 2005 Tristan Grimmer
+// Download and more information at https://github.com/bluescan/proggyfonts
+```
+
+```
+// Based on ProggyForever: https://github.com/ocornut/proggyforever
+// MIT license / Copyright (c) 2026 Disco Hello, Copyright (c) 2019,2023 Tristan Grimmer
+```
+
+The OpenGL loader carries, for the part gl3w_stripped generates:
+
+```
+/*
+ * This file was generated with gl3w_gen.py, part of imgl3w
+ * (hosted at https://github.com/dearimgui/gl3w_stripped)
+ *
+ * This is free and unencumbered software released into the public domain.
+ *
+ * Anyone is free to copy, modify, publish, use, compile, sell, or
+ * distribute this software, either in source code form or as a compiled
+ * binary, for any purpose, commercial or non-commercial, and by any
+ * means.
+ *
+ * In jurisdictions that recognize copyright laws, the author or authors
+ * of this software dedicate any and all copyright interest in the
+ * software to the public domain. We make this dedication for the benefit
+ * of the public at large and to the detriment of our heirs and
+ * successors. We intend this dedication to be an overt act of
+ * relinquishment in perpetuity of all present and future rights to this
+ * software under copyright law.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+```
+
+and, for the declarations it takes from Khronos's `glcorearb.h`:
+
+```
+/*
+** Copyright 2013-2020 The Khronos Group Inc.
+** SPDX-License-Identifier: MIT
+**
+** This header is generated from the Khronos OpenGL / OpenGL ES XML
+** API Registry. The current version of the Registry, generator scripts
+** used to make the header, and the header can be found at
+**   https://github.com/KhronosGroup/OpenGL-Registry
+*/
 ```
 
 ## DejaVu Sans Mono 2.37

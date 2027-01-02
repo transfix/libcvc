@@ -17,6 +17,7 @@
 #include <cvc/core/namespace.h>
 #include <cvc/media/media_endpoint.h> // media_frame + the media_router plug-in surface
 #include <cvc/state/state_blob_store.h>
+#include <cvc/state/state_tls_identity.h>
 #include <cvc/state/state_transport.h>
 #include <functional>
 #include <memory>
@@ -89,12 +90,16 @@ public:
   // mutual TLS (client certificate must chain to root_ca_pem). A client
   // dials with TLS when root_ca_pem is set (the server's certificate must
   // chain to it) or client_tls is (gRPC's default roots: a public CA).
+  // A server given an identity that holds a pair serves that pair in place of
+  // server_cert_pem/server_key_pem, and each new handshake takes the pair it
+  // holds then (state_tls_identity.h: arisrv's --tls-cert reloads).
   struct tls_config {
     std::string server_cert_pem;
     std::string server_key_pem;
     std::string root_ca_pem;
     bool require_client_auth = false;
     bool client_tls = false;
+    std::shared_ptr<state_tls_identity> identity;
   };
 
   // Phase 5: optional bearer-token authentication (a relay's room
@@ -118,6 +123,8 @@ public:
   // Phase 5: must be called BEFORE start() / connect_to_peer().
   void set_tls_config(tls_config cfg);
   void set_auth_config(auth_config cfg);
+  // Whether the server start() made serves TLS (its tls_config's pair or identity).
+  bool serves_tls() const noexcept { return _serves_tls.load(); }
 
   // Bind a gRPC server listening at `listen_addr`. The address is in
   // gRPC's URI form ("host:port"), e.g. "127.0.0.1:0" for an
@@ -495,6 +502,7 @@ private:
 
   tls_config _tls;
   bool _tls_set = false;
+  std::atomic<bool> _serves_tls{false};
   auth_config _auth;
 
   mutable std::mutex _shards_mu;

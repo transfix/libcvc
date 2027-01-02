@@ -376,6 +376,27 @@
       throw new Error('config "' + name + '" must be a list of strings');
     return v;
   };
+  // device_identity, as arigl-web's: a random id and key for this browser, made once and kept in
+  // localStorage (per site, cleared with the site's data), as CVC_DEVICE_ID / CVC_DEVICE_KEY. A
+  // move between ari proves this page by that key (--move-key device; ARIADNE_SHELL_SH17.md
+  // 4.15). Where storage is unavailable they last this page load only.
+  const kept = (name, bytes) => {
+    const fresh = () => {
+      const b = new Uint8Array(bytes);
+      crypto.getRandomValues(b);
+      return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    };
+    try {
+      let v = localStorage.getItem(name);
+      if (!new RegExp('^[0-9a-f]{' + 2 * bytes + '}$').test(v || '')) {
+        v = fresh();
+        localStorage.setItem(name, v);
+      }
+      return v;
+    } catch (e) {
+      try { return fresh(); } catch (e2) { return ''; }
+    }
+  };
   const configure = async () => {
     const config = await loadConfig();
     const params = new URLSearchParams(location.search);
@@ -410,6 +431,11 @@
     Module.arguments = ['run'].concat(flags, [url.href], list(config.args, 'args').map(here),
                                       params.getAll('arg'));
     const env = Object.assign({}, config.env || {});
+    if (config.device_identity === true) {
+      const id = kept('cvc.device_id', 16), key = kept('cvc.device_key', 32);
+      if (id) env.CVC_DEVICE_ID = id;
+      if (key) env.CVC_DEVICE_KEY = key;
+    }
     env.CVC_ARIADNE_SRC_ORIGINS = list(config.src_origins, 'src_origins').join(' ');
     env.CVC_ARIADNE_PRELOAD = list(config.preload, 'preload').join('\n');
     Module.preRun = [() => { for (const [k, v] of Object.entries(env)) ENV[k] = String(v); }];

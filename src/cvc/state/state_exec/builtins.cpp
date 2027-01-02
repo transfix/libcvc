@@ -23,6 +23,7 @@
 #include <cvc/state/state_exec/parser.h> // detail::read_token: int and float read text
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/utf8.h> // SE-1: (length "...") counts codepoints for a string
+#include <cvc/state/state_exec/volume_value.h> // v[x, y, z]
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -966,6 +967,12 @@ value_t builtin_join(call_args args) {
 // Indexing: x[i, j] reads as (at x i j) (docs/STATE_EXEC_GRAMMAR.md, "Indexing")
 // ---------------------------------------------------------------------------
 
+[[noreturn]] void refuse_index(const value_t &c, const char *name) {
+  throw dsl_error("TypeError", std::string(name) + ": can't index " + c.type_name() +
+                                   ": a list takes an int index, a dict a string key and a volume "
+                                   "three ints");
+}
+
 // c[k]: a list's element at an int index (as nth), or a dict's entry at a string key (as
 // get-attr).
 const value_t &index_one(const value_t &c, const value_t &k, const char *name) {
@@ -985,34 +992,50 @@ const value_t &index_one(const value_t &c, const value_t &k, const char *name) {
         return v;
     throw dsl_error("KeyError", std::string(name) + ": key '" + key + "' not found");
   }
-  throw dsl_error("TypeError", std::string(name) + ": can't index " + c.type_name() +
-                                   ": a list takes an int index, a dict a string key");
+  refuse_index(c, name);
 }
 
-// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave.
+// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave. A volume
+// takes the rest at once: they are its x, y and z.
 value_t builtin_at(std::span<const value_t> args) {
   expect_min(args, 2, "at");
   const value_t *c = &args[0];
-  for (std::size_t i = 1; i < args.size(); ++i)
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    if (const data_object_ptr *v = as_volume(*c))
+      return volume_at(*v, args.subspan(i), "at");
     c = &index_one(*c, args[i], "at");
+  }
   return *c;
 }
 
+// What (set-at x i ... k v) and (incr-at x i ... delta) write in: the container the indices but
+// the last reach and that last one, or the first volume on the way and the indices from there.
+struct index_target {
+  const value_t *in;
+  std::span<const value_t> index;
+};
+index_target target_of(const value_t &x, std::span<const value_t> index, const char *name) {
+  const value_t *c = &x;
+  for (; !as_volume(*c) && index.size() > 1; index = index.subspan(1))
+    c = &index_one(*c, index.front(), name);
+  return {c, index};
+}
+
 // (set-at x i ... k v): the container x[i]... (as at reaches it) gets v at k, as set-nth sets a
-// list's element and set-attr a dict's entry; returns v. (<- (at x i ... k) v) calls it.
+// list's element and set-attr a dict's entry, or a volume v at its x, y, z; returns v.
+// (<- (at x i ... k) v) calls it.
 value_t builtin_set_at(call_args args) {
   const std::span<const value_t> a = args;
   expect_min(a, 3, "set-at");
-  const value_t *c = &a[0];
-  for (std::size_t i = 1; i + 2 < a.size(); ++i)
-    c = &index_one(*c, a[i], "set-at");
-  const std::array<value_t, 3> last{*c, a[a.size() - 2], a.back()};
-  if (std::holds_alternative<list_ptr>(c->v))
+  const index_target to = target_of(a[0], a.subspan(1, a.size() - 2), "set-at");
+  if (const data_object_ptr *v = as_volume(*to.in))
+    return volume_set_at(args.context(), *v, to.index, a.back(), "set-at");
+  const std::array<value_t, 3> last{*to.in, to.index.front(), a.back()};
+  if (std::holds_alternative<list_ptr>(to.in->v))
     return builtin_set_nth(call_args(std::span<const value_t>(last), args.context()));
-  if (std::holds_alternative<dict_ptr>(c->v))
+  if (std::holds_alternative<dict_ptr>(to.in->v))
     return builtin_set_attr(call_args(std::span<const value_t>(last), args.context()));
-  throw dsl_error("TypeError", "set-at: can't index " + c->type_name() +
-                                   ": a list takes an int index, a dict a string key");
+  refuse_index(*to.in, "set-at");
 }
 
 // (incr-at x i ... delta) and (fetch-incr-at x i ... delta): add `delta` to the number at x[i]...
@@ -1023,6 +1046,8 @@ value_t builtin_set_at(call_args args) {
 static value_t add_at(call_args args, const char *who, bool fetch) {
   const std::span<const value_t> a = args;
   expect_min(a, 3, who);
+  if (const index_target to = target_of(a[0], a.subspan(1, a.size() - 2), who); as_volume(*to.in))
+    return volume_add_at(args.context(), *as_volume(*to.in), to.index, a.back(), who, fetch);
   const value_t old = builtin_at(a.first(a.size() - 1));
   const value_t sum = detail::add_number(old, a.back(), who);
   std::vector<value_t> set(a.begin(), a.end() - 1);

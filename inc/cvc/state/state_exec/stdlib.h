@@ -2,7 +2,7 @@
  * @file stdlib.h
  * @brief Standard library modules for the state_exec DSL.
  *
- * Provides modules (string, bytes, math, collections) of native utility functions, named
+ * Provides modules (string, bytes, math, collections, volume) of native utility functions, named
  * with their module prefix (string.length, math.sqrt, ...). Every environment from
  * builtins::make_default_environment() reaches all of them through a frozen scope of its own
  * (stdlib_registry::make_scope()), so a DSL program calls (string.length "café") without
@@ -37,9 +37,10 @@ struct random_stream {
 /// Registry for standard library modules.
 ///
 /// Modules are collections of named native functions. Built-in modules (string, bytes, math,
-/// collections) are registered at construction; downstream code can build its own registry
-/// and add modules via register_function(), then import_module() them into an environment.
-/// Nothing is shared between registries: each is built anew (there is no process-wide one).
+/// collections, and volume: volume_value.h) are registered at construction; downstream code can
+/// build its own registry and add modules via register_function(), then import_module() them into
+/// an environment. Nothing is shared between registries: each is built anew (there is no
+/// process-wide one).
 class stdlib_registry {
 public:
   stdlib_registry();

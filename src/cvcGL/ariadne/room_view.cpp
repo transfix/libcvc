@@ -240,9 +240,26 @@ void room_view::clear_scene() {
 
 void room_view::sync_scene() {
   const cvc::ariadne::section_stamp stamp = rs::scene_stamp(_app, _room);
-  if (stamp.same(_realized_stamp))
+  // Whose scene it is (set_host_document): the host's own document's, which the host draws.
+  // Decided before the room draws anything, and kept once it has drawn: taking a drawn scene
+  // down to leave it to the host would take the window's own rig lights with it (a rig's lights
+  // go by fixed names) and leave the room's background, so a room that has drawn its scene goes
+  // on drawing it (realized again when it changes, as any room's).
+  bool host = false;
+  if (!_host_sha256.empty() && !_drew_scene) {
+    rs::room_world_source src;
+    if (!rs::read_room_world_source(_app, _room, src))
+      return; // not yet known: no scene until it is
+    host = src.sha256 == _host_sha256;
+  }
+  if (stamp.same(_realized_stamp) && host == _host_draws_scene)
     return;
   clear_scene();
+  _host_draws_scene = host;
+  if (host) {
+    _realized_stamp = stamp;
+    return;
+  }
   cvc::ariadne::Scene scene = rs::read_room_scene(_app, _room);
   for (cvc::ariadne::SceneNode &n : scene.nodes)
     n.id = object_node_id(n.id);
@@ -255,6 +272,7 @@ void room_view::sync_scene() {
   options.lod = _lod_cache.get();
   _realized =
       std::make_unique<RealizedScene>(realize_scene(sg, scene, _prefix, &_warnings, options));
+  _drew_scene = true;
   _scene_ids = _realized->created;
   for (const cvc::ariadne::SceneLight &l : scene.lights)
     if (l.rig.empty()) // a rig's lights belong to (and leave with) its StageLighting

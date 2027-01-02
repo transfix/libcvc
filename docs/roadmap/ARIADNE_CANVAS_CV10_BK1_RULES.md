@@ -1432,7 +1432,7 @@ The most consistent reading with A2 and A3:
 | A31 | d:1047 | "a normal pointing up" | The top face, and the top corner arcs where `n.y > 0`. |
 | A32 | d:1045-1046 | The ids of walls and paddles; ties within one object | Walls are left 0, right 1, ceiling 2, floor 3. Paddles go by seat number. Within one object, faces come before corners, in the face and corner orders of 11.5. |
 | A33 | d:854, d:1710-1711 | Inputs in force while paused against test 9's "unchanged" | They are recorded every tick (the replay needs them). Test 9 holds its inputs constant. |
-| A34 | d:854, d:1721 | "control events applied since the last snapshot" | The state keeps a ring of the last 16 applied events (tick, kind, pid, result) and a total count. It is never cleared by others, so it is in the hash. arena_world sends the entries newer than the previous snapshot. |
+| A34 | d:854, d:1721 | "control events applied since the last snapshot" | The state keeps a ring of the last 16 applied events (tick, kind, pid, result) and a total count. It is never cleared by others, so it is in the hash. arena_world sends it whole, for that hash (BK3a). |
 | A35 | d:1316-1349, d:2045-2046 | The level index base; hand-made levels after the last | Levels are 1-based (`generate_level(rules, 1)` is level 1). Hand-made rows cycle from the first, and the speed keeps rising. |
 | A36 | d:399-400 | What "passed an occupied upper lane" means | A sub-segment moving down crosses below `lane_y[k]` for a laid-out slot k ≥ 1. Any paddle touch clears it. |
 | A37 | d:1844-1846 | BK4 test 1: "seat 4 is you" alongside `bots: [4]` | Not BK1. These must be two configurations, since a `bots:` seat is never a player's. |

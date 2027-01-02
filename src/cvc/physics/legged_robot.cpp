@@ -77,6 +77,7 @@ mujoco_robot_options robot_options(const legged_robot_options &o, const legged_c
   r.rest_on_terrain = true;   // feet on the ground, not dropped onto it
   r.mode = s.mode;
   r.clamp_targets = s.clamp_targets;
+  r.contact_slots = o.contact_slots;
   for (std::size_t i = 0; i < n; ++i) {
     mujoco_joint_setting j;
     j.joint = c.joints()[i];
@@ -461,6 +462,12 @@ std::vector<double> legged_robot::joint_torques() const {
   return out;
 }
 
+// The robot's own bodies are 1 .. bodies() - contact_slots() - 1: the world body (0, the ground's
+// geoms) comes first and the contact slots' bodies last (mujoco_robot.h).
+bool legged_robot::own_body(int b) const {
+  return b > 0 && b < _robot.bodies() - _robot.contact_slots();
+}
+
 std::vector<legged_foot> legged_robot::feet() const {
   std::vector<legged_foot> out(_feet.size());
   const std::vector<mujoco_contact> cs = _robot.contacts();
@@ -469,10 +476,11 @@ std::vector<legged_foot> legged_robot::feet() const {
     legged_foot &f = out[k];
     f.position = _robot.geom_position(g);
     for (const mujoco_contact &c : cs) {
-      // The ground is the world body's geoms (the terrain or the floor).
-      if (c.geom[1] == g && c.body[0] == 0)
+      // What holds it up: the ground (the world body's geoms, the terrain or the floor), or a
+      // contact slot's body (a crate or a step it stands on); not another part of the robot.
+      if (c.geom[1] == g && !own_body(c.body[0]))
         f.force = f.force + c.force;
-      else if (c.geom[0] == g && c.body[1] == 0)
+      else if (c.geom[0] == g && !own_body(c.body[1]))
         f.force = f.force - c.force;
     }
     f.down = f.force.z > 0.0;
@@ -483,8 +491,9 @@ std::vector<legged_foot> legged_robot::feet() const {
 int legged_robot::body_contacts() const {
   int n = 0;
   for (const mujoco_contact &c : _robot.contacts()) {
+    // The ground and one of the robot's parts (a contact slot's body on the ground is not one).
     const bool g0 = c.body[0] == 0, g1 = c.body[1] == 0;
-    if (g0 == g1)
+    if (g0 == g1 || !own_body(g0 ? c.body[1] : c.body[0]))
       continue;
     const int other = g0 ? c.geom[1] : c.geom[0];
     if (std::find(_feet.begin(), _feet.end(), other) == _feet.end())
@@ -500,7 +509,7 @@ int legged_robot::trunk_contacts() const {
     if (g0 == g1)
       continue;
     const int b = g0 ? c.body[1] : c.body[0];
-    if (b == _base || _robot.body_parent(b) == _base)
+    if (own_body(b) && (b == _base || _robot.body_parent(b) == _base))
       ++n;
   }
   return n;

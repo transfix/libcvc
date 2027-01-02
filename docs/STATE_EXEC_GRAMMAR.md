@@ -566,6 +566,7 @@ parser, so they work in clew too, inside parentheses or not.
   list's element at an int index, as `nth` reads it, or a dict's entry at a string key, as
   `get-attr` reads it. `(at x i j)` takes `j` in what `i` gave. `(<- (at x i ... k) v)` writes
   the last one: `(set-at x i ... k v)`, which is `set-nth` on a list and `set-attr` on a dict.
+  A volume takes the indices that are left at once, exactly three: `(at v x y z)` is a voxel.
 - **`~x`** is `(~ x)`: C's bit-not. `~` touching a datum's first character makes it; a lone `~`
   is the symbol `~`, the function. `a~b` is still one symbol.
 - `,` outside `[ ]`, and `]` or `}` with no `[` or `{` open, are errors. So is a `)` inside

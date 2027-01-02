@@ -947,10 +947,10 @@ void register_async_natives(const environment_ptr &env, const std::string &name,
         return (*call)(call_args(argv, ctx), future);
       };
       value_t argv = make_list(std::vector<value_t>(args.begin(), args.end()));
-      if (std::none_of(args.begin(), args.end(), [](const value_t &a) { return is_compound(a); }))
+      if (std::none_of(args.begin(), args.end(), needs_own_copy))
         return start(std::move(argv));
-      // The program may change a list or dict it passed while the kernel runs: the kernel gets
-      // copies, made as deep-data work, counted against the process's budget.
+      // The program may change a list, dict or volume it passed while the kernel runs: the kernel
+      // gets copies, made as deep-data work, counted against the process's budget.
       return run_data_job(args.context(),
                           make_copy_job(std::move(argv), copy_mode::share, "async arguments"),
                           std::move(start));

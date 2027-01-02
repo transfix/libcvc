@@ -1170,6 +1170,15 @@ void entity_view::set_goals(const std::vector<entity_goal> &goals) {
 
 entity_view_stats entity_view::stats() const { return _impl->stats; }
 
+void entity_view::groups(std::vector<std::shared_ptr<GraphicsNode>> &out) const {
+  for (const bodies_layer &L : _impl->layers)
+    if (std::shared_ptr<GraphicsNode> g = L.group.lock())
+      out.push_back(std::move(g));
+  for (const overlay_layer &o : _impl->overlays)
+    if (std::shared_ptr<GraphicsNode> g = o.group.lock())
+      out.push_back(std::move(g));
+}
+
 // ── A scene's own world ──────────────────────────────────────────────────────────────────────────
 
 // What a realized scene keeps of its world's entities: the view, and the binding's group that
@@ -1372,6 +1381,12 @@ bool entity_nodes_changed(const RealizedScene &r) {
 
 entity_view_stats entity_view_stats_of(const RealizedScene &r) {
   return r.entities ? r.entities->view->stats() : entity_view_stats{};
+}
+
+void entity_view_groups_of(const RealizedScene &r,
+                           std::vector<std::shared_ptr<GraphicsNode>> &out) {
+  if (r.entities)
+    r.entities->view->groups(out);
 }
 
 } // namespace ariadne

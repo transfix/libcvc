@@ -151,6 +151,10 @@ class voxels {
 public:
   voxels(app &ctx, const dimension &d = dimension(4, 4, 4), data_type vt = UChar);
   voxels(app &ctx, const void *v, const dimension &d, data_type vt);
+#ifndef SWIG
+  // Takes over `buffer`, which holds the voxels already: d.size() of them, of type vt.
+  voxels(app &ctx, boost::shared_array<unsigned char> buffer, const dimension &d, data_type vt);
+#endif
   voxels(const voxels &v);
   virtual ~voxels();
 
@@ -392,6 +396,11 @@ public:
   // Now we already use shared_array internally, so just return it directly
   boost::shared_array<unsigned char> data_as_shared_array() const { return _voxels; }
 
+#ifndef SWIG
+  // Whether no other voxels shares this one's buffer: a write then copies nothing (preWrite).
+  bool is_unique() const { return _voxels.unique(); }
+#endif
+
   // Shared owner of the voxel block that data_ptr() *currently* points at:
   // the host shared_array normally, or the CUDA unified block while
   // using_cuda(). Holding the returned shared_ptr keeps THAT EXACT buffer
@@ -571,9 +580,6 @@ protected:
     // Otherwise return regular shared_array data
     return reinterpret_cast<const byte *>(_voxels.get());
   }
-
-  // Check if the shared_array is unique (for copy-on-write)
-  bool is_unique() const { return _voxels.unique(); }
 };
 } // namespace cvc
 

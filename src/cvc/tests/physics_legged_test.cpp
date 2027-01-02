@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/core/exception.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/sim_world.h>
 #include <cvc/physics/go2_gait.h>
@@ -41,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -585,6 +587,11 @@ TEST(LeggedPlant, DrivesNavAgents) {
   EXPECT_EQ(sim.plant_type(), cvc::nav::plant_kind::legged);
   ASSERT_NE(host.legged(), nullptr);
   ASSERT_EQ(host.legged()->size(), 2);
+  if (plant_host::available()) { // with Jolt the robots are in a world of the host's own
+    EXPECT_NE(host.physics(), nullptr);
+    EXPECT_EQ(host.legged()->physics(), host.physics());
+    EXPECT_EQ(host.legged()->reference_substeps(), 6) << "0.06 s of 0.01 s world steps";
+  }
   std::vector<float> p(4);
   sim.snapshot(p.data(), nullptr, nullptr, nullptr, nullptr);
   const float x0 = p[0];
@@ -614,4 +621,386 @@ TEST(LeggedPlant, DrivesNavAgents) {
   EXPECT_NEAR(l.vmax, 0.5 * kS, 1e-6) << "the stand-in's top speed, normalized";
   EXPECT_EQ(host.use(sim, "kinematic"), "kinematic");
   EXPECT_EQ(host.legged(), nullptr);
+}
+
+// --- Go2s that meet the world and each other (legged_plant_options::physics, robots_meet) --------
+
+namespace {
+
+#define REQUIRE_MUJOCO_AND_JOLT()                                                                  \
+  if (!legged_robot::available() || !plant_host::available())                                      \
+  GTEST_SKIP() << "needs MuJoCo (CVC_WITH_MUJOCO) and Jolt"
+
+// A Jolt world at 0.01 s a step with a flat ground whose top is the Go2s' floor (z 0).
+struct ground_world {
+  world w;
+  ground_world() : w(config()) {
+    w.add_body(body_desc{box{vec3{20.0, 20.0, 0.5}}, motion_type::static_, {0.0, 0.0, -0.5}});
+  }
+  static world_config config() {
+    world_config c;
+    c.backend = backend::jolt;
+    c.fixed_dt = 0.01;
+    return c;
+  }
+};
+
+// Go2s at (x, y) facing `heading`, in world W (null: none), nav's tick 0.05 s, in metres.
+std::unique_ptr<legged_plant> go2s(world *w, const std::vector<std::array<float, 3>> &at,
+                                   legged_plant_options o = {}) {
+  o.robot.model = go2_scene();
+  o.physics = w;
+  auto p = std::make_unique<legged_plant>(o);
+  std::vector<cvc::nav::plant_state> s(at.size());
+  for (std::size_t i = 0; i < at.size(); ++i) {
+    s[i].x = at[i][0];
+    s[i].y = at[i][1];
+    s[i].heading = at[i][2];
+  }
+  cvc::world_units::normalized_frame f;
+  f.scale = 1.0;
+  p->attach(static_cast<int>(at.size()), s.data(), f, 0.05);
+  return p;
+}
+
+// Agent i walks straight ahead at the stand-in's top speed (0.5 m/s), its command ramped up.
+void walk(legged_plant &p, int i) { p.command(i, 0.0f, 2.0f); }
+
+// A flat terrain 10 m across of 0.5 m cells: surface 1 where y < 0, surface 2 where y >= 0.
+std::shared_ptr<cvc::height_field> two_halves() {
+  constexpr int n = 21;
+  constexpr double half = 5.0, cell = 0.5;
+  std::vector<float> h(static_cast<std::size_t>(n) * n, 0.0f);
+  std::vector<cvc::face_material_t> cells(static_cast<std::size_t>(n - 1) * (n - 1));
+  for (int r = 0; r < n - 1; ++r)
+    for (int c = 0; c < n - 1; ++c)
+      cells[static_cast<std::size_t>(r) * (n - 1) + c] = -half + cell * r >= 0.0 ? 2 : 1;
+  return std::make_shared<cvc::height_field>(n, n, -half, -half, cell, cell, std::move(h),
+                                             std::move(cells));
+}
+
+} // namespace
+
+// A Go2 walking into a 4 kg box pushes it ahead of it: the box is in the robot's slots each world
+// step, and the world's box is given what the robot did to it. Without the world in MuJoCo the
+// robot walks through the box, which stays where it was.
+TEST(LeggedPlant, AGo2WalksIntoABoxAndPushesIt) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  struct result {
+    double box_x = 0.0, base_x = 0.0, impulse = 0.0;
+    int touched = 0, righted = 0;
+  };
+  const auto run = [](bool meet) {
+    ground_world g;
+    body_desc b{box{vec3{0.15, 0.3, 0.2}}, motion_type::dynamic, {1.0, 0.0, 0.2}};
+    b.mass = 4.0;
+    b.allow_sleeping = false;
+    const body_id id = g.w.add_body(b);
+    legged_plant_options o;
+    o.contact_slots = meet ? 8 : 0;
+    auto p = go2s(&g.w, {{0.0f, 0.0f, 0.0f}}, o);
+    result r;
+    for (int t = 0; t < 120; ++t) { // 6 s
+      walk(*p, 0);
+      p->advance();
+      bool touched = false;
+      for (const mujoco_world_touch &k : p->touches(0))
+        if (k.body == id) {
+          r.impulse += k.impulse.x;
+          touched = true;
+        }
+      r.touched += touched ? 1 : 0;
+    }
+    r.box_x = g.w.state(id).position.x;
+    r.base_x = p->robot(0).base_position().x;
+    r.righted = p->righted(0);
+    return r;
+  };
+  const result pushed = run(true), through = run(false);
+  std::printf("  go2 into a 4 kg box: with contact the box from x 1.00 to %.2f (%.1f N s along "
+              "x over %d ticks), the base at %.2f, righted %d; without, the box at %.2f and the "
+              "base at %.2f\n",
+              pushed.box_x, pushed.impulse, pushed.touched, pushed.base_x, pushed.righted,
+              through.box_x, through.base_x);
+  EXPECT_GT(pushed.touched, 0);
+  EXPECT_GT(pushed.impulse, 0.0) << "pushed along +x";
+  EXPECT_GT(pushed.box_x, 1.3) << "pushed ahead of it";
+  EXPECT_LT(pushed.base_x, pushed.box_x) << "behind the box it pushes";
+  EXPECT_EQ(pushed.righted, 0);
+  EXPECT_NEAR(through.box_x, 1.0, 0.01) << "without contact the box stays";
+  EXPECT_GT(through.base_x, 1.5) << "and the robot walks through it";
+}
+
+// A building's wall stops a Go2 walking into it: the wall's face is in its slots, a static
+// surface. Without the world it walks on through.
+TEST(LeggedPlant, AWallStopsAGo2) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  struct result {
+    double base_x = 0.0, front = -1e9;
+    int began = 0, righted = 0;
+  };
+  const auto run = [](bool in_world) {
+    ground_world g;
+    // Its face at x = 1.0, 3 m wide, 1.5 m high.
+    g.w.add_body(body_desc{box{vec3{0.2, 1.5, 0.75}}, motion_type::static_, {1.2, 0.0, 0.75}});
+    auto p = go2s(in_world ? &g.w : nullptr, {{0.0f, 0.0f, 0.0f}});
+    result r;
+    for (int t = 0; t < 120; ++t) { // 6 s
+      walk(*p, 0);
+      p->advance();
+      r.began += p->static_contacts_step(0);
+      for (const mujoco_world_touch &k : p->touches(0))
+        if (k.face)
+          r.front = std::max(r.front, k.point.x);
+    }
+    r.base_x = p->robot(0).base_position().x;
+    r.righted = p->righted(0);
+    return r;
+  };
+  const result held = run(true), through = run(false);
+  std::printf("  go2 into a wall whose face is at x 1.00: the base at %.2f, touching it at x <= "
+              "%.3f, %d touches begun, righted %d; without the world the base at %.2f\n",
+              held.base_x, held.front, held.began, held.righted, through.base_x);
+  EXPECT_GT(held.began, 0);
+  EXPECT_NEAR(held.front, 1.0, 0.03) << "held at the wall's face";
+  EXPECT_LT(held.base_x, 1.0 - 0.15) << "its base short of the face";
+  EXPECT_GT(through.base_x, 2.0) << "without the world it walks through";
+}
+
+// Two Go2s meet: one walks into the other standing ahead of it, by their links in each other's
+// slots (no world needed). It is held off and pushes the other along; without robots_meet it
+// walks through.
+TEST(LeggedPlant, TwoGo2sMeet) {
+  REQUIRE_MUJOCO();
+  struct result {
+    double a_x = 0.0, b_x = 0.0, closest = 1e9, impulse = 0.0;
+    int touched = 0, righted = 0;
+  };
+  const auto run = [](bool meet) {
+    legged_plant_options o;
+    o.robots_meet = meet;
+    auto p = go2s(nullptr, {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}, o);
+    const double b0 = p->robot(1).base_position().x;
+    result r;
+    for (int t = 0; t < 100; ++t) { // 5 s; agent 1 stands
+      walk(*p, 0);
+      p->command(1, 0.0f, 0.0f);
+      p->advance();
+      bool touched = false;
+      for (const mujoco_world_touch &k : p->touches(0))
+        if (k.tag == 1 && !k.body.valid()) {
+          r.impulse += k.impulse.x;
+          touched = true;
+        }
+      r.touched += touched ? 1 : 0;
+      r.closest =
+          std::min(r.closest, p->robot(1).base_position().x - p->robot(0).base_position().x);
+    }
+    r.a_x = p->robot(0).base_position().x;
+    r.b_x = p->robot(1).base_position().x - b0;
+    r.righted = p->righted(0) + p->righted(1);
+    return r;
+  };
+  const result met = run(true), through = run(false);
+  std::printf("  go2 into a standing go2 1 m ahead: the bases at least %.2f m apart, %d ticks "
+              "touching, %.1f N s along x on the other, which moved %.2f m; righted %d; without "
+              "robots_meet at least %.2f apart, the walker at x %.2f\n",
+              met.closest, met.touched, met.impulse, met.b_x, met.righted, through.closest,
+              through.a_x);
+  EXPECT_GT(met.touched, 0);
+  EXPECT_GT(met.closest, 0.3) << "held off by the other's body (a Go2 is 0.7 m long)";
+  EXPECT_GT(met.impulse, 0.0) << "pushing it along +x";
+  EXPECT_GT(met.b_x, 0.02) << "the other pushed along";
+  EXPECT_LT(through.closest, 0.0) << "without robots_meet it walks through";
+}
+
+// A world the plant's host steps (step_world off: before_world_step, the world's step,
+// after_world_step, reference_substeps() of them a tick) runs bit for bit as one the plant steps.
+TEST(LeggedPlant, ABorrowedWorldStepsAsItsOwn) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  const auto run = [](bool borrowed) {
+    ground_world g;
+    body_desc b{box{vec3{0.15, 0.3, 0.2}}, motion_type::dynamic, {0.8, 0.0, 0.2}};
+    b.mass = 4.0;
+    b.allow_sleeping = false;
+    const body_id id = g.w.add_body(b);
+    legged_plant_options o;
+    o.step_world = !borrowed;
+    auto p = go2s(&g.w, {{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}}, o);
+    EXPECT_EQ(p->reference_substeps(), 5);
+    for (int t = 0; t < 60; ++t) { // 3 s
+      walk(*p, 0);
+      walk(*p, 1);
+      p->advance();
+      if (borrowed)
+        for (int k = 0; k < p->reference_substeps(); ++k) {
+          p->before_world_step();
+          g.w.step();
+          p->after_world_step();
+        }
+    }
+    return std::array<double, 3>{g.w.state(id).position.x, p->robot(0).base_position().x,
+                                 p->robot(1).base_position().y};
+  };
+  const std::array<double, 3> own = run(false), borrowed = run(true);
+  std::printf("  borrowed world: box x %.6f / %.6f, bases %.6f / %.6f\n", own[0], borrowed[0],
+              own[1], borrowed[1]);
+  EXPECT_GT(own[0], 0.85) << "the box was pushed";
+  EXPECT_EQ(own, borrowed) << "bit for bit";
+}
+
+// What contact costs a Go2 walking in the open (CVC_LEGGED_MEASURE=1): a tick of nav's (0.05 s,
+// 25 MuJoCo steps) without slots, with options.contact_slots' 8 and nothing near, and with them in
+// a Jolt world that the plant steps.
+TEST(LeggedPlant, MeasureContactCost) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  if (!std::getenv("CVC_LEGGED_MEASURE"))
+    GTEST_SKIP() << "CVC_LEGGED_MEASURE=1 measures what contact costs";
+  const auto per_tick = [](int slots, bool in_world) {
+    ground_world g;
+    legged_plant_options o;
+    o.contact_slots = slots;
+    auto p = go2s(in_world ? &g.w : nullptr, {{0.0f, 0.0f, 0.0f}}, o);
+    for (int t = 0; t < 20; ++t) {
+      walk(*p, 0);
+      p->advance();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int t = 0; t < 200; ++t) { // 10 s
+      walk(*p, 0);
+      p->advance();
+    }
+    return 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 200;
+  };
+  const double none = per_tick(0, false), slots = per_tick(8, false), world = per_tick(8, true),
+               more = per_tick(16, false), more_world = per_tick(16, true);
+  std::printf("  contact cost: %.0f us a 0.05 s tick without slots; with 8, %.0f, %.0f in a Jolt "
+              "world; with 16, %.0f, %.0f in a Jolt world\n",
+              none, slots, world, more, more_world);
+}
+
+// The ground's friction by the terrain's cell, from the world's materials named for the terrain's
+// surfaces: two Go2s walk side by side, one on ice (mu 0.05), one on rubber (1.2). A table given
+// wins; a name the world lacks keeps the model's.
+TEST(LeggedPlant, TakesItsGroundsFrictionFromTheWorldsMaterials) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  ground_world g;
+  g.w.add_material({"ice", 0.05f, 0.0f, 0.0f});
+  g.w.add_material({"rubber", 1.2f, 0.0f, 0.0f});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  struct result {
+    double ice = 0.0, rubber = 0.0; // m walked in 4.2 s
+    std::vector<double> table;
+    double mu_ice = 0.0, mu_rubber = 0.0; // the friction under each
+  };
+  const auto run = [&](const std::vector<std::string> &surfaces, const std::vector<double> &mu) {
+    legged_plant_options o;
+    o.robot.terrain = two_halves();
+    o.terrain_surfaces = surfaces;
+    o.ground_friction = mu;
+    auto p = go2s(&g.w, {{0.0f, -2.0f, 0.0f}, {0.0f, 2.0f, 0.0f}}, o);
+    for (int t = 0; t < 84; ++t) { // 4.2 s
+      walk(*p, 0);
+      walk(*p, 1);
+      p->advance();
+    }
+    result r;
+    r.ice = p->robot(0).base_position().x;
+    r.rubber = p->robot(1).base_position().x;
+    r.table = p->robot(0).robot().ground_friction();
+    r.mu_ice = p->robot(0).robot().ground_friction_at(r.ice, -2.0);
+    r.mu_rubber = p->robot(1).robot().ground_friction_at(r.rubber, 2.0);
+    return r;
+  };
+  const result named = run({"", "ice", "rubber"}, {});
+  const result unknown = run({"", "no such material", "rubber"}, {});
+  const result given = run({"", "ice", "rubber"}, {nan, 0.6, 0.6});
+  std::printf("  4.2 s at 0.5 m/s: on ice (mu %.2f) %.2f m, on rubber (%.2f) %.2f m; a name the "
+              "world lacks: %.2f m there; a table of 0.6: %.2f and %.2f m\n",
+              named.mu_ice, named.ice, named.mu_rubber, named.rubber, unknown.ice, given.ice,
+              given.rubber);
+  ASSERT_EQ(named.table.size(), 3u);
+  EXPECT_TRUE(std::isnan(named.table[0]));
+  EXPECT_NEAR(named.table[1], 0.05, 1e-6);
+  EXPECT_NEAR(named.table[2], 1.2, 1e-6);
+  EXPECT_NEAR(named.mu_ice, 0.05, 1e-6) << "the cell under it";
+  EXPECT_NEAR(named.mu_rubber, 1.2, 1e-6);
+  ASSERT_EQ(unknown.table.size(), 3u);
+  EXPECT_TRUE(std::isnan(unknown.table[1])) << "a name the world lacks keeps the model's";
+  ASSERT_EQ(given.table.size(), 3u);
+  EXPECT_NEAR(given.table[1], 0.6, 1e-12) << "a table given wins";
+  EXPECT_LT(named.ice, named.rubber - 0.3) << "it slips on the ice";
+  EXPECT_NEAR(given.ice, given.rubber, 0.1) << "alike on one friction";
+}
+
+// A Go2 made where a crate is (set into it, as a respawn may be) leaves it be until it is out of
+// it, rather than throwing it out; two Go2s made into each other walk apart without a blow.
+TEST(LeggedPlant, ARobotSetIntoSomethingMeetsItOnceOut) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  ground_world g;
+  // 1 kg, through the Go2's base where it stands.
+  body_desc b{box{vec3{0.1, 0.1, 0.05}}, motion_type::dynamic, {0.0, 0.0, 0.3}};
+  b.mass = 1.0;
+  b.allow_sleeping = false;
+  const body_id crate = g.w.add_body(b);
+  auto p = go2s(&g.w, {{0.0f, 0.0f, 0.0f}, {0.0f, 3.0f, 0.0f}, {0.0f, 3.2f, 0.0f}});
+  double fastest = 0.0, slowest_b = 0.0;
+  for (int t = 0; t < 80; ++t) { // 4 s: 0 and 1 walk ahead, 2 stands
+    walk(*p, 0);
+    walk(*p, 1);
+    p->command(2, 0.0f, 0.0f);
+    p->advance();
+    const vec3 v = g.w.state(crate).linear_velocity;
+    fastest = std::max(fastest, std::hypot(v.x, v.y));
+    const vec3 s = p->robot(2).base_velocity();
+    slowest_b = std::max(slowest_b, std::hypot(s.x, s.y));
+  }
+  const vec3 c = g.w.state(crate).position;
+  std::printf("  set into a crate: it ends %.3f m from where it was, at most %.2f m/s across, the "
+              "robot at x %.2f; two Go2s 0.2 m apart: the standing one at most %.2f m/s, the "
+              "walker at x %.2f; righted %d, %d, %d\n",
+              std::hypot(c.x, c.y), fastest, p->robot(0).base_position().x, slowest_b,
+              p->robot(1).base_position().x, p->righted(0), p->righted(1), p->righted(2));
+  EXPECT_LT(std::hypot(c.x, c.y), 0.1) << "not thrown out";
+  EXPECT_LT(fastest, 0.5);
+  EXPECT_GT(p->robot(0).base_position().x, 1.2) << "it walked out of it";
+  EXPECT_LT(slowest_b, 0.5) << "no blow between the two set into each other";
+  EXPECT_GT(p->robot(1).base_position().x, 1.2);
+  EXPECT_EQ(p->righted(0) + p->righted(1) + p->righted(2), 0);
+}
+
+// A Go2 walking over a step 4 cm high stands on it: its feet on the step (a static surface in its
+// slots) are down, and its base rides 4 cm higher there.
+TEST(LeggedPlant, ItsFeetAreDownOnAStep) {
+  REQUIRE_MUJOCO_AND_JOLT();
+  ground_world g;
+  g.w.add_body(body_desc{box{vec3{1.0, 1.0, 0.02}}, motion_type::static_, {1.5, 0.0, 0.02}});
+  auto p = go2s(&g.w, {{0.0f, 0.0f, 0.0f}});
+  double z_floor = 0.0, z_step = 0.0, down = 0.0;
+  int n_floor = 0, n_step = 0;
+  for (int t = 0; t < 120; ++t) { // 6 s
+    walk(*p, 0);
+    p->advance();
+    const vec3 b = p->robot(0).base_position();
+    if (b.x > 0.1 && b.x < 0.3) {
+      z_floor += b.z;
+      ++n_floor;
+    } else if (b.x > 1.0 && b.x < 2.0) {
+      z_step += b.z;
+      down += p->sample(0).wheels_down;
+      ++n_step;
+    }
+  }
+  ASSERT_GT(n_floor, 0);
+  ASSERT_GT(n_step, 0);
+  z_floor /= n_floor;
+  z_step /= n_step;
+  down /= n_step;
+  std::printf("  over a 4 cm step: the base %.3f m up on the floor, %.3f on the step; %.2f feet "
+              "down there on the mean; at x %.2f after 6 s, righted %d\n",
+              z_floor, z_step, down, p->robot(0).base_position().x, p->righted(0));
+  EXPECT_GT(z_step - z_floor, 0.03) << "it stands on the step";
+  EXPECT_LT(z_step - z_floor, 0.07);
+  EXPECT_GE(down, 1.5) << "its feet on the step are down";
+  EXPECT_EQ(p->righted(0), 0);
 }

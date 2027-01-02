@@ -32,6 +32,7 @@
 #include <cvc/ariadne/world_rules.h>    // world_rules: the rules tests
 #include <cvc/ariadne/world_vehicles.h> // vehicle_desc_of: a boat's numbers
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>     // a mesh wall
 #include <cvc/geometry/height_field.h> // a sloped terrain for the G1
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
@@ -3751,8 +3752,9 @@ TEST(HolonHumanoidTest, AG1WalksOnTheRoomsTerrain) {
   EXPECT_GT(s.position.z, 0.08);
 }
 
-// Two-way contact: a static wall stops a walking G1 (its proxy meets the wall, and the push comes
-// back to the robot), where without the wall it walks on past.
+// Two-way contact: a static wall stops a walking G1 (its contact slots carry the wall's box, which
+// its own body meets in MuJoCo), where without the wall it walks on past. And what a world tick
+// costs, with the wall near and without.
 TEST(HolonHumanoidTest, AWallStopsAG1) {
   if (!humanoid_runs())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
@@ -3771,18 +3773,23 @@ TEST(HolonHumanoidTest, AWallStopsAG1) {
     w.set_humanoid(g1_humanoid());
     w.add_avatar("A", at(0.0, 0.0, 0.0), true);
     double furthest = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 960; ++i) { // 8 s east at 0.6 m/s
       w.drive("A", toward(0.6, 0.0, 0.0));
       w.step();
       furthest = std::max(furthest, w.walker_of("A")->pelvis_position().x);
     }
-    return furthest;
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return std::make_pair(furthest, ms / 960.0);
   };
-  const double open = walk(false), walled = walk(true);
-  std::printf("humanoid: 8 s east: %.3f m in the open, %.3f m toward a wall at 2 m\n", open,
-              walled);
+  const auto [open, open_ms] = walk(false);
+  const auto [walled, walled_ms] = walk(true);
+  std::printf("humanoid: 8 s east: %.3f m in the open, %.3f m toward a wall at 2 m; %.3f ms a "
+              "world tick in the open, %.3f by the wall\n",
+              open, walled, open_ms, walled_ms);
   EXPECT_GT(open, 3.5);
-  EXPECT_LT(walled, 2.0 - 0.15) << "the proxy's half width short of the wall";
+  EXPECT_LT(walled, 2.0 - 0.1) << "the pelvis short of the wall: its body meets it";
 }
 
 // Two-way contact: a car (a 1200 kg block sliding on ice at 6 m/s) knocks a standing G1 over and
@@ -3841,6 +3848,532 @@ TEST(HolonHumanoidTest, ACarKnocksAG1Over) {
   EXPECT_LT(with.car_speed, alone.car_speed - 0.05) << "the robot's mass slowed the car";
   EXPECT_GT(with.car_speed, 3.0) << "a 35 kg robot, not a wall";
   EXPECT_TRUE(with.fell || with.moved > 1.0) << "the car knocked it over";
+}
+
+// --- contact with the world through the robot's contact slots (docs/MUJOCO.md) -------------------
+
+namespace {
+double len3(const vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+// What a robot's last drive gave BODY through its slots: the impulse summed into SUM, the largest
+// force into PEAK; whether it touched it.
+bool touched_body(const cvc::ariadne::avatar_world &w, const std::string &pid, std::uint32_t body,
+                  vec3 &sum, double &peak) {
+  bool any = false;
+  for (const auto &t : w.robot_touches(pid))
+    if (t.robot.empty() && t.body == body) {
+      sum = sum + t.impulse;
+      peak = std::max(peak, t.peak_force);
+      any = true;
+    }
+  return any;
+}
+} // namespace
+
+// A Jolt vehicle (the Humvee, 5 m/s, coasting in neutral) knocks a standing G1 over: the robot
+// meets the chassis in MuJoCo, its own body against the chassis box, and what its contacts gave
+// the chassis comes back to it in Jolt (world::add_outside_contact), so the vehicle is slowed by
+// the robot's mass and its step reports the touch as a contact. Without the robot the vehicle
+// coasts on. A fallen robot stands again where it fell, at rest in the vehicle's way, and is hit
+// again (each time it takes up to 35 kg at the vehicle's speed: about 0.07 m/s of it); what it
+// stood up inside of it does not meet until they part.
+TEST(HolonHumanoidTest, AJoltVehicleKnocksAG1Over) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  struct outcome {
+    double speed = 0.0, thrown = 0.0, peak = 0.0, mass = 0.0;
+    vec3 impulse;
+    bool fell = false, reported = false;
+  };
+  const auto hit = [](bool robot) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    w.set_statics({floor_at(0.0)});
+    w.set_humanoid(g1_humanoid());
+    w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    if (!robot)
+      w.remove_avatar("A");
+    const ph::vehicle_id v = w.world().add_vehicle(ph::vehicle_desc::humvee(), {-14.0, 0.0, 1.4});
+    const ph::body_id chassis = w.world().vehicle_state(v).chassis;
+    outcome o;
+    o.mass = ph::vehicle_desc::humvee().mass;
+    bool coasting = false;
+    double last_time = 0.0;
+    for (int i = 0; i < 720; ++i) { // 6 s: 5 m/s by about 2.5 s, the robot at about 3.6 s
+      const double speed = w.world().vehicle_state(v).speed;
+      coasting = coasting || speed >= 5.0;
+      if (coasting) {
+        ph::vehicle_controls c;
+        c.neutral = true;
+        w.world().set_controls(v, c);
+      } else {
+        w.world().drive(v, {0.0, 2.0});
+      }
+      if (robot) {
+        w.drive("A", toward(0.0, 0.0, 0.0));
+        const ph::g1_walker *g = w.walker_of("A");
+        if (g->time() < last_time)
+          o.fell = true; // it fell, and stood again where it fell
+        last_time = g->time();
+        o.thrown = std::max(o.thrown, g->pelvis_position().x);
+        touched_body(w, "A", chassis.value, o.impulse, o.peak);
+      }
+      w.step();
+      for (const ph::contact_event &e : w.world().contacts())
+        if (e.outside && (e.body_a == chassis || e.body_b == chassis))
+          o.reported = true;
+    }
+    o.speed = w.world().vehicle_state(v).speed;
+    return o;
+  };
+  const outcome alone = hit(false), with = hit(true);
+  std::printf(
+      "humanoid: a Humvee coasting at 5 m/s: %.4f m/s alone, %.4f m/s after the G1 (%.1f N s "
+      "on it, (%.1f, %.1f, %.1f), peak %.0f N); the G1 thrown %.2f m%s\n",
+      alone.speed, with.speed, len3(with.impulse), with.impulse.x, with.impulse.y, with.impulse.z,
+      with.peak, with.thrown, with.fell ? ", and fell" : "");
+  EXPECT_TRUE(with.reported) << "the vehicle's step reports the robot's touch";
+  EXPECT_FALSE(alone.reported);
+  EXPECT_LT(with.impulse.x, -20.0) << "the robot pushed back on the chassis";
+  EXPECT_LT(with.speed, alone.speed - 0.01) << "the robot's mass slowed the vehicle";
+  EXPECT_GT(with.speed, 0.6 * alone.speed) << "a 35 kg robot, not a wall";
+  EXPECT_TRUE(with.fell || with.thrown > 1.0) << "the vehicle knocked it over";
+  EXPECT_GT(with.peak, 200.0);
+}
+
+// A walking G1 pushes an 8 kg crate along the floor with its own body: its contacts give the crate
+// an impulse east, and the crate moves; the robot keeps its feet.
+TEST(HolonHumanoidTest, AG1PushesACrate) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  w.set_statics({floor_at(0.0)});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+  drive_for(w, "A", toward(0.0, 0.0, 0.0), 60);
+  ph::material wood;
+  wood.name = "wood";
+  wood.friction = 0.4f;
+  ph::body_desc crate;
+  crate.shape = ph::box{vec3{0.25, 0.3, 0.25}};
+  crate.position = vec3{0.9, 0.0, 0.25};
+  crate.mass = 8.0;
+  crate.material = w.world().add_material(wood);
+  crate.allow_sleeping = false;
+  const ph::body_id id = w.world().add_body(crate);
+  vec3 impulse;
+  double peak = 0.0;
+  int touching = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 720; ++i) { // 6 s east at 0.4 m/s
+    w.drive("A", toward(0.4, 0.0, 0.0));
+    if (touched_body(w, "A", id.value, impulse, peak))
+      ++touching;
+    w.step();
+  }
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+      720.0;
+  const ph::body_state c = w.world().state(id);
+  const ph::g1_walker *g = w.walker_of("A");
+  std::printf("humanoid: a G1 pushing an 8 kg crate, 6 s: the crate %.2f m east, the robot %.2f m; "
+              "touching %d ticks, %.1f N s east, peak %.0f N; %.3f ms a world tick\n",
+              c.position.x - 0.9, g->pelvis_position().x, touching, impulse.x, peak, ms);
+  EXPECT_GT(touching, 60);
+  EXPECT_GT(impulse.x, 5.0);
+  EXPECT_GT(c.position.x, 0.9 + 0.5) << "pushed along";
+  EXPECT_GT(g->pelvis_position().x, 0.5);
+}
+
+// Two G1s walk into each other: each meets the other's links (their own geoms, with the links'
+// apparent masses) and neither passes through; what one's contacts gave the other's links pushes
+// those links over its next drive. The pair is resolved once a tick, by whichever drives first.
+// Set 0.1 m apart side to side, they may glance off and walk on past each other: passing beside
+// is not passing through.
+TEST(HolonHumanoidTest, TwoG1sCollide) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  w.set_statics({floor_at(0.0)});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+  body_state west = at(1.0, -0.05, 0.0);
+  west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
+  w.add_avatar("B", west, true);
+  double nearest = 1e9, peak = 0.0;
+  int a_touches_b = 0, b_touches_a = 0;
+  vec3 on_b;
+  bool through = false;
+  double beside = -1.0; // how far apart side to side (m) they were when one first passed the other
+  for (int i = 0; i < 720; ++i) { // 6 s, each walking at the other at 0.5 m/s
+    w.drive("A", toward(0.5, 0.0, 0.0));
+    for (const auto &t : w.robot_touches("A"))
+      if (t.robot == "B") {
+        ++a_touches_b;
+        on_b = on_b + t.impulse;
+        peak = std::max(peak, t.peak_force);
+      }
+    w.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
+    for (const auto &t : w.robot_touches("B"))
+      if (t.robot == "A")
+        ++b_touches_a;
+    w.step();
+    const vec3 a = w.walker_of("A")->pelvis_position(), b = w.walker_of("B")->pelvis_position();
+    nearest = std::min(nearest, std::hypot(b.x - a.x, b.y - a.y));
+    if (b.x < a.x) {
+      if (beside < 0.0)
+        beside = std::abs(b.y - a.y);
+      // A G1 is 0.45 m across (Unitree's figure): nearer than that side to side, they overlap.
+      through = through || std::abs(b.y - a.y) < 0.45;
+    }
+  }
+  std::printf(
+      "humanoid: two G1s walking into each other, 6 s: the pelvises %.3f m apart at the "
+      "nearest; A met B's links on %d drives (%.1f N s on B, peak %.0f N), B met A's on %d; "
+      "%.3f m apart side to side as they passed (-1: they did not)\n",
+      nearest, a_touches_b, len3(on_b), peak, b_touches_a, beside);
+  EXPECT_GT(a_touches_b, 5) << "A drives first each tick, so A resolves the pair";
+  EXPECT_EQ(b_touches_a, 0) << "once a tick";
+  EXPECT_FALSE(through) << "neither walked through the other";
+  EXPECT_GT(nearest, 0.2);
+  EXPECT_GT(on_b.x, 1.0) << "A pushed B back east, the way B came";
+}
+
+namespace {
+// Flat ground of two surfaces (1 west of x = 1, 2 from it on), as a terrain body.
+std::shared_ptr<const cvc::height_field> asphalt_then_ice() {
+  constexpr int n = 81; // 40 m at 0.5 m
+  std::vector<float> h(static_cast<std::size_t>(n) * n, 0.0f);
+  std::vector<cvc::face_material_t> cells(static_cast<std::size_t>(n - 1) * (n - 1));
+  for (int r = 0; r < n - 1; ++r)
+    for (int c = 0; c < n - 1; ++c)
+      cells[static_cast<std::size_t>(r) * (n - 1) + c] = -20.0 + 0.5 * c >= 1.0 ? 2 : 1;
+  return std::make_shared<const cvc::height_field>(n, n, -20.0, -20.0, 0.5, 0.5, std::move(h),
+                                                   std::move(cells));
+}
+cvc::ariadne::avatar_static terrain_static(std::shared_ptr<const cvc::height_field> field) {
+  auto body = std::make_shared<cvc::physics::body_desc>();
+  body->shape = cvc::physics::terrain{std::move(field), {}, 0.005};
+  body->motion = cvc::physics::motion_type::static_;
+  cvc::ariadne::avatar_static t;
+  t.type = cvc::ariadne::avatar_static::kind::body;
+  t.body = body;
+  t.ground = true;
+  return t;
+}
+} // namespace
+
+// A wall of the world's statics meets the G1's own body, not its proxy: a building's face (a mesh
+// quad, one-sided, facing the robot) stops it with its hands and feet at the face. Its touches name
+// the wall (a static's surfaces, `fixed`).
+TEST(HolonHumanoidTest, AG1MeetsAMeshWallWithItsBody) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  auto face = std::make_shared<cvc::geometry>(); // x = 2, facing -x, 6 m wide, 2.5 m high
+  face->points() = {{{2.0, -3.0, 0.0}}, {{2.0, 3.0, 0.0}}, {{2.0, 3.0, 2.5}}, {{2.0, -3.0, 2.5}}};
+  face->quads().push_back({{0, 3, 2, 1}});
+  auto body = std::make_shared<cvc::physics::body_desc>();
+  body->shape = cvc::physics::mesh{face};
+  body->motion = cvc::physics::motion_type::static_;
+  cvc::ariadne::avatar_static s;
+  s.type = cvc::ariadne::avatar_static::kind::body;
+  s.body = body;
+  w.set_statics({floor_at(0.0), s});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+  double furthest = 0.0, front = -1e9, pressed = 0.0;
+  int touching = 0;
+  for (int i = 0; i < 960; ++i) { // 8 s east at 0.6 m/s
+    w.drive("A", toward(0.6, 0.0, 0.0));
+    w.step();
+    const cvc::physics::g1_walker &g = *w.walker_of("A");
+    furthest = std::max(furthest, g.pelvis_position().x);
+    bool met = false;
+    for (const auto &t : w.robot_touches("A"))
+      if (t.fixed) {
+        met = true;
+        pressed += t.impulse.x;             // what the robot gave the wall, east
+        front = std::max(front, t.point.x); // where it met it
+      }
+    touching += met ? 1 : 0;
+  }
+  std::printf("humanoid: 8 s east into a mesh wall at x = 2: the pelvis %.3f m at most; its "
+              "contacts with the wall at x <= %.3f m; touching on %d ticks, %.1f N s on it\n",
+              furthest, front, touching, pressed);
+  EXPECT_GT(touching, 0) << "it met the wall in MuJoCo";
+  EXPECT_GT(front, 1.9) << "where it met it";
+  EXPECT_LT(front, 2.0 + 0.03) << "it meets the wall at its face";
+  EXPECT_GT(pressed, 0.0) << "it pushed the wall east";
+  EXPECT_LT(furthest, 2.0);
+  EXPECT_GT(furthest, 1.6) << "it walked up to the wall";
+}
+
+// A client predicts its own G1 among peers it only follows (kinematic avatars, moved to the
+// relay's poses): its robot meets a peer as the relay's does, a dynamic body of the avatar's
+// mass, so its walk into the peer stays near the relay's. A kinematic box in the peer's place (how
+// a client met its peers before) meets the robot as a wall, and the client's walk parts further
+// from the relay's. (The person's own drive holds it where it stands, at the relay too.)
+TEST(HolonHumanoidTest, AClientsG1MeetsAPeerAsTheRelayDoes) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_kind person;
+  person.body = cvc::ariadne::avatar_body{}; // 70 kg, 0.5 m, 1.7 m
+  const int ticks = 600;                     // 5 s, east at 0.5 m/s into a person 1.2 m ahead
+  // The relay: the robot and the person, both its own.
+  std::vector<cvc::physics::body_state> peer;
+  std::vector<vec3> relay;
+  {
+    cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
+    r.set_statics({floor_at(0.0)});
+    r.set_humanoid(g1_humanoid());
+    r.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    r.add_avatar("P", at(1.2, 0.0, 0.0), true);
+    r.set_kind("P", person);
+    for (int i = 0; i < ticks; ++i) {
+      r.drive("A", toward(0.5, 0.0, 0.0));
+      r.drive("P", toward(0.0, 0.0, 0.0));
+      r.step();
+      peer.push_back(r.state("P"));
+      relay.push_back(r.walker_of("A")->pelvis_position());
+    }
+  }
+  // A client: its robot, and the person where the relay had it each tick.
+  const auto client = [&](bool as_avatar) {
+    cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
+    c.set_statics({floor_at(0.0)});
+    c.set_humanoid(g1_humanoid());
+    c.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    const double up = 0.5 * person.body.height;
+    if (as_avatar) {
+      c.add_avatar("P", at(1.2, 0.0, 0.0), false);
+      c.set_kind("P", person);
+    }
+    double apart = 0.0;
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::body_state &p = peer[static_cast<std::size_t>(i)];
+      if (as_avatar) {
+        c.move_kinematic("P", {p.position, p.rotation});
+      } else {
+        const vec3 half{0.5 * person.body.width, 0.5 * person.body.width, up};
+        c.hold_obstacle(1, half, {p.position + vec3{0.0, 0.0, up}, p.rotation});
+      }
+      c.drive("A", toward(0.5, 0.0, 0.0));
+      c.step();
+      const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
+      apart = std::max(apart, std::hypot(d.x, d.y));
+    }
+    return apart;
+  };
+  const double followed = client(true), walled = client(false);
+  std::printf("humanoid: a client's G1 into a person 5 s: the person %.3f m on at the relay; the "
+              "robot %.4f m at most from the relay's (%.4f m meeting a kinematic box there)\n",
+              peer.back().position.x - 1.2, followed, walled);
+  EXPECT_LT(followed, 0.15) << "the client's robot walks as the relay's";
+  EXPECT_LT(followed, 0.75 * walled) << "closer than meeting the person as a wall";
+}
+
+// A client's G1 walks into a peer's G1 (another robot, a kinematic avatar on the client, moved
+// to the relay's poses) as the relay's does when it meets the peer by its links: the relay's
+// joint blocks posed on a stand-in (set_peer_joints). Met as a box of the model's mass instead (as
+// a client met a peer robot before), its walk parts further from the relay's. What is compared is
+// the meeting, until a quarter second after the relay's robots last touched: after it the two
+// walks part as any two walks a step apart do (a foot lands a little elsewhere, and the policy
+// answers), by an amount the build's rounding sets (in 6 s, 0.12 m on Windows, 0.39 m on Linux).
+// They glance off here; head on, held against each other for seconds, the stand-in does not give
+// as the relay's robot does (docs/MUJOCO.md, Not here yet).
+TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const int ticks = 720; // 6 s, each walking at the other at 0.5 m/s
+  body_state west = at(1.0, -0.05, 0.0);
+  west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
+  // The relay: both robots. B's feet after each tick, and its joint block before it (what A met:
+  // A drives first), and the last tick A touched B on.
+  std::vector<cvc::physics::body_state> feet;
+  std::vector<cvc::ariadne::humanoid_pose> blocks;
+  std::vector<vec3> relay;
+  int relay_met = 0, relay_last = -1;
+  {
+    cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
+    r.set_statics({floor_at(0.0)});
+    r.set_humanoid(g1_humanoid());
+    r.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    r.add_avatar("B", west, true);
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::g1_walker &b = *r.walker_of("B");
+      cvc::ariadne::humanoid_pose p;
+      p.pelvis = b.pelvis_position() - r.state("B").position;
+      p.pelvis_rotation = b.pelvis_rotation();
+      const cvc::physics::g1_joints q = b.joint_angles();
+      p.joints.assign(q.begin(), q.end());
+      blocks.push_back(p);
+      r.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : r.robot_touches("A"))
+        if (t.robot == "B") {
+          ++relay_met;
+          relay_last = i;
+        }
+      r.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
+      r.step();
+      feet.push_back(r.state("B"));
+      relay.push_back(r.walker_of("A")->pelvis_position());
+    }
+  }
+  ASSERT_GE(relay_last, 0) << "the relay's robots met";
+  const int meeting = relay_last + 30; // and a quarter second on
+  // A client: its robot, and B where the relay had it, with its joints or without. How far its
+  // robot was from the relay's at most through the meeting, and in all 6 s.
+  struct parted {
+    double meeting = 0.0, all = 0.0;
+  };
+  const auto client = [&](bool joints, int &met) {
+    cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
+    c.set_statics({floor_at(0.0)});
+    c.set_humanoid(g1_humanoid());
+    c.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    c.add_avatar("B", west, false);
+    parted apart;
+    met = 0;
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::body_state &b = feet[static_cast<std::size_t>(i)];
+      c.move_kinematic("B", {b.position, b.rotation});
+      if (joints)
+        c.set_peer_joints("B", blocks[static_cast<std::size_t>(i)]);
+      c.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : c.robot_touches("A"))
+        met += t.robot == "B" ? 1 : 0;
+      c.step();
+      const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
+      const double off = std::hypot(d.x, d.y);
+      if (i <= meeting)
+        apart.meeting = std::max(apart.meeting, off);
+      apart.all = std::max(apart.all, off);
+    }
+    return apart;
+  };
+  int linked_met = 0, boxed_met = 0;
+  const parted linked = client(true, linked_met), boxed = client(false, boxed_met);
+  std::printf("humanoid: a client's G1 into a peer's G1: the robot %.4f m at most from the "
+              "relay's through the meeting (%.2f s) meeting its links (on %d drives; the relay's "
+              "on %d), %.4f m meeting its box; in all 6 s, %.4f m and %.4f m\n",
+              linked.meeting, (meeting + 1) / 120.0, linked_met, relay_met, boxed.meeting,
+              linked.all, boxed.all);
+  EXPECT_GT(linked_met, 0) << "it met the peer's links";
+  EXPECT_LT(linked.meeting, 0.05) << "the client's robot meets the peer as the relay's does";
+  EXPECT_LT(linked.meeting, 0.25 * boxed.meeting) << "nearer the relay's than meeting a box";
+}
+
+// The robot's ground friction is the world's materials: its terrain's surfaces named, each cell
+// slides on the friction its material has now (a rain's wetness too), and a G1 walking from
+// asphalt onto ice slips there.
+TEST(HolonHumanoidTest, AG1SlipsOnTheIceItsWorldNames) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  namespace ph = cvc::physics;
+  const auto field = asphalt_then_ice();
+  struct outcome {
+    double reached = 0.0;
+    bool fell = false;
+    std::vector<double> table, wet;
+  };
+  const auto walk = [&field](bool ice) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    ph::material asphalt, east;
+    asphalt.name = "asphalt";
+    asphalt.friction = 0.9f;
+    east.name = ice ? "ice" : "asphalt east";
+    east.friction = ice ? 0.08f : 0.9f;
+    const ph::material_id a = w.world().add_material(asphalt);
+    const ph::material_id e = w.world().add_material(east);
+    cvc::ariadne::avatar_static t = terrain_static(field); // its cells' surfaces in this world
+    auto body = std::make_shared<ph::body_desc>(*t.body);
+    std::get<ph::terrain>(body->shape).materials = {0, a, e};
+    t.body = body;
+    w.set_statics({t});
+    cvc::ariadne::avatar_humanoid h = g1_humanoid();
+    h.terrain = field;
+    h.terrain_surfaces = {"", "asphalt", east.name};
+    w.set_humanoid(h);
+    w.add_avatar("A", at(-0.5, 0.0, 0.0), true);
+    outcome o;
+    w.drive("A", toward(0.0, 0.0, 0.0));
+    w.step();
+    o.table = w.walker_of("A")->robot().ground_friction();
+    ph::material wet = east;
+    wet.friction = east.friction * 0.5f;
+    w.world().set_material(e, wet);
+    w.drive("A", toward(0.0, 0.0, 0.0));
+    w.step();
+    o.wet = w.walker_of("A")->robot().ground_friction();
+    w.world().set_material(e, east);
+    double last_time = 0.0;
+    for (int i = 0; i < 840; ++i) { // 7 s east at 0.5 m/s
+      w.drive("A", toward(0.5, 0.0, 0.0));
+      const ph::g1_walker *g = w.walker_of("A");
+      if (g->time() < last_time)
+        o.fell = true;
+      last_time = g->time();
+      if (!o.fell)
+        o.reached = std::max(o.reached, g->pelvis_position().x);
+      w.step();
+    }
+    return o;
+  };
+  const outcome dry = walk(false), icy = walk(true);
+  std::printf("humanoid: 7 s east from asphalt: %.2f m%s on asphalt all the way, %.2f m%s onto "
+              "ice at x = 1\n",
+              dry.reached, dry.fell ? " (fell)" : "", icy.reached, icy.fell ? " (fell)" : "");
+  ASSERT_EQ(icy.table.size(), 3u);
+  EXPECT_TRUE(std::isnan(icy.table[0])) << "surface 0, the default: the model's own";
+  EXPECT_NEAR(icy.table[1], 0.9, 1e-6);
+  EXPECT_NEAR(icy.table[2], 0.08, 1e-6);
+  ASSERT_EQ(icy.wet.size(), 3u);
+  EXPECT_NEAR(icy.wet[2], 0.04, 1e-6) << "the material's friction now";
+  EXPECT_FALSE(dry.fell);
+  EXPECT_GT(dry.reached, 2.5);
+  EXPECT_TRUE(icy.fell || icy.reached < dry.reached - 0.3) << "it slipped on the ice";
+}
+
+// A holon gives its robots the terrain's surfaces: a terrain body of the room's statics whose
+// material is ice slides the robot's feet on ice.
+TEST(HolonHumanoidTest, AHolonGivesItsRobotsTheTerrainsMaterials) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  constexpr int n = 41;
+  const auto field = std::make_shared<const cvc::height_field>(
+      n, n, -10.0, -10.0, 0.5, 0.5, std::vector<float>(static_cast<std::size_t>(n) * n, 0.0f));
+  cvc::ariadne::avatar_static t = terrain_static(field);
+  auto ice = std::make_shared<cvc::physics::material>();
+  ice->name = "ice";
+  ice->friction = 0.08f;
+  t.material = ice;
+  server.set_statics({t}, 1);
+  server.add_participant("A", false, at(0.0, 0.0, 0.0));
+  run(server, 2);
+  const cvc::physics::g1_walker *g = server.walker("A");
+  ASSERT_NE(g, nullptr);
+  const std::vector<double> &mu = g->robot().ground_friction();
+  ASSERT_EQ(mu.size(), 1u) << "one surface, the body's own";
+  EXPECT_NEAR(mu[0], 0.08, 1e-6);
+  EXPECT_NEAR(g->robot().ground_friction_at(3.0, 2.0), 0.08, 1e-6);
 }
 
 // Where a host finds the robot's model: its own setting, else CVC_MUJOCO_MENAGERIE, else the

@@ -53,7 +53,8 @@ std::shared_ptr<world_worker::hold_state> world_worker::make_hold() {
 }
 
 struct world_worker::impl : world_worker::hold_state {
-  SceneWorld &world;
+  SceneWorld *world = nullptr;  // what it steps: a world,
+  arena_world *arena = nullptr; // or an arena
   const cvc::world_clock &leader;
   options opt;
   std::unique_ptr<holon> h;
@@ -67,8 +68,18 @@ struct world_worker::impl : world_worker::hold_state {
   std::string failed; // under at_mu: why the loop stopped
   std::thread thread;
 
-  impl(SceneWorld &w, const cvc::world_clock &l, options o)
-      : world(w), leader(l), opt(std::move(o)) {}
+  impl(SceneWorld *w, arena_world *a, const cvc::world_clock &l, options o)
+      : world(w), arena(a), leader(l), opt(std::move(o)) {}
+
+  // Whatever it steps, back with its host.
+  void detach() {
+    if (arena) {
+      h->attach_arena(nullptr);
+      return;
+    }
+    h->attach_world(nullptr);
+    world->set_deferred(false);
+  }
 
   void note_at(std::uint64_t tick) {
     {
@@ -111,6 +122,8 @@ struct world_worker::impl : world_worker::hold_state {
     }
     try {
       h->advance(0.0); // lockstep: exactly one quantum, the world's step in the holon's
+      if (arena && opt.capture)
+        opt.capture(); // (a SceneWorld calls it itself, after its step)
     } catch (const std::exception &e) {
       stop_with(e.what());
       return stepped::failed;
@@ -152,8 +165,8 @@ struct world_worker::impl : world_worker::hold_state {
 world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader)
     : world_worker(world, leader, options{}) {}
 
-world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, options opt)
-    : _impl(std::make_shared<impl>(world, leader, std::move(opt))) {
+// The worker's holon, lockstep at the host's tick. DT: the quantum of what it is to step.
+void world_worker::make_holon(double dt) {
   impl &d = *_impl;
 #if defined(CVC_NO_THREADS)
   if (d.opt.threaded)
@@ -163,13 +176,13 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, op
     throw std::runtime_error("world_worker: max_lag is " + std::to_string(d.opt.max_lag) +
                              " s; it is more than 0 and at most " +
                              std::to_string(static_cast<int>(cvc::kSimCatchupMax)) + " s");
-  const double dt = world.world().config().fixed_dt;
-  if (std::fabs(dt - leader.fixed_dt()) > 1e-12)
+  if (std::fabs(dt - d.leader.fixed_dt()) > 1e-12)
     throw std::runtime_error("world_worker: the world steps " + std::to_string(dt) +
-                             " s, its host's clock " + std::to_string(leader.fixed_dt()) +
+                             " s, its host's clock " + std::to_string(d.leader.fixed_dt()) +
                              " s; it runs on the host's thread");
   holon_config cfg;
-  cfg.physics = true; // the world's bodies, which attach_world takes the avatars into
+  // The world's bodies, which attach_world takes the avatars into; an arena has none.
+  cfg.physics = d.world != nullptr;
   cfg.mujoco_menagerie = d.opt.mujoco_menagerie;
   try {
     cfg = holon_config_at(cfg, std::round(1.0 / dt));
@@ -180,7 +193,13 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, op
   cfg.clock.lockstep_steps = 1;
   d.h = std::make_unique<holon>(holon_role::server, cfg);
   d.h->clock().set_mode(cvc::world_clock::mode::lockstep);
-  d.h->clock().seek_tick(leader.tick()); // the host's tick: the world's follower goes on from it
+  d.h->clock().seek_tick(d.leader.tick()); // the host's tick: the world's follower goes on from it
+}
+
+world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, options opt)
+    : _impl(std::make_shared<impl>(&world, nullptr, leader, std::move(opt))) {
+  impl &d = *_impl;
+  make_holon(world.world().config().fixed_dt);
   std::string why;
   if (!d.h->attach_world(&world, &why))
     throw std::runtime_error("world_worker: " + why);
@@ -193,17 +212,37 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, op
   world.set_deferred(true, d.opt.capture, [&d] {
     const std::uint64_t t = d.leader.tick();
     d.h->clock().seek_tick(t);
-    d.world.follow(d.h->clock());
+    d.world->follow(d.h->clock());
     d.note_at(t);
   });
+  start();
+}
+
+world_worker::world_worker(arena_world &arena, const cvc::world_clock &leader, options opt)
+    : _impl(std::make_shared<impl>(nullptr, &arena, leader, std::move(opt))) {
+  impl &d = *_impl;
+  make_holon(leader.fixed_dt());
+  // The holon's quantum is a whole rate's: a game on a clock near one would run fast or slow.
+  if (std::fabs(leader.fixed_dt() - d.h->clock().fixed_dt()) > 1e-12)
+    throw std::runtime_error("world_worker: an arena runs at 60, 120 or 240 Hz; "
+                             "its host's clock steps " +
+                             std::to_string(leader.fixed_dt()) + " s");
+  std::string why;
+  if (!d.h->attach_arena(&arena, &why))
+    throw std::runtime_error("world_worker: " + why);
+  d.at.store(d.h->tick());
+  start();
+}
+
+void world_worker::start() {
+  impl &d = *_impl;
   if (!d.opt.threaded)
     return; // the host steps it, catch_up() on its frame
 #if !defined(CVC_NO_THREADS)
   try {
     d.thread = std::thread([&d] { d.loop(); });
   } catch (...) {
-    world.set_deferred(false);
-    d.h->attach_world(nullptr);
+    d.detach();
     throw;
   }
 #endif
@@ -220,8 +259,7 @@ world_worker::~world_worker() {
     d.thread.join();
   // The world back on its host: synchronous, what ran published. The holon goes now, though a
   // frame_lock may keep the rest until it lets go.
-  d.h->attach_world(nullptr);
-  d.world.set_deferred(false);
+  d.detach();
   d.h.reset();
 }
 
@@ -314,7 +352,13 @@ bool world_worker::wait_caught_up(double timeout_seconds) const {
 
 holon &world_worker::local_holon() { return *_impl->h; }
 
-const SceneWorld &world_worker::world() const { return _impl->world; }
+const SceneWorld &world_worker::world() const {
+  if (!_impl->world)
+    throw std::logic_error("world_worker: it steps an arena, not a world");
+  return *_impl->world;
+}
+
+arena_world *world_worker::arena() const { return _impl->arena; }
 
 } // namespace ariadne
 } // namespace cvc

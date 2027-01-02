@@ -26,12 +26,15 @@
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ph/compose.h>
 #include <cvc/ph/rng.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -601,6 +604,103 @@ TEST(PhCompose, FilesReportWhatIsWrong) {
   EXPECT_DOUBLE_EQ(l->energy(&x), 9.0);
 }
 
+// Each malformed array below used to read as a valid law or system: the "" dropped, an object's
+// values taken in order, ragged rows run together, a component truncated. Now each is an error,
+// and the forms the writers make (law_json, system_json, and Boost's write_json, which writes []
+// as "" and every number as a string) still read.
+TEST(PhCompose, FilesRefuseMalformedArrays) {
+  const auto linear = [](int n, const std::string &rest) {
+    return R"({"format": "cvc-ph-law/1", "kind": "linear", "n": )" + std::to_string(n) + ", " +
+           rest + "}";
+  };
+  for (const char *bad : {R"("Q": [2, ""])", R"("Q": [[2], []])", R"("Q": [[2, ""]])",
+                          R"("Q": {"a": 2})", R"("Q": [{"a": 2}])"})
+    EXPECT_THROW(parse_law(linear(1, bad)), std::runtime_error) << bad;
+  for (const char *bad : {R"("Q": [[1, 0, 0], [1]])", R"("Q": [1, [0, 0], 1])",
+                          R"("Q": [1, 0, 0, 1], "J": [[0, 1], {"x": -1, "y": 0}])"})
+    EXPECT_THROW(parse_law(linear(2, bad)), std::runtime_error) << bad;
+  // A number is a one-entry array, a string may hold one, and n x 0 is flat or rows of nothing.
+  const double x = 3.0;
+  EXPECT_DOUBLE_EQ(parse_law(linear(1, R"("Q": 2)"))->energy(&x), 9.0);
+  EXPECT_DOUBLE_EQ(parse_law(linear(1, R"("Q": [" 2 "])"))->energy(&x), 9.0);
+  for (const char *G : {R"([])", R"("")", R"([[], []])", R"(["", ""])"})
+    EXPECT_EQ(parse_law(linear(2, std::string(R"("Q": [[1, 0], [0, 1]], "inputs": 0, "G": )") + G))
+                  ->state_dim(),
+              2)
+        << G;
+  // The doc's linear law.
+  EXPECT_EQ(parse_law(linear(1, R"("Q": [1.25], "J": [0], "R": [0.3], "ports": 1, "B": [1],
+                                   "inputs": 0, "G": [])"))
+                ->port_dim(),
+            1);
+
+  // A canonical law with a potential net and a port point (components x, y).
+  const std::string point =
+      R"({"offset": [[0, 0, 0]], "axis": [[0, 0, 1]], "point": [1, 0, 0], "components": [0, 1]})";
+  const std::string net = R"([{"W": [[0.5]], "b": [0], "act": "tanh"}])";
+  const auto canonical = [](const std::string &points, const std::string &v_net) {
+    return R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1, "mass": {"diag": [1.5]},
+               "potential": {"K": [[2]], "net": )" +
+           v_net + R"(}, "port_points": )" + points + "}";
+  };
+  const law_ptr ok = parse_law(canonical("[" + point + "]", net));
+  EXPECT_EQ(ok->port_dim(), 2);
+  const auto with = [&](const std::string &from, const std::string &to) {
+    std::string p = point;
+    p.replace(p.find(from), from.size(), to);
+    return "[" + p + "]";
+  };
+  for (const std::string &bad :
+       {with("[0, 1]", "[0.5]"), with("[0, 1]", "[\"1x\"]"), with("[0, 1]", "[1e10]"),
+        with("[0, 1]", "[[0, 1]]"), with("[1, 0, 0]", "[[1, 0, 0]]"),
+        with("[[0, 0, 0]]", R"({"j0": [0, 0, 0]})"), "{\"p\": " + point + "}"})
+    EXPECT_THROW(parse_law(canonical(bad, net)), std::runtime_error) << bad;
+  for (const char *bad :
+       {R"({"l0": {"W": [[0.5]], "b": [0]}})", R"([{"W": {"r0": [0.5]}, "b": [0]}])",
+        R"([{"W": [[0.5, ""]], "b": [0]}])", R"([{"W": [[[0.5]]], "b": [0]}])"})
+    EXPECT_THROW(parse_law(canonical("[" + point + "]", bad)), std::runtime_error) << bad;
+
+  // A system's lists are arrays too.
+  const auto system = [](const std::string &blocks, const std::string &couplings) {
+    return R"({"format": "cvc-ph-system/1", "laws": {"c": {"format": "cvc-ph-law/1",
+               "kind": "linear", "n": 1, "Q": [1], "ports": 1, "B": [1]}}, "blocks": )" +
+           blocks + R"(, "couplings": )" + couplings + "}";
+  };
+  const std::string blocks = R"([{"name": "a", "law": "c"}, {"name": "b", "law": "c"}])";
+  EXPECT_EQ(parse_system(system(blocks, R"([{"type": "pair", "a": "a", "b": "b", "c": 0.5}])"))
+                .pairing()[1],
+            0.5);
+  EXPECT_EQ(parse_system(system(blocks, R"([{"type": "skew", "blocks": ["a", "b"], "port": 0,
+                                             "C": [[0, 1], [-1, 0]]}])"))
+                .pairing()[1],
+            1.0);
+  EXPECT_EQ(parse_system(system(blocks, R"("")")).blocks(), 2);
+  for (const auto &bad : std::vector<std::pair<std::string, std::string>>{
+           {R"({"x": {"name": "a", "law": "c"}, "y": {"name": "b", "law": "c"}})", "[]"},
+           {blocks, R"({"p": {"type": "pair", "a": "a", "b": "b"}})"},
+           {blocks,
+            R"([{"type": "skew", "blocks": {"x": "a", "y": "b"}, "C": [[0, 1], [-1, 0]]}])"},
+           {blocks, R"([{"type": "skew", "blocks": ["a", "b"], "C": [[0, 1], [-1]]}])"}})
+    EXPECT_THROW(parse_system(system(bad.first, bad.second)), std::runtime_error)
+        << bad.first << " " << bad.second;
+
+  // What system_json writes reads back, and so does Boost's rewrite of it (strings for numbers
+  // and components).
+  composite s;
+  s.add_block(ok, "a");
+  s.add_block(ok, "b");
+  s.connect(0, 0, 1, 0, 0.5);
+  s.connect(0, 1, 1, 1, -2.0);
+  const std::string written = system_json(s);
+  EXPECT_EQ(system_json(parse_system(written)), written);
+  pt::ptree tree;
+  std::istringstream in(written);
+  pt::read_json(in, tree);
+  const std::string boosted = to_json(tree);
+  EXPECT_NE(boosted.find(R"("components":["0","1"])"), std::string::npos) << boosted;
+  EXPECT_EQ(system_json(parse_system(boosted)), written);
+}
+
 TEST(PhCompose, ASystemRoundTripsThroughFiles) {
   const cvc_test::TempPath dir("ph_compose_test");
   fs::create_directories(dir);
@@ -625,6 +725,444 @@ TEST(PhCompose, ASystemRoundTripsThroughFiles) {
   const vecd x = grid_start(4, 3);
   EXPECT_EQ(a.energy(x.data()), b.energy(x.data()));
   fs::remove_all(dir);
+}
+
+// ── friction, the step's own books, the frozen coupling step ────────────────────────────────────
+
+// A puck of mass m on the floor: a linear block (H = |p|^2 / 2m, its velocities its ports, a force
+// its inputs), a contact held at compression s0 (normal force k s0) gating a friction c [s]_+ on
+// it in the cone mu k s0.
+struct puck {
+  composite s;
+  int body = 0, contact = 0;
+};
+puck make_puck(double m, double k, double c, double mu) {
+  linear_spec l;
+  l.n = 2;
+  l.ports = 2;
+  l.inputs = 2;
+  l.Q = {1 / m, 0, 0, 1 / m};
+  l.J = {0, 0, 0, 0};
+  l.R = {0, 0, 0, 0};
+  l.B = {1, 0, 0, 1};
+  l.G = {1, 0, 0, 1};
+  puck p;
+  p.body = p.s.add_block(std::make_shared<linear_law>(l), "puck");
+  p.contact = p.s.add_block(std::make_shared<contact_law>(k), "floor");
+  p.s.connect_friction(p.body, 0, 1, c, mu, p.contact);
+  return p;
+}
+
+transition_opts puck_step(double dt) {
+  transition_opts t;
+  t.dt = dt;
+  t.substeps = 1;
+  t.coupling = coupling_scheme::cayley;
+  t.order = split_order::inputs_with_coupling;
+  return t;
+}
+
+TEST(PhCompose, FrictionCreepsInItsConeAndSlidesPastIt) {
+  // m = 2 kg, f_n = k s0 = 20 N, mu 0.5: a 4 N push creeps at F / (c s0); a 15 N one slides,
+  // accelerating at (F - mu f_n) / m. The friction does only negative work, and the step's own
+  // books close for a damper 10^4 times stiffer than the puck's step can follow.
+  const double m = 2.0, k = 2e4, s0 = 1e-3, c = 4e5, mu = 0.5;
+  for (double F : {4.0, 15.0}) {
+    puck p = make_puck(m, k, c, mu);
+    vecd x(p.s.state_dim(), 0.0), u = {F, 0.0};
+    x[p.s.state_offset(p.contact)] = s0;
+    const transition_opts t = puck_step(1e-3);
+    double residual = 0, loss = 0;
+    for (int i = 0; i < 1000; ++i) {
+      step_ledger l;
+      step(p.s, t, u.data(), x.data(), &l);
+      residual += l.residual();
+      loss += l.port_loss;
+    }
+    const double v = x[0] / m;
+    if (F < mu * k * s0) {
+      std::cout << "puck under " << F << " N: creeps at " << v << " m/s (F / (c s0) "
+                << F / (c * s0) << ")\n";
+      EXPECT_NEAR(v, F / (c * s0), 1e-9);
+    } else {
+      std::cout << "puck under " << F << " N: " << v << " m/s after 1 s ((F - mu f_n) / m "
+                << (F - mu * k * s0) / m << ")\n";
+      // less what it gained while its speed crossed the stick region, |v| < mu f_n / (c s0)
+      EXPECT_NEAR(v, (F - mu * k * s0) / m, mu * k * s0 / (c * s0));
+    }
+    EXPECT_GT(loss, 0.0);
+    EXPECT_LT(std::fabs(residual), 1e-9);
+  }
+  // Theorem 3.1's balance holds with the friction in every regime.
+  puck p = make_puck(m, k, c, mu);
+  EXPECT_LT(check_balance_random(p.s, 50, 3).worst.rate_error, 1e-12);
+}
+
+TEST(PhCompose, TheLedgerIsTheStagesBooks) {
+  // On a lossless system with quadratic storage the ledger's residual is the conservative stages'
+  // error alone; on random systems with dampers it closes as tightly as step_books does or more.
+  for (unsigned seed : {1u, 2u, 3u}) {
+    const composite s = random_system(seed);
+    rng g(seed);
+    vecd x = random_vec(g, s.state_dim(), 0.5), u = random_vec(g, s.input_dim(), 0.5);
+    for (coupling_scheme c :
+         {coupling_scheme::euler, coupling_scheme::midpoint, coupling_scheme::cayley}) {
+      transition_opts t;
+      t.dt = 0.01;
+      t.coupling = c;
+      vecd y = x;
+      double led = 0, trap = 0;
+      for (int i = 0; i < 50; ++i) {
+        const vecd y0 = y;
+        step_ledger l;
+        step(s, t, u.data(), y.data(), &l);
+        led += std::fabs(l.residual());
+        trap += std::fabs(step_books(s, t.dt, y0.data(), y.data(), u.data()).residual);
+        EXPECT_NEAR(l.dH, s.energy(y.data()) - s.energy(y0.data()), 1e-12);
+      }
+      EXPECT_TRUE(std::isfinite(led));
+      EXPECT_LT(led, 10 * trap + 1e-9) << "seed " << seed << ", " << to_string(c);
+    }
+  }
+}
+
+TEST(PhCompose, FrozenCouplingIsTheReferenceOnRandomSystems) {
+  // Every law here gives a frozen view; the Cayley coupling on frozen blocks (analytic Jacobian on
+  // the active coordinates) against the reference (finite differences on the whole state).
+  for (unsigned seed : {4u, 5u, 6u}) {
+    const composite s = random_system(seed);
+    rng g(seed);
+    const vecd x0 = random_vec(g, s.state_dim(), 0.5), u = random_vec(g, s.input_dim(), 0.5);
+    for (split_order o : {split_order::coupling_outside, split_order::inputs_outside,
+                          split_order::inputs_with_coupling}) {
+      transition_opts t;
+      t.dt = 0.01;
+      t.coupling = coupling_scheme::cayley;
+      t.order = o;
+      vecd a = x0, b = x0;
+      for (int i = 0; i < 20; ++i) {
+        t.frozen_coupling = true;
+        step(s, t, u.data(), a.data());
+        t.frozen_coupling = false;
+        step(s, t, u.data(), b.data());
+      }
+      double worst = 0;
+      for (size_t i = 0; i < a.size(); ++i)
+        worst = std::max(worst, std::fabs(a[i] - b[i]) / (1 + std::fabs(b[i])));
+      EXPECT_LT(worst, 1e-9) << "seed " << seed << ", " << to_string(o);
+    }
+  }
+}
+
+TEST(PhCompose, AnUnboundedConeOnAnOpenContactCarriesNoForce) {
+  // mu = inf is a friction with no cone; with the contact open its normal force is 0 and so is
+  // the friction (inf x 0 is not), on the frozen path and the reference alike.
+  const double m = 2.0, F = 4.0;
+  vecd a, b;
+  for (bool frozen : {true, false}) {
+    puck p = make_puck(m, 2e4, 4e5, std::numeric_limits<double>::infinity());
+    vecd x(p.s.state_dim(), 0.0), u = {F, 0.0};
+    x[p.s.state_offset(p.contact)] = -1e-3;
+    transition_opts t = puck_step(1e-3);
+    t.frozen_coupling = frozen;
+    for (int i = 0; i < 1000; ++i)
+      EXPECT_TRUE(step(p.s, t, u.data(), x.data()).converged);
+    (frozen ? a : b) = x;
+  }
+  for (double v : a)
+    EXPECT_TRUE(std::isfinite(v));
+  EXPECT_NEAR(a[0] / m, F / m, 1e-12); // 1 s of a free push
+  EXPECT_LT(max_diff(a, b), 1e-12);
+}
+
+TEST(PhCompose, AGateWithoutItsNormalCoordinateFallsBack) {
+  // A friction reads its gate's first effort; a gate whose frozen view does not carry that
+  // coordinate (here a linear block with no ports or inputs, so nothing active) sends the
+  // coupling step to the reference, which steps it the same.
+  const double m = 2.0, k = 2e4, s0 = 1e-3, c = 4e5, mu = 0.5, F = 4.0;
+  linear_spec l;
+  l.n = 2;
+  l.ports = 2;
+  l.inputs = 2;
+  l.Q = {1 / m, 0, 0, 1 / m};
+  l.B = {1, 0, 0, 1};
+  l.G = {1, 0, 0, 1};
+  linear_spec g;
+  g.n = 1;
+  g.Q = {k};
+  vecd a, b;
+  for (bool frozen : {true, false}) {
+    composite s;
+    const int body = s.add_block(std::make_shared<linear_law>(l), "puck");
+    const int gate = s.add_block(std::make_shared<linear_law>(g), "load");
+    s.connect_friction(body, 0, 1, c, mu, gate);
+    vecd x(s.state_dim(), 0.0), u = {F, 0.0};
+    x[s.state_offset(gate)] = s0;
+    transition_opts t = puck_step(1e-3);
+    t.frozen_coupling = frozen;
+    for (int i = 0; i < 1000; ++i)
+      step(s, t, u.data(), x.data());
+    (frozen ? a : b) = x;
+  }
+  EXPECT_EQ(a, b);
+  EXPECT_NEAR(a[0] / m, F / (c * s0), 1e-9); // it creeps, as on a contact
+}
+
+// A mass m on a contact of stiffness k with a damper c [s]_+ on its port, the damper unilateral
+// or not; the mass's momentum is x[0], its compression x[1]. The contact pushes the mass along
+// `sign` (+1: the port pairs as attach_contact pairs it; -1: the other way round).
+composite bounce(double m, double k, double c, bool unilateral, double sign = 1.0) {
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1 / m};
+  l.B = {1};
+  composite s;
+  const int body = s.add_block(std::make_shared<linear_law>(l), "mass");
+  const int floor = s.add_block(std::make_shared<contact_law>(k), "floor");
+  s.connect(body, 0, floor, 0, -sign);
+  s.connect_damper(body, 0, c, floor, unilateral);
+  return s;
+}
+
+transition_opts bounce_step(bool frozen) {
+  transition_opts t;
+  t.dt = 1e-4;
+  t.coupling = coupling_scheme::cayley;
+  t.frozen_coupling = frozen;
+  return t;
+}
+
+TEST(PhCompose, AUnilateralDamperNeverPulls) {
+  // Leaving the floor at 1 m/s, 10 mm in: the plain damper (c s y = 1000 N against the spring's
+  // 100 N) pulls the mass back, slowing it to about k / c = 0.1 m/s before it leaves; the
+  // unilateral one pulls no harder than the spring pushes, so the momentum along the push never
+  // falls while they touch, and the balance holds. Either way round the port pairs.
+  const double m = 1.0, k = 1e4, c = 1e5;
+  for (double sign : {1.0, -1.0}) {
+    for (bool unilateral : {false, true}) {
+      for (bool frozen : {true, false}) {
+        const composite s = bounce(m, k, c, unilateral, sign);
+        vecd x = {sign * m * 1.0, 1e-2};
+        double fall = 0; // the momentum's largest drop along the push over a step
+        for (int i = 0; i < 2000; ++i) {
+          const double p = x[0];
+          EXPECT_TRUE(step(s, bounce_step(frozen), nullptr, x.data()).converged);
+          fall = std::max(fall, sign * (p - x[0]));
+        }
+        if (frozen)
+          std::cout << (unilateral ? "unilateral" : "plain") << " damper (sign " << sign
+                    << "): the momentum falls by up to " << sci(fall)
+                    << " N s in a step, leaves at " << sign * x[0] / m << " m/s\n";
+        if (unilateral)
+          EXPECT_LT(fall, 1e-12);
+        else
+          EXPECT_GT(fall, 1e-3);
+      }
+      EXPECT_LT(check_balance_random(bounce(m, k, c, unilateral, sign), 50, 7).worst.rate_error,
+                1e-12);
+    }
+    // Dropping onto the floor at 1 m/s, the two dampers resist the compression alike: the same
+    // deepest compression (the clamp acts only while the port separates).
+    double deepest[2] = {0, 0};
+    for (bool unilateral : {false, true}) {
+      const composite s = bounce(m, k, c, unilateral, sign);
+      vecd x = {-sign * m * 1.0, 0.0};
+      for (int i = 0; i < 2000; ++i) {
+        step(s, bounce_step(true), nullptr, x.data());
+        deepest[unilateral] = std::max(deepest[unilateral], x[1]);
+      }
+    }
+    EXPECT_GT(deepest[0], 1e-3);
+    EXPECT_NEAR(deepest[1], deepest[0], 1e-12) << "sign " << sign;
+  }
+  const composite back = parse_system(system_json(bounce(m, k, c, true)));
+  ASSERT_EQ(back.dampers().size(), 1u);
+  EXPECT_TRUE(back.dampers()[0].unilateral);
+  EXPECT_NE(describe(back).find("unilateral"), std::string::npos);
+}
+
+TEST(PhCompose, AUnilateralDamperNeedsItsContact) {
+  // Its port must already pair with its gate's first port: in code, and in a file, where a bad
+  // flag is an error rather than a bilateral damper.
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1.0};
+  l.B = {1};
+  composite s;
+  const int body = s.add_block(std::make_shared<linear_law>(l), "mass");
+  const int floor = s.add_block(std::make_shared<contact_law>(1e4), "floor");
+  EXPECT_THROW(s.connect_damper(body, 0, 10.0, floor, true), std::invalid_argument);
+  EXPECT_NO_THROW(s.connect_damper(body, 0, 10.0, floor, false));
+  // A gate that is not a contact (its port the negative of its coordinate's effort) is refused.
+  linear_spec g;
+  g.n = 1;
+  g.ports = 1;
+  g.inputs = 0;
+  g.Q = {1e4};
+  g.B = {-1};
+  const int bad_gate = s.add_block(std::make_shared<linear_law>(g), "not a contact");
+  s.connect(body, 0, bad_gate, 0, -1.0);
+  EXPECT_THROW(s.connect_damper(body, 0, 10.0, bad_gate, true), std::invalid_argument);
+  // A pairing cancelled after the damper attaches makes it a plain damper for good: it steps,
+  // reads and is written as one, and pairing again does not bring the clamp back.
+  composite later = bounce(1.0, 1e4, 1e5, true), plain = bounce(1.0, 1e4, 1e5, false);
+  later.connect(0, 0, 1, 0, 1.0); // C(port, floor) back to 0
+  plain.connect(0, 0, 1, 0, 1.0);
+  EXPECT_FALSE(later.dampers()[0].unilateral);
+  for (bool frozen : {true, false}) {
+    vecd a = {-1.0, 1e-2}, b = a;
+    for (int i = 0; i < 100; ++i) {
+      step(later, bounce_step(frozen), nullptr, a.data());
+      step(plain, bounce_step(frozen), nullptr, b.data());
+    }
+    EXPECT_EQ(a, b) << (frozen ? "frozen" : "reference");
+  }
+  EXPECT_EQ(system_json(later).find("unilateral"), std::string::npos);
+  EXPECT_EQ(describe(later).find("unilateral"), std::string::npos);
+  later.connect(0, 0, 1, 0, -1.0);
+  EXPECT_FALSE(later.dampers()[0].unilateral);
+  std::string json = system_json(bounce(1.0, 1e4, 1e5, true));
+  ASSERT_NE(json.find("\"unilateral\": true"), std::string::npos);
+  for (const char *bad : {"\"yes\"", "\"True\"", "2"}) {
+    std::string b = json;
+    b.replace(b.find("true", b.find("\"unilateral\"")), 4, bad);
+    EXPECT_THROW(parse_system(b), std::runtime_error) << bad;
+  }
+}
+
+TEST(PhCompose, FilesRefuseNumbersThatAreNot) {
+  // A key that is there must be a finite number; only a missing one takes its default (a pair's
+  // c of 1, a potential's scale of 1, a mass's or damping's floor of 0).
+  std::string json = system_json(bounce(1.0, 1e4, 1e5, false));
+  const size_t at = json.find("\"c\": ", json.find("\"type\": \"pair\""));
+  ASSERT_NE(at, std::string::npos);
+  const size_t end = json.find_first_of(",}", at);
+  for (const char *bad : {"\"minus one\"", "\"-1x\"", "true", "null", "[-1]", "\"inf\""}) {
+    std::string b = json;
+    b.replace(at + 5, end - at - 5, bad);
+    EXPECT_THROW(parse_system(b), std::runtime_error) << bad;
+  }
+  std::string ok = json;
+  ok.replace(at + 5, end - at - 5, "\" -2.5 \"");
+  EXPECT_EQ(parse_system(ok).pairing()[1], -2.5);
+  // What the writer writes reads back, a subnormal coefficient too (stod refused it).
+  composite tiny = bounce(1.0, 1e4, 1e5, false);
+  tiny.connect(0, 0, 1, 0, -tiny.pairing()[1]); // cancel the pair, then pair by 1e-310
+  tiny.connect(0, 0, 1, 0, 1e-310);
+  ASSERT_EQ(tiny.pairing()[1], 1e-310);
+  EXPECT_EQ(parse_system(system_json(tiny)).pairing()[1], 1e-310);
+  // And under a comma-decimal C locale, written and read alike (where one is installed).
+  const char *saved = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string before = saved ? saved : "C";
+  bool comma = false;
+  for (const char *l : {"de_DE.UTF-8", "de_DE.utf8", "en_DK.UTF-8", "en_DK.utf8", "fr_FR.UTF-8",
+                        "fr_FR.utf8", "German_Germany.1252"})
+    if (std::setlocale(LC_NUMERIC, l)) {
+      comma = true;
+      break;
+    }
+  if (comma) {
+    const std::string where = std::setlocale(LC_NUMERIC, nullptr);
+    const composite half = bounce(0.5, 1.5e4, 2.5e5, true);
+    const composite back = parse_system(system_json(half)); // written in the locale
+    EXPECT_EQ(back.pairing(), half.pairing()) << where;
+    EXPECT_EQ(back.dampers()[0].c, 2.5e5) << where;
+    EXPECT_EQ(parse_system(ok).pairing()[1], -2.5) << where;
+    std::setlocale(LC_NUMERIC, before.c_str());
+  } else {
+    std::cout << "(no comma-decimal locale installed: the locale check is not run)\n";
+  }
+  // Arrays are as strict, and a damper's gate is a block or left out.
+  for (const char *bad : {R"("Q": [["2x"]])", R"("Q": [["nan"]])", R"("Q": [[1e400]])"}) {
+    std::string law = std::string(R"({"format": "cvc-ph-law/1", "kind": "linear", "n": 1, )") +
+                      bad + R"(, "ports": 1, "B": [1], "inputs": 0, "G": []})";
+    EXPECT_THROW(parse_law(law), std::runtime_error) << bad;
+  }
+  std::string gated = system_json(bounce(1.0, 1e4, 1e5, false));
+  gated.replace(gated.find("\"gate\": \"floor\""), 15, "\"gate\": \"\"");
+  EXPECT_THROW(parse_system(gated), std::runtime_error);
+  for (const char *law : {R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]], "scale": "two"}, "mass": {"diag": [1]}})",
+                          R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]]}, "mass": {"diag": [1], "min": "x"}})",
+                          R"({"format": "cvc-ph-law/1", "kind": "canonical", "n": 1,
+                              "potential": {"K": [[1]]}, "mass": {"diag": [1]},
+                              "damping": {"diag": [1], "min": "x"}})"})
+    EXPECT_THROW(parse_law(law), std::runtime_error) << law;
+}
+
+// A block that cannot be stepped: its effort is NaN. Its frozen view is the generic one, so the
+// frozen coupling solve runs (and fails) before the reference does.
+class broken_law final : public block_law {
+public:
+  std::string kind() const override { return "broken"; }
+  int state_dim() const override { return 1; }
+  int port_dim() const override { return 1; }
+  int input_dim() const override { return 0; }
+  double energy(const double *) const override { return 0.0; }
+  void effort(const double *, double *e) const override {
+    e[0] = std::numeric_limits<double>::quiet_NaN();
+  }
+  void structure(const double *, double *J, double *R) const override { J[0] = R[0] = 0.0; }
+  void port_map(const double *, double *B) const override { B[0] = 1.0; }
+  void input_map(const double *, double *) const override {}
+  void damp(double, double *) const override {}
+  int conserve(double, double *, const solve_opts &) const override { return 0; }
+  std::unique_ptr<frozen_block> freeze(const double *x) const override {
+    return freeze_generic(*this, x);
+  }
+};
+
+TEST(PhCompose, AStepSaysWhenItsCouplingIsUnsolved) {
+  // On both paths, in every order, with substeps and the ledger: the step reports its unsolved
+  // coupling stages (not a Picard cap), and a rollout's description says so.
+  linear_spec l;
+  l.n = 1;
+  l.ports = 1;
+  l.inputs = 0;
+  l.Q = {1.0};
+  l.B = {1};
+  composite s;
+  const int a = s.add_block(std::make_shared<linear_law>(l), "a");
+  const int b = s.add_block(std::make_shared<broken_law>(), "b");
+  s.connect(a, 0, b, 0, 1.0);
+  for (bool frozen : {true, false})
+    for (split_order o : {split_order::coupling_outside, split_order::inputs_outside,
+                          split_order::inputs_with_coupling})
+      for (int substeps : {1, 3}) {
+        vecd x = {0.1, 0.2};
+        transition_opts t;
+        t.dt = 1e-3;
+        t.substeps = substeps;
+        t.order = o;
+        t.coupling = coupling_scheme::cayley;
+        t.frozen_coupling = frozen;
+        step_ledger g;
+        const step_stats st = step(s, t, nullptr, x.data(), &g);
+        EXPECT_FALSE(st.converged) << (frozen ? "frozen " : "reference ") << to_string(o);
+        EXPECT_FALSE(st.capped);
+        EXPECT_EQ(st.unsolved_stages, 2 * substeps);
+      }
+  transition_opts t;
+  t.dt = 1e-3;
+  t.coupling = coupling_scheme::cayley;
+  const std::string d = describe(s, t, rollout(s, t, {0.1, 0.2}, {}, 3));
+  EXPECT_NE(d.find("3 steps with an unsolved coupling stage"), std::string::npos) << d;
+  EXPECT_EQ(d.find("stopped at the cap"), std::string::npos) << d;
+}
+
+TEST(PhCompose, AFrictionRoundTripsThroughFiles) {
+  puck p = make_puck(2.0, 2e4, 4e5, 0.5);
+  const composite back = parse_system(system_json(p.s));
+  ASSERT_EQ(back.frictions().size(), 1u);
+  EXPECT_EQ(back.frictions()[0].c, 4e5);
+  EXPECT_EQ(back.frictions()[0].mu, 0.5);
+  EXPECT_EQ(back.frictions()[0].gate, p.contact);
+  EXPECT_NE(describe(back).find("friction"), std::string::npos);
 }
 
 } // namespace

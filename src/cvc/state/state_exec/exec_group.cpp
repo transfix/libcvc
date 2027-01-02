@@ -637,8 +637,7 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
                                      proxied_body{group, *shared_fn, argv});
             };
             value_t argv = make_list(std::vector<value_t>(args.begin(), args.end()));
-            if (std::none_of(args.begin(), args.end(),
-                             [](const value_t &a) { return is_compound(a); }))
+            if (std::none_of(args.begin(), args.end(), needs_own_copy))
               return start(std::move(argv));
             return run_data_job(cx,
                                 make_copy_job(std::move(argv), copy_mode::share, "host_proxied"),

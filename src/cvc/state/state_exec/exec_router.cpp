@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cvc/core/app.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/data_kind.h> // own_object
 #include <cvc/state/state_exec/exec_group.h>
 #include <cvc/state/state_exec/exec_router.h>
 #include <limits>
@@ -505,13 +506,16 @@ int post_with_rehome(const exec_router *router, group_ref home, detail::route_en
 } // namespace
 
 namespace detail {
-// A copy of a message's lists and dicts, keeping their sharing and cycles; everything else shared
-// (td B9, B12): each group a message reaches gets its own envelope, and each copy a tee makes
-// (IO-1b, channel_flow.h). No native recursion.
+// A copy of a message's lists and dicts, keeping their sharing and cycles, a volume or a mesh in an
+// object of its own (data_kind.h) and everything else shared (td B9, B12): each group a message
+// reaches gets its own envelope, and each copy a tee makes (IO-1b, channel_flow.h). No native
+// recursion.
 value_t copy_envelope(const value_t &v) {
+  if (const auto *o = std::get_if<data_object_ptr>(&v.v))
+    return value_t(own_object(*o));
   if (!std::holds_alternative<list_ptr>(v.v) && !std::holds_alternative<dict_ptr>(v.v))
     return v;
-  std::unordered_map<const void *, value_t> made;   // source container -> its copy
+  std::unordered_map<const void *, value_t> made;   // source container or object -> its copy
   std::vector<std::pair<value_t, value_t>> pending; // (source, copy) containers left to fill
   const auto copy_of = [&](const value_t &src) -> value_t {
     const void *key = nullptr;
@@ -526,6 +530,10 @@ value_t copy_envelope(const value_t &v) {
       if (auto it = made.find(key); it != made.end())
         return it->second;
       out = make_dict(std::vector<std::pair<std::string, value_t>>((*d)->size()));
+    } else if (const data_object_ptr *o = std::get_if<data_object_ptr>(&src.v); o && *o) {
+      if (auto it = made.find(o->get()); it != made.end())
+        return it->second;
+      return made.emplace(o->get(), value_t(own_object(*o))).first->second;
     } else {
       return src;
     }

@@ -91,13 +91,16 @@ static std::shared_ptr<LodGraphicsNode> lod_node(SceneGraph &sg, const std::stri
 
 // A relay's room scene reaching a client: a snapshot ingest writes every leaf the relay has and
 // deletes none, so what an earlier relay wrote stays beside it.
-static void ingest_scene(cvc::app &relay, cvc::app &client, const std::string &room) {
-  cvc::state *scene = relay.root().findDescendant(rs::room_scene_path(room));
+static void ingest_path(cvc::app &relay, cvc::app &client, const std::string &path) {
+  cvc::state *scene = relay.root().findDescendant(path);
   if (!scene)
     return;
   for (const std::string &full : scene->children())
     if (cvc::state *n = relay.root().findDescendant(full); n && n->children().empty())
       client.root()(full).value(n->value());
+}
+static void ingest_scene(cvc::app &relay, cvc::app &client, const std::string &room) {
+  ingest_path(relay, client, rs::room_scene_path(room));
 }
 
 // Aim the view's camera (what room_view's LOD selection reads) from EYE at FOCAL, Z up.
@@ -233,6 +236,79 @@ int main() {
         "the view realizes the new relay's world");
     chk(sg.getGraphics("room_pillar") == nullptr,
         "and not the old relay's pillar, though the tree still holds it");
+  }
+
+  // ── a world link's room that runs the host's own document draws none of its scene ─────
+  // (set_host_document): the relay built the scene from that document, so the host draws all of
+  // it, an unnamed light (the relay's light_1) included. Decided at each update until the room
+  // first draws its scene: while it has no world_source no scene is drawn, and once it has drawn
+  // one that decision is kept, so a drawn scene is never taken down to leave it to the host.
+  {
+    SceneGraph sg(app, "room_host_doc");
+    SceneRenderer view(sg, 128, 128, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    cvc::app relay;
+    // The relay's world, as it publishes a document's (room_world_from_scene): an unnamed light
+    // becomes light_1, which the host's own copy of the document does not call it.
+    cvc::ariadne::Scene doc;
+    doc.nodes = rs::default_scene_objects();
+    doc.lights.emplace_back();
+    doc.has_background = doc.background_gradient = true;
+    const rs::room_world world = rs::room_world_from_scene(doc);
+    rs::write_room_world(relay, "own", world);
+    ingest_scene(relay, app, "own");
+    vtkRenderer *ren = view.renderer();
+    ren->SetGradientBackground(false);
+    ren->SetBackground(0.09, 0.10, 0.12); // the host's own
+    const auto host_background = [ren] {
+      double c[3];
+      ren->GetBackground(c);
+      return !ren->GetGradientBackground() && near(c[0], 0.09, 1e-6) && near(c[2], 0.12, 1e-6);
+    };
+    const auto room_scene_drawn = [&sg] {
+      return sg.getGraphics("room_ground") != nullptr && sg.getGraphics("room_light_1") != nullptr;
+    };
+    const auto none_drawn = [&sg] {
+      return sg.getGraphics("room_ground") == nullptr && sg.getGraphics("room_ref") == nullptr &&
+             sg.getGraphics("room_light_1") == nullptr;
+    };
+    room_view rv(view, app, "own", "A", sg.getStatePrefix());
+    rv.set_host_document("abc");
+    rv.update(h, 1.0 / 60.0);
+    chk(none_drawn() && !rv.host_draws_scene() && host_background(),
+        "host document: no world_source yet, so no scene is drawn and the background is the "
+        "host's");
+    rs::write_room_world_source(relay, "own", {"doc.ari", "abc"});
+    ingest_path(relay, app, rs::room_world_source_path("own"));
+    rv.update(h, 1.0 / 60.0);
+    chk(rv.host_draws_scene() && none_drawn() && host_background(),
+        "the room runs the host's document: none of its scene is drawn, the background is the "
+        "host's");
+    rv.set_host_document("");
+    rv.update(h, 1.0 / 60.0);
+    chk(!rv.host_draws_scene() && room_scene_drawn() && ren->GetGradientBackground(),
+        "no host document: the room draws its scene, its unnamed light and background included");
+    rv.set_host_document("abc");
+    rv.update(h, 1.0 / 60.0);
+    chk(!rv.host_draws_scene() && room_scene_drawn() && ren->GetGradientBackground(),
+        "the host's document again after drawing: the room keeps its scene (nothing taken down)");
+  }
+  {
+    SceneGraph sg(app, "room_host_other");
+    SceneRenderer view(sg, 128, 128, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    cvc::app relay;
+    cvc::ariadne::Scene doc;
+    doc.nodes = rs::default_scene_objects();
+    rs::write_room_world(relay, "other", rs::room_world_from_scene(doc));
+    ingest_scene(relay, app, "other");
+    rs::write_room_world_source(relay, "other", {"doc.ari", "abc"});
+    ingest_path(relay, app, rs::room_world_source_path("other"));
+    room_view rv(view, app, "other", "A", sg.getStatePrefix());
+    rv.set_host_document("another");
+    rv.update(h, 1.0 / 60.0);
+    chk(!rv.host_draws_scene() && sg.getGraphics("room_ground") != nullptr,
+        "another document: the room draws its scene");
   }
 
   // ── avatars follow the holon; a local correction is eased ────────────────

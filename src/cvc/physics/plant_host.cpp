@@ -226,6 +226,8 @@ void plant_host::release(bool worldGone) {
         }
   }
   if (worldGone) { // nothing to take out of it: the bodies went with the old world
+    if (_legged)
+      _legged->world_gone();
     if (_dyn4)
       _dyn4->world_gone();
     if (_dyn)
@@ -258,7 +260,9 @@ void plant_host::before_world_step() {
     throw cvc::physics_error(
         "plant_host::before_world_step: the vehicles are in no borrowed world");
   ++_steps;
-  if (_dyn4)
+  if (_legged)
+    _legged->before_world_step();
+  else if (_dyn4)
     _dyn4->before_world_step();
   else if (_dyn)
     _dyn->before_world_step();
@@ -269,7 +273,9 @@ void plant_host::before_world_step() {
 void plant_host::after_world_step() {
   if (!_in || _in != _borrowed)
     throw cvc::physics_error("plant_host::after_world_step: the vehicles are in no borrowed world");
-  if (_dyn4)
+  if (_legged)
+    _legged->after_world_step();
+  else if (_dyn4)
     _dyn4->after_world_step();
   else if (_dyn)
     _dyn->after_world_step();
@@ -379,12 +385,29 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
                                  "(metres_per_world_unit 1)");
       o.robot.terrain = _geometry->terrain();
     }
+    // The robots step in MuJoCo and meet a physics world through their contact slots: a borrowed
+    // one, its owner stepping it (before_world_step and after_world_step step the robots over
+    // each of its steps), or, with Jolt, a world of the host's own the plant steps.
+    std::unique_ptr<world> w;
+    if (!_borrowed && available()) {
+      std::vector<body_id> ground;
+      w = build_world(_o.world, ground);
+    }
+    o.physics = _borrowed ? _borrowed : w.get();
+    o.step_world = !_borrowed;
+    // The terrain's cells take the friction of their surfaces' materials in the world
+    // (add_world_geometry names a material for each surface it uses).
+    if (o.physics && o.ground_friction.empty() && o.terrain_surfaces.empty() && _geometry &&
+        _geometry->terrain() && o.robot.terrain == _geometry->terrain()) {
+      const cvc::world::surface_registry &s = _geometry->surfaces();
+      for (std::size_t k = 0; k < s.size(); ++k)
+        o.terrain_surfaces.push_back(s[static_cast<std::uint16_t>(k)].name);
+    }
     auto l = std::make_unique<legged_plant>(std::move(o)); // its robots are built at attach
     drop(sim);
+    _world = std::move(w);
     _legged = std::move(l);
-    // The robots are in MuJoCo, not in a physics world. A borrowed world's owner still steps it
-    // each tick (before_world_step and after_world_step do nothing for them).
-    _in = _borrowed;
+    _in = _borrowed ? _borrowed : _world.get();
     sim.set_plant(attachable());
     _asked = _driving = trim(vehicle);
     return _driving;

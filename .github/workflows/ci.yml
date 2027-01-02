@@ -754,6 +754,7 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
                    src/cvc/tests/relay_stream_e2ee_test.cpp src/cvc/tests/call_frame_test.cpp \
+                   src/cvc/tests/arena_world_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -818,7 +819,8 @@ jobs:
             || { echo "::error::the wasm configure did not find libsodium"; exit 1; }
           grep -q "cvc::state: device keys ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test -j"$(nproc)"
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test \
+            arena_world_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -853,6 +855,20 @@ jobs:
           echo "$out"
           if grep -q "SKIPPED" <<<"$out"; then
             echo "::error::call_frame_test skipped in the wasm build"
+            exit 1
+          fi
+
+      # docs/roadmap/ARIADNE_CANVAS_CV10.md section 15 (BK3a): a game's arena under a holon and
+      # under world_worker, in a build without Jolt and without threads, as a page runs it.
+      - name: The arena under a holon, without Jolt (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/arena_world_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::arena_world_test skipped in the wasm build"
             exit 1
           fi
 
@@ -1323,10 +1339,11 @@ jobs:
 
   # cvc::physics::mujoco_robot (docs/MUJOCO.md): a minimal libcvc with CVC_WITH_MUJOCO on, from
   # cvcpkg's mujoco and mujoco-menagerie only, running the Go2's tests (standing on flat and sloped
-  # height fields, pushes, the energy books, determinism), the G1's walking policy (parity with
-  # mjchar's numpy walker, and walking), `cvc mujoco`, and its pycvc binding
-  # (test_pycvc_mujoco.py, the gym's reset and step). No other lane turns MuJoCo on. Only when the
-  # robot's code, what it stands on, its build or this file changed.
+  # height fields, pushes, the energy books, determinism, and a Go2 in a Jolt world both ways,
+  # hence Jolt here too), the G1's walking policy (parity with mjchar's numpy walker, walking, and
+  # its contact slots), `cvc mujoco`, and its pycvc binding (test_pycvc_mujoco.py, the gym's reset
+  # and step). No other lane turns MuJoCo on. Only when the robot's code, what it stands on, its
+  # build or this file changed.
   mujoco:
     if: ${{ !startsWith(github.ref, 'refs/heads/ci/full/') }}
     name: ${{ startsWith(github.ref, 'refs/heads/ci/full/') && 'in the PR run' || 'MuJoCo robot (Go2, linux)' }}
@@ -1364,6 +1381,7 @@ jobs:
                    tools/legged_policies bindings/pycvc/test_pycvc_legged.py \
                    src/cvc/nav inc/cvc/nav bindings/pycvc/pycvc_physics.i \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
+                   src/cvc/tests/ph_floating_test.cpp src/cvc/tests/ph_go2_push_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
                    bindings/pycvc/test_pycvc_mujoco.py bindings/pycvc/CMakeLists.txt \
@@ -1380,13 +1398,13 @@ jobs:
         with:
           version: latest
 
-      - name: Install cvcpkg, cmake/ninja, boost, pegtl, mujoco, the Menagerie, Python and SWIG
+      - name: Install cvcpkg, cmake/ninja, boost, pegtl, Jolt, mujoco, the Menagerie, Python and SWIG
         if: steps.paths.outputs.run == 'true'
         run: |
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           mkdir -p "$MJ_DEPS"
-          for p in boost pegtl mujoco mujoco-menagerie python312 numpy-cp312 swig; do
+          for p in boost pegtl joltphysics mujoco mujoco-menagerie python312 numpy-cp312 swig; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$MJ_DEPS" --config release --link shared \
               --no-fallback-to-source 2>&1 | tail -3
@@ -1412,8 +1430,11 @@ jobs:
             2>&1 | tee configure.log
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
+          # The Go2 in a Jolt world (MujocoWorldContact) needs Jolt; without it those tests skip.
+          grep -q "cvc::physics Jolt backend ENABLED" configure.log \
+            || { echo "::error::the configure did not find cvcpkg's Jolt"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
-            physics_legged_test cvc-cli pycvc -j"$(nproc)"
+            ph_floating_test ph_go2_push_test physics_legged_test cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
         if: steps.paths.outputs.run == 'true'
@@ -1436,10 +1457,23 @@ jobs:
           if grep -q '^\[  SKIPPED \]' ph_mech_test.txt; then
             echo "::error::ph_mech_test's MuJoCo check skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # cvc::ph's floating Go2 against MuJoCo's free-joint Go2: M(q), accelerations, rollouts.
+          build-mj/bin/ph_floating_test 2>&1 | tee ph_floating_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' ph_floating_test.txt; then
+            echo "::error::ph_floating_test's MuJoCo checks skipped in the lane that builds MuJoCo"; exit 1
+          fi
+          # The Go2 push study (C-PHAST Fig. 6, native): MuJoCo the truth, the floating Go2 forecasts.
+          build-mj/bin/ph_go2_push_test 2>&1 | tee ph_go2_push_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' ph_go2_push_test.txt; then
+            echo "::error::ph_go2_push_test skipped in the lane that builds MuJoCo"; exit 1
+          fi
           # The Go2 lab: the checkpoint format against torch, the stand-in trot, pushes, energy and
           # nav on Go2s (docs/MUJOCO.md, "The Go2 lab"); the converter against its fixtures.
-          # MeasurePushLimits is the opt-in push table (CVC_LEGGED_MEASURE=1); nothing else may skip.
-          build-mj/bin/physics_legged_test --gtest_filter='-Go2Lab.MeasurePushLimits' 2>&1 \
+          # MeasurePushLimits and MeasureContactCost are opt-in (CVC_LEGGED_MEASURE=1); nothing else
+          # may skip.
+          build-mj/bin/physics_legged_test --gtest_filter='-Go2Lab.MeasurePushLimits:LeggedPlant.MeasureContactCost' 2>&1 \
             | tee legged_test.txt
           test "${PIPESTATUS[0]}" -eq 0
           if grep -q '^\[  SKIPPED \]' legged_test.txt; then
@@ -1449,6 +1483,9 @@ jobs:
           go2="$MJ_DEPS/share/mujoco-menagerie/unitree_go2/scene.xml"
           build-mj/bin/cvc mujoco info "$go2"
           build-mj/bin/cvc mujoco stand "$go2" --slope 10 --push 0,60,0 | tee stand.json
+          build-mj/bin/cvc ph go2-push "$go2" --pushes 1 --forecast 0.16 | tee go2_push.json
+          grep -q '"fell": false' go2_push.json \
+            || { echo "::error::cvc ph go2-push: the Go2 did not recover from a 1 m/s push"; exit 1; }
           grep -q '"recovered": true' stand.json \
             || { echo "::error::cvc mujoco stand: the Go2 did not recover from a 60 N push"; exit 1; }
           # -V: the test's own lines, which the checks below read, print on success too.
@@ -1472,6 +1509,10 @@ jobs:
             echo
             echo "### G1 walking"
             grep -E '^g1 ' g1_walk_test.txt || true
+            echo
+            echo "### cvc::ph floating Go2"
+            grep -E '^Go2 ' ph_floating_test.txt || true
+            grep -E '^(Go2|soft)' ph_go2_push_test.txt || true
             echo
             cat stand.json
             echo
@@ -3086,13 +3127,15 @@ jobs:
       # (arix, ariglx: ari and arigl with this Python embedded), and stock ari, which
       # their tests compare against, and stock arigl, which joins arisrvx from a document's
       # relay: block (arisrvx_room_call_arigl_*). arisrv_calls_e2e is the call-room client
-      # arisrvx_calls_stream_hooks drives.
+      # arisrvx_calls_stream_hooks drives, and arisrv_tls_reload_client the grpcs://
+      # clients arisrvx_tls_reload drives.
       - name: Build
         id: build
         run: |
           cmake --build build --parallel --target pycvc pycvc_gl pycvc_gl_pkg physics_parity_test
           cmake --build build --parallel --target ari arix ariglx arix_engine_test arigl
-          cmake --build build --parallel --target arisrv arisrvx arisrvx_server_link_test arisrv_calls_e2e
+          cmake --build build --parallel --target arisrv arisrvx arisrvx_server_link_test arisrv_calls_e2e \
+            arisrv_tls_reload_client
 
       # ── a software GL for the pycvc_gl tests ──
       # cvcpkg's mesa (llvmpipe) and xvfb, as in package-linux: libGLX.so.0 from
@@ -3466,6 +3509,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
+              arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
               stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
               stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
@@ -3539,6 +3584,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              arena_world_test: OK ] ArenaTwoApps.EachPlaysItsOwnGameOnItsOwnThread
+              arena_world_test: OK ] ArenaWorker.StepsTheGameInAnyBuild
           # clang's TSan (S1-Q9), with the runner's preinstalled clang. clang links its TSan
           # runtime into each executable, and run.sh preloads the shared one, libclang_rt.tsan,
           # into the interpreter. Its lines are Stage 1a's, 1b's, 2a's and 2b's only, and of
@@ -3604,7 +3651,7 @@ jobs:
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
         volume_grid_contour_intrinsics_test volume_filter_test hls_surface_test
-        hls_surface_intrinsics_test
+        hls_surface_intrinsics_test arena_world_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py

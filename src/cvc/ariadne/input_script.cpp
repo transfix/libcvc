@@ -239,7 +239,7 @@ bool parse_step(const YAML::Node &n, std::vector<InputStep> &out, std::string &w
   const std::string kind = n.begin()->first.IsScalar() ? n.begin()->first.Scalar() : "";
   const YAML::Node v = n.begin()->second;
   InputStep s;
-  s.text = kind + ": " + flow(v);
+  s.text = input_step_text(n);
   if (kind == "key") {
     std::vector<std::string> names;
     std::string one;
@@ -340,12 +340,14 @@ bool parse_step(const YAML::Node &n, std::vector<InputStep> &out, std::string &w
     if (scalar(v, one)) {
       if (integer(v, s.frames) && s.frames >= 0) {
         s.until = InputStep::Until::Frames;
-      } else if (!one.empty() && one.front() == '(') {
+      } else if (!one.empty() && (one.front() == '(' || one.front() == '@')) {
+        // An expression in ( ), or a state reference: what (ref "p") prints as, and what a clew
+        // wait: on a path reads into (docs/CLEW.md).
         s.until = InputStep::Until::Expr;
         s.source = one;
       } else {
-        why = "wait: is a frame count, an expression in ( ), or a map: {frames:}, {until:}, "
-              "{text:}, {gone:} or {id:}";
+        why = "wait: is a frame count, an expression in ( ) or @path, or a map: {frames:}, "
+              "{until:}, {text:}, {gone:} or {id:}";
         return false;
       }
       out.push_back(std::move(s));
@@ -353,8 +355,8 @@ bool parse_step(const YAML::Node &n, std::vector<InputStep> &out, std::string &w
     }
     if (!v.IsMap() || !only(v, {"frames", "until", "text", "gone", "id", "timeout"}, why)) {
       if (why.empty())
-        why = "wait: is a frame count, an expression in ( ), or a map: {frames:}, {until:}, "
-              "{text:}, {gone:} or {id:}";
+        why = "wait: is a frame count, an expression in ( ) or @path, or a map: {frames:}, "
+              "{until:}, {text:}, {gone:} or {id:}";
       return false;
     }
     int given = 0;
@@ -401,7 +403,6 @@ bool parse_step(const YAML::Node &n, std::vector<InputStep> &out, std::string &w
       why = "run: is a program";
       return false;
     }
-    s.text = "run"; // the program may be long: its failure says where
     out.push_back(std::move(s));
     return true;
   }
@@ -410,6 +411,15 @@ bool parse_step(const YAML::Node &n, std::vector<InputStep> &out, std::string &w
 }
 
 } // namespace
+
+std::string input_step_text(const YAML::Node &step) {
+  if (!step.IsMap() || step.size() != 1)
+    return flow(step);
+  const std::string kind = step.begin()->first.IsScalar() ? step.begin()->first.Scalar() : "";
+  if (kind == "run")
+    return "run"; // the program may be long: its failure says where
+  return kind + ": " + flow(step.begin()->second);
+}
 
 bool parse_input_script(const YAML::Node &steps, InputScript &out, std::string &error) {
   if (!steps || steps.IsNull()) {
@@ -446,6 +456,8 @@ bool parse_input_script(const std::string &yaml, InputScript &out, std::string &
 }
 
 #else // no yaml-cpp
+
+std::string input_step_text(const YAML::Node &) { return std::string(); }
 
 bool parse_input_script(const YAML::Node &, InputScript &, std::string &error) {
   error = "libcvc was built without yaml-cpp";

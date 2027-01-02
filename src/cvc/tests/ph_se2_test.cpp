@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,8 +35,11 @@
 #include <cvc/ph/se2_vehicle.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -512,6 +516,93 @@ TEST(PhSe2, ModulatedModelRoundTripsExactly) {
   std::string broken = js;
   broken.replace(broken.find("\"modulation_dim\":1,"), 19, "");
   EXPECT_THROW(se2_model::from_json(broken), std::exception);
+}
+
+// A key that is there must hold a finite number (an integer where one is meant), and an array's
+// entries must all be; only a missing optional key takes its default. Before, a malformed
+// matern_smoothness, matern_length_scale or substeps silently became its default, and an array
+// entry "3x" read as 3.
+TEST(PhSe2, FilesRefuseValuesThatAreNot) {
+  se2_model m = golden_model();
+  m.setup.matern_nu = 1.5; // none at its default, so a default cannot pass for a read
+  m.setup.matern_length = 0.5;
+  m.substeps = 3;
+  m.provenance = {{"source", "ph_se2_test"}};
+  const std::string js = m.to_json();
+  // text with key's value (a number or a flat array) replaced, or with the key left out ("").
+  const auto with = [](const std::string &text, const std::string &key, const std::string &value) {
+    const std::string tag = "\"" + key + "\":";
+    const size_t at = text.find(tag);
+    if (at == std::string::npos) {
+      ADD_FAILURE() << "no " << key;
+      return text;
+    }
+    const size_t from = at + tag.size();
+    const size_t end =
+        text[from] == '[' ? text.find(']', from) + 1 : text.find_first_of(",}", from);
+    std::string out = text;
+    if (value.empty())
+      out.erase(at, end + 1 - at); // the key, its value and the comma after it
+    else
+      out.replace(from, end - from, value);
+    return out;
+  };
+  const std::vector<std::pair<std::string, std::vector<std::string>>> refused = {
+      {"matern_smoothness", {"\"two\"", "\"1.5x\"", "[1.5]", "true", "null", "\"nan\"", "1e999"}},
+      {"matern_length_scale", {"\"half\"", "{\"v\": 0.5}"}},
+      {"substeps", {"\"three\"", "3.5", "\"3x\"", "3e0", "99999999999", "0", "-3"}},
+      {"interval", {"\"0.02s\"", "0", "-0.02"}},
+      {"V_length_scale", {"\"50x\""}},
+      {"feature_count", {"64.5"}},
+      {"control_dim", {"\"2x\""}},
+      {"twist_scale",
+       {"[1, 2, \"3x\"]", "[1, 2, \"nan\"]", "[1, 2, [3]]", "{\"x\": 1, \"y\": 2, \"z\": 3}"}}};
+  for (const auto &[key, values] : refused)
+    for (const std::string &bad : values)
+      EXPECT_THROW(se2_model::from_json(with(js, key, bad)), std::runtime_error)
+          << key << ": " << bad;
+
+  const se2_model back = se2_model::from_json(js);
+  EXPECT_EQ(back.setup.matern_nu, 1.5);
+  EXPECT_EQ(back.setup.matern_length, 0.5);
+  EXPECT_EQ(back.substeps, 3);
+  // A string holding a number is the number.
+  const se2_model quoted =
+      se2_model::from_json(with(with(js, "substeps", "\"3\""), "matern_smoothness", "\" 1.5 \""));
+  EXPECT_EQ(quoted.substeps, 3);
+  EXPECT_EQ(quoted.setup.matern_nu, 1.5);
+  // A missing optional key takes its default.
+  const se2_model plain = se2_model::from_json(
+      with(with(with(js, "matern_smoothness", ""), "matern_length_scale", ""), "substeps", ""));
+  EXPECT_EQ(plain.setup.matern_nu, 2.5);
+  EXPECT_EQ(plain.setup.matern_length, 1.0);
+  EXPECT_EQ(plain.substeps, 1);
+  // Boost's rewrite of the file (every value a string) reads back exactly.
+  pt::ptree tree;
+  std::istringstream in(js);
+  pt::read_json(in, tree);
+  std::ostringstream boosted;
+  pt::write_json(boosted, tree, false);
+  EXPECT_EQ(se2_model::from_json(boosted.str()).to_json(), js);
+  // And under a comma-decimal C locale the file is written and read alike (where one is installed).
+  const char *saved = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string before = saved ? saved : "C";
+  bool comma = false;
+  for (const char *l : {"de_DE.UTF-8", "de_DE.utf8", "en_DK.UTF-8", "en_DK.utf8", "fr_FR.UTF-8",
+                        "fr_FR.utf8", "German_Germany.1252"})
+    if (std::setlocale(LC_NUMERIC, l)) {
+      comma = true;
+      break;
+    }
+  if (comma) {
+    const std::string where = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string there = m.to_json();
+    EXPECT_EQ(there, js) << where;
+    EXPECT_EQ(se2_model::from_json(there).to_json(), js) << where;
+    std::setlocale(LC_NUMERIC, before.c_str());
+  } else {
+    std::cout << "(no comma-decimal locale installed: the locale check is not run)\n";
+  }
 }
 
 // The modulated step is second order as well.
