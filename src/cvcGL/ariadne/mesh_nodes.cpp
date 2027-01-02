@@ -3065,9 +3065,9 @@ struct FeLabRT {
   // A dataset's isovalues while the document gives none and no one has set them: the first volume
   // sets them (apply_fe_loaded). Known here, not by an empty key: a slider on it seeds it with 0.
   bool iso_open = false, iso2_open = false;
-  double iso2_set = 0.0;                   // the second bound this node last set itself
-  std::string elements_key, boundary_key;  // <node>.elements, .boundary: the data channel
-  std::uint64_t mesh_rev = 0;              // the meshes made (fe.mesh_rev)
+  double iso2_set = 0.0;                  // the second bound this node last set itself
+  std::string elements_key, boundary_key; // <node>.elements, .boundary: the data channel
+  std::uint64_t mesh_rev = 0;             // the meshes made (fe.mesh_rev)
   std::shared_ptr<const cvc::geometry> tetmesh, surface;
   bool hex = false;
   std::shared_ptr<const Transfer> transfer;    // the boundary's field onto `smooth`, or null
