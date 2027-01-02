@@ -391,8 +391,16 @@ vec3 mujoco_robot::geom_position(int g) const {
   return _e->geom_position(g);
 }
 
+std::vector<double> mujoco_robot::accelerations(bool constraints) const {
+  return guarded([&] { return _e->accelerations(constraints); });
+}
+std::vector<double> mujoco_robot::mass_matrix() const {
+  return guarded([&] { return _e->mass_matrix(); });
+}
+
 std::vector<double> mujoco_robot::actuator_forces() const { return _e->actuator_forces(); }
 std::vector<mujoco_contact> mujoco_robot::contacts() const { return _e->contacts(); }
+std::vector<double> mujoco_robot::constraint_forces() const { return _e->constraint_forces(); }
 
 mujoco_energy mujoco_robot::energy() const {
   if (!_e->energy_on())

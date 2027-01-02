@@ -284,6 +284,7 @@ struct model_key {
   bool has_grid = false;
   mujoco_grid grid;
   double floor_height = 0.0, timestep = 0.0;
+  std::string integrator;
   bool energy = false;
   std::vector<mujoco_payload> payloads;
   int slots = 0;
@@ -293,8 +294,8 @@ struct model_key {
            grid.rows == k.grid.rows && grid.cols == k.grid.cols && grid.x0 == k.grid.x0 &&
            grid.y0 == k.grid.y0 && grid.dx == k.grid.dx && grid.dy == k.grid.dy &&
            grid.heights == k.grid.heights && floor_height == k.floor_height &&
-           timestep == k.timestep && energy == k.energy && same(payloads, k.payloads) &&
-           slots == k.slots;
+           timestep == k.timestep && integrator == k.integrator && energy == k.energy &&
+           same(payloads, k.payloads) && slots == k.slots;
   }
 };
 
@@ -323,6 +324,7 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
   else
     k.floor_height = o.floor_height;
   k.timestep = o.timestep;
+  k.integrator = o.integrator;
   k.energy = o.energy;
   k.payloads = o.payloads;
   k.slots = o.contact_slots;
@@ -349,6 +351,17 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     add_payload(spec.get(), p);
   if (o.timestep > 0.0)
     spec->option.timestep = o.timestep;
+  if (o.integrator == "euler")
+    spec->option.integrator = mjINT_EULER;
+  else if (o.integrator == "rk4")
+    spec->option.integrator = mjINT_RK4;
+  else if (o.integrator == "implicit")
+    spec->option.integrator = mjINT_IMPLICIT;
+  else if (o.integrator == "implicitfast")
+    spec->option.integrator = mjINT_IMPLICITFAST;
+  else if (!o.integrator.empty())
+    throw std::runtime_error("unknown integrator '" + o.integrator +
+                             "' (euler, rk4, implicit, implicitfast)");
   if (o.energy)
     spec->option.enableflags |= mjENBL_ENERGY;
   if (o.contact_slots > 0)
@@ -671,8 +684,23 @@ public:
     return {p[0], p[1], p[2]};
   }
 
+  std::vector<double> accelerations(bool constraints) override {
+    _fresh = false; // they depend on the commands and pushes too, which refresh() does not track
+    refresh();
+    const mjtNum *a = constraints ? _d->qacc : _d->qacc_smooth;
+    return std::vector<double>(a, a + _m->nv);
+  }
+  std::vector<double> mass_matrix() override {
+    refresh();
+    const std::size_t nv = static_cast<std::size_t>(_m->nv);
+    std::vector<double> M(nv * nv);
+    mj_fullM(_m.get(), _d.get(), M.data());
+    return M;
+  }
+
   std::vector<double> actuator_forces() const override { return _forces; }
   std::vector<mujoco_contact> contacts() const override { return _contacts; }
+  std::vector<double> constraint_forces() const override { return _constraint; }
 
   bool energy_on() const override { return (_m->opt.enableflags & mjENBL_ENERGY) != 0; }
   mujoco_energy energy() override {
@@ -712,6 +740,7 @@ public:
     _books = s.books;
     _forces.clear();
     _contacts.clear();
+    _constraint.clear();
     clear_all_slots(); // the model's slots are not in a snapshot: none, and each at rest
     _fresh = false;
   }
@@ -764,7 +793,9 @@ public:
       q[0] = r.w, q[1] = r.x, q[2] = r.y, q[3] = r.z;
     }
     _fresh = false;
+    _forces.clear(); // the last step's readouts, where it was
     _contacts.clear();
+    _constraint.clear();
     if (energy_on())
       _books.energy_start += energy().total() - e0;
   }
@@ -1555,6 +1586,7 @@ private:
     const mjModel *m = _m.get();
     const mjData *d = _d.get();
     _forces.assign(d->actuator_force, d->actuator_force + m->nu);
+    _constraint.assign(d->qfrc_constraint, d->qfrc_constraint + m->nv);
     _contacts.clear();
     for (int c = 0; c < d->ncon; ++c) {
       const mjContact &k = d->contact[c];
@@ -1589,7 +1621,7 @@ private:
   quat _key_rotation;
   mujoco_books _books;
   mujoco_snapshot _start; // as built, for reset()
-  std::vector<double> _forces;
+  std::vector<double> _forces, _constraint;
   std::vector<mujoco_contact> _contacts;
   std::vector<mjtNum> _v0, _vbar, _tmp, _jv, _warm;
   // The air (set_air): its function, what it reads and gives a step, the pushes kept aside, and
