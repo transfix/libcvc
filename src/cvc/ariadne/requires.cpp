@@ -411,6 +411,27 @@ std::string capability_hint(cvc::app &app, const std::string &name) {
   return {};
 }
 
+namespace {
+
+// optional_requirement_warning's head and tail, with the entry between them, which
+// is_optional_requirement_warning reads back.
+constexpr std::string_view kOptionalHead = "optional requirement ";
+constexpr std::string_view kOptionalTail = " is not available on this host";
+
+} // namespace
+
+std::string optional_requirement_warning(const std::string &entry) {
+  return std::string(kOptionalHead) + entry + std::string(kOptionalTail);
+}
+
+bool is_optional_requirement_warning(std::string_view warning) {
+  if (warning.substr(0, 5) == "ari: ")
+    warning.remove_prefix(5);
+  return warning.size() > kOptionalHead.size() + kOptionalTail.size() &&
+         warning.substr(0, kOptionalHead.size()) == kOptionalHead &&
+         warning.substr(warning.size() - kOptionalTail.size()) == kOptionalTail;
+}
+
 std::vector<std::string> free_heads(const std::string &program) {
   const std::size_t i = program.find_first_not_of(" \t\r\n");
   if (i == std::string::npos || program[i] != '(')

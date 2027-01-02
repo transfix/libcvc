@@ -79,6 +79,11 @@ inline constexpr double kDefaultInputWaitSeconds = 10.0;
 bool parse_input_script(const std::string &yaml, InputScript &out, std::string &error);
 bool parse_input_script(const YAML::Node &steps, InputScript &out, std::string &error);
 
+// How a report names `step`, a map of one key (InputStep::text): its key and its value in YAML's
+// flow style, `wait: {text: Open card}`, but `run` for a run: step, whose program may be long.
+// Without yaml-cpp, "".
+std::string input_step_text(const YAML::Node &step);
+
 // The event a terminal reports for the key a script names: a key name ("Tab", "Return" or
 // "Enter", "Escape" or "Esc", "Space", "Backspace", "Delete", "Insert", "Left", "Right", "Up",
 // "Down", "Home", "End", "PageUp", "PageDown", "F1".."F12", "Menu"), or one character, after any

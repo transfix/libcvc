@@ -33,6 +33,7 @@
 #include <cvc/gl/ariadne/ImGuiBackend.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/scene_views.h>
+#include <cvc/gl/ariadne/vehicle_view.h>       // world_entity_nodes: a hidden world's entities
 #include <cvc/gl/ariadne/volume_slice_nodes.h> // transfer_function_value: an override's model
 #include <cvc/tf/model.h>
 #include <cvc/volume/volume_slice.h> // parse_slice_axis: a slice view's axis
@@ -965,22 +966,42 @@ SceneViews::~SceneViews() {
 
 void SceneViews::main_view_begin() {
   vtkRenderer *r = view_->renderer();
+  if (!r)
+    return;
+  // Each prop with its place in the renderer's list: main_view_end puts it back there, not at the
+  // end. The order the renderer draws in decides how coplanar and translucent props blend, so a
+  // prop moved to the end would change the picture once it is drawn again.
+  vtkPropCollection *props = r->GetViewProps();
   for (void *q : main_hidden_) {
     vtkProp *p = static_cast<vtkProp *>(q);
-    if (r && r->GetViewProps()->IsItemPresent(p)) {
+    if (const int at = props->IndexOfFirstOccurence(p); at >= 0) {
       p->Register(nullptr); // alive until it is back
-      r->RemoveViewProp(p);
-      main_removed_.push_back(p);
+      main_removed_.emplace_back(at, p);
     }
   }
+  // From the last place to the first, so each place still names its prop when it is taken out.
+  std::sort(main_removed_.begin(), main_removed_.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  for (const auto &[at, q] : main_removed_)
+    r->RemoveViewProp(static_cast<vtkProp *>(q));
 }
 
 void SceneViews::main_view_end() {
   vtkRenderer *r = view_->renderer();
-  for (void *q : main_removed_) {
-    vtkProp *p = static_cast<vtkProp *>(q);
-    if (r)
-      r->AddViewProp(p);
+  vtkPropCollection *props = r ? r->GetViewProps() : nullptr;
+  // From the first place to the last: each goes back where it was, the ones before it being back.
+  for (auto it = main_removed_.rbegin(); it != main_removed_.rend(); ++it) {
+    vtkProp *p = static_cast<vtkProp *>(it->second);
+    if (props && !props->IsItemPresent(p)) {
+      // After the item before its place (-1: first). InsertItem does nothing on an empty list or
+      // past the end, so those append.
+      const int n = props->GetNumberOfItems();
+      if (n > 0 && it->first <= n)
+        props->InsertItem(it->first - 1, p);
+      else
+        props->AddItem(p);
+      p->AddConsumer(r); // as vtkViewport::AddViewProp does
+    }
     p->UnRegister(nullptr);
   }
   main_removed_.clear();
@@ -988,6 +1009,8 @@ void SceneViews::main_view_end() {
 
 void SceneViews::clear() {
   main_hidden_.clear();
+  world_hidden_.clear();
+  world_hidden_nodes_ = 0;
   main_framed_ = nullptr;
   if (view_->isClosed()) { // the viewports went with the view's manager
     views_.clear();
@@ -1632,15 +1655,36 @@ void SceneViews::update(double dt) {
   }
   // main_view: { show, hide }: what the main view leaves out, taken out of the main renderer for
   // the length of its draw (main_view_begin / _end), so the views, which mirror it, keep it.
+  // A hidden world's entities (RealizedScene::world_hidden) are left out of the main view the same
+  // way, and out of every view of the main scene too (prepare). Gathered again each frame, after
+  // the world's nodes for this frame are made, so a vehicle promoted while hidden is never drawn.
   main_hidden_.clear();
+  world_hidden_.clear();
+  world_hidden_nodes_ = 0;
   SceneSlot mainSlot;
-  if (scenes_ && scenes_("", mainSlot) && mainSlot.realized && mainSlot.realized->has_main_view) {
-    std::unordered_set<vtkProp *> out;
-    for (const TaggedList *list : tagged_lists(mainSlot.realized, mainSlot.extra.get()))
-      if (list)
-        for (const RealizedScene::TaggedNode &t : *list)
-          if (!in_view(t.tags, mainSlot.realized->main_show, mainSlot.realized->main_hide))
-            collect(t.node.lock(), out, t.subtree);
+  const bool haveMain = scenes_ && scenes_("", mainSlot) && mainSlot.realized;
+  std::unordered_set<vtkProp *> world;
+  if (haveMain && mainSlot.realized->world_hidden) {
+    std::vector<std::shared_ptr<GraphicsNode>> nodes;
+    world_entity_nodes(*mainSlot.realized, nodes);
+    world_hidden_nodes_ = nodes.size();
+    for (const std::shared_ptr<GraphicsNode> &n : nodes)
+      collect(n, world); // with its subtree: wheels, models, overlay meshes
+    world_hidden_.assign(world.begin(), world.end());
+  }
+  // A throttled view (refresh_hz) draws at once when the world is hidden or drawn again.
+  const bool hidden_now = haveMain && mainSlot.realized->world_hidden;
+  world_hidden_flipped_ = hidden_now != world_hidden_was_;
+  world_hidden_was_ = hidden_now;
+  const bool mainView = haveMain && mainSlot.realized->has_main_view;
+  if (mainView || !world.empty()) {
+    std::unordered_set<vtkProp *> out = world;
+    if (mainView)
+      for (const TaggedList *list : tagged_lists(mainSlot.realized, mainSlot.extra.get()))
+        if (list)
+          for (const RealizedScene::TaggedNode &t : *list)
+            if (!in_view(t.tags, mainSlot.realized->main_show, mainSlot.realized->main_hide))
+              collect(t.node.lock(), out, t.subtree);
     main_hidden_.assign(out.begin(), out.end());
     if (!main_start_tag_)
       if (vtkRenderer *r = view_->renderer()) {
@@ -1650,7 +1694,7 @@ void SceneViews::update(double dt) {
       }
     // The host framed the main camera on the whole scene; once per document, frame it on what the
     // main view draws: the tagged nodes it shows (or all it draws, when it names none to show).
-    if (main_ && main_framed_ != mainSlot.realized) {
+    if (mainView && main_ && main_framed_ != mainSlot.realized) {
       double b[6];
       bool ok = false;
       if (!mainSlot.realized->main_show.empty())
@@ -1734,6 +1778,10 @@ void SceneViews::prepare(View &v, double dt) {
         for (const RealizedScene::TaggedNode &t : *list)
           if (!in_view(t.tags, v.show, v.hide))
             collect(t.node.lock(), v.hidden, t.subtree);
+  // A view of the main scene leaves out its hidden world's entities (update gathered them).
+  if (v.scene.empty())
+    for (void *q : world_hidden_)
+      v.hidden.insert(static_cast<vtkProp *>(q));
   // A slice view leaves out the volume_slice nodes on the other two axes, with their overlays:
   // seen edge-on, each would only draw a line across its own.
   const bool slice_view = v.start.mode == "slice" && v.camera.empty();
@@ -2091,7 +2139,7 @@ void SceneViews::register_widget() {
           v->vp->setRefreshHz(hz);
         else if (hz > 0.0 && (v->show != show0 || v->hide != hide0 || v->chrome != chrome0 ||
                               v->camera != camera0 || v->shadow_mode != shadow0 || !v->framed ||
-                              !same_overrides(v->overrides, overrides0)))
+                              world_hidden_flipped_ || !same_overrides(v->overrides, overrides0)))
           v->vp->invalidate();
 
         // Its rect: `width` (logical px; the room across when unset) by `height` (3/4 of the

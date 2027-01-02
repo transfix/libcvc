@@ -1733,7 +1733,9 @@ void tick_hulls(WaterRT &rt, vtkRenderer *ren, RealizedScene &scene,
       hulls.push_back({dx * dx + dy * dy, x, y, yaw, c.half_length, c.half_beam,
                        p->position.z + b->sheer(), p->position.z + b->bottom()});
     }
-    if (const ari::WorldVehicles *v = scene.world->vehicles())
+    // The world's floating vehicles, unless they are not drawn (RealizedScene::world_hidden: a
+    // world link's room draws them, and an empty hull would cut a hole in the sea).
+    if (const ari::WorldVehicles *v = scene.world_hidden ? nullptr : scene.world->vehicles())
       for (const ari::entity_info &e : v->entities()) {
         if (!e.placed || !ari::vehicle_plant_floats(e.plant))
           continue;

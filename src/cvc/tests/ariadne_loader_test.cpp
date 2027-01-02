@@ -8065,9 +8065,10 @@ windows:
   EXPECT_TRUE(o.max_width.percent);
   EXPECT_FLOAT_EQ(o.max_height.value, 200.0f);
   EXPECT_FALSE(o.height.set());
-  EXPECT_EQ(o.font_family, "Inter");
-  EXPECT_FLOAT_EQ(o.font_size, 18.0f);
-  EXPECT_EQ(o.font_weight, 600);
+  EXPECT_EQ(o.font.family, "Inter");
+  EXPECT_EQ(o.font.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(o.font.size.value, 18.0f);
+  EXPECT_EQ(o.font.weight, 600);
   ASSERT_TRUE(o.color.set);
   EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
   EXPECT_FLOAT_EQ(o.color.rgb[2], 0.0f);
@@ -8114,7 +8115,7 @@ windows:
           colour: red
           max_width: 140%
           width: wide
-          font: {size: 200, style: italic}
+          font: {size: 0, style: oblique}
           padding: [1, 2, 3]
           border: nope
       - button: Empty
@@ -8124,8 +8125,8 @@ windows:
   EXPECT_TRUE(has_warning(r, "'Go' tooltip has no key 'colour'"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip max_width:"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip width:"));
-  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size:"));
-  EXPECT_TRUE(has_warning(r, "font: has no key 'style'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size: '0'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font style: 'oblique'"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip padding:"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip border:"));
   const Widget *b = find(r.root, Kind::Button, "Go");
@@ -8133,7 +8134,7 @@ windows:
   EXPECT_EQ(b->tooltip, "hi");
   EXPECT_FALSE(b->tooltip_spec.look.max_width.set());
   EXPECT_FALSE(b->tooltip_spec.look.width.set());
-  EXPECT_FLOAT_EQ(b->tooltip_spec.look.font_size, 0.0f);
+  EXPECT_FALSE(b->tooltip_spec.look.font.any());
   EXPECT_LT(b->tooltip_spec.look.pad_x, 0.0f);
   EXPECT_FALSE(b->tooltip_spec.look.border.set);
 
@@ -8142,6 +8143,97 @@ windows:
   ASSERT_NE(e, nullptr);
   EXPECT_TRUE(e->tooltip.empty());
   EXPECT_FALSE(e->tooltip_spec.any());
+}
+
+// §10.2 a tooltip's font: takes a widget's font:'s forms ($defs/font): a family's name, or a map
+// of family, size (px, or a percent), weight (100 to 900, normal or bold) and style. It is the
+// tooltip's alone, not the widget's. A part it can't read warns, names the tooltip, and is left
+// out; the rest of the font stands.
+TEST(AriadneReactive, TooltipFontTakesAWidgetFontsForms) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Mono
+        tooltip: {text: a, font: mono}
+      - button: Styled
+        font: {size: 20}
+        tooltip:
+          text: b
+          font: {family: Liberation Sans, size: "125%", weight: bold, style: italic}
+      - button: Plain
+        tooltip: {text: c, font: {size: 13, weight: normal, style: normal}}
+      - button: Light
+        tooltip: {text: d, font: {weight: 300}}
+      - button: Number
+        tooltip: {text: e, font: 14}
+      - button: Parts
+        tooltip: {text: f, font: {size: "0%", weight: 950, family: mono, x-note: hi}}
+      - button: List
+        tooltip: {text: g, font: [mono]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto font_of = [&r](const char *label) {
+    const Widget *w = find(r.root, Kind::Button, label);
+    EXPECT_NE(w, nullptr) << label;
+    return w ? w->tooltip_spec.look.font : WidgetFont{};
+  };
+  const WidgetFont mono = font_of("Mono");
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(mono.size.is_set());
+  EXPECT_EQ(mono.weight, 0);
+  EXPECT_EQ(mono.italic, -1);
+
+  const WidgetFont styled = font_of("Styled");
+  EXPECT_EQ(styled.family, "Liberation Sans");
+  EXPECT_EQ(styled.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(styled.size.value, 125.0f);
+  EXPECT_EQ(styled.weight, 700);
+  EXPECT_EQ(styled.italic, 1);
+  const Widget *sw = find(r.root, Kind::Button, "Styled");
+  ASSERT_NE(sw, nullptr);
+  EXPECT_FLOAT_EQ(sw->font.size.value, 20.0f) << "the widget's own font: is its own";
+  EXPECT_TRUE(sw->font.family.empty() && sw->font.weight == 0 && sw->font.italic < 0)
+      << "and the tooltip's is not copied onto it";
+
+  const WidgetFont plain = font_of("Plain");
+  EXPECT_EQ(plain.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(plain.size.value, 13.0f);
+  EXPECT_EQ(plain.weight, 400);
+  EXPECT_EQ(plain.italic, 0);
+  EXPECT_EQ(font_of("Light").weight, 300);
+
+  EXPECT_FALSE(font_of("Number").any());
+  EXPECT_TRUE(has_warning(r, "'Number' tooltip font: '14' is not a family's name"));
+  const WidgetFont parts = font_of("Parts");
+  EXPECT_EQ(parts.family, "mono") << "the part it reads stands";
+  EXPECT_FALSE(parts.size.is_set());
+  EXPECT_EQ(parts.weight, 0);
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font size: '0%' is not a percent above 0"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font weight: '950' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font: has no key 'x-note'"));
+  EXPECT_FALSE(font_of("List").any());
+  EXPECT_TRUE(has_warning(r, "'List' tooltip font: must be a family's name or a map"));
+  const std::vector<std::string> said = loader_warnings(r);
+  EXPECT_EQ(std::count_if(said.begin(), said.end(),
+                          [](const std::string &w) { return w.find(" tooltip font") != w.npos; }),
+            5)
+      << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) takes the same forms ($defs/font) and reports the bad ones.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    for (int bad : {4, 5, 6})
+      EXPECT_TRUE(schema_at("/windows/0/children/" + std::to_string(bad) + "/tooltip")) << bad;
+    for (int ok : {0, 1, 2, 3})
+      EXPECT_FALSE(schema_at("/windows/0/children/" + std::to_string(ok) + "/tooltip"))
+          << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
 }
 
 TEST(AriadneReactive, VisibleWhenOnCustomWidgetIsConsumedNotAProp) {

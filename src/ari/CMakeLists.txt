@@ -457,6 +457,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   add_dependencies(ari_test_command_test ari)
   gtest_discover_tests(ari_test_command_test
                        PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # An application moved between two ari through a relay (ari_move_test.cpp, ARIADNE_SHELL_SH17.md
+  # 4.15): arisrv beside ari when this build has it (else the test skips).
+  add_executable(ari_move_test ari_move_test.cpp)
+  target_link_libraries(ari_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  add_dependencies(ari_move_test ari)
+  gtest_discover_tests(ari_move_test PROPERTIES TIMEOUT 300
+                       ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
   # Document coverage end to end (ari_coverage_test.cpp, ACV-5): ari test --coverage, the variable,
   # --mounted, shards adding up, and ari coverage report against its golden.
   add_executable(ari_coverage_test ari_coverage_test.cpp)

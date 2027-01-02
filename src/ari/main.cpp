@@ -73,7 +73,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/aria.h> // ari pack: .aria archives (ARIADNE_SHELL.md 4.12)
+#include <cvc/ariadne/ari_move.h> // --accept-moves, --move-to (ARIADNE_SHELL_SH17.md 4.15)
+#include <cvc/ariadne/aria.h>     // ari pack: .aria archives (ARIADNE_SHELL.md 4.12)
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/doc_coverage.h> // ari coverage report (ACV-5)
@@ -185,6 +186,87 @@ join_relay(cvc::app &app, cvc::ariadne::AppRuntime &rt, const cvc::ariadne::Host
   return relay;
 }
 
+// ARIADNE_SHELL_SH17.md 4.15 (SH17h) --accept-moves, --move-to and their credentials: the app's
+// move host (ari_move.h), through which the runtime moves an application to another ari or takes
+// one in. Nothing when no move flag is given. "" or why not (a usage error).
+std::string install_moves(cvc::app &app, const cvc::ariadne::HostOptions &o,
+                          const std::shared_ptr<cvc::ariadne::conference::relay_session> &relay) {
+  namespace ari = cvc::ariadne;
+  if (o.accept_moves.empty() && o.move_to.empty() && o.move_token.empty() && o.move_key.empty() &&
+      o.move_trust.empty() && o.move_name.empty())
+    return std::string();
+  ari::MoveHost::Options mo;
+  mo.accept = o.accept_moves;
+  mo.to = o.move_to;
+  mo.name = o.move_name;
+  mo.creds.insecure = o.move_insecure;
+  if (!o.move_token.empty())
+    if (const std::string why =
+            ari::read_move_token(o.move_token, !o.accept_moves.empty(), mo.creds.token);
+        !why.empty())
+      return why;
+  if (!o.move_key.empty())
+    if (const std::string why = ari::read_move_seed(o.move_key, mo.creds.seed); !why.empty())
+      return why;
+  for (const std::string &t : o.move_trust)
+    if (const std::string why = ari::read_move_trust(t, mo.creds.trusted); !why.empty())
+      return why;
+  mo.note = [](const std::string &n) {
+    std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str());
+    std::fflush(stderr);
+  };
+  // The key it proves its moves with, for the other ari's --move-trust (a browser page has no
+  // `ari move-key` to ask).
+  const std::string key =
+      mo.creds.seed.empty() ? std::string() : ari::move_public_key(mo.creds.seed);
+  std::string error;
+  std::shared_ptr<ari::MoveHost> host =
+      ari::MoveHost::make(app, std::move(mo), o.relay.empty() ? nullptr : relay, error);
+  if (!host)
+    return error;
+  if (const std::string at = host->accepting(); !at.empty()) {
+    std::fprintf(stderr, "%s: accepting moves at %s\n", kRuntimeName, at.c_str());
+    if (o.move_insecure)
+      std::fprintf(stderr,
+                   "%s: warning: --move-insecure: anyone who reaches %s can move a program here "
+                   "to run, with no proof of who they are\n",
+                   kRuntimeName, at.c_str());
+    std::fflush(stderr);
+  }
+  if (o.move_insecure && !o.move_to.empty() && o.move_token.empty() && o.move_key.empty()) {
+    std::fprintf(stderr,
+                 "%s: warning: --move-insecure: moves to %s prove nothing; only an ari started "
+                 "with --move-insecure takes them\n",
+                 kRuntimeName, o.move_to.c_str());
+    std::fflush(stderr);
+  }
+  if (!key.empty()) {
+    std::fprintf(stderr, "%s: move key %s\n", kRuntimeName, ari::move_hex(key).c_str());
+    std::fflush(stderr);
+  }
+  ari::install_move_host(app, std::move(host));
+  return std::string();
+}
+
+// `ari move-key [--move-key SPEC]`: the public key of this ari's move seed (the device's when no
+// --move-key is given), to give the ari that accepts its moves (--move-trust).
+int print_move_key(const cvc::ariadne::HostOptions &o) {
+  namespace ari = cvc::ariadne;
+  std::string seed;
+  if (const std::string why = ari::read_move_seed(o.move_key.empty() ? "device" : o.move_key, seed);
+      !why.empty()) {
+    std::fprintf(stderr, "%s: %s\n", kRuntimeName, why.c_str());
+    return 1;
+  }
+  const std::string key = ari::move_public_key(seed);
+  if (key.empty()) {
+    std::fprintf(stderr, "%s: this build has no Ed25519 (built without OpenSSL)\n", kRuntimeName);
+    return 1;
+  }
+  std::printf("%s\n", ari::move_hex(key).c_str());
+  return 0;
+}
+
 // The scripting engines main() makes before any app or runtime, so they outlive every runtime
 // they are lent, handed down to the runs that lend them. Nothing in ari itself.
 struct Scripting {
@@ -243,6 +325,7 @@ int usage(int code) {
                "                [--action-time S] [--max-steps N] doc.ari...\n"
                "       ari validate [--structural-only] [--strict] [--json] doc.ari|-...\n"
                "       ari schema\n"
+               "       ari move-key [--move-key SPEC]\n"
                "       ari info [--json] [--functions] [--backend B] [--graphics MODE]\n"
                "       ari pack DIR [-o OUT.aria] [--sign KEYFILE]   (ari pack --help)\n"
                "       ari coverage report --code-base FILE --shards DIR --lcov OUT.info ...\n"
@@ -299,7 +382,20 @@ int usage(int code) {
                "A document signs in with an OpenID Connect provider by itself (oidc-sign-in):\n"
                "through the system browser where there is one, else with a code to enter on\n"
                "another device (over SSH). --oidc-issuer and --oidc-client pin the provider\n"
-               "and the client; the tokens stay with ari like any other credential.\n",
+               "and the client; the tokens stay with ari like any other credential.\n"
+               "\n"
+               "A running application moves to another ari that is already running, its state\n"
+               "and programs with it, without a restart (ARIADNE_SHELL_SH17.md 4.15). The other\n"
+               "ari opts in: --accept-moves 127.0.0.1:7781 (or relay:NAME, through --relay)\n"
+               "with --move-token FILE (it makes FILE, owner-only) or --move-trust KEY. This\n"
+               "one gives --move-to ADDR with the same --move-token FILE, or --move-key SPEC\n"
+               "whose public key (ari move-key) the other trusts. Each application's menu then\n"
+               "has Move to ari at ADDR, and (app-move AS) moves one; (document-move) moves the\n"
+               "whole document, and this ari quits once the other runs it. Both print the\n"
+               "move's SHA-256 checksum on stderr; a mismatch refuses it, and it runs on here.\n"
+               "For testing on one machine or a trusted LAN, --move-insecure on both ari moves\n"
+               "with no token or key: the other takes a move from anyone who reaches it, and\n"
+               "both warn so. The checksum is still checked.\n",
                cvc::ariadne::host_flags_help().c_str());
 #ifdef CVC_ARIADNE_PYTHON
   std::fputs("\n"
@@ -466,6 +562,10 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   const auto relay = join_relay(app, rt, o, /*join=*/true, relayError);
   if (!relay) {
     test.fail(relayError);
+    return test.finish();
+  }
+  if (const std::string error = install_moves(app, o, relay); !error.empty()) {
+    test.fail(error);
     return test.finish();
   }
 #ifdef CVC_ARIADNE_PYTHON
@@ -876,7 +976,7 @@ int main(int argc, char **argv) {
   }
   const std::string &cmd = o.command;
   if (cmd != "run" && cmd != "snapshot" && cmd != "check" && cmd != "info" && cmd != "test" &&
-      cmd != "validate" && cmd != "schema") {
+      cmd != "validate" && cmd != "schema" && cmd != "move-key") {
     std::fprintf(stderr, "ari: unknown command '%s'\n", cmd.c_str());
     return usage(2);
   }
@@ -925,6 +1025,8 @@ int main(int argc, char **argv) {
   }
   const Scripting scripting{};
 #endif
+  if (cmd == "move-key") // SH17h the public key of this ari's move seed, for --move-trust
+    return print_move_key(o);
   if (cmd == "info")
     return print_info(o);
   if (cmd == "schema") { // the .ari schema, for an editor or another tool
@@ -945,7 +1047,9 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: libcvc was built without yaml-cpp, so it cannot load a .ari\n");
     return 1;
   }
-  // The browser page names its document by URL (?src=): fetch it into MEMFS first.
+  // The browser page names its document by URL (?src=): fetch it into MEMFS first. The URL is
+  // what another ari opens when the whole document moves there (ARIADNE_SHELL_SH17.md 4.15).
+  const std::string doc_url = ari::is_url_document(o.doc) ? o.doc : std::string();
   if (ari::is_url_document(o.doc))
     if (const int status = ari::stage_url_document(o, "ari"); status >= 0)
       return status;
@@ -1008,6 +1112,11 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ari: %s\n", relayError.c_str());
     return 2;
   }
+  if (cmd != "check")
+    if (const std::string error = install_moves(app, o, relay); !error.empty()) {
+      std::fprintf(stderr, "ari: %s\n", error.c_str());
+      return 2;
+    }
 #ifdef CVC_ARIADNE_PYTHON
   if (is_python_program(
           o.doc)) // its args are the program's (sys.argv); Host.load(args=) passes some
@@ -1275,6 +1384,8 @@ int main(int argc, char **argv) {
   std::vector<std::string> warnings;
   try {
     warnings = rt.load(o.doc);
+    if (!doc_url.empty()) // SH17h: another ari opens the page's document by its URL
+      rt.runtime().set_document_uri(doc_url);
   } catch (const ari::document_args_error &e) {
     if (e.help) {
       std::fputs(e.usage.c_str(), stdout);

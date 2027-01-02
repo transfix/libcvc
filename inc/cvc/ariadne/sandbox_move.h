@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace cvc {
 class app;
@@ -60,7 +61,9 @@ constexpr std::size_t kMoveBytesMax = std::size_t{64} << 20;
 // value] entries in pre-order, so its depth does not follow the tree's. Throws std::runtime_error
 // for a node that holds a host object (a data object's payload), which cannot cross; the message
 // names its type.
-std::string encode_move_snapshot(cvc::state &node);
+// `skip` names children of `node` left out (a document moved to another ari: its argv and args,
+// which go as its command line; ARIADNE_SHELL_SH17.md 4.15).
+std::string encode_move_snapshot(cvc::state &node, const std::vector<std::string> &skip = {});
 // Writes what encode_move_snapshot made under `into` (which should be empty). Throws
 // std::runtime_error for bytes that are not such a snapshot.
 void decode_move_snapshot(const std::string &bytes, cvc::state &into);
@@ -70,7 +73,7 @@ void decode_move_snapshot(const std::string &bytes, cvc::state &into);
 // (links not followed) holding data refuses the move: what state-data-set stored (an object
 // instance, bytes, any value) or a host put there. The reason names the node's full path. A tree
 // past kSandboxStateNodes nodes refuses it too.
-std::string move_state_refusal(cvc::state &top);
+std::string move_state_refusal(cvc::state &top, const std::vector<std::string> &skip = {});
 
 // The moved-away pids' forwarder (exec_router::set_moved_away_forwarder), one per app: each place
 // (a moved application's "sandbox:<as>") with where a control for one of its pids goes, called on

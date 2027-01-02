@@ -190,12 +190,15 @@ std::vector<std::string> data_decoders(cvc::app &app);
 // What a request with `generate:` runs in place of a fetch: it makes the dataset's files from
 // d.spec.params (a version 2 city bundle's, for city_bundle), on the load's worker thread and
 // holding the app as a decoder does, and may write outputs of its own under d.node (d.out), beside
-// the decoder's. d.files is empty. A generator that makes no files and names no `as:` has written
+// the decoder's. d.files is empty, but for real_place, whose first step fetches them as a uri's
+// are fetched. A generator that makes no files and names no `as:` has written
 // its outputs itself, and no decoder runs (cvcGL's sdf: a mesh's signed distance field, as
 // `volume`). Throws std::exception to fail the load. Every app starts with
 // generated_world (scene_generated_world.h: the world as a version 2 bundle, and the world itself
-// as `generated`) and bricks_levels (an arena's generated levels, arena.h, as `<n>.rows` and
-// `<n>.digest`: params `seed`, `first` and `count`). Thread-safe, per app, as the decoders are.
+// as `generated`), real_place (real_place_dataset.h: a real place, fetched from public data and
+// built as a version 2 bundle) and bricks_levels (an arena's generated levels, arena.h, as
+// `<n>.rows` and `<n>.digest`: params `seed`, `first` and `count`). Thread-safe, per app, as the
+// decoders are.
 using DataGenerator = std::function<std::vector<cvc::archive::file>(DataDecode &)>;
 void register_data_generator(cvc::app &app, const std::string &name, DataGenerator generator);
 bool has_data_generator(cvc::app &app, const std::string &name);

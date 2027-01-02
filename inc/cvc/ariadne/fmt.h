@@ -12,8 +12,9 @@
 namespace cvc::ariadne {
 
 /// The program blocks a document whose dsl: is clew writes in clew (docs/CLEW.md): each is a text,
-/// or a map or a list of texts (tests: is a map of them). The loader reads them so
-/// (read_clew_fields), and fmt converts them.
+/// or a map or a list of texts (tests: is a map of them; the code inside a test written as a map or
+/// as a list of steps is for_each_clew_test_field's). The loader reads them so (read_clew_fields),
+/// and fmt converts them.
 inline constexpr const char *kClewProgramBlocks[] = {"functions",  "init",      "on_tick", "on_key",
                                                      "on_pointer", "on_signal", "tests"};
 
@@ -75,11 +76,67 @@ template <class Node, class F> void for_each_clew_handler(const Node &root, F &&
   }
 }
 
+/// Whether `s`, a wait: step's text, is a whole number, as the step reads one (a frame count, from
+/// 0; a negative one is refused): a number, not code.
+inline bool is_frame_count(std::string_view s) {
+  std::size_t i = 0;
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\v' ||
+                          s[i] == '\f' || s[i] == '\r'))
+    ++i;
+  if (i < s.size() && (s[i] == '+' || s[i] == '-'))
+    ++i;
+  const std::size_t digits = i;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+    ++i;
+  return i > digits && i == s.size();
+}
+
+/// Calls f(text) for each text in a test of `root`'s tests: that holds code, past the tests' own
+/// texts (kClewProgramBlocks reads those): the run: of a test written as a map, and in a test
+/// written as a list of steps (docs/ARIADNE.md §13, scripted input), a run: step's program, a
+/// wait: step's until:, and a wait: that is an expression rather than a frame count. A step's other
+/// fields (key:, type:, a target's id:, text: or cell:, a wait's text:, gone: or id:, frames:,
+/// timeout:) hold names, text and numbers, read as written. The loader reads these texts as clew
+/// under dsl: clew (read_clew_fields), and fmt converts them.
+template <class Node, class F> void for_each_clew_test_field(const Node &root, F &&f) {
+  if (!root.IsMap())
+    return;
+  const Node tests = root["tests"];
+  if (!tests || !tests.IsMap())
+    return;
+  for (const auto &test : tests) {
+    const Node t = test.second;
+    if (t.IsMap()) {
+      if (const Node run = t["run"]; run && run.IsScalar())
+        f(run);
+      continue;
+    }
+    if (!t.IsSequence())
+      continue;
+    for (const auto &step : t) {
+      if (!step.IsMap() || step.size() != 1 || !step.begin()->first.IsScalar())
+        continue;
+      const std::string kind = step.begin()->first.Scalar();
+      const Node v = step.begin()->second;
+      if (kind == "run" && v.IsScalar()) {
+        f(v);
+      } else if (kind == "wait" && v.IsScalar()) {
+        if (!is_frame_count(v.Scalar()))
+          f(v);
+      } else if (kind == "wait" && v.IsMap()) {
+        if (const Node until = v["until"]; until && until.IsScalar())
+          f(until);
+      }
+    }
+  }
+}
+
 /// What fmt makes of a document's programs.
 enum class fmt_to {
   keep, ///< each written again in the dialect it is in
   sexp, ///< all in s-expressions: no dsl: clew, no !clew tag
-  clew, ///< the program blocks and handlers in clew, under dsl: clew; a !clew text stays clew
+  clew, ///< the program blocks, handlers and tests' code in clew, under dsl: clew; a !clew text
+        ///< stays clew
 };
 
 struct fmt_options {
@@ -105,9 +162,10 @@ struct fmt_result {
 };
 
 /// `text`, an .ari document (`name` in messages), with its programs written again: the texts the
-/// loader reads as programs (kClewProgramBlocks, each handler for_each_clew_handler finds, and
-/// each text tagged !clew) go through cvc::state_exec::convert_source, which keeps their `;`
-/// comments. Only those texts change, in place, with the dsl: line when converting: YAML
+/// loader reads as programs (kClewProgramBlocks, each handler for_each_clew_handler finds, the code
+/// in each test for_each_clew_test_field finds, and each text tagged !clew) go through
+/// cvc::state_exec::convert_source, which keeps their `;` comments. Only those texts change, in
+/// place, with the dsl: line when converting: YAML
 /// comments, key order, quoting and every other field stay as they are, byte for byte. A literal
 /// block keeps its header (chomping included) and indentation; a one-line text stays one line when
 /// it fits, quoted as it was (a plain one single-quoted when YAML would read it as something

@@ -86,6 +86,15 @@ struct city_bundle_region {
   double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
 };
 
+// Where a real place is on the Earth (docs/roadmap/REAL-PLACES.md, section 5): world.json's `geo`,
+// a version 2 key that readers without it ignore. The world's x and y are metres east and north
+// of `origin` in the projected frame `epsg` (UTM on WGS 84: 326zz north, 327zz south).
+struct city_bundle_geo {
+  int epsg = 0;
+  double origin_easting = 0.0, origin_northing = 0.0;
+  double south = 0.0, west = 0.0, north = 0.0, east = 0.0; // the box asked for, WGS 84 degrees
+};
+
 struct city_bundle {
   std::string dir;
   world_geometry geometry; // "terrain" and, when loaded, "buildings"; version 2: every item
@@ -101,6 +110,7 @@ struct city_bundle {
   city_bundle_generator generator;
   std::optional<double> water_level;        // the still water's level (m), if the world has one
   std::optional<city_bundle_region> region; // the cut the world was made to, if any
+  std::optional<city_bundle_geo> geo;       // a real place's frame, if the world has one
 };
 
 // Load the bundle in `dir`. Throws std::runtime_error when terrain.json is missing
@@ -130,7 +140,7 @@ city_bundle_reader city_bundle_dir_reader(const std::string &dir);
 //   world.json            the manifest: format "cvc.city_bundle", version 2, the surface table by
 //                         name (the ids in the files index it), every item (name, file, roles,
 //                         surface, position, rotation), edge_walls, region, water_level, the
-//                         generator, and the content hash
+//                         generator, a real place's geo (when given), and the content hash
 //   terrain.json          the terrain's extent and size, its heights in terrain.f32 (grid_file)
 //   terrain.f32           little-endian float32 heights, rows x cols, north first
 //   terrain_surfaces.u16  little-endian uint16, one surface per cell, north first (nav and
@@ -149,7 +159,8 @@ struct city_bundle_write {
   city_bundle_generator generator;
   std::optional<double> water_level;
   std::optional<city_bundle_region> region;
-  city_bundle_files extra; // more files, written and hashed as they are
+  std::optional<city_bundle_geo> geo; // world.json's `geo`, for a real place
+  city_bundle_files extra;            // more files, written and hashed as they are
 };
 
 city_bundle_files city_bundle_bytes(app &ctx, const world_geometry &world,

@@ -24,9 +24,10 @@
 #include <cvc/ariadne/bind.h>  // read_or
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 a data: entry, realized as its load ends
-#include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
+#include <cvc/ariadne/files.h>        // a picked file (DataSpec::file)
 #include <cvc/ariadne/net_host.h>
-#include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
+#include <cvc/ariadne/real_place_dataset.h> // the real_place generator
+#include <cvc/ariadne/sandbox.h>            // a sandboxed request: what it fetched, checked again
 #include <cvc/ariadne/scene_generated_world.h> // the generated_world generator
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
@@ -43,6 +44,7 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/nav/run_collection.h>
 #include <cvc/net/http_client.h>
+#include <cvc/net/net_policy.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <cvc/state/state_exec/types.h> // format_number_shortest
@@ -691,14 +693,21 @@ std::vector<cvc::archive::file> bricks_levels_dataset(DataDecode &d) {
   return {};
 }
 
-// An app's generators: the built-in ones, then what its host registered.
+// An app's generators: the built-ins (generated_world, real_place, bricks_levels), then what its
+// host registered.
+// real_place's files come from the network: its first step fetches them, as a uri's are fetched.
+using GeneratorSend = std::function<cvc::net::HttpResponse(const cvc::net::HttpRequest &)>;
+using GeneratorSources =
+    std::function<std::vector<cvc::archive::file>(const DataSpec &spec, const GeneratorSend &send)>;
 struct generator_table {
   static constexpr const char *app_slot = "cvc.ariadne.data-generators";
   std::mutex m;
   std::map<std::string, DataGenerator> generators = {
       {"generated_world", generated_world_dataset},
+      {"real_place", real_place_dataset},
       {"bricks_levels", bricks_levels_dataset},
   };
+  std::map<std::string, GeneratorSources> sources = {{"real_place", real_place_sources}};
 };
 
 DataGenerator find_generator(cvc::app &app, const std::string &name) {
@@ -706,6 +715,14 @@ DataGenerator find_generator(cvc::app &app, const std::string &name) {
   std::lock_guard<std::mutex> lock(t.m);
   const auto it = t.generators.find(name);
   return it == t.generators.end() ? DataGenerator() : it->second;
+}
+
+// The step that fetches a generator's files, or null for one that makes them all.
+GeneratorSources find_generator_sources(cvc::app &app, const std::string &name) {
+  generator_table &t = app.slot<generator_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  const auto it = t.sources.find(name);
+  return it == t.sources.end() ? GeneratorSources() : it->second;
 }
 
 std::string generator_names(cvc::app &app) {
@@ -1382,6 +1399,7 @@ std::vector<std::string> data_decoders(cvc::app &app) {
 void register_data_generator(cvc::app &app, const std::string &name, DataGenerator generator) {
   generator_table &t = app.slot<generator_table>();
   std::lock_guard<std::mutex> lock(t.m);
+  t.sources.erase(name); // a host's own in place of a built-in: the built-in's fetch goes too
   if (generator)
     t.generators[name] = std::move(generator);
   else
@@ -1824,6 +1842,34 @@ void fail_load(const std::shared_ptr<DataStoreLife> &life, const std::string &no
   }
 }
 
+// A generator's request, under the rules a uri's fetch keeps: not with the network off, not to an
+// origin the policy refuses, and for a sandboxed document only to its own origin (its principal is
+// all the request carries, so an origin it was granted is refused too). Throws why. The transfer
+// ends when the store stops.
+cvc::net::HttpResponse generator_send(const std::shared_ptr<DataStoreLife> &life,
+                                      const DataSpec &spec, const Network &net,
+                                      cvc::net::HttpRequest req) {
+  if (!net.on)
+    fail("the network is off, so " + req.url +
+         " cannot be fetched: run the host with the network on (--net-allow ORIGIN)");
+  if (net.client->starts_async())
+    fail(req.url + " cannot be fetched here: a browser loads the made bundle by its uri");
+  if (!spec.sandbox.empty()) {
+    ScopePrincipal who;
+    who.principal = spec.sandbox;
+    if (const std::string why = sandbox_uri_refusal(who, req.url, spec.base); !why.empty())
+      fail(why);
+  }
+  if (std::string why; net.policy && !net.policy->allows_request(req.url, &why))
+    fail(req.url + ": " + why);
+  req.cancelled = [life] {
+    std::lock_guard<std::mutex> lock(life->mu);
+    return life->app == nullptr;
+  };
+  return net.policy ? cvc::net::send(*net.client, req, *net.policy)
+                    : cvc::net::send(*net.client, req);
+}
+
 void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string node,
               std::string registry, Network net, Limits lim) {
   try {
@@ -1838,14 +1884,21 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
     };
     Loaded l;
     if (!spec.generate.empty()) {
+      // What the generator reads from the network comes first, holding no app (generator_send).
+      GeneratorSources sources;
+      with_app(life, [&](cvc::app &a) { sources = find_generator_sources(a, spec.generate); });
+      std::vector<cvc::archive::file> got;
+      if (sources)
+        got = sources(spec, [&](const cvc::net::HttpRequest &req) {
+          return generator_send(life, spec, net, req);
+        });
       // Made, not fetched: the generator makes the files, holding the app as a decoder does.
       with_app(life, [&](cvc::app &a) {
         set_status(a, node, "generating", 0.1);
         const DataGenerator generator = find_generator(a, spec.generate);
         if (!generator)
           fail("no generator '" + spec.generate + "' (known: " + generator_names(a) + ")");
-        const std::vector<cvc::archive::file> none;
-        DataDecode d{a, spec, node, none};
+        DataDecode d{a, spec, node, got};
         l.files = generator(d);
       });
       l.canonical = spec.uri.empty() ? "generate:" + spec.generate : spec.uri;

@@ -35,6 +35,21 @@ bool check_owner_only(const std::filesystem::path &path, const std::string &what
 bool check_writable_by_owner_only(const std::filesystem::path &path, const std::string &what,
                                   std::string *error);
 
+// Before reading a secret at `path` (which exists) that may live anywhere, not only in the
+// user's profile (ari's move token, ARIADNE_SHELL_SH17.md 4.15): on POSIX, check_owner_only; on
+// Windows its owner is the user (or Administrators or SYSTEM, as above) and its access list lets
+// nobody else read it, or change who may. Always true in a browser.
+bool check_readable_by_owner_only(const std::filesystem::path &path, const std::string &what,
+                                  std::string *error);
+
+// Make `path` holding `text`, owner-only from the moment it exists, and only if it is not there:
+// on POSIX opened O_CREAT | O_EXCL | O_NOFOLLOW at 0600; on Windows CREATE_NEW with an access list
+// of its own, nothing inherited, for the user and SYSTEM. A missing directory is made (0700 on
+// POSIX). False with `*existed` set when the file was already there (another process made it
+// first: read that one).
+bool create_new(const std::filesystem::path &path, const std::string &text, const std::string &what,
+                std::string *error, bool *existed);
+
 } // namespace private_file
 } // namespace net
 } // namespace cvc
