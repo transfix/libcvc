@@ -30,9 +30,19 @@ namespace cvc {
 class app;
 namespace ariadne {
 
+// An x window (x_span:, x_view:): [lo, hi] shown, whatever the data's extent.
+struct ChartXWindow {
+  bool on = false;
+  double lo = 0.0, hi = 0.0;
+  bool operator==(const ChartXWindow &o) const {
+    return on == o.on && (!on || (lo == o.lo && hi == o.hi));
+  }
+  bool operator!=(const ChartXWindow &o) const { return !(*this == o); }
+};
+
 // One chart instance's parse cache (keyed by the instance: its resolved bind, label and series
 // binds). A series is re-parsed only when the text it was parsed from changes, and the spec handed
-// to the backend is rebuilt only when a series, a marker or the log axis changed.
+// to the backend is rebuilt only when a series, a marker, the log axis or the x window changed.
 struct ChartCache {
   struct Source {
     std::string text; // what the series was parsed from, its fields joined
@@ -43,6 +53,9 @@ struct ChartCache {
   std::vector<ChartMarker> markers;
   bool log_y = false;
   bool built = false;
+  bool has_newest = false; // the sources' largest finite x, where a following x window ends
+  double newest_x = 0.0;
+  ChartXWindow window;    // the x window the spec's series were cut to
   ChartSpec spec;         // what the backend is handed
   ChartDraw draw;         // what its drawing keeps (spec.draw; CV8a)
   std::uint64_t used = 0; // the frame that last drew it (sweep_chart_caches)
@@ -80,6 +93,12 @@ std::vector<std::string> parse_chart_style(const std::string &style, ChartSeries
 // Comma-separated numbers as doubles, oldest first: an empty or unreadable item is NaN, so a gap
 // keeps its place. Locale-independent.
 std::vector<double> parse_chart_numbers(const std::string &text);
+
+// `s` cut to the x window [lo, hi]: its points in the window and, where the line between two
+// finite points crosses an edge, a point there flagged in `edge` (its y and band interpolated on
+// the axis: their logs on a log axis), with a gap after one where the line leaves. A points series
+// keeps its points in the window, no more.
+ChartSeries chart_cut_to_window(const ChartSeries &s, double lo, double hi, bool log_y);
 
 } // namespace ariadne
 } // namespace cvc

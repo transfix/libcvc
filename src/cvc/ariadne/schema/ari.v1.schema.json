@@ -1426,6 +1426,14 @@
           "anyOf": [{"enum": ["utc", "local", "none"]}, {"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
           "description": "x is Unix seconds, shown as times in UTC or the local zone; or a key or expression read each frame."
         },
+        "x_span": {
+          "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"$ref": "#/$defs/string"}],
+          "description": "An x window this wide, ending at the newest x (seconds on a time axis): a number, or a key or expression read each frame."
+        },
+        "x_view": {
+          "$ref": "#/$defs/string",
+          "description": "A key holding the chart's view: <x_view>.span (over x_span) and <x_view>.hi, a right edge that holds the window still (empty: it follows the newest x)."
+        },
         "cursor": {"$ref": "#/$defs/string"},
         "pick": {"$ref": "#/$defs/string"},
         "height": {"type": "number", "exclusiveMinimum": 0},
