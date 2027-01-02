@@ -4852,6 +4852,9 @@ is a binding the state verbs add, and a program may rebind it.
   - `data-save`'s path, the inputs of a job's verb and the target of its `-start` form, and the
     data arguments of the `mol.*` and `grid-contours.*` verbs that take a path (§11.7).
 
+  An application in its own process (ARIADNE_SHELL_SH17.md 4.5) has the same places: each host
+  verb it calls there takes a path where the shell's verb does.
+
   Anywhere else it reads the node: inside another expression (`(state-get (or @cfg "ui"))` gets the
   node that `cfg` names), in a segment, or as an argument of a function of the program's own.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a

@@ -2680,6 +2680,9 @@ struct Runtime::Impl {
   // The names init: can call: the same, less the runtime's own verbs (install_host_verbs), which
   // the init lane does not bind (run_scoped_program).
   mutable std::set<std::string> init_names;
+  // The state-path arguments (path_args_of) of the names that have any, as an action binds them
+  // and as init: does: what an application's own process marks its calls with (describe_scope).
+  mutable std::map<std::string, std::uint32_t> path_args, init_path_args;
   void load_names() const; // names_mutex held
   bool has_function(const std::string &name) const {
     if (cvc::state_exec::stackless_evaluator::is_special_form(name))
@@ -11655,11 +11658,14 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
     at = now;
   }
   std::set<std::string> action_names, init_only;
+  std::map<std::string, std::uint32_t> marks, init_marks;
   {
     std::lock_guard<std::mutex> lock(names_mutex);
     load_names();
     action_names = names;
     init_only = init_names;
+    marks = path_args;
+    init_marks = init_path_args;
   }
   const std::set<std::string> &core = core_names(), &dsl = programs_.dsl_names();
   std::vector<std::string> verbs, init_verbs; // what the host binds beyond the DSL's own
@@ -11709,6 +11715,16 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
     if (in_init)
       init_yes.push_back(n);
   }
+  // The verbs' state-path arguments, where they have any: the process marks its calls with them,
+  // so @a.b written there crosses as the path, as it reaches the verb in process.
+  const auto marks_of = [](const std::vector<std::string> &of,
+                           const std::map<std::string, std::uint32_t> &in) {
+    std::vector<std::pair<std::string, se::value_t>> out;
+    for (const std::string &n : of)
+      if (const auto it = in.find(n); it != in.end())
+        out.emplace_back(n, se::value_t(static_cast<std::int64_t>(it->second)));
+    return se::make_dict(std::move(out));
+  };
   se::value_t msg = se::make_dict({{"k", se::value_t("scope")},
                                    {"scope", se::value_t(scope)},
                                    {"owner", se::value_t(owner_)},
@@ -11718,6 +11734,8 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
                                    {"files_root", se::value_t(who.files_root)},
                                    {"names", string_list(verbs)},
                                    {"init_names", string_list(init_verbs)},
+                                   {"path_args", marks_of(verbs, marks)},
+                                   {"init_path_args", marks_of(init_verbs, init_marks)},
                                    {"own", string_list(own)},
                                    {"has", string_list(yes)},
                                    {"init_has", string_list(init_yes)}});
@@ -21301,11 +21319,21 @@ void Runtime::Impl::load_names() const {
   if (names_valid && names_generation == generation)
     return;
   std::set<std::string> found, init_found;
+  std::map<std::string, std::uint32_t> marks, init_marks;
   const NotifyScope notify = notify_scope(prefix);
   const auto collect = [](const se::environment_ptr &env, std::set<std::string> &into) {
     for (const se::environment *e = env.get(); e; e = e->outer.get())
       for (const auto &kv : e->bindings)
         into.insert(kv.first);
+  };
+  // Each name's state-path arguments, as the binding a program gets has them.
+  const auto collect_marks = [](const se::environment_ptr &env, const std::set<std::string> &of,
+                                std::map<std::string, std::uint32_t> &into) {
+    for (const std::string &n : of)
+      if (const se::value_t *v = env->lookup(n))
+        if (const auto *fn = std::get_if<se::native_fn>(&v->v))
+          if (const std::uint32_t paths = se::path_args_of(*fn))
+            into[n] = paths;
   };
   probe_env([&](const se::environment_ptr &env, se::intrinsics_context &ictx) {
     // As the document's programs get them: by kind in an `any` group, the host verbs too. What
@@ -21313,15 +21341,19 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
+    collect_marks(env, init_found, init_marks);
     install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
       bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
+    collect_marks(env, found, marks);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
   init_found.insert("has?");
   names = std::move(found);
   init_names = std::move(init_found);
+  path_args = std::move(marks);
+  init_path_args = std::move(init_marks);
   names_valid = true;
   names_generation = generation;
 }

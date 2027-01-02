@@ -3076,7 +3076,9 @@ se::builtins::mark_path_args(env, "sim.load", 1);  // argument 0 is a state path
 - `register_job_op` marks an op's inputs and its `-start` target itself.
 - A wrapper that replaces a bound native keeps its marks:
   `se::with_path_args(wrapper, se::path_args_of(original))`. `exec_group::install`, Ariadne's
-  read watch and the server document's client-writer gate do.
+  read watch, SH12's refusals and the server document's client-writer gate do. An Ariadne
+  application in its own process (SH17) calls the shell's verbs by name, so the shell sends each
+  verb's marks with its name, and the process marks its call with them.
 - A lint that reads a path from a program's text uses `se::literal_state_path(arg)`: it reads
   `"a.b"`, `@a.b` and `(ref "a" 3)`, and gives nothing for a computed path.
 

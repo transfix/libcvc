@@ -98,6 +98,16 @@ std::vector<std::string> strings(const se::value_t &v) {
         out.push_back(*s);
   return out;
 }
+// A scope's path_args: each verb's state-path arguments (path_native's mask) by name; anything
+// not a mask is none.
+std::map<std::string, std::uint32_t> masks(const se::value_t &v) {
+  std::map<std::string, std::uint32_t> out;
+  if (const auto *d = std::get_if<se::dict_ptr>(&v.v); d && *d)
+    for (const auto &[k, m] : **d)
+      if (const auto *i = std::get_if<std::int64_t>(&m.v); i && *i > 0 && *i <= 0xffffffffLL)
+        out[k] = static_cast<std::uint32_t>(*i);
+  return out;
+}
 bool path_under(const std::string &path, const std::string &scope) {
   return path == scope ||
          (path.size() > scope.size() && path.compare(0, scope.size(), scope) == 0 &&
@@ -151,10 +161,12 @@ struct SandboxPrograms::Impl {
   std::unique_ptr<SandboxRasterSender> rasters;
   std::string owner, root;               // the shell's owner tag and prefix (the first scope's)
   std::unique_ptr<ProgramHost> programs; // made at the first scope
-  // Each scope the shell described: who it runs as, the host verbs a program there may name, and
-  // what has? says true for, in an action and in init:; its functions: by version.
+  // Each scope the shell described: who it runs as, the host verbs a program there may name and
+  // their state-path arguments, and what has? says true for, in an action and in init:; its
+  // functions: by version.
   struct Scope {
     std::vector<std::string> verbs, init_verbs;
+    std::map<std::string, std::uint32_t> path_args, init_path_args; // a name not there has none
     bool rasters = false; // SH17d-5 the raster verbs are its own here (the shell's "own")
     std::set<std::string> has, init_has;
     std::map<std::int64_t, std::string> preludes;
@@ -291,13 +303,17 @@ struct SandboxPrograms::Impl {
     return h;
   }
 
-  // Every host verb a program at its scope may name, bound to a call to the shell (4.5). The
-  // sandbox (confine) then binds those it may not call to SH12's refusal, as in the shell.
+  // Every host verb a program at its scope may name, bound to a call to the shell (4.5), with the
+  // state-path arguments the shell's verb has: @a.b written there crosses as the path "a.b", not
+  // the node's value. The sandbox (confine) then binds those it may not call to SH12's refusal,
+  // as in the shell.
   void bind_calls(ProgramContext &pc) {
     const Scope *s = scope_of(pc.scope);
     if (!s)
       return;
     const std::vector<std::string> &verbs = filling_init ? s->init_verbs : s->verbs;
+    const std::map<std::string, std::uint32_t> &marks =
+        filling_init ? s->init_path_args : s->path_args;
     const std::set<std::string> all(verbs.begin(), verbs.end());
     se::async_host *const on = pc.ictx.host;
     for (const std::string &name : verbs) {
@@ -305,11 +321,14 @@ struct SandboxPrograms::Impl {
       const bool future = name.size() > 6 && name.compare(name.size() - 6, 6, "-async") == 0 &&
                           all.count(name.substr(0, name.size() - 6)) != 0;
       const std::string verb = future ? name.substr(0, name.size() - 6) : name;
+      const auto mark = marks.find(name);
       se::builtins::register_fn(
           pc.env, name,
-          [this, on, scope = pc.scope, name, verb, future](se::call_args args) -> se::value_t {
-            return call(args, *on, scope, name, verb, future);
-          });
+          se::with_path_args(
+              [this, on, scope = pc.scope, name, verb, future](se::call_args args) -> se::value_t {
+                return call(args, *on, scope, name, verb, future);
+              },
+              mark == marks.end() ? 0 : mark->second));
     }
     // SH17d-5 the raster verbs, the process's own: as in process, init:'s have no document (its
     // raster-open refuses), and a raster keeps nothing in state here.
@@ -387,6 +406,8 @@ struct SandboxPrograms::Impl {
     Scope &s = scopes[scope];
     s.verbs = strings(field(msg, "names"));
     s.init_verbs = strings(field(msg, "init_names"));
+    s.path_args = masks(field(msg, "path_args")); // a shell before them sends none: no marks
+    s.init_path_args = masks(field(msg, "init_path_args"));
     const std::vector<std::string> has = strings(field(msg, "has")),
                                    init_has = strings(field(msg, "init_has"));
     s.has = std::set<std::string>(has.begin(), has.end());

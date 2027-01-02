@@ -20,6 +20,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/scheduler_base.h>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -144,17 +145,22 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
   // program keeps of the host is decided by name below, never by a provider's override.
   se::register_intrinsics(env, &ictx);
   const std::set<std::string> &core = core_names();
+  std::map<std::string, std::uint32_t> marks; // the refused verbs' state-path arguments
   for (auto &[name, value] : env->bindings) {
     if (core.count(name) || !std::holds_alternative<se::native_fn>(value.v) ||
         sandbox_verb_allowed(who, name))
       continue;
     denied.insert(name);
+    marks[name] = se::path_args_of(std::get<se::native_fn>(value.v));
   }
-  for (const std::string &name : denied)
-    se::builtins::register_fn(
-        env, name, [why = sandbox_verb_refusal(who.principal, name)](se::call_args) -> se::value_t {
-          throw se::dsl_error("PermissionError", why);
-        });
+  // Each refusal keeps its verb's marks: @a.b written there is the path, and no node is read.
+  for (const auto &[name, paths] : marks) {
+    const auto refuse =
+        [why = sandbox_verb_refusal(who.principal, name)](se::call_args) -> se::value_t {
+      throw se::dsl_error("PermissionError", why);
+    };
+    se::builtins::register_fn(env, name, se::with_path_args(refuse, paths));
+  }
   // Its processes: the ones under its scope, the owner's (every mount's programs share the owner,
   // so the owner rule alone would let one see and stop another's).
   const std::string owner = owner_, root = root_;

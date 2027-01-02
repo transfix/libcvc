@@ -21,11 +21,13 @@
 //
 // The protocol: control messages on the pipe's own @sandbox.<kind> paths, each one CBOR map whose
 // "k" names it (sandbox_process.h). The shell sends:
-//   scope  {scope, owner, root, principal, verbs, files_root, names, init_names, has, init_has}
+//   scope  {scope, owner, root, principal, verbs, files_root, names, init_names, path_args,
+//           init_path_args, has, init_has}
 //          who a scope runs as and the host verbs a program there may name (names; init_names
-//          for init:), and the names has? says true for (has, init_has). Sent before the first
-//          program at the scope, and again whenever any of it changes, so has? follows a grant
-//          at once;
+//          for init:), each one's state-path arguments where it has any (path_args and
+//          init_path_args: name -> path_native's mask; a name not there takes values), and the
+//          names has? says true for (has, init_has). Sent before the first program at the scope,
+//          and again whenever any of it changes, so has? follows a grant at once;
 //   define {scope, version, prelude}       a scope's functions: prelude, once per version;
 //   start  {id, kind, scope, version, source, name, channel, event, max_steps, max_time,
 //           max_memory, max_step_time, lock_timeout}
