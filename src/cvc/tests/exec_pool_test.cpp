@@ -4334,11 +4334,27 @@ TEST(ExecPool, PL10_DestroyingABusyPool) {
   EXPECT_EQ(detail::live_groups(app), 0u);
   EXPECT_EQ(pool->stats().attached, 0u);
   pool.reset(); // joins
-  const long threads_after = s2a_thread_count(), handles_after = s2a_handle_count();
-  std::printf("PL-10: %u workers; threads %ld before the pool, %ld with it, %ld after; handles "
-              "%ld before, %ld after\n",
-              workers, threads_before, threads_with_pool, threads_after, handles_before,
-              handles_after);
+  // A joined thread can still be listed for a moment after its join returns: Linux wakes the join
+  // when it clears the thread's tid, early in the thread's exit, and takes the thread off
+  // /proc/self/task only when it releases it, later. Under TSan on a loaded runner three of the
+  // seven were still listed (2026-12-30). So the count after is the first, within 5 s, that is back
+  // near the count before: a worker still running then was not stopped.
+  const auto joined = std::chrono::steady_clock::now();
+  long threads_after = s2a_thread_count();
+  int recounts = 0;
+  while (threads_before >= 0 && threads_after > threads_before + 2 &&
+         std::chrono::steady_clock::now() - joined < std::chrono::seconds(5)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    threads_after = s2a_thread_count();
+    ++recounts;
+  }
+  const double settled_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - joined).count();
+  const long handles_after = s2a_handle_count();
+  std::printf("PL-10: %u workers; threads %ld before the pool, %ld with it, %ld after (%d "
+              "recounts, %.1f ms after the join); handles %ld before, %ld after\n",
+              workers, threads_before, threads_with_pool, threads_after, recounts, settled_ms,
+              handles_before, handles_after);
   ASSERT_TRUE(drove);
   EXPECT_EQ(later, at_detach) << "a group was pumped after its detach";
   if (threads_before >= 0 && threads_after >= 0 && threads_with_pool >= 0) {

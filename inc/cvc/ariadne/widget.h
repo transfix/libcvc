@@ -18,8 +18,10 @@
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/canvas.h>      // CanvasView, CanvasFit: a canvas's units (Kind::Canvas)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
+#include <cvc/ariadne/extent.h>      // Unit, Extent: a size along one axis (§3.0.3)
 #include <cvc/ariadne/tooltip_options.h> // TooltipSpec: `tooltip:` as a map (§10.2)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
+#include <cvc/ariadne/widget_font.h> // WidgetFont: `font:` (§10.2)
 #include <exception>
 #include <memory>
 #include <string>
@@ -194,32 +196,7 @@ struct Background {
   bool has_picture() const { return !src.empty() || !bind.empty(); }
 };
 
-// ---------------------------------------------------------------------------
-// Sizing & layout (roadmap §3.0.3 / §3.0.3b). A size or track value is one of:
-//   auto     — fit content
-//   px       — an absolute pixel count
-//   percent  — a fraction of the parent's content rect (a "50%" string, or a
-//              0..1 fraction the loader multiplies to 0..100)
-// ---------------------------------------------------------------------------
-enum class Unit { Auto, Px, Percent };
-
-// A size value along one axis. `value` is pixels (Px) or 0..100 (Percent);
-// unused for Auto.
-struct Extent {
-  Unit unit = Unit::Auto;
-  float value = 0.0f;
-  bool is_set() const { return unit != Unit::Auto; }
-};
-
-// ARIADNE_SPEC.md 10.2 `font:` the font a widget and everything inside it are drawn in. Each field
-// left unset keeps the font around it (the UI font at the top).
-struct WidgetFont {
-  std::string family; // "ui", "mono" or an installed family's name; "" the surrounding one
-  Extent size;        // Px: px at UI size 100 %; Percent: of the surrounding size; Auto: kept
-  int weight = 0;     // 100 to 900, bold from 600; 0 kept
-  int italic = -1;    // 1 italic, 0 upright; -1 kept
-  bool any() const { return !family.empty() || size.is_set() || weight != 0 || italic >= 0; }
-};
+// Sizes (Unit, Extent) are in extent.h, and a `font:` (WidgetFont) in widget_font.h.
 
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
@@ -767,12 +744,21 @@ struct WidgetNode {
   // each frame (a checkbox can switch it). `cursor` names the x of a play-head line and `pick` the
   // path a click writes the nearest x to (each a state path; the cursor may be an expression).
   // `x_time` is "" (plain numbers), "utc" or "local" (x is Unix seconds, shown as times), or a
-  // state path or computed expression read each frame whose value says which.
+  // state path or computed expression read each frame whose value says which. `x_span` is the
+  // width of an x window ending at the newest x (a number, or a state path or computed expression
+  // read each frame; "" none), and `x_view` a state key holding a view of it (<x_view>.span over
+  // x_span; <x_view>.hi, a right edge that holds it still). `x_zoom`: the wheel over the plot zooms
+  // the window, a drag pans it and a double-click follows the newest x again, into the x_view (or
+  // a view the Runtime keeps for the chart, without one).
   std::vector<ChartSeriesBind> chart_series;
   std::string log_y = "0";
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
   std::string x_time;
+  std::string x_span;
+  std::string x_view;
+  bool x_zoom = false;
+  bool overview = false; // a range selector over the x_view's window (ChartSpec::overview)
   std::string cursor;
   std::string pick;
 
@@ -1280,7 +1266,7 @@ inline Widget plot(std::string label, std::string bind, double lo = 0.0, double 
 
 // Read-only curves (Kind::Chart): the plot subtree at `bind` (host.set_plot's), and/or `series`
 // entries, `height` pixels tall where the backend has pixels. Set log_y / legend / x_label /
-// x_time / cursor / pick on the result.
+// x_time / x_span / x_view / x_zoom / cursor / pick on the result.
 inline Widget chart(std::string label, std::string bind, std::vector<ChartSeriesBind> series = {},
                     double height = 160.0) {
   Widget w;

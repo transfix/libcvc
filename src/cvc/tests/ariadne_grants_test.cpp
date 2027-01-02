@@ -22,6 +22,7 @@
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // a mount's datasets
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/requires.h> // is_optional_requirement_warning
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
@@ -1146,6 +1147,59 @@ root:
   // Another argv is another run: closed, opened again, its init: run again.
   put(app, "ui.shell.apps.d.argv", "--greeting bonjour");
   ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.d.said") == "bonjour"; }));
+  fs::remove_all(dir);
+}
+
+// ARIADNE.md §5.7, §5.24 an optional requires: entry the host lacks, the mounted document's or
+// one of its modules', is a note: kept in mounts() (ari test --mounted reports it), not posted to
+// the feed, which a document listing many (nicotina's e2ee-* verbs on a page with no key store)
+// would fill each time it opens. Its load's other warnings are posted as before.
+TEST(AriadneGrantsRuntime, AnAbsentOptionalEntryIsANoteNotANotification) {
+  const TempPath dir("ariadne_grants_optional_note");
+  write_doc(dir, "part.ari", R"(meta: { name: Part, min_libcvc: "0.0.0" }
+requires:
+  - {name: no-such-part-verb, optional: true}
+root:
+  - text: part
+)");
+  const fs::path copes = write_doc(dir, "copes.ari", R"(meta: { name: Copes, min_libcvc: "0.0.0" }
+requires:
+  - {name: no-such-verb, optional: true}
+init: (state-set "ran" (if (has? "no-such-verb") "with" "without"))
+root:
+  - load: part.ari
+    as: part
+    grants: [delegate.kees]
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  FocusBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  put(app, "ui.shell.apps.c.uri", copes.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.c.ran") == "without"; }))
+      << peek(app, "ui.shell.apps.c.error");
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  const Runtime::MountState *m = mount_named(all, "c");
+  ASSERT_NE(m, nullptr);
+  std::string warned;
+  int notes = 0;
+  for (const std::string &w : m->warnings) {
+    warned += w + "\n";
+    notes += is_optional_requirement_warning(w) ? 1 : 0;
+  }
+  EXPECT_EQ(notes, 2) << warned;
+  EXPECT_NE(warned.find("optional requirement no-such-verb "), std::string::npos) << warned;
+  EXPECT_NE(warned.find("optional requirement no-such-part-verb (module "), std::string::npos)
+      << warned;
+  EXPECT_FALSE(posted(app, "optional requirement")) << "a note, not a notification";
+  EXPECT_FALSE(posted(app, "is not available on this host"));
+  EXPECT_TRUE(posted(app, "'delegate.kees' is not a grant token")) << "a fault is posted";
   fs::remove_all(dir);
 }
 

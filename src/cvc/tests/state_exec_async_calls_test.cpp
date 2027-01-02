@@ -96,6 +96,7 @@ struct probe {
   std::atomic<int> ended{0};
   std::atomic<bool> late_finished{false};
   std::atomic<bool> a_done{false};
+  std::atomic<bool> release{false}; // the (held-op x) kernels may end
   // (fanout n ms): the chunks that ran on pool workers, their CPU time, and the kernel thread's.
   std::atomic<int> worker_chunks{0};
   std::atomic<int64_t> worker_cpu_ns{0};
@@ -113,6 +114,14 @@ void nap(async_call &call, int64_t ms, probe &p) {
     }
     std::this_thread::sleep_for(1ms);
   }
+}
+
+// Sleep until the test sets p.release, checking cancelled(). 130 s at most, which outlasts two 60 s
+// pumps: an engine that runs the kernel on its own thread fails its test instead of hanging it.
+void hold(async_call &call, probe &p) {
+  const auto end = clock_type::now() + 130s;
+  while (!p.release && clock_type::now() < end)
+    nap(call, 1, p);
 }
 
 // Use `ms` of this thread's CPU time, checking cancelled() as it goes when `call` is given.
@@ -140,6 +149,17 @@ void register_kernels(const environment_ptr &env, async_host &host, cvc::app &ap
         return [&p, x, ms](async_call &call) -> value_t {
           nap(call, ms, p);
           ++p.ended;
+          return value_t(x * 2);
+        };
+      },
+      opts);
+  // (held-op x): 2x once the test lets it end (hold).
+  register_async_fn(
+      env, host, "held-op",
+      [&p](std::span<const value_t> a) -> async_kernel {
+        const int64_t x = int_arg(a, 0, 0);
+        return [&p, x](async_call &call) -> value_t {
+          hold(call, p);
           return value_t(x * 2);
         };
       },
@@ -464,25 +484,21 @@ template <class Body> void for_engines(unsigned engines, Body body) {
 // ===========================================================================
 
 TEST(AsyncCalls, AS1_OtherProcessesStepWhileOneIsParked) {
+  // The calls end when the test says so, not after 50 ms that a stalled machine sleeps through. c
+  // is submitted once a and b are parked, and runs to its end: all of its steps are taken
+  // meanwhile.
   world w(async_sched);
-  const auto start = clock_type::now();
-  const int a = w.submit("(slow-op 2)");
-  const int b = w.submit("(slow-op 3)");
+  const int a = w.submit("(held-op 2)");
+  const int b = w.submit("(held-op 3)");
+  ASSERT_TRUE(w.pump([&] { return w.waiting(a) && w.waiting(b); }, 60.0));
   const int c = w.submit("(begin (set i 0) (while (< i 2000) (set i (+ i 1))) i)");
-  bool c_ran_while_parked = false;
-  uint64_t c_steps = 0;
-  ASSERT_TRUE(w.pump([&] {
-    const uint64_t steps = w.info(c).step_count;
-    if (w.waiting(a) && w.waiting(b) && steps > c_steps)
-      c_ran_while_parked = true;
-    c_steps = steps;
-    return w.finished(a) && w.finished(b) && w.finished(c);
-  }));
+  EXPECT_TRUE(w.pump([&] { return w.finished(c); }, 60.0));
+  EXPECT_TRUE(w.waiting(a) && w.waiting(b)) << "still parked when c ends";
+  w.p.release = true;
+  ASSERT_TRUE(w.pump([&] { return w.finished(a) && w.finished(b) && w.finished(c); }, 60.0));
   EXPECT_EQ(show(*w.result(a)), "4");
   EXPECT_EQ(show(*w.result(b)), "6");
   EXPECT_EQ(show(*w.result(c)), "2000");
-  EXPECT_TRUE(c_ran_while_parked);
-  EXPECT_LT(seconds_since(start), 5.0);
 }
 
 TEST(AsyncCalls, AS2_TheWholeProgramParks) {
