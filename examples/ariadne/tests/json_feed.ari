@@ -1,0 +1,32 @@
+# json_feed.ari's tests, kept apart from the document (docs/ARIADNE.md §13, "Tests in a suite of
+# their own"). target: names the document; ari test runs it as itself, with this file's
+# functions: after its own, and its tests: (it has none) and then these:
+#
+#   ari test examples/ariadne/tests/json_feed.ari
+#   ari test examples/ariadne/tests          # every suite and tested document in the directory
+#
+# This file is clew (its own dsl:); the document it tests is written in s-expressions.
+
+meta:
+  name: JSON feed tests
+  author: cvc
+  min_libcvc: 4.0.24
+
+target: ../documents/json_feed.ari
+dsl: clew
+
+functions: |
+  defun likes (i)
+    int @feed.items.{i}.likes
+
+tests:
+  reads_the_feed: |
+    assert {@feed.title == "tx.wtf/public"} "init: parsed the reply"
+    assert {(int (state-get "feed.items")) == 4} "four posts"
+  counts_the_likes: |
+    assert {(likes 1) == 12} "grace's post"
+    assert {(+ (likes 0) (likes 1) (likes 2) (likes 3)) == 22} "every post's"
+  shows_a_row_per_post:
+    - wait: {text: "ada: hello from the fediverse"}
+    - wait: {text: "linus: JSON in, widgets out"}
+    - wait: '(int (state-get "feed.items")) == 4'

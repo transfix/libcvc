@@ -123,7 +123,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl",          "theme",         "appearance"};
+    "saved",        "app_menus", "dsl",          "theme",         "appearance",    "target"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -579,6 +579,10 @@ struct Ctx {
   // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
   // it: what a sandboxed document loads runs as it does.
   std::shared_ptr<const ScopePrincipal> sandbox;
+  // load_mount's: who the document holding the slot runs as, when its caller says (MountRequest::
+  // parent_principal), for a test suite's target (docs/ARIADNE.md §13, read_suite_target). Read for
+  // the top site alone.
+  std::shared_ptr<const ScopePrincipal> mount_parent;
 
   // §14 the .ari schema: the file being parsed (SchemaIssue::source; "" for a string), and the
   // issues found across the whole import/mount graph — shared, like `sources`, so a sub-Ctx adds
@@ -1297,7 +1301,8 @@ std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                                             const std::string &where = ""); // §7.6
 std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &error); // §5.6
 void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
-                 std::map<std::string, InputScript> &inputs);                         // §13 tests:
+                 std::map<std::string, InputScript> &inputs,
+                 const std::string &where = "");                                      // §13 tests:
 StateSeeds parse_state(Ctx &ctx, const YAML::Node &n, const std::string &where = ""); // §5.3
 // ARIADNE_SHELL.md 4.13 a document's or a mounts: entry's saved: keys (transfix/libcvc#2030).
 std::vector<std::string> parse_saved(Ctx &ctx, const YAML::Node &n, const std::string &where = "");
@@ -5719,6 +5724,124 @@ Widget scene_window(const std::string &title) {
   return win;
 }
 
+// docs/ARIADNE.md §13 a test suite: a file whose top-level target: names the document it tests. It
+// loads, in a test run only, as that document run as itself, with the suite's import: libraries and
+// functions: after the document's (so the suite's replace the document's, and a host verb, of the
+// same name) and its tests: after the document's own. Its own dsl: says how its texts are written.
+struct Suite {
+  YAML::Node doc;     // the suite, its clew texts read as s-expressions
+  std::string path;   // its file ("" for one given as a string)
+  std::string dir;    // its directory: its target: and its imports resolve against it
+  std::string target; // its target:, as written
+  bool more = false;  // its file holds more than one YAML document (§2.1)
+  // Mounted, who the suite's own imports are read as: its own principal, which its target's may
+  // not be (read_suite_target).
+  std::shared_ptr<const ScopePrincipal> sandbox;
+};
+
+bool is_suite(const YAML::Node &doc) { return doc.IsMap() && doc["target"]; }
+
+// A suite's target:, or "" when it is not a non-empty text.
+std::string suite_target(const YAML::Node &doc) {
+  const YAML::Node t = doc["target"];
+  return t && t.IsScalar() ? t.Scalar() : std::string();
+}
+
+// A suite's imports, resolved against its own directory, then its own functions:, into its
+// target's scope (the document's, or under ari test --mounted the mount's).
+void add_suite_functions(Ctx &ctx, const Suite &s) {
+  process_imports(ctx, s.doc, s.dir, 0, &s.path);
+  parse_own_functions(ctx, s.doc, "the test suite's ");
+}
+
+// After its target's tests (`tests`, written in the file `document`), the suite's, each marked with
+// the file it is written in. A suite's test with the name of one of its target's warns and is left
+// out: a test run names a test by its name alone.
+void add_suite_tests(Ctx &ctx, const Suite &s, const std::string &document,
+                     std::vector<TestSpec> &tests, std::map<std::string, InputScript> &inputs) {
+  for (TestSpec &t : tests)
+    t.source = document;
+  std::vector<TestSpec> own;
+  std::map<std::string, InputScript> own_inputs;
+  parse_tests(ctx, s.doc["tests"], own, own_inputs, "the test suite's ");
+  for (TestSpec &t : own) {
+    if (std::any_of(tests.begin(), tests.end(),
+                    [&](const TestSpec &d) { return d.name == t.name; })) {
+      ctx.warn("ari: the test suite's tests: '" + t.name +
+               "' has the name of one of its target's tests — ignored (rename one)");
+      continue;
+    }
+    if (const auto in = own_inputs.find(t.name); in != own_inputs.end())
+      inputs[t.name] = std::move(in->second);
+    t.source = s.path;
+    tests.push_back(std::move(t));
+  }
+}
+
+// expand_load's suite, in `frag` (read by read_fragment from `canonical`, for the site `n` of
+// `uri`): mounted only as ari test --mounted mounts it, a mounts: entry in a test run (`outcome`
+// set). Its target: is read as a fragment itself, into `canonical` and `frag`, and the suite is
+// kept in `suite`. False, having warned and said why, when it is not mounted.
+CVC_ARI_NOINLINE bool read_suite_target(Ctx &ctx, const YAML::Node &n, const std::string &uri,
+                                        std::string &canonical, YAML::Node &frag,
+                                        LoadOutcome *outcome, std::unique_ptr<Suite> &suite) {
+  const auto refuse = [&](const std::string &why) {
+    ctx.warn(why);
+    if (outcome)
+      outcome->error = why;
+    return false;
+  };
+  if (!outcome || !(ctx.app && test_run(*ctx.app)))
+    return refuse(
+        "ari: load '" + uri +
+        "' is a test suite (target:), which only ari test --mounted mounts — not mounted");
+  suite = std::make_unique<Suite>();
+  suite->doc = frag;
+  suite->path = canonical;
+  suite->dir = std::filesystem::path(canonical).parent_path().string();
+  suite->target = suite_target(frag);
+  if (suite->target.empty())
+    return refuse("ari: load '" + uri +
+                  "': target: names the document the test suite tests, a path or a URI — not "
+                  "mounted");
+  // ARIADNE_SHELL.md 4.12 the suite's own imports read as the suite. A suite from a file runs its
+  // target as the target would run mounted itself, as its own directory's principal, when the
+  // document that mounts the suite may read it; where the caller does not say who that is, the
+  // target is one the suite's principal may read.
+  suite->sandbox = ctx.sandbox;
+  if (ctx.sandbox && ctx.mount_parent && ctx.sandbox->principal.rfind("file:", 0) == 0) {
+    const ScopePrincipal &up = *ctx.mount_parent;
+    if (!up.local())
+      if (const std::string why = sandbox_uri_refusal(up, suite->target, suite->dir); !why.empty())
+        return refuse("ari: load '" + uri + "': its target '" + suite->target +
+                      "' could not be resolved: " + why);
+    if (const UriResult at = resolve(*ctx.app, suite->target, suite->dir);
+        at.ok && !at.canonical.empty() && at.canonical.find("://") == std::string::npos) {
+      auto who = std::make_shared<ScopePrincipal>(*ctx.sandbox);
+      who->principal = "file:" + std::filesystem::path(at.canonical).parent_path().generic_string();
+      who->files_root.clear();
+      ctx.sandbox = std::move(who);
+    }
+  }
+  YAML::Node site = YAML::Clone(n); // the same site, for its target, resolved where the suite is
+  site["load"] = suite->target;
+  const std::string base = ctx.base_dir;
+  ctx.base_dir = suite->dir;
+  std::string target_uri;
+  // Into a node of its own: an assignment to `frag` would write through to the node the suite's
+  // copy shares with it (yaml-cpp's Node = sets what the node refers to), so `frag` is rebound.
+  YAML::Node target;
+  const bool read = read_fragment(ctx, site, target_uri, canonical, target, outcome);
+  ctx.base_dir = base;
+  if (!read)
+    return false;
+  if (is_suite(target))
+    return refuse("ari: load '" + uri + "': its target, " + canonical +
+                  ", is a test suite too — not mounted");
+  frag.reset(target);
+  return true;
+}
+
 // §12: mount a `load: <uri>` fragment — resolve + parse another .ari as an ISOLATED module, in `w`:
 // a group that carries `scope = includes.<as>` (§12.1), so the fragment's binds, reactive
 // predicates, and init: resolve under that sub-prefix, with the fragment's own tree its child; the
@@ -5732,6 +5855,10 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   YAML::Node frag;
   if (!read_fragment(ctx, n, uri, canonical, frag, outcome))
     return; // an empty group
+  // docs/ARIADNE.md §13 a test suite opens, under ari test --mounted, as its target
+  std::unique_ptr<Suite> suite;
+  if (is_suite(frag) && !read_suite_target(ctx, n, uri, canonical, frag, outcome, suite))
+    return; // an empty group
   // ARIADNE_SHELL.md 4.6 its command line, checked before anything of it is built: a bad one
   // refuses the mount (a load:'s is left out, with a warning that carries its usage).
   std::shared_ptr<const MountCommandLine> command_line;
@@ -5744,6 +5871,14 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   }
   Ctx sub;
   open_mount(ctx, n, uri, canonical, frag, sub);
+  if (suite) { // its imports and functions after its target's, in the mount's scope
+    if (sub.cov)
+      cov_document(sub, suite->doc, suite->path, /*library=*/false);
+    const std::shared_ptr<const ScopePrincipal> as_target = sub.sandbox;
+    sub.sandbox = suite->sandbox; // its imports read as the suite
+    add_suite_functions(sub, *suite);
+    sub.sandbox = as_target;
+  }
   w.children.emplace_back();
   parse_document(sub, frag, w.children.back());
   w.command_line = std::move(command_line);
@@ -5762,6 +5897,8 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   }
   if (outcome && frag.IsMap()) // `ari test --mounted` runs them in the mount's scope
     parse_tests(ctx, frag["tests"], outcome->tests, outcome->test_inputs);
+  if (outcome && suite) // ... and a suite's after its target's
+    add_suite_tests(ctx, *suite, canonical, outcome->tests, outcome->test_inputs);
 }
 
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
@@ -7668,13 +7805,14 @@ void name_steps_as_written(const Ctx &ctx, const YAML::Node &steps, InputScript 
 // captures them), into `out`. A test is a program, or {run: program, max_steps: N}, N the step
 // cap it runs under in place of the run's (0: none), or a list of input steps: a scripted input
 // (input_script.h), whose program is empty in `out` and whose script goes to `inputs`. `tests:`
-// alone holds none.
+// alone holds none. `where` starts each warning's text ("the test suite's " for a suite's).
 void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
-                 std::map<std::string, InputScript> &inputs) {
+                 std::map<std::string, InputScript> &inputs, const std::string &where) {
   if (!t || t.IsNull())
     return;
+  const std::string at = "ari: " + where + "tests: ";
   if (!t.IsMap()) {
-    ctx.warn("ari: tests: must be a MAP of test name -> state_exec program — ignored");
+    ctx.warn(at + "must be a MAP of test name -> state_exec program — ignored");
     return;
   }
   for (const auto &kv : t) {
@@ -7685,7 +7823,7 @@ void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
       InputScript script;
       std::string error;
       if (!parse_input_script(v, script, error)) {
-        ctx.warn("ari: tests: '" + spec.name + "' " + error + " — ignored");
+        ctx.warn(at + "'" + spec.name + "' " + error + " — ignored");
         continue;
       }
       if (!ctx.clew_test_code.empty())
@@ -7706,18 +7844,18 @@ void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
           std::uint64_t steps = 0;
           const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), steps);
           if (n.empty() || ec != std::errc() || end != n.data() + n.size())
-            ctx.warn("ari: tests: '" + spec.name + "': max_steps: is a whole number of steps, 0 " +
+            ctx.warn(at + "'" + spec.name + "': max_steps: is a whole number of steps, 0 " +
                      "for no cap, not '" + n + "' — the run's cap");
           else
             spec.max_steps = steps;
         } else if (key != "run") {
-          ctx.warn("ari: tests: '" + spec.name + "': '" + key +
+          ctx.warn(at + "'" + spec.name + "': '" + key +
                    "' is not one of run, max_steps — ignored");
         }
       }
     }
     if (spec.name.empty() || spec.program.empty())
-      ctx.warn("ari: tests: '" + spec.name +
+      ctx.warn(at + "'" + spec.name +
                "' must be a non-empty state_exec program, or a map whose run: is one, or a list "
                "of input steps — ignored");
     else
@@ -8347,10 +8485,16 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
 // `self_path` is its canonical identity, seeded into the import cycle-guard so a library that
 // imports back to this document is caught.
 // `census`: census_file's coverage, in place of the app's (exec_coverage).
+// `suite`: the test suite whose target `doc` is (load_suite), whose functions and tests go in with
+// the document's. A `doc` that is a suite itself is load_suite's.
+LoadResult load_suite(cvc::app &app, const YAML::Node &doc, const std::string &dir,
+                      const std::string &self, bool more, CovLoad *census);
 LoadResult load_node(cvc::app &app, const YAML::Node &doc,
                      const std::string &base_dir = std::string(),
                      const std::string &self_path = std::string(), bool more_documents = false,
-                     CovLoad *census = nullptr) {
+                     CovLoad *census = nullptr, const Suite *suite = nullptr) {
+  if (!suite && is_suite(doc))
+    return load_suite(app, doc, base_dir, self_path, more_documents, census);
   LoadResult r;
   Ctx ctx;
   ctx.app = &app;
@@ -8400,13 +8544,36 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     r.warnings = std::move(ctx.warnings);
     return r;
   }
-  if (ctx.cov)
+  // docs/ARIADNE.md §13 a test suite's own file, read as the document is: its repeated keys, its
+  // clew fields (by its own dsl:), its coverage and, below, its structure.
+  if (suite) {
+    note_source(ctx, suite->path);
+    warn_more_documents(ctx, suite->more, suite->path);
+    drop_repeated_keys(ctx, suite->doc, suite->path);
+    if (ClewError clew; !read_clew_fields(ctx, suite->doc, suite->path, clew)) {
+      r.error = "ari: " + clew.text;
+      if (clew.line > 0) {
+        r.error_source = suite->path;
+        r.error_line = clew.line;
+        r.error_column = clew.column;
+      }
+      r.warnings = std::move(ctx.warnings);
+      return r;
+    }
+  }
+  if (ctx.cov) {
     cov_document(ctx, doc, ctx.source, /*library=*/false);
+    if (suite)
+      cov_document(ctx, suite->doc, suite->path, /*library=*/false);
+  }
 
   // §14 the document's structure, before anything below reads it (so a load that fails further
   // on still says what in it breaks the schema). Its imports, fragments and include: expansions
   // are checked as the parse reaches them.
   check_schema(ctx, doc, schema_root::document, ctx.source, "", doc, YAML::Mark::null_mark(), "");
+  if (suite)
+    check_schema(ctx, suite->doc, schema_root::document, suite->path, "", suite->doc,
+                 YAML::Mark::null_mark(), "");
   if (ctx.schema_issues)
     r.schema_issues = *ctx.schema_issues;
 
@@ -8471,6 +8638,8 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
 
   parse_units(ctx, doc); // §12: collect units: templates BEFORE the body (so include: resolves)
   parse_own_functions(ctx, doc, ""); // §6.6, BEFORE the body: a load: grants out of them
+  if (suite)
+    add_suite_functions(ctx, *suite); // §13 then a test suite's, which win
   parse_document(ctx, doc, r.root);
   if (doc.IsMap() && doc["context_menu"]) // §5.30 over the main view: the document root's
     parse_context_menu(ctx, doc["context_menu"], r.root, "the document's ");
@@ -8569,6 +8738,10 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     // tests: a map of name -> program that `ari test` runs (the loader only captures them).
     parse_tests(ctx, doc["tests"], r.tests, r.test_inputs);
   }
+  if (suite) { // §13 a test suite's tests, after its target's
+    add_suite_tests(ctx, *suite, self_path, r.tests, r.test_inputs);
+    r.target = self_path;
+  }
   // §12 channel lint (A): now that root + all scripts are populated, scan static msg-* refs
   // (only if the doc declared channels:). A strict violation fails the load (r.error set).
   lint_channels(ctx, r);
@@ -8580,6 +8753,9 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   }
   if (r.meta.min_libcvc.empty())
     ctx.warn("ari: no meta.min_libcvc declared — the provenance gate is skipped "
+             "(roadmap §3.1a asks every .ari to declare it)");
+  if (suite && parse_meta(suite->doc["meta"]).min_libcvc.empty())
+    ctx.warn("ari: the test suite declares no meta.min_libcvc — its provenance gate is skipped "
              "(roadmap §3.1a asks every .ari to declare it)");
   r.warnings = std::move(ctx.warnings);
   if (ctx.schema_issues)
@@ -8631,6 +8807,66 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   return r;
 }
 
+// docs/ARIADNE.md §13 the test suite `doc` (its file `self` in `dir`; "" for a string): its gate,
+// then, in a test run (or a coverage census of it), its target loaded as itself, with the suite's
+// functions and tests (load_node's `suite`). The target resolves against the suite's directory.
+LoadResult load_suite(cvc::app &app, const YAML::Node &doc, const std::string &dir,
+                      const std::string &self, bool more, CovLoad *census) {
+  LoadResult r;
+  Suite s;
+  s.doc = doc;
+  s.path = self;
+  s.dir = dir;
+  s.target = suite_target(doc);
+  s.more = more;
+  const std::string name = self.empty() ? std::string("the test suite") : self;
+  // Its own gate first, as a document's is (§3), before anything else of it is read.
+  const Meta meta = parse_meta(doc["meta"]);
+  if (!meta.min_libcvc.empty() && !version_at_least(libcvc_version(), meta.min_libcvc)) {
+    r.error = "ari: the test suite requires libcvc >= " + meta.min_libcvc + " but this build is " +
+              libcvc_version();
+    return r;
+  }
+  if (std::string refused = schema_version_refusal(meta, "the test suite"); !refused.empty()) {
+    r.error = std::move(refused);
+    return r;
+  }
+  if (!test_run(app) && !census) {
+    r.error = "ari: " + name + " is a test suite of " +
+              (s.target.empty() ? std::string("a document") : s.target) +
+              ", which only a test run loads: ari test runs it (docs/ARIADNE.md §13)";
+    return r;
+  }
+  if (s.target.empty()) {
+    r.error = "ari: " + name + ": target: names the document the test suite tests, a path or a URI";
+    return r;
+  }
+  const UriResult res = resolve(app, s.target, dir);
+  if (!res.ok) {
+    r.error =
+        "ari: " + name + ": its target '" + s.target + "' could not be resolved: " + res.error;
+    return r;
+  }
+  YAML::Node target;
+  bool target_more = false;
+  try {
+    target = first_document([&] { return YAML::LoadAll(res.content); },
+                            [&] { return YAML::Load(res.content); }, target_more);
+  } catch (const YAML::Exception &e) {
+    r.error = "ari: YAML parse error in '" + res.canonical + "': " + yaml_error_text(e);
+    return r;
+  }
+  if (is_suite(target)) {
+    r.error = "ari: " + name + ": its target, " + res.canonical + ", is a test suite too";
+    return r;
+  }
+  // The document's relative URIs resolve where it is, as when it is loaded alone.
+  const std::string target_dir = res.canonical.find("://") == std::string::npos
+                                     ? std::filesystem::path(res.canonical).parent_path().string()
+                                     : std::string();
+  return load_node(app, target, target_dir, res.canonical, target_more, census, &s);
+}
+
 } // namespace
 
 LoadResult load_string(cvc::app &app, const std::string &yaml) {
@@ -8647,6 +8883,42 @@ LoadResult load_string(cvc::app &app, const std::string &yaml) {
     LoadResult r;
     r.error = std::string("ari: load error: ") + e.what();
     return r;
+  }
+}
+
+LoadResult load_string(cvc::app &app, const std::string &yaml, const std::string &path) {
+  if (path.empty())
+    return load_string(app, yaml);
+  try {
+    const std::string self = resolve_file_path(path, std::string());
+    const std::string dir = std::filesystem::path(self).parent_path().string();
+    bool more = false;
+    const YAML::Node doc =
+        first_document([&] { return YAML::LoadAll(yaml); }, [&] { return YAML::Load(yaml); }, more);
+    return load_node(app, doc, dir, self, more);
+  } catch (const YAML::Exception &e) {
+    LoadResult r;
+    r.error = "ari: YAML parse error in '" + path + "': " + yaml_error_text(e);
+    return r;
+  } catch (const std::exception &e) {
+    LoadResult r;
+    r.error = std::string("ari: load error: ") + e.what();
+    return r;
+  }
+}
+
+TestFileKind test_file_kind(const std::string &path) {
+  try {
+    bool more = false;
+    const YAML::Node doc = first_document([&] { return YAML::LoadAllFromFile(path); },
+                                          [&] { return YAML::LoadFile(path); }, more);
+    if (is_suite(doc))
+      return TestFileKind::suite;
+    return doc.IsMap() && doc["tests"] ? TestFileKind::document : TestFileKind::none;
+  } catch (const YAML::BadFile &) {
+    return TestFileKind::none; // not there, or not a file: nothing to run
+  } catch (const std::exception &) {
+    return TestFileKind::unreadable;
   }
 }
 
@@ -8681,6 +8953,12 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
       who->principal = req.principal;
       who->files_root = req.files_root;
       ctx.sandbox = std::move(who);
+    }
+    if (!req.parent_principal.empty()) {
+      auto up = std::make_shared<ScopePrincipal>();
+      up->principal = req.parent_principal;
+      up->files_root = req.parent_files_root;
+      ctx.mount_parent = std::move(up);
     }
     YAML::Node site(YAML::NodeType::Map);
     site["load"] = req.uri;
@@ -9046,7 +9324,11 @@ LoadResult unavailable() {
 } // namespace
 
 LoadResult load_string(cvc::app &, const std::string &) { return unavailable(); }
+LoadResult load_string(cvc::app &, const std::string &, const std::string &) {
+  return unavailable();
+}
 LoadResult load_file(cvc::app &, const std::string &) { return unavailable(); }
+TestFileKind test_file_kind(const std::string &) { return TestFileKind::unreadable; }
 AppInfo read_app_info(cvc::app &, const std::string &, const std::string &) {
   AppInfo info;
   info.error = unavailable().error;

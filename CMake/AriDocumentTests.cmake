@@ -8,14 +8,15 @@
 #   ari_add_document_tests(GLOB <pattern>... [EXCLUDE <pattern>...] [HOST <host>]
 #                          [ARGS <arg>...] [PREFIX <prefix>] [NAME <name>]
 #                          [WORKING_DIRECTORY <dir>] [LABELS <label>...] [OUT_VAR <var>])
-#     One ctest per document the patterns match that has a top-level tests: block, running
-#     `<host> test <arg>... <document>`. HOST is a target or a path (default ari). A document
-#     with no tests: is skipped, so a pattern may take a whole directory, and one given tests:
-#     later is registered at the next build (the glob is CONFIGURE_DEPENDS). The test is named
-#     <prefix><stem>, the prefix being the host's name and "_" unless PREFIX is given, or NAME
-#     when the patterns match exactly one document. It runs in WORKING_DIRECTORY (default this
-#     directory's binary directory). OUT_VAR receives the names, for set_tests_properties. It is
-#     an error when the patterns match no document with tests:.
+#     One ctest per document the patterns match that has a top-level tests: block, or is a test
+#     suite (a top-level target:), running `<host> test <arg>... <document>`. HOST is a target or
+#     a path (default ari). A document with neither is skipped, so a pattern may take a whole
+#     directory, and one given tests: later is registered at the next build (the glob is
+#     CONFIGURE_DEPENDS). The test is named <prefix><stem>, the prefix being the host's name and
+#     "_" unless PREFIX is given, or NAME when the patterns match exactly one document. It runs
+#     in WORKING_DIRECTORY (default this directory's binary directory). OUT_VAR receives the
+#     names, for set_tests_properties. It is an error when the patterns match no document with
+#     tests:.
 #
 #   ari_document_tests_cover(<document>... BY <name>...)
 #     Other registrations run these documents' tests: a relay pair, a gtest. Each name must be a
@@ -44,11 +45,14 @@ include_guard(GLOBAL)
 cmake_policy(PUSH)
 cmake_policy(VERSION 3.15)
 
-# OUT is TRUE when FILE has a top-level tests: key: a line that starts "tests:".
+# OUT is TRUE when FILE has a top-level tests: key, or is a test suite, whose top-level target:
+# names the document whose tests it runs with its own (docs/ARIADNE.md §13): a line that starts
+# "tests:" or "target:". Each counts below as a document with tests:.
 function(_ari_doc_tests_has_tests file out)
   set(_hits "")
   if(EXISTS "${file}" AND NOT IS_DIRECTORY "${file}")
-    file(STRINGS "${file}" _hits REGEX "^tests:([ \t{#]|$)" LIMIT_COUNT 1 ENCODING UTF-8)
+    file(STRINGS "${file}" _hits REGEX "^(tests|target):([ \t{#]|$)" LIMIT_COUNT 1
+         ENCODING UTF-8)
   endif()
   list(LENGTH _hits _n)
   if(_n GREATER 0)

@@ -44,6 +44,35 @@ std::string trim_ari(std::string w) {
   return w;
 }
 
+// A directory on the command line (§13): each test suite and each document with tests: in it and
+// in its subdirectories, in path order, with each .ari YAML cannot read (which its run reports,
+// rather than leave a broken suite out). A file or directory whose name starts with '.' is passed
+// over (.git, an editor's).
+std::vector<std::string> tested_files(const std::string &dir) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> found;
+  std::error_code ec;
+  fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+  for (const fs::recursive_directory_iterator end{}; !ec && it != end; it.increment(ec)) {
+    const fs::path &p = it->path();
+    const std::string leaf = p.filename().string();
+    std::error_code kind;
+    if (!leaf.empty() && leaf[0] == '.') {
+      if (it->is_directory(kind))
+        it.disable_recursion_pending();
+      continue;
+    }
+    if (p.extension() == ".ari" && it->is_regular_file(kind) &&
+        test_file_kind(p.string()) != TestFileKind::none)
+      found.push_back(p);
+  }
+  std::sort(found.begin(), found.end());
+  std::vector<std::string> out;
+  for (const fs::path &p : found)
+    out.push_back(p.generic_string());
+  return out;
+}
+
 } // namespace
 
 std::string input_failure(const std::string &why, const std::string &frame) {
@@ -144,7 +173,8 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
   // Mounted, its tests are the mount's, once it has opened.
   std::vector<TestSpec> tests = mounted ? decltype(tests){} : rt.tests();
   // ACV-8: with coverage on, what runs while a test runs (its program, the frames it spans) is
-  // credited to that test too, by the document's file and the test's name: lcov's TN.
+  // credited to that test too, by the file it is written in and the test's name: lcov's TN. A test
+  // suite's load names each test's file (§13: the suite's, or its target's); else it is this one.
   coverage_tables *const cov = exec_coverage(rt.app());
   std::string cov_file;
   if (cov) {
@@ -152,9 +182,12 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
     const std::filesystem::path c = std::filesystem::weakly_canonical(path_, ec);
     cov_file = doc_coverage::normal_file(ec || c.empty() ? path_ : c.string());
   }
-  const auto in_test = [&](const std::string *name) {
+  const auto in_test = [&](const TestSpec *t) {
     if (cov)
-      cov->dsl.set_context(name ? cov->dsl.add_context(cov_file, *name) : 0);
+      cov->dsl.set_context(
+          t ? cov->dsl.add_context(
+                  t->source.empty() ? cov_file : doc_coverage::normal_file(t->source), t->name)
+            : 0);
   };
   // The cases written as input steps (§13), and the one playing now.
   std::map<std::string, InputScript> inputs = mounted ? decltype(inputs){} : rt.test_inputs();
@@ -240,7 +273,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
         ended = true;
       };
       const TestSpec &t = tests[next++];
-      in_test(&t.name); // its coverage context, a script's steps included
+      in_test(&t); // its coverage context, a script's steps included
       if (const auto in = inputs.find(t.name); in != inputs.end()) {
         // Its steps start on the next frame: events go in as this host's loop delivers them,
         // waits read the document (or, mounted, the application) on the read lane, and a run:
@@ -288,14 +321,30 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
 
 int run_test_documents(const HostOptions &o, const std::string &runtime,
                        const std::function<TestOutcome(const std::string &)> &run_one) {
-  std::vector<std::string> docs{o.doc};
-  docs.insert(docs.end(), o.doc_args.begin(), o.doc_args.end());
-  for (const std::string &d : docs)
+  std::vector<std::string> args{o.doc};
+  args.insert(args.end(), o.doc_args.begin(), o.doc_args.end());
+  for (const std::string &d : args)
     if (!d.empty() && d[0] == '-') {
       std::fprintf(stderr, "%s: test: '%s' comes after a document; flags go before them\n",
                    runtime.c_str(), d.c_str());
       return 2;
     }
+  // §13 a directory is what it holds that a test run runs.
+  std::vector<std::string> docs;
+  for (const std::string &a : args) {
+    std::error_code ec;
+    if (a.empty() || !std::filesystem::is_directory(a, ec)) {
+      docs.push_back(a);
+      continue;
+    }
+    const std::vector<std::string> in = tested_files(a);
+    if (in.empty()) {
+      std::fprintf(stderr, "%s: test: %s holds no test suite and no document with tests:\n",
+                   runtime.c_str(), a.c_str());
+      return 2;
+    }
+    docs.insert(docs.end(), in.begin(), in.end());
+  }
   const bool tap = has_flag(o, "--tap");
   if (tap)
     std::printf("TAP version 13\n1..%zu\n", docs.size());

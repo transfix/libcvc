@@ -639,6 +639,167 @@ TEST(AriTest, ATestsCodeIsClewUnderDslClew) {
   }
 }
 
+// §13 a test suite: a document's tests in a directory of their own. The suite's target: names the
+// document, which runs as itself (its own import: from its own directory, its init:, its widgets
+// and its own tests, which run first), with the suite's import: (from the suite's directory) and
+// functions: after the document's, so a suite's function replaces the document's for every program
+// of it, init: included. The suite is clew by its own dsl:, the document s-expressions by its.
+namespace {
+struct SuiteTree {
+  TempDir dir;
+  fs::path target, suite;
+  SuiteTree() {
+    fs::create_directories(dir.path / "app");
+    fs::create_directories(dir.path / "tests");
+    dir.write("app/lib.ari", "functions: |\n  (defun twice (n) (* 2 n))\n");
+    target = dir.write("app/counter.ari", "meta: {name: Counter, min_libcvc: 4.0.24}\n"
+                                          "import: lib.ari\n"
+                                          "functions: |\n"
+                                          "  (defun greeting () \"hello\")\n"
+                                          "init: |\n"
+                                          "  (<- @ui.n 0)\n"
+                                          "  (state-set \"ui.greeting\" (greeting))\n"
+                                          "root:\n"
+                                          "  - text: count\n"
+                                          "    bind: ui.n\n"
+                                          "  - button: Add\n"
+                                          "    id: add\n"
+                                          "    on: (<- @ui.n (+ @ui.n 1))\n"
+                                          "tests:\n"
+                                          "  own_first: (state-set \"ui.order\" \"doc\")\n");
+    dir.write("tests/helpers.ari", "functions: |\n  (defun forty-two () 42)\n");
+    suite = write("counter.ari", "");
+  }
+  // A suite of the counter in tests/, `extra` after its meta:, target:, dsl:, import: and
+  // functions:, its tests: first.
+  fs::path write(const std::string &name, const std::string &extra) const {
+    return dir.write("tests/" + name,
+                     "meta: {name: counter tests, min_libcvc: 4.0.24}\n"
+                     "target: ../app/counter.ari\n"
+                     "dsl: clew\n"
+                     "import: helpers.ari\n"
+                     "functions: |\n"
+                     "  defun greeting () \"stubbed\"\n"
+                     "tests:\n"
+                     "  then_mine: assert {(state-get \"ui.order\") == \"doc\"} \"the target's "
+                     "tests ran first\"\n"
+                     "  sees_its_functions: |\n"
+                     "    assert {(twice 21) == 42} \"the document's import, from its directory\"\n"
+                     "    assert {(forty-two) == 42} \"the suite's import, from the suite's\"\n"
+                     "    assert {@ui.greeting == \"stubbed\"} \"the suite's function won\"\n"
+                     "  adds_one:\n"
+                     "    - click: add\n"
+                     "    - wait: '@ui.n == 1'\n"
+                     "    - run: assert {@ui.n == 1} \"a click adds one\"\n" +
+                         extra);
+  }
+};
+} // namespace
+
+TEST(AriTest, ASuiteInItsOwnDirectoryRunsItsTargetsTestsThenItsOwn) {
+  REQUIRE_ARI();
+  const SuiteTree t;
+  // The document alone: its own test, and its own greeting.
+  const AriRun alone = ari("test " + quoted(t.target));
+  EXPECT_EQ(alone.status, 0) << alone.output;
+  EXPECT_TRUE(has(alone, "ok   " + t.target.string() + " (1 test, ")) << alone.output;
+  // The suite: the document's test, then the suite's three, named by the suite's file.
+  const AriRun r = ari("test " + quoted(t.suite));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "ok   " + t.suite.string() + " (4 tests, ")) << r.output;
+  EXPECT_TRUE(has(r, "ari test: 1 document, 0 failed")) << r.output;
+  EXPECT_FALSE(has(r, "load warning")) << r.output;
+  // --mounted: the document as the one application of a shell, the suite's functions and tests in
+  // its scope.
+  const AriRun m = ari("test --mounted " + quoted(t.suite));
+  EXPECT_EQ(m.status, 0) << m.output;
+  EXPECT_TRUE(has(m, "ok   " + t.suite.string() + " (4 tests, ")) << m.output;
+  // ari validate checks a suite as a test run loads it; ari fmt converts it, target: as written.
+  const AriRun v = ari("validate " + quoted(t.suite));
+  EXPECT_EQ(v.status, 0) << v.output;
+  EXPECT_EQ(ari("fmt --to sexp " + quoted(t.suite)).status, 0);
+  std::ifstream in(t.suite, std::ios::binary);
+  const std::string sexp{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  EXPECT_NE(sexp.find("target: ../app/counter.ari\n"), std::string::npos) << sexp;
+  EXPECT_EQ(sexp.find("dsl:"), std::string::npos) << sexp;
+  EXPECT_NE(sexp.find("(defun greeting () \"stubbed\")"), std::string::npos) << sexp;
+  const AriRun back = ari("test " + quoted(t.suite));
+  EXPECT_EQ(back.status, 0) << back.output;
+  EXPECT_TRUE(has(back, "(4 tests, ")) << back.output;
+}
+
+TEST(AriTest, ASuiteFailsAsItsTestsSay) {
+  REQUIRE_ARI();
+  const SuiteTree t;
+  struct Case {
+    const char *name;
+    std::string text;
+    const char *says;
+  };
+  const std::string other = "meta: {min_libcvc: 4.0.24}\ntarget: counter.ari\n";
+  const Case cases[] = {
+      {"fails", t.write("fails.ari", "  bad: assert {@ui.n == 5} \"not five\"\n").string(),
+       "test 'bad' failed: AssertionError: assertion failed: not five"},
+      {"clash", t.write("clash.ari", "  own_first: assert true\n").string(),
+       "load warning: the test suite's tests: 'own_first' has the name of one of its target's "
+       "tests"},
+      {"widgets", t.write("widgets.ari", "root:\n  - text: a suite's widget\n").string(),
+       "unknown key 'root'"},
+      {"of_a_suite", t.dir.write("tests/of_a_suite.ari", other).string(), "is a test suite too"},
+      {"nowhere",
+       t.dir.write("tests/nowhere.ari", "meta: {min_libcvc: 4.0.24}\ntarget: no/such.ari\n")
+           .string(),
+       "its target 'no/such.ari' could not be resolved"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.name);
+    const AriRun f = ari("test " + quoted(fs::path(c.text)));
+    EXPECT_EQ(f.status, 1) << f.output;
+    EXPECT_TRUE(has(f, c.says)) << f.output;
+  }
+  const AriRun v = ari("validate " + quoted(t.dir.path / "tests" / "widgets.ari"));
+  EXPECT_EQ(v.status, 1) << v.output; // a schema problem
+  // Only a test run loads a suite, so its stubs never play in an application.
+  for (const char *cmd : {"check", "snapshot"}) {
+    SCOPED_TRACE(cmd);
+    const AriRun c = ari(std::string(cmd) + " " + quoted(t.suite));
+    EXPECT_NE(c.status, 0) << c.output;
+    EXPECT_TRUE(has(c, "is a test suite of ../app/counter.ari, which only a test run loads"))
+        << c.output;
+  }
+}
+
+// §13 `ari test DIR`: each test suite and each document with tests: in the directory and below,
+// in path order; a document without tests: and a hidden directory are passed over, and a
+// directory with nothing to run is a usage error.
+TEST(AriTest, ADirectoryRunsEverySuiteAndTestedDocument) {
+  REQUIRE_ARI();
+  const SuiteTree t;
+  fs::create_directories(t.dir.path / "tests" / ".hidden");
+  fs::create_directories(t.dir.path / "tests" / "more");
+  t.dir.write("tests/.hidden/skipped.ari", doc("tests:\n  never: (assert false)\n"));
+  t.dir.write("tests/more/tested.ari", doc("tests:\n  one: (assert true)\n"));
+  t.dir.write("tests/untested.ari", doc("on_tick: (assert false \"not run\")\n"));
+  t.dir.write("tests/notes.txt", "tests:\n  never: (assert false)\n");
+  const AriRun r = ari("test " + quoted(t.dir.path / "tests"));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "tests/counter.ari (4 tests, ")) << r.output;
+  EXPECT_TRUE(has(r, "tests/more/tested.ari (1 test, ")) << r.output;
+  EXPECT_FALSE(has(r, "untested.ari")) << r.output;
+  EXPECT_FALSE(has(r, "skipped.ari")) << r.output;
+  EXPECT_TRUE(has(r, "ari test: 2 documents, 0 failed")) << r.output;
+  EXPECT_LT(r.output.find("tests/counter.ari"), r.output.find("tests/more/tested.ari")) << r.output;
+  const AriRun tap = ari("test --tap " + quoted(t.dir.path / "tests"));
+  EXPECT_TRUE(has(tap, "1..2\n")) << tap.output;
+  // With the documents beside it: the app directory's counter, on its own.
+  const AriRun both = ari("test " + quoted(t.dir.path / "tests") + " " + quoted(t.target));
+  EXPECT_TRUE(has(both, "ari test: 3 documents, 0 failed")) << both.output;
+  fs::create_directories(t.dir.path / "empty");
+  const AriRun none = ari("test " + quoted(t.dir.path / "empty"));
+  EXPECT_EQ(none.status, 2) << none.output;
+  EXPECT_TRUE(has(none, "holds no test suite and no document with tests:")) << none.output;
+}
+
 TEST(AriSnapshot, InputPlaysAScriptFirst) {
   REQUIRE_ARI();
   TempDir dir;

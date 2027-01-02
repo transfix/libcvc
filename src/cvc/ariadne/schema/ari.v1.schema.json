@@ -349,6 +349,10 @@
           ],
           "description": "name: program, name: {run: program, max_steps: N}, or a list of input steps (docs/ARIADNE.md §13, scripted input); ari test runs each."
         },
+        "target": {
+          "$ref": "#/$defs/string",
+          "description": "A test suite's: the document it tests, a path relative to this file or a URI. ari test runs that document as itself, with this file's import: and functions: after its own, and its tests: and then this file's (docs/ARIADNE.md §13). A test suite holds only meta:, dsl:, target:, import:, functions: and tests:."
+        },
         "needs": {
           "$ref": "#/$defs/strings",
           "description": "A module's: the link: holes it expects its mount to grant."
@@ -396,7 +400,16 @@
         "world": {"$ref": "#/$defs/world_block"}
       },
       "patternProperties": {"^x-": true},
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {"required": ["target"]},
+      "then": {
+        "description": "A test suite (docs/ARIADNE.md §13): it holds only these blocks.",
+        "properties": {
+          "meta": true, "dsl": true, "target": true, "import": true, "functions": true, "tests": true
+        },
+        "patternProperties": {"^x-": true},
+        "additionalProperties": false
+      }
     },
     "string": {"type": "string"},
     "scalar": {"type": ["string", "number", "boolean"], "description": "A scalar the loader reads as text."},

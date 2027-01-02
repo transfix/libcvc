@@ -118,7 +118,8 @@ either dialect, so they stay as written. A one-line handler is one line of clew:
 is `(bump @count)`, and a bare name a host handles (`on: quit`) is that name in either. Two forms
 on one line are one call in clew, so `(a) (b)` is `((a) (b))`: write them as two lines of a
 literal block. Each file says for itself: an `import:`ed library or a `load:` fragment is read by
-its own `dsl:` and tags, not by the document's.
+its own `dsl:` and tags, not by the document's, and so are a test suite and the document its
+`target:` names (ARIADNE.md §13): a clew suite may test an s-expression document.
 
 The loader reads each clew field as the s-expressions it reads into, before anything else reads
 the document. So every host runs it as it runs any other program, the schema check and

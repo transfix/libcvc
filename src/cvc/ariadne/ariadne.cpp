@@ -10780,6 +10780,11 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   MountRequest rq = mount_request(slot, spec);
   rq.principal = pre.principal;
   rq.files_root = pre.files_root;
+  { // docs/ARIADNE.md §13 a test suite's target must be one the slot's document may open
+    const ScopePrincipal up = scope_principal(app, slot.parent_scope);
+    rq.parent_principal = up.principal;
+    rq.parent_files_root = up.files_root;
+  }
   MountResult r;
   try {
     r = mount_loader_(rq);

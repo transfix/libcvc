@@ -611,14 +611,22 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
     ++converted;
     as_formatted += back.text == kept.text;
     // The loader reads the same programs from each, where it can read the original alone (a
-    // document that imports by a relative path needs its directory).
+    // document that imports by a relative path needs its directory). A test suite (§13) is read
+    // as a test run reads it, from where it is, so it finds its target.
+    const bool suite = test_file_kind(p.string()) == TestFileKind::suite;
+    const std::string as = suite ? p.string() : std::string();
     cvc::app a, b, c;
-    for (cvc::app *x : {&a, &b, &c})
+    for (cvc::app *x : {&a, &b, &c}) {
       register_cvc_uri_handler(*x, {components});
-    const LoadResult was = load_string(a, text);
-    if (!was.ok)
+      set_test_run(*x, suite);
+    }
+    const LoadResult was = load_string(a, text, as);
+    if (!was.ok) {
+      if (suite)
+        fail(p, "a test suite that does not load: " + was.error);
       continue;
-    const LoadResult now = load_string(b, clew.text), then = load_string(c, back.text);
+    }
+    const LoadResult now = load_string(b, clew.text, as), then = load_string(c, back.text, as);
     if (!now.ok || !then.ok) {
       fail(p, "converted, it does not load: " + now.error + then.error);
       continue;
