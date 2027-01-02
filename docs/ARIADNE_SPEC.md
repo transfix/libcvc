@@ -4700,7 +4700,7 @@ column.
 | `"closure"` | a function made by `lambda`, `defun` or `defclass` |
 | `"native_fn"` | a built-in or a host verb |
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
-| `"volume"` | a volume a host made or loaded: a `data:` block's, `state-data-get`'s |
+| `"volume"` | a grid of voxels: a `data:` block's, `state-data-get`'s, or one the program made (`volume.new`, §11.4) |
 | `"mesh"` | a mesh: a `data:` block's, `state-data-get`'s, or one a verb made |
 | `"data_object"` | any other value a host made: a height field, a molecule, a stream |
 
@@ -4708,7 +4708,8 @@ column.
   false: `(= #f nil)` and `(is-null #f)` are false.
 - The symbols `nil` and `t` always evaluate to nil and true. A program cannot rebind them.
 - A list or a dict is held by reference. `append`, `set-nth`, `del-nth`, `set-attr` and
-  `del-attr` change it in place, and every holder sees the change. Every other built-in leaves
+  `del-attr` change it in place, and every holder sees the change. So is a volume, which
+  `v[x, y, z] <-`, `volume.set-box` and `volume.fill` change (§11.4). Every other built-in leaves
   its arguments as they were.
 
 **The printed form** of a value is what `print` writes, what `str` gives for anything but a string
@@ -4781,7 +4782,9 @@ program can catch with `try`.
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
-standard-library function (§11.4) except `math.random`.
+standard-library function (§11.4) except `math.random`. The `volume` functions there change only a
+volume the expression itself holds, never a stored one; `set-at`, and so `v[x, y, z] <-`, is not on
+the read lane.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
 call parks the program until the work is done and returns its value; the program resumes in a
@@ -5054,11 +5057,12 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`) |
-| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does; gives `v`. `(<- x[i… k] v)` calls it |
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`). A volume takes three ints, `v[x, y, z]`: a voxel |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does, or the voxel `v[x, y, z]` of a volume (§11.4); gives `v`. `(<- x[i… k] v)` calls it |
 
 - An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
-  (an int key in a dict, a string index in a list, indexing a number) a `TypeError`.
+  (an int key in a dict, a string index in a list, two ints in a volume, indexing a number) a
+  `TypeError`.
 
 - A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
   first.
@@ -5228,7 +5232,8 @@ The built-in classes:
 ### 11.4 The standard library
 
 **Registered:** `stdlib.cpp`, a frozen scope behind every default environment, in every program
-of every host. **Lanes:** the action lane has every function; the read lane has every one but
+of every host (`volume.new` and `volume.from-list` by `register_intrinsics`, as §11.5's verbs are).
+**Lanes:** the action lane has every function; the read lane has every one but
 `math.random`.
 
 Every name carries its module's prefix, so none clashes with a core built-in. A program that
@@ -5322,6 +5327,39 @@ Indices and lengths count code points.
   without the key, or with a nil one, sorts first ascending and last descending; any other value
   sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
   the numbers.
+
+#### `volume`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `volume.new` | dims type [box] | a volume of zeros |
+| `volume.from-list` | dims type values [box] | a volume of `values`, a flat list with `x` fastest |
+| `volume.to-list` | v | that list |
+| `volume.dims` | v | `(nx ny nz)`, ints |
+| `volume.type` | v | its voxel type's name, a string |
+| `volume.box` | v | `(x0 y0 z0 x1 y1 z1)`, floats |
+| `volume.set-box` | v box | sets the box; gives `v` |
+| `volume.spacing` | v | the distance between voxels on each axis, three floats; 0 on an axis of one voxel |
+| `volume.min`, `volume.max` | v | the least and the greatest voxel; a NaN is passed over unless it is the first voxel |
+| `volume.copy` | v | an independent volume |
+| `volume.fill` | v x | sets every voxel to `x`; gives `v` |
+| `volume.sample` | v x y z | the value at a point in world coordinates, a float, interpolated linearly on each axis; outside the box is a `ValueError` |
+| `volume.sub` | v origin dims | a new volume of `dims` voxels from voxel `origin`, each at its place in the world; past the end is an `IndexError` |
+
+- `dims` and `origin` are lists of three ints. Each of `dims` is from 1 to 2^20, and at most 2^40
+  voxels in all. `box` is a list of six finite numbers, the near corner and then the far one, and
+  is `(-0.5 -0.5 -0.5 0.5 0.5 0.5)` when not given.
+- `type` is `"unsigned char"`, `"unsigned short"`, `"unsigned int"`, `"float"`, `"double"`,
+  `"uint64"`, `"char"` (signed), `"int"` or `"int64"`. A `float` or `double` volume reads floats
+  and takes an int or a float. Any other reads ints and takes only an int in its type's range:
+  anything else is a `ValueError`, never clamped, wrapped or converted.
+- `v[x, y, z]`, `volume.set-box` and `volume.fill` change the program's volume, and every holder of
+  that value sees it, as with a list. A volume something else holds too (the state tree, an async
+  verb, another program) is copied first, and the change goes to the copy. So a stored volume
+  changes only when a program stores one.
+- A volume's bytes are held to the allocation limit (§11.1) when it is made or copied, and count
+  toward the program's memory limit while the program holds it. One a program only reads counts
+  toward neither.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 

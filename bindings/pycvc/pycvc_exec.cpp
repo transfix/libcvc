@@ -1100,8 +1100,7 @@ void Exec::register_async_coro(const std::string &name, PyObject *coro_fn) {
                               const std::vector<value_t> &items = *std::get<list_ptr>(copied.v);
                               return start(call_args(items, ctx), future);
                             };
-                            if (std::none_of(args.begin(), args.end(),
-                                             [](const value_t &a) { return is_compound(a); }))
+                            if (std::none_of(args.begin(), args.end(), needs_own_copy))
                               return then(std::move(argv));
                             return run_data_job(
                                 ctx,

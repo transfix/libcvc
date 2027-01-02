@@ -453,8 +453,10 @@ private:
         return make_list();
       if (auto *d = std::get_if<dict_ptr>(&v.v); d && *d)
         return make_dict();
-      // Shared: scalars, strings, symbols and bytes are values; a data_object is shared under its
-      // read-only contract; share mode also shares callables, generators and handles.
+      if (const auto *o = std::get_if<data_object_ptr>(&v.v); o && *o)
+        return object_of(*o);
+      // Shared: scalars, strings, symbols and bytes are values; share mode also shares callables,
+      // generators and handles.
       return v;
     }
     const void *key = c->list ? static_cast<const void *>(c->list.get())
@@ -487,6 +489,21 @@ private:
                                           : std::shared_ptr<const void>(c->dict),
                                   out});
     open_.emplace_back(std::move(*c), out);
+    return out;
+  }
+
+  // The copy's object for `obj`: one of its own for a volume or a mesh, however often it is
+  // reached; any other is shared under its read-only contract.
+  value_t object_of(const data_object_ptr &obj) {
+    if (auto found = memo_.find(obj.get()); found != memo_.end())
+      return found->second.copy;
+    data_object_ptr own = own_object(obj);
+    if (own == obj)
+      return value_t{obj};
+    if (mode_ == copy_mode::store)
+      own->counted = false; // the tree's: what a program reads back is not its own memory
+    value_t out{std::move(own)};
+    memo_.emplace(obj.get(), memo_entry{obj, out});
     return out;
   }
 
@@ -870,6 +887,12 @@ bool is_compound(const value_t &v) {
   if (auto *d = std::get_if<dict_ptr>(&v.v))
     return *d && !(*d)->empty();
   return false;
+}
+
+bool needs_own_copy(const value_t &v) {
+  if (const auto *o = std::get_if<data_object_ptr>(&v.v))
+    return *o && kind_of(**o) != data_kind::other;
+  return is_compound(v);
 }
 
 std::unique_ptr<data_job> make_concat_job(std::vector<value_t> parts, std::string sep,

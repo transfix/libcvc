@@ -169,6 +169,7 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 | `@path` with `{ }` segments | `(<- @t.row.{i} 0)` | `(state-put "t.row.<i>" 0)` |
 | `(ref seg ...)` | `(<- (ref "t" "row" i) 0)` | `(state-put "t.row.<i>" 0)` |
 | `x[i, ...]`, `(at x i ...)` | `(<- row[0] 1)`, `(<- cfg["w"] 640)` | `(set-at row 0 1)`: `set-nth` on a list, `set-attr` on a dict |
+| `v[x, y, z]` | `(<- v[0, 0, 0] 1.5)` | `(set-at v 0 0 0 1.5)`: a voxel of a volume ([below](#module-volume-14-functions)) |
 | `(nth xs i)` | `(<- (nth row 0) 1)` | `(set-nth row 0 1)` |
 | `(get-attr d k)` | `(<- (get-attr cfg "w") 640)` | `(set-attr cfg "w" 640)` |
 
@@ -281,7 +282,7 @@ there as `set-at` does and returns it; `fetch-incr-at` returns the number that w
 **OOP:** `send` (method dispatch), `apply`
 **Errors:** `error`, `assert` ([Exceptions](#exceptions))
 **Hashing and secure randomness:** `sha256`, `sha256-hex`, `random-token` (below)
-**Stdlib:** `string.*`, `bytes.*`, `math.*`, `collections.*`, always loaded ([§11](#11-standard-library))
+**Stdlib:** `string.*`, `bytes.*`, `math.*`, `collections.*`, `volume.*`, always loaded ([§11](#11-standard-library))
 
 `apply`, `send` and `collections.map`/`filter`/`reduce` call a native function or a DSL
 function alike. A DSL function runs as the program's own frames on the same evaluator
@@ -1779,7 +1780,8 @@ one scheduler, on the thread holding its token, between steps. In `counts` mode 
 refuses anything the members reach that something outside them holds: every list, dict, unfrozen
 environment, closure and generator must have exactly as many owners as the members' references to
 it. In `reach` mode (Stage M's family snapshot) it refuses only what one of the `outsiders`
-reaches too. It skips frozen scopes, the built-in class dicts and read-only `data_object`s, and
+reaches too. A volume or a mesh, which a program can write to, counts as a list does. It skips
+frozen scopes, the built-in class dicts and every other read-only `data_object`, and
 refuses data work, a release backlog, an `on_complete`, a future with an owner, an inline call's
 future (whose outcome every await of the call shares) and a lock wait outright. The report's
 verdict (`isolated`, `shared`, `refused_kind`, `opaque`, `too_large`), kind, pid and path say
@@ -2462,7 +2464,9 @@ what is stored, so a program never shares a list or dict with the tree (docs/STA
   octets (what the `?data` URI channel and the HTTP cache read and write).
 - **Copied:** anything else, as an isolating copy. Lists and dicts are copied, keeping their
   sharing and cycles, so a list changed after it was stored no longer changes what
-  `state-data-get` returns. An ordinary `data_object` (a volume, a mesh) is shared, under its
+  `state-data-get` returns. A volume or a mesh gets an object of its own that shares the voxels or
+  points; a program's first write to its volume copies them, so the stored one never changes
+  ([Module: `volume`](#module-volume-14-functions)). Any other `data_object` is shared, under its
   read-only contract. A built-in exception's instance is copied, and its class dict shared, since
   it is read-only (above): an exception read back with `state-data-get` can be stored again, and
   so can one restored from a snapshot and one that passed through Python (a Python function's
@@ -3201,8 +3205,10 @@ not an exception.
 #### What a kernel may touch
 
 - **Arguments:** private copies. DSL lists and dicts are copied before the
-  marshal step (as deep-data work, charged); a `data_object` (a volume, a mesh)
-  is shared and read-only.
+  marshal step (as deep-data work, charged). A volume or a mesh is given to the
+  kernel in an object of its own, which shares the voxels: a write the program
+  makes meanwhile goes to a copy, so the kernel reads them as they were passed.
+  Any other `data_object` is shared. All of them are read-only.
 - **The result:** a fresh value.
 - **Never:** the state tree, the evaluator, or a DSL value the program holds.
   Resolve tree paths and channels in the marshal step.
@@ -4402,8 +4408,8 @@ coord.set_resource_policy(policy);
 
 ## 11. Standard Library
 
-Four modules of native functions sit beside the builtins: `string`, `bytes`, `math` and
-`collections`. Every environment made by `builtins::make_default_environment()` reaches them,
+Five modules of native functions sit beside the builtins: `string`, `bytes`, `math`,
+`collections` and `volume`. Every environment made by `builtins::make_default_environment()` reaches them,
 so every host does without an import step:
 
 - the sync and async schedulers' default environment (`cvc exec`, `app::exec_scheduler()`);
@@ -4460,6 +4466,8 @@ checks as soon as it has counted, before it builds anything. The checked functio
 
 - `string.split`, `string.join`, `string.replace`, `bytes.concat`;
 - `collections.range`, `collections.zip`, `collections.flatten`, `collections.dict-merge`;
+- `volume.new`, `volume.from-list`, `volume.fill`, `volume.sub`, `volume.to-list`, and the first
+  write to a volume the program shares, which copies it;
 - the builtins `str-concat` and `collect`.
 
 The limit for a step is the tighter of two values:
@@ -4492,7 +4500,8 @@ These functions do their work as a data job (`data_job.h`; "Deep data on the exe
 `docs/STATE_EXEC_GRAMMAR.md`): `string.split`, `string.join`, `string.replace`,
 `string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, `bytes.from-list`,
 `bytes.to-list`, every `collections.*`
-function, and the intrinsics `state-json` and `state-from-json`.
+function, what walks a volume's voxels (`volume.new`, `from-list`, `fill`, `min`, `max`, `sub`,
+`to-list`, and the copy a first write makes), and the intrinsics `state-json` and `state-from-json`.
 
 `state-json` and `state-from-json` run `cvc::state`'s own writer and reader
 (`cvc/state/state_json.h`), the code behind `json()`, `json(j)`, `save()` and `restore()`, so
@@ -4673,6 +4682,75 @@ is on Ariadne's read lane, as `collections.sort` is, and an Ariadne table's sort
 (collections.dict-values (dict "a" 1 "b" 2))      ;; => (1 2)
 (collections.dict-merge (dict "a" 1) (dict "b" 2)) ;; => {"a": 1, "b": 2}
 ```
+
+### Module: `volume` (14 functions)
+
+A volume (`(type-of v)` is `"volume"`) is a grid of voxels of one type, in a box in world
+coordinates. `v[x, y, z]` reads a voxel and `(<- v[x, y, z] 1.5)` writes one, so a filter can be
+written in the language ([CLEW.md](CLEW.md#volumes) has one). `v[x, y, z]++` and the other steps
+work too. The indices are three ints, `x` fastest; one outside the volume is an `IndexError`,
+anything but three ints a `TypeError`.
+
+**Voxels.** The types are `unsigned char`, `unsigned short`, `unsigned int`, `float`, `double`,
+`uint64`, `char` (signed), `int` and `int64`.
+- A `float` or `double` volume reads floats and takes an int or a float. A `float` one rounds what it
+  is given to the nearest it holds.
+- Any other volume reads ints and takes only an int in its type's range. Anything else, 300 or 1.5
+  in a volume of `unsigned char`, is a `ValueError`: nothing is clamped, wrapped or converted. So
+  convert first: `(<- v[0, 0, 0] (int x))`.
+- A `uint64` voxel past the largest int (2^63 - 1) can't be read as an int: a `ValueError`.
+
+**Writes are the program's own.** A write goes in place and shows through every name, list or
+argument that holds the same volume, as `set-nth`'s does. A volume the program shares with anything
+else (one read from the state tree, passed to a kernel or stored) is copied on the first write
+after that, and the write goes to the copy. So the stored volume changes only when the program
+stores its own:
+
+```lisp
+(set v (state-data-get "ct"))
+(<- v[0, 0, 0] 0)          ;; v is a copy now; ct's volume is as it was
+(state-data-set "ct" v)    ;; and now it is v's
+```
+
+| Function | Arguments | Result |
+|----------|-----------|--------|
+| `volume.new` | dims type [box] | a volume of zeros. `dims` is `(nx ny nz)`, each from 1 to 2^20 and at most 2^40 voxels in all; `box` is `(x0 y0 z0 x1 y1 z1)`, a unit cube around the origin by default |
+| `volume.from-list` | dims type values [box] | a volume of `values`, a flat list with `x` fastest |
+| `volume.to-list` | v | that list |
+| `volume.dims` | v | `(nx ny nz)`, ints |
+| `volume.type` | v | its voxel type's name |
+| `volume.box` | v | `(x0 y0 z0 x1 y1 z1)`, floats |
+| `volume.set-box` | v box | sets the box, of the program's own volume as a write does; gives `v`. No voxel is copied |
+| `volume.spacing` | v | the distance between voxels on each axis, three floats; 0 on an axis of one voxel |
+| `volume.min`, `volume.max` | v | the least and the greatest voxel, found by reading all of them on each call. A NaN is passed over, unless it is the first voxel |
+| `volume.copy` | v | an independent volume: a write to either leaves the other as it was |
+| `volume.fill` | v x | sets every voxel to `x`; gives `v` |
+| `volume.sample` | v x y z | the value at a point in world coordinates, a float, interpolated between the eight voxels around it. Outside the box is a `ValueError` |
+| `volume.sub` | v origin dims | a new volume of `dims` voxels from voxel `origin`, each where it was in the world. Past the end is an `IndexError` |
+
+```lisp
+(set v (volume.new (list 64 64 32) "unsigned char"))
+(<- v[1, 2, 3] 0xFF)
+(volume.max v)                                    ;; => 255
+(volume.to-list (volume.sub v (list 0 2 3) (list 3 1 1))) ;; => (0 255 0)
+```
+
+- **Memory.** A new volume's bytes, or a copy's, are checked against the allocation limit first
+  (above), 16 MiB by default: 256 x 256 x 64 floats is exactly that. Raise `limits.max_alloc_bytes`
+  for larger ones. A volume the program made, or copied by writing to it, counts in its measured
+  heap (§7), so against `max_memory`. One it only reads does not count, nor does one a host's own
+  function made (`volume.filter`, say) until the program writes to it.
+- `volume.copy` copies no voxels until one of the two is written. `volume.fill` needs room for the
+  volume again while it runs.
+- **Time.** A voxel read or written in place costs what `nth` and `set-nth` do. What walks the
+  voxels is sliced (above), a node per 256 bytes, and `to-list` and `from-list` a node per voxel.
+- `(= a b)` on two volumes asks whether they are the same one. Compare voxels with
+  `(= (volume.to-list a) (volume.to-list b))`.
+- Forks share a volume as they share a list. A value that goes to another scheduler group takes a
+  volume of its own with it.
+
+`volume.new` and `volume.from-list` need an app, so `register_intrinsics` registers them; the rest
+are in every default environment. The C++ side is `volume_value.h`.
 
 ---
 
@@ -4911,6 +4989,7 @@ which is `ref`: after `(state-set "count" 1)`, `@count` is `"1"`, not `1`.
 │  parser.h        → value_t AST                                 │
 │  builtins.h      → +,-,*,/,list,dict,str,...                   │
 │  stdlib.h        → string.*,bytes.*,math.*,collections.*       │
+│  volume_value.h  → volume.*, v[x, y, z]                        │
 ├─────────────────────────────────────────────────────────────────┤
 │  evaluator.h              → sync recursive (local only)        │
 │  stackless_evaluator.h    → sync stackless (serializable)      │

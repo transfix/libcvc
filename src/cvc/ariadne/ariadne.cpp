@@ -1044,7 +1044,12 @@ constexpr const char *kReadLaneBuiltins[] = {
     "math.e", "collections.map", "collections.filter", "collections.reduce", "collections.zip",
     "collections.flatten", "collections.sort", "collections.sort-by", "collections.reverse",
     "collections.range", "collections.unique", "collections.dict-keys", "collections.dict-values",
-    "collections.dict-merge"};
+    "collections.dict-merge",
+    // volumes: none changes anything but a volume the expression itself holds (v[x, y, z] <- needs
+    // set-at, which is not here), and what walks one is sliced, under the allocation limit
+    "volume.new", "volume.from-list", "volume.dims", "volume.type", "volume.box", "volume.set-box",
+    "volume.spacing", "volume.min", "volume.max", "volume.copy", "volume.fill", "volume.sample",
+    "volume.sub", "volume.to-list"};
 } // namespace
 
 std::span<const char *const> read_lane_builtins() { return kReadLaneBuiltins; }

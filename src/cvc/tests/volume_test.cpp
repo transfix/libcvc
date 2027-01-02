@@ -167,6 +167,38 @@ TEST_F(VolumeTest, InterpolationMidpoint) {
   EXPECT_NEAR(mid, 1.0, 0.01);
 }
 
+// An axis one voxel thick has a span of 0: its voxel is the value all along it.
+TEST_F(VolumeTest, InterpolationAcrossASingleSlice) {
+  volume vol(ctx, dimension(3, 3, 1), Float, bounding_box(0.0, 0.0, 0.0, 2.0, 2.0, 1.0));
+  vol(1, 1, 0, 4.0);
+  for (const double z : {0.0, 0.25, 1.0}) {
+    EXPECT_DOUBLE_EQ(vol.interpolate(1.0, 1.0, z), 4.0) << z;
+    EXPECT_DOUBLE_EQ(vol.interpolate(0.5, 1.0, z), 2.0) << z;
+    EXPECT_DOUBLE_EQ(vol.interpolate(2.0, 2.0, z), 0.0) << z;
+  }
+  volume one(ctx, dimension(1, 1, 1), Float, bounding_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0));
+  one(0, 0, 0, 3.0);
+  EXPECT_DOUBLE_EQ(one.interpolate(0.5, 0.5, 0.5), 3.0);
+}
+
+// A buffer handed to a volume is its voxels, not a copy of them.
+TEST_F(VolumeTest, TakesOverABuffer) {
+  boost::shared_array<unsigned char> buffer(new unsigned char[8]());
+  buffer[7] = 9;
+  const unsigned char *raw = buffer.get();
+  volume vol(ctx, std::move(buffer), dimension(2, 2, 2), UChar,
+             bounding_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0));
+  EXPECT_EQ(static_cast<const volume &>(vol).data_ptr(), raw);
+  EXPECT_TRUE(vol.is_unique());
+  EXPECT_EQ(vol(1, 1, 1), 9.0);
+  EXPECT_EQ(vol.max(), 9.0);
+  const volume other(vol);
+  EXPECT_FALSE(vol.is_unique());
+  vol(0, 0, 0, 1.0); // copies first
+  EXPECT_EQ(other(0, 0, 0), 0.0);
+  EXPECT_EQ(vol(1, 1, 1), 9.0);
+}
+
 TEST_F(VolumeTest, InterpolationOutOfBounds) {
   volume vol(ctx, dimension(5, 5, 5), Float, bounding_box(0.0, 0.0, 0.0, 4.0, 4.0, 4.0));
   vol.fill(1.0);

@@ -27,6 +27,7 @@
 #include <cvc/state/state_exec/exceptions.h>      // dsl_error
 #include <cvc/state/state_exec/intrinsics.h>      // resolve_channel_key (S2b.6)
 #include <cvc/state/state_exec/scheduler.h>       // the sync scheduler cvc exec runs a script on
+#include <cvc/state/state_exec/stdlib.h>          // the volume module
 #include <cvc/state/state_exec/types.h>
 #include <cvc/volume/point_classes.h> // data-save's point_classes
 #include <cvc/volume/volume.h>        // data-put's volume
@@ -2705,6 +2706,23 @@ TEST(AriadneLivePrints, ABoundChildsPrintGoesToItsChannelNotToThePrintQueue) {
 }
 
 // IO-2 (6.1): the read lane has no stdio verbs: no print, eprint, read-line, (stdio) or spawn.
+// Every volume.* function (volume_value.h): none changes what the expression doesn't hold. A voxel
+// is written with set-at, which stays off.
+TEST(AriadneReadLane, HasTheVolumeFunctions) {
+  const auto &lane = cvc::ariadne::read_lane_builtins();
+  const auto has = [&](const std::string &name) {
+    return std::any_of(lane.begin(), lane.end(), [&](const char *have) { return name == have; });
+  };
+  const std::vector<std::string> fns = cvc::state_exec::stdlib_registry().list_functions("volume");
+  EXPECT_GE(fns.size(), 12u);
+  for (const std::string &name : fns)
+    EXPECT_TRUE(has(name)) << name;
+  EXPECT_TRUE(has("volume.new"));
+  EXPECT_TRUE(has("volume.from-list"));
+  for (const char *writes : {"set-at", "incr-at", "fetch-incr-at", "<-"})
+    EXPECT_FALSE(has(writes)) << writes;
+}
+
 TEST(AriadneReadLane, HasNoStdioVerbs) {
   for (const char *name :
        {"print", "eprint", "read-line", "stdio", "spawn-opts", "spawn-isolated-opts"})
