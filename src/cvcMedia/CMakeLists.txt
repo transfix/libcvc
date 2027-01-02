@@ -28,8 +28,8 @@ endif()
 get_filename_component(_CVCMEDIA_INC "${CMAKE_CURRENT_SOURCE_DIR}/../../inc" ABSOLUTE)
 
 add_library(cvcMedia playback/audio_output.cpp playback/audio_stream_player.cpp
-                     player/ffmpeg_player.cpp player/media_decoder.cpp record/video_writer.cpp
-                     web_audio.cpp)
+                     player/ffmpeg_player.cpp player/media_decoder.cpp player/speech_decoder.cpp
+                     record/video_writer.cpp web_audio.cpp)
 add_library(cvc::cvcMedia ALIAS cvcMedia)
 # The decoder alone (cvc/media/decoder.h): cvc and FFmpeg, no SDL3 and no sound device, for a
 # process that decodes for another to present (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7).
@@ -252,6 +252,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT CVC_MEDIA_NO_I
   install(DIRECTORY "${_CVCMEDIA_INC}/cvc/media/playback" DESTINATION include/cvc/media
           FILES_MATCHING PATTERN "*.h")
   install(FILES "${_CVCMEDIA_INC}/cvc/media/player.h" "${_CVCMEDIA_INC}/cvc/media/decoder.h"
+                "${_CVCMEDIA_INC}/cvc/media/speech_decoder.h"
                 "${_CVCMEDIA_INC}/cvc/media/video_writer.h" "${_CVCMEDIA_INC}/cvc/media/web_audio.h"
           DESTINATION include/cvc/media)
   install(EXPORT cvcMediaTargets NAMESPACE cvc:: FILE cvcMediaTargets.cmake
@@ -296,6 +297,14 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
     CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
   add_test(NAME cvcmedia_decoder COMMAND cvcmedia_decoder)
   set_tests_properties(cvcmedia_decoder PROPERTIES TIMEOUT 60)
+  # The speech service's decoder (cvc/media/speech_decoder.h) on the same media: their sound alone,
+  # one channel at 48 kHz.
+  add_executable(cvcmedia_speech_decoder test/cvcmedia_speech_decoder.cpp)
+  target_link_libraries(cvcmedia_speech_decoder PRIVATE cvcMedia)
+  target_compile_definitions(cvcmedia_speech_decoder PRIVATE
+    CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
+  add_test(NAME cvcmedia_speech_decoder COMMAND cvcmedia_speech_decoder)
+  set_tests_properties(cvcmedia_speech_decoder PROPERTIES TIMEOUT 60)
   # The decoder in ari-sandbox-media, presented here (SH17d-7b): what it decodes there equals what
   # it decodes here, and a player plays it.
   if(TARGET ari-sandbox-media)

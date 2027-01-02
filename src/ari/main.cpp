@@ -85,6 +85,7 @@
 #include <cvc/ariadne/media_player.h> // §5.13 the play policy (--media-play)
 #ifdef ARI_MEDIA
 #include <cvc/media/player.h> // ari-media: cvcMedia's FFmpeg + SDL3 player
+#include <cvc/media/speech_decoder.h>
 #endif
 #ifdef ARI_MEDIA
 #include <cvc/media/playback/audio_output.h> // ari-media: sound through SDL3's audio subsystem
@@ -458,6 +459,7 @@ cvc::ariadne::TermGraphics probe_terminal(cvc::ariadne::FtxuiBackend &backend,
 void setup_media(cvc::app &app, const cvc::ariadne::HostOptions &o) {
 #ifdef ARI_MEDIA
   cvc::media::register_ariadne_player(app);
+  cvc::media::register_speech_decoder(app); // speech.transcribe of MP3, Ogg, a video's sound ...
 #endif
 #ifdef __EMSCRIPTEN__
   cvc::ariadne::media::register_browser_player(app); // ari.html: the page's <video> / <audio>

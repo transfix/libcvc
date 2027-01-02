@@ -5946,15 +5946,18 @@ action, not `init:`.
 
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
-| `file-pick` (async) | [`{accept multiple title dir}`] | a list of `{handle name size type}`; `()` when the user cancels | a picker already open; 256 handles held; no window |
+| `file-pick` (async) | [`{accept multiple title dir}`] | a list of `{handle name size type uri}`; `()` when the user cancels | a picker already open; 256 handles held; no window |
 | `file-dialog` (async) | [`{accept multiple title dir}`] | as `file-pick`'s, from the Runtime's own file dialog within the document's file access | bad options; 256 handles held; no window; a sandboxed document with no files of its own |
 | `message-box` (async) | text [`{title kind buttons input password}`] | the label of the button pressed; `""` for the box's close button | bad arguments; no window |
-| `file-info` | handle | `{handle name size type}`, or nil | |
+| `file-info` | handle | `{handle name size type uri}`, or nil | |
 | `file-forget` | handle | true when the handle was held, which it drops | |
 | `save-url` (async) | url [`{name mime auth}`] | `{ok cancelled name size error}` | bad arguments; the document gone |
 
 - A handle names one picked file, for the document that picked it. `http-upload` sends one, and
   `data-open` reads one into a dataset.
+- `uri` is the same file as a URI, `picked://N/<name>` for the handle `file:N`, for what takes a URI
+  (a `video:` or `audio:` widget, `speech.transcribe`). The `picked` scheme reads it whole, up to
+  1 GiB, while the handle is held; natively only (in a page, read a picked file with `file-read`).
 - `file-dialog` and `message-box` open one of the Runtime's dialogs (§5.32 of the guide): modal,
   stacked over any open before, closed unanswered when the program is killed. `message-box`'s
   `input` is a key in the program's scope, which its text field edits as the user types.
@@ -6566,10 +6569,20 @@ thread: a document whose programs run in a worker group does not get these forms
 `NameError`).
 
 Speech to text and text to speech, through the providers the host has: an engine on this device,
-in the browser, or on the room's server. In SP0 the only provider is a fake one for tests. A host
-gets it when its environment has `CVC_SPEECH_FAKE=1`: it hears each sound in a recording as
-"sound N", and speaks each piece of text as a tone, 0.06 s per character. Engines come with SP1 and
-SP2. **Guide:** [ARIADNE_SPEECH.md](roadmap/ARIADNE_SPEECH.md).
+in the browser, or on the room's server. **Guide:** [ARIADNE_SPEECH.md](roadmap/ARIADNE_SPEECH.md).
+
+- `native` (SP1), on this device, in every native host: whisper.cpp's `whisper-server` hears and
+  audio.cpp's `audiocpp_server` speaks, each a program of its own that the host starts on the
+  first request, on 127.0.0.1 and a free port, and stops when it has been idle 5 minutes or the
+  host ends. The host looks for them in the cvcpkg prefixes `CVC_SPEECH_PREFIX` names (`;`
+  between them on Windows, `:` elsewhere), then in its own prefix: each engine is the first found
+  (`bin/whisper-server`, `libexec/audio-cpp/audiocpp_server`), and its models are those in any of
+  them (`share/whisper-cpp/models/ggml-*.bin`, `share/audio-cpp/models`). A model's id is its package's
+  name less the `whisper-cpp-model-` or `audio-cpp-model-` prefix. The provider is there when one
+  engine and one of its models are; `CVC_SPEECH_NATIVE=0` turns it off. Its `speech.caps` entry
+  names the engines and prefixes found, whether each runs on the GPU, and where their logs are.
+- `fake`, for tests, when the host's environment has `CVC_SPEECH_FAKE=1`: it hears each sound in a
+  recording as "sound N", and speaks each piece of text as a tone, 0.06 s per character.
 
 | Verb | Arguments | Result |
 |---|---|---|
@@ -6591,9 +6604,12 @@ SP2. **Guide:** [ARIADNE_SPEECH.md](roadmap/ARIADNE_SPEECH.md).
 - A recording's SOURCE is `(dict "file" H)` with H a handle from `file-pick` (`"file:N"`, or its
   dict), a `file-pick` dict itself, `(dict "bytes" B "type" T "name" N)` with B bytes (an
   `http-request` body), or `(dict "uri" U)`. A `speech://` URI is a clip `speech.say` kept; an
-  `http:` or `https:` URI is refused: fetch it with `http-request` and pass its body. In SP0 the
-  recording must be a WAV file (8-, 16-, 24- or 32-bit PCM, or 32-bit float; its channels are
-  averaged); other formats come with SP1's decoder.
+  `http:` or `https:` URI is refused: fetch it with `http-request` and pass its body. A WAV file
+  (8-, 16-, 24- or 32-bit PCM, or 32-bit float; its channels are averaged) is read everywhere.
+  `arigl`, `ariglx` and `ari-media` also decode the other formats FFmpeg reads, and a video
+  file's sound, with cvcMedia (MP3, Ogg, Opus, FLAC, AAC/M4A, MP4, MOV, MKV, WebM), up to four
+  hours of it; elsewhere another format is a failed job, "... is not a WAV file". A picked file's
+  `picked://` URI (§ Files) is a SOURCE too.
 - Live audio is a stream: `(dict "stream" TOKEN)`, TOKEN as `stream-open` gave it, an f32 audio
   stream such as the conference component's `mic_token`. `speech-listen` takes one of the stream's
   subscriber places, so the stream must be opened with one more `expected_subscribers` than its

@@ -57,6 +57,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -117,6 +118,21 @@ std::string wav_bytes(const pcm &audio);
 bool read_wav(std::string_view bytes, pcm &out, std::string *why = nullptr);
 // Whether BYTES start as a WAV file does.
 bool looks_like_wav(std::string_view bytes);
+
+// A recording in another format (MP3, Ogg, FLAC, M4A, or a video's sound), decoded a piece at a
+// time so a long one doesn't hold the scheduler thread. The host's decoder makes these: cvcMedia's,
+// with FFmpeg (cvc/media/speech_decoder.h), which ari and arigl register.
+class audio_decoder {
+public:
+  virtual ~audio_decoder() = default;
+  // Decode on: mono samples at rate() are appended to OUT. False once all of it was given.
+  virtual bool step(std::vector<float> &out) = 0;
+  virtual int rate() const = 0;
+  virtual double duration() const { return 0.0; } // seconds; 0 when the file does not say
+};
+// Opens BYTES (a whole file): a decoder, or null with WHY in a few words ("no sound in it").
+using audio_decoder_factory =
+    std::function<std::unique_ptr<audio_decoder>(std::string bytes, std::string &why)>;
 
 // ---- text ----
 
@@ -257,6 +273,30 @@ public:
 //   - The option "fail" (a string) makes a request fail with it, at its first pump.
 std::shared_ptr<provider> make_fake_provider();
 
+// The native provider (SP1): speech on this device with the engines cvcpkg installs, each run as a
+// program of its own on loopback (native_provider.cpp).
+//   - speech to text: whisper.cpp's whisper-server (the whisper-cpp or whisper-cpp-cuda package)
+//     with the whisper-cpp-model-* packages; text to speech: audio.cpp's audiocpp_server
+//     (audio-cpp or audio-cpp-cuda) with the audio-cpp-model-* packages that need no reference
+//     voice. A model's id is its package's name without that prefix ("large-v3-turbo-q5-0",
+//     "kokoro-82m-q8-0").
+//   - It looks in the prefixes ROOTS names, or else on CVC_SPEECH_PREFIX (a path list, ';' on
+//     Windows and ':' elsewhere) and then the host's own prefix.
+//   - An engine starts at its first request, stops after IDLE_S unused, and dies with the host. Its
+//     output goes to LOG_DIR (default: <temp>/cvc-speech).
+//   - Live listening sends each utterance (found by its level) as it grows and when it ends.
+// Null when it found no engine with a model, and in a build that runs none (a browser, WASI, no
+// HTTP client). register_speech_intrinsics adds it unless CVC_SPEECH_NATIVE=0.
+struct native_options {
+  std::vector<std::string> roots;
+  std::string log_dir;
+  double idle_s = 300.0;
+  // Tests: an engine already answering at this base URL ("http://127.0.0.1:PORT") is used and no
+  // program is started; its models are still found under the roots.
+  std::string asr_url, tts_url;
+};
+std::shared_ptr<provider> make_native_provider(const native_options &o = {});
+
 // ---- choosing where a request runs ----
 
 // What the policy allows (ARIADNE_SPEECH.md §8): the user's choices and the room's.
@@ -315,6 +355,10 @@ public:
   // Every provider's models for TASK, each with its provider and where.
   std::vector<model_info> models(const std::string &task) const;
 
+  // The host's decoder for recordings that are not WAV (null: WAV only).
+  void set_decoder(audio_decoder_factory f);
+  audio_decoder_factory decoder() const;
+
   // Keep AUDIO as a clip: its URI, "speech://clip/<n>"; "" when the clips are full (kClipsMax, or
   // kClipBytesMax of samples), with why.
   std::string keep_clip(pcm audio, std::string *why = nullptr);
@@ -349,6 +393,7 @@ public:
 private:
   mutable std::mutex _mu;
   std::vector<std::shared_ptr<provider>> _providers;
+  audio_decoder_factory _decoder;
   std::map<std::string, pcm> _clips;
   std::size_t _clip_bytes = 0;
   std::uint64_t _next_clip = 1;

@@ -13065,10 +13065,11 @@ what the user chose, and it reads nothing from the disk itself.
 
 **`(file-pick [OPTS])`**, and `file-pick-async`. The program waits (parks) until the user picks or
 cancels, and the frames go on meanwhile. The wait is an I/O call: it costs one step, however long
-the user takes. It returns a list with one dict per file, `{handle name size type}`, and an
+the user takes. It returns a list with one dict per file, `{handle name size type uri}`, and an
 empty list when the user cancelled. `name` is the file's own name, without its folder. `type` is
 its MIME type: the browser's, or else guessed from the extension (`application/octet-stream`
-when unknown). The options (an unknown one is an error):
+when unknown). `uri` (`picked://N/<name>`) names the same file for what takes a URI, such as a
+`video:` widget playing the video picked (natively; in a page, read it with `file-read`). The options (an unknown one is an error):
 
 | option | what |
 |---|---|

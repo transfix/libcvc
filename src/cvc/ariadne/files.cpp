@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cvc/ariadne/files.h>
+#include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
 #include <filesystem>
 #include <fstream>
@@ -272,6 +273,63 @@ std::size_t PickedFiles::size() const {
 }
 
 PickedFiles &picked_files(cvc::app &app) { return app.slot<PickedFiles>(); }
+
+std::string picked_uri(const std::string &handle, const std::string &name) {
+  if (handle.rfind("file:", 0) != 0)
+    return std::string();
+  std::string uri = "picked://" + handle.substr(5) + "/";
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  for (unsigned char c : name) {
+    if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+      uri += static_cast<char>(c);
+    } else {
+      uri += '%';
+      uri += kHex[c >> 4];
+      uri += kHex[c & 15];
+    }
+  }
+  return uri;
+}
+
+void register_picked_uri_handler(cvc::app &app) {
+  if (has_uri_handler(app, "picked"))
+    return;
+  register_uri_handler(app, "picked", [&app](const Uri &u, const std::string &) {
+    UriResult r;
+    const std::string n = u.path.substr(0, u.path.find('/'));
+    if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) {
+      r.error = u.raw + ": not a picked file's URI (picked://N/name)";
+      return r;
+    }
+    const std::shared_ptr<FileSource> f = picked_files(app).find("file:" + n);
+    if (!f) {
+      r.error = u.raw + ": no file is held as file:" + n + " (it was forgotten)";
+      return r;
+    }
+    if (f->reads_async()) {
+      r.error = u.raw + ": a file a page's picker gave is read with file-read";
+      return r;
+    }
+    if (f->size() > kPickedUriMax) {
+      r.error = u.raw + ": " + f->name() + " is larger than " +
+                std::to_string(kPickedUriMax >> 20) + " MiB";
+      return r;
+    }
+    std::string bytes, error;
+    f->read(0, static_cast<std::size_t>(f->size()), [&](std::string b, std::string e) {
+      bytes = std::move(b);
+      error = std::move(e);
+    });
+    if (!error.empty()) {
+      r.error = f->name() + ": " + error;
+      return r;
+    }
+    r.ok = true;
+    r.content = std::move(bytes);
+    r.canonical = u.raw;
+    return r;
+  });
+}
 
 #ifdef __EMSCRIPTEN__
 
