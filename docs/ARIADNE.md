@@ -9451,9 +9451,9 @@ processes.max                the most such processes at once (16); past it, a do
                              refused, naming it
 ```
 
-The shell's Settings window shows them under *Sandboxed documents*: *Run each in a process of its
-own* (*Where this computer can isolate it*, *Always*, *Never*), *Refuse documents that would run not
-isolated*, and the limit. `confined` is a value of its own, not the platform's answer written down,
+The shell's Settings window shows them under *Sandboxed documents*: *Own process* (*Where
+this computer can isolate it*, *Always*, *Never*), *Refuse documents that would run not isolated*,
+and the limit. `confined` is a value of its own, not the platform's answer written down,
 so a platform whose confinement arrives turns it on. The earlier Settings had a checkbox here,
 which wrote its default, `0`, the first time it was drawn, so a kept `0` was nobody's choice: the
 first load with kept settings reads a kept `0` as `confined`, once, and keeps the mark

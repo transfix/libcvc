@@ -436,7 +436,7 @@ windows:
         args: { id: appearance, at: shell.appearance, to: shell.settings.appearance }
       - separator
       - text: Main window
-      - radio: Shows
+      - combo: Shows
         bind: shell.settings.main_window.show
         options: [A 3D scene, A picture, A video, A colour, A gradient]
         values: [scene, image, video, color, gradient]
@@ -524,13 +524,13 @@ windows:
       - app_settings: main_window
       - separator
       - text: Applications
-      - radio: May take over the main window
+      - combo: May take over the main window
         bind: shell.settings.main_window.override
         options: [Never, Ask me, Always]
         values: [never, ask, always]
         def: ask
       # ARIADNE_SHELL_SH18b.md 3 whether one holding request.main_window may change its look.
-      - radio: May change the main window
+      - combo: May change the main window
         bind: shell.settings.main_window.change
         options: [Never, Ask me, Always]
         values: [never, ask, always]
@@ -543,7 +543,7 @@ windows:
       # ARIADNE_SHELL.md 4.12, 4.13 how a document from a file or the network opens (the slot's
       # opening: reads these each time one opens). Kept for the run.
       - text: Opening documents
-      - radio: Open
+      - combo: Open
         bind: shell.settings.opening.open
         options: [Any file or link, Only catalog applications]
         values: [any, catalog]
@@ -573,7 +573,7 @@ windows:
       # it on; a choice that is not the platform's would be kept as one. And whether a document
       # that would run not isolated is refused. Kept across runs with the rest of shell.settings.
       - text: Sandboxed documents
-      - radio: Run each in a process of its own
+      - combo: Own process
         bind: shell.settings.processes.own
         options: [Where this computer can isolate it, Always, Never]
         values: [confined, "1", "0"]

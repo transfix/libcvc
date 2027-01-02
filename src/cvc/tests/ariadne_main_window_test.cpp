@@ -2661,15 +2661,15 @@ TEST(MainWindowFrontCanvas, ItShowsItsShapesTipInFront) {
 // ---- a picture or a video chosen on the shell's Settings page ----------------------------------
 // Joe (2026-12-08): on the real shell's Settings window, a picture or a video pasted into the Main
 // window page's field never showed, where a colour and a gradient did. These drive that page as a
-// user does (its Shows radio, then the field, committed as Enter or leaving it commits it), and
+// user does (its Shows choice, then the field, committed as Enter or leaving it commits it), and
 // check the picture the main window hands the backend is the file's or the link's.
 
 namespace {
 
-// The Settings window's radio and fields answer with what the test set, once; every picture
+// The Settings window's choices and fields answer with what the test set, once; every picture
 // published to it is kept, so the one the main window draws can be checked.
 struct SettingsBackend : RecordingBackend {
-  std::map<std::string, int> picking;        // a radio's label -> the option picked
+  std::map<std::string, int> picking;        // a choice's label -> the option picked
   std::map<std::string, std::string> typing; // a field's label -> the text committed in it
   std::map<std::string, cvc::image> images;  // published pictures, by name
 
@@ -2830,7 +2830,7 @@ struct RealShell {
   std::string mirror(const std::string &l) {
     return peek(app, "ui.shell.ariadne.main_window." + l);
   }
-  // What the page's Shows radio offers, in order (shell.ari's values:).
+  // What the page's Shows choice offers, in order (shell.ari's values:).
   static int option(const std::string &show) {
     const char *values[] = {"scene", "image", "video", "color", "gradient"};
     for (int i = 0; i < 5; ++i)
@@ -2838,7 +2838,7 @@ struct RealShell {
         return i;
     return -1;
   }
-  // Pick `show` on the Shows radio, then commit `text` in the field labelled `field`, as a user
+  // Pick `show` in the Shows choice, then commit `text` in the field labelled `field`, as a user
   // does: a frame for each, and the leaves are the page's to write.
   void choose(const std::string &show, const std::string &field, const std::string &text) {
     be.picking["Shows"] = option(show);
@@ -3332,6 +3332,159 @@ TEST(MainWindowLook, TheRealShellAsksAndPutsBackInATerminal) {
   EXPECT_NE(peek(app, "ui.shell.shell.settings.main_window.show"), "color") << "the look before";
   screen = be.render_to_string(rt, kW, kH);
   EXPECT_EQ(screen.find("Put back"), std::string::npos) << screen;
+}
+
+// ARIADNE_SHELL.md 4.14 the Settings window's choices are combo boxes, a line each. On the real
+// shell.ari, at the size its window opens at, in `ari`'s own windows and in the ones tvision
+// frames, with the keyboard alone: Tab reaches each one, every option it can show fits on its line,
+// its list shows all its options wherever the page is scrolled to, and Down and Enter pick one.
+namespace {
+struct SettingsChoice {
+  const char *label;
+  const char *key;                                            // under the shell's prefix
+  std::vector<std::pair<const char *, const char *>> options; // as shown -> as stored
+};
+const std::vector<SettingsChoice> kSettingsChoices = {
+    {"Mode",
+     "shell.appearance.mode",
+     {{"Dark", "dark"}, {"Light", "light"}, {"Follow the system", "system"}}},
+    {"Shows",
+     "shell.settings.main_window.show",
+     {{"A 3D scene", "scene"},
+      {"A picture", "image"},
+      {"A video", "video"},
+      {"A colour", "color"},
+      {"A gradient", "gradient"}}},
+    {"May take over the main window",
+     "shell.settings.main_window.override",
+     {{"Never", "never"}, {"Ask me", "ask"}, {"Always", "always"}}},
+    {"May change the main window",
+     "shell.settings.main_window.change",
+     {{"Never", "never"}, {"Ask me", "ask"}, {"Always", "always"}}},
+    {"Open",
+     "shell.settings.opening.open",
+     {{"Any file or link", "any"}, {"Only catalog applications", "catalog"}}},
+    {"Own process",
+     "shell.settings.processes.own",
+     {{"Where this computer can isolate it", "confined"}, {"Always", "1"}, {"Never", "0"}}},
+    // Last: the theme's colours change how the focus is drawn.
+    {"In a terminal",
+     "shell.appearance.terminal",
+     {{"Use the terminal's colours", "own"}, {"Use the theme's colours", "theme"}}},
+};
+
+// The real shell with its Settings window open, in a 100 x 45 terminal.
+struct SettingsTerminal {
+  explicit SettingsTerminal(bool hosted_) : hosted(hosted_), be(options(hosted_)) {}
+  static FtxuiBackend::Options options(bool hosted) {
+    FtxuiBackend::Options o;
+    o.hosted = hosted;
+    return o;
+  }
+  // Draw a frame: `text` what the window shows, `marked` the same with an ESC wherever the
+  // colours or the attributes change (the focus).
+  void draw() {
+    marked = be.render_to_string(rt(), 100, 45, /*ansi=*/true);
+    if (hosted) {
+      marked.clear();
+      for (const FtxuiBackend::HostedWindow &w : be.hosted_windows())
+        if (w.title == "Settings")
+          id = w.id;
+      for (const std::vector<TermCell> &row : be.render_window(id, 58, 34)) {
+        bool inverted = false;
+        for (const TermCell &c : row) {
+          if (c.inverted != inverted)
+            marked += "\x1b[m";
+          inverted = c.inverted;
+          marked += c.ch;
+        }
+        marked += "\n";
+      }
+    }
+    text.clear();
+    for (std::size_t i = 0; i < marked.size(); ++i)
+      if (marked[i] != '\x1b')
+        text += marked[i];
+      else
+        while (i < marked.size() && !std::isalpha(static_cast<unsigned char>(marked[i])))
+          ++i;
+  }
+  void key(const char *name) {
+    const TermEvent e = TermEvent::key_event(name);
+    hosted ? be.feed_window(rt(), id, e) : be.feed(rt(), e);
+    rt().drain();
+    draw();
+  }
+  bool shows(const std::string &s) const { return text.find(s) != std::string::npos; }
+  Runtime &rt() { return art.runtime(); }
+
+  bool hosted;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  FtxuiBackend be;
+  std::string id, marked, text;
+};
+
+void pick_every_setting_with_the_keyboard(bool hosted) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir(hosted ? "ariadne_settings_hosted" : "ariadne_settings_terminal");
+  const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+  SettingsTerminal t(hosted);
+  t.art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  t.art.set_backend(t.be);
+  t.art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);
+  for (const std::string &w : t.art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  put(t.app, "ui.shell.tree.settings.open", "1");
+  put(t.app, "ui.shell.tree.settings.raise", "1");
+  ASSERT_TRUE(term_until(t.be, t.rt(), 100, 45, [&] {
+    t.draw();
+    return t.shows("Mode: < ");
+  })) << t.text;
+  for (const SettingsChoice &c : kSettingsChoices) {
+    SCOPED_TRACE(c.label);
+    const std::string key = std::string("ui.shell.") + c.key, line = std::string(c.label) + ": ";
+    for (int i = 0; i < 80 && t.marked.find(line + "\x1b") == std::string::npos; ++i)
+      t.key("Tab");
+    ASSERT_NE(t.marked.find(line + "\x1b"), std::string::npos) << "Tab never reached it\n"
+                                                               << t.text;
+    const int n = static_cast<int>(c.options.size());
+    int at = 0;
+    while (at < n && peek(t.app, key) != c.options[at].second)
+      ++at;
+    ASSERT_LT(at, n) << key << " holds " << peek(t.app, key);
+    for (int i = 0; i < n; ++i) { // Right steps through them, back to where it began
+      EXPECT_TRUE(t.shows(line + "< " + c.options[at].first + " >")) << t.text;
+      t.key("Right");
+      at = (at + 1) % n;
+      EXPECT_EQ(peek(t.app, key), c.options[at].second);
+    }
+    t.key("Return"); // its list
+    for (const auto &o : c.options)
+      EXPECT_TRUE(t.shows("\xE2\x94\x82 " + std::string(o.first) + " ")) << o.first << "\n"
+                                                                         << t.text;
+    for (int i = at; i < n - 1; ++i)
+      t.key("Down");
+    t.key("Return");
+    EXPECT_EQ(peek(t.app, key), c.options.back().second);
+    EXPECT_TRUE(t.shows(line + "< " + c.options.back().first + " >")) << t.text;
+  }
+}
+} // namespace
+
+TEST(SettingsChoices, EachFitsAndIsPickedWithTheKeyboardInATerminal) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  pick_every_setting_with_the_keyboard(/*hosted=*/false);
+}
+
+TEST(SettingsChoices, EachFitsAndIsPickedWithTheKeyboardInAWindowTvisionFrames) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  pick_every_setting_with_the_keyboard(/*hosted=*/true);
 }
 
 // SH18b 9.2: image.auth and video.auth name a credential, as an image:'s auth: does; anything else

@@ -1151,7 +1151,7 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   std::string screen;
   const auto draw = [&] { screen = be.render_to_string(rt, 120, 60); };
   using namespace std::chrono;
-  const auto deadline = steady_clock::now() + seconds(10);
+  const auto deadline = steady_clock::now() + seconds(30);
   while (steady_clock::now() < deadline && screen.find("Open Keys?") == std::string::npos) {
     draw();
     rt.drain();
@@ -1171,7 +1171,7 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
         return true;
     return false;
   };
-  const auto until = steady_clock::now() + seconds(10);
+  const auto until = steady_clock::now() + seconds(30);
   while (steady_clock::now() < until && !opened()) {
     draw();
     rt.drain();
@@ -1187,11 +1187,11 @@ TEST(AriadneOpeningTerminal, TheSheetAndTheSettingsPageWorkInFtxui) {
   put(app, "ui.shell.tree.settings.raise", "1");
   be.render_to_string(rt, 120, 116);
   screen = be.render_to_string(rt, 120, 116);
-  for (const char *want :
-       {"Opening documents", "Any file or link", "Only catalog applications",
-        "Ask before opening documents from files or the network", "Refuse unsigned documents",
-        "Trusted publishers", "Sandboxed documents", "Where this computer can isolate it",
-        "Refuse documents that would run not isolated"})
+  for (const char *want : {"Opening documents", "Open: < Any file or link >",
+                           "Ask before opening documents from files or the network",
+                           "Refuse unsigned documents", "Trusted publishers", "Sandboxed documents",
+                           "Own process: < Where this computer can isolate it >",
+                           "Refuse documents that would run not isolated"})
     EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
 }
 

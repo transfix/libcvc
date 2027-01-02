@@ -327,16 +327,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
       "--width@@120@@--height@@90@@--frames@@12@@--no-saved-settings@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json")
   add_test(NAME ari_snapshot_shell_appearance
            COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>" "-DARGS=snapshot@@${_shell_look}"
-                   "-DEXPECT1=High contrast" "-DEXPECT2=Follow the system"
-                   "-DEXPECT3=Use the theme's colours" "-DEXPECT4=Text on windows: "
+                   "-DEXPECT1=High contrast" "-DEXPECT2=Mode: < Dark >"
+                   "-DEXPECT3=In a terminal: < Use the terminal's colours >"
+                   "-DEXPECT4=Text on windows: "
                    "-DEXPECT5=Install a theme from a file" "-DREJECT1=Revert"
                    "-DREJECT2=UI size"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   add_test(NAME ari_snapshot_shell_appearance_pick
            COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
-                   "-DARGS=snapshot@@--click@@Slate@@--click@@Use the theme's@@${_shell_look}"
+                   "-DARGS=snapshot@@--click@@Slate@@--click@@Use the terminal's@@--click@@Use the theme's@@${_shell_look}"
                    "-DEXPECT1=[>Slate<]" "-DEXPECT2=[ Revert ]"
-                   "-DEXPECT3=(*) Use the theme's colours" "-DREJECT1=[>Default<]"
+                   "-DEXPECT3=In a terminal: < Use the theme's colours >" "-DREJECT1=[>Default<]"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   # snapshot --click TEXT (host_cli.h): a link followed, then a button pressed, each where it is
   # drawn, as the mouse does (tests/snapshot_click.ari); a TEXT no frame shows fails the snapshot.

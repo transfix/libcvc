@@ -372,7 +372,7 @@ units:
         id: "{id}_mode"
         visible_when: '(= (state-get "{at}.both") "1")'
         children:
-          - radio: Mode
+          - combo: Mode
             bind: "{at}.mode"
             options: [Dark, Light, Follow the system]
             values: [dark, light, system]
@@ -398,7 +398,7 @@ units:
             visible_when: '(= (state-get "{at}.mine.scale") "1")'
             on: (appearance-reset "{at}" "{to}" "scale")
             tooltip: "The size this host starts with"
-      - radio: In a terminal
+      - combo: In a terminal
         bind: "{at}.terminal"
         options: [Use the terminal's colours, Use the theme's colours]
         values: [own, theme]
