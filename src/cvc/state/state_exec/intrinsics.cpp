@@ -2363,7 +2363,7 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
   const send_gate gate = ctx->sched->check_send(key, bytes);
   if (gate == send_gate::closed) {
     const channel_end *end = ctx->sched->channel_closed(key);
-    throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}}));
+    throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}, false}));
   }
   if (gate == send_gate::full)
     throw dsl_exception(stdio_refused_error(verb, key));

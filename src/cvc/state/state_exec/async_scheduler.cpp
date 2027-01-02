@@ -1986,12 +1986,14 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   if (homed_elsewhere(key, nullptr))
     return -1;
   detail::channel_table::entry *found = channels_.find(key);
-  if (found && found->closed)
+  if (found && found->closed) {
+    found->end.again = true;
     return 0;
+  }
   if (!found)
     found = &flow_entry(key);
   found->closed = true;
-  found->end = {code, reason};
+  found->end = {code, reason, false};
   // Every receiver parked on it (none waits while messages are queued): nil after done, else a
   // raise at its receive; here, and in the groups whose receivers subscribed here. Each raise
   // gets its own error: a raise writes its traceback and cause into the one it throws.

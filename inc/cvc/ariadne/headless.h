@@ -66,6 +66,19 @@ struct HeadlessExit {
 /// A program that failed doesn't change the status: its warning says so.
 HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options);
 
+/// What the host says on stderr when not all of stdout was written, a line each, "" when it was or
+/// its reader had left: why a write failed, and how many bytes were lost. `runtime` is the host's
+/// name ("ari"), `written` HeadlessExit's.
+std::string unwritten_output(const std::string &runtime, const cvc::state_exec::stdio_edge &edge,
+                             bool written);
+
+/// The end of a program that ran no loop (a Python program with no document), by the rules of
+/// run_headless's: `ending`, then 2 s for what is left. Says what was lost, and the warnings
+/// nobody took, and takes the stdio back. The exit status: `status`, or 141 for a 0 whose output's
+/// reader had left or could not be written.
+int end_headless(AppRuntime &rt, cvc::state_exec::stdio_edge &edge, const std::string &runtime,
+                 const std::function<void()> &ending, int status);
+
 } // namespace ariadne
 } // namespace cvc
 

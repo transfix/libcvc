@@ -34,6 +34,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <climits> // PATH_MAX
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
@@ -308,6 +309,19 @@ void to_null(int fd) {
   while (::dup2(null, fd) < 0 && errno == EINTR) {
   }
   ::close(null);
+}
+
+// Whether closing `fd` would wait for a write that is still in it. macOS ends the write first
+// where it can, in a pipe or a socket; in a named pipe or a terminal it waits, as long as the
+// reader likes. Only those two have a path there. Elsewhere the write keeps what it writes to.
+bool close_waits(int fd) {
+#if defined(__APPLE__)
+  char path[PATH_MAX];
+  return ::fcntl(fd, F_GETPATH, path) != -1 || errno != EBADF;
+#else
+  (void)fd;
+  return false;
+#endif
 }
 #elif CVC_STDIO_EDGE_THREADS && defined(_WIN32)
 HANDLE os_handle(int fd) {
@@ -1010,15 +1024,22 @@ bool stdio_edge::stuck(stdio_name n) const {
 void stdio_edge::drop_stuck() {
 #if CVC_STDIO_EDGE_THREADS
   const bool drop[2] = {stuck(stdio_name::out), stuck(stdio_name::err)};
+  const bool writing = writer_detached(); // it is still in its write
 #if defined(_WIN32)
-  if (writer_detached())
-    return; // to close the pipe would wait for the write that is still in it
+  if (writing)
+    return; // to close the pipe would wait for that
 #endif
-  for (int i = 0; i < 2; ++i)
-    if (drop[i])
-      to_null(s_->fd_of(i));
-  std::lock_guard<std::mutex> lock(s_->m);
-  s_->out[0].stuck = s_->out[1].stuck = false; // once
+  for (int i = 0; i < 2; ++i) {
+    if (!drop[i])
+      continue;
+#if !defined(_WIN32)
+    if (writing && close_waits(s_->fd_of(i)))
+      continue;
+#endif
+    to_null(s_->fd_of(i));
+    std::lock_guard<std::mutex> lock(s_->m);
+    s_->out[i].stuck = false; // once
+  }
 #endif
 }
 
@@ -1280,13 +1301,15 @@ bool stdio_driver::see_close() {
   // stay the shell's. The edge doesn't own in_fd, so it stays open: a pipe's writer waits once
   // the pipe is full and gets EPIPE only when the process exits, as with a program that stops
   // reading without close(0). A caller that owns fd 0 (cvc exec) can close it after stop_reader.
-  if (!in_closed_ && sched_.channel_closed(pump_.key(stdio_name::in)) != nullptr) {
-    in_closed_ = in_refused_ = true;
-    held_.clear();
-    in_->stop_reader();
-    return true;
-  }
-  return false;
+  if (in_ == nullptr || in_refused_ || pump_.keys().in.empty())
+    return false;
+  const channel_end *const end = sched_.channel_closed(pump_.key(stdio_name::in));
+  if (!end || (in_closed_ && !end->again)) // open, or closed here, at the input's end
+    return false;
+  in_closed_ = in_refused_ = true;
+  held_.clear();
+  in_->stop_reader();
+  return true;
 }
 
 bool stdio_driver::pass() {
@@ -1348,6 +1371,7 @@ std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &io, std::ui
   constexpr double kIdleStepSeconds = 100e-9; // as scheduler::idle_wait counts a wait in steps
   time_budget budget(max_seconds);
   std::uint64_t taken = 0, spent = 0; // steps, and those with what the waits came to
+  std::uint64_t slice = kSliceSteps;
   for (;;) {
     io.pass();
     while (io.output_waits()) { // a full sink: its consumer's time, not the programs'
@@ -1356,30 +1380,20 @@ std::uint64_t run_bounded_with_stdio(scheduler &sched, stdio_driver &io, std::ui
     }
     if (spent >= max_steps || budget.remaining() <= 0.0 || !sched.has_runnable())
       return taken;
-    budget.start();
-    const std::uint64_t t = sched.run_steps(std::min(kSliceSteps, max_steps - spent), std::nullopt);
-    budget.stop(std::max<std::uint64_t>(t, 1));
+    const std::uint64_t t = sched.run_slice(std::min(slice, max_steps - spent), spent, budget);
     taken += t;
-    spent += t;
-    if (t > 0)
+    if (t > 0) {
+      slice = kSliceSteps;
       continue;
-    // Everything waits. Only a deadline ends a wait here, a sleep's or a timed wait's: nothing
-    // sends to this scheduler from outside.
+    }
+    // Everything waits, for longer than a slice. Only a deadline ends a wait here, a sleep's or a
+    // timed wait's: nothing sends to this scheduler from outside. So the next slice covers it,
+    // unless one of the run's bounds comes first: then that slice took no step either.
     const std::optional<clock::time_point> next = sched.next_deadline();
-    if (!next)
+    if (!next || slice > kSliceSteps)
       return taken;
-    const clock::time_point from = clock::now();
-    const double wait = std::min(std::max(0.0, std::chrono::duration<double>(*next - from).count()),
-                                 budget.remaining());
-    if (static_cast<double>(max_steps - spent) * kIdleStepSeconds < wait)
-      return taken; // the steps run out first
-    const std::uint64_t woken = sched.run_steps(std::nullopt, wait);
-    const double waited = std::chrono::duration<double>(clock::now() - from).count();
-    budget.charge_wait(waited);
-    taken += woken;
-    // At least one step is left for what the wait was for, as in run().
-    spent = std::min(spent + woken + static_cast<std::uint64_t>(waited / kIdleStepSeconds),
-                     std::max(spent + woken, max_steps - 1));
+    const double wait = std::chrono::duration<double>(*next - clock::now()).count();
+    slice += 1 + static_cast<std::uint64_t>(std::clamp(wait, 0.0, 1e9) / kIdleStepSeconds);
   }
 }
 

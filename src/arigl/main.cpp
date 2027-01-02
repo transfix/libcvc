@@ -91,6 +91,7 @@
 #include <cvc/ariadne/controls.h> // the control schemes: walk, car, boat (section 18.6)
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/headless.h> // end_headless: a program that loads no document
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
 #include <cvc/ariadne/host_signals.h>
@@ -2893,6 +2894,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     signalRoute.reset(); // the previous handlers
     cam.detach();
     if (edge) { // the last output goes out; what comes after the run writes to stdout itself
+      rt.app_runtime().runtime().end_stdio_waits();
 #ifdef CVC_ARIADNE_PYTHON
       scripting.python->flush_stdio(); // its half line, if it left one
 #endif
@@ -2932,7 +2934,11 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     if (python.loop_ran())
       return status ? status : python.loop_status();
 #endif
-    return status != 0 || !loaded ? status : python.run_loop(after_load);
+    if (status == 0 && loaded)
+      return python.run_loop(after_load);
+    return edge ? ari::end_headless(
+                      rt.app_runtime(), *edge, "arigl", [&python] { python.flush_stdio(); }, status)
+                : status;
   }
 #endif
   if (const int status = load_document(rt, o); status >= 0)

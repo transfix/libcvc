@@ -47,7 +47,8 @@ class _HostBuffer(io.BufferedIOBase):
     (Engine::attach): under a full-screen UI it is the UI's terminal, and under --headless the
     document's pipe. Each line goes to the document's output in that host instead, labelled
     ``[python]`` (ARIADNE.md 9.6), from any thread. While the host takes nothing, before its run
-    and after it, ``original`` gets the bytes as it would have."""
+    and after it, ``original`` gets the bytes as it would have. A program may wrap it again, as
+    ``sys.stdout = io.TextIOWrapper(sys.stdout.buffer, ...)``."""
 
     MAX_TAIL = 4096  # a line's start waits for its end up to here, the longest line a host labels
 
@@ -60,6 +61,7 @@ class _HostBuffer(io.BufferedIOBase):
         self._original = original
         self._tail = b""
         self._lock = threading.Lock()  # the tail's; never held while the host is waited for
+        self.stream = None  # its _HostStream: closed with it, were it let go while this is in use
 
     def taken(self):
         return self._host.takes_stdio()
@@ -87,8 +89,9 @@ class _HostBuffer(io.BufferedIOBase):
         self._give(whole[:cut])
         return len(data)
 
-    def finish(self):
-        """Give what is left of a line with no newline."""
+    def flush(self):
+        """Give what is left of a line with no newline: a prompt, a count."""
+        super().flush()
         with self._lock:
             tail, self._tail = self._tail, b""
         self._give(tail)
@@ -112,15 +115,16 @@ class _HostStream(io.TextIOWrapper):
     def __init__(self, fd, original):
         self.original = original
         self.host = _HostBuffer(fd, original)
+        # Nothing is held here, and so nothing flushes the buffer but who asks for it.
         super().__init__(
-            self.host, encoding="utf-8", errors="backslashreplace", newline="\n", line_buffering=True
+            self.host, encoding="utf-8", errors="backslashreplace", newline="\n", write_through=True
         )
+        self.host.stream = self
 
     def write(self, text):
         if self.original is None or self.host.taken():
             return super().write(text)
         super().flush()
-        self.host.finish()
         return self.original.write(text)
 
     def flush(self):
@@ -130,30 +134,38 @@ class _HostStream(io.TextIOWrapper):
         self.original.flush()
 
 
+def _over_host(stream):
+    """Whether ``stream`` writes to a _HostBuffer: a _HostStream, or a program's own over it."""
+    try:
+        return isinstance(getattr(stream, "buffer", None), _HostBuffer)
+    except ValueError:  # its buffer was detached
+        return False
+
+
 def host_streams(on):
     """Put a _HostStream in sys.stdout and sys.stderr over what each holds, or take them out. The
     engine calls it as it lends Python a runtime whose host has the document's stdio, and as the
-    loan ends."""
+    loan ends. A program's own stream over a _HostBuffer stays: what it gets goes to what was
+    there from then on."""
     for name, fd in (("stdout", 1), ("stderr", 2)):
         stream = getattr(sys, name)
-        if on and not isinstance(stream, _HostStream):
+        if on and not _over_host(stream):
             setattr(sys, name, _HostStream(fd, stream))
-        elif not on and isinstance(stream, _HostStream):
+        elif not on and _over_host(stream):
             try:
                 stream.flush()
-                stream.host.finish()
             except (OSError, ValueError):  # its reader left, or the program closed it
                 pass
-            setattr(sys, name, stream.original)
+            if isinstance(stream, _HostStream):
+                setattr(sys, name, stream.original)
 
 
 def flush_host_streams():
     """Give the host what sys.stdout and sys.stderr hold of a line with no newline: the engine
     calls it as the host's loop ends, while the host still takes it."""
     for stream in (sys.stdout, sys.stderr):
-        if isinstance(stream, _HostStream) and not stream.closed:
+        if _over_host(stream) and not stream.closed:
             stream.flush()
-            stream.host.finish()
 
 
 class _MatplotlibDefault:

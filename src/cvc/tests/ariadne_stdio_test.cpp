@@ -1279,6 +1279,57 @@ TEST(Headless, WhatItsHostGivesLastDoesNotHoldTheExit) {
   }
 }
 
+// A program that ends with the loop never run (a Python one with no document) ends by the same
+// rules: what it wrote has 2 s, a reader that left makes 141 of a 0, and what was lost is said.
+TEST(Headless, AProgramThatRanNoLoopEndsByTheSameRules) {
+  REQUIRE_HOST();
+  struct Case {
+    const char *reader;
+    int status, ends;
+    const char *says;
+  };
+  for (const Case &c :
+       {Case{"reads", 0, 0, ""}, Case{"left", 0, 141, ""}, Case{"left", 3, 3, ""},
+        Case{"stopped", 0, 0, "bytes of output not written: nothing read them\n"}}) {
+    SCOPED_TRACE(std::string(c.reader) + ", status " + std::to_string(c.status));
+    const std::string reader = c.reader;
+    Headless h("no_loop");
+    const Runtime::StdioWriter write = h.doc->art.runtime().stdio_writer("python");
+    if (reader == "left")
+      h.out.close_r();
+    const std::string line = std::string(1000, 'x') + "\n";
+    for (int i = 0; i < 300; ++i)
+      ASSERT_TRUE(write(se::stdio_name::out, line));
+    if (reader == "reads")
+      h.read_all();
+    os_pipe said;
+    int status = -1;
+    {
+      const StderrTo to(said.w);
+      status = end_headless(
+          h.doc->art, *h.edge, "ari", [&] { write(se::stdio_name::out, "half"); }, c.status);
+    }
+    said.close_w();
+    EXPECT_EQ(status, c.ends);
+    const std::string err = slurp(said.r);
+    if (std::string(c.says).empty())
+      EXPECT_EQ(err, "");
+    else
+      EXPECT_NE(err.find(c.says), std::string::npos) << err;
+    if (reader == "stopped")
+      h.end_write();
+    if (reader == "reads") {
+      h.doc.reset();
+      h.edge.reset();
+      h.out.close_w();
+      h.err.close_w();
+      h.join();
+      EXPECT_EQ(h.got.size(), 300 * (line.size() + 9) + 14);
+      EXPECT_EQ(h.got.substr(h.got.size() - 14), "[python] half\n");
+    }
+  }
+}
+
 // S9: the reader of stdout leaves. The printer doesn't fill a queue no one reads: the run ends
 // with SIGPIPE's status, on every system.
 TEST(Headless, AReaderThatLeftEndsTheRun) {

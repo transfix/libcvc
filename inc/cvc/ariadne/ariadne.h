@@ -578,6 +578,10 @@ public:
   // at most 2 s, for the host may be waiting for that thread. A warning says what was dropped.
   using StdioWriter = std::function<bool(cvc::state_exec::stdio_name, std::string_view)>;
   StdioWriter stdio_writer(const std::string &label);
+  // The host's loop has ended, and finish_stdio() comes next: what a stdio_writer is given from now
+  // on the thread that set the stdio waits for no room, which only the reader could make. As much
+  // again as above is kept for finish_stdio(). Until the next set_stdio().
+  void end_stdio_waits();
   // The document asked to quit: no on_tick: of it runs again, not the tick that waits already
   // either (one posted while the program was still in the last). The programs that run go on.
   // Host thread, inside a pump or not.

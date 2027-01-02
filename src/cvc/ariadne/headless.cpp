@@ -6,6 +6,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/headless.h>
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/host_warnings.h>
 #include <cvc/state/state_exec/stdio_edge.h>
 
 namespace cvc {
@@ -16,7 +17,56 @@ constexpr int kSigpipeStatus = 141; // 128 + SIGPIPE's 13, which Windows has no 
 // Frames with nothing left to run before the run ends: a module's own modules open as it is first
 // drawn, one level a frame.
 constexpr int kQuietFrames = 3;
+
+// Once the loop has ended: what writes beside the programs gives its last, then all that is left
+// has `seconds`, whatever came before took. True when it was all written, or its reader had left.
+bool write_the_rest(Runtime &doc, cvc::state_exec::stdio_edge *edge,
+                    const std::function<void()> &ending, double seconds) {
+  using clock = std::chrono::steady_clock;
+  doc.end_stdio_waits();
+  if (ending)
+    ending();
+  const auto until = clock::now() + std::chrono::duration_cast<clock::duration>(
+                                        std::chrono::duration<double>(std::max(0.0, seconds)));
+  const auto left = [&] {
+    return std::max(0.0, std::chrono::duration<double>(until - clock::now()).count());
+  };
+  const bool taken = doc.finish_stdio(left());
+  if (!edge)
+    return taken;
+  edge->set_wake(nullptr);
+  return edge->finish(std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::duration<double>(left()))) &&
+         taken;
+}
 } // namespace
+
+std::string unwritten_output(const std::string &runtime, const cvc::state_exec::stdio_edge &edge,
+                             bool written) {
+  std::string lines;
+  const std::string why = edge.write_error(cvc::state_exec::stdio_name::out);
+  if (!why.empty())
+    lines = runtime + ": stdout: " + why + "\n";
+  if (!written || !why.empty())
+    lines += runtime + ": " + std::to_string(edge.lost_bytes()) + " bytes of output not written" +
+             (why.empty() ? ": nothing read them\n" : "\n");
+  return lines;
+}
+
+int end_headless(AppRuntime &rt, cvc::state_exec::stdio_edge &edge, const std::string &runtime,
+                 const std::function<void()> &ending, int status) {
+  const bool written =
+      write_the_rest(rt.runtime(), &edge, ending, HeadlessOptions().finish_seconds);
+  const bool gone = edge.gone(cvc::state_exec::stdio_name::out); // or a write to it failed
+  edge.drop_stuck();
+  rt.clear_stdio();
+  std::string lines = unwritten_output(runtime, edge, written);
+  for (const std::string &w : rt.take_warnings())
+    lines += labelled_lines(runtime + ": warning", w);
+  if (!lines.empty())
+    LiveWarnings(runtime, std::string(), LiveWarnings::Live::always).say(lines);
+  return status == 0 && gone ? kSigpipeStatus : status;
+}
 
 HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options) {
   using clock = std::chrono::steady_clock;
@@ -92,22 +142,7 @@ HeadlessExit run_headless(AppRuntime &rt, const HeadlessOptions &options) {
   // The applications in processes of their own run the handlers the signal reached there.
   if (from_os)
     doc.finish_signals(options.finish_seconds);
-  if (options.ending)
-    options.ending();
-  // What is left has its own time, whatever those handlers took.
-  const auto until =
-      clock::now() + std::chrono::duration_cast<clock::duration>(
-                         std::chrono::duration<double>(std::max(0.0, options.finish_seconds)));
-  const auto left = [&] {
-    return std::max(0.0, std::chrono::duration<double>(until - clock::now()).count());
-  };
-  how.written = doc.finish_stdio(left());
-  if (options.edge) {
-    options.edge->set_wake(nullptr);
-    how.written = options.edge->finish(std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::duration<double>(left()))) &&
-                  how.written;
-  }
+  how.written = write_the_rest(doc, options.edge, options.ending, options.finish_seconds);
   if (how.signal.empty()) {
     how.status = rt.exit_code();
     if (how.status == 0 && rt.init_failed())

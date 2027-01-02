@@ -2549,12 +2549,15 @@ struct Runtime::Impl {
     struct Queue {
       std::deque<Text> texts;
       std::size_t bytes = 0;
-      bool fits(std::size_t n) const { return texts.empty() || bytes + n <= kBytes; }
+      bool fits(std::size_t n, std::size_t most) const {
+        return texts.empty() || bytes + n <= most;
+      }
     };
     std::mutex m;
     std::condition_variable room; // for a writer on another thread
     Impl *host = nullptr;         // whose sink takes it; null: nobody's
     std::thread::id thread;       // the host's
+    bool ending = false;          // its loop has ended (Runtime::end_stdio_waits)
     Queue queues[2];              // stdout's and stderr's
     std::uint64_t dropped = 0;
     std::uint64_t warn_at = 1;
@@ -2568,6 +2571,7 @@ struct Runtime::Impl {
       std::lock_guard<std::mutex> lock(all->m);
       all->host = host;
       all->thread = std::this_thread::get_id();
+      all->ending = false;
       all->room.notify_all();
     }
     ~GuestsHost() { set(nullptr); }
@@ -2587,6 +2591,9 @@ struct Runtime::Impl {
   GuestsHost guests_; // after what wake() uses: a writer may call it until this has gone
   // The binding a process at `scope` starts with; null with no stdio.
   cvc::state_exec::stdio_ptr stdio_for(const std::string &scope);
+  // The same whether or not a host's stdio is set: what was bound under one keeps its keys once it
+  // is taken back (clear_stdio), and they are emptied into the process's own streams.
+  cvc::state_exec::stdio_ptr ends_for(const std::string &scope);
   // Whether any of `pids` can still go on, on the scheduler they run on (programs_live()).
   bool any_goes_on(cvc::state_exec::async_scheduler &sched, const std::vector<int> &pids) const;
   // `scope` under the document's prefix ("" for the document's own).
@@ -12535,7 +12542,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
 // A move that didn't happen: its programs' stdout and stderr are written here again (IO-3).
 void Runtime::Impl::take_back_stdio(MoveOut &m) {
   for (const std::string &scope : m.stdio)
-    stdio_for(scope);
+    ends_for(scope);
   m.stdio.clear();
 }
 
@@ -21042,9 +21049,11 @@ std::string Runtime::Impl::mount_of(const std::string &scope) const {
 }
 
 cvc::state_exec::stdio_ptr Runtime::Impl::stdio_for(const std::string &scope) {
+  return stdio_on_ ? ends_for(scope) : nullptr;
+}
+
+cvc::state_exec::stdio_ptr Runtime::Impl::ends_for(const std::string &scope) {
   namespace se = cvc::state_exec;
-  if (!stdio_on_)
-    return nullptr;
   ScopeStdio &s = stdio_[scope];
   if (!s.pump) {
     const bool own = scope == prefix;
@@ -21142,10 +21151,15 @@ Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
     if (text.empty())
       return true;
     Guests::Queue &q = g->queues[Guests::index(n)];
-    if (n == se::stdio_name::out && !q.fits(text.size())) {
-      if (std::this_thread::get_id() == g->thread) { // the host's: nobody else empties it
-        Impl &host = *g->host;                       // which goes on this thread alone
-        while (!q.fits(text.size())) {
+    const bool on_host = std::this_thread::get_id() == g->thread;
+    // Once the host's loop has ended, its own last text waits in the queue, past the limit, for
+    // finish_stdio(), whose time has an end; to wait for room here would have none.
+    const bool last = on_host && g->ending;
+    const std::size_t most = last ? 2 * Guests::kBytes : Guests::kBytes;
+    if (n == se::stdio_name::out && !last && !q.fits(text.size(), most)) {
+      if (on_host) {           // nobody else empties it
+        Impl &host = *g->host; // which goes on this thread alone
+        while (!q.fits(text.size(), most)) {
           if (host.pumping_guests_)
             break; // the host's sink wrote here itself: nothing empties it meanwhile
           lock.unlock();
@@ -21161,19 +21175,19 @@ Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
       } else {
         g->host->wake();
         g->room.wait_for(lock, std::chrono::seconds(2),
-                         [&] { return !g->host || q.fits(text.size()); });
+                         [&] { return !g->host || q.fits(text.size(), most); });
         if (!g->host)
           return false;
       }
     }
-    if (!q.fits(text.size())) {
+    if (!q.fits(text.size(), most)) {
       g->dropped += text.size();
       return true;
     }
     q.texts.push_back({label, std::string(text)});
     q.bytes += text.size();
     g->host->wake();
-    if (std::this_thread::get_id() == g->thread) {
+    if (on_host) {
       // On the host's own thread it goes out now, as the sink has room: the loop may not run for a
       // while, or ever (a Python program before its host.run(), or one that raises there).
       Impl &host = *g->host;
@@ -21182,6 +21196,11 @@ Runtime::StdioWriter Runtime::stdio_writer(const std::string &label) {
     }
     return true;
   };
+}
+
+void Runtime::end_stdio_waits() {
+  std::lock_guard<std::mutex> lock(m_->guests_.all->m);
+  m_->guests_.all->ending = true;
 }
 
 bool Runtime::has_stdio() const { return m_->stdio_on_; }
@@ -21277,12 +21296,13 @@ bool Runtime::Impl::runs_in(const std::string &scope) {
 void Runtime::Impl::resume_stdio(const std::vector<std::string> &scopes) {
   for (const std::string &scope : scopes)
     if (runs_in(scope)) {
-      stdio_for(scope);
+      ends_for(scope);
       stdio_resumed_.push_back(scope);
     }
 }
 
 void Runtime::Impl::forget_idle_stdio() {
+  bool released = false;
   for (const std::string &scope : std::exchange(stdio_resumed_, {})) {
     const auto it = stdio_.find(scope);
     if (it == stdio_.end() || runs_in(scope))
@@ -21298,7 +21318,10 @@ void Runtime::Impl::forget_idle_stdio() {
       stdin_unread_ = it->second.driver->take_unread();
     it->second.pump->release();
     stdio_.erase(it);
+    released = true;
   }
+  if (released)
+    declare_flows(); // what channels: says of those names, which went with their keys
 }
 
 void Runtime::set_stdio(DocumentStdio io) {

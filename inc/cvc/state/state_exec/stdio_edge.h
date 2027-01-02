@@ -221,7 +221,9 @@ public:
   bool stuck(stdio_name n) const;
   /// After finish: point each stuck() output's descriptor at the null device, for the rest of the
   /// process. Nothing written there later, by the host or a library in it, then waits for good for
-  /// that reader. For a host whose descriptors are the process's own. Nothing when none is stuck.
+  /// that reader. For a host whose descriptors are the process's own. Nothing when none is stuck,
+  /// nor to one whose close would itself wait for the write still in it: on Windows one finish
+  /// could not cancel, on macOS one to a named pipe or a terminal.
   void drop_stuck();
 
   struct shared;

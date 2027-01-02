@@ -880,6 +880,32 @@ std::unordered_map<int, value_t> scheduler::run(std::optional<uint64_t> max_step
 }
 
 uint64_t scheduler::run_steps(std::optional<uint64_t> max_steps, std::optional<double> max_time) {
+  // max_time is a time_budget: the run's own time, not time its thread spent descheduled.
+  std::optional<time_budget> budget;
+  if (max_time) {
+    budget.emplace(*max_time);
+    budget->start();
+  }
+  uint64_t steps = 0;
+  return run_loop(max_steps, steps, budget ? &*budget : nullptr);
+}
+
+uint64_t scheduler::run_slice(uint64_t max_steps, uint64_t &spent, time_budget &budget) {
+  struct slice { // however it ends (a step's exception too), its time and steps are charged
+    uint64_t &spent;
+    time_budget &budget;
+    uint64_t steps = 0;
+    ~slice() {
+      budget.stop();
+      spent += steps;
+    }
+  } s{spent, budget};
+  budget.start();
+  return run_loop(max_steps, s.steps, &budget);
+}
+
+uint64_t scheduler::run_loop(std::optional<uint64_t> max_steps, uint64_t &steps,
+                             time_budget *budget) {
   // A stop() from before this run is discarded. The clear comes before the release that
   // publishes the run, so a stop() made once is_running() reads true is seen (td B17).
   stop_requested_.store(false, std::memory_order_relaxed);
@@ -894,14 +920,7 @@ uint64_t scheduler::run_steps(std::optional<uint64_t> max_steps, std::optional<d
       chain_valid = false;
     }
   } end_of_run{running_, chain_valid_};
-  uint64_t steps = 0; // the loop's iterations, idle ones included (max_steps counts them)
-  uint64_t taken = 0; // the process steps among them
-  // max_time is a time_budget: the run's own time, not time its thread spent descheduled.
-  std::optional<time_budget> budget;
-  if (max_time) {
-    budget.emplace(*max_time);
-    budget->start();
-  }
+  uint64_t taken = 0; // the process steps among `steps`
 
   // The flag is read with acquire, here and in idle_wait: a run that ends on stop() returns to an
   // owner that may destroy the scheduler at once, and the acquire puts stop()'s store before that.
@@ -922,7 +941,7 @@ uint64_t scheduler::run_steps(std::optional<uint64_t> max_steps, std::optional<d
       ++taken;
       continue;
     }
-    if (!idle_wait(max_steps, steps, budget ? &*budget : nullptr))
+    if (!idle_wait(max_steps, steps, budget))
       break;
   }
   return taken;
@@ -1693,12 +1712,14 @@ bool scheduler::park_sender(int pid, const std::string &key, value_t msg, value_
 int scheduler::close_channel(const std::string &key, const std::string &code,
                              const std::string &reason) {
   detail::channel_table::entry *found = channels_.find(key);
-  if (found && found->closed)
+  if (found && found->closed) {
+    found->end.again = true;
     return 0;
+  }
   if (!found)
     found = &flow_entry(key);
   found->closed = true;
-  found->end = {code, reason};
+  found->end = {code, reason, false};
   // Every receiver parked on it: nil after done, else a raise at its receive.
   std::vector<process *> list;
   procs_.take_receivers(key, list);

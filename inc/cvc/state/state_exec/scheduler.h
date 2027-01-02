@@ -218,6 +218,11 @@ public:
   /// finished process not yet reaped. Returns the process steps it took.
   uint64_t run_steps(std::optional<uint64_t> max_steps = std::nullopt,
                      std::optional<double> max_time = std::nullopt);
+  /// run_steps() for an owner that does something between slices of one run, whose two bounds are
+  /// its own: as run(max_steps, ...) would, for `max_steps` more, adding to `spent` what it took of
+  /// them, its waits included (100 ns a step), and charging the time to `budget`, which is between
+  /// intervals before and after. Returns the process steps it took.
+  uint64_t run_slice(uint64_t max_steps, uint64_t &spent, time_budget &budget);
 
   /// Any thread: end the run loop at its next check, an idle wait included (td 4.12). Not
   /// async-signal-safe: it notifies the idle wait, which takes a lock on POSIX. A stop() with no
@@ -591,6 +596,9 @@ private:
   /// One step of the run loop (step() starts a fresh clock chain). It first applies the lock
   /// port's posts, when there are any (protocol 5.9).
   int step_once();
+  /// The loop run_steps() and run_slice() share: `steps` counts its iterations, idle ones
+  /// included; `budget`, when there is one, is in an interval. Returns the process steps.
+  uint64_t run_loop(std::optional<uint64_t> max_steps, uint64_t &steps, time_budget *budget);
   /// run()'s wait while nothing is ready, charged to its budgets (`steps`, the loop's
   /// iterations so far, and `budget`, running): false to end the run. A post to the lock port or
   /// to post_control ends it (true: the run's loop applies the post).

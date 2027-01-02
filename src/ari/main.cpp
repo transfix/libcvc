@@ -1310,12 +1310,8 @@ int main(int argc, char **argv) {
       edge->drop_stuck();
       rt.clear_stdio(); // what comes after the run (Python's atexit) is no longer the document's
       live.summarize(rt.take_warnings());
-      const std::string why = edge->write_error(cvc::state_exec::stdio_name::out);
-      if (!why.empty())
-        live.say("ari: stdout: " + why + "\n");
-      if (!how.written || !why.empty())
-        live.say("ari: " + std::to_string(edge->lost_bytes()) + " bytes of output not written" +
-                 (why.empty() ? ": nothing read them\n" : "\n"));
+      if (const std::string lost = ari::unwritten_output("ari", *edge, how.written); !lost.empty())
+        live.say(lost);
       return how.status;
     }
     // A program's stdout and stderr while the screen is the UI's: each line to the log, held for
@@ -1384,7 +1380,11 @@ int main(int argc, char **argv) {
     const int status = python.run_script(o.doc, o.doc_args);
     if (python.loop_ran())
       return status ? status : python.loop_status();
-    return status != 0 || !loaded ? status : python.run_loop(after_load);
+    if (status == 0 && loaded)
+      return python.run_loop(after_load);
+    return edge ? ari::end_headless(
+                      rt, *edge, "ari", [&python] { python.flush_stdio(); }, status)
+                : status;
   }
 #endif
   std::vector<std::string> warnings;
