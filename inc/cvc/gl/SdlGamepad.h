@@ -11,6 +11,7 @@
 #ifndef CVC_GL_SDL_GAMEPAD_H
 #define CVC_GL_SDL_GAMEPAD_H
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,9 @@ public:
   // An input's reading by its name (above), as of the last update(); 0 for a name it does not
   // know, or with no gamepad.
   double input(const std::string &name) const;
+  // Every input whose reading is not 0, by name, as input() reads it (a stick's axis as a whole):
+  // what a host hands the document (cvc::ariadne::Runtime::post_pad). Empty with no gamepad.
+  std::map<std::string, double> held() const;
   // The inputs pressed at the last update() that were not before, by name: a button gone down, a
   // trigger or a stick's half ("LeftY-") past half way. What the Controls window binds
   // (cvc::ariadne::Runtime::post_pad_press).

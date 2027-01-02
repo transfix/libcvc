@@ -355,8 +355,11 @@ work serves SH17f and Stage M.
 
     Its `Hello` reports what it has. The shell then answers `has?` and checks `requires:` for an
     out-of-process mount against what both processes have.
-  - **Where the shell finds it:** next to the libcvc library it loaded, never on `PATH`. This also
-    works for a pycvc host, whose executable is Python.
+  - **Where the shell finds it:** next to the libcvc library it loaded (or in `../bin` beside it),
+    else next to the program, never on `PATH`. Next to libcvc also works for a pycvc host, whose
+    executable is Python. Next to the program is for macOS, whose dyld names a library by its real
+    path: from a prefix whose `lib/` is a link, libcvc names a directory the variant need not be
+    in (SH17d-7b).
 - **Starting it.**
   1. The shell creates two anonymous pipes on Windows, or one `AF_UNIX` `socketpair` on POSIX
      (4.10).
@@ -464,6 +467,13 @@ because the shell must know the widget tree to draw it. 4.13 says what that leav
 
 - `init:` no longer completes inside the frame that opens the mount. The windows wait as
   *starting*, so the document's first drawing is the same as before, a frame or two later.
+- Which process answers first does not change what is in front. Each entry has its place in the
+  order they were asked for (`MountSlot::asked`: when the shell first sees it, or starts its
+  process again), and an application that opens after one asked for later opens its windows
+  behind that one's, without the focus (`Runtime::Impl::opens_behind`,
+  `Backend::next_window_behind`): those of its first walk, and its scene's window when its scene
+  is first drawn. What it opens after that is in front, as any new window is, and so are a modal
+  window and one raised by name.
 - A synchronous host verb, such as `notify` returning an id, becomes a call that parks the
   program. Where parking is forbidden (`park_forbidden`, `stackless_evaluator.cpp:754`), the call
   raises a `RuntimeError` saying the verb needs the shell.
@@ -2549,6 +2559,13 @@ presenter does in process.
   stopped*, and one opened then fails, *its sandbox process is not running*; a process that names
   no players fails it, saying so. The file is never decoded in the shell. `stop_sandboxed` fails
   the mount's players.
+- **Found next to the program too** (2026-12-29). `sandbox_binary` looked next to libcvc and in
+  `../bin` beside it. macOS's dyld names a library by its real path, past any link. So in
+  `publish-cvcpkg.yml`'s ari-media check, whose prefix links the libcvc stage's `lib/`, libcvc
+  named the stage's own directory. That directory has `ari-sandbox` and no `ari-sandbox-media`, so
+  the shell started `ari-sandbox` and the video failed, *its sandbox process plays no media (its
+  Hello names no players)*. No macOS ari-media published from 4.0.21 to 4.0.24. It now looks next
+  to the program last, where the program's package installs the variant.
 - **Left for later**:
   - this FFmpeg (cvcpkg's `ffmpeg-lgpl`) imports `user32` and `gdi32` once loaded: `avutil` for
     DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
@@ -2579,6 +2596,11 @@ presenter does in process.
     - a message for a player it does not have is dropped, and one naming none refused;
     - with no process, or `ari-sandbox` (no players), the open says so;
     - `make_player` gives a widget the route of its innermost scope;
+  - `ariadne_sandbox_process_test`, AVariantInstalledBesideTheProgramIsFoundThroughALinkedLib
+    (POSIX): a copy of the test, run from a prefix with the program and a variant in `bin/` and
+    libcvc's directory linked in as `lib/`, finds the variant beside itself. On macOS it failed
+    before the fix; ordinary CI's macOS lanes run it, which build no FFmpeg and so no
+    `ari-sandbox-media`;
   - `ariadne_sandbox_replica_test`, through a shell running an application in its own process: its
     `video:` widget's player gets the mount's route, and a feed from it opens in that process; the
     shell's own scope has none;

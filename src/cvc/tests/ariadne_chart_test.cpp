@@ -325,6 +325,58 @@ TEST(AriadneChart, ARepeatedChartTakesItsIndex) {
   EXPECT_TRUE(b.log_y);
 }
 
+// A title that is an expression is computed each frame on the read lane, as a menu item's label
+// is: the backend is handed its text. A plain title stays as written, and so does one that only
+// starts with '(' (it does not compute), with no warning. What the title reads is not the chart's
+// identity: its change re-parses nothing.
+TEST(AriadneChart, ATitleThatIsAnExpressionIsComputed) {
+  Doc d(chart(R"((string.join (list (state-get "h.name") "rx") " "))", "p"));
+  put(d.app, "doc.h.name", "web01");
+  put(d.app, "doc.p.s.0.y", "1,2,3");
+  d.frame();
+  EXPECT_EQ(d.be.charts[0].first, "web01 rx");
+  const double *y0 = d.be.first_y;
+  put(d.app, "doc.h.name", "web02");
+  d.frame();
+  EXPECT_EQ(d.be.charts[0].first, "web02 rx") << "worked out again each frame";
+  EXPECT_EQ(y0, d.be.first_y) << "a new title is not a new chart: nothing re-parsed";
+
+  Doc path(chart(R"((state-get "h.name"))", "p"));
+  put(path.app, "doc.h.name", "db01");
+  path.frame();
+  EXPECT_EQ(path.be.charts[0].first, "db01") << "a state path, through state-get";
+
+  Doc plain(chart("Loss", "p"));
+  plain.frame();
+  EXPECT_EQ(plain.be.charts[0].first, "Loss");
+  Doc paren(chart("(beta) Loss", "p"));
+  paren.frame();
+  EXPECT_EQ(paren.be.charts[0].first, "(beta) Loss") << "it does not compute: as written";
+  EXPECT_FALSE(has_warning(paren.rt, "beta"));
+}
+
+// The text chart's heading is the computed title, and under repeat: each row's chart computes its
+// own ({i} filled in first): a chart per host, titled with its name (KTI's NOC dashboard).
+TEST(AriadneChart, ARepeatedChartsTitleIsItsRowsOwn) {
+  Widget w = chart(R"((state-get "hosts.{i}.name"))", "hosts.{i}.rx");
+  w.repeat = "2";
+  Doc d(std::move(w));
+  d.be.use_default_chart = true;
+  put(d.app, "doc.hosts.0.name", "web01");
+  put(d.app, "doc.hosts.0.rx.s.0.y", "1,2,3");
+  put(d.app, "doc.hosts.1.name", "web02");
+  put(d.app, "doc.hosts.1.rx.s.0.y", "4,5");
+  d.be.charts.clear();
+  d.rt.render();
+  ASSERT_EQ(d.be.charts.size(), 2u);
+  EXPECT_EQ(d.be.charts[0].first, "web01");
+  EXPECT_EQ(d.be.charts[1].first, "web02");
+  const std::vector<std::string> &l = d.be.lines;
+  ASSERT_EQ(l.size(), 4u);
+  EXPECT_EQ(l[0], "web01 (x 0..2)");
+  EXPECT_EQ(l[2], "web02 (x 0..1)");
+}
+
 // What the cache saves: a frame that changed nothing hands the backend the same parsed arrays; a
 // write to one series re-parses it.
 TEST(AriadneChart, SeriesAreParsedOnlyWhenTheirTextChanges) {
@@ -617,6 +669,50 @@ windows:
   EXPECT_FLOAT_EQ(s.height, 220.0f);
 }
 
+// From a document: a chart and a plot per host under repeat:, each titled with its row's name (the
+// shape of KTI's NOC dashboard, which drew a text line above each chart for it before).
+TEST(AriadneChart, ComputedTitlesFromADocument) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  LoadResult r = load_string(app, R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - chart: '(state-get "hosts.{i}.name")'
+        bind: hosts.{i}.rx
+        repeat: (int (state-get "hosts.n"))
+      - plot: '(string.join (list (state-get "hosts.{i}.name") "tx") " ")'
+        bind: hosts.{i}.tx
+        repeat: (int (state-get "hosts.n"))
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ChartBackend be;
+  be.use_default_chart = true;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_root(r.root);
+  put(app, "doc.hosts.n", "2");
+  put(app, "doc.hosts.0.name", "web01");
+  put(app, "doc.hosts.0.rx.s.0.y", "1,2,3");
+  put(app, "doc.hosts.0.tx", "1,3");
+  put(app, "doc.hosts.1.name", "web02");
+  put(app, "doc.hosts.1.rx.s.0.y", "4,5");
+  put(app, "doc.hosts.1.tx", "2,4");
+  rt.render();
+  ASSERT_EQ(be.charts.size(), 2u);
+  EXPECT_EQ(be.charts[0].first, "web01");
+  EXPECT_EQ(be.charts[1].first, "web02");
+  // Each chart's heading and its series' line, then each plot's line.
+  const std::vector<std::string> &l = be.lines;
+  ASSERT_EQ(l.size(), 6u);
+  EXPECT_EQ(l[0], "web01 (x 0..2)");
+  EXPECT_EQ(l[2], "web02 (x 0..1)");
+  EXPECT_EQ(l[4], "web01 tx: [ #] 3 (1..3)");
+  EXPECT_EQ(l[5], "web02 tx: [ #] 4 (2..4)");
+}
+
 // ---- chart: and plot: as canvases (CV8a) -------------------------------------------------------
 
 namespace {
@@ -626,7 +722,7 @@ namespace {
 // that box and the pointer the test set on the frame's n-th canvas, and keeps what it was given.
 struct PictureBackend : ChartBackend {
   struct Drawn {
-    std::string label;
+    std::string label, id;
     float w = 0, h = 0;
     bool line_width = false, label_beside = false, has_text_form = false;
     std::vector<CanvasPrim> prims;
@@ -656,6 +752,7 @@ struct PictureBackend : ChartBackend {
     ev.box_h = spec.h;
     Drawn d;
     d.label = label ? label : "";
+    d.id = spec.id;
     d.w = ev.box_w;
     d.h = ev.box_h;
     d.line_width = spec.line_width;
@@ -1084,6 +1181,49 @@ TEST(AriadneChart, APlotsTextFormIsASparkline) {
   rt.render();
   EXPECT_EQ(be.lines, (std::vector<std::string>{"Signal: sine [=*=_] -1 (-1.5..1.5)",
                                                 "Walk: [ #] 4 (2..4)"}));
+}
+
+// A plot's title computes as a chart's does: its text form's label is the expression's text, a
+// row's own under repeat: ({i} filled in first). One that only starts with '(' stays as written.
+TEST(AriadneChart, APlotsTitleThatIsAnExpressionIsComputed) {
+  ChartBackend be;
+  cvc::app app;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  Widget p = plot(R"((string.join (list (state-get "hosts.{i}.name") "tx") " "))", "hosts.{i}.tx");
+  p.repeat = "2";
+  rt.set_root(group({window("W", {std::move(p), plot("(beta) Walk", "walk")})}));
+  put(app, "doc.hosts.0.name", "web01");
+  put(app, "doc.hosts.0.tx", "1,3");
+  put(app, "doc.hosts.1.name", "web02");
+  put(app, "doc.hosts.1.tx", "2,4");
+  put(app, "doc.walk", "2,4");
+  rt.render();
+  EXPECT_EQ(be.lines,
+            (std::vector<std::string>{"web01 tx: [ #] 3 (1..3)", "web02 tx: [ #] 4 (2..4)",
+                                      "(beta) Walk: [ #] 4 (2..4)"}));
+}
+
+// Drawn as pictures, a computed title is the canvases' label while their ids stay put: the
+// chart's are "canvas" under the chart's own id, the plot's is its title as written. So a title
+// that changes keeps what a backend keys on them (ImGui's press under way, a terminal's layout and
+// picture).
+TEST(AriadneChart, AComputedTitleKeepsItsCanvasesIds) {
+  const std::string title = R"((state-get "h.name"))";
+  PicDoc d(group({chart(title, "learn"), plot(title, "sig")}));
+  seed_two(d.app);
+  put(d.app, "doc.sig", "1,2,3");
+  for (const char *name : {"web01", "web02"}) {
+    put(d.app, "doc.h.name", name);
+    d.frame();
+    ASSERT_EQ(d.be.canvases.size(), 3u) << "the legend on top, the chart, the plot";
+    const auto &legend = d.be.canvases[0], &body = d.be.canvases[1], &line = d.be.canvases[2];
+    EXPECT_EQ(legend.label, name) << "the legend on top carries the title";
+    EXPECT_EQ(line.label, name);
+    EXPECT_EQ(legend.id, "canvas");
+    EXPECT_EQ(body.id, "canvas");
+    EXPECT_EQ(line.id, title);
+  }
 }
 
 // The axis' ticks: nice steps; on a log axis whole decades (plain near 1, else 1e<e>), with the
