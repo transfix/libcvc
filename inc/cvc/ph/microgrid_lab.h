@@ -54,16 +54,16 @@ lab_measure lab_measure_from_string(const std::string &s); // "voltages", "dgu_c
                                                            // "all_currents"; throws otherwise
 
 struct microgrid_lab_scenario {
-  std::uint64_t seed = 1;  // the true start, the inputs, the added DGU and the measurement noise
-  double noise = 0.005;    // the measured voltages' noise (V, standard deviation)
+  std::uint64_t seed = 1; // the true start, the inputs, the added DGU and the measurement noise
+  double noise = 0.005;   // the measured voltages' noise (V, standard deviation)
   lab_measure measure = lab_measure::voltages;
   // The measured currents' noise (A, standard deviation), drawn from a stream of its own, so the
   // voltages' noise and the added DGU are the same for a seed whatever is measured.
   double current_noise = 0.005;
   double noise_floor = 0.002; // the fit's weight floor (history_fit_options::noise_floor)
-  int history_steps = 100; // the measured window, in model steps of dt (one second)
-  int sample_every = 5;    // a voltage sample every this many steps
-  int horizon = 200;       // the candidates' rollout after the decision, in model steps
+  int history_steps = 100;    // the measured window, in model steps of dt (one second)
+  int sample_every = 5;       // a voltage sample every this many steps
+  int horizon = 200;          // the candidates' rollout after the decision, in model steps
   double dt = 0.01;
   int truth_refine = 16;   // the truth's RK4 step is dt / truth_refine
   int bound_refine = 8;    // sampled_bounds' numerical reference, RK4 at dt / bound_refine
