@@ -156,7 +156,9 @@ paladin is an LXD VM on catx-00 (`lxc exec paladin --project catx`): 2 vCPU, 3.8
   - `/etc/arirov/arirov.env`, and `/etc/arirov/s3.env` (root:arirov, 0640) with the Garage key;
   - a systemd unit, `arirov.service`, with `Restart=on-failure`, logging to the journal;
   - a certbot deploy hook that copies the certificate to `/etc/arirov/tls` and runs
-    `systemctl try-restart arirov`, since the relay reads its certificate at start.
+    `systemctl try-restart arirov`, since the relay reads its certificate at start. Since
+    transfix/libcvc#1656 the relay reads it again on SIGHUP and when the files change, so the hook
+    can send `systemctl kill --signal=HUP arirov` instead and keep the room up.
 - **The disk.** paladin's root disk is grown before the store goes on it (Joe, 2026-12-20). On
   LXD that may need the VM restarted, and cyprty's relay doesn't come back by itself after a
   restart, so it is redeployed after, while its room is empty.

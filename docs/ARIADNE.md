@@ -11601,6 +11601,21 @@ relay:
   against default roots, and with the URL's host (or address) named by the certificate.
   - `grpcs://host:port`: `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over TLS.
     The default roots are gRPC's.
+  - **A renewed certificate needs no restart.** The pair is read again on SIGHUP and when either
+    file changes (checked each 10 s; on Windows that is the only reload), so a renewal's hook sends
+    the relay SIGHUP (`kill -HUP PID`, or `systemctl kill --signal=HUP UNIT` where the relay is the
+    unit's only process) instead of restarting it. New handshakes get the new pair, and connections
+    already open keep theirs, so no one is dropped. The relay names the new certificate's expiry:
+    `[arisrv] tls: SIGHUP: --tls-cert reloaded (notAfter 2027-02-27)`. A pair that does not load (a
+    file that cannot be read or does not parse, a key that is not the certificate's, a certificate
+    outside its dates, or one OpenSSL refuses as gRPC would) keeps the pair in use, and the line
+    says why. A change to the files is taken once two checks in a row see them the same, so a pair
+    being written is not read half done; SIGHUP reads them at once. A refused pair is tried again at
+    each check, and said again only when the reason changes. At start a pair outside its dates is
+    served with a warning, so the rest of the relay runs until a renewal replaces it. One SIGHUP
+    reloads `--call-keys` too. With a reload, `--state-listen` and `--media-listen` should name one
+    address or a wildcard: gRPC 1.68 can race a handshake with a reload across the sockets of a name
+    that resolves to several addresses (`localhost`), and arisrv warns at start when one does.
   - `wss://host[:port]/path` (transfix/libcvc#2093): the WebSocket listener stays plain, and a
     reverse proxy in front of it ends TLS, as a site publishes a relay beside its web pages on 443
     (`wss://example.com/relay-ws`). Browsers and native hosts dial the same URL, the path
