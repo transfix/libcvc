@@ -1200,7 +1200,8 @@ status.
 stress runs, 500 by default). Unless `CVC_LOCKS_LT03B_RUNS` sets its count, LT-3b stops at 90 s
 and fails below a twentieth of its runs: on a loaded macOS runner each `sched_yield` in its spins
 and barrier can give up the core for a 10 ms quantum, and a run takes 20-30 ms there against about
-1 ms on Linux.
+1 ms on Linux. Under `CVC_LOCKS_SANITIZER` the floor is a fiftieth: a sanitizer job on a shared
+agent ran 361 to 497 runs in the 90 s, where a free one finishes all 10^4 in 50-70 s.
 
 ### The Forced-Move Legs (CTest)
 

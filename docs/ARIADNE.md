@@ -580,7 +580,7 @@ moves the document, as any placement change does. `Runtime::action_groups()` lis
 
 **Spawn groups (`spawn_groups`).** The app tree's `ariadne.exec.spawn_groups: k` gives an isolated
 document whose group is `any` a spawn set of k groups beside its own, where its programs'
-`(spawn-isolated script [name] [priority] [args])` children run
+`(spawn-isolated source [name] [priority] [args])` children run
 ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12, 4.15; threaded Stage 3, S3b). It is read
 as `parallel_actions` is: a whole number from 1 to 64 (a larger one counts as 64); 0, the default,
 unset or anything else gives none. A document in group 0 or in a `host` group gets none at any
@@ -588,9 +588,10 @@ setting, so no arigl document does. A changed value takes effect at the next pla
 and moves the document. `Runtime::spawn_groups()` lists them.
 - **Where the children run.** A child of an action or a resident goes to the spawn group with the
   fewest live processes (the first on a tie), chrooted where its parent is, with a copy of its
-  `args` (a closure in it raises before anything starts) and an env of its own: its parent's
-  context made again for the spawn group (the intrinsics, the providers, the host verbs, `has?`),
-  so it shares no value with its parent and talks to it by messages on the document's channels and
+  `args` (a closure in it raises before anything starts, unless `source` is a function, whose
+  arguments are copied with it) and an env of its own: its parent's context made again for the
+  spawn group (the intrinsics, the providers, the host verbs, `has?`), so it shares no value with
+  its parent and talks to it by messages on the document's channels and
   through the tree. A plain `(spawn)` or `(fork)` in such a child runs in that spawn group. Without
   spawn groups, `(spawn-isolated)` runs its child in the caller's own group, with the same copy and
   its own frame budget but beside its parent, the document's resources included, and the app's log
@@ -9982,8 +9983,8 @@ Each process may carry a **binding** for the three names. A process with none ke
 `print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
 stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
 root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
-program binds a child with **`(spawn-opts opts script)`** or
-**`(spawn-isolated-opts opts script)`**, `opts` a dict:
+program binds a child with **`(spawn-opts opts source)`** or
+**`(spawn-isolated-opts opts source)`**, `opts` a dict and `source` program text or a function:
 
 ```lisp
 (spawn-opts (dict "stdio" (dict "stdout" "out") "name" "worker") "(print 42)")
@@ -9997,8 +9998,8 @@ program binds a child with **`(spawn-opts opts script)`** or
   read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
   the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
   does, and so does a grandchild's that takes it on as its `stdin`.
-- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
-  option raises `ValueError`.
+- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too, and
+  `spawn-opts` takes it when `source` is a function. Any other option raises `ValueError`.
 - `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `(stdio)` gives it as
   a dict: each name's key, `"null"`, or nil for a name that keeps today's path.
 

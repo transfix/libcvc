@@ -256,6 +256,7 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
   auto pp = std::make_unique<se::posted_process>();
   pp->what = se::posted_process::kind::spawn;
   pp->script = std::move(req.script);
+  pp->call = std::move(req.call);
   pp->opts = std::move(req.opts);
   pp->opts.owner = owner_;
   if (req.parent)
@@ -294,9 +295,10 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
     // context, so it goes first.
     pp->opts.rebind = setup.movable ? se::make_movable(setup, target) : nullptr;
     se::environment_ptr env = std::move(setup.env);
+    // `args` needs an env, and so does a function's child, whose copy's natives come from it.
+    if (!env && (has_args || !pp->call.empty()))
+      env = se::environment::extend(args_base_);
     if (has_args) {
-      if (!env)
-        env = se::environment::extend(args_base_);
       env->set("args", std::move(*args));
       args.reset();
     }

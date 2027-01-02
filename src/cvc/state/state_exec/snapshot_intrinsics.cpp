@@ -54,30 +54,6 @@ std::string random_hex() {
   return out;
 }
 
-// A node of its own at the app's root, for the codec to write a snapshot in or read one from, and
-// taken out of the tree when the call is done. Its name is random: two groups' calls at once each
-// have their own.
-class scratch_node {
-public:
-  explicit scratch_node(cvc::app &app)
-      : top_(cvc::state::instance(app)), name_("__state_exec_snapshot_" + random_hex()),
-        node_(top_.sharedChild(name_)) {}
-  ~scratch_node() {
-    try {
-      top_.removeChild(name_);
-    } catch (...) {
-    }
-  }
-  scratch_node(const scratch_node &) = delete;
-  scratch_node &operator=(const scratch_node &) = delete;
-  cvc::state &operator*() const { return *node_; }
-
-private:
-  cvc::state &top_;
-  std::string name_;
-  state_ptr node_;
-};
-
 // The process an intrinsic speaks for (intrinsics.cpp's running_process): the one the scheduler is
 // stepping, else the context's own.
 process *running_process(const intrinsics_context *ctx) {
@@ -461,6 +437,17 @@ value_t intrinsic_restore(intrinsics_context *ctx, call_args args) {
 }
 
 } // namespace
+
+scratch_node::scratch_node(cvc::app &app)
+    : top_(cvc::state::instance(app)), name_("__state_exec_snapshot_" + random_hex()),
+      node_(top_.sharedChild(name_)) {}
+
+scratch_node::~scratch_node() {
+  try {
+    top_.removeChild(name_);
+  } catch (...) {
+  }
+}
 
 void register_snapshot_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   builtins::register_fn(env, "snapshot",

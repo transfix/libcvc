@@ -47,6 +47,11 @@ struct spawn_request {
   /// place() only, on the parent's thread. Null for a host's call (spawn_set::spawn): the view is
   /// a fresh context over the app's root.
   const intrinsics_context *parent = nullptr;
+  /// A function's child (docs/ARIADNE_SPEC.md "Processes"): its call as the spawn verb copied it
+  /// (function_spawn.h's encode_function_call), decoded by the group that runs it, whose registry
+  /// tracks its closures, for the env the set gives it; `script` and `args` are then unused. Empty:
+  /// `script` is the program.
+  std::string call;
 };
 
 /// A host's spawn set for one owner, as state_exec sees it. Any thread holding a reference from

@@ -5574,7 +5574,7 @@ document's own processes have none yet.
 |---|---|
 | `(read-line)` | the next `stdin` message's payload without its line end, waiting for one; nil at `stdin`'s end, or with no binding |
 | `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
-| `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
+| `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority`, and `args` when `source` is a function |
 | `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
 
 - `spawn`, `spawn-isolated`, `fork` and `restore` copy the caller's binding. `opts`' `stdio` is a
@@ -5621,8 +5621,8 @@ document's own processes have none yet.
 
 | Call | Result |
 |---|---|
-| `(spawn source [name [priority]])` | the pid of a new process running program text `source`, in the same scope, with the same verbs |
-| `(spawn-isolated source [name [priority [args]]])` | the pid of a new process running `source` in the same scope, with the same verbs, its own copy of `args` bound as `args`, and nothing else of its parent's |
+| `(spawn source [name [priority]])` | the pid of a new process running `source`, program text or a function, in the same scope, with the same verbs |
+| `(spawn-isolated source [name [priority [args]]])` | the pid of a new process running `source` in the same scope, with the same verbs, its own copy of `args` bound as `args` (a function's arguments, when `source` is one), and nothing else of its parent's but a function's copy |
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
@@ -5638,13 +5638,34 @@ document's own processes have none yet.
   `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
   `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
   keeps.
+- `source` is program text, or a function: a closure, which `defun` or `lambda` makes. A native
+  function is no source (`RuntimeError`). A function's child runs `(f a...)`: with no arguments,
+  or with `args`, a list of them (`spawn-isolated`'s fourth argument, the `args` option of
+  `spawn-opts` and `spawn-isolated-opts`; any other `args` is a `TypeError`).
+- A function's child gets copies, made when the verb is called, as `snapshot` copies a process's
+  values: the function's code, every scope it captured, the program's top level included, and its
+  arguments. What they share stays shared in the copy; nothing is shared with the parent, and a
+  change on either side is unseen by the other. Native functions are not copied: the child has the
+  verbs a child spawned from text has, so a `defun` the function calls by name is there, and a
+  verb the child lacks is unbound, as in a restored process.
+- What a function's copy can't hold is a `RuntimeError`, and no process starts: a generator other
+  than a range, or a host object such as a volume or a mesh, anywhere the function captured
+  (`reason` `"unwritable"`, as `snapshot` refuses one); a copy bigger than the program may
+  allocate at once (`"too big"`); and for `spawn-isolated` and `spawn-isolated-opts`, which give a
+  child nothing of its parent's authority, a native function held as a value (in a list, a dict or
+  an argument), a future or a lock form (`"authority"`). The message names where it is (`bound to
+  'g'`, `in the arguments`). In a plain spawn's copy a native function or a lock form held as a
+  value is nil, and a future can't be awaited, as in a restored process.
+- A function's child is a process like any other: its caps, its place in a spawn group, the
+  sandbox's count, `snapshot`, `restore` and moves are as for a child spawned from text.
 - A child of `spawn`, `spawn-isolated` or `fork` has each of its parent's caps as its own, counted
   from nothing: steps, time, step time, memory, messages and message bytes. So a program does not
   leave its caps (§7.5) by starting another. Neither `spawn` takes a cap.
 - `spawn-isolated`'s `args` is copied as `state-data-set` copies a value, except that an
   instance of a class is refused: a closure, a native function, a generator, a future, a lock
   form or an instance of a class (other than a built-in exception class), at any depth, is a
-  `RuntimeError`, and no process starts. Without `args` the
+  `RuntimeError`, and no process starts. A function's arguments are copied with the function
+  instead, closures and classes included. Without `args` the
   child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
   host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
   possibly on another thread, and has no document resources there (its `stream-open` and

@@ -1,3 +1,4 @@
+#include "function_spawn.h"      // a spawn verb's child from a function
 #include "snapshot_intrinsics.h" // restore_options, register_snapshot_intrinsics
 
 #include <algorithm> // §12 enforce_channel_policy: std::find over the declared/global channel lists
@@ -1071,9 +1072,88 @@ execute_options child_options(intrinsics_context *ctx, std::span<const value_t> 
   return opts;
 }
 
-// spawn's child once its options are made.
-value_t spawn_with(intrinsics_context *ctx, const std::string &script, execute_options opts,
-                   bool clamped) {
+namespace {
+
+// A spawn verb's program: program text, or a function the child calls (function_spawn.h).
+struct spawn_source {
+  const std::string *text = nullptr; // program text, or null
+  const value_t *fn = nullptr;       // a function (a closure), or null
+};
+
+spawn_source source_of(const value_t &v, const char *who) {
+  if (const auto *s = std::get_if<std::string>(&v.v))
+    return {s, nullptr};
+  if (detail::is_function_source(v))
+    return {nullptr, &v};
+  if (std::holds_alternative<native_fn>(v.v))
+    throw std::runtime_error(std::string(who) +
+                             ": expected program text or a function, got a native function (a "
+                             "lambda that calls it is a function the child can run)");
+  throw std::runtime_error(std::string(who) + ": expected program text or a function, got " +
+                           v.type_name());
+}
+
+// The app a function child's copy is made in: the state root's, else the routing's.
+cvc::app &copy_app(intrinsics_context *ctx, const char *who) {
+  if (ctx->root)
+    return ctx->root->context();
+  if (exec_router *router = ctx->sched->app_router(); router && router->app())
+    return *router->app();
+  throw std::runtime_error(std::string(who) + ": a function's child needs an app (no state root)");
+}
+
+// The evaluation context a child of `ctx`'s scheduler runs in, whose registry tracks the closures
+// its copy decodes: the scheduler's own, else the calling step's.
+exec_context *child_eval_context(intrinsics_context *ctx, exec_context *calling) {
+  scheduler_base &s = ctx->sched->resolved();
+  if (auto *as = dynamic_cast<async_scheduler *>(&s))
+    return &as->evaluation_context();
+  if (auto *ss = dynamic_cast<scheduler *>(&s))
+    return &ss->evaluation_context();
+  return calling;
+}
+
+// A function child's call as bytes (function_spawn.h), made before anything is spawned, so a
+// refusal starts nothing: `fn` with `args` (a list of its arguments, or null for none).
+std::string function_call(intrinsics_context *ctx, exec_context *cx, const value_t &fn,
+                          const value_t *args, bool isolated, const char *who) {
+  if (args && !std::holds_alternative<list_ptr>(args->v))
+    throw dsl_error("TypeError", std::string(who) +
+                                     ": a function's args is the list of its arguments, got " +
+                                     args->type_name());
+  return detail::encode_function_call(copy_app(ctx, who), fn, args, isolated, eval_alloc_limit(cx),
+                                      who);
+}
+
+// The base of the env spawn-isolated's fallback makes when the spawn context gives none (R3a F2):
+// in a scheduler of an app's routing, the app's frozen builtins, which its groups extend and a
+// spawn set's place() binds `args` over; else a frozen default environment of its own, as a bare
+// scheduler's base is.
+environment_ptr isolated_args_base(scheduler_base &sched) {
+  if (exec_router *router = sched.app_router(); router && router->app())
+    return frozen_builtins(*router->app());
+  environment_ptr base = builtins::make_default_environment();
+  base->frozen = true;
+  return base;
+}
+
+// A function child's expression, its copy (`call`) decoded for `opts.env`, which it is given when
+// the spawn context gave none: the builtins a child with no context runs over, as a restored
+// process gets them.
+value_t function_child(intrinsics_context *ctx, exec_context *cx, const std::string &call,
+                       execute_options &opts, const char *who) {
+  if (!opts.env)
+    opts.env = environment::extend(isolated_args_base(ctx->sched->resolved()));
+  return detail::decode_function_call(copy_app(ctx, who), call, opts.env,
+                                      child_eval_context(ctx, cx));
+}
+
+} // namespace
+
+// spawn's child once its options are made: from program text (`script`), or a function's call
+// (`call`, function_call's bytes; `script` is then unused).
+value_t spawn_with(intrinsics_context *ctx, exec_context *cx, const std::string *script,
+                   const std::string *call, execute_options opts, bool clamped) {
   if (clamped)
     ctx->sched->note_priority_clamped();
   // The host's spawn context (td 4.15) gives the child an environment and a context of its own,
@@ -1090,23 +1170,31 @@ value_t spawn_with(intrinsics_context *ctx, const std::string &script, execute_o
     opts.root_path = ctx->root_path;
     spawned = std::move(s.spawned);
   }
-  int pid = ctx->sched->execute(script, opts);
+  int pid = call ? ctx->sched->execute(function_child(ctx, cx, *call, opts, "spawn"), opts)
+                 : ctx->sched->execute(*script, opts);
   if (spawned && pid >= 0)
     spawned(pid);
   return value_t(static_cast<int64_t>(pid));
 }
 
-value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) {
+// (spawn source [name] [priority]): `source` is program text, or a function the child calls with
+// no arguments (function_spawn.h).
+value_t intrinsic_spawn(intrinsics_context *ctx, call_args args) {
   expect_min(args, 1, "spawn");
   require_sched(ctx, "spawn");
-  auto &script = as_string(args[0], "spawn");
+  const spawn_source src = source_of(args[0], "spawn");
   bool clamped = false;
   execute_options opts = child_options(ctx, args, "spawn", /*share_account=*/true, clamped);
-  return spawn_with(ctx, script, std::move(opts), clamped);
+  std::optional<std::string> call;
+  if (src.fn)
+    call = function_call(ctx, args.context(), *src.fn, nullptr, /*isolated=*/false, "spawn");
+  return spawn_with(ctx, args.context(), src.text, call ? &*call : nullptr, std::move(opts),
+                    clamped);
 }
 
 // IO-2: spawn-opts' and spawn-isolated-opts' options dict (IO-Q1 (a)): {stdio name priority},
-// and args for spawn-isolated-opts. Anything else raises: a misspelt option never passes unseen.
+// and args for spawn-isolated-opts, and for spawn-opts with a function (its arguments). Anything
+// else raises: a misspelt option never passes unseen.
 struct spawn_opts_given {
   const value_t *stdio = nullptr;
   std::optional<std::string> name;
@@ -1114,7 +1202,8 @@ struct spawn_opts_given {
   const value_t *args = nullptr;
 };
 
-spawn_opts_given read_spawn_opts(const value_t &o, const char *who, bool isolated) {
+// `takes_args`: spawn-isolated-opts' options, or a function's (spawn_source::fn).
+spawn_opts_given read_spawn_opts(const value_t &o, const char *who, bool takes_args) {
   const dict_ptr *d = std::get_if<dict_ptr>(&o.v);
   if (!d)
     throw dsl_error("TypeError",
@@ -1128,13 +1217,14 @@ spawn_opts_given read_spawn_opts(const value_t &o, const char *who, bool isolate
         out.name = as_string(v, who);
       else if (k == "priority")
         out.priority = as_int(v, who);
-      else if (k == "args" && isolated)
+      else if (k == "args" && takes_args)
         out.args = &v;
       else
-        throw dsl_error(
-            "ValueError",
-            std::string(who) + ": unknown option '" + k + "' (it takes " +
-                (isolated ? "stdio, name, priority and args" : "stdio, name and priority") + ")");
+        throw dsl_error("ValueError",
+                        std::string(who) + ": unknown option '" + k + "' (it takes " +
+                            (takes_args ? "stdio, name, priority and args"
+                                        : "stdio, name and priority, and args with a function") +
+                            ")");
     }
   return out;
 }
@@ -1149,19 +1239,24 @@ std::vector<value_t> spawn_opts_args(const value_t &script, const spawn_opts_giv
   return args;
 }
 
-// (spawn-opts opts script) (IO-2): spawn with options. opts' "stdio" rebinds the child's names
-// (parse_spawn_stdio); "name" and "priority" are spawn's.
-value_t intrinsic_spawn_opts(intrinsics_context *ctx, std::span<const value_t> args) {
+// (spawn-opts opts source) (IO-2): spawn with options. opts' "stdio" rebinds the child's names
+// (parse_spawn_stdio); "name" and "priority" are spawn's; "args", with a function, its arguments.
+value_t intrinsic_spawn_opts(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 2, "spawn-opts");
   require_sched(ctx, "spawn-opts");
-  const spawn_opts_given o = read_spawn_opts(args[0], "spawn-opts", /*isolated=*/false);
-  const std::string &script = as_string(args[1], "spawn-opts");
+  const spawn_source src = source_of(args[1], "spawn-opts");
+  const spawn_opts_given o =
+      read_spawn_opts(args[0], "spawn-opts", /*takes_args=*/src.fn != nullptr);
   const std::vector<value_t> cargs = spawn_opts_args(args[1], o);
   bool clamped = false;
   execute_options opts = child_options(ctx, cargs, "spawn-opts", /*share_account=*/true, clamped);
   if (o.stdio)
     opts.stdio = parse_spawn_stdio(ctx, *o.stdio, opts.stdio, "spawn-opts");
-  return spawn_with(ctx, script, std::move(opts), clamped);
+  std::optional<std::string> call;
+  if (src.fn)
+    call = function_call(ctx, args.context(), *src.fn, o.args, /*isolated=*/false, "spawn-opts");
+  return spawn_with(ctx, args.context(), src.text, call ? &*call : nullptr, std::move(opts),
+                    clamped);
 }
 
 namespace {
@@ -1228,25 +1323,15 @@ void note_isolated_fallback(scheduler_base &sched, const std::string &owner) {
   }
 }
 
-// The base of the env spawn-isolated's fallback makes when the spawn context gives none (R3a F2):
-// in a scheduler of an app's routing, the app's frozen builtins, which its groups extend and a
-// spawn set's place() binds `args` over; else a frozen default environment of its own, as a bare
-// scheduler's base is.
-environment_ptr isolated_args_base(scheduler_base &sched) {
-  if (exec_router *router = sched.app_router(); router && router->app())
-    return frozen_builtins(*router->app());
-  environment_ptr base = builtins::make_default_environment();
-  base->frozen = true;
-  return base;
-}
-
 // spawn-isolated without a spawn set for the caller's owner (S3-Q4): the child runs in the
 // caller's own scheduler, with the same copy of `args` and a fresh env as a set's child: its
 // context from the caller's spawn context, else make_spawn_context()'s default (a set's children
 // get that too, so the two give the same results, SI-1). Its account is its own, and it never
-// moves (no rebind, whatever spawn_setup::movable says).
-int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, execute_options opts,
-                        std::optional<value_t> args, bool bound = false) {
+// moves (no rebind, whatever spawn_setup::movable says). A function's child (`call` not empty:
+// function_call's bytes) runs its call, decoded for that env, in place of `script`.
+int spawn_isolated_here(intrinsics_context *ctx, exec_context *cx, const std::string &script,
+                        const std::string &call, execute_options opts, std::optional<value_t> args,
+                        bool bound = false) {
   if (!bound)
     note_isolated_fallback(ctx->sched->resolved(), opts.owner);
   spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
@@ -1260,7 +1345,10 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
       opts.env = environment::extend(isolated_args_base(ctx->sched->resolved()));
     opts.env->set("args", std::move(*args));
   }
-  const int pid = ctx->sched->execute(script, opts);
+  const int pid =
+      call.empty()
+          ? ctx->sched->execute(script, opts)
+          : ctx->sched->execute(function_child(ctx, cx, call, opts, "spawn-isolated"), opts);
   if (s.spawned && pid >= 0)
     s.spawned(pid);
   return pid;
@@ -1268,30 +1356,35 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
 
 } // namespace
 
-// (spawn-isolated script [name] [priority] [args]) (td 4.13, 4.15; S3-Q4): a child as spawn makes
+// (spawn-isolated source [name] [priority] [args]) (td 4.13, 4.15; S3-Q4): a child as spawn makes
 // one, with an account of its own and `args` (when given) bound as `args` in a fresh env, copied
 // as state-data-set copies (the caller's data work: a closure at any depth raises before anything
 // is drawn or posted, IS-4). With a spawn set for the caller's owner the set places it in one of
 // its groups; without one it runs here. The pid comes back at once, or when the copy ends.
+// A function `source` is called with `args` as its arguments instead, both in its copy
+// (function_spawn.h), made at once.
 // spawn-isolated's child once its options are made: placed by its owner's spawn set, else here,
-// with `child_args` copied first (when given). A child bound to a channel (IO-2) runs here too:
-// its keys are this group's, and a set would place it in another.
-value_t spawn_isolated_with(intrinsics_context *ctx, exec_context *cx, const std::string &script,
-                            execute_options opts, bool clamped, const value_t *child_args) {
+// with `child_args` copied first (when given; never with a function, whose `call` holds them). A
+// child bound to a channel (IO-2) runs here too: its keys are this group's, and a set would place
+// it in another.
+value_t spawn_isolated_with(intrinsics_context *ctx, exec_context *cx, const std::string *script,
+                            std::string call, execute_options opts, bool clamped,
+                            const value_t *child_args) {
   const bool bound = opts.stdio && (opts.stdio->in.k == stdio_slot::kind::channel ||
                                     opts.stdio->out.k == stdio_slot::kind::channel ||
                                     opts.stdio->err.k == stdio_slot::kind::channel);
-  auto place = [ctx, script = script, opts = std::move(opts), clamped,
+  auto place = [ctx, cx, script = script ? *script : std::string(), call = std::move(call),
+                opts = std::move(opts), clamped,
                 bound](std::optional<value_t> copied) mutable -> value_t {
     if (clamped)
       ctx->sched->note_priority_clamped();
     exec_router *const router = ctx->sched->app_router();
     if (router && !opts.owner.empty() && !bound)
       if (const std::shared_ptr<detail::spawn_targets> set = router->spawn_targets_of(opts.owner))
-        return value_t(static_cast<int64_t>(set->place(
-            detail::spawn_request{std::move(script), std::move(opts), std::move(copied), ctx})));
+        return value_t(static_cast<int64_t>(set->place(detail::spawn_request{
+            std::move(script), std::move(opts), std::move(copied), ctx, std::move(call)})));
     return value_t(static_cast<int64_t>(
-        spawn_isolated_here(ctx, script, std::move(opts), std::move(copied), bound)));
+        spawn_isolated_here(ctx, cx, script, call, std::move(opts), std::move(copied), bound)));
   };
   if (!child_args)
     return place(std::nullopt);
@@ -1306,28 +1399,44 @@ value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
     throw std::runtime_error("spawn-isolated: expected at most 4 argument(s), got " +
                              std::to_string(args.size()));
   require_sched(ctx, "spawn-isolated");
-  const std::string &script = as_string(args[0], "spawn-isolated");
+  const spawn_source src = source_of(args[0], "spawn-isolated");
   bool clamped = false;
   execute_options opts =
       child_options(ctx, args, "spawn-isolated", /*share_account=*/false, clamped);
-  return spawn_isolated_with(ctx, args.context(), script, std::move(opts), clamped,
-                             args.size() < 4 ? nullptr : &args[3]);
+  const value_t *child_args = args.size() < 4 ? nullptr : &args[3];
+  std::string call;
+  if (src.fn) {
+    call = function_call(ctx, args.context(), *src.fn, child_args, /*isolated=*/true,
+                         "spawn-isolated");
+    child_args = nullptr; // in the call
+  }
+  return spawn_isolated_with(ctx, args.context(), src.text, std::move(call), std::move(opts),
+                             clamped, child_args);
 }
 
-// (spawn-isolated-opts opts script) (IO-2): spawn-isolated with options: spawn-opts' and "args",
-// bound as `args` in the child's fresh env (copied as spawn-isolated copies its fourth argument).
+// (spawn-isolated-opts opts source) (IO-2): spawn-isolated with options: spawn-opts' and "args",
+// bound as `args` in the child's fresh env (copied as spawn-isolated copies its fourth argument),
+// or with a function, its arguments.
 value_t intrinsic_spawn_isolated_opts(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 2, "spawn-isolated-opts");
   require_sched(ctx, "spawn-isolated-opts");
-  const spawn_opts_given o = read_spawn_opts(args[0], "spawn-isolated-opts", /*isolated=*/true);
-  const std::string &script = as_string(args[1], "spawn-isolated-opts");
+  const spawn_source src = source_of(args[1], "spawn-isolated-opts");
+  const spawn_opts_given o = read_spawn_opts(args[0], "spawn-isolated-opts", /*takes_args=*/true);
   const std::vector<value_t> cargs = spawn_opts_args(args[1], o);
   bool clamped = false;
   execute_options opts =
       child_options(ctx, cargs, "spawn-isolated-opts", /*share_account=*/false, clamped);
   if (o.stdio)
     opts.stdio = parse_spawn_stdio(ctx, *o.stdio, opts.stdio, "spawn-isolated-opts");
-  return spawn_isolated_with(ctx, args.context(), script, std::move(opts), clamped, o.args);
+  const value_t *child_args = o.args;
+  std::string call;
+  if (src.fn) {
+    call = function_call(ctx, args.context(), *src.fn, child_args, /*isolated=*/true,
+                         "spawn-isolated-opts");
+    child_args = nullptr; // in the call
+  }
+  return spawn_isolated_with(ctx, args.context(), src.text, std::move(call), std::move(opts),
+                             clamped, child_args);
 }
 
 value_t intrinsic_fork(intrinsics_context *ctx, call_args args) {

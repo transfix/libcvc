@@ -201,6 +201,9 @@ struct posted_process {
   // on_end set), at the target's next drain, in pid order (insert_ordered).
   int pid = -1;
   std::string script;
+  // A function's child (spawn_request::call): its copied call, decoded at the drain for opts.env;
+  // empty: `script` is the program.
+  std::string call;
   execute_options opts;
   // adopt: the detached process, the registry entries its walk took, and the target group.
   process_ptr p;
