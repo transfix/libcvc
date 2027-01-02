@@ -79,12 +79,59 @@ bool valid_arg_name(const std::string &name) {
   return true;
 }
 
+bool arg_type_named(const std::string &name, ArgSpec::Type &out) {
+  for (const ArgSpec::Type t :
+       {ArgSpec::Type::String, ArgSpec::Type::Boolean, ArgSpec::Type::Int, ArgSpec::Type::Float})
+    if (name == arg_type_name(t)) {
+      out = t;
+      return true;
+    }
+  return false;
+}
+
 namespace {
 
 // "a string", "an int", ... for messages.
 std::string a_type(ArgSpec::Type type) {
   return std::string(type == ArgSpec::Type::Int ? "an " : "a ") + arg_type_name(type);
 }
+
+} // namespace
+
+std::string check_arg_name(const std::string &name, const std::vector<ArgSpec> &before) {
+  if (!valid_arg_name(name))
+    return "'" + name +
+           "' is not a valid argument name (a letter, then letters, digits, '-' or '_'; "
+           "'help' is reserved)";
+  if (std::any_of(before.begin(), before.end(), [&](const ArgSpec &x) { return x.name == name; }))
+    return "'" + name + "' is declared more than once";
+  return {};
+}
+
+std::string check_arg_rules(ArgSpec &spec, const std::vector<ArgSpec> &before, std::string &note) {
+  note.clear();
+  if (spec.has_default) {
+    std::string canonical;
+    if (!canonical_arg_value(spec.type, spec.default_value, canonical))
+      return "default '" + spec.default_value + "' is not " + a_type(spec.type);
+    spec.default_value = canonical;
+    if (spec.required)
+      note = "has a default, so required: has no effect";
+  }
+  if (spec.positional) {
+    if (spec.type == ArgSpec::Type::Boolean)
+      return "a positional argument cannot be a bool";
+    const auto optional = [](const ArgSpec &a) { return !a.required || a.has_default; };
+    const bool after_optional = std::any_of(before.begin(), before.end(), [&](const ArgSpec &a) {
+      return a.positional && optional(a);
+    });
+    if (!optional(spec) && after_optional)
+      return "a required positional cannot follow an optional one";
+  }
+  return {};
+}
+
+namespace {
 
 const ArgSpec *find_option(const std::vector<ArgSpec> &spec, const std::string &name) {
   for (const ArgSpec &a : spec)

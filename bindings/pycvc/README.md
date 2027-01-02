@@ -350,6 +350,83 @@ script, a config file or a replicated peer. Raw custom-widget ImGui (free-form
 windows) is a separate, deferred design (a curated subset compiled inside cvcGL).
 Contract test: `test_pycvc_gl_imgui.py`.
 
+## Network clients and programs (HTTP, TCP/TLS, `process::run`)
+
+Three of libcvc's clients, under their C++ names, each releasing the GIL while it waits.
+
+**HTTP** (`cvc::net`, `inc/cvc/net/http_client.h`; `pycvc_http.i`). `cvc::net::send` is
+`http_send`. A request is an `HttpRequest` (`url`, `method`, `headers` as `"Name: value"` lines,
+`body`, `follow_redirects`, `max_bytes`, `connect_timeout_secs`, `timeout_secs`, `max_redirects`,
+`user_agent`, as keywords); the reply an `HttpResponse` (`ok`: the transport worked, whatever the
+status; `status`, `body` as bytes, `headers`, `header(name)`, `canonical_url`, `error`).
+
+```python
+import pycvc
+
+app = pycvc.make_app()
+req = pycvc.HttpRequest(url="https://bmc-17.example/redfish/v1/Systems",
+                        headers=["Accept: application/json"], timeout_secs=10)
+r = pycvc.http_send(app, req)
+r.ok, r.status, r.body              # True, 200, b'{...}'
+# A closed deployment's own CA, in place of the system's:
+client = pycvc.make_http_client(pycvc.HttpClientOptions(ca_pem=open("ca.pem").read()))
+r = pycvc.http_send(client, req)     # or client.send(req)
+# Checked against a policy (redirects too): an origin it does not allow is not asked.
+policy = pycvc.NetPolicy("allow https://bmc-17.example\n")
+r = pycvc.http_send(app, req, policy)
+```
+
+`make_http_client` raises `RuntimeError` where C++ returns no client (a libcurl older than 7.77, a
+browser). `NetPolicy(text)` parses a policy file's text and `allow(spec)` adds an origin, each
+raising `ValueError` for what does not parse. `HttpRequest.cancelled`, `address_refusal` and
+`set_http_client` stay C++.
+
+**TCP and TLS clients** (`net_engine.connect`, `pycvc_net.i`). `connect(host, port, options=None,
+**fields)` takes a `client_options` (`name`, `frames`, `max_frame`, `max_queued`, `limits`,
+`no_delay`, `flush_timeout`, `connect_timeout`, `tls`, a `client_tls_options`: `enabled`, `sni`,
+`verify` (`tls_verify_none`, `_system`, `_ca_file`), `ca_file`, `pin`, `min_version`,
+`handshake_timeout`) and returns a `net_client`, the connection's id, at once. The connect runs on
+an I/O thread: a `connected` event (`net_event.type_connected`, with its `conn_info`) follows, or a
+`closed` one with why not (`connect_failed`, `connect_timeout`, `resolve_failed`, `tls_handshake`,
+`tls_verify`, `pin_mismatch`). From then on it is a connection like an accepted one, in the same
+`wait()`/`poll()` batches (its `listener` is 0). On an engine with an asyncio loop, a `net_client`'s
+`on_connect(conn, info)`, `on_frames(batch)`, `on_close(conn, reason[, message])` and
+`on_writable(conn)` run there, as a listener's do; register them in the step that connects.
+`connect` raises `OSError` for what is wrong before any I/O (a stopped engine, TLS without libssl,
+a pin that is not a keyprint). `client_options.address_filter` stays C++.
+
+```python
+eng = pycvc.net_engine()
+c = eng.connect("10.0.0.5", 22, frames=pycvc.framing.delimited(b"\n"),
+                tls=pycvc.client_tls_options(enabled=True, verify=pycvc.tls_verify_ca_file,
+                                             ca_file="ca.pem"))
+c.send(b"hello\n")                  # goes out once connected
+```
+
+**Programs** (`cvc::process::run`, `inc/cvc/core/process.h`; `pycvc_process.i`). The namespace is
+a prefix, since `pycvc.process` is state_exec's: `RunRequest`, `RunResult`, `process_run`,
+`process_find_program`, `process_can_run`. A program runs to completion with no shell, as
+`subprocess.run(capture_output=True)` runs one: `RunRequest` has `program` (absolute, a str or
+path, never looked up), `args`, `input` (bytes or str), `env` (a dict or pairs: its whole
+environment, nothing of this process's unless it is there), `cwd`, `timeout` (seconds), `max_output`
+and `kill_grace`; `RunResult` has `started`, `error`, `pid`, `code` (-1 when a signal ended it),
+`signal`, `out` and `err` (bytes), `*_truncated`, `timed_out`, `stopped` and `ms`.
+
+```python
+ipmi = pycvc.process_find_program("ipmitool", os.environ["PATH"])
+r = pycvc.process_run(pycvc.RunRequest(program=ipmi, args=["-I", "lanplus", "-H", bmc, "sdr"],
+                                       env={"PATH": "/usr/bin"}, timeout=20),
+                      stop=shutting_down.is_set)
+r.code, r.out, r.timed_out
+```
+
+`process_run(req, stop=None, on_start=None)`: `stop` is asked about every 20 ms (true stops the
+program: SIGTERM to its group, SIGKILL `kill_grace` seconds later), `on_start(pid)` once it runs;
+each takes the GIL for its call, and an exception from either stops the program and is raised once
+it has ended.
+
+Contract tests: `test_pycvc_http.py`, `test_pycvc_net_connect.py`, `test_pycvc_process.py`.
+
 ## state_exec DSL (`Exec`) and parser settings
 
 `pycvc.Exec(app)` runs state_exec programs over the app's state tree. The parser

@@ -3,13 +3,15 @@
 #
 #   cmake -DCVC=<cvc> -DECHO=<proc_echo> -DWORK=<dir> -DCASE=<case> -P cvc_exec_stdio_pipeline.cmake
 #
-# lines        proc_echo print ... | cvc exec (a cat by read-line) | proc_echo count: every byte
-#              through, as the lines were written
-# bytes        proc_echo out 200000 | cvc exec --stdin bytes (the same cat) | proc_echo count
+# lines        proc_echo print ... | cvc exec (a cat by msg-recv) | proc_echo count: every byte
+#              through, as the lines were written, their line ends included
+# bytes        proc_echo out 200000 | cvc exec --stdin bytes (a cat by read-line) | proc_echo count
 # gone         cvc exec (printing forever) | proc_echo exit 0: the print raises once the reader
 #              has gone, and cvc exec ends with status 1, not a signal
 # gone-result  cvc exec (sleeps, then its result) | proc_echo exit 0: the result line finds the
 #              reader gone, and the status is 1
+# gone-help    cvc exec (sleeps, then parse-args gives its usage) | proc_echo exit 0: the same, for
+#              the usage --help asked for
 foreach(v CVC ECHO WORK CASE)
   if(NOT DEFINED ${v})
     message(FATAL_ERROR "cvc_exec_stdio_pipeline: -D${v}= is required")
@@ -23,10 +25,17 @@ function(fail what)
                       "exit codes: ${codes}\nstdout: [${out}]\nstderr: [${err}]")
 endfunction()
 
-# A cat: each line read goes to stdout as it came. Its value at the end is nil, so cvc exec
+# Two cats: what is read goes to stdout as it came. read-line drops a line's end and leaves a chunk
+# of bytes alone; msg-recv gives a line with its end. Their value at the end is nil, so cvc exec
 # writes no result line after the input.
-set(cat "${WORK}/cat.sx")
-file(WRITE "${cat}" "(begin
+set(cat_lines "${WORK}/cat_lines.sx")
+file(WRITE "${cat_lines}" "(begin
+  (set m (msg-recv \"stdin\"))
+  (while m (begin (msg-send \"stdout\" (get-attr m \"payload\")) (set m (msg-recv \"stdin\"))))
+  m)
+")
+set(cat_bytes "${WORK}/cat_bytes.sx")
+file(WRITE "${cat_bytes}" "(begin
   (set l (read-line))
   (while l (begin (msg-send \"stdout\" l) (set l (read-line))))
   l)
@@ -40,7 +49,7 @@ if(CASE STREQUAL "lines")
   endif()
   string(LENGTH "${want}" want_bytes)
   execute_process(COMMAND "${ECHO}" ${say}
-                  COMMAND "${CVC}" exec -f "${cat}"
+                  COMMAND "${CVC}" exec -f "${cat_lines}"
                   OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 60)
   if(NOT codes STREQUAL "0;0")
     fail("a stage failed")
@@ -49,7 +58,7 @@ if(CASE STREQUAL "lines")
     fail("the lines came out changed: want [${want}]")
   endif()
   execute_process(COMMAND "${ECHO}" ${say}
-                  COMMAND "${CVC}" exec -f "${cat}"
+                  COMMAND "${CVC}" exec -f "${cat_lines}"
                   COMMAND "${ECHO}" count
                   OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 60)
   string(STRIP "${out}" out)
@@ -58,7 +67,7 @@ if(CASE STREQUAL "lines")
   endif()
 elseif(CASE STREQUAL "bytes")
   execute_process(COMMAND "${ECHO}" out 200000
-                  COMMAND "${CVC}" exec --stdin bytes -f "${cat}"
+                  COMMAND "${CVC}" exec --stdin bytes -f "${cat_bytes}"
                   COMMAND "${ECHO}" count
                   OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 60)
   string(STRIP "${out}" out)
@@ -83,6 +92,17 @@ elseif(CASE STREQUAL "gone-result")
                   OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 60)
   if(NOT codes STREQUAL "1;0")
     fail("want cvc exec to end with status 1 when its result line finds the reader gone")
+  endif()
+  if(NOT err MATCHES "cvc exec: stdout")
+    fail("want a line on stderr saying stdout's reader has gone")
+  endif()
+elseif(CASE STREQUAL "gone-help")
+  file(WRITE "${WORK}/late_help.sx" "(begin (sleep 0.5) (parse-args '(n int)))\n")
+  execute_process(COMMAND "${CVC}" exec -f "${WORK}/late_help.sx" --help
+                  COMMAND "${ECHO}" exit 0
+                  OUTPUT_VARIABLE out ERROR_VARIABLE err RESULTS_VARIABLE codes TIMEOUT 60)
+  if(NOT codes STREQUAL "1;0")
+    fail("want cvc exec to end with status 1 when its usage finds the reader gone")
   endif()
   if(NOT err MATCHES "cvc exec: stdout")
     fail("want a line on stderr saying stdout's reader has gone")
