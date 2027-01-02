@@ -305,6 +305,7 @@ public:
     cvc::net::set_http_client(app_, std::move(client));
     NetHostConfig net; // on, with no origin of the launcher's: the feed has its own policy
     net.enabled = true;
+    net.sync_credential_store = false; // the feed's store is a temporary file
     if (const std::string e = art_->enable_net(net); !e.empty())
       throw std::runtime_error("enable_net: " + e);
     art_->set_doc_cache((dir_.path / "cache").string());

@@ -74,6 +74,11 @@ struct NetHostConfig {
   // sys.net.http_cache.policy turn it off at run time too). false: the plain handler
   // (register_http_uri_handler), every read a request.
   bool http_cache = true;
+  // Not a flag: a write of the credential store's file, and of a store a local application names
+  // (shell.apps.<as>.credential_store), waits for it to reach the disk. A test whose stores are
+  // temporary files turns it off (CredentialStore's `sync`): a busy machine's disk can hold one
+  // sync up for over a minute.
+  bool sync_credential_store = true;
 };
 
 // Turn the network on for documents run in `app`, as `config` says. Call once at setup, before

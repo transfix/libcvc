@@ -78,8 +78,10 @@ inline constexpr char kLocalPrincipal[] = "local";
 class CredentialStore {
 public:
   // A new store, and its `local` principal's view of it. `path` "" keeps credentials in memory
-  // only.
-  explicit CredentialStore(std::string path = std::string());
+  // only. `sync` false: a write of the file does not wait for it to reach the disk (it is still
+  // replaced in one step), for a test whose store is a temporary file; a busy machine's disk can
+  // hold one sync up for over a minute.
+  explicit CredentialStore(std::string path = std::string(), bool sync = true);
   CredentialStore(const CredentialStore &) = delete;
   CredentialStore &operator=(const CredentialStore &) = delete;
 
@@ -100,6 +102,8 @@ public:
   bool load(std::string *error = nullptr);
   const std::string &path() const;
   bool persistent() const { return !path().empty(); }
+  // Whether a write of the file waits for it to reach the disk (the constructor's `sync`).
+  bool syncs() const;
 
   // Bind credential `name` to `origins` (replacing any earlier binding of it).
   void bind(const std::string &name, std::vector<Origin> origins);

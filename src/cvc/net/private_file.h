@@ -17,9 +17,12 @@ std::filesystem::path config_dir();
 
 // Write `text` to `path`, replacing it in one step, owner-only: a temporary file beside it
 // (0600 on POSIX, synced) renamed over it, and a missing directory made 0700. `what` names the
-// file in an error ("the credential store").
+// file in an error ("the credential store"). `sync` false skips the sync, and on Windows the
+// write-through of the rename: the file is still replaced in one step, but a crash soon after can
+// lose the new text. For a test's temporary file: a busy machine's disk can hold one sync up for
+// over a minute.
 bool write(const std::filesystem::path &path, const std::string &text, const std::string &what,
-           std::string *error);
+           std::string *error, bool sync = true);
 
 // Before reading `path` (which exists): on POSIX it must be the user's own and open to nobody
 // else. Always true on Windows, where it lives in the user's profile.

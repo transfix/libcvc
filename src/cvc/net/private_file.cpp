@@ -52,10 +52,11 @@ fs::path config_dir() {
 }
 
 bool write(const fs::path &path, const std::string &text, const std::string &what,
-           std::string *error) {
+           std::string *error, bool sync) {
 #if defined(__EMSCRIPTEN__)
   (void)path;
   (void)text;
+  (void)sync;
   return fail(error, what + " cannot be written in a browser");
 #else
   std::error_code ec;
@@ -78,7 +79,7 @@ bool write(const fs::path &path, const std::string &text, const std::string &wha
     }
   }
   if (::MoveFileExW(tmp.c_str(), path.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+                    MOVEFILE_REPLACE_EXISTING | (sync ? MOVEFILE_WRITE_THROUGH : 0)) == 0) {
     fs::remove(tmp, ec);
     return fail(error, "could not replace " + what + " '" + path.string() + "'");
   }
@@ -101,7 +102,7 @@ bool write(const fs::path &path, const std::string &text, const std::string &wha
   bool ok = ::fchmod(fd, 0600) == 0; // whatever the umask
 #endif
   ok = ok && ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-  ok = ok && ::fsync(fd) == 0;
+  ok = ok && (!sync || ::fsync(fd) == 0);
   ok = ::close(fd) == 0 && ok;
   ok = ok && ::rename(tmp.c_str(), path.c_str()) == 0;
   if (!ok) {
