@@ -2498,3 +2498,74 @@ TEST(AriadneCanvasTerminal, APlotIsAPicture) {
   put(m.app, "doc.cap", "sine");
   EXPECT_NE(m.draw().find("sine [=*=_=*=_] -1 (-1.5..1.5)"), std::string::npos) << m.draw();
 }
+
+// An x window (x_span:) in a terminal with colour: the picture's axis is the window, so its ticks
+// are the last half hour's (14:50 shows; 14:10, before the window, does not), and they move on as
+// a new sample comes in.
+TEST(AriadneCanvasTerminal, AChartsXWindowIsItsAxis) {
+  REQUIRE_FTXUI();
+  Widget c = chart("Requests", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.x_span = "1800";
+  Tty t(std::move(c));
+  t.width = 72;
+  t.height = 14;
+  const auto seed = [&](int last) {
+    std::string xs, ys;
+    for (int k = 0; k <= last; ++k) {
+      xs += (k ? "," : "") + std::to_string(1796738400 + 300 * k); // 14:00, every 5 minutes
+      ys += (k ? "," : "") + std::to_string(k % 4);
+    }
+    put(t.app, "doc.rps.x", xs);
+    put(t.app, "doc.rps.y", ys);
+  };
+  seed(12); // to 15:00
+  std::string s = t.draw();
+  EXPECT_NE(s.find("14:50"), std::string::npos) << s;
+  EXPECT_EQ(s.find("14:10"), std::string::npos) << "before the window: " << s;
+  seed(18); // to 15:30
+  s = t.draw();
+  EXPECT_NE(s.find("15:20"), std::string::npos) << s;
+  EXPECT_EQ(s.find("14:50"), std::string::npos) << "scrolled out: " << s;
+}
+
+// A title that is an expression (docs/ARIADNE.md §4), in a terminal with colour: the picture's
+// label is its text, a chart's and a plot's alike. The canvases keep their ids when it changes
+// (CanvasSpec::id), so a press on the chart just after a new title still picks: the press is hit
+// tested on the last frame's boxes, and taken in the next walk. With no legend on top the chart's
+// own canvas carries the title.
+TEST(AriadneCanvasTerminal, AComputedTitleKeepsThePress) {
+  REQUIRE_FTXUI();
+  Widget c = loss_chart();
+  c.label = R"((state-get "h.name"))";
+  c.legend = ChartLegend::Off;
+  c.pick = "seek";
+  Tty t(group({std::move(c), plot(R"((state-get "h.sig"))", "sig", -1.5, 1.5, "", 32.0)}));
+  t.width = 72;
+  t.height = 24;
+  seed_loss(t.app, "0,2500,5000");
+  put(t.app, "doc.h.name", "web01");
+  put(t.app, "doc.h.sig", "web01 tx");
+  put(t.app, "doc.sig", "0,1,0,-1");
+  std::string s = t.draw();
+  std::vector<std::string> lines = lines_of(s);
+  ASSERT_GE(lines.size(), 4u) << s;
+  EXPECT_EQ(lines[0], "web01") << s;
+  int px = 0, py = 0;
+  EXPECT_TRUE(cell_of(s, "web01 tx", px, py)) << "the plot's label: " << s;
+  EXPECT_EQ(s.find("state-get"), std::string::npos) << s;
+  // The chart's right edge (14 px, two columns, in), four rows under its title.
+  int right = 0;
+  for (const std::string &l : lines) {
+    int cells = 0;
+    for (char ch : l)
+      cells += (static_cast<unsigned char>(ch) & 0xC0) != 0x80;
+    right = std::max(right, cells);
+  }
+  put(t.app, "doc.h.name", "web02");
+  t.click(right - 3, 4);
+  s = t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "5000") << "the press was the chart's\n" << s;
+  lines = lines_of(s);
+  EXPECT_EQ(lines[0], "web02") << s;
+}

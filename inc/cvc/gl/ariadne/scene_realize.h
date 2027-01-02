@@ -295,6 +295,12 @@ struct RealizedScene {
   // nowhere whose world the user holds in the background): its clock runs no time, so its world,
   // its animations and its bodies stand still.
   bool held = false;
+  // Set by the host for the next tick_scene: the world's own entities are not drawn
+  // (AriRuntime::set_world_hidden; a world link's room runs this document and draws them live).
+  // The world steps or holds as its clock says, and its nodes are kept as they are: SceneViews
+  // leaves world_entity_nodes() (vehicle_view.h) out of each draw, and the water cuts no hulls
+  // for them.
+  bool world_hidden = false;
   // Set by the host for the next tick_scene: another scene drives this scene's clock (the
   // document's main scene or an earlier scenes: entry; a mounted document's scene, for its
   // scenes:). The scene follows the clock rather than driving it a second time: its step is the

@@ -228,11 +228,16 @@ message PoseSnapshot {
 // once with a Pong echoing seq + sent_ns, and the sender measures the round trip on its OWN
 // monotonic clock (no clock sync). A Ping/Pong is link-level: never replicated, never relayed or
 // bridged. Answering also proves liveness, so a relay's idle reaper keeps a client that is quiet
-// but still connected (a backgrounded browser tab answers from its WebSocket event, which is not
-// timer-throttled) while a ghost that cannot answer is still reaped.
+// but still connected while a ghost that cannot answer is still reaped.
 message Ping {
   uint64 seq = 1;
   int64 sent_ns = 2; // sender's steady-clock ns
+  // How long the sender may be silent and still be taken as alive, in ms; 0 (an older peer, or one
+  // that asks for nothing) leaves the receiver's own idle timeout. A browser page asks while it is
+  // hidden: the browser may then hold the page's main thread, and with it the WebSocket's message
+  // event that answers this probe, for seconds at a time. The receiver honours it up to its own
+  // limit (state_transport_ws::set_max_quiet) and keeps the latest ask, so an ask of 0 ends it.
+  uint32 quiet_ms = 3;
 }
 message Pong {
   uint64 seq = 1;

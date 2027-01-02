@@ -1,0 +1,35 @@
+# chart_window.ari — a chart's x window in the browser (src/arigl/web/test/arigl_web_canvas.mjs;
+# docs/ARIADNE.md §4): samples every 5 minutes from 14:00 to 15:00 UTC on 2026-12-08, the last
+# half hour shown (x_span:), under an overview (a range selector) on the same x_view. In ari's
+# terminal page with --graphics mono, the text chart's heading must be the window's range,
+# 14:30..15:00 UTC, not the whole hour's, and the overview's line that range of the hour's.
+
+meta:
+  name: chart_window
+  min_libcvc: 4.0.24
+
+state:
+  rps:
+    x: "1796738400,1796738700,1796739000,1796739300,1796739600,1796739900,1796740200,1796740500,1796740800,1796741100,1796741400,1796741700,1796742000"
+    y: "0,1,2,3,4,5,6,7,8,9,10,11,12"
+
+windows:
+  - window: Traffic
+    pos: [40, 40]
+    size: [520, 200]
+    children:
+      - chart: Overview
+        series:
+          - bind: rps
+            label: all
+        x_time: utc
+        x_span: 1800
+        x_view: views.traffic
+        overview: true
+      - chart: Requests
+        series:
+          - bind: rps
+            label: all
+        x_time: utc
+        x_span: 1800
+        x_view: views.traffic

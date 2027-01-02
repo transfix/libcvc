@@ -1256,23 +1256,6 @@ void AppRuntime::ensure_intrinsics() {
 
 namespace {
 
-// The load warning an optional requires: entry the host lacks gets: its head and its tail, with
-// the entry (and its module) between them. is_optional_requirement_warning reads them back.
-constexpr std::string_view kOptionalHead = "optional requirement ";
-constexpr std::string_view kOptionalTail = " is not available on this host";
-
-} // namespace
-
-bool is_optional_requirement_warning(std::string_view warning) {
-  if (warning.substr(0, 5) == "ari: ")
-    warning.remove_prefix(5);
-  return warning.size() > kOptionalHead.size() + kOptionalTail.size() &&
-         warning.substr(0, kOptionalHead.size()) == kOptionalHead &&
-         warning.substr(warning.size() - kOptionalTail.size()) == kOptionalTail;
-}
-
-namespace {
-
 // How a requires: name is described in a message: a capability token says what it means.
 std::string describe_requirement(const std::string &name) {
   for (const CapabilityToken &t : capability_tokens())
@@ -1366,8 +1349,7 @@ struct RequirementScan {
       if (rt.has(req.name))
         continue;
       if (req.optional)
-        warnings.push_back(std::string(kOptionalHead) + describe_requirement(req.name) + of +
-                           std::string(kOptionalTail));
+        warnings.push_back(optional_requirement_warning(describe_requirement(req.name) + of));
       else
         missing.push_back(describe_requirement(req.name) + of);
     }
@@ -1595,7 +1577,7 @@ void AppRuntime::start_link_fetch(const std::string &uri, const std::string &ori
   options.publisher_keys = publisherKeys_;
   auto job = std::make_shared<LinkFetch>();
   const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
-  job->thread = std::thread([job, cache, client, origin, uri, options, max] {
+  auto fetch = [job, cache, client, origin, uri, options, max] {
     LinkFetch &j = *job;
     FetchedDoc out = fetch_doc_link(
         uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
@@ -1603,7 +1585,15 @@ void AppRuntime::start_link_fetch(const std::string &uri, const std::string &ori
     j.result = std::move(out);
     j.done_at = std::chrono::steady_clock::now();
     j.done.store(true);
-  });
+  };
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  // A browser build without threads starts none: it fetches here, its send() yielding to the page
+  // until each reply is in (http_client_fetch.cpp), as a document's blocking requests do. Nothing
+  // draws meanwhile; the entry opens on the next reconcile.
+  fetch();
+#else
+  job->thread = std::thread(std::move(fetch));
+#endif
   linkFetches_[uri] = std::move(job);
 }
 
@@ -1640,7 +1630,8 @@ Runtime::LinkProbe AppRuntime::probe_link(const std::string &uri) {
       d = it->second->result;
       have = true;
     } else {
-      it->second->thread.join();
+      if (it->second->thread.joinable()) // none without threads
+        it->second->thread.join();
       linkFetches_.erase(it);
     }
   }
@@ -1671,7 +1662,8 @@ Runtime::LinkProbe AppRuntime::probe_link(const std::string &uri) {
   // Not a document: nothing will open it, so its fetch is not kept for an entry.
   if (d.kind == LinkKind::other)
     if (const auto it = linkFetches_.find(uri); it != linkFetches_.end()) {
-      it->second->thread.join();
+      if (it->second->thread.joinable()) // none without threads
+        it->second->thread.join();
       linkFetches_.erase(it);
     }
   return p;
@@ -1705,7 +1697,8 @@ MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
       r.pending = true;
       return r;
     }
-    it->second->thread.join();
+    if (it->second->thread.joinable()) // none without threads
+      it->second->thread.join();
     const bool fresh =
         std::chrono::steady_clock::now() - it->second->done_at < std::chrono::seconds(30);
     if (fresh) {
@@ -2052,6 +2045,11 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     std::error_code ec;
     const std::filesystem::path abs = std::filesystem::absolute(path, ec);
     rt_.set_media_base(ec ? std::string() : abs.parent_path().string());
+    // ARIADNE_SHELL_SH17.md 4.15 (SH17h) what another ari opens when the document moves there: a
+    // URI as given, a file by its absolute path.
+    rt_.set_document_uri(path.find("://") != std::string::npos || ec
+                             ? path
+                             : abs.lexically_normal().generic_string());
   }
   add_host_menus(lr.root, hostMenus_);
   add_host_windows(lr.root);

@@ -6396,7 +6396,10 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   Impl &m = *m_;
   if (spec.terminal == CanvasTerminal::Text || image_mode() == ImageMode::Mono)
     return Backend::canvas(label, spec);
-  const std::string id = m.uid(std::string("cv|") + (label ? label : ""));
+  // Its id (its press, its box from the last layout, its picture): spec.id where its label is
+  // computed (a chart's or a plot's title), so a title that changes keeps them.
+  const std::string id =
+      m.uid("cv|" + (spec.id.empty() ? std::string(label ? label : "") : spec.id));
   const float cpw = static_cast<float>(m.opt.cell_px_w), rpx = m.canvas_row_px();
   int cols = std::max(1, static_cast<int>(std::lround(spec.w / cpw)));
   int rows = std::max(1, static_cast<int>(std::lround(spec.h / rpx)));
@@ -6533,6 +6536,13 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
         const std::string cell = id + "@" + std::to_string(cx) + "," + std::to_string(cy);
         ev.clicks = m.double_press(cell) ? 2 : 1;
       }
+    }
+    // The wheel turned over a box that takes it: its own, and its window does not scroll.
+    if (spec.takes_wheel && m.wheel_id == id && in_cells) {
+      ev.wheel = static_cast<float>(-m.wheel_dir);
+      ev.hovered = true; // the pointer is where the wheel turned, whatever the last move lit
+      m.wheel_id.clear();
+      m.wheel_taken = true;
     }
     if ((m.active == id || m.press_id == id || m.release_id == id) && cv.gesture) {
       ev.button = 1;

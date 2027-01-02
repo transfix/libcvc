@@ -83,9 +83,11 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nul
 /// Kept: its evaluator state (as encode_evaluator_state), its name, identity, chroot, owner,
 /// priority, limits and signal handlers, its exit code and error once it has finished, and what
 /// it has used so far: its steps by kind, accumulated_time, cpu_time_charged, its message counts,
-/// and what its async calls were charged (async_calls, async_time, async_cpu_time, async_steps;
-/// docs/STATE_EXEC_EXCEPTIONS.md 3.8). A call in flight keeps what was charged for it so far;
-/// it can't resume after a restore.
+/// its heap measurements (heap_bytes, heap_measurements) and the steps and allocation since the
+/// last one (heap_steps, heap_alloc_bytes), so the next falls due at the step it would have (a
+/// measurement is data steps), and what its async calls were charged (async_calls, async_time,
+/// async_cpu_time, async_steps; docs/STATE_EXEC_EXCEPTIONS.md 3.8). A call in flight keeps what
+/// was charged for it so far; it can't resume after a restore.
 ///
 /// The process is one walk (Stage M's codec part, MC.2): its evaluator state, its signal
 /// handlers and its exit values share one `__envs__` and one `__spill__` table under `node`. So a

@@ -7,8 +7,9 @@
 #include <cvc/ariadne/grants.h>       // --mounted: the tokens a document alone holds
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_test.h>
-#include <cvc/ariadne/loader.h> // set_test_run: what the tests call, test-only imports
-#include <cvc/state/state.h>    // the run's action time backstop; --mounted's document
+#include <cvc/ariadne/loader.h>   // set_test_run: what the tests call, test-only imports
+#include <cvc/ariadne/requires.h> // is_optional_requirement_warning: a note, not a failure
+#include <cvc/state/state.h>      // the run's action time backstop; --mounted's document
 #include <exception>
 #include <fstream>
 #include <map>
