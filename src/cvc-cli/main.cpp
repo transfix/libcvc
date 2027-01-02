@@ -40,7 +40,10 @@
 #include <cstring>
 #include <cvc/ariadne/doc_coverage.h> // cvc coverage report (ACV-3)
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/humanoid_pose.h>
+#include <cvc/ariadne/pose_stream.h>
 #include <cvc/ariadne/proc_host.h> // cvc exec --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
+#include <cvc/ariadne/script_args.h> // cvc exec: the script's argv and parse-args
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
 #include <cvc/core/param_cli.h>
@@ -80,14 +83,17 @@
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/go2_push.h>
 #include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
 #include <cvc/ph/se2_train.h>
 #include <cvc/ph/train.h>
+#include <cvc/physics/g1_walker.h>
 #include <cvc/physics/mujoco_robot.h>
 #include <cvc/physics/plant_log_scene.h>
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/distributed_state_session.h>
+#include <cvc/state/pose_snapshot.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_distributed_admin.h>
 #include <cvc/state/state_exec/builtins.h>        // cvc exec: the default environment
@@ -101,6 +107,9 @@
 #include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/process_snapshot.h> // kMovedExitError
 #include <cvc/state/state_exec/scheduler.h>
+#if defined(CVC_ENABLE_WS)
+#include <cvc/state/state_transport_ws.h>
+#endif
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
@@ -132,6 +141,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace po = boost::program_options;
@@ -3329,6 +3339,45 @@ static int cmd_serve(cvc::app &app, int argc, char **argv) {
 // State exec — run scripts locally or submit to cluster
 // ---------------------------------------------------------------------------
 
+// The option of `desc` a token names ("--file", "--file=x", "-f", "-fx", and with `approx` "--fi"
+// as boost guesses it), and whether the token holds its value too. Null for anything else, an
+// ambiguous guess included: boost reports those when it parses.
+static const po::option_description *exec_option(const po::options_description &desc,
+                                                 const std::string &tok, bool approx,
+                                                 bool &value_in_token) {
+  value_in_token = false;
+  try {
+    if (tok.size() > 2 && tok.rfind("--", 0) == 0) {
+      const std::size_t eq = tok.find('=');
+      value_in_token = eq != std::string::npos;
+      return desc.find_nothrow(tok.substr(2, eq == std::string::npos ? eq : eq - 2), approx);
+    }
+    if (tok.size() >= 2 && tok[0] == '-' && tok[1] != '-') {
+      value_in_token = tok.size() > 2;
+      return desc.find_nothrow(tok.substr(0, 2), false);
+    }
+  } catch (const po::error &) {
+  }
+  return nullptr;
+}
+
+// Where the script's own arguments start: after the -f FILE or -e TEXT that names the script.
+// Everything after it is the script's, as with `python script.py args` and a document's argv
+// (`ari run doc.ari args`), an option of cvc exec's own included. argc when nothing names one.
+static int exec_script_args_at(const po::options_description &desc, int argc, char **argv) {
+  for (int i = 1; i < argc; ++i) {
+    bool value_in_token = false;
+    const po::option_description *opt = exec_option(desc, argv[i], true, value_in_token);
+    if (!opt)
+      continue;
+    if (opt->semantic()->max_tokens() > 0 && !value_in_token)
+      ++i; // its value is the next token
+    if (opt->long_name() == "file" || opt->long_name() == "expression")
+      return std::min(i + 1, argc);
+  }
+  return argc;
+}
+
 static int cmd_exec(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc exec - run state_exec scripts\n\n"
@@ -3342,7 +3391,12 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
       "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n"
-      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n");
+      "  cvc exec --proc-allow 'git log -n {int}' -f s.sx  (a program s.sx may run: proc-run)\n"
+      "  cvc exec -f greet.clew Ada --times 2   (the script's own arguments)\n\n"
+      "Everything after -f FILE or -e TEXT is the script's: (state-data-get \"argv\") lists it,\n"
+      "and (parse-args ...) checks it against the arguments the script declares, with --help\n"
+      "and a usage (exit status 0) and an error for a bad one (exit status 2). This command's\n"
+      "own options go before -f or -e.\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3368,8 +3422,13 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   proc.add_options()(cvc::ariadne::kProcAllowAnyFlag + 2, po::bool_switch());
   desc.add(proc);
 
+  // The script's own arguments follow it, and go to it, not to this command.
+  const int script_args_at = exec_script_args_at(desc, argc, argv);
+  cvc::ariadne::ScriptArgs script_args;
+  script_args.argv.assign(argv + script_args_at, argv + argc);
+
   po::variables_map vm;
-  po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
+  po::store(po::command_line_parser(script_args_at, argv).options(desc).run(), vm);
   if (vm.count("help")) {
     std::cout << desc << "\n" << cvc::ariadne::proc_flags_help();
     return 0;
@@ -3378,6 +3437,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
 
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
+  script_args.invocation = vm.count("file") ? "cvc exec -f " + vm["file"].as<std::string>()
+                                            : std::string("cvc exec -e <expression>");
 
   cvc::ariadne::ProcHostConfig proc_config;
   proc_config.allow_any = vm[cvc::ariadne::kProcAllowAnyFlag + 2].as<bool>();
@@ -3469,6 +3530,9 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.dialect = dialect;
   opts.env = cvc::state_exec::builtins::make_default_environment();
   cvc::state_exec::register_intrinsics(opts.env, &ictx);
+  // The script's command line (script_args.h): argv on the tree before it runs, and parse-args.
+  cvc::ariadne::publish_script_argv(app, script_args);
+  cvc::ariadne::bind_parse_args(app, opts.env, sched, script_args);
 
   // proc-run (ARIADNE_STDIO.md 5.10), when a flag allows a program: added over the script's env
   // above (the default and the state intrinsics), run inline on this scheduler (its call parks the
@@ -3496,6 +3560,34 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   // (scheduler.h). An unbounded one would wait for a post or a stop() from another thread, which
   // this command never makes, so a msg-recv that nothing sends to would wait forever.
   sched.run_steps(std::numeric_limits<uint64_t>::max());
+  // parse-args ended the run (script_args.h): --help, its usage on stdout and exit status 0; or
+  // arguments that don't match, the errors and the usage on stderr and status 2, as ari says a
+  // document's. The processes it killed are not reported below.
+  std::optional<int> args_status;
+  if (const std::optional<cvc::ariadne::ScriptArgs::Exit> &exit = script_args.exit) {
+    if (exit->help) {
+      std::cout << exit->usage << std::flush;
+      args_status = 0;
+    } else {
+      const std::string script_name =
+          vm.count("file") ? vm["file"].as<std::string>() : std::string("the script");
+      std::cerr << "cvc exec: " << script_name << ": " << exit->what << "\n";
+      // An option of this command's own after the script went to the script.
+      for (const std::string &a : script_args.argv) {
+        if (a == "--")
+          break;
+        bool value_in_token = false;
+        if (a.rfind("--", 0) == 0 && exec_option(desc, a, false, value_in_token)) {
+          std::cerr << "cvc exec: note: '" << a.substr(0, a.find('='))
+                    << "' comes after the script, so the script gets it, not cvc exec; put cvc "
+                       "exec's own options before -f or -e\n";
+          break;
+        }
+      }
+      std::cerr << "\n" << exit->usage;
+      args_status = 2;
+    }
+  }
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);
@@ -3517,6 +3609,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
       std::cerr << "cvc exec: coverage: " << error << "\n";
   }
+  if (args_status)
+    return *args_status;
   // The script's other processes (its forks): an error one didn't catch, or a limit that killed
   // it, is said on stderr as the script's own is, but leaves the exit status alone. A kill that a
   // program asked for ((kill pid)) is not reported, nor the end of a process snapshot moved.
@@ -4556,6 +4650,250 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   return 0;
 }
 
+// ── mujoco walk: the G1 on a script of commands, as a relay's pose stream (docs/MUJOCO.md) ──
+
+struct mujoco_walk_options {
+  std::string script = "tour";
+  double seconds = 0.0;
+  bool loop = false;
+  std::string listen, viewer = "unreal", record, bodies, pid = "g1";
+  int tick_hz = 120;
+  int send_every = 2;
+  int bodies_every = 1;
+};
+
+// A velocity command from time t (s) until the next one's: forward and leftward speed (m/s) and
+// yaw rate (rad/s), in the robot's heading frame, as g1_walker::set_command takes them.
+struct walk_command {
+  double t = 0.0, vx = 0.0, vy = 0.0, wz = 0.0;
+};
+
+static std::vector<walk_command> walk_script(const std::string &name) {
+  if (name == "tour") // stand, walk, walk turning, run, turn the other way, step aside, stop
+    return {{0.0, 0.0, 0.0, 0.0},  {2.0, 0.5, 0.0, 0.0},   {8.0, 0.5, 0.0, 0.5},
+            {12.0, 1.0, 0.0, 0.0}, {17.0, 0.6, 0.0, -0.6}, {21.0, 0.0, 0.3, 0.0},
+            {24.0, 0.0, 0.0, 0.0}, {28.0, 0.0, 0.0, 0.0}};
+  std::ifstream in(name);
+  if (!in)
+    throw std::runtime_error("walk: cannot read the script " + name);
+  std::vector<walk_command> out;
+  std::string line;
+  while (std::getline(in, line)) {
+    const std::string::size_type hash = line.find('#');
+    if (hash != std::string::npos)
+      line.erase(hash);
+    std::istringstream ls(line);
+    walk_command c;
+    if (!(ls >> c.t))
+      continue; // a blank line
+    if (!(ls >> c.vx >> c.vy >> c.wz))
+      throw std::invalid_argument("walk: a script line is `t vx vy wz`, not: " + line);
+    if (!out.empty() && !(c.t > out.back().t))
+      throw std::invalid_argument("walk: a script's times must increase: " + line);
+    out.push_back(c);
+  }
+  if (out.size() < 2)
+    throw std::invalid_argument(
+        "walk: a script needs two lines at least (the last one's t ends it)");
+  return out;
+}
+
+static const walk_command &walk_command_at(const std::vector<walk_command> &script, double t) {
+  std::size_t i = 0;
+  while (i + 1 < script.size() && script[i + 1].t <= t)
+    ++i;
+  return script[i];
+}
+
+static void put_u32le(std::ostream &o, std::uint32_t v) {
+  const char b[4] = {static_cast<char>(v & 0xff), static_cast<char>((v >> 8) & 0xff),
+                     static_cast<char>((v >> 16) & 0xff), static_cast<char>((v >> 24) & 0xff)};
+  o.write(b, 4);
+}
+
+// The G1 walking SCRIPT on the model's floor, driven as a room drives a humanoid@1 avatar
+// (avatar_world::drive_humanoid: the MuJoCo steps each holon tick reaches, a fall stood up again
+// where it fell), and its pose sent as the relay sends a viewer's (room_pose_relay): a
+// pose_stream_encoder's snapshots every SEND_EVERY ticks, the avatar's feet as its pose and the
+// humanoid@1 joint block about 30 times a second, a keyframe every 2 s.
+static int mujoco_walk(const std::string &model, const mujoco_walk_options &w) {
+  namespace ph = cvc::physics;
+  namespace ar = cvc::ariadne;
+  if (!ph::g1_walker::available())
+    throw std::runtime_error(
+        "walk: this libcvc was built without the G1's policy (CVC_WITH_MUJOCO)");
+  if (w.tick_hz < 1 || w.send_every < 1 || w.bodies_every < 1)
+    throw std::invalid_argument("walk: --rate, --send-every and --bodies-every must be 1 or more");
+  if (w.listen.empty() && w.record.empty() && w.bodies.empty())
+    throw std::invalid_argument("walk: give --listen, --record or --bodies");
+  const std::vector<walk_command> script = walk_script(w.script);
+  const double length = script.back().t;
+  double seconds = w.seconds;
+  if (!(seconds > 0.0) && !w.loop)
+    seconds = length;
+  if (!(seconds > 0.0) && w.listen.empty())
+    throw std::invalid_argument("walk: --loop without --seconds runs for ever: only with --listen");
+
+  ph::g1_walker_options o;
+  o.model = model;
+  ph::g1_walker g(o);
+  // The G1's bodies in MuJoCo, in g1_body_name's order (the joint block's kinematics), for
+  // --bodies.
+  std::array<int, ph::g1_body_count> body{};
+  for (int b = 0; b < ph::g1_body_count; ++b) {
+    body[static_cast<std::size_t>(b)] = g.robot().body(ph::g1_body_name(b));
+    if (body[static_cast<std::size_t>(b)] < 0)
+      throw std::invalid_argument("walk: " + model + " has no body " + ph::g1_body_name(b) +
+                                  ": not the Menagerie's G1");
+  }
+
+  std::ofstream rec, csv;
+  if (!w.record.empty()) {
+    if (cvc::encode_pose_snapshot_frame(cvc::pose_snapshot{}).empty())
+      throw std::runtime_error("walk: --record needs a libcvc built with the transports' protobuf "
+                               "(CVC_ENABLE_WS or CVC_ENABLE_GRPC)");
+    rec.open(w.record, std::ios::binary);
+    if (!rec)
+      throw std::runtime_error("walk: cannot write " + w.record);
+    std::ostringstream header;
+    header << "{\"format\":\"cvcpose\",\"version\":1,\"tick_hz\":" << w.tick_hz << ",\"pid\":\""
+           << w.pid << "\",\"skeleton\":\"g1\",\"source\":\"cvc mujoco walk\"}";
+    rec.write("CVCPOSE1", 8);
+    put_u32le(rec, static_cast<std::uint32_t>(header.str().size()));
+    rec << header.str();
+  }
+  if (!w.bodies.empty()) {
+    csv.open(w.bodies);
+    if (!csv)
+      throw std::runtime_error("walk: cannot write " + w.bodies);
+    csv << "tick,body,x,y,z,qw,qx,qy,qz\n" << std::setprecision(9);
+  }
+
+#if defined(CVC_ENABLE_WS)
+  std::unique_ptr<cvc::state_transport_ws> ws;
+  if (!w.listen.empty()) {
+    ws = std::make_unique<cvc::state_transport_ws>();
+    ws->start(w.listen, "cvc-mujoco-walk", "cvc-mujoco-walk");
+    std::cerr << "cvc mujoco walk: the pose stream of " << w.pid << " on ws://"
+              << ws->listen_address() << "/ to connections whose Hello is " << w.viewer << "\n";
+  }
+#else
+  if (!w.listen.empty())
+    throw std::runtime_error("walk: --listen needs a libcvc built with CVC_ENABLE_WS");
+#endif
+
+  // room_pose_relay's cadences at 120 Hz, in this run's ticks.
+  const std::uint64_t hz = static_cast<std::uint64_t>(w.tick_hz);
+  const std::uint64_t joints_interval = std::max<std::uint64_t>(1, (hz + 15) / 30);
+  const std::uint64_t heartbeat = hz, keyframe = 2 * hz;
+  ar::pose_stream_encoder enc;
+  enc.set_joints_interval(joints_interval);
+
+  const double dt = 1.0 / static_cast<double>(w.tick_hz);
+  const double h = ph::g1_walk_policy::physics_step;
+  const std::uint64_t ticks = seconds > 0.0 ? static_cast<std::uint64_t>(std::llround(seconds * hz))
+                                            : std::numeric_limits<std::uint64_t>::max();
+  const auto start = std::chrono::steady_clock::now();
+  std::int64_t drives = 0;
+  std::uint64_t last_keyframe = 0, snapshots = 0, blocks = 0, falls = 0;
+  std::size_t viewers = 0;
+  double walked = 0.0;
+  for (std::uint64_t tick = 1; tick <= ticks; ++tick) {
+    double t = static_cast<double>(tick - 1) * dt;
+    if (w.loop)
+      t = std::fmod(t, length);
+    const walk_command &c = walk_command_at(script, t);
+    g.set_command(c.vx, c.vy, c.wz);
+    // The MuJoCo steps this tick reaches, as avatar_world::drive_humanoid counts them.
+    ++drives;
+    const auto due =
+        static_cast<std::int64_t>(std::floor(static_cast<double>(drives) * dt / h + 1e-9));
+    const ph::vec3 from = g.pelvis_position();
+    if (due > g.steps())
+      g.advance(static_cast<int>(due - g.steps()));
+    const ph::vec3 to = g.pelvis_position();
+    walked += std::hypot(to.x - from.x, to.y - from.y);
+    if (g.fallen()) { // it cannot get up: it stands again where it fell
+      g.reset(to.x, to.y, g.heading());
+      drives = 0;
+      ++falls;
+    }
+    if (tick % static_cast<std::uint64_t>(w.send_every) != 0)
+      continue;
+
+    // The avatar's pose: its feet, as avatar_world::walker_feet; and its joint block, as
+    // holon::humanoid_pose.
+    const ph::vec3 p = g.pelvis_position(), v = g.robot().base_velocity();
+    double ground = g.ground_at(p.x, p.y);
+    if (!std::isfinite(ground))
+      ground = 0.0;
+    ph::body_state feet;
+    feet.position = {p.x, p.y, ground};
+    const double half = 0.5 * g.heading();
+    feet.rotation = {std::cos(half), 0.0, 0.0, std::sin(half)};
+    feet.linear_velocity = {v.x, v.y, 0.0};
+    ar::humanoid_pose hp;
+    hp.skeleton = "g1";
+    hp.tick = tick;
+    hp.pelvis = p - feet.position;
+    hp.pelvis_rotation = g.pelvis_rotation();
+    const ph::g1_joints q = g.joint_angles();
+    hp.joints.assign(q.begin(), q.end());
+    ar::pose_subject s;
+    s.pid = w.pid;
+    s.state = feet;
+    s.joints = ar::encode_humanoid_pose(hp);
+
+    if (tick - last_keyframe >= keyframe) { // a restart, for a viewer that came in between
+      enc.reset();
+      last_keyframe = tick;
+    }
+    const cvc::pose_snapshot snap = enc.encode(tick, {s}, heartbeat);
+    bool restart = false;
+#if defined(CVC_ENABLE_WS)
+    if (ws) {
+      std::this_thread::sleep_until(
+          start + std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::duration<double>(static_cast<double>(tick) * dt)));
+      const std::size_t n = ws->push_pose_snapshot_to(w.viewer, snap);
+      if (n != viewers) { // one came or went: start every viewer's stream again
+        std::cerr << "cvc mujoco walk: " << n << " viewer connection(s)\n";
+        viewers = n;
+        restart = true;
+      }
+    }
+#endif
+    enc.commit();
+    if (restart) {
+      enc.reset();
+      last_keyframe = tick;
+    }
+    ++snapshots;
+    if (rec.is_open()) {
+      const std::string frame = cvc::encode_pose_snapshot_frame(snap);
+      put_u32le(rec, static_cast<std::uint32_t>(frame.size()));
+      rec.write(frame.data(), static_cast<std::streamsize>(frame.size()));
+    }
+    const bool block = !snap.entries.empty() && !snap.entries.front().joints.empty();
+    if (block)
+      ++blocks;
+    if (block && csv.is_open() && (blocks - 1) % static_cast<std::uint64_t>(w.bodies_every) == 0)
+      for (int b = 0; b < ph::g1_body_count; ++b) {
+        const int id = body[static_cast<std::size_t>(b)];
+        const ph::vec3 bp = g.robot().body_position(id);
+        const ph::quat bq = g.robot().body_rotation(id);
+        csv << tick << ',' << ph::g1_body_name(b) << ',' << bp.x << ',' << bp.y << ',' << bp.z
+            << ',' << bq.w << ',' << bq.x << ',' << bq.y << ',' << bq.z << '\n';
+      }
+  }
+  if (rec.is_open() && !rec)
+    throw std::runtime_error("walk: writing " + w.record + " failed");
+  std::cout << "{\"ticks\":" << ticks << ",\"tick_hz\":" << w.tick_hz
+            << ",\"snapshots\":" << snapshots << ",\"joint_blocks\":" << blocks
+            << ",\"falls\":" << falls << ",\"walked_m\":" << walked << "}\n";
+  return 0;
+}
+
 // ── mujoco: a MuJoCo robot (cvc::physics::mujoco_robot) on libcvc terrain ──
 
 static int cmd_mujoco(cvc::app &, int argc, char **argv) {
@@ -4565,15 +4903,22 @@ static int cmd_mujoco(cvc::app &, int argc, char **argv) {
       "Operations:\n"
       "  info <model>     the model: MuJoCo's version, sizes, mass, step, actuators, bodies\n"
       "  stand <model>    a standing trial on a plane, settled under the servos, then pushed on\n"
-      "                   its base: prints the result and the energy books as JSON\n\n"
+      "                   its base: prints the result and the energy books as JSON\n"
+      "  walk <model>     the Unitree G1 (unitree_g1/scene.xml) walking a script of velocity\n"
+      "                   commands with its policy (cvc::physics::g1_walker), its poses and\n"
+      "                   joints as a relay's pose stream (humanoid@1): served on a WebSocket\n"
+      "                   (--listen), written to a file (--record), or both\n\n"
       "  cvc mujoco info  <prefix>/share/mujoco-menagerie/unitree_go2/scene.xml\n"
-      "  cvc mujoco stand <...>/unitree_go2/scene.xml --slope 10 --push 0,60,0\n");
+      "  cvc mujoco stand <...>/unitree_go2/scene.xml --slope 10 --push 0,60,0\n"
+      "  cvc mujoco walk  <...>/unitree_g1/scene.xml --listen 127.0.0.1:7465 --loop\n"
+      "  cvc mujoco walk  <...>/unitree_g1/scene.xml --record tour.cvcpose --bodies tour.csv\n");
   std::string op, model, push;
   cvc::physics::mujoco_trial_options t;
+  mujoco_walk_options walk;
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info or stand")
+    ("op", po::value<std::string>(&op)->required(), "info, stand or walk")
     ("model", po::value<std::string>(&model)->required(), "the MJCF file")
     ("slope", po::value<double>(&t.slope_deg)->default_value(0.0), "stand: the plane's slope (degrees, rising along +x)")
     ("yaw", po::value<double>(&t.yaw)->default_value(0.0), "stand: the robot's heading (rad; 0 faces uphill)")
@@ -4583,7 +4928,18 @@ static int cmd_mujoco(cvc::app &, int argc, char **argv) {
     ("duration", po::value<double>(&t.duration)->default_value(4.0), "stand: the trial's length (s)")
     ("kp", po::value<double>(&t.kp)->default_value(60.0), "stand: the servos' stiffness (N m / rad)")
     ("kd", po::value<double>(&t.kd)->default_value(2.0), "stand: their damping (N m s / rad)")
-    ("timestep", po::value<double>(&t.timestep)->default_value(0.0), "stand: the step (s; 0: the model's)");
+    ("timestep", po::value<double>(&t.timestep)->default_value(0.0), "stand: the step (s; 0: the model's)")
+    ("script", po::value<std::string>(&walk.script)->default_value("tour"), "walk: the commands: tour (built in, 28 s), or a file of lines `t vx vy wz` (s, m/s, m/s, rad/s; each holds until the next, the last one's t ends it)")
+    ("seconds", po::value<double>(&walk.seconds)->default_value(0.0), "walk: how long (s; 0: the script's length, or forever with --loop)")
+    ("loop", po::bool_switch(&walk.loop), "walk: start the script again at its end")
+    ("listen", po::value<std::string>(&walk.listen), "walk: serve the stream at HOST:PORT on a WebSocket, each binary message one transport Frame, as a relay sends it; runs at the wall clock's pace")
+    ("viewer", po::value<std::string>(&walk.viewer)->default_value("unreal"), "walk: the node id (its Hello) of the connections served")
+    ("record", po::value<std::string>(&walk.record), "walk: write the stream to FILE (docs/MUJOCO.md: a .cvcpose recording)")
+    ("bodies", po::value<std::string>(&walk.bodies), "walk: write a CSV of MuJoCo's pose of every G1 body at each joint block's tick (world axes, m)")
+    ("bodies-every", po::value<int>(&walk.bodies_every)->default_value(1), "walk: --bodies at every Nth joint block's tick")
+    ("pid", po::value<std::string>(&walk.pid)->default_value("g1"), "walk: the participant's id in the stream")
+    ("rate", po::value<int>(&walk.tick_hz)->default_value(120), "walk: the holon's ticks a second (a room's is 120)")
+    ("send-every", po::value<int>(&walk.send_every)->default_value(2), "walk: a snapshot every N ticks");
   // clang-format on
   po::positional_options_description pos;
   pos.add("op", 1).add("model", 1);
@@ -4596,6 +4952,8 @@ static int cmd_mujoco(cvc::app &, int argc, char **argv) {
   po::notify(vm);
   if (!cvc::physics::mujoco_robot::available())
     throw std::runtime_error("this libcvc was built without MuJoCo (CVC_WITH_MUJOCO)");
+  if (op == "walk")
+    return mujoco_walk(model, walk);
   if (op == "info") {
     cvc::physics::mujoco_robot_options o;
     o.model = model;
@@ -4604,7 +4962,7 @@ static int cmd_mujoco(cvc::app &, int argc, char **argv) {
     return 0;
   }
   if (op != "stand")
-    throw std::runtime_error("Unknown mujoco operation: " + op + " (use info or stand)");
+    throw std::runtime_error("Unknown mujoco operation: " + op + " (use info, stand or walk)");
   double f[3];
   char tail = 0;
   if (std::sscanf(push.c_str(), "%lf,%lf,%lf%c", &f[0], &f[1], &f[2], &tail) != 3)
@@ -4651,12 +5009,18 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "                      laws): fit the skew coupling at --train-n joints, score takeover\n"
       "                      from joint positions at every --test-n, write the fitted arm\n"
       "  leg <out>           a Go2 leg on a test rig dropped onto compliant ground under a foot\n"
-      "                      load: the contact force and the books; writes the system\n\n"
+      "                      load: the contact force and the books; writes the system\n"
+      "  go2-push <model>    the Go2 push study (C-PHAST Fig. 6, native; needs MuJoCo): MuJoCo's\n"
+      "                      Go2 pushed under its stance servos, and the floating Go2's forecast\n"
+      "                      from the measured state, joint by joint, with both energy books;\n"
+      "                      one JSON line per --pushes value, a summary on stderr\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
   std::string op, file, x0s, physical, us, csv, coupling, scheme, edges, line_r, line_l, dgu_kind;
   std::string v_hidden, m_hidden, d_hidden, order, test_n, observer, leg_name;
+  std::string pushes = "0.5,1,1.5,2.25,3", push_axis = "y";
+  double forecast = 0.48;
   int train_n = 4, arm_train = 200, arm_test = 20, arm_steps = 200, context = 5, horizon = 50;
   double load = 20.0, stiffness = 2.0e4, contact_damping = 2.0e5, clearance = 0.02;
   int steps = 100, substeps = 2, local = 1, samples = 100, max_iter = 10, dgus = 4;
@@ -4670,8 +5034,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm or leg")
-    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write)")
+    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg or go2-push")
+    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write; go2-push: the Go2's scene.xml)")
     ("x0", po::value<std::string>(&x0s), "simulate: the start state, comma separated (default zeros)")
     ("physical", po::value<std::string>(&physical), "simulate: the start as every block's efforts instead (a DGU's v and i, a line's i), mapped to its state")
     ("u", po::value<std::string>(&us), "simulate: the inputs, one row held or one row per step (default zeros)")
@@ -4723,7 +5087,12 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("load", po::value<double>(&load)->default_value(20.0), "leg: the foot's load (N, down)")
     ("stiffness", po::value<double>(&stiffness)->default_value(2.0e4), "leg: the ground's stiffness (N/m)")
     ("contact-damping", po::value<double>(&contact_damping)->default_value(2.0e5), "leg: its Hunt-Crossley damping (N s/m per m of compression)")
-    ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)");
+    ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)")
+    ("pushes", po::value<std::string>(&pushes)->default_value(pushes), "go2-push: the body's velocity changes (m/s), comma separated")
+    ("axis", po::value<std::string>(&push_axis)->default_value(push_axis), "go2-push: along x or y (lateral, the paper's)")
+    ("forecast", po::value<double>(&forecast)->default_value(forecast), "go2-push: the forecast's horizon (s; a whole number of 0.02 s control steps)")
+    ("no-dry-friction", "go2-push: leave the joints' dry friction out of the model")
+    ("no-body-contacts", "go2-push: leave the body points' contacts out of the model (feet only)");
   // clang-format on
   po::positional_options_description pos;
   pos.add("op", 1).add("file", 1);
@@ -4878,6 +5247,38 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
               << "inputs_outside --substeps 1 --dt " << p.dt << ")\n";
     return 0;
   }
+  if (op == "go2-push") {
+    if (push_axis != "x" && push_axis != "y")
+      throw std::invalid_argument("--axis is x or y, not " + push_axis);
+    cvc::ph::go2_push_options o;
+    o.model = file;
+    o.axis = push_axis == "x" ? 0 : 1;
+    o.horizon = forecast;
+    o.evaluate = std::max(o.evaluate, o.delay + o.horizon);
+    if (!vm["substeps"].defaulted())
+      o.substeps = substeps;
+    o.dry_friction = vm.count("no-dry-friction") == 0;
+    o.body_contacts = vm.count("no-body-contacts") == 0;
+    for (double p : ph_numbers(pushes, "pushes")) {
+      o.push = p;
+      const cvc::ph::go2_push_result r = cvc::ph::go2_push_study(o);
+      std::cout << cvc::ph::to_json(r) << std::endl;
+      std::ostringstream to_failure; // MuJoCo's failure inside the horizon, when it fails there
+      to_failure << std::setprecision(3);
+      if (r.truth_failure >= 0)
+        to_failure << r.forecast_rmse_to_failure << " over the " << r.compared
+                   << " control steps to MuJoCo's failure; ";
+      std::cerr << std::setprecision(3) << "go2-push " << push_axis << " " << p << " m/s: MuJoCo "
+                << (r.fell ? "falls at control step " + std::to_string(r.failure_step)
+                           : std::string("recovers"))
+                << "; forecast: joints " << r.forecast_rmse << " rad over the horizon ("
+                << to_failure.str() << "replay " << r.replay_rmse << "), base "
+                << 1e3 * r.height_error << " mm; failure in the horizon " << r.truth_failure
+                << " / forecast " << r.forecast_failure << "; energy " << r.truth.energy << " / "
+                << r.forecast.energy << " J\n";
+    }
+    return 0;
+  }
   if (op == "leg") {
     const cvc::ph::go2_leg which = cvc::ph::go2_leg_of(leg_name);
     cvc::ph::composite s;
@@ -4927,7 +5328,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   }
   if (op != "simulate")
     throw std::runtime_error("Unknown ph operation: " + op +
-                             " (use info, simulate, check, microgrid, train-dgu, arm or leg)");
+                             " (use info, simulate, check, microgrid, train-dgu, arm, leg or "
+                             "go2-push)");
   cvc::ph::transition_opts o;
   o.dt = dt;
   o.substeps = substeps;

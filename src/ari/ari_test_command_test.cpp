@@ -543,6 +543,102 @@ TEST(AriTest, ScriptedInputFailures) {
   EXPECT_TRUE(has(t, "tests: 'typo' step 1: 'Entr' is not a key")) << t.output;
 }
 
+// docs/CLEW.md: under dsl: clew, the code in a document's tests is clew wherever it is: a test
+// written as a program, the run: of a test written as a map, and a scripted test's run: steps and
+// wait: expressions. A false check in each fails its test (before, the steps and the map's run:
+// were read as s-expressions, and passed), and a failed wait: is named as it is written. The same
+// checks as s-expressions, in a document without dsl:, fail as they did, and a !clew tag makes one
+// step's code clew there.
+TEST(AriTest, ATestsCodeIsClewUnderDslClew) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const std::string clew = "meta: {name: Clew tests probe, min_libcvc: 4.0.24}\n"
+                           "dsl: clew\n"
+                           "init: |\n"
+                           "  @p.n <- 1\n"
+                           "windows:\n"
+                           "  - window: Probe\n"
+                           "    children:\n"
+                           "      - text: probe\n"
+                           "tests:\n";
+  const std::string sexp = "meta: {name: Sexp tests probe, min_libcvc: 4.0.24}\n"
+                           "init: (<- @p.n 1)\n"
+                           "root:\n"
+                           "  - text: probe\n"
+                           "tests:\n";
+  struct Case {
+    const char *name;
+    bool in_clew;
+    const char *test;
+    const char *says;
+  };
+  const Case cases[] = {
+      {"script_body_false", true, "  t: |\n    assert {@p.n == 2} \"a script body is clew\"\n",
+       "test 't' failed: AssertionError: assertion failed: a script body is clew"},
+      {"step_run_false", true, "  t:\n    - run: assert {@p.n == 2} \"a run step is clew\"\n",
+       "failed at step 1, run: AssertionError: assertion failed: a run step is clew"},
+      {"step_wait_until_clew_false", true, "  t:\n    - wait: {until: \"@p.n == 5\", timeout: 1}\n",
+       "failed at step 1, wait: {until: \"@p.n == 5\", timeout: 1}: still false after 1 s"},
+      {"map_run_false", true,
+       "  t:\n    run: assert {@p.n == 2} \"a test map run is clew\"\n    max_steps: 1000\n",
+       "test 't' failed: AssertionError: assertion failed: a test map run is clew"},
+      {"sexp_step_run_false", false, "  t:\n    - run: (assert (= @p.n 2) \"a run step\")\n",
+       "failed at step 1, run: AssertionError: assertion failed: a run step"},
+      {"sexp_step_wait_false", false, "  t:\n    - wait: {until: \"(= @p.n 5)\", timeout: 1}\n",
+       "failed at step 1, wait: {until: (= @p.n 5), timeout: 1}: still false after 1 s"},
+      {"sexp_map_run_false", false,
+       "  t:\n    run: (assert (= @p.n 2) \"a test map run\")\n    max_steps: 1000\n",
+       "test 't' failed: AssertionError: assertion failed: a test map run"},
+      {"tagged_run_false", false, "  t:\n    - run: !clew assert {@p.n == 2} \"a tagged step\"\n",
+       "failed at step 1, run: AssertionError: assertion failed: a tagged step"},
+      {"tagged_wait_false", false, "  t:\n    - wait: {until: !clew \"@p.n == 5\", timeout: 1}\n",
+       "failed at step 1, wait: {until: \"@p.n == 5\", timeout: 1}: still false after 1 s"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.name);
+    const fs::path q = dir.write(std::string(c.name) + ".ari", (c.in_clew ? clew : sexp) + c.test);
+    const AriRun f = ari("test " + quoted(q));
+    EXPECT_EQ(f.status, 1) << f.output;
+    EXPECT_TRUE(has(f, c.says)) << f.output;
+    EXPECT_FALSE(has(f, "load warning")) << f.output;
+  }
+
+  // The checks that hold pass, in each spelling: a wait: on a path is an expression in both, and
+  // a frame count stays a number under dsl: clew.
+  const fs::path in_clew =
+      dir.write("clew_true.ari", clew + "  body: |\n"
+                                        "    assert {@p.n == 1} \"a script body\"\n"
+                                        "  steps:\n"
+                                        "    - run: assert {@p.n == 1} \"a run step\"\n"
+                                        "    - wait: '@p.n == 1'\n"
+                                        "    - wait: 'not {@p.n == 2}'\n"
+                                        "    - wait: '@p.n'\n"
+                                        "    - wait: {until: \"@p.n == 1\", timeout: 1}\n"
+                                        "    - wait: 1\n"
+                                        "    - run: |\n"
+                                        "        n <- @p.n + 1\n"
+                                        "        assert {n == 2} \"a block\"\n"
+                                        "  map:\n"
+                                        "    run: assert {@p.n == 1} \"a test map run\"\n"
+                                        "    max_steps: 1000\n");
+  const fs::path in_sexp =
+      dir.write("sexp_true.ari", sexp + "  steps:\n"
+                                        "    - run: (assert (= @p.n 1) \"a run step\")\n"
+                                        "    - wait: (= @p.n 1)\n"
+                                        "    - wait: '@p.n'\n"
+                                        "    - wait: {until: \"(= @p.n 1)\", timeout: 1}\n"
+                                        "    - run: !clew assert {@p.n == 1} \"a tagged step\"\n"
+                                        "  map:\n"
+                                        "    run: (assert (= @p.n 1) \"a test map run\")\n"
+                                        "    max_steps: 1000\n");
+  for (const fs::path &p : {in_clew, in_sexp}) {
+    SCOPED_TRACE(p.filename().string());
+    const AriRun r = ari("test " + quoted(p));
+    EXPECT_EQ(r.status, 0) << r.output;
+    EXPECT_FALSE(has(r, "load warning")) << r.output;
+  }
+}
+
 TEST(AriSnapshot, InputPlaysAScriptFirst) {
   REQUIRE_ARI();
   TempDir dir;

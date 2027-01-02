@@ -80,12 +80,18 @@ struct channel_flow_policy {
   std::size_t capacity = 1024;
   bool bytes = false;
   channel_full full = channel_full::drop;
+  /// IO-1b, a tee (ARIADNE_STDIO.md 5.5.1): the keys that each get a copy of every message this
+  /// channel takes, at most kMaxChannelCopies, none of them this key or a '#' key. A copy is one
+  /// hop: it lands in its target's queue and is not copied on from there.
+  std::vector<std::string> copies;
   friend bool operator==(const channel_flow_policy &, const channel_flow_policy &) = default;
 };
 
 /// The largest capacity a policy may declare: 1,048,576 messages, or 1 GiB.
 inline constexpr std::size_t kMaxChannelMessages = std::size_t{1} << 20;
 inline constexpr std::size_t kMaxChannelBytes = std::size_t{1} << 30;
+/// The most copies a policy may declare (IO-1b).
+inline constexpr std::size_t kMaxChannelCopies = 8;
 
 /// "drop", "refuse" or "wait".
 const char *to_string(channel_full f) noexcept;
@@ -112,6 +118,11 @@ struct channel_end {
 /// fields `code` and `reason`, the shape room-stream's raise has.
 value_t channel_closed_error(const char *verb, const channel_end &end);
 
+/// What a print (or eprint) raises when its stdout (stderr), `key`, is full and refuses more
+/// (IO-2): at the call, or once parked behind a tee copy's room (IO-1b) if the key filled
+/// meanwhile.
+value_t stdio_refused_error(const char *verb, const std::string &key);
+
 /// What a program's send on a key comes to (scheduler_base::check_send).
 enum class send_gate : std::uint8_t {
   open,   ///< send it as today (a receiver waits, it fits, or `drop`: the delivery counts it)
@@ -129,9 +140,12 @@ struct channel_stats {
   bool remote = false;
   bool declared = false; ///< a policy was declared for it
   channel_flow_policy policy;
-  std::size_t queued = 0;    ///< messages waiting
-  std::size_t bytes = 0;     ///< their payload bytes (detail::message_bytes)
-  std::size_t senders = 0;   ///< senders parked now
+  std::size_t queued = 0;  ///< messages waiting
+  std::size_t bytes = 0;   ///< their payload bytes (detail::message_bytes)
+  std::size_t senders = 0; ///< senders parked now
+  /// Processes waiting to receive on it now (IO-2: an edge reads stdin once one waits). Any
+  /// key, state or not; another group's subscribers at this home included.
+  std::size_t receivers = 0;
   std::uint64_t sent = 0;    ///< sends taken (delivered to a waiter, or queued) since it had state
   std::uint64_t dropped = 0; ///< dropped for want of room, or sent to it closed by a host
   std::uint64_t refused = 0; ///< refused `full`
@@ -146,6 +160,20 @@ namespace detail {
 /// data value's CBOR length (what msg-send puts on the state bus for it); a msg-send envelope's (a
 /// dict with a `payload`) its payload's. A dict with no `payload`, and a value with no CBOR, 0.
 std::size_t message_bytes(const value_t &msg) noexcept;
+
+/// The end a print parked on a key raises with when the key's state is released under it
+/// (release_channels): gone, "the channel was released". Made at each call: no process-wide
+/// state (tools/singleton_scan).
+channel_end released_end();
+
+/// Why a policy for `key` may not have `copies` (IO-1b): more than kMaxChannelCopies, an empty
+/// key, a '#' key, `key` itself, or one named twice. "" when it may.
+std::string copies_refusal(const std::string &key, std::span<const std::string> copies);
+
+/// A copy of a message's lists and dicts, keeping their sharing and cycles; everything else shared
+/// (td B9, B12). Each group a message reaches gets its own envelope, and so does each copy a tee
+/// makes (IO-1b). Defined in exec_router.cpp.
+value_t copy_envelope(const value_t &v);
 
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".
 std::string send_wait_key(const std::string &key);
@@ -164,6 +192,9 @@ public:
     value_t reply;
     std::size_t bytes = 0;
     send_admit_fn admit; ///< run when `msg` is admitted, before it is queued
+    /// When it parked, in this table's order (park): IO-1b admits the oldest first across a
+    /// key's FIFO and those of the primaries that copy into the key.
+    std::uint64_t seq = 0;
   };
   struct entry {
     std::optional<channel_flow_policy> policy;
@@ -172,6 +203,9 @@ public:
     std::size_t bytes = 0; ///< payload bytes queued on the key
     std::uint64_t sent = 0, dropped = 0, refused = 0, waited = 0;
     std::deque<parked> senders; ///< FIFO
+    /// IO-1b: the keys whose policies copy into this one. A pop or a close here admits their
+    /// parked senders too, which may have waited for room here (a `wait` copy).
+    std::vector<std::string> pacing;
   };
 
   bool empty() const noexcept { return map_.empty(); }
@@ -185,6 +219,8 @@ public:
   }
   /// The key's entry, made empty when it has none.
   entry &get(const std::string &key) { return map_[key]; }
+  /// Forget `key`'s entry (IO-2: an edge's key released). Its parked senders are the caller's.
+  void erase(const std::string &key) { map_.erase(key); }
 
   /// Whether a message of `bytes` fits a queue of `count` messages under `e`'s policy (one with
   /// none fits: its rule is the scheduler's). An empty queue takes any one message.
@@ -208,14 +244,25 @@ public:
 
   /// Take out every entry whose key starts with `prefix` (a document's `<root>.channels.`), with
   /// their keys: a document's channels at its load or unload. Their parked senders stay known
-  /// (parked_on) for the caller to wake or forget.
+  /// (parked_on) for the caller to wake or forget. A primary taken out no longer copies into its
+  /// copies (copiers_of).
   std::vector<std::pair<std::string, entry>> take_under(const std::string &prefix);
+
+  /// IO-1b: record that `primary`'s declared policy copies into `copy`, once, wherever `copy` is
+  /// homed. A copy's entry made later (its state released and made again, or its key homed here
+  /// since) takes these as its `pacing`, without a walk over every entry.
+  void note_copier(const std::string &copy, const std::string &primary);
+  /// The primaries recorded as copying into `copy`, in the order they were noted, or null.
+  const std::vector<std::string> *copiers_of(const std::string &copy) const noexcept;
 
   const std::unordered_map<std::string, entry> &all() const noexcept { return map_; }
 
 private:
   std::unordered_map<std::string, entry> map_;
   std::unordered_map<int, std::string> parked_; // pid -> key
+  std::uint64_t park_seq_ = 0;
+  /// IO-1b: copy key -> the primaries whose declared policies copy into it (note_copier).
+  std::unordered_map<std::string, std::vector<std::string>> copiers_;
 };
 
 } // namespace detail

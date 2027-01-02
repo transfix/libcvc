@@ -167,16 +167,39 @@ private:
 
 // --- layers ---------------------------------------------------------------------
 
+// A moving body is in `moving`, unless it meets only some (world::set_meets_moving and
+// set_meets_statics): `meets_static` (the static ones only), `meets_moving_only` (the moving ones
+// only) or `meets_none`, each in the moving bodies' broad phase layer, so rays and queries still
+// find it.
 namespace layers {
 constexpr JPH::ObjectLayer non_moving = 0;
 constexpr JPH::ObjectLayer moving = 1;
-constexpr JPH::uint count = 2;
+constexpr JPH::ObjectLayer meets_static = 2;
+constexpr JPH::ObjectLayer meets_moving_only = 3;
+constexpr JPH::ObjectLayer meets_none = 4;
+constexpr JPH::uint count = 2; // broad phase layers: non_moving and moving
+
+// What a body of layer L meets: the static ones, and the moving ones.
+inline bool meets_statics(JPH::ObjectLayer l) {
+  return l == moving || l == meets_static || l == non_moving;
+}
+inline bool meets_moving(JPH::ObjectLayer l) {
+  return l == moving || l == meets_moving_only || l == non_moving;
+}
+inline bool is_static(JPH::ObjectLayer l) { return l == non_moving; }
 } // namespace layers
 
 class object_pair_filter final : public JPH::ObjectLayerPairFilter {
 public:
   bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
-    return a == layers::moving || b == layers::moving; // static against static never collides
+    if (layers::is_static(a) && layers::is_static(b))
+      return false; // static against static never collides
+    // Each meets the other as what it is: a static one, or a moving one.
+    const bool a_meets_b =
+        layers::is_static(b) ? layers::meets_statics(a) : layers::meets_moving(a);
+    const bool b_meets_a =
+        layers::is_static(a) ? layers::meets_statics(b) : layers::meets_moving(b);
+    return a_meets_b && b_meets_a;
   }
 };
 
@@ -184,7 +207,7 @@ class broad_phase_layers final : public JPH::BroadPhaseLayerInterface {
 public:
   JPH::uint GetNumBroadPhaseLayers() const override { return layers::count; }
   JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer layer) const override {
-    return JPH::BroadPhaseLayer(static_cast<JPH::BroadPhaseLayer::Type>(layer));
+    return JPH::BroadPhaseLayer(layer == layers::non_moving ? 0 : 1);
   }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
   const char *GetBroadPhaseLayerName(JPH::BroadPhaseLayer layer) const override {
@@ -196,7 +219,9 @@ public:
 class object_vs_broad_phase_filter final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
   bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer bp) const override {
-    return layer == layers::moving || bp == JPH::BroadPhaseLayer(layers::moving);
+    if (bp == JPH::BroadPhaseLayer(layers::non_moving))
+      return !layers::is_static(layer) && layers::meets_statics(layer);
+    return layers::meets_moving(layer);
   }
 };
 
@@ -971,6 +996,121 @@ public:
 
   void add_impulse(body_id id, const vec3 &j) override {
     _ps->GetBodyInterface().AddImpulse(alive(id), to_jolt(j));
+  }
+
+  void add_angular_impulse(body_id id, const vec3 &l) override {
+    _ps->GetBodyInterface().AddAngularImpulse(alive(id), to_jolt(l));
+  }
+
+  void set_meets(body_id id, bool moving, bool statics) override {
+    const JPH::ObjectLayer l = moving ? (statics ? layers::moving : layers::meets_moving_only)
+                                      : (statics ? layers::meets_static : layers::meets_none);
+    _ps->GetBodyInterface().SetObjectLayer(alive(id), l);
+  }
+
+  void static_faces(const vec3 &lo, const vec3 &hi, std::size_t max,
+                    std::vector<static_face> &out) const override {
+    const JPH::AABox box(JPH::Vec3(to_engine(lo)), JPH::Vec3(to_engine(hi)));
+    JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> found;
+    const JPH::SpecifiedBroadPhaseLayerFilter statics{JPH::BroadPhaseLayer{layers::non_moving}};
+    const JPH::SpecifiedObjectLayerFilter static_layer{layers::non_moving};
+    _ps->GetBroadPhaseQuery().CollideAABox(box, found, statics, static_layer);
+    std::vector<JPH::BodyID> ids(found.mHits.begin(), found.mHits.end());
+    std::sort(ids.begin(), ids.end()); // id order, whatever order the broad phase found them in
+    constexpr int batch = JPH::Shape::cGetTrianglesMinTrianglesRequested;
+    JPH::Float3 corners[3 * batch];
+    const JPH::PhysicsMaterial *mats[batch];
+    for (const JPH::BodyID &jid : ids) {
+      if (out.size() >= max)
+        return;
+      JPH::BodyLockRead lock(_ps->GetBodyLockInterface(), jid);
+      if (!lock.Succeeded() || !lock.GetBody().IsStatic())
+        continue;
+      const JPH::Body &b = lock.GetBody();
+      const JPH::Shape *shape = b.GetShape();
+      static_face f;
+      f.body.value = jid.GetIndexAndSequenceNumber();
+      const JPH::EShapeSubType sub = shape->GetSubType();
+      if (sub == JPH::EShapeSubType::Box || sub == JPH::EShapeSubType::Sphere) {
+        f.material = material_of(b, JPH::SubShapeID());
+        f.centre = from_engine(b.GetCenterOfMassPosition());
+        if (sub == JPH::EShapeSubType::Box) {
+          f.type = static_face::kind::box;
+          f.rotation = from_jolt(b.GetRotation());
+          f.half_extents = from_jolt(static_cast<const JPH::BoxShape *>(shape)->GetHalfExtent());
+        } else {
+          f.type = static_face::kind::sphere;
+          f.radius = static_cast<const JPH::SphereShape *>(shape)->GetRadius();
+        }
+        out.push_back(f);
+        continue;
+      }
+      // Anything else as its triangles in the box (engine space, as the box is).
+      JPH::Shape::GetTrianglesContext ctx;
+      shape->GetTrianglesStart(ctx, box, JPH::Vec3(b.GetCenterOfMassPosition()), b.GetRotation(),
+                               JPH::Vec3::sReplicate(1.0f));
+      f.type = static_face::kind::triangle;
+      for (;;) {
+        const int n = shape->GetTrianglesNext(ctx, batch, corners, mats);
+        if (n <= 0)
+          break;
+        for (int i = 0; i < n; ++i) {
+          if (out.size() >= max)
+            return;
+          const auto at = [&](int k) {
+            const JPH::Float3 &p = corners[3 * i + k];
+            return from_engine(JPH::RVec3(p.x, p.y, p.z));
+          };
+          f.a = at(0);
+          f.b = at(1);
+          f.c = at(2);
+          const cvc_material *m = as_cvc(mats[i]);
+          f.material = m ? m->id : material_id(0);
+          out.push_back(f);
+        }
+      }
+    }
+  }
+
+  bool outside_view(body_id id, outside_body &o, vec3 &lo, vec3 &hi) const override {
+    JPH::BodyLockRead lock(_ps->GetBodyLockInterface(), checked(id));
+    if (!lock.Succeeded())
+      throw std::invalid_argument("unknown or removed body id " + std::to_string(id.value));
+    const JPH::Body &b = lock.GetBody();
+    if (b.IsStatic())
+      return false;
+    const JPH::AABox wb = b.GetWorldSpaceBounds();
+    lo = from_engine(JPH::RVec3(wb.mMin));
+    hi = from_engine(JPH::RVec3(wb.mMax));
+    o.state.position = from_engine(b.GetPosition());
+    o.state.rotation = from_jolt(b.GetRotation());
+    o.state.linear_velocity = from_jolt(b.GetLinearVelocity());
+    o.state.angular_velocity = from_jolt(b.GetAngularVelocity());
+    o.state.active = b.IsActive();
+    o.com = from_engine(b.GetCenterOfMassPosition());
+    o.rotation = o.state.rotation;
+    const JPH::Shape *shape = b.GetShape();
+    if (shape->GetSubType() == JPH::EShapeSubType::Sphere) {
+      o.sphere = true;
+      o.radius = static_cast<const JPH::SphereShape *>(shape)->GetRadius();
+      o.centre = o.com;
+    } else { // its bounding box about its centre of mass, in its own axes
+      const JPH::AABox local = shape->GetLocalBounds();
+      o.half_extents = from_jolt(local.GetExtent());
+      o.centre = o.com + from_jolt(b.GetRotation() * local.GetCenter());
+    }
+    if (b.IsDynamic()) {
+      const JPH::MotionProperties *mp = b.GetMotionProperties();
+      const float im = mp->GetInverseMass();
+      o.mass = im > 0.0f ? 1.0 / static_cast<double>(im) : 0.0;
+      const JPH::Vec3 ii = mp->GetInverseInertiaDiagonal();
+      const auto moment = [](float inv) {
+        return inv > 0.0f ? 1.0 / static_cast<double>(inv) : 0.0;
+      };
+      o.inertia = {moment(ii.GetX()), moment(ii.GetY()), moment(ii.GetZ())};
+      o.inertia_rotation = from_jolt(b.GetRotation() * mp->GetInertiaRotation());
+    }
+    return true;
   }
 
   bool shape_interior(body_id id, const std::vector<vec3> &points,

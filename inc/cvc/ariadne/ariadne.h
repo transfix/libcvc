@@ -178,6 +178,10 @@ public:
   // queued to quit the application around it at the next drain (true); the document's own, false,
   // and the caller quits as before. Any thread.
   bool quit_mounted(const std::string &scope);
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) the URI the document was opened from (AppRuntime::load sets
+  // it, made absolute): what another ari opens when the whole document moves there
+  // (document-move). "" (the default): the document does not move.
+  void set_document_uri(std::string uri);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the
@@ -218,9 +222,23 @@ public:
   // focus keys) hands them to post_input instead.
   bool key_capture_pending() const;
   // A gamepad input newly pressed, by its name (controls.h: "A", "RT", "LeftY-", ...): the new
-  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), and nothing otherwise
-  // (a host reads its gamepad for itself). Taken at the next drain(), as a key is.
+  // one for the binding whose gamepad Change waits (KeyBinding::pad_path), taken at the next
+  // drain(), as a key is. Otherwise only the user's input, as a key-down is, for whether an
+  // application may take the focus (ARIADNE_SPEC.md §6.1); a host reads its gamepad for itself.
   void post_pad_press(const std::string &input);
+  // The gamepad in `slot` (from 0, kPadSlots of them) as it reads now, by its inputs' names
+  // (controls.h): a button 1, a trigger 0 to 1, a stick's axis as a whole ("LeftX") -1 to 1. A
+  // host calls it once a frame, before drain(), with {} for no gamepad, and for one the document
+  // must not see now: its window has not the system's focus, or a gamepad Change waits for a
+  // press. They stand until the next call. The next drain() writes those that are not zero, to a
+  // thousandth, as a JSON object ({"A":1,"LeftX":-0.5}) at ariadne.input.pads.<slot>, and slot
+  // 0's at ariadne.input.pad too, in the one scope that takes them now
+  // (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): a ticking mount that takes keys now
+  // (ARIADNE_SHELL_SH20.md F7), or the document itself while no application has the focus. Each is
+  // written when it changes, and {} once as its scope stops taking them. A slot out of range is
+  // ignored. Any thread.
+  static constexpr int kPadSlots = 4;
+  void post_pad(int slot, const std::map<std::string, double> &inputs);
 
   // The next tree is a different document (AppRuntime::load): each window's first frame from the
   // next render() on ignores the geometry persisted at tree.<id>.geometry -- the last document's,
@@ -273,14 +291,19 @@ public:
   // document's own channels' state is released first, and again when the Runtime goes. Each call
   // replaces the list (empty: none); set it once after load, beside set_channel_policy.
   // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
+  // IO-1b: `tee` names the channels that get a copy of each message the channel takes, as the
+  // document's programs name them; each is checked as such a program's send would be, against the
+  // policy set_channel_policy installed (so call that first), whatever its lint mode. The
+  // warnings it gives are for the copies it left out.
   struct ChannelFlow {
     std::string name;
     bool global = false;
     std::size_t capacity = 0;
     bool capacity_bytes = false;
     std::string full;
+    std::vector<std::string> tee;
   };
-  void set_channel_flow(std::vector<ChannelFlow> flows);
+  std::vector<std::string> set_channel_flow(std::vector<ChannelFlow> flows);
 
   // Feed one input event to the runtime — the host calls this each frame for every event from its
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the
@@ -294,9 +317,15 @@ public:
   // The host's window lost the keyboard focus (ARIADNE_SHELL_SH20.md F6): no focus moves inside
   // the document, and every key post_input saw go down and not up is let go: the document's on_key:
   // and the application its press went to receive its release (as post_input posts it), a hold of
-  // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6).
-  // Host thread, outside a pump.
+  // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6), as
+  // the gamepads' leaves are (post_pad: until the host posts readings again). Host thread, outside
+  // a pump.
   void post_focus_lost();
+  // It has the focus again: a gamepad's button counts as the user's input (post_pad_press). A key
+  // down that is not the UI's says so too, for a host that reports only the loss; a gamepad does
+  // not, whatever window has the focus. A window has it until post_focus_lost(). Host thread,
+  // outside a pump.
+  void post_focus_gained();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each
@@ -699,6 +728,9 @@ public:
     std::vector<std::string> net_origins;
     std::vector<TestSpec> tests;
     std::map<std::string, InputScript> test_inputs; // its tests: written as input steps (§13)
+    // What its load warned, each also posted to the feed (§5.24), but for the notes that an
+    // optional requires: entry is not on this host (is_optional_requirement_warning): those only
+    // here.
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;

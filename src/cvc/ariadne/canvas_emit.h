@@ -53,6 +53,7 @@ struct CanvasCache {
   CanvasGeometry geo;
   double px_per_unit = 0.0; // what the geometry was flattened for
   float text_size = 0.0f;
+  float text_probe = -1.0f; // canvas_text_probe when it was built: another font measures another
   float text_rgb[3] = {-1.0f, -1.0f, -1.0f};
   bool y_up = false;
   std::size_t shapes_read = 0;       // shapes read since the cache was made (a test's counter)
@@ -134,6 +135,11 @@ struct CanvasEmitted {
 
 // Emit one Kind::Canvas widget.
 CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w);
+
+// The font a backend measures text of `size_px` in, as one number: a sample's width in every style.
+// What keeps a drawing with texts compares it, so a new `font:`, theme or UI size lays it out
+// again.
+float canvas_text_probe(const Backend &backend, float size_px);
 
 // Forget the caches of canvases no frame drew for `max_age` frames.
 void sweep_canvas_caches(std::unordered_map<std::string, CanvasCache> &caches, std::uint64_t frame,

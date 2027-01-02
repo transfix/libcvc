@@ -17,6 +17,7 @@
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/script_args.h>     // a script's command line: argv and parse-args
 #include <cvc/ariadne/tvision_backend.h> // §5.20 the desktop has rich text too
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h> // pool_options: the app's pool (S2b.6)
@@ -25,6 +26,7 @@
 #include <cvc/state/state_exec/async_scheduler.h> // policy (--exec-policy)
 #include <cvc/state/state_exec/exceptions.h>      // dsl_error
 #include <cvc/state/state_exec/intrinsics.h>      // resolve_channel_key (S2b.6)
+#include <cvc/state/state_exec/scheduler.h>       // the sync scheduler cvc exec runs a script on
 #include <cvc/state/state_exec/types.h>
 #include <cvc/volume/point_classes.h> // data-save's point_classes
 #include <cvc/volume/volume.h>        // data-put's volume
@@ -727,6 +729,248 @@ TEST(AriadneDocArgs, WithoutAnArgsBlockTheDocumentGetsRawArgv) {
   EXPECT_FALSE(art.has_args_block());
   EXPECT_EQ(val(app, "ui.docs.raw.first"), "--anything");
   EXPECT_EQ(cvc::state::instance(app).findDescendant("ui.docs.raw.args"), nullptr);
+}
+
+// ── a script's command line (script_args.h): cvc exec's argv and parse-args ───────────────────
+
+namespace {
+
+// A script run as cvc exec runs one: a scheduler of its own over `app`'s tree, the state
+// intrinsics, the script's argv on the tree and parse-args bound. Everything is the run's own;
+// nothing is kept anywhere else.
+struct ScriptRun {
+  cvc::app &app;
+  se::scheduler sched;
+  se::memory_tracker tracker;
+  se::intrinsics_context ictx;
+  ScriptArgs args;
+  se::environment_ptr env;
+
+  ScriptRun(cvc::app &a, std::vector<std::string> argv) : app(a) {
+    ictx.sched = &sched;
+    ictx.root = &cvc::state::instance(app);
+    ictx.tracker = &tracker;
+    ictx.proc = se::make_process();
+    ictx.proc->status = se::process_status::ready;
+    ictx.spawn_context = se::make_spawn_context();
+    sched.set_watch_root(&cvc::state::instance(app));
+    env = se::builtins::make_default_environment();
+    se::register_intrinsics(env, &ictx);
+    args.invocation = "cvc exec -f s.sx";
+    args.argv = std::move(argv);
+    publish_script_argv(app, args);
+    bind_parse_args(app, env, sched, args);
+  }
+
+  int run(const std::string &script) {
+    se::execute_options opts;
+    opts.env = env;
+    const int pid = sched.execute(script, opts);
+    sched.run_steps(1000000);
+    return pid;
+  }
+
+  se::process_status status(int pid) const {
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    return info ? info->status : se::process_status::terminated;
+  }
+
+  std::string result(int pid) const {
+    const std::optional<se::value_t> r = sched.get_result(pid);
+    return r ? se::to_string(*r) : "<none: " + sched.get_exit_error(pid).value_or("") + ">";
+  }
+};
+
+const char *const kGreetArgs = "\"Say hello to someone.\"\n"
+                               "  '(name string positional #t required #t help \"who to greet\")\n"
+                               "  '(times int default 1 help \"how many times\")";
+
+se::value_t word(const char *w) { return se::value_t(se::symbol{w}); }
+
+// The message the dsl_error script_arg_specs throws for `entries`, or "" when it throws none.
+std::string spec_refusal(std::vector<se::value_t> entries) {
+  try {
+    script_arg_specs(entries);
+  } catch (const se::dsl_error &e) {
+    return e.class_name() + ": " + e.what();
+  }
+  return {};
+}
+
+} // namespace
+
+// The entries of parse-args are an args: block's: the same specs, so the same usage.
+TEST(AriadneScriptArgs, TheEntriesAreAnArgsBlocksSpecs) {
+  REQUIRE_YAML();
+  const std::vector<ArgSpec> spec = script_arg_specs(std::vector<se::value_t>{
+      se::make_list({word("room"), word("string"), word("default"),
+                     se::value_t(std::string("lobby")), word("help"),
+                     se::value_t(std::string("Room to join"))}),
+      se::make_list({se::value_t(std::string("camera")), se::value_t(std::string("bool")),
+                     se::value_t(std::string("help")),
+                     se::value_t(std::string("Use the real camera"))}),
+      se::make_list({word("peers"), word("int"), word("default"), se::value_t(int64_t{8})}),
+      se::make_list({word("scale"), word("float")}),
+      se::make_list({word("file"), word("positional"), se::value_t(true)}), // a string by default
+  });
+  const std::vector<ArgSpec> want = conf_spec();
+  ASSERT_EQ(spec.size(), want.size());
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    EXPECT_EQ(spec[i].name, want[i].name);
+    EXPECT_EQ(spec[i].type, want[i].type) << want[i].name;
+    EXPECT_EQ(spec[i].help, want[i].help) << want[i].name;
+    EXPECT_EQ(spec[i].has_default, want[i].has_default) << want[i].name;
+    EXPECT_EQ(spec[i].default_value, want[i].default_value) << want[i].name;
+    EXPECT_EQ(spec[i].positional, want[i].positional) << want[i].name;
+    EXPECT_EQ(spec[i].required, want[i].required) << want[i].name;
+  }
+  EXPECT_EQ(format_document_usage("x", "Join a call.", spec),
+            format_document_usage("x", "Join a call.", want));
+  // A default is made canonical as an args: block's is: a bool #t is "true", 2.50 is as written.
+  const std::vector<ArgSpec> d = script_arg_specs(std::vector<se::value_t>{
+      se::make_list({word("v"), word("bool"), word("default"), se::value_t(true)}),
+      se::make_list({word("k"), word("float"), word("default"), se::value_t(2.5)})});
+  EXPECT_EQ(d[0].default_value, "true");
+  EXPECT_EQ(d[1].default_value, "2.5");
+}
+
+// A bad entry is the script's mistake: a TypeError or a ValueError, with the args: block's words.
+TEST(AriadneScriptArgs, ABadEntryRaises) {
+  const se::value_t s = se::value_t(std::string("s"));
+  EXPECT_EQ(spec_refusal({s}),
+            "TypeError: parse-args: an argument is a list, its name first, not \"s\"");
+  EXPECT_EQ(spec_refusal({se::make_list({se::value_t(int64_t{1})})}),
+            "TypeError: parse-args: an argument's name is a symbol or a string, not 1");
+  EXPECT_NE(spec_refusal({se::make_list({word("help")})}).find("not a valid argument name"),
+            std::string::npos);
+  EXPECT_NE(spec_refusal({se::make_list({word("a")}), se::make_list({word("a")})})
+                .find("'a' is declared more than once"),
+            std::string::npos);
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("integer")})}),
+            "ValueError: parse-args: args.n: unknown type 'integer' (string, bool, int or float)");
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("int"), word("default")})}),
+            "ValueError: parse-args: args.n: default has no value");
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("int"), word("default"), s})}),
+            "ValueError: parse-args: args.n: default 's' is not an int");
+  EXPECT_EQ(
+      spec_refusal({se::make_list({word("n"), word("int"), word("default"), se::make_list()})}),
+      "TypeError: parse-args: args.n: default is a string, an int, a float or a bool, not ()");
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("int"), word("help"), word("x")})}),
+            "TypeError: parse-args: args.n: help is a string, not x");
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("int"), word("positional"), s})}),
+            "TypeError: parse-args: args.n: positional is #t or #f, not \"s\"");
+  EXPECT_EQ(spec_refusal({se::make_list({word("n"), word("int"), word("short"), s})}),
+            "ValueError: parse-args: args.n: unknown key 'short' (default, help, required or "
+            "positional)");
+  EXPECT_EQ(spec_refusal(
+                {se::make_list({word("f"), word("bool"), word("positional"), se::value_t(true)})}),
+            "ValueError: parse-args: args.f: a positional argument cannot be a bool");
+  EXPECT_EQ(spec_refusal({se::make_list({word("a"), word("positional"), se::value_t(true)}),
+                          se::make_list({word("b"), word("positional"), se::value_t(true),
+                                         word("required"), se::value_t(true)})}),
+            "ValueError: parse-args: args.b: a required positional cannot follow an optional one");
+}
+
+// parse-args gives the script a dict of its typed arguments and publishes them next to argv, as
+// a document's are published: argv a list, args.<name> canonical text with the typed value as its
+// data, args the dict.
+TEST(AriadneScriptArgs, ParseArgsGivesAndPublishesTheTypedArguments) {
+  cvc::app app;
+  ScriptRun s(app, {"Ada", "--times", "2"});
+  const int pid = s.run(std::string("(begin (set a (parse-args ") + kGreetArgs +
+                        "))\n (list (get-attr a \"name\") (get-attr a \"times\")"
+                        " (state-get \"args.times\") @argv))");
+  EXPECT_EQ(s.result(pid), "(\"Ada\" 2 \"2\" \"Ada --times 2\")");
+  EXPECT_FALSE(s.args.exit);
+  const se::value_t argv = data_of(app, "argv");
+  const auto *list = std::get_if<se::list_ptr>(&argv.v);
+  ASSERT_TRUE(list && *list);
+  EXPECT_EQ((*list)->size(), 3u);
+  EXPECT_EQ(std::get<int64_t>(data_of(app, "args.times").v), 2);
+  EXPECT_EQ(val(app, "args.name"), "Ada");
+  // The dict the script got is its own: changing it leaves the published one alone.
+  const int again = s.run(std::string("(begin (set a (parse-args ") + kGreetArgs +
+                          "))\n (set-attr a \"times\" 9) (get-attr (state-data-get \"args\") "
+                          "\"times\"))");
+  EXPECT_EQ(s.result(again), "2");
+}
+
+// --help, or arguments that don't match, end the run: the script's process and the others are
+// killed, nothing after parse-args runs, and ScriptArgs::exit says what the host prints.
+TEST(AriadneScriptArgs, HelpOrABadArgumentEndsTheRun) {
+  const std::string script =
+      std::string("(begin (set kid (spawn \"(begin (sleep 30) (state-set \\\"kid\\\" 1))\"))\n"
+                  " (sleep 0.01) (parse-args ") +
+      kGreetArgs + ")\n (state-set \"after\" \"ran\") kid)";
+  {
+    cvc::app app;
+    ScriptRun s(app, {"--help"});
+    const int pid = s.run(script);
+    ASSERT_TRUE(s.args.exit);
+    EXPECT_TRUE(s.args.exit->help);
+    EXPECT_EQ(s.args.exit->usage.rfind("usage: cvc exec -f s.sx [options] <name>\n\nSay hello to "
+                                       "someone.\n",
+                                       0),
+              0u)
+        << s.args.exit->usage;
+    EXPECT_EQ(s.status(pid), se::process_status::killed);
+    EXPECT_EQ(cvc::state::instance(app).findDescendant("after"), nullptr) << "nothing after it ran";
+    for (const se::process_info &p : s.sched.list_processes())
+      EXPECT_TRUE(se::is_finished(p.status)) << "pid " << p.pid << " outlived the run";
+    EXPECT_EQ(cvc::state::instance(app).findDescendant("args"), nullptr) << "nothing published";
+  }
+  {
+    cvc::app app;
+    ScriptRun s(app, {"Ada", "--times", "many", "extra"});
+    const int pid = s.run(script);
+    ASSERT_TRUE(s.args.exit);
+    EXPECT_FALSE(s.args.exit->help);
+    EXPECT_EQ(s.args.exit->what, "--times: 'many' is not an int; unexpected argument 'extra'");
+    EXPECT_EQ(s.status(pid), se::process_status::killed);
+    EXPECT_EQ(cvc::state::instance(app).findDescendant("after"), nullptr);
+  }
+  {
+    // --help wins over an error, as it does for a document.
+    cvc::app app;
+    ScriptRun s(app, {"--bogus", "-h"});
+    s.run(script);
+    ASSERT_TRUE(s.args.exit);
+    EXPECT_TRUE(s.args.exit->help);
+  }
+}
+
+// No singletons: each app's tree has its own command line, and each run its own parse-args, so two
+// scripts in one process never see each other's arguments or exit.
+TEST(AriadneScriptArgs, TwoAppsEachHaveTheirOwnCommandLine) {
+  cvc::app app1;
+  cvc::app app2;
+  ScriptRun one(app1, {"Ada", "--times", "2"});
+  ScriptRun two(app2, {"--help"});
+  // Both are published before either runs.
+  EXPECT_EQ(val(app1, "argv"), "Ada --times 2");
+  EXPECT_EQ(val(app2, "argv"), "--help");
+  const std::string script = std::string("(begin (set a (parse-args ") + kGreetArgs +
+                             "))\n (list (get-attr a \"name\") (get-attr a \"times\")))";
+  const int p2 = two.run(script);
+  const int p1 = one.run(script);
+  EXPECT_EQ(one.result(p1), "(\"Ada\" 2)");
+  EXPECT_FALSE(one.args.exit);
+  ASSERT_TRUE(two.args.exit);
+  EXPECT_TRUE(two.args.exit->help);
+  EXPECT_EQ(two.status(p2), se::process_status::killed);
+  EXPECT_EQ(val(app1, "args.name"), "Ada");
+  EXPECT_EQ(cvc::state::instance(app2).findDescendant("args"), nullptr);
+  // A third app with no arguments: an empty argv, and the required name is missing.
+  cvc::app app3;
+  ScriptRun three(app3, {});
+  const se::value_t argv = data_of(app3, "argv");
+  const auto *list = std::get_if<se::list_ptr>(&argv.v);
+  ASSERT_TRUE(list && *list);
+  EXPECT_TRUE((*list)->empty());
+  three.run(script);
+  ASSERT_TRUE(three.args.exit);
+  EXPECT_EQ(three.args.exit->what, "missing <name>");
+  EXPECT_EQ(val(app1, "argv"), "Ada --times 2");
 }
 
 TEST(AriadneDocArgs, AModuleSeesThemOnlyThroughAReadOnlyGrant) {
@@ -2407,6 +2651,67 @@ TEST(AriadneLivePrints, TheListenerTakesEveryLineAndStdoutNone) {
   EXPECT_EQ(heard.size(), 2u);
 }
 
+// IO-2: eprint goes where print goes. Under a full-screen UI that is the capture, never the tty
+// (S4); fd 2's rule for a non-terminal is IO-3's.
+TEST(AriadneLivePrints, EprintGoesWherePrintGoesUnderAFullScreenUi) {
+  REQUIRE_YAML();
+  const fs::path doc =
+      write(test_dir("live_eprint"), "e.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "on_tick: |\n"
+            "  (if (not (state-exists \"done\"))\n"
+            "      (begin (eprint \"\\x1b]2;pwned\\x07\") (state-set \"done\" 1)))\n"
+            "root:\n  - text: e\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.le");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  const bool got = drain_until(art, [&] { return !heard.empty(); });
+  const std::string err = testing::internal::GetCapturedStderr();
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(err.find("pwned"), std::string::npos) << err;
+  EXPECT_EQ(out.find("pwned"), std::string::npos) << out;
+  ASSERT_TRUE(got) << "stderr: " << err;
+  EXPECT_NE(heard[0].find("pwned"), std::string::npos) << heard[0];
+}
+
+// IO-2: a child spawn-opts bound to a channel prints there, not to the print queue, and the
+// parent reads it.
+TEST(AriadneLivePrints, ABoundChildsPrintGoesToItsChannelNotToThePrintQueue) {
+  REQUIRE_YAML();
+  const fs::path doc = write(test_dir("live_bound_print"), "b.ari",
+                             "meta: {min_libcvc: 3.4.0}\nroot:\n  - text: b\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.bp");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  art.run_program("(begin (spawn-opts (dict \"stdio\" (dict \"stdout\" \"out\")) \"(print 42)\")"
+                  " (state-set \"got\" (get-attr (msg-recv \"out\") \"payload\")))");
+  const bool got = drain_until(art, [&] { return val(app, "ui.docs.bp.got") == "42\n"; });
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  EXPECT_TRUE(got) << "got: " << val(app, "ui.docs.bp.got") << "; warnings: " << warned;
+  for (const std::string &line : heard)
+    EXPECT_EQ(line.find("42"), std::string::npos) << line;
+}
+
+// IO-2 (6.1): the read lane has no stdio verbs: no print, eprint, read-line, (stdio) or spawn.
+TEST(AriadneReadLane, HasNoStdioVerbs) {
+  for (const char *name :
+       {"print", "eprint", "read-line", "stdio", "spawn-opts", "spawn-isolated-opts"})
+    for (const char *have : cvc::ariadne::read_lane_builtins())
+      EXPECT_STRNE(have, name);
+}
+
 // The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
 // more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
 // with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
@@ -2854,6 +3159,25 @@ TEST(AriadneInputScript, ParsesEveryKindOfStep) {
 
   EXPECT_TRUE(parse_input_script("", s, error)) << "an empty script plays nothing";
   EXPECT_TRUE(s.steps.empty());
+}
+
+// A wait: on a state path is an expression, as one in ( ) is: (ref "p") prints as @p, and a clew
+// wait: on a path reads into it (docs/CLEW.md). Any other word is still neither a frame count nor
+// an expression.
+TEST(AriadneInputScript, AWaitOnAPathIsAnExpression) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- wait: '@ui.done'\n", s, error)) << error;
+  ASSERT_EQ(s.steps.size(), 1u);
+  EXPECT_EQ(s.steps[0].until, InputStep::Until::Expr);
+  EXPECT_EQ(s.steps[0].source, "@ui.done");
+  EXPECT_EQ(s.steps[0].text, "wait: \"@ui.done\"");
+  EXPECT_FALSE(parse_input_script("- wait: done\n", s, error));
+  EXPECT_NE(error.find("step 1: wait: is a frame count, an expression in ( ) or @path, or a map"),
+            std::string::npos)
+      << error;
 }
 
 TEST(AriadneInputScript, SaysWhichStepIsWrongAndWhy) {

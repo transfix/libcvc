@@ -61,9 +61,13 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-hold APP FILE           when it is APP's, wait before anything else until FILE is there
+//                                  (the test says which application's process answers last)
 //   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
 //   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
 //   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
+//   --test-corrupt-adopt           flip a byte of each moved family's snapshot as it comes, so its
+//                                  checksum (4.14) refuses it
 //   --test-keep-token              (SH17e) do not confine itself (on Windows it keeps the warm-up's
 //                                  token): the shell's check refuses it
 // and its players' feed is a scripted one (SH17d-7b), whose bytes are its script: "test-feed" and
@@ -117,12 +121,14 @@
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <locale>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -412,7 +418,8 @@ int main(int argc, char **argv) {
   bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
-  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
+  [[maybe_unused]] std::string hold_app, hold_file;
+  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false, corrupt_adopt = false;
   [[maybe_unused]] long slow_adopt_ms = 0;
   [[maybe_unused]] bool keep_token = false;
   ari_sandbox::Confinement confinement;
@@ -450,10 +457,15 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
-      else if (a == "--test-refuse-adopt")
+      else if (a == "--test-hold" && i + 2 < argc) {
+        hold_app = argv[++i];
+        hold_file = argv[++i];
+      } else if (a == "--test-refuse-adopt")
         refuse_adopt = true;
       else if (a == "--test-ignore-adopt")
         ignore_adopt = true;
+      else if (a == "--test-corrupt-adopt")
+        corrupt_adopt = true;
       else if (a == "--test-slow-adopt" && has)
         slow_adopt_ms = std::stol(argv[++i]);
       else if (a == "--test-keep-token")
@@ -481,6 +493,9 @@ int main(int argc, char **argv) {
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   if (start_delay_ms > 0) // a slow start: the shell sees it starting, however fast its frames go
     std::this_thread::sleep_for(std::chrono::milliseconds(start_delay_ms));
+  if (!hold_file.empty() && app == hold_app)
+    for (std::error_code ec; !std::filesystem::exists(hold_file, ec);)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
   for (long i = 0; i < print_lines; ++i) {
     std::printf("ari-sandbox-test stdout line %ld\n", i);
     std::fprintf(stderr, "ari-sandbox-test stderr line %ld\n", i);
@@ -680,6 +695,17 @@ int main(int argc, char **argv) {
       }
       if (kind == "adopt" && slow_adopt_ms > 0 && !ca::sandbox_field(msg, "manifest").is_nil())
         std::this_thread::sleep_for(std::chrono::milliseconds(slow_adopt_ms));
+      if (kind == "adopt" && corrupt_adopt) { // 4.14 a byte that changed on the way
+        se::value_t copy = msg;
+        if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d) {
+          auto entries = **d;
+          for (auto &[k, v] : entries)
+            if (auto *b = std::get_if<se::bytes_value>(&v.v); k == "bytes" && b && !b->data.empty())
+              b->data[b->data.size() / 2] ^= 0x01;
+          copy = se::make_dict(std::move(entries));
+        }
+        return replica->programs->on_control(kind, copy, why);
+      }
 #endif
       return replica->programs->on_control(kind, msg, why);
     }

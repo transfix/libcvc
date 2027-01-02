@@ -12,10 +12,11 @@ Python package that imports `pycvc`.
 
 ## Status
 
-pycvc covers geometry and volumes (with numpy views), the state tree (`State`),
-images, models, world units and clocks, LOD, state_exec (below), and, in the
-`pycvc_gl` module, cvcGL scenes, Ariadne and Dear ImGui HUDs. Each area has a
-contract test (`test_pycvc_*.py`).
+pycvc covers geometry and volumes (with numpy views), the state tree (`State`) and
+its replication between apps and processes (`distributed_state_session`), images,
+models, world units and clocks, LOD, state_exec (below), and, in the `pycvc_gl` module,
+cvcGL scenes, Ariadne and Dear ImGui HUDs. Each area has a contract test
+(`test_pycvc_*.py`).
 
 ## Design
 
@@ -348,6 +349,83 @@ Every widget reads/writes `cvc::state`, so the same value is drivable from a
 script, a config file or a replicated peer. Raw custom-widget ImGui (free-form
 windows) is a separate, deferred design (a curated subset compiled inside cvcGL).
 Contract test: `test_pycvc_gl_imgui.py`.
+
+## Network clients and programs (HTTP, TCP/TLS, `process::run`)
+
+Three of libcvc's clients, under their C++ names, each releasing the GIL while it waits.
+
+**HTTP** (`cvc::net`, `inc/cvc/net/http_client.h`; `pycvc_http.i`). `cvc::net::send` is
+`http_send`. A request is an `HttpRequest` (`url`, `method`, `headers` as `"Name: value"` lines,
+`body`, `follow_redirects`, `max_bytes`, `connect_timeout_secs`, `timeout_secs`, `max_redirects`,
+`user_agent`, as keywords); the reply an `HttpResponse` (`ok`: the transport worked, whatever the
+status; `status`, `body` as bytes, `headers`, `header(name)`, `canonical_url`, `error`).
+
+```python
+import pycvc
+
+app = pycvc.make_app()
+req = pycvc.HttpRequest(url="https://bmc-17.example/redfish/v1/Systems",
+                        headers=["Accept: application/json"], timeout_secs=10)
+r = pycvc.http_send(app, req)
+r.ok, r.status, r.body              # True, 200, b'{...}'
+# A closed deployment's own CA, in place of the system's:
+client = pycvc.make_http_client(pycvc.HttpClientOptions(ca_pem=open("ca.pem").read()))
+r = pycvc.http_send(client, req)     # or client.send(req)
+# Checked against a policy (redirects too): an origin it does not allow is not asked.
+policy = pycvc.NetPolicy("allow https://bmc-17.example\n")
+r = pycvc.http_send(app, req, policy)
+```
+
+`make_http_client` raises `RuntimeError` where C++ returns no client (a libcurl older than 7.77, a
+browser). `NetPolicy(text)` parses a policy file's text and `allow(spec)` adds an origin, each
+raising `ValueError` for what does not parse. `HttpRequest.cancelled`, `address_refusal` and
+`set_http_client` stay C++.
+
+**TCP and TLS clients** (`net_engine.connect`, `pycvc_net.i`). `connect(host, port, options=None,
+**fields)` takes a `client_options` (`name`, `frames`, `max_frame`, `max_queued`, `limits`,
+`no_delay`, `flush_timeout`, `connect_timeout`, `tls`, a `client_tls_options`: `enabled`, `sni`,
+`verify` (`tls_verify_none`, `_system`, `_ca_file`), `ca_file`, `pin`, `min_version`,
+`handshake_timeout`) and returns a `net_client`, the connection's id, at once. The connect runs on
+an I/O thread: a `connected` event (`net_event.type_connected`, with its `conn_info`) follows, or a
+`closed` one with why not (`connect_failed`, `connect_timeout`, `resolve_failed`, `tls_handshake`,
+`tls_verify`, `pin_mismatch`). From then on it is a connection like an accepted one, in the same
+`wait()`/`poll()` batches (its `listener` is 0). On an engine with an asyncio loop, a `net_client`'s
+`on_connect(conn, info)`, `on_frames(batch)`, `on_close(conn, reason[, message])` and
+`on_writable(conn)` run there, as a listener's do; register them in the step that connects.
+`connect` raises `OSError` for what is wrong before any I/O (a stopped engine, TLS without libssl,
+a pin that is not a keyprint). `client_options.address_filter` stays C++.
+
+```python
+eng = pycvc.net_engine()
+c = eng.connect("10.0.0.5", 22, frames=pycvc.framing.delimited(b"\n"),
+                tls=pycvc.client_tls_options(enabled=True, verify=pycvc.tls_verify_ca_file,
+                                             ca_file="ca.pem"))
+c.send(b"hello\n")                  # goes out once connected
+```
+
+**Programs** (`cvc::process::run`, `inc/cvc/core/process.h`; `pycvc_process.i`). The namespace is
+a prefix, since `pycvc.process` is state_exec's: `RunRequest`, `RunResult`, `process_run`,
+`process_find_program`, `process_can_run`. A program runs to completion with no shell, as
+`subprocess.run(capture_output=True)` runs one: `RunRequest` has `program` (absolute, a str or
+path, never looked up), `args`, `input` (bytes or str), `env` (a dict or pairs: its whole
+environment, nothing of this process's unless it is there), `cwd`, `timeout` (seconds), `max_output`
+and `kill_grace`; `RunResult` has `started`, `error`, `pid`, `code` (-1 when a signal ended it),
+`signal`, `out` and `err` (bytes), `*_truncated`, `timed_out`, `stopped` and `ms`.
+
+```python
+ipmi = pycvc.process_find_program("ipmitool", os.environ["PATH"])
+r = pycvc.process_run(pycvc.RunRequest(program=ipmi, args=["-I", "lanplus", "-H", bmc, "sdr"],
+                                       env={"PATH": "/usr/bin"}, timeout=20),
+                      stop=shutting_down.is_set)
+r.code, r.out, r.timed_out
+```
+
+`process_run(req, stop=None, on_start=None)`: `stop` is asked about every 20 ms (true stops the
+program: SIGTERM to its group, SIGKILL `kill_grace` seconds later), `on_start(pid)` once it runs;
+each takes the GIL for its call, and an exception from either stops the program and is raised once
+it has ended.
+
+Contract tests: `test_pycvc_http.py`, `test_pycvc_net_connect.py`, `test_pycvc_process.py`.
 
 ## state_exec DSL (`Exec`) and parser settings
 
@@ -808,3 +886,102 @@ only a scheduler's first lock home: it raises `RuntimeError` when the scheduler 
 home in use is never replaced. A scheduler given no manager keeps a private one, as in C++.
 
 Contract test: `test_pycvc_state_exec_locks.py`.
+
+## Replicating the state tree (`distributed_state_session`)
+
+`pycvc.distributed_state_session` is `cvc::distributed_state_session`
+(`inc/cvc/state/distributed_state_session.h`): it replicates an app's state tree, or a subtree of
+it, with other apps in the same cluster. The binding is `pycvc_distributed_state.i`.
+
+```python
+import pycvc
+
+app = pycvc.make_app()
+cfg = pycvc.distributed_state_config(
+    cluster_id="kti", node_id="collector",
+    transport=pycvc.transport_kind.grpc, listen_address="0.0.0.0:7443",
+    mounts=[pycvc.distributed_state_mount(path="cluster", mode=pycvc.sync_mode.authoritative)],
+    enforce_write_policy=True,
+    tls_server_cert_pem=open("server.pem").read(), tls_server_key_pem=open("server.key").read(),
+    auth_expected_token=token)
+with pycvc.distributed_state_session.join(app, cfg) as session:
+    pycvc.state_set(app, "cluster.sw1.status", "up")   # replicates
+    session.status()     # replica_status(running=True, peer_count=1, local_sequence=..., ...)
+    session.shard().recent_conflicts()
+# An operator's workstation, in another process. It listens too (a transport dials only once it
+# listens), here on loopback, and takes the same token there.
+cfg = pycvc.distributed_state_config(
+    cluster_id="kti", node_id="op-1", transport=pycvc.transport_kind.grpc,
+    listen_address="127.0.0.1:0", seeds=["collector.example:7443"], snapshot_on_join=True,
+    tls_root_ca_pem=open("ca.pem").read(), auth_outbound_token=token, auth_expected_token=token)
+```
+
+- **The config.** `distributed_state_config`, `distributed_state_mount` and `delegation_target` take
+  their members as keywords, with C++'s defaults (`pump_interval_ms` 10, inproc). `seeds` and
+  `mounts` read as tuples of copies: set the whole list. `sync_mode`, `transport_kind` and
+  `hydration_status` are `enum.IntEnum`s with the C++ names, and a member must be one of them.
+- **The session.** `distributed_state_session.join(app, cfg)` starts the transport, dials the seeds,
+  takes a snapshot from the first one when `snapshot_on_join` is set (join waits for it: up to 10 s
+  over ipc, 30 s over gRPC), attaches the shard and starts the pump thread. `stop()` detaches the
+  shard, stops the transport and joins the threads; C++ has no separate leave or close, and dropping
+  the session stops it too, as does leaving a `with` block. `status()` is a `replica_status`
+  (`running`, `peer_count`: live connections, `local_sequence`, `pump_cycles`,
+  `pending_hydrations`); `is_running()`, `pump_cycles()`, `cluster_id()`, `node_id()`,
+  `sync_path(path, mode)`, `delegate(path, target)`, `undelegate(path)`, `wait_for_data(path,
+  timeout_ms)` (a `hydration_status`) and `transport().pump_all()` (for `pump_interval_ms=0`) are
+  the C++ calls.
+- **The transports.** `inproc` is a transport of the session's own, so a session over it replicates
+  with nothing: two trees in one process use two `state_cluster_shard`s on one
+  `state_transport_inproc`, as libcvc's C++ tests do (below). `ipc` is a Unix domain socket
+  (`listen_address` and `seeds` are paths): not on Windows. `grpc` is `host:port`. Over either, a
+  node with `seeds` needs a `listen_address` of its own, since a transport dials only once it
+  listens: `join` raises `RuntimeError` without one. gRPC takes TLS from PEM text
+  (`tls_server_cert_pem`/`_key_pem` to serve, `tls_root_ca_pem` to dial,
+  `tls_require_client_auth`, `require_tls`) and a bearer token (`auth_expected_token` to serve,
+  `auth_outbound_token` to dial). It is there when libcvc was built with `CVC_ENABLE_GRPC`, as
+  cvcpkg's libcvc is everywhere but Haiku; otherwise `join` raises `RuntimeError`.
+- **Who may write.** A mount whose mode is `authoritative` (or `sync_path(path,
+  sync_mode.authoritative)`) lets only this node write under the path, enforced on this node's
+  side when `enforce_write_policy` is set: a peer's write there is refused, counted in
+  `shard().total_remote_rejected()`, and not applied. `shard().write_policy()` is the table itself
+  (`allow(prefix, [node_ids])`, `revoke`, `authorize(path, node_id)`, a
+  `state_write_policy.decision`). `shard().authority()` is the delegation map (`resolve(path)`, a
+  `state_authority_map.authority`; `snapshot()`).
+- **Conflicts.** With `resolve_conflicts` set, a write that loses to the last one applied at its
+  path (a later hybrid-clock time, then the greater node id) is skipped and kept in
+  `shard().recent_conflicts(max_entries=64)`: `state_cluster_shard.conflict_entry`s, newest first
+  (`path`, `winner_node_id`, `winner_sequence`, `loser_node_id`, `loser_sequence`).
+- **The GIL.** Every call of a session, shard, transport, write policy and authority map releases
+  it, and so does dropping one. A peer's write lands on a transport thread, and a
+  `pycvc.state_observer`'s slot takes the GIL there, so `join`, `stop` and `status` never wait for
+  those threads holding it. At interpreter exit pycvc stops every session still running.
+- **Lifetimes.** A session and a `state_cluster_shard` keep their app alive; `shard()` and
+  `transport()` keep the session alive, `write_policy()` and `authority()` their shard, and a
+  `state_transport_inproc` each shard registered on it until `unregister_shard`.
+
+Two trees in one process:
+
+```python
+a1, a2 = pycvc.make_app(), pycvc.make_app()
+t = pycvc.state_transport_inproc()
+s1 = pycvc.state_cluster_shard(a1, "kti", "collector")
+s2 = pycvc.state_cluster_shard(a2, "kti", "operator")
+for s in (s1, s2):
+    s.attach()
+    t.register_shard(s)
+pycvc.state_set(a1, "cluster.sw1.model", "7060X")
+t.pump_all()                                  # on this thread; a2's observers run here
+pycvc.state_get(a2, "cluster.sw1.model")      # '7060X'
+```
+
+What does not replicate yet (docs/roadmap/DISTRIBUTED_STATE_ROADMAP.md):
+
+- links: `state_sync_adapter` connects nothing to `linkChanged`, so a `linkTo` is not sent;
+- the journal is in memory, so a restarted node's peers backfill from it only while it runs;
+- `sync_mode.read_only` does not refuse local writes, and a write the peer refused stays on the
+  writer's tree;
+- nothing dials again: a seed that is not listening at `join`, or a connection that drops, stays
+  down until the session is joined again (watch `status().peer_count`);
+- `listen_address="host:0"` binds a port the session does not report.
+
+Contract test: `test_pycvc_distributed_state.py`.

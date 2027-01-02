@@ -162,8 +162,10 @@ public:
   // The hand-over back from another document's room: the next user made stands at one of the
   // document's spawns, not where they left the local holon. Once.
   void set_local_walk_respawn();
-  // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
-  // walking user's too.
+  // The first gamepad plugged in (null: none, the Controls window waits for a button, or the
+  // host's window has not the system's focus): the walking user's, and the document's, at
+  // ariadne.input.pad (Runtime::post_pad's slot 0). Called every frame, before frame()'s drain
+  // (the input pump), after the gamepad's update().
   void set_gamepad(SdlGamepad *pad);
 
   // --- the parts a host composes with ---
@@ -192,6 +194,14 @@ public:
   // (SceneSlot::extra). Held weakly: they lapse when their owner lets the list go. One list: a
   // later call replaces it; an empty pointer clears it. It stays across load()s.
   void set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras);
+  // The main scene's world's own entities left out of every view: each vehicle's node (its wheels,
+  // model and label with it) and the entity layers (the implicit one, each entity_layer node with
+  // its overlays). A world link's room that runs this document draws them live (arigl). Nothing
+  // about a node changes: the main view and the viewports leave their props out of each draw while
+  // it is on (SceneViews), so turning it off draws them as they are then, and what the document
+  // hid stays hidden. The world steps or holds as its clock says. It stays across load()s.
+  void set_world_hidden(bool hidden);
+  bool world_hidden() const;
 
   // --- diagnostics / capabilities ---
   std::vector<std::string> take_warnings();

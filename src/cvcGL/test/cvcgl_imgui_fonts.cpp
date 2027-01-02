@@ -80,8 +80,8 @@ void set_env(const char *name, const std::string &value) {
 // The monospace font (setMonoFontPath) with its faces beside it; an installed family by its name
 // (familyFont, from the font directories: CVC_UI_FONT_DIR here), loaded on first use; and the
 // font scopes a widget's `font:` opens (ImGuiBackend::begin_font): its family, weight, style and
-// size over what is inside them, each unset field the surrounding scope's. Copies of the bundled
-// font under each name, so each face is a font of its own.
+// size over what is inside them, each unset field the surrounding scope's; and the faces a canvas's
+// runs take in them. Copies of the bundled font under each name, so each face is a font of its own.
 void mono_families_and_scopes() {
   const fs::path src = fs::path(CVC_UI_FONTS_SRC) / "DejaVuSansMono.ttf";
   const fs::path dir = fs::temp_directory_path() / "cvcgl_fonts_families";
@@ -157,6 +157,30 @@ void mono_families_and_scopes() {
   be.end_font();
   be.begin_font(f_none);
   chk(ImGui::GetFont() == ui, "a family no directory has keeps the surrounding font");
+  be.end_font();
+  // A canvas measures each run in the face rich_text draws it in: code in the monospace
+  // font, a scope's bold and italic in its family's own. A face is asked for a glyph no other text
+  // here has, so its glyphs tell which font measured it.
+  constexpr unsigned kItalic = ari::text_style::italic, kCode = ari::text_style::code;
+  const auto has = [](ImFont *f, char c) {
+    return f->GetFontBaked(16.0f)->IsGlyphLoaded(static_cast<ImWchar>(c));
+  };
+  be.measure_styled_text("Q", 16.0f, kCode);
+  chk(has(mono, 'Q') && !has(ui, 'Q'), "a canvas's code run is in the monospace font");
+  be.measure_styled_text("Z", 16.0f, 0u);
+  chk(has(ui, 'Z') && !has(mono, 'Z'), "... and its plain text in the UI font");
+  f_fam.italic = -1;
+  be.begin_font(f_fam);
+  be.measure_styled_text("J", 16.0f, kItalic);
+  chk(has(fam_italic, 'J') && !has(fam, 'J'), "a family's italic run is in its own italic face");
+  be.end_font();
+  f_none.weight = 0;
+  be.begin_font(f_mono);
+  be.begin_font(f_none);
+  chk(ImGui::GetFont() == mono, "a family no directory has keeps the family around it");
+  be.measure_styled_text("X", 16.0f, ari::text_style::bold);
+  chk(has(mono_bold, 'X') && !has(mono, 'X'), "... and that family's bold face");
+  be.end_font();
   be.end_font();
   ImGui::End();
   ImGui::EndFrame();

@@ -24,6 +24,7 @@
 #include <cvc/gl/LodPyramidCache.h>  // a document's lod: true meshes' ladders
 #include <cvc/gl/SceneGraph.h>       // scene().computeGraphicsBounds()/appContext()/prefix
 #include <cvc/gl/SceneRenderer.h>    // view.render()/processUIEvents()/renderer()/windowClosed()
+#include <cvc/gl/SdlGamepad.h>       // set_gamepad: its readings, for the document
 #include <cvc/gl/Viewport.h>         // a scenes: entry's own viewport
 #include <cvc/gl/ViewportManager.h>  // ... added beside the main one
 #include <cvc/gl/ariadne/AriRuntime.h>
@@ -723,9 +724,15 @@ public:
   }
   ari::world_worker *scene_worker() const override { return world_worker_.get(); }
 
+  // AriRuntime::set_world_hidden: given to the main scene each tick, so it outlasts a load().
+  void set_world_hidden(bool hidden) { worldHidden_ = hidden; }
+  bool world_hidden() const { return worldHidden_; }
+
   void tick() override {
-    if (haveScene_) // declarative stream / volren / volslice service, and the scene clock
+    if (haveScene_) { // declarative stream / volren / volslice service, and the scene clock
+      realized_.world_hidden = worldHidden_;
       tick_scene(realized_, view_->renderer(), tick_dt_);
+    }
     if (!scenes_.empty() && !view_->isClosed()) {
       // One scene drives the document's clock: its main scene when that runs on the clock, else
       // the first scenes: entry that does. The others follow it, so it runs once a frame.
@@ -863,6 +870,7 @@ private:
   std::function<void(const std::string &)> drop_views_;
   std::function<void(const std::string &)> front_views_;
   std::string front_; // show_front: the mount in the main view ("" none)
+  bool worldHidden_ = false; // set_world_hidden
   // D3: the main scene's world on a worker (set_world_thread), declared after realized_ so it goes
   // first; realize() and clear() stop it before they replace the scene.
   bool world_thread_ = false, world_thread_tried_ = false;
@@ -1261,6 +1269,7 @@ const local_user *AriRuntime::local_walker() const {
 
 void AriRuntime::set_gamepad(SdlGamepad *pad) {
   static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(pad);
+  app_rt_.runtime().post_pad(0, pad ? pad->held() : std::map<std::string, double>());
 }
 
 void AriRuntime::render() {
@@ -1322,6 +1331,14 @@ SceneViews &AriRuntime::views() { return *views_; }
 
 void AriRuntime::set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras) {
   sceneExtras_ = std::move(extras);
+}
+
+void AriRuntime::set_world_hidden(bool hidden) {
+  static_cast<GlSceneAdapter *>(scene_.get())->set_world_hidden(hidden);
+}
+
+bool AriRuntime::world_hidden() const {
+  return static_cast<const GlSceneAdapter *>(scene_.get())->world_hidden();
 }
 
 const RealizedScene *AriRuntime::realized() const {

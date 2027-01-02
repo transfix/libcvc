@@ -176,20 +176,32 @@
 // loop out of step with the display: on a 144 Hz screen frames stay up for one, two or three
 // refreshes unevenly, and the view judders as the mouse turns it. A hidden tab draws no animation
 // frames; there the timer (100 ms, which the browser stretches to about a second) keeps the loop,
-// and the room's link, going.
+// and the document's on_tick and the calls it makes, going. A page hidden for long has its timers
+// held for longer still (Chrome: one wake a minute after 5 minutes), so a hidden page also wakes
+// on its relay links' messages, which the browser does not hold back that way (the relay pings
+// each link every 2 s): state_transport_ws calls Module.cvcNetworkInput on each one, and the wait
+// ends at the first one a second or more after it began.
 // clang-format off: a JavaScript body
 EM_ASYNC_JS(void, arigl_wait_frame, (), {
   await new Promise(function(resolve) {
-    var done = false, timer = 0;
+    var done = false, timer = 0, began = performance.now();
+    var wake = function() {
+      if (performance.now() - began >= 1000)
+        go();
+    };
     var go = function() {
       if (done)
         return;
       done = true;
       clearTimeout(timer);
+      if (Module.cvcNetworkInput === wake)
+        Module.cvcNetworkInput = null;
       resolve();
     };
     timer = setTimeout(go, 100);
     requestAnimationFrame(go);
+    if (typeof document !== 'undefined' && document.hidden)
+      Module.cvcNetworkInput = wake;
   });
 });
 // The page's loading screen's yield while a document loads (cvc/ariadne/web_loading.h): back once
@@ -257,6 +269,7 @@ EM_JS(void, arigl_tell_page_ui, (const char *json), { Module.ariadneUi(UTF8ToStr
 #include <cvc/gl/ariadne/record.h> // snapshot --mp4 / --seconds: the scene on its clock, recorded
 #include <cvc/gl/ariadne/scene_panels.h>
 #include <cvc/gl/ariadne/scene_realize.h>
+#include <cvc/gl/ariadne/scene_views.h>        // world_hidden_nodes: a world link's hidden entities
 #include <cvc/gl/ariadne/stream_view_widget.h> // jpeg_frame_decoder
 #include <cvc/image/image.h>
 #include <exception>
@@ -843,6 +856,9 @@ ari::InputEvent to_ari(const cvc::gl::InputEvent &e) {
     break;
   case GK::MouseWheel:
     a.kind = AK::MouseWheel;
+    break;
+  case GK::FocusLost: // the window's, not the document's: the input pump takes them
+  case GK::FocusGained:
     break;
   }
   a.key = e.key;
@@ -1537,6 +1553,14 @@ struct ConferenceSession {
     room_view_->set_entity_tags(gla::relay_entities_view::tags());
     return room_view_->entity_tagged();
   }
+  // The document the window draws itself, by its SHA-256 (a world link's): a room that runs it
+  // draws none of its scene, which the window has (room_view::set_host_document).
+  void set_host_document(const std::string &sha256) {
+    if (room_view_)
+      room_view_->set_host_document(sha256);
+  }
+  // How many of the room's entities its view draws as nodes of their own now.
+  std::size_t room_entity_nodes() const { return room_view_ ? room_view_->entity_nodes() : 0; }
 
   // Our holon at the room's rate (ARIADNE_WORLDS.md section 18.9). The relay publishes the rate
   // its world runs at (conf.rooms.<room>.clock), and a holon cannot change its quantum in place
@@ -2058,6 +2082,8 @@ struct ConferenceSession {
   void attach_view(cvc::gl::SceneRenderer &, cvc::gl::CameraController &, cvc::gl::ImGuiOverlay &) {
   }
   std::shared_ptr<const std::vector<gla::SceneTaggedNode>> tag_entities() { return nullptr; }
+  void set_host_document(const std::string &) {}
+  std::size_t room_entity_nodes() const { return 0; }
   void gamepad(cvc::gl::SdlGamepad *) {}
   void pump() {}
   void finish_view() {}
@@ -2389,9 +2415,12 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     bool leave = false;
     // Why the last join failed ("" for none).
     std::string failed;
-    // We paused the document's world (the room runs the same document), and whether it was.
+    // We paused the document's world (the room runs the same document), and whether it was. While
+    // it is paused its entities are hidden too (AriRuntime::set_world_hidden): the room draws them.
     bool paused = false;
     bool was_paused = false;
+    // Whether this link has said how many of the document's own entity nodes it hid (once).
+    bool hidden_said = false;
     // The document's own SHA-256: spawn_near, and the same world.
     std::string sha256;
     // Where the user asked to start, and whether the relay has placed them (said once).
@@ -2459,9 +2488,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         // had there went too, and its relay would not send it again. It takes it afresh.
         if (relay && relay->started() && relay->room() == room)
           relay->refetch_room("a world link to its room closed");
-        if (handover.paused)
+        if (handover.paused) {
           rt.app_runtime().pause_world(handover.was_paused);
+          rt.set_world_hidden(false);
+          std::fprintf(stderr, "arigl: world link: the document's own entities are drawn again\n");
+        }
         handover.paused = false;
+        handover.hidden_said = false;
         if (back_there)
           rt.set_local_walk_start(at);
         else
@@ -2537,6 +2570,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                      handover.failed.c_str());
       } else {
         world_conf->attach_view(view, cam, ui);
+        // Before its first pump: a room that runs this document draws none of its scene, which
+        // the window has, and never draws it first (room_view::set_host_document).
+        world_conf->set_host_document(handover.sha256);
         // A document whose relay: block asked for entities keeps its viewports' reach to them:
         // the link's are tagged in place of that block's (suspended now). They lapse when the
         // link's view goes, and that block's view sets its own again.
@@ -2560,14 +2596,41 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                    std::hypot(at.position.x - handover.asked.x, at.position.y - handover.asked.y));
     }
     // The room runs this same document: its world is the relay's now, so the document's own
-    // pauses until the user is back.
+    // pauses until the user is back, and is not drawn under the room's: its entities are hidden
+    // (the room draws them live), and the room leaves the scene the window draws to it.
     if (world_conf && !handover.paused && same_world()) {
       const std::string key = rt.app_runtime().prefix() + ".sim.paused";
       handover.was_paused = cvc::state::instance(app)(key).value() == "1";
       rt.app_runtime().pause_world(true);
+      rt.set_world_hidden(true);
       handover.paused = true;
       std::fprintf(stderr, "arigl: world link: the room runs this document; its own world pauses "
-                           "while the user is there\n");
+                           "while the user is there, and the room alone draws its entities\n");
+    }
+    if (handover.paused && !handover.hidden_said && rt.views().world_hidden_nodes() > 0 &&
+        world_conf->room_entity_nodes() > 0) {
+      handover.hidden_said = true;
+      std::fprintf(stderr,
+                   "arigl: world link: %zu of the document's own entity nodes hidden under the "
+                   "room's %zu\n",
+                   rt.views().world_hidden_nodes(), world_conf->room_entity_nodes());
+    }
+  };
+  // The gallery loaded another document: a world link compares its room's world_source with this
+  // one from now on. A room running the last document no longer runs this one: the world (which
+  // the load made afresh) is drawn again.
+  const auto document_switched = [&](const std::string &doc) {
+    if (conf.active)
+      return;
+    handover.sha256 = cvc::ariadne::conference::file_sha256(doc);
+    if (world_conf)
+      world_conf->set_host_document(handover.sha256);
+    if (handover.paused && !same_world()) {
+      // The pause is state (<prefix>.sim.paused) the load keeps: put back what it was.
+      rt.app_runtime().pause_world(handover.was_paused);
+      rt.set_world_hidden(false);
+      handover.paused = false;
+      handover.hidden_said = false;
     }
   };
   const auto pump_conf = [&] {
@@ -2583,6 +2646,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       world_conf->pump();
   };
 #else
+  const auto document_switched = [](const std::string &) {};
   const auto pump_conf = [&] { conf.pump(); };
 #endif
   // $CVC_ARIGL_LOOK=mouse starts in mouse look (the browser page's ?look=mouse), =drag in drag to
@@ -2635,6 +2699,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       rt.app_runtime().set_document_args({}, "arigl run " + next);
       try {
         print_warnings(rt.load(next));
+        document_switched(next);
         register_panels();
         arigl::gallery::show_in_url(next);
       } catch (const std::exception &e) {
@@ -2748,6 +2813,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // the document sees them this frame.
     cvc::gl::SdlInput sdl;
     sdl.init();
+    bool window_focused = true; // until SDL says the window (or the browser's page) lost it
     std::string exit_signal;
     ari::host_signals &osSignals = ari::signals_of(app); // trapped while signalRoute (below) lives
     rt.set_input_pump([&] {
@@ -2761,6 +2827,16 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // release always is the document's, so nothing the document saw go down stays held.
       for (const cvc::gl::InputEvent &e : sdl.poll()) {
         using K = cvc::gl::InputEvent::Kind;
+        if (e.kind == K::FocusLost || e.kind == K::FocusGained) {
+          // Behind another window, or on a hidden page, no key's release comes here and no
+          // gamepad is the document's: all let go (ARIADNE_SHELL_SH20.md F6).
+          window_focused = e.kind == K::FocusGained;
+          if (window_focused)
+            rt.app_runtime().runtime().post_focus_gained();
+          else
+            rt.app_runtime().runtime().post_focus_lost();
+          continue;
+        }
         ari::InputEvent ev = to_ari(e);
         ev.ui =
             (e.kind == K::KeyDown && ui.wantsKeyboard()) ||
@@ -2769,18 +2845,21 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         rt.post_input(ev);
       }
       // The gamepad: its new presses for the Controls window's gamepad Change, and itself for the
-      // room's controls, unless that Change is waiting for one.
+      // room's controls and the document (ariadne.input.pad), unless that Change is waiting for
+      // one or the window has not the focus.
       pad.update();
       for (const std::string &input : pad.pressed())
         rt.app_runtime().runtime().post_pad_press(input);
       cvc::gl::SdlGamepad *active_pad =
-          pad.connected() && !rt.app_runtime().runtime().key_capture_pending() ? &pad : nullptr;
+          pad.connected() && window_focused && !rt.app_runtime().runtime().key_capture_pending()
+              ? &pad
+              : nullptr;
       conf.gamepad(active_pad);
 #if CVC_ENABLE_WS || CVC_ENABLE_GRPC
       if (world_conf)
         world_conf->gamepad(active_pad);
 #endif
-      rt.set_gamepad(active_pad); // the user walking in the world (OW7f)
+      rt.set_gamepad(active_pad); // the user walking in the world (OW7f), and the document
       for (std::string sig = osSignals.take_trapped(); !sig.empty(); sig = osSignals.take_trapped())
         if (!rt.post_signal(sig, "os")) { // no on_signal: the host's default is to stop
           exit_signal = sig;

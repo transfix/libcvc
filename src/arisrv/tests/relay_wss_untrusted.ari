@@ -1,0 +1,19 @@
+# An optional relay: block whose wss:// relay has a certificate the host does not trust
+# (transfix/libcvc#2093). ctest arisrv_relay_wss_optional_untrusted runs it with `ari test --relay
+# wss://localhost:PORT/relay-ws` and no --relay-ca (src/arisrv/CMakeLists.txt): the system's roots
+# refuse the test certificate, the host warns and runs the document, relay.status says why the
+# relay is unreachable, and room-call raises unavailable.
+meta: { name: an optional relay whose certificate is not trusted, min_libcvc: 4.0.21 }
+relay: { room: ctest, optional: true }
+init: |
+  (let ((s (state-get "relay.status")))
+    (print (str-concat "relay_wss_untrusted: at init relay.status " s))
+    (assert (string.starts-with s "unreachable: could not reach wss://") s)
+    (assert (string.contains s "the relay's certificate failed verification: ") s)
+    (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
+                  (catch (RuntimeError e) (list (get-attr e "code") (get-attr e "message"))))))
+      (assert (= (nth m 0) "unavailable") m)
+      (print "relay_wss_untrusted: room-call is unavailable")))
+on_tick: (quit 0)
+root:
+  - text: '(str (state-get "relay.status"))'

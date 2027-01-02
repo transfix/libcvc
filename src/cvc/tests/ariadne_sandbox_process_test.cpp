@@ -12,14 +12,15 @@
 // and ari-sandbox: it starts and answers; on Windows it imports no user32 or gdi32; another
 // build is refused; it dies with the shell, and lives on after the thread that started it ends; a
 // crash, a crash at start-up, an exit, no Hello and a pipe it stops reading each stop it with the
-// reason; the 17th is refused; its pid range; its log; the idle process's memory.
+// reason; the 17th is refused; its pid range; its log; the idle process's memory; a variant found
+// from an install's prefix whose lib/ is a link.
 //
 // Most tests start ari-sandbox-test, the same program with test hooks (src/ari-sandbox), from
 // beside this test. The import check and the memory reading use ari-sandbox itself.
 //
 // Run with --sh17-helper, this program is the tests' stand-in shell: it starts a sandbox process
 // from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
-// killed.
+// killed. Run with --sh17-where NAME, it prints where the shell finds the variant NAME.
 
 #include "temp_path.h"
 
@@ -53,6 +54,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -69,6 +71,7 @@
 #include <cerrno>
 #include <csignal>
 #include <unistd.h>
+extern char **environ;
 #endif
 
 namespace ca = cvc::ariadne;
@@ -176,6 +179,14 @@ int run_helper() {
   std::fflush(stdout);
   for (;;)
     std::this_thread::sleep_for(1h);
+}
+
+// --sh17-where NAME: where the shell would find the sandbox variant NAME (sandbox_binary), from
+// wherever this copy of the program runs ("" for nowhere).
+int run_where(const char *name) {
+  std::printf("%s\n", cvc::process::path_utf8(ca::sandbox_binary(name)).c_str());
+  std::fflush(stdout);
+  return 0;
 }
 
 #if defined(_WIN32)
@@ -569,6 +580,63 @@ TEST(AriSandbox, TheShellFindsItNextToLibcvcAndItAnswers) {
   EXPECT_TRUE(p->ping(10.0));
 }
 
+// SH17d-7b a variant installed with its host is found from an install's prefix whose lib/ is a
+// link to the libcvc the host runs with, as publish-cvcpkg.yml's ari-media check lays one out:
+// bin/ with the program and the variant, libcvc's directory linked in as lib/, first on the
+// loader's path. A copy of this program, run there with --sh17-where, finds the variant beside
+// itself. macOS's dyld names libcvc by its real path, past the link, so looking beside libcvc
+// alone found nothing there, and the shell started ari-sandbox, with no players (ari-media 4.0.21
+// to 4.0.24 published no macOS package). The variant's name is made up: the build tree may hold
+// ari-sandbox-media beside libcvc itself.
+TEST(AriSandbox, AVariantInstalledBesideTheProgramIsFoundThroughALinkedLib) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "a Windows install has cvc.dll in bin/, beside the program";
+#else
+  namespace fs = std::filesystem;
+  const fs::path libdir = fs::canonical(CVC_TEST_LIBCVC_DIR); // libcvc's, from the build
+  const fs::path self = cvc::process::self_path();
+  ASSERT_FALSE(self.empty());
+  const fs::path prefix = cvc_test::own_temp_path("sh17_prefix");
+  fs::create_directories(prefix / "bin");
+  fs::create_directory_symlink(libdir, prefix / "lib");
+  const fs::path program = prefix / "bin" / self.filename();
+  fs::copy_file(self, program);
+  fs::permissions(program, fs::perms::owner_all, fs::perm_options::add);
+  const char *name = "ari-sandbox-prefix-probe";
+  std::ofstream(prefix / "bin" / name) << "a stand-in: only found, never run\n";
+  const std::string want = cvc::process::path_utf8(fs::canonical(prefix / "bin" / name));
+
+  cvc::process::RunRequest req;
+  req.program = program;
+  req.args = {"--sh17-where", name};
+  req.timeout = 120;
+  const std::string lib = cvc::process::path_utf8(prefix / "lib");
+  const std::vector<std::string> loader = {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"};
+  for (char **e = environ; e && *e; ++e) {
+    const std::string kv = *e;
+    const std::string::size_type eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0)
+      continue;
+    const std::string key = kv.substr(0, eq);
+    if (std::find(loader.begin(), loader.end(), key) == loader.end())
+      req.env.emplace_back(key, kv.substr(eq + 1));
+  }
+  for (const std::string &key : loader) {
+    const char *was = std::getenv(key.c_str());
+    req.env.emplace_back(key, was && *was ? lib + ":" + was : lib);
+  }
+  const cvc::process::RunResult r = cvc::process::run(req);
+  std::error_code ec;
+  fs::remove_all(prefix, ec);
+  ASSERT_TRUE(r.started) << r.error;
+  ASSERT_EQ(r.code, 0) << r.signal << " " << r.err;
+  std::string got = r.out;
+  while (!got.empty() && (got.back() == '\n' || got.back() == '\r'))
+    got.pop_back();
+  EXPECT_EQ(got, want) << "libcvc is at " << libdir << "; the program at " << program;
+#endif
+}
+
 // 4.2, 4.7: win32k lockdown (SH17e) needs a process that loads neither user32 nor gdi32. Its
 // import closure has neither (each DLL that would load them delay-loaded by libcvc), and once it
 // has warmed up and answered, neither is loaded in it.
@@ -844,6 +912,30 @@ TEST(AriSandbox, EachDrawsItsPidsFromARangeOfItsOwn) {
   }
 }
 
+// SH17e-3: launchers of one shell program that fork at the same moment. A child in a cgroup of its
+// own waits until the shell has moved it there; one that waited while it held another's pipe open
+// kept that one waiting too, so neither said Hello. Each launcher's scope is open first, so the
+// starts that follow fork together.
+TEST(AriSandbox, LaunchersThatForkAtOnceAllStart) {
+  constexpr int kLaunchers = 4, kRounds = 4;
+  std::vector<std::unique_ptr<ca::SandboxLauncher>> launchers;
+  std::vector<std::shared_ptr<ca::SandboxProcess>> ps;
+  for (int i = 0; i < kLaunchers; ++i) {
+    launchers.push_back(std::make_unique<ca::SandboxLauncher>(test_options()));
+    ps.push_back(launchers.back()->start("first"));
+  }
+  for (const auto &p : ps)
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  for (int round = 0; round < kRounds; ++round) {
+    ps.clear();
+    for (const auto &l : launchers)
+      ps.push_back(l->start("together"));
+    for (const auto &p : ps)
+      ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0))
+          << "round " << round << ": " << p->reason();
+  }
+}
+
 TEST(AriSandbox, ItsOutputGoesToItsLogRateLimited) {
   ca::SandboxOptions o = test_options();
   o.extra_args = {"--test-print", "3"};
@@ -904,6 +996,9 @@ struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles; // label -> the tick it was drawn with
   std::set<std::string> titles;        // every window title drawn
+  // Each window told to open behind others (next_window_behind), by its id: which, each time.
+  std::map<std::string, std::vector<std::vector<std::string>>> behind;
+  std::vector<std::string> behind_next;
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
@@ -914,10 +1009,14 @@ struct ShellBackend : ca::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *id, const ca::Size &, float, bool *) override {
     titles.insert(title);
+    if (!behind_next.empty())
+      behind[id].push_back(std::move(behind_next));
+    behind_next.clear();
     return false;
   }
+  void next_window_behind(const std::vector<std::string> &ids) override { behind_next = ids; }
   void end_window() override {}
   void push_id(const char *) override {}
   void pop_id() override {}
@@ -1409,6 +1508,143 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   EXPECT_EQ(process("local"), nullptr);
 }
 
+// 4.2: the applications' windows stack in the order they were asked for, whichever process answers
+// first. The first one's process is held until the second is open: its window then opens behind the
+// second's, told so once. A window it opens later is told nothing, nor is an application asked for
+// after both, nor the first when it is opened again after Quit, which asks for it anew.
+TEST_F(OwnProcessShell, TheOneThatAnswersLastOpensBehindThoseAskedForAfterIt) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-hold", "first", (dir / "go").string()};
+  o.confine = false;
+  o.hello_timeout = 120.0;
+  start(true, o);
+  const std::string more = R"(  - window: Details
+    id: details
+    children:
+      - text: details
+)";
+  for (const char *as : {"first", "second", "third"}) {
+    write_doc(dir, std::string("apps/") + as + ".ari", boxed_doc(as) + more);
+    cvc::state::instance(app)(std::string("ui.shell.includes.") + as + ".tree.details.open")
+        .value("0");
+  }
+  EXPECT_EQ(open("first", dir / "apps/first.ari"), "starting");
+  open("second", dir / "apps/second.ari");
+  ASSERT_TRUE(pump_until([&] { return status("second") == "open"; })) << error("second");
+  pump_for(50ms);
+  EXPECT_EQ(status("first"), "starting") << "held";
+  EXPECT_TRUE(be.behind.empty()) << "nothing asked for after the second is open";
+
+  std::ofstream(dir / "go").put('1');
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open"; })) << error("first");
+  pump_for(50ms);
+  const std::string first = "main@ui.shell.includes.first",
+                    second = "main@ui.shell.includes.second";
+  ASSERT_EQ(be.behind.size(), 1u);
+  ASSERT_EQ(be.behind.count(first), 1u);
+  ASSERT_EQ(be.behind[first].size(), 1u) << "once, as it opens";
+  for (const std::string &id : be.behind[first][0])
+    EXPECT_EQ(id, second);
+  EXPECT_FALSE(be.behind[first][0].empty());
+
+  be.behind.clear();
+  cvc::state::instance(app)("ui.shell.includes.first.tree.details.open").value("1");
+  pump_for(50ms);
+  open("third", dir / "apps/third.ari");
+  ASSERT_TRUE(pump_until([&] { return status("third") == "open"; })) << error("third");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty());
+
+  const auto quit = process("first");
+  click_menu("Quit first");
+  ASSERT_TRUE(quit->wait(ca::SandboxState::stopped, 30.0));
+  pump_for(50ms);
+  tick("first");
+  ASSERT_TRUE(pump_until([&] { return process("first") && process("first") != quit; }));
+  ASSERT_TRUE(pump_until([&] { return status("first") == "open" && be.toggles["first"]; }))
+      << status("first");
+  pump_for(50ms);
+  EXPECT_TRUE(be.behind.empty()) << "asked for again, after the others";
+}
+
+// ... and the terminals draw them so: FTXUI by its own stack, tvision by where the host is told to
+// put the new window (HostedWindow::behind).
+TEST_F(OwnProcessShell, TheTerminalHostsStackThemInTheOrderTheyWereAskedFor) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const auto doc = [](const std::string &name) {
+    return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+root:
+  - window: Same
+    id: main
+    pos: [80, 80]
+    size: [320, 160]
+    children:
+      - text: body of )" +
+           name + "\n";
+  };
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    const fs::path at = dir / (tvision ? "tvision" : "ftxui");
+    const fs::path shell = write_doc(at, "shell.ari", kOwnShell);
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> be;
+    if (tvision)
+      be = std::make_unique<ca::TvisionBackend>();
+    else
+      be = std::make_unique<ca::FtxuiBackend>();
+    ca::SandboxOptions o = test_options();
+    o.extra_args = {"--test-hold", "first", (at / "go").string()};
+    o.confine = false;
+    o.hello_timeout = 120.0;
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*be);
+    term->runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(term_app);
+    tree("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    std::string screen;
+    std::vector<std::string> behind; // what the host is told of the first one's window
+    const auto draw = [&] {
+      screen = be->render_to_string(term->runtime(), 100, 30);
+      for (const ca::FtxuiBackend::HostedWindow &w : be->hosted_windows())
+        if (w.id == "main@ui.shell.includes.first" && !w.behind.empty())
+          behind = w.behind;
+      term->drain();
+    };
+    const auto opened = [&](const std::string &as) {
+      const auto end = std::chrono::steady_clock::now() + 60s;
+      while (std::chrono::steady_clock::now() < end &&
+             val(term_app, "ui.shell.apps." + as + ".status") != "open") {
+        draw();
+        std::this_thread::sleep_for(5ms);
+      }
+      for (int i = 0; i < 3; ++i)
+        draw();
+      return val(term_app, "ui.shell.apps." + as + ".status") == "open";
+    };
+    for (const char *as : {"first", "second"})
+      tree(std::string("ui.shell.apps.") + as + ".uri")
+          .value(write_doc(at, std::string(as) + ".ari", doc(as)).generic_string());
+    ASSERT_TRUE(opened("second"));
+    EXPECT_EQ(val(term_app, "ui.shell.apps.first.status"), "starting") << "held";
+    std::ofstream(at / "go").put('1');
+    ASSERT_TRUE(opened("first"));
+    if (tvision) {
+      ASSERT_FALSE(behind.empty());
+      for (const std::string &id : behind)
+        EXPECT_EQ(id, "main@ui.shell.includes.second");
+    } else {
+      EXPECT_TRUE(contains(screen, "body of second")) << screen;
+      EXPECT_FALSE(contains(screen, "body of first")) << "the second's window covers it\n"
+                                                      << screen;
+    }
+    term.reset();
+  }
+}
+
 // 4.7: an application whose process the OS does not confine (a platform SH17e has not reached, or,
 // as here, SandboxOptions::confine off) is badged "not isolated", in its entry's badge and after
 // its window's title: from its first process and from the one it gets when opened again after
@@ -1770,6 +2006,8 @@ TEST_F(OwnProcessShell, TheTerminalHostsRunItWithItsOwnProcess) {
 int main(int argc, char **argv) {
   if (argc >= 2 && std::string(argv[1]) == "--sh17-helper")
     return run_helper();
+  if (argc >= 3 && std::string(argv[1]) == "--sh17-where")
+    return run_where(argv[2]);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

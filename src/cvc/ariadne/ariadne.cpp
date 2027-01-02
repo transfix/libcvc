@@ -17,6 +17,7 @@
 #include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/signals2/connection.hpp> // the read-lane cache's watch on the state tree
 #include <cassert>
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/ari_move.h> // ARIADNE_SHELL_SH17.md 4.15 (SH17h) moved to another ari
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>
@@ -83,8 +85,10 @@
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/process_snapshot.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/snapshot_digest.h>     // 4.14, 4.15: a move's checksum
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
 #include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
+#include <cvc/state/state_list.h>            // SH17h: a moved family's members, rewritten for here
 #include <deque>
 #include <exception>
 #include <functional>
@@ -322,7 +326,7 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.canvas.pointer); // a canvas's pointer:, status: and view: (a row's own camera)
   sub(out.canvas.status);
   sub(out.canvas.view_src);
-  // A chart's series, cursor, log axis and time axis: a row's own curves
+  // A chart's series, cursor, log axis, time axis and x window: a row's own curves
   // (series: [{bind: runs.{i}.y}]).
   for (ChartSeriesBind &s : out.chart_series) {
     sub(s.bind);
@@ -331,6 +335,8 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.cursor);
   sub(out.log_y);
   sub(out.x_time);
+  sub(out.x_span);
+  sub(out.x_view);
   // §4.6 the pointer handlers, a text_view's on_top, and a message_input's hint and send label: a
   // row's handler acts on that row (on_click: (state-set "tree.cam_{i}.open" "1")).
   sub(out.on_click);
@@ -1124,11 +1130,13 @@ public:
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
-    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
-    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
-        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
-        "return", "quote", "yield", "break", "<-", "ref"}));
+    // call the lane's builtins govern (a write finds no state-put here), and so are ++x, --x, x++
+    // and x-- (no state-incr or incr-at here); ref reads through state-ref; `<<-` stays out, since
+    // it writes a scope that encloses the predicate's own.
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
+        std::set<std::string>{"if",  "begin",  "and",   "or",  "&&",     "||",    "let",   "while",
+                              "for", "lambda", "defun", "set", "return", "quote", "yield", "break",
+                              "<-",  "ref",    "++",    "--",  "post++", "post--"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -2480,10 +2488,13 @@ struct Runtime::Impl {
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
   // (file-pick) parks it on.
-  // `scope` is the program's (its root_path): what it saves is fetched as its principal.
+  // `scope` is the program's (its root_path): what it saves is fetched as its principal. `ictx` is
+  // the program's context, which print and eprint ask for the running process's stdio binding
+  // (IO-2): it outlives the env's natives.
   void install_host_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                           cvc::state_exec::exec_group *group, cvc::state_exec::async_host &host,
-                          const NotifyScope &notify, const std::string &scope) const;
+                          const NotifyScope &notify, const std::string &scope,
+                          cvc::state_exec::intrinsics_context &ictx) const;
   // §10.8 (file-pick): whether a picker is open (one at a time), and the Runtime's own "Open
   // file" window, drawn by render() where the host has no picker. Shared with the verb, as a
   // program may outlive this Runtime. Drawn and opened on the drawing thread; `cancel` is set by a
@@ -2894,6 +2905,10 @@ struct Runtime::Impl {
   // Kind::Chart parse caches, one per chart instance: a series is re-parsed only when its text
   // changes. Swept of the charts no frame drew for a while (`chart_frame` counts render()s).
   std::unordered_map<std::string, ChartCache> chart_caches;
+  // The series each chart's legend hides, by the chart's key (never swept; ChartContext::hidden).
+  std::unordered_map<std::string, std::unordered_set<std::string>> chart_hidden;
+  // x_zoom's view of each chart with no x_view (ChartContext::views), kept as chart_hidden is.
+  std::unordered_map<std::string, ChartView> chart_views;
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
@@ -3337,6 +3352,15 @@ struct Runtime::Impl {
   bool keys_held_changed_ = false;
   std::string keys_held_text_ = "[]"; // what ariadne.input.keys last got
   void note_key_held(const InputEvent &ev);
+  // ARIADNE_CANVAS_CV10.md 5.4 each gamepad slot's readings now as JSON ("" for none; post_pad,
+  // under keys_held_mutex_), and what each scope's leaves were last written: a scope with every
+  // slot empty is not in the map, so one that never takes a gamepad is never written.
+  using PadTexts = std::array<std::string, Runtime::kPadSlots>;
+  PadTexts pads_held_;
+  std::map<std::string, PadTexts> pads_written_;
+  bool window_focused_ = true; // the host's window has the system's focus (post_focus_lost)
+  // Writes ariadne.input.pads.<slot> and ariadne.input.pad, beside the keys.
+  void write_pads();
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -3748,7 +3772,8 @@ struct Runtime::Impl {
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
   // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
-  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  // resolved for this frame: its colours read, its picture published. None: the text alone. For
+  // the main window's canvas (main_canvas_w_), which has no item, at the pointer (§8.4).
   void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
@@ -3790,14 +3815,17 @@ struct Runtime::Impl {
     // The menubar already has a menu of this title (fem_gallery.ari's own "Windows"): the items go
     // at the end of that one, after a separator, rather than in a second menu of the same name.
     bool merged = false;
-    // The windows no menu item of the document already toggles: title, resolved open-state and
-    // raise paths.
+    // The windows no menu item of the document already toggles: title (its label), resolved
+    // open-state and raise paths.
     struct Item {
       std::string title, open_path, raise_path;
       // Listed only while this key is "1": a mount's scene window (ARIADNE_SHELL.md 4.3), at
       // <sub>.ariadne.scene, which only a host that drew its scene sets. Elsewhere (ari's
       // terminals, a scene adapter that draws no mounted scene) the window never shows.
       std::string when_path;
+      // Its bind:, which titles it in place of its label (window_title), and the scope that
+      // resolves in.
+      std::string bind, scope;
     };
     std::vector<Item> items;
     // The windows a `repeat:` makes (conference_roster's per-peer cameras): their template in
@@ -4060,6 +4088,12 @@ struct Runtime::Impl {
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
     std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL_SH17.md 4.2 its place in the order the entries were asked for (the entry seen,
+    // or its process started again), whenever its process answers; whether the walk has drawn it
+    // since, and the backend ids of its windows that have a place among the others (opens_behind).
+    std::uint64_t asked = 0;
+    bool drawn = false;
+    std::set<std::string> placed;
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -4188,6 +4222,92 @@ struct Runtime::Impl {
   bool hold_for_move(const QueuedAction &action);
   void feed_move_replica(const std::string &sub, MountSlot &slot);
   std::int64_t move_ids_ = 0;
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) a running application, or the whole document, moving to
+  // another ari that runs on (ari_move.h: the channel between the two, its handshake). Here, the
+  // source: `greeting` while the channel says who it is, `trying` its family frozen and checked
+  // each frame as SH17f's try_move does (kMoveTrySeconds), `sent` its state, programs and
+  // checksum gone and the family frozen until the other ari adopts it (kAriMoveAckSeconds) or
+  // refuses it, `finished` its copies gone and the thaw sent, until that ari says it runs there.
+  // AriKills: a (kill pid) here for a pid that moved there, on any thread (the moved-away
+  // forwarder), sent on at the next frame.
+  struct AriKills {
+    std::mutex m;
+    std::vector<int> pids;
+  };
+  struct AriMoveOut {
+    enum class Phase { greeting, trying, sent, finished } phase = Phase::greeting;
+    std::int64_t id = 0;
+    bool document = false; // the whole document (its scope is prefix): this ari quits once moved
+    bool over = false;     // rolled back (quit_app, say): the next step drops it
+    std::string to, name;  // where it goes, as given; what it is called in a notice
+    std::unique_ptr<MoveChannel> channel;
+    std::chrono::steady_clock::time_point began{}, first{}, since{};
+    std::string why;    // trying: the last refusal
+    std::string digest; // sent: the checksum of what it sent
+    std::size_t bytes = 0;
+    std::vector<int> pids; // sent: the family, frozen here
+    std::vector<std::string> key_roots;
+    std::unordered_map<std::string, std::size_t> carried;
+    std::map<int, std::string> parked; // as MoveOut's
+    std::vector<QueuedAction> held;
+    std::shared_ptr<AriKills> kills; // finished: a (kill pid) here for a moved pid
+  };
+  std::map<std::string, AriMoveOut> ari_out_; // by the scope that moves
+  // The other ari: what it takes in, from its hello to the end. `receiving` the offer and its
+  // parts, checked against the checksum before anything is written; `opening` its entry written
+  // (and its state), until open_mount restores its family (adopt_family) or it is refused;
+  // `adopted` its family restored frozen, until the thaw; `running` it runs here, and a kill for
+  // one of its pids from the ari it left still reaches it.
+  struct AriMoveIn {
+    enum class Phase { greeting, receiving, opening, adopted, running } phase = Phase::greeting;
+    std::unique_ptr<MoveChannel> channel;
+    std::chrono::steady_clock::time_point since{};
+    std::int64_t id = 0;
+    std::size_t size = 0, parts = 0, got = 0;
+    std::string digest, payload;
+    bool sealed = false; // its offer's seal of the digest checked against the sender's proof
+    cvc::state_exec::value_t meta, manifest;
+    std::string family;                                // its programs' snapshot, as sent
+    std::string from_sub, from_prefix, from_owner;     // where they ran there
+    std::string as, sub, name;                         // where it opens here
+    std::string refused;                               // opening: why it could not be restored
+    bool restored = false;                             // adopt_family ran: pids are frozen here
+    std::vector<int> pids;                             // here
+    std::vector<std::pair<std::int64_t, int>> pid_map; // its pid there -> here
+  };
+  std::vector<std::unique_ptr<AriMoveIn>> ari_in_;
+  // A family that moved away and the channel its (kill pid)s go on, until that ari closes it.
+  struct AriAway {
+    std::unique_ptr<MoveChannel> channel;
+    std::shared_ptr<AriKills> kills;
+    std::int64_t id = 0;
+  };
+  std::vector<AriAway> ari_away_;
+  // What (app-move) and (document-move) asked for, on any thread: the next frame starts them.
+  struct AriAsks {
+    std::mutex m;
+    std::vector<std::pair<std::string, std::string>> asks; // AS ("" the document), TO
+  };
+  std::shared_ptr<AriAsks> ari_asks_ = std::make_shared<AriAsks>();
+  std::string document_uri_; // Runtime::set_document_uri: what a document move opens there
+  // A move closed a mount this frame (it went, or an adoption was dropped): the windows menu is
+  // planned again before anything reads the plan, which points into the mounts it had.
+  bool ari_replan_ = false;
+  bool can_ari_move(const std::string &sub) const;
+  bool can_ari_move_document() const;
+  std::string begin_ari_move(const std::string &sub, const std::string &to); // "" or why not
+  void step_ari_moves();
+  void step_ari_move_out(const std::string &sub, AriMoveOut &m, bool &erase);
+  std::string try_ari_move(const std::string &sub, AriMoveOut &m);
+  void finish_ari_move(const std::string &sub, AriMoveOut &m,
+                       const std::vector<std::pair<std::int64_t, int>> &pid_map);
+  void roll_back_ari_move(const std::string &sub, AriMoveOut &m, const std::string &why);
+  bool step_ari_move_in(AriMoveIn &in); // false: it is done with
+  std::string prepare_adoption(AriMoveIn &in);
+  void drop_adoption(AriMoveIn &in);
+  AriMoveIn *adopting(const std::string &sub);
+  void adopt_family(const std::string &sub, MountSlot &slot);
+  void ari_note(const std::string &text, int level, const std::string &path);
   // ARIADNE_SHELL_SH17.md 4.3-4.5 (SH17c) an out-of-process application's programs. Each program
   // the shell would start under it goes to its process as a start (start_remote), after its scope's
   // description and its functions; each frame a tick, and its budget when it changes; what its
@@ -4420,6 +4540,10 @@ struct Runtime::Impl {
   void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::uint64_t mounts_asked_ = 0;  // SH17.md 4.2 ... and in the order they were asked for
+  MountSlot *slot_around(const std::string &scope); // the innermost open mounts: entry, or null
+  std::vector<std::string> opens_behind(const std::string &id, const std::string &backend_id,
+                                        bool keeps_front);
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
   // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
@@ -4505,7 +4629,9 @@ struct Runtime::Impl {
   // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
   // over last frame, for the main view's right-click menu.
   Widget main_canvas_w_;
-  const Widget *main_canvas_from_ = nullptr;
+  // The block's own it was made from, held: a closed application's widget, freed, could give a
+  // new one its address, and so its tooltip and handlers, were the key a bare pointer.
+  std::shared_ptr<const Widget> main_canvas_from_;
   MainWindow main_canvas_look_;
   CanvasEmitted main_canvas_got_;
   // The document's own (`plan` null), or the front application's (5.2): its spec, and its handlers
@@ -4621,6 +4747,7 @@ struct Runtime::Impl {
   // mount's sub-prefix), whose scene arigl's Settings follow when the window takes the focus.
   struct FocusWin {
     std::string backend_id, raise_path, app, own;
+    std::uint64_t asked = 0; // its mounts: application's MountSlot::asked, 0 for none
   };
   std::optional<FocusWin> focus_window_; // the window the Runtime treats as focused (Window only)
   // F4 the focus history, most recent first (at most kFocusHistory): windows by their raise key,
@@ -4691,6 +4818,9 @@ struct Runtime::Impl {
   void pass_focus_on(const std::string &gone, bool quit);
   void follow_front();
   bool takes_keys_now(const std::string &sub) const;
+  // CV10 5.4 whether a scope gets the gamepads' readings: a mount as it gets keys (F7); the
+  // document itself, which holds every token, while no application has the focus.
+  bool takes_pads_now(const std::string &scope) const;
   bool app_has_window(const std::string &sub) const;
   bool drawn_last(const std::string &raise_path) const; // the window drew in the last whole frame
   void take_focus_window(const FocusWin &w); // F4 a window of the history (or kept) gets it
@@ -4710,6 +4840,8 @@ struct Runtime::Impl {
   void note_window(Backend &b, const std::string &backend_id, const std::string &raise_path) {
     const std::string scope = current_prefix();
     FocusWin w{backend_id, raise_path, focus_app_of(scope), app_of(scope)};
+    if (const MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(scope))
+      w.asked = slot->asked;
     if (focus_window_ && focus_window_->raise_path == raise_path)
       focus_window_->backend_id = backend_id; // one the Runtime raised before it was drawn
     bool known = false;
@@ -4821,8 +4953,13 @@ struct Runtime::Impl {
     std::string id, title, open_path, raise_path;
     std::string own_title; // without its application's name before it, for its group (SH19)
   };
-  std::vector<RepeatedWindow> repeated_windows(); // this frame's instances
-  bool windows_menu_has_items();                  // anything to list this frame
+  // This frame's instances; without `titled`, only how many (their titles left empty).
+  std::vector<RepeatedWindow> repeated_windows(bool titled = true);
+  bool windows_menu_has_items(); // anything to list this frame
+  // §5.9 a window's title as its title bar shows it (emit_node's Kind::Window): what its bind:
+  // gives, a state path or a read-lane expression, in `scope`; else `label`.
+  std::string window_title(const std::string &label, const std::string &bind,
+                           const std::string &scope);
   bool windows_menu_listed(const WindowsMenuPlan::Item &it); // its when_path, if any, is "1"
   void emit_windows_menu(const std::string &title);
   void emit_windows_menu_items();
@@ -5230,9 +5367,15 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
       emit_path.push_back(k);
       backend->push_id(sub.c_str());
-      push_then([this] { // after the mount
+      push_then([this, sub] { // after the mount
         backend->pop_id();
         emit_path.pop_back();
+        if (const auto s = mount_slots_.find(sub); s != mount_slots_.end() && app_running(sub)) {
+          s->second.drawn = true;
+          // Its scene in the main view: the window it comes back to is in front, as any new one.
+          if (read_string(app, resolve_bind(sub, "ariadne.scene")) == "main")
+            s->second.placed.insert(std::string(kSceneWindowId) + "@" + sub);
+        }
       });
       begin_emit(*wrapper);
     });
@@ -5683,7 +5826,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -6531,6 +6675,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
         raise = false;
       }
     }
+    const bool raised_by_name = raise || lift;
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6607,7 +6752,14 @@ void Runtime::Impl::emit_node(const Widget &w) {
         b.next_window_unfocused();
       }
     }
-    if (raise)
+    // ARIADNE_SHELL_SH17.md 4.2 it opens with an application that others, asked for later, came
+    // before: behind their windows, without the focus, maximized as it starts too.
+    if (const std::vector<std::string> behind =
+            opens_behind(id, backend_id, w.modal || raised_by_name);
+        !behind.empty()) {
+      b.next_window_behind(behind);
+      b.next_window_unfocused();
+    } else if (raise)
       b.focus_next_window();
     else if (lift)
       b.raise_next_window();
@@ -6779,7 +6931,10 @@ void Runtime::Impl::emit_node(const Widget &w) {
     std::string overlay;
     if (!w.overlay.empty())
       overlay = is_expr(w.overlay) ? eval_text(w.overlay) : read_string(app, resolve(w.overlay));
-    b.plot_lines(label, values, w.lo, w.hi, overlay, w.plot_height);
+    // Its title: an expression worked out each frame on the read lane, as a menu item's label is
+    // (under repeat: its {i} filled in first), else as written. The title as written stays its id.
+    const std::string title = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+    b.plot_lines(title.c_str(), values, w.lo, w.hi, overlay, w.plot_height, label);
     break;
   }
 
@@ -6788,9 +6943,12 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      b,
                      [this](const std::string &bind) { return resolve(bind); },
                      [this](const std::string &expr) { return eval_text(expr); },
+                     [this](const std::string &expr) { return eval_text_or_literal(expr); },
                      [this](const std::string &event) { enqueue(event); },
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,
+                     chart_hidden,
+                     chart_views,
                      chart_frame};
     emit_chart(ctx, w);
     break;
@@ -7320,7 +7478,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         [this](const std::string &bind) { return resolve(bind); },
                         [this](const std::string &event) { enqueue(event); },
                         [this](const std::string &msg) { warn_once(msg); },
-                        tf_caches};
+                        tf_caches,
+                        chart_frame};
+    ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
     emit_tf_editor(ctx, w);
     break;
   }
@@ -7389,9 +7549,17 @@ void Runtime::Impl::emit_node(const Widget &w) {
 // tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
 // loaded, and when it failed, there is no picture.
 void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  // §8.4 the main window's canvas is drawn behind the windows, not as an item: its tooltip goes at
+  // the pointer, which emit_canvas gives one only while main_canvas_event says is over it and over
+  // no window (in the application's scope, for one in front).
+  const bool at_pointer = &w == &main_canvas_w_;
   const TooltipSpec &sp = w.tooltip_spec;
   if (!sp.any()) {
-    if (!text.empty())
+    if (text.empty())
+      return;
+    if (at_pointer)
+      backend->set_main_window_tooltip(text.c_str(), nullptr);
+    else
       backend->set_tooltip(text.c_str());
     return;
   }
@@ -7405,7 +7573,8 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   colour(sp.color_src, o.color);
   colour(sp.background_src, o.background);
   colour(sp.border_src, o.border);
-  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) &&
+      (at_pointer || backend->item_shows_tooltip())) {
     const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
     const std::string name =
         sp.image_bind.empty()
@@ -7434,7 +7603,10 @@ void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
   }
   if (text.empty() && o.image.empty())
     return;
-  backend->set_tooltip_styled(text.c_str(), o);
+  if (at_pointer)
+    backend->set_main_window_tooltip(text.c_str(), &o);
+  else
+    backend->set_tooltip_styled(text.c_str(), o);
 }
 
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
@@ -8741,6 +8913,9 @@ void Runtime::Impl::render() {
   apps_placed_.clear();
   first_bar_drawn = false;
   contributed_menus_drawn = false;
+  step_ari_moves(); // ARIADNE_SHELL_SH17.md 4.15 (SH17h) moves to and from another ari
+  if (std::exchange(ari_replan_, false))
+    plan_windows_menu(); // a mount it closed: the plan made before held it
   reconcile_mounts();    // ARIADNE_SHELL.md 4.2 the mounts: entries opened, closed or changed
   refresh_withdrawals(); // 4.5 what the user withdrew comes off at this frame
   plan_frame_apps();     // §5.25 the repeated applications' instances this frame
@@ -8871,6 +9046,8 @@ void Runtime::Impl::render() {
       sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
+    if (!tf_caches.empty())
+      sweep_tf_editor_caches(tf_caches, chart_frame);
   }
 }
 
@@ -9114,6 +9291,8 @@ void Runtime::Impl::plan_windows_menu() {
                            resolve_bind(scope, "tree." + id + ".raise")});
         if (mount && id == kSceneWindowId) // the loader's scene window, shown as its scene is
           windows.back().when_path = resolve_bind(scope, "ariadne.scene");
+        windows.back().bind = w.bind; // titled as its title bar is, as the menu is drawn
+        windows.back().scope = scope;
         p.any_closable = p.any_closable || w.closable;
         in_menubar = false;
         break;
@@ -9199,7 +9378,21 @@ void Runtime::Impl::plan_windows_menu() {
   scene_plan_ = std::move(scene_plan);
 }
 
-std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
+std::string Runtime::Impl::window_title(const std::string &label, const std::string &bind,
+                                        const std::string &scope) {
+  if (bind.empty())
+    return label;
+  std::string t;
+  if (is_expr(bind)) {
+    const ScopedTo in(*this, scope, nullptr); // the read lane reads state, in the window's scope
+    t = eval_text(bind);
+  } else {
+    t = read_string(app, resolve_at(scope, bind));
+  }
+  return t.empty() ? label : t;
+}
+
+std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows(bool titled) {
   std::vector<RepeatedWindow> out;
   for (const auto &[tmpl, scope] : windows_menu.repeated) {
     // The instances its windows are drawn with this frame.
@@ -9218,14 +9411,8 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       if (windows_menu.toggled.count(r.open_path))
         continue;
       // Its title as the window shows it: the bound one (a peer's name), else its label.
-      r.title = fill(tmpl->label);
-      if (!tmpl->bind.empty()) {
-        const std::string bind = fill(tmpl->bind);
-        const std::string t =
-            is_expr(bind) ? eval_text(bind) : read_string(app, resolve_at(scope, bind));
-        if (!t.empty())
-          r.title = t;
-      }
+      if (titled)
+        r.title = window_title(fill(tmpl->label), fill(tmpl->bind), scope);
       out.push_back(std::move(r));
     }
   }
@@ -9260,7 +9447,10 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
         r.raise_path = resolve_bind(scope, "tree." + id + ".raise");
         if (windows_menu.toggled.count(r.open_path))
           continue;
-        r.title = fill(w->label.empty() ? id : w->label);
+        // As its title bar has it: nicotina's sign-in window reads "Sign in to NAME (HOST)", by
+        // the site it is for, where its label names no site.
+        if (titled)
+          r.title = window_title(fill(w->label.empty() ? id : w->label), fill(w->bind), scope);
         r.own_title = r.title;
         if (!app_name.empty())
           r.title = app_name + ": " + r.title;
@@ -9280,7 +9470,7 @@ bool Runtime::Impl::windows_menu_has_items() {
                      [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
          !frame_apps.empty() ||
          ((!windows_menu.repeated.empty() || !windows_menu.repeated_mounts.empty()) &&
-          !repeated_windows().empty());
+          !repeated_windows(/*titled=*/false).empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -9338,8 +9528,8 @@ void Runtime::Impl::emit_windows_menu_items() {
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
     if ((quit_apps.empty() || app_running(it.open_path)) && // §5.25 a quit application's come
         windows_menu_listed(it))                            // back with it
-      entries.push_back(
-          {std::string(), it.title, it.open_path, it.raise_path, innermost_app(it.open_path)});
+      entries.push_back({std::string(), window_title(it.title, it.bind, it.scope), it.open_path,
+                         it.raise_path, innermost_app(it.open_path)});
   for (RepeatedWindow &r : repeated_windows()) {
     const int k = innermost_app(r.open_path);
     entries.push_back({r.id, k >= 0 && !r.own_title.empty() ? r.own_title : r.title, r.open_path,
@@ -9398,6 +9588,13 @@ void Runtime::Impl::emit_windows_menu_items() {
             {kAppEvent + std::string(e.value ? "open:" : "quit:") + a.scope, prefix});
       b.pop_id();
     }
+  }
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) the whole document, to the ari --move-to names.
+  if (const std::shared_ptr<MoveHost> host = move_host(app);
+      host && !host->options().to.empty() && can_ari_move_document()) {
+    b.separator();
+    if (b.menu_item_action(("Move to ari at " + host->options().to).c_str()))
+      queued_events.push_back({kAppEvent + std::string("ari-move:") + prefix, prefix});
   }
 }
 
@@ -9925,6 +10122,12 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   // own without a restart.
   if (can_move_out(a.scope) && b.menu_item_action("Move to its own process"))
     queued_events.push_back({kAppEvent + std::string("move-out:") + a.scope, prefix});
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) to the ari this one's --move-to names, running on.
+  if (const std::shared_ptr<MoveHost> host = move_host(app);
+      host && !host->options().to.empty() &&
+      (a.scope == prefix ? can_ari_move_document() : can_ari_move(a.scope)) &&
+      b.menu_item_action(("Move to ari at " + host->options().to).c_str()))
+    queued_events.push_back({kAppEvent + std::string("ari-move:") + a.scope, prefix});
   if (b.menu_item_action(("Quit " + a.name).c_str()))
     queued_events.push_back({kAppEvent + std::string("quit:") + a.scope, prefix});
   if (is_mounts_app(a.scope) && b.menu_item_action(("Close " + a.name).c_str()))
@@ -9943,6 +10146,11 @@ void Runtime::Impl::quit_app(const std::string &scope) {
   for (auto &[sub, slot] : mount_slots_)
     if (slot.move && (path_under(sub, scope) || path_under(scope, sub)))
       roll_back_move(sub, slot, "it was quit");
+  // 4.15 (SH17h) and one to another ari not yet adopted there (one adopted is past stopping).
+  for (auto &[sub, m] : ari_out_)
+    if (!m.over && m.phase != AriMoveOut::Phase::finished &&
+        (path_under(sub, scope) || path_under(scope, sub)))
+      roll_back_ari_move(sub, m, "it was quit");
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) a mount inside an out-of-process application: its processes
   // there are killed by scope (the application's own Quit ends the whole process, below).
   {
@@ -10319,6 +10527,40 @@ Runtime::Impl::account_for(const std::string &scope) const {
   return account;
 }
 
+Runtime::Impl::MountSlot *Runtime::Impl::slot_around(const std::string &scope) {
+  MountSlot *best = nullptr;
+  std::size_t deepest = 0;
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > deepest && path_under(scope, sub)) {
+      deepest = sub.size();
+      best = &slot;
+    }
+  return best;
+}
+
+// ARIADNE_SHELL_SH17.md 4.2 the windows that window `id` of the scope being walked (`backend_id`)
+// opens behind: those of the applications asked for after its own that are drawn already, because
+// its process was slower to start than theirs. Only as it opens with its application: at the walk
+// that first draws the application, and its scene's window when its scene is first drawn, which is
+// some frames later. A window it opens after that is in front, as any new one is, and so is one
+// that `keeps_front` (a modal one, or one raised by name).
+std::vector<std::string> Runtime::Impl::opens_behind(const std::string &id,
+                                                     const std::string &backend_id,
+                                                     bool keeps_front) {
+  std::vector<std::string> out;
+  MountSlot *const slot = scope_stack.empty() ? nullptr : slot_around(current_prefix());
+  if (!slot)
+    return out;
+  const bool opens =
+      slot->placed.insert(backend_id).second && (!slot->drawn || id == kSceneWindowId);
+  if (opens && !keeps_front)
+    for (const auto *windows : {&last_frame_windows_, &frame_windows_})
+      for (const auto &[other, w] : *windows)
+        if (w.asked > slot->asked)
+          out.push_back(other);
+  return out;
+}
+
 // The entry's status for the slot's document to show: <slot_key>.<as>.status (open, refused) and
 // .error (why it was refused), .principal and .name.
 void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
@@ -10558,6 +10800,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   slot.source = r.source;
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
   for (const std::string &warning : r.warnings) { // its own parse's, named as the mount's
+    // §5.7 an optional requires: entry this host lacks is no fault: the document said it copes,
+    // and (has? NAME) tells it. Such a note stays in mounts() (ari test --mounted reports it) and
+    // `ari check` names it, but the bell does not get it: a document that lists many (nicotina's
+    // e2ee-* verbs, on a browser page that keeps no keys) would fill it each time it opens.
+    if (is_optional_requirement_warning(warning))
+      continue;
     cvc::notification n;
     n.text = warning;
     n.level = 1;
@@ -10705,6 +10953,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     if (!wrapper.init_script.empty())
       run_mount_init(sub, fns, wrapper.init_script);
   }
+  adopt_family(sub,
+               slot); // ARIADNE_SHELL_SH17.md 4.15 (SH17h) its programs, moved from another ari
   if (!slot.wrapper->tick_script.empty())
     ensure_mount_tick(sub, *slot.wrapper);
 }
@@ -10967,6 +11217,14 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
       if (const std::string why = unconfined_why(); !why.empty())
         return refuse_mount(slot, refuse_unconfined_text(why));
   }
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) one moving here from another ari opens in this process,
+  // where its family is restored (adopt_family); the setting moves it out after, as any other.
+  // The refusal above holds for it too, before any of it runs here: the move is refused, and it
+  // runs on in the ari it came from.
+  if (adopting(sub)) {
+    open_mount(slot, w);
+    return;
+  }
   if (starts && !sandbox_options_.available) {
     // SH17-Q9: a shell that starts no sandbox process (a build without protobuf) runs it here,
     // under SH12's sandbox, and its badge says so.
@@ -11098,6 +11356,9 @@ void Runtime::Impl::watch_sandboxes() {
       }
       quit_apps.insert(sub);
       slot.holding = true;
+      slot.asked = ++mounts_asked_; // 4.2 asked for now, after those that are open
+      slot.drawn = false;
+      slot.placed.clear();
       publish_mount_status(slot);
       continue;
     }
@@ -11429,8 +11690,8 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
     const bool denied =
-        (sandboxed &&
-         ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) || n == "spawn-isolated")) ||
+        (sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
+                       cvc::state_exec::is_isolated_spawn_verb(n))) ||
         // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
         (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
@@ -11441,7 +11702,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);
@@ -11883,6 +12144,11 @@ bool Runtime::Impl::can_move_out(const std::string &sub) const {
   if (it == mount_slots_.end())
     return false;
   const MountSlot &s = it->second;
+  if (ari_out_.count(sub)) // SH17h on its way to another ari
+    return false;
+  for (const auto &in : ari_in_) // SH17h still coming in from one
+    if (in->sub == sub && in->phase != AriMoveIn::Phase::running)
+      return false;
   return s.wrapper && !s.own_process && !s.move && sandbox_options_.available &&
          sandboxed_principal(s.principal) && scope_principal(app, s.parent_scope).local() &&
          app_running(sub);
@@ -11922,6 +12188,9 @@ bool Runtime::Impl::move_holds(const std::string &scope) const {
   for (const auto &[sub, slot] : mount_slots_)
     if (slot.move && slot.move->phase == MoveOut::Phase::sent && path_under(scope, sub))
       return true;
+  for (const auto &[sub, m] : ari_out_) // 4.15 (SH17h) frozen while another ari adopts it
+    if (m.phase == AriMoveOut::Phase::sent && !m.over && path_under(scope, sub))
+      return true;
   return false;
 }
 
@@ -11931,6 +12200,11 @@ bool Runtime::Impl::hold_for_move(const QueuedAction &action) {
   for (auto &[sub, slot] : mount_slots_)
     if (slot.move && slot.move->phase == MoveOut::Phase::sent && path_under(action.prefix, sub)) {
       slot.move->held.push_back(action);
+      return true;
+    }
+  for (auto &[sub, m] : ari_out_) // 4.15 (SH17h)
+    if (m.phase == AriMoveOut::Phase::sent && !m.over && path_under(action.prefix, sub)) {
+      m.held.push_back(action);
       return true;
     }
   return false;
@@ -12170,7 +12444,10 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     manifest.push_back(se::make_dict(std::move(f)));
   }
   describe_scope(*m.link, sub);
-  // The snapshot in parts, the manifest with the last.
+  // The snapshot in parts, the manifest and the checksum of both with the last (4.14): the process
+  // computes it again over what it got and refuses the move, restoring nothing, when they differ.
+  se::value_t manifest_value = se::make_list(std::move(manifest));
+  const std::string digest = se::snapshot_digest({bytes, se::encode_cbor(manifest_value)});
   const std::size_t parts =
       std::max<std::size_t>(1, (bytes.size() + kMovePartBytes - 1) / kMovePartBytes);
   for (std::size_t i = 0; i < parts; ++i) {
@@ -12182,8 +12459,10 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
         {"parts", se::value_t(static_cast<std::int64_t>(parts))},
         {"bytes", se::value_t(se::bytes_value{
                       from < bytes.size() ? bytes.substr(from, kMovePartBytes) : std::string()})}};
-    if (i + 1 == parts)
-      f.emplace_back("manifest", se::make_list(std::move(manifest)));
+    if (i + 1 == parts) {
+      f.emplace_back("manifest", std::move(manifest_value));
+      f.emplace_back("digest", se::value_t(digest));
+    }
     link_send(*m.link, se::make_dict(std::move(f)));
   }
   for (const int pid : pids)
@@ -12328,6 +12607,1170 @@ void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, std::s
     submit_action(a);
 }
 
+// ARIADNE_SHELL_SH17.md 4.15 (SH17h) moving a running application, or the whole document, to
+// another ari that runs on. This side is SH17f's (try_move) with that ari in place of a sandbox
+// process: the family frozen at a step boundary and checked; then its state (the subtree at its
+// scope), its programs (one snapshot_family) and what each member is go over the channel
+// (ari_move.h) as one payload, with its SHA-256 (snapshot_digest). The other ari computes the
+// checksum again over what it got and refuses the move, restoring nothing, when they differ; else
+// it opens the application from the same URI under a mounts: entry of its own, its state written
+// first (its state: and init: do not run again), and restores the family frozen under new pids as
+// the entry opens (adopt_family). Once it says so this ari kills its copies, sends on what was
+// sent on its keys since, and the thaw; a refusal, a closed channel or no answer in
+// kAriMoveAckSeconds thaws its copies here instead. The family never runs in both.
+
+namespace {
+// `path` (a scope or a key) under `from` put under `to`; anything else as it is.
+std::string moved_path(const std::string &path, const std::string &from, const std::string &to) {
+  if (path == from)
+    return to;
+  if (!from.empty() && path_under(path, from))
+    return to + path.substr(from.size());
+  return path;
+}
+
+// Every node under `top` whose value is a key of `names` gets its value: a resident's channel,
+// which its loop names as a string, in its programs and in what it holds.
+void rename_values(cvc::state &top, const std::map<std::string, std::string> &names) {
+  if (names.empty())
+    return;
+  std::vector<cvc::state *> todo{&top};
+  while (!todo.empty()) {
+    cvc::state *n = todo.back();
+    todo.pop_back();
+    if (const auto it = names.find(n->value()); it != names.end())
+      n->value(it->second);
+    for (const std::string &c : n->childNames())
+      if (cvc::state *child = n->findDescendant(c))
+        todo.push_back(child);
+  }
+}
+
+cvc::state_exec::value_t move_field(const cvc::state_exec::value_t &v, const char *key) {
+  return sandbox_field(v, key);
+}
+
+std::string move_bytes_of(const cvc::state_exec::value_t &v, const char *key) {
+  const cvc::state_exec::value_t b = sandbox_field(v, key);
+  const auto *bytes = std::get_if<cvc::state_exec::bytes_value>(&b.v);
+  return bytes ? bytes->data : std::string();
+}
+
+std::vector<std::string> move_strings(const cvc::state_exec::value_t &v, const char *key) {
+  std::vector<std::string> out;
+  const cvc::state_exec::value_t l = sandbox_field(v, key);
+  if (const auto *list = std::get_if<cvc::state_exec::list_ptr>(&l.v); list && *list)
+    for (const cvc::state_exec::value_t &e : **list)
+      if (const auto *s = std::get_if<std::string>(&e.v))
+        out.push_back(*s);
+  return out;
+}
+
+// What an `adopted` answer's pids say: each member's pid there, and here.
+std::vector<std::pair<std::int64_t, int>> move_pid_pairs(const cvc::state_exec::value_t &f) {
+  namespace se = cvc::state_exec;
+  std::vector<std::pair<std::int64_t, int>> out;
+  const se::value_t l = sandbox_field(f, "pids");
+  if (const auto *list = std::get_if<se::list_ptr>(&l.v); list && *list)
+    for (const se::value_t &e : **list)
+      if (const auto *pair = std::get_if<se::list_ptr>(&e.v); pair && *pair && (*pair)->size() == 2)
+        if (const auto *a = std::get_if<std::int64_t>(&(**pair)[0].v))
+          if (const auto *b = std::get_if<std::int64_t>(&(**pair)[1].v))
+            out.emplace_back(*a, static_cast<int>(*b));
+  return out;
+}
+} // namespace
+
+void Runtime::Impl::ari_note(const std::string &text, int level, const std::string &path) {
+  if (const std::shared_ptr<MoveHost> host = move_host(app); host && host->options().note)
+    host->options().note(text);
+  cvc::notification n;
+  n.text = text;
+  n.level = level;
+  n.path = path;
+  n.source = notify_source(prefix);
+  cvc::notify(app, std::move(n));
+}
+
+bool Runtime::Impl::can_ari_move(const std::string &sub) const {
+  const auto it = mount_slots_.find(sub);
+  if (it == mount_slots_.end() || ari_out_.count(sub))
+    return false;
+  for (const auto &in : ari_in_)
+    if (in->sub == sub && in->phase != AriMoveIn::Phase::running)
+      return false; // still coming in
+  const MountSlot &s = it->second;
+  return s.wrapper && !s.own_process && !s.move && app_running(sub);
+}
+
+bool Runtime::Impl::can_ari_move_document() const {
+  if (document_uri_.empty() || ari_out_.count(prefix) || !ari_in_.empty())
+    return false;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper || slot.process)
+      return false; // an application open in it: closed first (its own move, or Quit)
+  return true;
+}
+
+std::string Runtime::Impl::begin_ari_move(const std::string &sub, const std::string &to_given) {
+  const std::shared_ptr<MoveHost> host = move_host(app);
+  if (!host)
+    return "this ari moves nothing (start it with --move-to, or --move-token or --move-key)";
+  const std::string to = to_given.empty() ? host->options().to : to_given;
+  if (to.empty())
+    return "no ari to move it to (--move-to, or the verb's TO)";
+  const bool document = sub == prefix;
+  if (document && !can_ari_move_document())
+    return document_uri_.empty()
+               ? "this document was not opened from a URI the other ari can open"
+               : "an application is open in it, or a move is under way (close them first)";
+  if (!document && !can_ari_move(sub))
+    return "it is not running here, runs in a process of its own, or a move is under way";
+  std::string why;
+  std::unique_ptr<MoveChannel> ch = host->dial(to, why);
+  if (!ch)
+    return why;
+  AriMoveOut &m = ari_out_[sub];
+  m.id = ++move_ids_;
+  m.document = document;
+  m.to = to;
+  m.name = document ? (root.app_name.empty() ? std::string("the document") : root.app_name)
+                    : mount_slots_.at(sub).name;
+  m.channel = std::move(ch);
+  m.began = std::chrono::steady_clock::now();
+  return std::string();
+}
+
+void Runtime::Impl::step_ari_moves() {
+  namespace se = cvc::state_exec;
+  // What (app-move) and (document-move) asked for since the last frame.
+  std::vector<std::pair<std::string, std::string>> asks;
+  {
+    std::lock_guard<std::mutex> lock(ari_asks_->m);
+    asks.swap(ari_asks_->asks);
+  }
+  for (const auto &[as, to] : asks) {
+    std::string sub = as.empty() ? prefix : std::string();
+    std::string name = as.empty() ? std::string("the document") : as;
+    for (const auto &[s, slot] : mount_slots_)
+      if (!as.empty() && slot.as == as && slot.parent_scope == prefix) {
+        sub = s;
+        name = slot.name;
+      }
+    const std::string why =
+        sub.empty() ? "no application '" + as + "' is open here" : begin_ari_move(sub, to);
+    if (!why.empty()) {
+      // Where it was to go: the verb's TO, else --move-to's address, as begin_ari_move took it.
+      const std::shared_ptr<MoveHost> h = to.empty() ? move_host(app) : nullptr;
+      const std::string at = !to.empty()                     ? to
+                             : h && !h->options().to.empty() ? h->options().to
+                                                             : std::string("--move-to");
+      ari_note(name + " was not moved to ari at " + at + ": " + why, 1, sub.empty() ? prefix : sub);
+    }
+  }
+  const std::shared_ptr<MoveHost> host = move_host(app);
+  if (!host)
+    return;
+  host->pump();
+  for (std::unique_ptr<MoveChannel> &ch : host->take_incoming()) {
+    auto in = std::make_unique<AriMoveIn>();
+    in->channel = std::move(ch);
+    in->since = std::chrono::steady_clock::now();
+    ari_in_.push_back(std::move(in));
+  }
+  for (auto it = ari_out_.begin(); it != ari_out_.end();) {
+    bool erase = false;
+    step_ari_move_out(it->first, it->second, erase);
+    it = erase ? ari_out_.erase(it) : std::next(it);
+  }
+  for (std::size_t i = 0; i < ari_in_.size();) {
+    if (step_ari_move_in(*ari_in_[i]))
+      ++i;
+    else
+      ari_in_.erase(ari_in_.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+  // The families that moved away: a (kill pid) here for one of them goes on to where it runs.
+  for (auto it = ari_away_.begin(); it != ari_away_.end();) {
+    std::vector<int> kills;
+    {
+      std::lock_guard<std::mutex> lock(it->kills->m);
+      kills.swap(it->kills->pids);
+    }
+    for (const int pid : kills)
+      it->channel->send(se::make_dict({{"k", se::value_t("kill")},
+                                       {"id", se::value_t(it->id)},
+                                       {"pid", se::value_t(static_cast<std::int64_t>(pid))}}));
+    it->channel->pump();
+    (void)it->channel->take();
+    it = it->channel->phase() == MoveChannel::Phase::closed ? ari_away_.erase(it) : std::next(it);
+  }
+}
+
+void Runtime::Impl::step_ari_move_out(const std::string &sub, AriMoveOut &m, bool &erase) {
+  namespace se = cvc::state_exec;
+  const auto now = std::chrono::steady_clock::now();
+  const auto past = [&](std::chrono::steady_clock::time_point since, double seconds) {
+    return now - since >= std::chrono::duration<double>(seconds);
+  };
+  const auto give_up = [&](const std::string &why) {
+    roll_back_ari_move(sub, m, why);
+    erase = true;
+  };
+  if (m.over) { // rolled back elsewhere (quit_app)
+    erase = true;
+    return;
+  }
+  if (m.phase != AriMoveOut::Phase::finished && !m.document) {
+    const auto s = mount_slots_.find(sub);
+    if (s == mount_slots_.end() || !s->second.wrapper || !app_running(sub))
+      return give_up("it closed");
+  }
+  m.channel->pump();
+  const bool closed = m.channel->phase() == MoveChannel::Phase::closed;
+  if (m.phase == AriMoveOut::Phase::greeting) {
+    if (closed)
+      return give_up(m.channel->why());
+    if (m.channel->phase() != MoveChannel::Phase::ready) {
+      if (past(m.began, kAriMoveHelloSeconds))
+        give_up("it did not answer in " + std::to_string(static_cast<int>(kAriMoveHelloSeconds)) +
+                " s");
+      return;
+    }
+    m.phase = AriMoveOut::Phase::trying;
+    m.first = now;
+  }
+  if (m.phase == AriMoveOut::Phase::trying) {
+    if (closed)
+      return give_up("its link closed: " + m.channel->why());
+    m.why = try_ari_move(sub, m);
+    if (!m.why.empty() && past(m.first, kMoveTrySeconds))
+      give_up(m.why);
+    return;
+  }
+  // sent, finished: its answers.
+  std::optional<std::string> refused;
+  std::vector<std::pair<std::int64_t, int>> pid_map;
+  bool running = false;
+  for (const se::value_t &f : m.channel->take()) {
+    if (msg_int(f, "id") != m.id)
+      continue;
+    const std::string k = msg_text(f, "k");
+    if (k == "adopted") {
+      refused = msg_text(f, "refused");
+      pid_map = move_pid_pairs(f);
+    } else if (k == "running") {
+      running = true;
+    }
+  }
+  if (m.phase == AriMoveOut::Phase::sent) {
+    if (refused && !refused->empty())
+      return give_up("it refused it: " + *refused);
+    if (refused) {
+      // A receiver here that took a delivery since the snapshot (SH17f's step_moves): its copy
+      // there waits for what went to this one. The try is void; the next carries it.
+      std::string woken;
+      for (const auto &[pid, wait] : m.parked) {
+        const std::optional<se::process_info> p = current_sched().get_process_info(pid);
+        if (!p || p->waiting_on.value_or("") != wait) {
+          woken = "pid " + std::to_string(pid) + " took a message while it crossed";
+          break;
+        }
+      }
+      if (!woken.empty()) {
+        m.channel->send(se::make_dict({{"k", se::value_t("abandon")},
+                                       {"id", se::value_t(m.id)},
+                                       {"why", se::value_t(woken)}}));
+        if (past(m.first, kMoveTrySeconds))
+          return give_up(woken);
+        for (const int pid : m.pids)
+          current_sched().thaw(pid);
+        std::vector<QueuedAction> held = std::move(m.held);
+        m.pids.clear();
+        m.parked.clear();
+        m.id = ++move_ids_;
+        m.why = woken;
+        m.phase = AriMoveOut::Phase::trying;
+        for (const QueuedAction &a : held) // the family runs here meanwhile
+          submit_action(a);
+        return;
+      }
+      finish_ari_move(sub, m, pid_map);
+      return;
+    }
+    if (closed)
+      return give_up("its link closed: " + m.channel->why());
+    if (past(m.since, kAriMoveAckSeconds)) {
+      m.channel->send(se::make_dict({{"k", se::value_t("abandon")},
+                                     {"id", se::value_t(m.id)},
+                                     {"why", se::value_t("late")}}));
+      return give_up("it did not answer in " +
+                     std::to_string(static_cast<int>(kAriMoveAckSeconds)) + " s");
+    }
+    return;
+  }
+  // finished: its kills go on, until it says it runs there.
+  {
+    std::vector<int> kills;
+    {
+      std::lock_guard<std::mutex> lock(m.kills->m);
+      kills.swap(m.kills->pids);
+    }
+    for (const int pid : kills)
+      m.channel->send(se::make_dict({{"k", se::value_t("kill")},
+                                     {"id", se::value_t(m.id)},
+                                     {"pid", se::value_t(static_cast<std::int64_t>(pid))}}));
+  }
+  if (!running && !closed && !past(m.since, kAriMoveAckSeconds))
+    return;
+  erase = true;
+  if (running)
+    ari_note(m.name + " runs in ari at " + m.to + " now", 0, sub);
+  else
+    ari_note(m.name + " moved to ari at " + m.to + ", which did not say it runs it (" +
+                 (closed ? "its link closed: " + m.channel->why() : std::string("no answer")) + ")",
+             1, sub);
+  if (m.document) {
+    // The whole document went: this ari's part is over. Its link closes once what it sent is
+    // gone (the thaw, the messages after it).
+    m.channel->close("moved");
+    if (const auto h = handlers.find("quit"); h != handlers.end() && h->second)
+      h->second();
+    return;
+  }
+  if (!closed)
+    ari_away_.push_back(AriAway{std::move(m.channel), m.kills, m.id});
+}
+
+// One try, on the host thread between pumps, as try_move's: "" when the offer went (the family
+// frozen until the answer), else why not (the family thawed again, as it was).
+std::string Runtime::Impl::try_ari_move(const std::string &sub, AriMoveOut &m) {
+  namespace se = cvc::state_exec;
+  cvc::state &tree = cvc::state::instance(app);
+  const std::shared_ptr<MoveHost> host = move_host(app);
+  if (!host)
+    return "this ari's move host went";
+  const std::string rel = se::process_scope(sub, prefix);
+  const auto absolute = [&](const std::string &scope) {
+    return scope.empty()          ? prefix
+           : scope.front() == '/' ? scope.substr(1)
+           : prefix.empty()       ? scope
+                                  : prefix + cvc::state::SEPARATOR + scope;
+  };
+  // A document's key, pointer and signal residents stay: an application runs those handlers as
+  // actions, so they go with this ari.
+  std::set<int> outside;
+  if (m.document)
+    for (const Resident *r : {&key_resident_, &pointer_resident_, &signal_resident_})
+      if (r->pid >= 0)
+        outside.insert(r->pid);
+  const auto mine = [&](const se::process_info &p) {
+    return p.owner == owner_ && !se::is_finished(p.status) && !outside.count(p.pid) &&
+           (m.document || path_under(p.scope, rel));
+  };
+  for (const auto &g : action_groups_)
+    for (const se::process_info &p : g->group->sched().list_processes())
+      if (mine(p))
+        return "a program of it (pid " + std::to_string(p.pid) + ") runs in another group";
+  for (const auto &g : spawn_groups_)
+    for (const se::process_info &p : g->group->sched().list_processes())
+      if (mine(p))
+        return "a program of it (pid " + std::to_string(p.pid) + ") runs in another group";
+  std::vector<int> pids;
+  std::vector<std::string> scopes;
+  se::async_scheduler *sched = group_ || used_scheduler_ ? &current_sched() : nullptr;
+  std::optional<se::async_scheduler::pump_owner_scope> token;
+  if (sched) {
+    try {
+      token.emplace(*sched);
+    } catch (const std::exception &) {
+      return "its programs' scheduler is being pumped";
+    }
+    for (const se::process_info &p : sched->list_processes())
+      if (mine(p)) {
+        pids.push_back(p.pid);
+        scopes.push_back(absolute(p.scope));
+      }
+  }
+  std::vector<int> frozen;
+  const auto thaw = [&] {
+    for (const int pid : frozen)
+      sched->thaw(pid);
+    frozen.clear();
+  };
+  for (const int pid : pids) {
+    if (!sched->freeze(pid)) {
+      thaw();
+      return "pid " + std::to_string(pid) + " could not be frozen";
+    }
+    frozen.push_back(pid);
+  }
+  if (const std::vector<std::string> open = scope_streams(&doc_scope_, sub); !open.empty()) {
+    thaw();
+    return "it has " + std::to_string(open.size()) + (open.size() == 1 ? " stream" : " streams") +
+           " open (" + open.front() + "), which a move does not carry yet";
+  }
+  // A document's argv and args (typed data from its command line) go as its command line there,
+  // and what this ari mirrors under its ariadne. (the name, the apps) that one mirrors anew.
+  const std::vector<std::string> skip =
+      m.document ? std::vector<std::string>{"argv", "args", "ariadne"} : std::vector<std::string>{};
+  cvc::state *top = tree.findDescendant(sub);
+  if (top)
+    if (std::string why = move_state_refusal(*top, skip); !why.empty()) {
+      thaw();
+      return why;
+    }
+  // Its keys: everything under its scope, and its residents' tick channels (never scoped).
+  std::vector<std::string> keys{sub};
+  for (const auto &[s, t] : mount_ticks_)
+    if (path_under(s, sub) && !t.channel.empty())
+      keys.push_back(t.channel);
+  if (m.document)
+    keys.push_back(tick_channel());
+  std::string family, state;
+  se::family_check check;
+  try {
+    if (top)
+      state = encode_move_snapshot(*top, skip);
+  } catch (const std::exception &e) {
+    thaw();
+    return std::string("its state: ") + e.what();
+  }
+  if (sched && !pids.empty()) {
+    const std::string at = std::string("__ari_move") + cvc::state::SEPARATOR + std::to_string(m.id);
+    try {
+      tree.removeChild("__ari_move");
+    } catch (const std::exception &) {
+    }
+    se::family_options opts;
+    opts.key_roots = keys;
+    try {
+      check = sched->snapshot_family(pids, tree(at), opts);
+      if (check.ok())
+        family = encode_move_snapshot(tree(at));
+    } catch (const std::exception &e) {
+      check.what = se::move_refusal::unwritable;
+      check.message = std::string("snapshot: ") + e.what();
+    }
+    try {
+      tree.removeChild("__ari_move");
+    } catch (const std::exception &) {
+    }
+    if (!check.ok()) {
+      thaw();
+      return check.message;
+    }
+  }
+  // What each member is, so that ari keeps it as this one kept it.
+  std::vector<se::value_t> manifest;
+  for (std::size_t i = 0; i < pids.size(); ++i) {
+    const int pid = pids[i];
+    std::vector<std::pair<std::string, se::value_t>> f{
+        {"pid", se::value_t(static_cast<std::int64_t>(pid))}};
+    std::string scope = scopes[i];
+    for (const auto &[s, t] : mount_ticks_)
+      if (t.resident.pid == pid && path_under(s, sub)) {
+        scope = s;
+        f.emplace_back("kind", se::value_t("tick"));
+        f.emplace_back("channel", se::value_t(t.channel));
+        f.emplace_back("body", se::value_t(t.body));
+        f.emplace_back("prelude", se::value_t(t.functions));
+      }
+    if (m.document && tick_resident_.pid == pid) {
+      scope = prefix;
+      f.emplace_back("kind", se::value_t("tick"));
+      f.emplace_back("channel", se::value_t(tick_channel()));
+      f.emplace_back("body", se::value_t(tick_script_));
+      f.emplace_back("prelude", se::value_t(doc_functions));
+    }
+    if (const auto a = live_actions_.find(pid); a != live_actions_.end() && a->second) {
+      scope = a->second->scope;
+      f.emplace_back("kind", se::value_t("action"));
+      f.emplace_back("lock_timeout", se::value_t(action_lock_timeout(tree)));
+    }
+    if (f.size() == 1)
+      f.emplace_back("kind", se::value_t("child"));
+    f.emplace_back("scope", se::value_t(scope));
+    manifest.push_back(se::make_dict(std::move(f)));
+  }
+  // Where it ran and what it is: the other ari opens the same document under an entry of its own.
+  std::vector<std::pair<std::string, se::value_t>> meta{
+      {"kind", se::value_t(m.document ? "document" : "app")},
+      {"name", se::value_t(m.name)},
+      {"sub", se::value_t(sub)},
+      {"prefix", se::value_t(prefix)},
+      {"owner", se::value_t(owner_)}};
+  if (m.document) {
+    meta.emplace_back("as", se::value_t(mount_id_from_uri(document_uri_)));
+    meta.emplace_back("uri", se::value_t(document_uri_));
+    // Its command line, as an entry's argv. (4.6) gives an application its own.
+    std::vector<std::string> argv;
+    if (cvc::state *a = tree.findDescendant(resolve_bind(prefix, "argv"))) {
+      const boost::any d = a->data();
+      if (const auto *v = boost::any_cast<se::value_t>(&d))
+        if (const auto *l = std::get_if<se::list_ptr>(&v->v); l && *l)
+          for (const se::value_t &x : **l)
+            if (const auto *s = std::get_if<std::string>(&x.v))
+              argv.push_back(*s);
+    }
+    meta.emplace_back("has_argv", se::value_t(true));
+    meta.emplace_back("argv", string_list(argv));
+  } else {
+    const MountSlot &slot = mount_slots_.at(sub);
+    std::vector<std::pair<std::string, se::value_t>> args;
+    for (const auto &[k, v] : slot.args)
+      args.emplace_back(k, se::value_t(v));
+    meta.emplace_back("as", se::value_t(slot.as));
+    meta.emplace_back("uri", se::value_t(slot.keep_uri.empty() ? slot.uri : slot.keep_uri));
+    meta.emplace_back("args", se::make_dict(std::move(args)));
+    meta.emplace_back("has_argv", se::value_t(slot.has_argv));
+    meta.emplace_back("argv", string_list(slot.argv));
+    meta.emplace_back("has_grants", se::value_t(slot.has_grants));
+    meta.emplace_back("grants", string_list(slot.grants));
+  }
+  std::string payload;
+  try {
+    payload = se::encode_cbor(se::make_dict({{"meta", se::make_dict(std::move(meta))},
+                                             {"manifest", se::make_list(std::move(manifest))},
+                                             {"state", se::value_t(se::bytes_value{state})},
+                                             {"family", se::value_t(se::bytes_value{family})}}));
+  } catch (const std::exception &e) {
+    thaw();
+    return std::string("its payload: ") + e.what();
+  }
+  if (payload.size() > kMoveBytesMax) {
+    thaw();
+    return "its state and programs are " + std::to_string(payload.size() >> 20) + " MiB, past " +
+           std::to_string(kMoveBytesMax >> 20);
+  }
+  // The checksum of all of it (4.15): that ari computes it again and refuses the move when they
+  // differ. CVC_ARI_MOVE_TEST=corrupt (MoveHost::Options::test) flips a byte after it.
+  m.digest = se::snapshot_digest(payload);
+  m.bytes = payload.size();
+  if (host->options().test == "corrupt" && !payload.empty())
+    payload[payload.size() / 2] ^= 0x01;
+  const std::size_t parts =
+      std::max<std::size_t>(1, (payload.size() + kMovePartBytes - 1) / kMovePartBytes);
+  // The offer carries the checksum sealed to this link's proof (MoveChannel::seal), so the bytes
+  // and the checksum are both the prover's.
+  std::vector<std::pair<std::string, se::value_t>> offer{
+      {"k", se::value_t("offer")},
+      {"id", se::value_t(m.id)},
+      {"size", se::value_t(static_cast<std::int64_t>(payload.size()))},
+      {"parts", se::value_t(static_cast<std::int64_t>(parts))},
+      {"digest", se::value_t(m.digest)}};
+  for (auto &field : m.channel->seal(m.digest))
+    offer.push_back(std::move(field));
+  bool sent = m.channel->send(se::make_dict(std::move(offer)));
+  for (std::size_t i = 0; sent && i < parts; ++i)
+    sent = m.channel->send(se::make_dict({{"k", se::value_t("part")},
+                                          {"id", se::value_t(m.id)},
+                                          {"i", se::value_t(static_cast<std::int64_t>(i))},
+                                          {"bytes", se::value_t(se::bytes_value{payload.substr(
+                                                        i * kMovePartBytes, kMovePartBytes)})}}));
+  if (!sent) {
+    thaw();
+    return "its link closed: " + m.channel->why();
+  }
+  for (const int pid : pids)
+    if (const std::optional<se::process_info> p = sched->get_process_info(pid);
+        p && p->waiting_on && p->waiting_on->rfind("msg ", 0) == 0)
+      m.parked[pid] = *p->waiting_on;
+  m.pids = std::move(pids);
+  m.key_roots = std::move(keys);
+  m.carried = std::move(check.carried);
+  m.phase = AriMoveOut::Phase::sent;
+  m.since = std::chrono::steady_clock::now();
+  ari_note("moving " + m.name + " to ari at " + m.to + ": sent " + std::to_string(m.bytes) +
+               " bytes, checksum " + se::short_digest(m.digest) +
+               (m.channel->how() == "insecure" ? " (insecure: it took it with no proof)" : ""),
+           m.channel->how() == "insecure" ? 1 : 0, sub);
+  return std::string();
+}
+
+// That ari restored the family, frozen: the copies here go, what was sent on its keys since goes
+// on, then the thaw. An application's entry closes here (its state goes with it, as it runs
+// there); the whole document's ari quits once that ari says it runs it.
+void Runtime::Impl::finish_ari_move(const std::string &sub, AriMoveOut &m,
+                                    const std::vector<std::pair<std::int64_t, int>> &pid_map) {
+  namespace se = cvc::state_exec;
+  const std::string place = "ari:" + m.to + "#" + std::to_string(m.id);
+  m.kills = std::make_shared<AriKills>();
+  // A (kill pid) for one of its old pids reaches it there (MC.8), by its pid there.
+  set_moved_place(app, place, [k = m.kills](int pid, const se::control_cmd &c) {
+    if (c.what != se::control_cmd::kind::kill)
+      return false;
+    std::lock_guard<std::mutex> lock(k->m);
+    k->pids.push_back(pid);
+    return true;
+  });
+  std::unordered_map<int, int> there;
+  for (const auto &[from, to] : pid_map)
+    there[static_cast<int>(from)] = to;
+  const std::string gone = "did not complete here: it moved to ari at " + m.to;
+  std::vector<std::function<void(const std::string &)>> dones;
+  if (!m.pids.empty()) {
+    se::async_scheduler &sched = current_sched();
+    const std::set<int> family(m.pids.begin(), m.pids.end());
+    sched.moved_away(m.pids, place, there);
+    for (auto it = live_actions_.begin(); it != live_actions_.end();) {
+      ActionContext &ac = *it->second;
+      std::erase_if(ac.children, [&](int pid) { return family.count(pid) != 0; });
+      if (family.count(it->first) && !ac.ended && ac.done)
+        dones.push_back(ac.done); // told after the walk: one may start the next program
+      if (family.count(it->first) || (ac.ended && ac.children.empty()))
+        it = live_actions_.erase(it);
+      else
+        ++it;
+    }
+    for (auto &[s, t] : mount_ticks_)
+      if (path_under(s, sub) && family.count(t.resident.pid)) {
+        t.resident = Resident{};
+        t.resident.given_up = true; // it runs there: not restarted here
+      }
+    if (m.document && family.count(tick_resident_.pid)) {
+      tick_resident_ = Resident{};
+      tick_resident_.given_up = true;
+    }
+    std::erase_if(spawned_children_, [&](int pid) { return family.count(pid) != 0; });
+    for (const int pid : m.pids) {
+      try {
+        sched.kill(pid);
+        sched.reap(pid);
+      } catch (const std::exception &) {
+      }
+    }
+    for (const se::family_messages &fm : sched.take_pending_messages(m.key_roots, m.carried))
+      for (const se::value_t &v : fm.messages) {
+        try {
+          m.channel->send(se::make_dict(
+              {{"k", se::value_t("post")},
+               {"id", se::value_t(m.id)},
+               {"key", se::value_t(fm.key)},
+               {"value", se::value_t(se::bytes_value{se::encode_cbor(v, cbor_symbols())})}}));
+        } catch (const std::exception &e) {
+          warn_once("ari: '" + m.name + "' moved: a message on '" + fm.key +
+                    "' did not cross: " + e.what());
+        }
+      }
+  }
+  m.channel->send(se::make_dict({{"k", se::value_t("thaw")}, {"id", se::value_t(m.id)}}));
+  std::vector<QueuedAction> held = std::move(m.held);
+  m.phase = AriMoveOut::Phase::finished;
+  m.since = std::chrono::steady_clock::now();
+  for (const auto &done : dones)
+    done(gone);
+  for (const QueuedAction &a : held)
+    if (a.done)
+      a.done("did not run here: it moved to ari at " + m.to);
+  ari_note(m.name + " moved to ari at " + m.to + " (checksum " + se::short_digest(m.digest) +
+               " matched there)",
+           0, sub);
+  if (m.document)
+    return;
+  // Its entry goes, and its state with it: it runs there now. Opened here again, it starts anew.
+  const auto s = mount_slots_.find(sub);
+  if (s == mount_slots_.end())
+    return;
+  const std::string slot_key = s->second.slot_key, as = s->second.as;
+  const std::string parent = s->second.parent_scope;
+  try {
+    if (cvc::state *slot = cvc::state::instance(app).findDescendant(slot_key))
+      slot->removeChild(as);
+  } catch (const std::exception &) {
+  }
+  close_mount(sub, true);
+  ari_replan_ = true;
+  try {
+    if (cvc::state *inc =
+            cvc::state::instance(app).findDescendant(resolve_bind(parent, "includes")))
+      inc->removeChild(as);
+  } catch (const std::exception &) {
+  }
+}
+
+// The move ends without moving it: its family runs on here as it was, and what waited for the
+// move starts here.
+void Runtime::Impl::roll_back_ari_move(const std::string &sub, AriMoveOut &m,
+                                       const std::string &why) {
+  if (m.phase == AriMoveOut::Phase::sent && (group_ || used_scheduler_))
+    for (const int pid : m.pids)
+      current_sched().thaw(pid);
+  if (m.channel && m.channel->phase() != MoveChannel::Phase::closed)
+    m.channel->close("not moved: " + why);
+  std::vector<QueuedAction> held = std::move(m.held);
+  m.phase = AriMoveOut::Phase::finished; // nothing waits for it now (hold_for_move)
+  m.over = true;
+  m.pids.clear();
+  ari_note(m.name + " was not moved to ari at " + m.to + ": " + why, 1, sub);
+  for (const QueuedAction &a : held)
+    submit_action(a);
+}
+
+Runtime::Impl::AriMoveIn *Runtime::Impl::adopting(const std::string &sub) {
+  for (const auto &in : ari_in_)
+    if (in->phase == AriMoveIn::Phase::opening && in->sub == sub)
+      return in.get();
+  return nullptr;
+}
+
+// The other ari's side, one channel: false once it is done with (dropped).
+bool Runtime::Impl::step_ari_move_in(AriMoveIn &in) {
+  namespace se = cvc::state_exec;
+  const std::shared_ptr<MoveHost> host = move_host(app);
+  const auto now = std::chrono::steady_clock::now();
+  in.channel->pump();
+  const bool closed = in.channel->phase() == MoveChannel::Phase::closed;
+  const std::string from =
+      in.channel->peer_name().empty() ? in.channel->peer() : in.channel->peer_name();
+  if (in.phase == AriMoveIn::Phase::greeting) {
+    if (closed) {
+      if (!in.channel->why().empty())
+        ari_note("refused a move from " + from + ": " + in.channel->why(), 1, prefix);
+      return false;
+    }
+    if (in.channel->phase() != MoveChannel::Phase::ready)
+      return now - in.since < std::chrono::duration<double>(kAriMoveHelloSeconds);
+    in.phase = AriMoveIn::Phase::receiving;
+    if (in.channel->how() == "insecure")
+      ari_note("ari " + from +
+                   " may move an application here with no proof of who it is "
+                   "(--move-insecure)",
+               1, prefix);
+    else
+      ari_note("ari " + from + " may move an application here (" + in.channel->how() + ")", 0,
+               prefix);
+  }
+  const bool ignoring = host && host->options().test == "ignore"; // a timeout's test
+  const auto answer = [&](const std::string &refused) {
+    std::vector<se::value_t> pairs;
+    if (refused.empty())
+      for (const auto &[there, here] : in.pid_map)
+        pairs.push_back(
+            se::make_list({se::value_t(there), se::value_t(static_cast<std::int64_t>(here))}));
+    in.channel->send(se::make_dict({{"k", se::value_t("adopted")},
+                                    {"id", se::value_t(in.id)},
+                                    {"refused", se::value_t(refused)},
+                                    {"as", se::value_t(in.as)},
+                                    {"pids", se::make_list(std::move(pairs))}}));
+  };
+  const auto refuse = [&](const std::string &why) {
+    ari_note("refused moving " + (in.name.empty() ? std::string("an application") : in.name) +
+                 " here from " + from + ": " + why,
+             1, prefix);
+    answer(why);
+    drop_adoption(in);
+    in.phase = AriMoveIn::Phase::receiving;
+  };
+  for (const se::value_t &f : in.channel->take()) {
+    if (ignoring)
+      continue;
+    const std::string k = msg_text(f, "k");
+    const std::int64_t id = msg_int(f, "id");
+    if (k == "offer" && in.phase == AriMoveIn::Phase::receiving) {
+      in.id = id;
+      in.size = static_cast<std::size_t>(std::max<std::int64_t>(0, msg_int(f, "size")));
+      in.parts = static_cast<std::size_t>(std::max<std::int64_t>(0, msg_int(f, "parts")));
+      in.digest = msg_text(f, "digest");
+      in.sealed = in.channel->seal_ok(f, in.digest);
+      in.payload.clear();
+      in.got = 0;
+      in.name.clear();
+      if (in.size > kMoveBytesMax || in.parts == 0) {
+        refuse("its offer is past this ari's limit (" + std::to_string(kMoveBytesMax >> 20) +
+               " MiB)");
+        in.parts = 0;
+      }
+      continue;
+    }
+    if (id != in.id)
+      continue;
+    if (k == "part" && in.phase == AriMoveIn::Phase::receiving && in.got < in.parts) {
+      in.payload += move_bytes_of(f, "bytes");
+      if (++in.got < in.parts)
+        continue;
+      // Whole: its checksum first, before anything is written here (4.15).
+      const std::string got = se::snapshot_digest(in.payload);
+      if (std::string why = se::check_snapshot_digest(in.digest, got); !why.empty()) {
+        in.payload.clear();
+        refuse(why);
+        continue;
+      }
+      if (!in.sealed) { // the checksum is not the prover's: someone on the way changed both
+        in.payload.clear();
+        refuse("its checksum is not sealed to the proof it gave");
+        continue;
+      }
+      ari_note("move from " + from + ": checksum " + se::short_digest(got) + " matches (" +
+                   std::to_string(in.payload.size()) + " bytes)",
+               0, prefix);
+      if (std::string why = prepare_adoption(in); !why.empty()) {
+        refuse(why);
+        continue;
+      }
+      in.phase = AriMoveIn::Phase::opening;
+      in.since = now;
+    } else if (k == "post" && in.phase == AriMoveIn::Phase::adopted) {
+      // A message sent on one of its keys there since its snapshot, sent on here.
+      std::string key = msg_text(f, "key");
+      for (const se::value_t &e : *std::get<se::list_ptr>(in.manifest.v))
+        if (msg_text(e, "kind") == "tick" && msg_text(e, "channel") == key)
+          key = owner_ + "#tick@" + moved_path(msg_text(e, "scope"), in.from_sub, in.sub);
+      key = moved_path(key, in.from_sub, in.sub);
+      try {
+        current_sched().post_message(key,
+                                     se::decode_cbor(move_bytes_of(f, "value"), cbor_symbols()));
+      } catch (const std::exception &e) {
+        warn_once("ari: a message on '" + key + "' did not cross: " + e.what());
+      }
+    } else if (k == "thaw" && in.phase == AriMoveIn::Phase::adopted) {
+      for (const int pid : in.pids)
+        current_sched().thaw(pid);
+      in.phase = AriMoveIn::Phase::running;
+      in.channel->send(se::make_dict({{"k", se::value_t("running")}, {"id", se::value_t(in.id)}}));
+      ari_note(in.name + " moved here from " + from + " and runs as '" + in.as + "'", 0, in.sub);
+    } else if (k == "kill" && in.phase == AriMoveIn::Phase::running) {
+      const int pid = static_cast<int>(msg_int(f, "pid"));
+      if (std::find(in.pids.begin(), in.pids.end(), pid) != in.pids.end())
+        if (const std::optional<se::process_info> p = current_sched().get_process_info(pid);
+            p && p->owner == owner_ && !se::is_finished(p->status))
+          current_sched().kill(pid);
+    } else if (k == "abandon" &&
+               (in.phase == AriMoveIn::Phase::opening || in.phase == AriMoveIn::Phase::adopted)) {
+      ari_note("move of " + in.name + " from " + from + " given up there: " + msg_text(f, "why"), 1,
+               prefix);
+      drop_adoption(in);
+      in.phase = AriMoveIn::Phase::receiving;
+    }
+  }
+  if (in.phase == AriMoveIn::Phase::opening) {
+    const auto s = mount_slots_.find(in.sub);
+    if (!in.refused.empty()) {
+      refuse(in.refused);
+    } else if (in.restored) {
+      answer(std::string());
+      in.phase = AriMoveIn::Phase::adopted;
+      in.since = now;
+    } else if (s != mount_slots_.end() && !s->second.wrapper && !s->second.refused.empty() &&
+               !s->second.pending && s->second.waiting.empty() && s->second.sheet.uri.empty()) {
+      refuse("it did not open here: " + s->second.refused);
+    } else if (now - in.since >= std::chrono::duration<double>(kAriMoveAckSeconds)) {
+      refuse("it did not open here in " + std::to_string(static_cast<int>(kAriMoveAckSeconds)) +
+             " s");
+    }
+  }
+  if (!closed)
+    return true;
+  if (in.phase == AriMoveIn::Phase::opening || in.phase == AriMoveIn::Phase::adopted) {
+    ari_note("move of " + in.name + " from " + from + " ended there: " + in.channel->why(), 1,
+             prefix);
+    drop_adoption(in); // its copies there run on
+  }
+  return false;
+}
+
+// The payload, its checksum matched: where it opens here, its state written there and its entry
+// in this document's first mounts: slot, the URI last (the entry is whole). "" or why not.
+std::string Runtime::Impl::prepare_adoption(AriMoveIn &in) {
+  namespace se = cvc::state_exec;
+  se::value_t all;
+  try {
+    all = se::decode_cbor(in.payload);
+  } catch (const std::exception &e) {
+    return std::string("its payload is not CBOR: ") + e.what();
+  }
+  in.payload.clear();
+  in.meta = move_field(all, "meta");
+  in.manifest = move_field(all, "manifest");
+  if (!std::holds_alternative<se::list_ptr>(in.manifest.v) ||
+      !std::get<se::list_ptr>(in.manifest.v))
+    in.manifest = se::make_list({});
+  in.family = move_bytes_of(all, "family");
+  const std::string state = move_bytes_of(all, "state");
+  in.from_sub = msg_text(in.meta, "sub");
+  in.from_prefix = msg_text(in.meta, "prefix");
+  in.from_owner = msg_text(in.meta, "owner");
+  in.name = msg_text(in.meta, "name");
+  const std::string uri = msg_text(in.meta, "uri");
+  if (uri.empty() || in.from_sub.empty())
+    return "it names no document";
+  const std::string key = doc_slot_->get();
+  if (key.empty())
+    return "this ari's document has no mounts: slot to open it in (run a shell)";
+  cvc::state &tree = cvc::state::instance(app);
+  const std::string sep = cvc::state::SEPARATOR;
+  // Its id there, unless taken here (an entry, an open application, or state kept under it).
+  std::string base = msg_text(in.meta, "as");
+  if (!clean_mount_id(base))
+    base = mount_id_from_uri(uri);
+  const auto taken = [&](const std::string &as) {
+    const std::string sub = resolve_bind(prefix, "includes." + as);
+    return !read_string(app, key + sep + as + sep + "uri").empty() || mount_slots_.count(sub) ||
+           tree.findDescendant(sub) != nullptr;
+  };
+  std::string as = base;
+  for (int n = 2; taken(as); ++n)
+    as = base + "_" + std::to_string(n);
+  in.as = as;
+  in.sub = resolve_bind(prefix, "includes." + as);
+  if (!state.empty()) {
+    try {
+      decode_move_snapshot(state, tree(in.sub));
+    } catch (const std::exception &e) {
+      drop_adoption(in);
+      return std::string("its state: ") + e.what();
+    }
+  }
+  ran_inits.insert(in.sub); // its state: and init: ran there
+  const std::string entry = key + sep + as;
+  const se::value_t args = move_field(in.meta, "args");
+  if (const auto *d = std::get_if<se::dict_ptr>(&args.v); d && *d)
+    for (const auto &[name, v] : **d)
+      if (const auto *s = std::get_if<std::string>(&v.v))
+        write<std::string>(app, entry + sep + "args" + sep + name, *s);
+  // Its own grants and argv as it had them there: an entry's grants pick from this slot's, so it
+  // holds no more here than this shell grants (and its principal is this ari's to decide, from
+  // its URI: a catalog flag does not cross).
+  for (const char *list : {"argv", "grants"}) {
+    const std::string has = std::string("has_") + list;
+    const se::value_t flag = move_field(in.meta, has.c_str());
+    if (!std::holds_alternative<bool>(flag.v) || !std::get<bool>(flag.v))
+      continue;
+    const std::vector<std::string> items = move_strings(in.meta, list);
+    write<std::string>(app, entry + sep + list, std::string());
+    for (std::size_t i = 0; i < items.size(); ++i)
+      write<std::string>(app, entry + sep + list + sep + std::to_string(i), items[i]);
+  }
+  write<std::string>(app, entry + sep + "uri", uri); // last: the entry is whole
+  return std::string();
+}
+
+// The adoption ends without it: what it restored is killed, its entry and its state go.
+void Runtime::Impl::drop_adoption(AriMoveIn &in) {
+  if (in.sub.empty())
+    return;
+  if (in.restored && (group_ || used_scheduler_))
+    for (const int pid : in.pids)
+      try {
+        current_sched().kill(pid);
+      } catch (const std::exception &) {
+      }
+  cvc::state &tree = cvc::state::instance(app);
+  try {
+    if (cvc::state *slot = tree.findDescendant(doc_slot_->get()))
+      slot->removeChild(in.as);
+  } catch (const std::exception &) {
+  }
+  close_mount(in.sub, true);
+  ari_replan_ = true;
+  ran_inits.erase(in.sub);
+  try {
+    if (cvc::state *inc = tree.findDescendant(resolve_bind(prefix, "includes")))
+      inc->removeChild(in.as);
+  } catch (const std::exception &) {
+  }
+  in.sub.clear();
+  in.as.clear();
+  in.refused.clear();
+  in.restored = false;
+  in.pids.clear();
+  in.pid_map.clear();
+}
+
+// open_mount, as an application moving here from another ari opens: its family restored frozen
+// under new pids, each member kept as that ari kept it (a resident on its new tick channel, a
+// started program, a child), in place of the resident open_mount would start.
+void Runtime::Impl::adopt_family(const std::string &sub, MountSlot &slot) {
+  namespace se = cvc::state_exec;
+  AriMoveIn *in = adopting(sub);
+  if (!in || in->restored || !in->refused.empty())
+    return;
+  struct Member {
+    std::int64_t pid = 0;
+    std::string kind, scope, channel, body, prelude;
+    std::optional<double> lock_timeout;
+  };
+  std::vector<Member> members;
+  for (const se::value_t &e : *std::get<se::list_ptr>(in->manifest.v)) {
+    Member mm;
+    mm.pid = msg_int(e, "pid");
+    mm.kind = msg_text(e, "kind");
+    mm.scope = moved_path(msg_text(e, "scope"), in->from_sub, sub);
+    mm.channel = msg_text(e, "channel");
+    mm.body = msg_text(e, "body");
+    mm.prelude = msg_text(e, "prelude");
+    if (const se::value_t t = move_field(e, "lock_timeout"); !t.is_nil())
+      mm.lock_timeout = msg_number(e, "lock_timeout");
+    if (!path_under(mm.scope, sub)) {
+      in->refused = "a program of it ran outside it (" + msg_text(e, "scope") + ")";
+      return;
+    }
+    members.push_back(std::move(mm));
+  }
+  // The document that opened here must be the one it ran from: its resident's program.
+  const Widget &w = *slot.wrapper;
+  const std::string fns = w.functions ? w.functions->prelude : std::string();
+  for (const Member &mm : members)
+    if (mm.kind == "tick" && mm.scope == sub && (mm.body != w.tick_script || mm.prelude != fns)) {
+      in->refused = "the document it opened from here is not the one it ran from there (its "
+                    "on_tick: or functions: differ)";
+      return;
+    }
+  if (in->family.empty()) {
+    if (!members.empty())
+      in->refused = "a manifest without its programs";
+    else
+      in->restored = true;
+    return;
+  }
+  cvc::state &tree = cvc::state::instance(app);
+  const std::string at =
+      std::string("__ari_adopt") + cvc::state::SEPARATOR + std::to_string(in->id);
+  struct Remove {
+    cvc::state &tree;
+    ~Remove() {
+      try {
+        tree.removeChild("__ari_adopt");
+      } catch (...) {
+      }
+    }
+  } remove{tree};
+  try {
+    tree.removeChild("__ari_adopt");
+  } catch (const std::exception &) {
+  }
+  cvc::state &node = tree(at);
+  try {
+    decode_move_snapshot(in->family, node);
+  } catch (const std::exception &e) {
+    in->refused = std::string("its programs: ") + e.what();
+    return;
+  }
+  // Where they ran there, put where it runs here: each process's chroot, owner and its owner's
+  // root, the channel it waits on, the keys its waiting messages wait on; and each resident's tick
+  // channel, which its loop names, everywhere it is written.
+  std::map<std::string, std::string> channels;
+  for (const Member &mm : members)
+    if (mm.kind == "tick" && !mm.channel.empty())
+      channels[mm.channel] = owner_ + "#tick@" + mm.scope;
+  const auto renamed = [&](const std::string &key) {
+    const auto c = channels.find(key);
+    return c != channels.end() ? c->second : moved_path(key, in->from_sub, sub);
+  };
+  std::vector<std::size_t> firsts;                   // each context group's first member, in order
+  std::vector<std::size_t> group_of(members.size()); // each member's group (its first member)
+  try {
+    if (node.findDescendant("processes")) {
+      cvc::state_list ps(node("processes"));
+      if (ps.size() != members.size()) {
+        in->refused = "its manifest names " + std::to_string(members.size()) +
+                      " programs and its snapshot " + std::to_string(ps.size());
+        return;
+      }
+      for (std::size_t i = 0; i < ps.size(); ++i) {
+        cvc::state &e = ps.at(i);
+        if (cvc::state *r = e.findDescendant("root_path"))
+          r->value(moved_path(r->value().empty() ? in->from_sub : r->value(), in->from_sub, sub));
+        if (cvc::state *o = e.findDescendant("owner"); o && o->value() == in->from_owner)
+          o->value(owner_);
+        if (cvc::state *o = e.findDescendant("owner_root"); o && o->value() == in->from_prefix)
+          o->value(prefix);
+        if (cvc::state *r =
+                e.findDescendant(std::string("park") + cvc::state::SEPARATOR + "recv_path"))
+          r->value(renamed(r->value()));
+        cvc::state *g = e.findDescendant("context");
+        const std::string gs = g ? g->value() : std::string();
+        const std::size_t gi = gs.empty() ? i : std::strtoul(gs.c_str(), nullptr, 10);
+        group_of[i] = gi <= i ? gi : i; // as restore_family reads it
+        if (group_of[i] == i)
+          firsts.push_back(i);
+      }
+    }
+    if (node.findDescendant("pending")) {
+      cvc::state_list keys(node("pending"));
+      for (std::size_t i = 0; i < keys.size(); ++i)
+        if (cvc::state *k = keys.at(i).findDescendant("key"))
+          k->value(renamed(k->value()));
+    }
+    rename_values(node, channels);
+  } catch (const std::exception &e) {
+    in->refused = std::string("its programs: ") + e.what();
+    return;
+  }
+  se::async_scheduler &sched = current_sched();
+  std::optional<se::async_scheduler::pump_owner_scope> token;
+  try {
+    token.emplace(sched);
+  } catch (const std::exception &) {
+    in->refused = "this ari's scheduler is being pumped";
+    return;
+  }
+  std::size_t calls = 0;
+  std::map<std::size_t, std::shared_ptr<ActionContext>> contexts; // by the group's first member
+  se::family_restored back;
+  try {
+    back = sched.restore_family(
+        node,
+        [&](const se::process &) {
+          if (calls >= firsts.size())
+            throw std::runtime_error("more context groups than its snapshot names");
+          const std::size_t i = firsts[calls++];
+          const Member &mm = members[i];
+          std::shared_ptr<ActionContext> ac = make_action_context(
+              mm.scope, mm.kind == "action" ? mm.lock_timeout : std::optional<double>());
+          if (mm.kind == "action") {
+            ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
+          } else {
+            // ARIADNE_STDIO.md 5.10 its mark and grant are this ari's, made from its scope
+            // here (make_action_context), as ensure_resident's.
+            ac->ictx.spawn_context =
+                [this, notify = ac->notify, held = ac->held, no = ac->no_programs,
+                 grant = ac->proc_grant](const se::intrinsics_context &parent) {
+                  return spawn_child(parent, notify, held, no, grant);
+                };
+            ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
+          }
+          ac->script = "(moved here)";
+          contexts[i] = ac;
+          return se::restore_env{ac->env, ac, &ac->ictx, ac->account};
+        },
+        se::family_pids::remap);
+  } catch (const std::exception &e) {
+    in->refused = std::string("its programs: ") + e.what();
+    return;
+  }
+  if (!back.ok()) {
+    in->refused = back.refused;
+    return;
+  }
+  // Each member as it was there, by its place in the snapshot (the manifest's order).
+  for (std::size_t i = 0; i < back.pids.size() && i < members.size(); ++i) {
+    const int pid = back.pids[i];
+    const Member &mm = members[i];
+    in->pid_map.emplace_back(mm.pid, pid);
+    const std::size_t first = group_of[i];
+    const auto c = contexts.find(first);
+    const std::shared_ptr<ActionContext> group = c != contexts.end() ? c->second : nullptr;
+    if (mm.kind == "tick") {
+      MountTick &t = mount_ticks_[mm.scope];
+      t.body = mm.body;
+      t.functions = mm.prelude;
+      t.channel = owner_ + "#tick@" + mm.scope;
+      t.resident = Resident{};
+      t.resident.ctx = group;
+      t.resident.pid = pid;
+      t.resident.started = drains_;
+    } else if (mm.kind == "action") {
+      live_actions_[pid] = group;
+    } else if (group && first != i && members[first].kind == "action") {
+      group->children.push_back(pid); // a fork of a started program: its context's
+    } else {
+      spawned_children_.push_back(pid);
+    }
+  }
+  in->pids = back.pids;
+  in->restored = true;
+}
+
 // One pass: read every slot's entries, close what went or changed (and return), else open what is
 // new and parse again what changed on disk. True when anything changed: the caller plans the
 // windows menu again, which finds the slots of the mounts just opened, and calls again.
@@ -12437,6 +13880,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.grants = x.grants;
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
+      // ARIADNE_SHELL_SH17.md 4.2 what an application mounts as it opens was asked for with it.
+      const MountSlot *const in = slot_around(x.scope);
+      slot.asked = in && !in->drawn ? in->asked : ++mounts_asked_;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;
@@ -14643,7 +16089,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
   const MainWindowSpec *spec = plan ? plan->scene->main_window.get() : root.main_window.get();
   const Widget *own = spec ? spec->canvas.get() : nullptr;
   const MainWindow &look = d.look;
-  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_.get() ||
       look.canvas_bind != main_canvas_look_.canvas_bind ||
       look.canvas_has_view != main_canvas_look_.canvas_has_view ||
       look.canvas_fit != main_canvas_look_.canvas_fit ||
@@ -14665,7 +16111,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     }
     o.fit = look.canvas_fit;
     o.y_up = look.canvas_y_up;
-    main_canvas_from_ = own;
+    main_canvas_from_ = spec ? spec->canvas : nullptr;
     main_canvas_look_ = look;
   }
   const std::array<float, 4> area = backend->main_window_area();
@@ -14682,6 +16128,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
       canvas_caches,
       chart_frame};
   ctx.instance = plan ? "main_window|" + plan->scope : std::string("main_window");
+  ctx.show_tooltip = [this](const std::string &tip) { emit_tooltip(main_canvas_w_, tip); }; // §10.2
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
@@ -14699,9 +16146,16 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     e.warning = std::move(warning);
     return e;
   };
+  // §8.4 its on_hover_end:, as a widget's: kept while the pointer is over it, run once it is not.
+  const auto note_hover = [&] {
+    if (main_canvas_got_.over && !main_canvas_w_.on_hover_end.empty())
+      hovered_now[ctx.instance] =
+          HoverEnd{main_canvas_w_.on_hover_end, current_prefix(), current_functions()};
+  };
   if (plan) { // 5.2 its list, its handlers and its pick: are the application's
     const ScopedTo in(*this, plan->scope, plan->functions);
     main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+    note_hover();
     // Its pictures' load state is its own: its main_window.status, not the document's (in the
     // shell's tree, so a sandboxed one's reaches its process as the shell's write).
     const auto mirror = [&](const char *leaf, const std::string &v) {
@@ -14714,6 +16168,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
     return;
   }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  note_hover();
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
 
@@ -15649,6 +17104,44 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         }
         return se::value_t(false);
       });
+  // ARIADNE_SHELL_SH17.md 4.15 (SH17h) moving to another ari, which runs on:
+  //   (app-move AS [TO])     application AS, to the ari at TO (default: this ari's --move-to)
+  //   (document-move [TO])   the whole document: this ari quits once that one runs it
+  // Each asks; the next frame starts the move, and a notice says how it ended. #t when asked.
+  const auto move_to = [](const char *verb, std::span<const se::value_t> args, std::size_t at) {
+    if (args.size() <= at || std::holds_alternative<std::monostate>(args[at].v))
+      return std::string();
+    const auto *to = std::get_if<std::string>(&args[at].v);
+    if (!to)
+      throw se::dsl_error("TypeError", std::string(verb) + ": TO is a string");
+    return *to;
+  };
+  se::builtins::register_fn(
+      env, "app-move", [asks = ari_asks_, check, move_to](std::span<const se::value_t> args) {
+        check("app-move");
+        if (args.empty() || args.size() > 2)
+          throw se::dsl_error("TypeError", "app-move: expected (app-move AS [TO])");
+        const auto *as = std::get_if<std::string>(&args[0].v);
+        if (!as || !clean_mount_id(*as))
+          throw se::dsl_error("TypeError", "app-move: AS is an id");
+        const std::string to = move_to("app-move", args, 1);
+        std::lock_guard<std::mutex> lock(asks->m);
+        asks->asks.emplace_back(*as, to);
+        return se::value_t(true);
+      });
+  se::builtins::register_fn(
+      env, "document-move", [asks = ari_asks_, own, move_to](std::span<const se::value_t> args) {
+        if (!own)
+          throw se::dsl_error("PermissionError",
+                              "document-move: a mounted document does not move its shell "
+                              "(docs/roadmap/ARIADNE_SHELL_SH17.md 4.15)");
+        if (args.size() > 1)
+          throw se::dsl_error("TypeError", "document-move: expected (document-move [TO])");
+        const std::string to = move_to("document-move", args, 0);
+        std::lock_guard<std::mutex> lock(asks->m);
+        asks->asks.emplace_back(std::string(), to);
+        return se::value_t(true);
+      });
   // ARIADNE_SHELL.md 4.9 (app-info URI): what the shell shows of a document without running any
   // of it, read from its meta: block: {ok, uri, name, description, icons: [{src, size}]}, each
   // icon's src a URI against the document's directory; {ok: #f, error} when it cannot be read. A
@@ -16115,7 +17608,7 @@ int Runtime::Impl::bring_to_front(const std::string &scope, bool behind, std::st
       ++raised;
     }
   }
-  for (const RepeatedWindow &r : repeated_windows())
+  for (const RepeatedWindow &r : repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
       raise(r.raise_path, false);
       ++raised;
@@ -16269,7 +17762,7 @@ bool Runtime::Impl::app_has_window(const std::string &sub) const {
         (drawn_last(it.raise_path) ||
          (!it.when_path.empty() && front != sub && read_string(app, it.when_path) == "main")))
       return true;
-  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows())
+  for (const RepeatedWindow &r : const_cast<Impl *>(this)->repeated_windows(/*titled=*/false))
     if (path_under(r.open_path, sub) && read_bool_or(app, r.open_path, 1) != 0 &&
         drawn_last(r.raise_path))
       return true;
@@ -16413,6 +17906,14 @@ bool Runtime::Impl::takes_keys_now(const std::string &sub) const {
   return !keyboard_scope_ || path_under(*keyboard_scope_, sub);
 }
 
+bool Runtime::Impl::takes_pads_now(const std::string &scope) const {
+  if (scope != prefix)
+    return takes_keys_now(scope);
+  if (!focused_app_.empty() || (modal_active() && !modal_owner().empty()))
+    return false;
+  return !keyboard_scope_ || focus_app_of(*keyboard_scope_).empty();
+}
+
 void Runtime::Impl::forget_focus_of(const std::string &sub) {
   std::erase_if(attention_, [&](const std::string &a) { return path_under(a, sub); });
   for (std::map<std::string, std::uint64_t>::iterator e = opened_serial_.begin();
@@ -16422,6 +17923,13 @@ void Runtime::Impl::forget_focus_of(const std::string &sub) {
     e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
   for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
     e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
+  // CV10 5.4 a gamepad's leaves stay in its state, which a quit keeps: what it last got no longer
+  // counts, so the next write_pads writes them again, {} while it does not take them.
+  for (auto &[scope, texts] : pads_written_)
+    if (path_under(scope, sub))
+      for (std::string &t : texts)
+        if (!t.empty())
+          t = "?";
   // F8 what its ariadne.focused leaves were last written: a restart drops its subtree, and the walk
   // makes it again, so they are written again.
   for (auto e = focused_written_.begin(); e != focused_written_.end();)
@@ -16569,6 +18077,16 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         activate_app(scope); // SH20 F1 its windows come forward with the focus
       return true;
     }
+    if (verb == "ari-move" && scope == prefix) { // 4.15 (SH17h) the Windows menu's, the document
+      if (const std::string why = begin_ari_move(prefix, std::string()); !why.empty()) {
+        const std::shared_ptr<MoveHost> host = move_host(app);
+        ari_note((root.app_name.empty() ? std::string("the document") : root.app_name) +
+                     " was not moved to ari at " + (host ? host->options().to : std::string()) +
+                     ": " + why,
+                 1, prefix);
+      }
+      return true;
+    }
     bool known = false;
     for (const WindowsMenuPlan::App &app_ : frame_apps)
       known = known || app_.scope == scope;
@@ -16587,6 +18105,15 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
     } else if (verb == "move-out") { // ARIADNE_SHELL_SH17.md 4.14 (SH17f) its menu's Move
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && can_move_out(scope))
         begin_move(scope, s->second, false);
+    } else if (verb == "ari-move") { // 4.15 (SH17h) its menu's Move to ari at
+      if (const std::string why = begin_ari_move(scope, std::string()); !why.empty()) {
+        const auto s = mount_slots_.find(scope);
+        const std::string name = s != mount_slots_.end() ? s->second.name : root.app_name;
+        const std::shared_ptr<MoveHost> host = move_host(app);
+        ari_note(name + " was not moved to ari at " + (host ? host->options().to : std::string()) +
+                     ": " + why,
+                 1, scope);
+      }
     } else if (verb == "close") { // ARIADNE_SHELL.md 4.2: a mounts: application's entry goes
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end())
         try {
@@ -17819,7 +19346,7 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
   hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
-    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path, ac.ictx);
     // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
     // document's own programs (`held` is null for them: no mount's) with every line the host
     // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
@@ -17902,23 +19429,36 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
                                        cvc::state_exec::exec_group *group,
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
-                                       const std::string &scope) const {
+                                       const std::string &scope,
+                                       cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
-  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
-  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
-  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
-                              if (!q->on.load(std::memory_order_relaxed)) {
-                                se::print_to_stdout(std::move(line));
-                                return;
-                              }
-                              const std::lock_guard<std::mutex> lock(q->m);
-                              q->lines.push_back(std::move(line));
-                              if (q->lines.size() > Runtime::kPrintLines) {
-                                q->lines.pop_front();
-                                ++q->dropped;
-                              }
-                            }));
+  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
+  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
+  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
+  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
+  // names, so a sandboxed program keeps them.
+  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
+    return [q, otherwise = std::move(otherwise)](std::string line) {
+      if (!q->on.load(std::memory_order_relaxed)) {
+        otherwise(std::move(line));
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(q->m);
+      q->lines.push_back(std::move(line));
+      if (q->lines.size() > Runtime::kPrintLines) {
+        q->lines.pop_front();
+        ++q->dropped;
+      }
+    };
+  };
+  se::builtins::register_fn(
+      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
+        se::print_to_stdout(std::move(line));
+      })));
+  se::builtins::register_fn(
+      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
+        se::print_to_stderr(std::move(line));
+      })));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -19421,27 +20961,60 @@ void Runtime::Impl::ensure_tick_resident() {
 
 namespace {
 
+// A name as a JSON string, appended to `out`.
+void append_json_name(std::string &out, const std::string &name) {
+  out += '"';
+  for (const char ch : name) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c < 0x20) {
+      char esc[8];
+      std::snprintf(esc, sizeof esc, "\\u%04x", c);
+      out += esc;
+    } else {
+      out += ch;
+    }
+  }
+  out += '"';
+}
+
 // A list of names as JSON text: ["Left","Space"]. What (json-parse ...) reads back as a list.
 std::string json_names(const std::vector<std::string> &names) {
   std::string out = "[";
   for (std::size_t i = 0; i < names.size(); ++i) {
-    out += i ? ",\"" : "\"";
-    for (const char ch : names[i]) {
-      const auto c = static_cast<unsigned char>(ch);
-      if (c == '"' || c == '\\') {
-        out += '\\';
-        out += ch;
-      } else if (c < 0x20) {
-        char esc[8];
-        std::snprintf(esc, sizeof esc, "\\u%04x", c);
-        out += esc;
-      } else {
-        out += ch;
-      }
-    }
-    out += '"';
+    if (i)
+      out += ',';
+    append_json_name(out, names[i]);
   }
   return out + "]";
+}
+
+// A gamepad's readings that are not zero as JSON text, by name: {"A":1,"LeftX":-0.5}; "" for none.
+// To a thousandth, so a resting stick's noise is not a write a frame; written from integers, so no
+// locale's decimal comma gets in.
+std::string json_readings(const std::map<std::string, double> &inputs) {
+  std::string out;
+  for (const auto &[name, reading] : inputs) {
+    if (name.empty() || !std::isfinite(reading))
+      continue;
+    const long n = std::lround(std::clamp(reading, -1.0, 1.0) * 1000.0);
+    if (n == 0)
+      continue;
+    out += out.empty() ? '{' : ',';
+    append_json_name(out, name);
+    out += n < 0 ? ":-" : ":";
+    const long m = std::labs(n);
+    if (m == 1000) {
+      out += '1';
+      continue;
+    }
+    std::string digits = std::to_string(1000 + m).substr(1); // 3 digits, zero-filled
+    digits.erase(digits.find_last_not_of('0') + 1);
+    out += "0." + digits;
+  }
+  return out.empty() ? out : out + '}';
 }
 
 } // namespace
@@ -19462,7 +21035,58 @@ void Runtime::Impl::note_key_held(const InputEvent &ev) {
   }
 }
 
+void Runtime::Impl::write_pads() {
+  PadTexts held;
+  {
+    std::lock_guard<std::mutex> lock(keys_held_mutex_);
+    held = pads_held_;
+  }
+  const PadTexts none;
+  if (held == none && pads_written_.empty())
+    return;
+  cvc::state &root = cvc::state::instance(app);
+  const auto write_at = [&](const std::string &scope, bool takes) {
+    const PadTexts &want = takes ? held : none;
+    const auto had = pads_written_.find(scope);
+    const PadTexts last = had == pads_written_.end() ? none : had->second;
+    if (want == last)
+      return;
+    if (!scope.empty() && !root.findDescendant(scope)) { // its subtree was deleted: not made again
+      pads_written_.erase(scope);
+      return;
+    }
+    for (std::size_t slot = 0; slot < want.size(); ++slot) {
+      if (want[slot] == last[slot])
+        continue;
+      const std::string text = want[slot].empty() ? "{}" : want[slot];
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.pads." + std::to_string(slot)),
+                         text);
+      if (slot == 0)
+        write<std::string>(app, resolve_bind(scope, "ariadne.input.pad"), text);
+    }
+    if (want == none)
+      pads_written_.erase(scope);
+    else
+      pads_written_[scope] = want;
+  };
+  // The scopes that stop taking them first, so no two hold a reading at once: one no longer
+  // ticking (its on_tick: went) stops too.
+  std::vector<std::string> stopped;
+  for (const auto &[scope, texts] : pads_written_)
+    if (!move_holds(scope) && // SH17f held while frozen for a move, as its keys are
+        ((scope != prefix && mount_ticks_.count(scope) == 0) || !takes_pads_now(scope)))
+      stopped.push_back(scope);
+  for (const std::string &scope : stopped)
+    write_at(scope, false);
+  if (takes_pads_now(prefix))
+    write_at(prefix, true);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (takes_pads_now(sub_prefix) && !move_holds(sub_prefix))
+      write_at(sub_prefix, true);
+}
+
 void Runtime::Impl::write_frame_clock() {
+  write_pads();
   // The keys held, for every document whether it ticks or not: a frame's write when they changed.
   std::string keys;
   {
@@ -19502,7 +21126,9 @@ void Runtime::Impl::write_frame_clock() {
     if (keys_text)
       write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), *keys_text);
   };
-  write_at(prefix, tick_resident_.pid >= 0, keys_moved ? &keys_held_text_ : nullptr);
+  // 4.15 (SH17h) the whole document, frozen while another ari adopts it: as a held mount below
+  if (!move_holds(prefix))
+    write_at(prefix, tick_resident_.pid >= 0, keys_moved ? &keys_held_text_ : nullptr);
   // ARIADNE_SHELL_SH20.md F7 a mount's: the keys held while it takes keys now, else [] (written
   // once as it stops); each when it differs from what it last got, which starts as [], so a mount
   // that never takes keys is never written.
@@ -19530,7 +21156,7 @@ void Runtime::Impl::post_tick() {
     if (sched.pending_message_count(channel) == 0)
       sched.post_message(channel, cvc::state_exec::value_t(std::string("tick")));
   };
-  if (tick_resident_.pid >= 0)
+  if (tick_resident_.pid >= 0 && !move_holds(prefix)) // 4.15 (SH17h) as an application's
     wake(tick_channel());
   for (const auto &[sub_prefix, t] : mount_ticks_)
     if (t.resident.pid >= 0 && !move_holds(sub_prefix)) // SH17f held while frozen for a move
@@ -19688,7 +21314,7 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
       bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
@@ -19867,6 +21493,8 @@ void Runtime::on(std::string event, std::function<void()> handler) {
   m_->handlers[std::move(event)] = std::move(handler);
 }
 
+void Runtime::set_document_uri(std::string uri) { m_->document_uri_ = std::move(uri); }
+
 bool Runtime::quit_mounted(const std::string &scope) {
   if (outer_app_scope(m_->prefix, scope).empty())
     return false;
@@ -19997,7 +21625,7 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
@@ -20007,6 +21635,17 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // prefix, and every key is its own.
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  std::vector<std::string> warnings;
+  // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'
+  // sends are: a sandboxed document's '/' copy is left out. A program that sends on the channel
+  // later, a sandboxed module through a grant included, gets what is kept (declare_flow).
+  const se::channel_policy *checks = &m_->channel_policy_;
+  se::channel_policy boxed;
+  if (const ScopePrincipal who = scope_principal(m_->app, m_->prefix); !who.local()) {
+    boxed = m_->channel_policy_;
+    boxed.sandbox = who.principal;
+    checks = &boxed;
+  }
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -20014,11 +21653,37 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
     p.bytes = f.capacity != 0 && f.capacity_bytes;
     if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
       p.full = *full;
-    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+    std::string key = se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name);
+    // IO-1b: tee:, each copy by its key. A copy is checked as a program's send to it is, with
+    // the declaration enforced whatever the lint: one that fails is left out, named.
+    for (const std::string &t : f.tee) {
+      std::string why;
+      std::string to;
+      if (t.find('#') != std::string::npos) {
+        why = "a runtime channel takes no copies";
+      } else {
+        why = se::copy_target_refusal(*checks, t);
+        if (why.empty())
+          to = se::resolve_channel_key(m_->prefix, t);
+        if (why.empty() && to == key)
+          why = "it is the channel itself";
+        if (why.empty() && std::find(p.copies.begin(), p.copies.end(), to) != p.copies.end())
+          why = "it is named already";
+        if (why.empty() && p.copies.size() >= se::kMaxChannelCopies)
+          why = "a channel copies to at most " + std::to_string(se::kMaxChannelCopies);
+      }
+      if (why.empty())
+        p.copies.push_back(std::move(to));
+      else
+        warnings.push_back("ari: channels: '" + f.name + "' tee: the copy to '" + t +
+                           "' is left out: " + why);
+    }
+    out.emplace_back(std::move(key), std::move(p));
   }
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  return warnings;
 }
 
 void Runtime::post_input(const InputEvent &ev) {
@@ -20042,6 +21707,8 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  if (ev.kind == InputEvent::Kind::KeyDown)
+    m_->window_focused_ = true; // a host that reports only the loss (post_focus_gained)
   m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
@@ -20091,19 +21758,37 @@ void Runtime::post_focus_lost() {
       m_->keys_held_.clear();
       m_->keys_held_changed_ = true;
     }
+    m_->pads_held_ = {}; // CV10 5.4: a gamepad drives nothing behind another window
   }
   m_->escape_down_ = false; // a hold of Escape ends
   m_->escape_since_ = -1.0;
-  m_->pointer_app_.clear();
+  // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
+  // application's the button went down over. A browser page hears nothing of a button let go over
+  // another tab, and the next click ends that drag.
+  m_->window_focused_ = false; // last: nothing posted above says it has the focus
 }
+
+void Runtime::post_focus_gained() { m_->window_focused_ = true; }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
 
 void Runtime::post_pad_press(const std::string &input) {
-  if (input.empty() || !m_->have_key_bindings_.load())
+  if (input.empty())
+    return;
+  if (m_->window_focused_)
+    ++m_->input_serial_; // SH20 F2 (c) the user's input, as a key-down and a press are
+  if (!m_->have_key_bindings_.load())
     return;
   std::lock_guard<std::mutex> lock(m_->pressed_mutex_);
   m_->pressed_pads_.push_back(input);
+}
+
+void Runtime::post_pad(int slot, const std::map<std::string, double> &inputs) {
+  if (slot < 0 || slot >= kPadSlots)
+    return;
+  std::string text = json_readings(inputs);
+  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+  m_->pads_held_[static_cast<std::size_t>(slot)] = std::move(text);
 }
 
 void Runtime::forget_layout() { m_->forget_layout_pending = true; }

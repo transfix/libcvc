@@ -8064,9 +8064,10 @@ windows:
   EXPECT_TRUE(o.max_width.percent);
   EXPECT_FLOAT_EQ(o.max_height.value, 200.0f);
   EXPECT_FALSE(o.height.set());
-  EXPECT_EQ(o.font_family, "Inter");
-  EXPECT_FLOAT_EQ(o.font_size, 18.0f);
-  EXPECT_EQ(o.font_weight, 600);
+  EXPECT_EQ(o.font.family, "Inter");
+  EXPECT_EQ(o.font.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(o.font.size.value, 18.0f);
+  EXPECT_EQ(o.font.weight, 600);
   ASSERT_TRUE(o.color.set);
   EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
   EXPECT_FLOAT_EQ(o.color.rgb[2], 0.0f);
@@ -8113,7 +8114,7 @@ windows:
           colour: red
           max_width: 140%
           width: wide
-          font: {size: 200, style: italic}
+          font: {size: 0, style: oblique}
           padding: [1, 2, 3]
           border: nope
       - button: Empty
@@ -8123,8 +8124,8 @@ windows:
   EXPECT_TRUE(has_warning(r, "'Go' tooltip has no key 'colour'"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip max_width:"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip width:"));
-  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size:"));
-  EXPECT_TRUE(has_warning(r, "font: has no key 'style'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size: '0'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font style: 'oblique'"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip padding:"));
   EXPECT_TRUE(has_warning(r, "'Go' tooltip border:"));
   const Widget *b = find(r.root, Kind::Button, "Go");
@@ -8132,7 +8133,7 @@ windows:
   EXPECT_EQ(b->tooltip, "hi");
   EXPECT_FALSE(b->tooltip_spec.look.max_width.set());
   EXPECT_FALSE(b->tooltip_spec.look.width.set());
-  EXPECT_FLOAT_EQ(b->tooltip_spec.look.font_size, 0.0f);
+  EXPECT_FALSE(b->tooltip_spec.look.font.any());
   EXPECT_LT(b->tooltip_spec.look.pad_x, 0.0f);
   EXPECT_FALSE(b->tooltip_spec.look.border.set);
 
@@ -8141,6 +8142,97 @@ windows:
   ASSERT_NE(e, nullptr);
   EXPECT_TRUE(e->tooltip.empty());
   EXPECT_FALSE(e->tooltip_spec.any());
+}
+
+// §10.2 a tooltip's font: takes a widget's font:'s forms ($defs/font): a family's name, or a map
+// of family, size (px, or a percent), weight (100 to 900, normal or bold) and style. It is the
+// tooltip's alone, not the widget's. A part it can't read warns, names the tooltip, and is left
+// out; the rest of the font stands.
+TEST(AriadneReactive, TooltipFontTakesAWidgetFontsForms) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Mono
+        tooltip: {text: a, font: mono}
+      - button: Styled
+        font: {size: 20}
+        tooltip:
+          text: b
+          font: {family: Liberation Sans, size: "125%", weight: bold, style: italic}
+      - button: Plain
+        tooltip: {text: c, font: {size: 13, weight: normal, style: normal}}
+      - button: Light
+        tooltip: {text: d, font: {weight: 300}}
+      - button: Number
+        tooltip: {text: e, font: 14}
+      - button: Parts
+        tooltip: {text: f, font: {size: "0%", weight: 950, family: mono, x-note: hi}}
+      - button: List
+        tooltip: {text: g, font: [mono]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto font_of = [&r](const char *label) {
+    const Widget *w = find(r.root, Kind::Button, label);
+    EXPECT_NE(w, nullptr) << label;
+    return w ? w->tooltip_spec.look.font : WidgetFont{};
+  };
+  const WidgetFont mono = font_of("Mono");
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(mono.size.is_set());
+  EXPECT_EQ(mono.weight, 0);
+  EXPECT_EQ(mono.italic, -1);
+
+  const WidgetFont styled = font_of("Styled");
+  EXPECT_EQ(styled.family, "Liberation Sans");
+  EXPECT_EQ(styled.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(styled.size.value, 125.0f);
+  EXPECT_EQ(styled.weight, 700);
+  EXPECT_EQ(styled.italic, 1);
+  const Widget *sw = find(r.root, Kind::Button, "Styled");
+  ASSERT_NE(sw, nullptr);
+  EXPECT_FLOAT_EQ(sw->font.size.value, 20.0f) << "the widget's own font: is its own";
+  EXPECT_TRUE(sw->font.family.empty() && sw->font.weight == 0 && sw->font.italic < 0)
+      << "and the tooltip's is not copied onto it";
+
+  const WidgetFont plain = font_of("Plain");
+  EXPECT_EQ(plain.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(plain.size.value, 13.0f);
+  EXPECT_EQ(plain.weight, 400);
+  EXPECT_EQ(plain.italic, 0);
+  EXPECT_EQ(font_of("Light").weight, 300);
+
+  EXPECT_FALSE(font_of("Number").any());
+  EXPECT_TRUE(has_warning(r, "'Number' tooltip font: '14' is not a family's name"));
+  const WidgetFont parts = font_of("Parts");
+  EXPECT_EQ(parts.family, "mono") << "the part it reads stands";
+  EXPECT_FALSE(parts.size.is_set());
+  EXPECT_EQ(parts.weight, 0);
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font size: '0%' is not a percent above 0"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font weight: '950' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "'Parts' tooltip font: has no key 'x-note'"));
+  EXPECT_FALSE(font_of("List").any());
+  EXPECT_TRUE(has_warning(r, "'List' tooltip font: must be a family's name or a map"));
+  const std::vector<std::string> said = loader_warnings(r);
+  EXPECT_EQ(std::count_if(said.begin(), said.end(),
+                          [](const std::string &w) { return w.find(" tooltip font") != w.npos; }),
+            5)
+      << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) takes the same forms ($defs/font) and reports the bad ones.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    for (int bad : {4, 5, 6})
+      EXPECT_TRUE(schema_at("/windows/0/children/" + std::to_string(bad) + "/tooltip")) << bad;
+    for (int ok : {0, 1, 2, 3})
+      EXPECT_FALSE(schema_at("/windows/0/children/" + std::to_string(ok) + "/tooltip"))
+          << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
 }
 
 TEST(AriadneReactive, VisibleWhenOnCustomWidgetIsConsumedNotAProp) {
@@ -8300,6 +8392,68 @@ windows: []
   EXPECT_TRUE(has_warning(r, "'other_half'"));
 }
 
+// IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that get a copy of each message, written as
+// a program names them. A tee alone declares a policy, with the undeclared rule's other half.
+TEST(AriadneChannels, TeeParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: stdout, tee: [stdout_log, /bus]}
+  - {channel: stdout_log, capacity: 256KiB, full: drop}
+  - {channel: bus, global: true}
+  - {channel: pipe, capacity: 4, full: wait, tee: [stdout_log]}
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("tee"), std::string::npos) << w;
+  ASSERT_EQ(r.channels.size(), 4u);
+  EXPECT_EQ(r.channels[0].tee, (std::vector<std::string>{"stdout_log", "/bus"}));
+  EXPECT_TRUE(r.channels[0].has_flow()) << "a tee alone declares a policy";
+  EXPECT_EQ(r.channels[0].capacity, 0u);
+  EXPECT_EQ(r.channels[0].full, "");
+  EXPECT_TRUE(r.channels[1].tee.empty());
+  EXPECT_EQ(r.channels[3].tee, (std::vector<std::string>{"stdout_log"}));
+  EXPECT_EQ(r.channels[3].full, "wait");
+}
+
+// A bad tee warns, naming its channel, and is ignored whole: more than 8, not a list, a '#'
+// channel, the channel itself (its own name, or /name for a global), an empty or non-text name.
+// A name given twice is only given once.
+TEST(AriadneChannels, ABadTeeWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: nine, tee: [a, b, c, d, e, f, g, h, i]}
+  - {channel: scalar, tee: a}
+  - {channel: hash, tee: [a, "doc#tick"]}
+  - {channel: self, tee: [a, self]}
+  - {channel: gself, global: true, tee: [/gself]}
+  - {channel: blank, tee: [a, ""]}
+  - {channel: nested, tee: [a, [b]]}
+  - {channel: twice, tee: [a, b, a]}
+  - a
+  - b
+  - c
+  - d
+  - e
+  - f
+  - g
+  - h
+  - i
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_GE(r.channels.size(), 8u);
+  for (std::size_t i = 0; i < 7; ++i) {
+    EXPECT_TRUE(r.channels[i].tee.empty()) << r.channels[i].name;
+    EXPECT_FALSE(r.channels[i].has_flow()) << r.channels[i].name;
+    EXPECT_TRUE(has_warning(r, "'" + r.channels[i].name + "' tee")) << r.channels[i].name;
+  }
+  EXPECT_EQ(r.channels[7].tee, (std::vector<std::string>{"a", "b"}));
+  EXPECT_TRUE(has_warning(r, "'twice' tee"));
+}
+
 TEST(AriadneChannels, MountGrantLowersToLinkHole) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("ch_panel.ari", "root: [ { text: hi } ]\n");
@@ -8364,6 +8518,43 @@ windows:
 }
 
 // IO-1: msg-close and msg-stats name a channel too.
+// IO-1b: each tee: target is checked as a program's channel is: a declared channel, or (/x) a
+// declared global.
+TEST(AriadneChannelLint, ATeeTargetMustBeDeclared) {
+  SKIP_WITHOUT_YAML();
+  LoadResult strict = fresh_load(R"(
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  EXPECT_FALSE(strict.ok);
+  EXPECT_NE(strict.error.find("missing"), std::string::npos) << strict.error;
+  LoadResult warn = fresh_load(R"(
+lint: {channels: warn}
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  ASSERT_TRUE(warn.ok) << warn.error;
+  EXPECT_TRUE(has_warning(warn, "missing"));
+  LoadResult not_global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus]}
+  - bus
+windows: []
+)");
+  EXPECT_FALSE(not_global.ok) << "/bus needs bus declared global: true";
+  EXPECT_NE(not_global.error.find("/bus"), std::string::npos) << not_global.error;
+  LoadResult global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus, log]}
+  - {channel: bus, global: true}
+  - log
+windows: []
+)");
+  EXPECT_TRUE(global.ok) << global.error;
+}
+
 TEST(AriadneChannelLint, MsgCloseAndMsgStatsAreChecked) {
   SKIP_WITHOUT_YAML();
   for (const char *verb : {"msg-close", "msg-stats"}) {
@@ -8379,6 +8570,21 @@ windows:
     EXPECT_FALSE(r.ok) << verb;
     EXPECT_NE(r.error.find("closing.chan"), std::string::npos) << verb << ": " << r.error;
   }
+}
+
+// IO-2: stdin, stdout and stderr are reserved names, which a strict document uses undeclared.
+TEST(AriadneChannelLint, TakesTheReservedStdioNames) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '(begin (msg-send "stdout" "x") (msg-recv "stdin") (msg-stats "stderr"))'
+)");
+  EXPECT_TRUE(r.ok) << r.error;
 }
 
 TEST(AriadneChannelLint, SeesChannelsNestedAnyDepth) {

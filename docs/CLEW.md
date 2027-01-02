@@ -76,10 +76,11 @@ from a line at the line's first item.
 
 - **`dsl: clew`** at the top of a document makes its programs clew: its program blocks
   (`functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of
-  `tests:`), and the handlers and predicates of its widgets, menus, key bindings and scene nodes
-  (`on:`, `on_click:`, `on_change:`, `on_select:`, `on_pick:`, the other `on_*` fields that hold
-  a program, and `visible_when:`, `enabled_when:` and `disabled_when:`). `dsl: sexp` is the
-  default. Any other value refuses the load.
+  `tests:`), the code inside its tests (the `run:` of a test written as a map, and a scripted
+  test's `run:` steps and `wait:` expressions), and the handlers and predicates of its widgets,
+  menus, key bindings and scene nodes (`on:`, `on_click:`, `on_change:`, `on_select:`,
+  `on_pick:`, the other `on_*` fields that hold a program, and `visible_when:`, `enabled_when:`
+  and `disabled_when:`). `dsl: sexp` is the default. Any other value refuses the load.
 - **The YAML tag `!clew`** makes one text clew, in any document and in any field:
   `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
   nothing.
@@ -97,7 +98,17 @@ root:
     on: bump @count
   - text: ""
     bind: (str @count)
+tests:
+  adds_one:
+    - click: {text: Add}
+    - wait: '@count == 1'
+    - run: assert {@count == 1} "a click adds one"
 ```
+
+A scripted test's steps are input, so only their code is clew: a `run:` step's program, and a
+`wait:` step's expression, `wait: EXPR` or `wait: {until: EXPR}`. Its keys, typed text and
+targets are what they say, so `type: (hi)` types `(hi)`, and a `wait:` that is a whole number
+counts frames. A failed `wait:` is named in the report as it is written, in clew.
 
 A handler is looked for under the blocks that hold widgets, menus, keys and scenes (`root:`,
 `windows:`, `menubar:`, `keys:`, `scene:`, `units:` and the like). A data block such as `state:`
@@ -343,6 +354,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 
 ```lisp
 (<- area (* w h))
+(<- y (* (post++ x) 2))
 (if (== (& n 1) 1)
   (print "odd"))
 (<- mask (| (<< 1 bit) (& flags 0xFF)))
@@ -355,6 +367,7 @@ call kept in parentheses "as a fallback and to keep consistency with the sexp di
 
 ```clew printed
 area <- w * h
+y <- x++ * 2
 if n & 1 == 1
   print "odd"
 mask <- 1 << bit | flags & 255
@@ -400,6 +413,42 @@ title <- name .. " (" .. kind .. ")"
   back, and prefix inside parentheses.
 
 The grammar's [Infix](STATE_EXEC_GRAMMAR.md#infix) section has the exact rules and errors.
+
+## Increment and decrement
+
+`++x` adds 1 to a place and gives the new value; `x++` adds 1 and gives the old one, as in C
+(Joe, 2026-12-25). `--x` and `x--` subtract. The place is any place `<-` writes.
+
+```lisp
+(post++ hits)
+(<- n (post++ i))
+(<- n (++ i))
+(post++ (ref "stats.hits"))
+(post-- (at row i))
+(<- total (+ total (at xs (post++ k))))
+```
+
+```clew
+hits++
+n <- i++
+n <- ++i
+@stats.hits++
+row[i]--
+total <- total + xs[k++]
+```
+
+- **Joined.** Write the `++` against its place, with no space: `x ++` is a call of `x`. They
+  work in either dialect and inside parentheses: `(print i++)`.
+- **Binding.** They bind tighter than every operator, an index tighter still: `++row[i]` steps
+  the element, and `- x++` is `-(x++)`.
+- **State.** `@stats.hits++` is one atomic update of the node, so two processes counting at once
+  lose nothing. A node never written counts as 0.
+- **Names.** `n++` changes `n` where it is bound, a global from inside a function too, and `n`
+  must be bound already.
+- Arguments run left to right, so `i++ + i++` has one answer.
+
+The grammar's [Increment and decrement](STATE_EXEC_GRAMMAR.md#increment-and-decrement) section has
+the exact rules.
 
 ## Scope: `<-` and `<<-`
 
@@ -490,9 +539,11 @@ on one line. Converting the result back gives the same text, once blank lines ar
 
 - `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
   programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
-  `on_pointer:`, `on_signal:`, and each test of `tests:`), its handlers and predicates (`on:`,
-  `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other fields are
-  left alone unless one is tagged `!clew`.
+  `on_pointer:`, `on_signal:`, and each test of `tests:`), the code inside its tests (a test
+  map's `run:`, a step's `run:`, and a `wait:` step's expression), its handlers and predicates
+  (`on:`, `on_click:`, `visible_when:`, ...), and each text tagged `!clew`. A widget's other
+  fields, and a step's keys, text, targets and numbers, are left alone unless one is tagged
+  `!clew`.
 - `ari fmt --to clew doc.ari` writes the programs in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
   `dsl: clew`.
