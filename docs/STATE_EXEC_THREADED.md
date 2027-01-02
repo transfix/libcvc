@@ -1606,9 +1606,10 @@ asks whether the key is homed elsewhere (never for a `#` key, never with the rou
    patches it.
 4. **The re-send rule** (A's graft). A stale `deliver` (the process timed out, was killed or reaped,
    or waits again with a newer seq) goes back to H as `requeue{key, envelope}`. H gives a requeued
-   message to the next waiter (the earliest local waiter, else the earliest record not past its
-   deadline), else puts it at the front of its pending FIFO, past the cap. A `deliver` that the
-   receiving group's closed handle refuses is stale at once: H applies it as that requeue.
+   message to the next waiter (the earliest local waiter, else the earliest host waiting there in
+   `host_receive`, else the earliest record not past its deadline), else puts it at the front of its
+   pending FIFO, past the cap. A `deliver` that the receiving group's closed handle refuses is stale
+   at once: H applies it as that requeue.
 5. **On a timeout, a kill or a reap** of a remote wait, R posts `unsubscribe{key, pid, seq}` to H,
    which drops its record if unused; a used one has a `deliver` in flight, which step 4 returns.
    A process that parks again ends its old wait the same way.

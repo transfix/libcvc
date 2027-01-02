@@ -13478,17 +13478,23 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
 - **Every queue is bounded.**
   - stdin and stdout hold 64 KiB (`--proc-channel-capacity`) and **wait**. A document that doesn't
     read stdout stops the program in its own write, as a shell's pipe does, so one that waits for
-    `exit` and never reads stdout can wait for ever. Read it, or give it `"null"`. A send to a
+    `exit` and never reads stdout can wait for ever. Read it, give it `"null"`, or stop the program
+    with `proc-kill`: an ended program's exit always comes, read or not. A send to a
     program that doesn't read waits in turn. One to a program that has ended is refused: its reply
     has `reason` `"closed"` (read `reason`; `status` also tells of the state tree).
   - **stderr drops** what doesn't fit, and `(msg-stats (get-attr p "stderr"))` counts it, so a
     document that reads only `exit` never hangs. To keep every byte, send stderr to a `wait` channel
     of your own.
+  - **What ended programs left unread** in their channels is still there for a late reader, up to
+    16 MiB and 256 programs for a document. Past either, the oldest program's is dropped, and its
+    channels read as ended.
 - **Where its streams go: `stdio`**, a dict of `stdin`, `stdout` and `stderr`, each one of
   - `"own"`, the default: a channel of its own, as above;
   - `{to: CHANNEL}`: a channel the document could use that way. Several programs may share one, it
-    stays open when they end, and its own policy holds. One with no policy drops past 1024 messages
-    and never holds the program up; `(msg-stats)` counts that only for a channel with a policy;
+    stays open when they end, and its own policy holds: on a full `wait` channel the last of a
+    program's output waits for room, and its exit after it, unless `proc-kill` stops it. One with no
+    policy drops past 1024 messages and never holds the program up; `(msg-stats)` counts that only
+    for a channel with a policy. Another program's output can't be named, except as a `stdin`;
   - `"inherit"`: where the calling program's own `print` goes, or what its `read-line` reads;
   - `"null"`: nowhere, or an empty input;
   - `{tee: [FIRST COPY ...]}`, for stdout and stderr: each place is one of the above. Everything the
@@ -13511,7 +13517,9 @@ stdin, stdout and stderr are channels, which the document reads and writes with 
 - **A program belongs to its document's scope**, not to the program that started it: an action may
   start one and end. Quitting the application, unmounting it or reloading it stops its programs (on
   POSIX SIGTERM, then SIGKILL after `--proc-kill-grace`; on Windows at once), without holding up the
-  screen. `proc-kill` reaches only the programs of the caller's own scope.
+  screen. Reloading a document stops those of its `load:`s too, and an `on_tick:` of theirs that had
+  one starts again. An application in a `mounts:` slot has a text of its own, so it keeps its
+  programs until that changes. `proc-kill` reaches only the programs of the caller's own scope.
 - `(ps)` and `(inspect)` show a process's live programs in `os`. While one lives, its application
   can't move to a process of its own, and its document stays in its execution group.
 - It needs its document's own group: an action in an action group (§2.5) and a `spawn-isolated`

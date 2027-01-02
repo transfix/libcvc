@@ -5933,20 +5933,28 @@ line; a local mount that holds `proc.run`, with the lines its grant covers (§4.
     much and is `drop`. A program's `msg-send` on `stdout`, `stderr` or `exit` is a
     `PermissionError`.
   - An output channel is closed `done` once every byte the program wrote there is in it. After both,
-    `exit` gets one message, `{code signal ms stopped}`, and is closed.
+    `exit` gets one message, `{code signal ms stopped}`, and is closed. Once the program has ended,
+    what its pipes still hold goes to these channels past their capacity, at most 1 MiB each, so
+    `exit` doesn't wait for a reader.
   - Each is forgotten once it is closed and read out; a receive on it still gives nil, and a send
-    is still refused, with `reason` `"closed"` in its reply.
+    is still refused, with `reason` `"closed"` in its reply. What nobody reads is kept up to 16 MiB
+    and 256 programs for a document: past either, the oldest ended program's is released.
   - `msg-close` on `stdin` is the program's end of input, and on an output closes its pipe.
 - `stdio` is a dict of `stdin`, `stdout` and `stderr`, each `"own"` (the default), `"inherit"`,
   `"null"` or `{to: channel}`. `to` names a channel the caller may send on (receive on, for
-  `stdin`); it is never closed by the program's end, and its own policy holds.
+  `stdin`): another program's output is a `PermissionError`, except for `stdin`. It is never closed
+  by the program's end, and its own policy holds: on a full `wait` channel the last of an ended
+  program's output waits for room, and its `exit` and its place among `--proc-max-live` with it.
+  After a `proc-kill` it goes past the capacity instead, or is dropped where an earlier one's did.
   - `stdout` and `stderr` also take `{tee: [first copy ...]}`: 1 to 8 copies, each place one of the
     four, none the same channel as another (`ValueError`). Each message goes to the first place and
     to every copy, and the program's next output is read once all of them took, dropped or refused
     it. A copy gets what a `drop` first place dropped, and is not copied on by its channel's own
     `tee:`. On `stdin` a tee is a `ValueError`.
 - A program is its scope's: it outlives the process that started it, and stops when the scope's
-  application quits, is unmounted or reloads, and when the document ends.
+  application quits, is unmounted or reloads, and when the document ends. Loading a document again
+  stops the programs of its `load:`s too, and starts again an `on_tick:` of theirs that had one; an
+  application in a `mounts:` slot has a text of its own.
 - `(has? "proc-run")` is whether the host allows programs, and in a mount whether it holds
   `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
 - `code` is nil when a signal ended the program; `signal` names it.

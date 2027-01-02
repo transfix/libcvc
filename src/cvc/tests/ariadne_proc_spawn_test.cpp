@@ -201,6 +201,37 @@ fs::path write_doc(const std::string &name, const std::string &text) {
   return p;
 }
 
+// Write `text` over `file`, whose time moves on: what reload_if_changed looks at.
+void rewrite(const fs::path &file, const std::string &text) {
+  const fs::file_time_type was = fs::last_write_time(file);
+  std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+  fs::last_write_time(file, was + 5s);
+}
+
+// A plain document with no program of its own, whose text shows `text`.
+std::string plain_doc(const std::string &text) {
+  return "meta: {min_libcvc: 3.4.0}\nroot:\n  - text: " + text + "\n";
+}
+
+// An application (it has a menu) that may run proc_echo's sleep: each start of its on_tick: starts
+// one program, and leaves its handle at `h`.
+std::string worker_doc(const std::string &text) {
+  return "meta: {name: Worker, min_libcvc: 3.4.0}\n"
+         "menubar:\n  - menu: Work\n    items:\n      - menu_item: Hi\n"
+         "requires:\n  - {name: proc.run, programs: [\"" +
+         echo() +
+         " sleep {int}\"]}\n"
+         "root:\n  - text: " +
+         text +
+         "\n"
+         "on_tick: |\n"
+         "  (if (= (state-get \"by\") (str (self-pid))) nil\n"
+         "    (begin (state-set \"by\" (str (self-pid)))\n"
+         "     (state-set \"h\" (get-attr (proc-spawn \"" +
+         echo() + "\" (list \"sleep\" \"60000\")) \"handle\"))))\n";
+}
+std::string worker_grant() { return "grants: [{proc.run: [\"" + echo() + " sleep {int}\"]}]\n"; }
+
 // ── what it gives, and a program's whole life ─────────────────────────────────────────────────
 
 TEST(ProcSpawn, WithoutAFlagThereIsNone) {
@@ -614,6 +645,81 @@ TEST(ProcSpawn, ProcKillStopsIt) {
   EXPECT_EQ(d.run("(read-all \"proc.1.stdout\")"), "up\n") << "what it wrote is still there";
 }
 
+// A program stuck on an output nobody reads is stopped like any other: its exit comes, its place is
+// given back, and what it had written is still there to read.
+TEST(ProcSpawn, ProcKillEndsAProgramWhoseOutputNobodyReads) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  c.limits.max_live = 1;
+  Doc d(c);
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"out\" \"4000000\")) \"handle\")"),
+            "proc:1");
+  ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdout\" \"senders\"))", "1"), "1");
+  const std::string waits = d.start("(exit-of (dict \"exit\" \"proc.1.exit\"))");
+  EXPECT_EQ(d.run("(proc-kill \"proc:1\")"), "#t");
+  ASSERT_TRUE(has(d.said(waits), " stopped")) << d.said(waits);
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:1\"))"), d.run("(str #f)")) << "it has ended";
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended")
+      << "its place is free";
+  // All it had written: what the channel held, what waited for room, and what the pipe did.
+  const long long read = std::stoll(d.run("(str (length (read-all \"proc.1.stdout\")))"));
+  EXPECT_GT(read, 8192);
+  EXPECT_LT(read, 8192 + 65536 + 2 * 1024 * 1024) << "no more than a pipe holds";
+}
+
+// The same with no proc-kill: a program that ends with more written than its channel holds has
+// ended, whoever reads it, and nothing of its output is lost.
+TEST(ProcSpawn, AProgramsExitDoesNotWaitForItsOwnOutputToBeRead) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 4096;
+  c.limits.max_live = 1;
+  Doc d(c);
+  // 20 000 bytes: 4096 in the channel, 4096 that wait, and the rest in the pipe, if it is a small
+  // one (16 KiB).
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"out\" \"20000\" \"exit\" \"3\")))"),
+            "3 - ended");
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"a\")))"), "0 - ended");
+  EXPECT_EQ(d.run("(str (length (read-all \"proc.1.stdout\")))"), "20000");
+}
+
+// A channel of the document's own keeps its policy: what a program left for it waits for room, and
+// the program keeps its place, until it is read or the program is stopped. Stopping one after
+// another never fills the channel.
+TEST(ProcSpawn, WhatWaitsForADocumentsOwnChannelGoesOnlyWhenStopped) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 4096;
+  Doc d(c);
+  ASSERT_TRUE(d.app.exec_scheduler().declare_channel("ui.s.channels.log",
+                                                     {4096, true, se::channel_full::wait}));
+  const auto start = [&] {
+    return d.run("(get-attr (proc-spawn (echo) (list \"out\" \"20000\") (dict \"stdio\" (dict "
+                 "\"stdout\" (dict \"to\" \"log\")))) \"handle\")");
+  };
+  ASSERT_EQ(start(), "proc:1");
+  ASSERT_EQ(d.wait_for("(str (stat \"log\" \"senders\"))", "1"), "1");
+  std::this_thread::sleep_for(300ms);
+  d.art->drain();
+  EXPECT_FALSE(d.logged_line("proc:1 exit ")) << "its output waits for room";
+  EXPECT_LE(std::stoll(d.run("(str (stat \"log\" \"bytes\"))")), 4096);
+  // Read, all of it comes, and its exit.
+  EXPECT_EQ(d.run("(let ((n 0)) (while (< n 20000) (set n (+ n (length (get-attr (msg-recv "
+                  "\"log\") \"payload\"))))) (str-concat (str n) \" \" (exit-of (dict \"exit\" "
+                  "\"proc.1.exit\"))))"),
+            "20000 0 - ended");
+  // Five that wait, each stopped.
+  long long most = 0;
+  for (int n = 2; n <= 6; ++n) {
+    const std::string h = "proc:" + std::to_string(n);
+    ASSERT_EQ(start(), h);
+    ASSERT_EQ(d.wait_for("(str (stat \"log\" \"senders\"))", "1"), "1") << h;
+    d.run("(proc-kill \"" + h + "\")");
+    ASSERT_TRUE(d.until([&] { return d.logged_line(h + " exit "); })) << h;
+    most = std::max(most, std::stoll(d.run("(str (stat \"log\" \"bytes\"))")));
+  }
+  EXPECT_GT(most, 4096) << "the first one's rest went there";
+  EXPECT_LE(most, 2 * 4096 + 20000) << "and nobody's after it";
+}
+
 // (msg-close stdout), as `head` does to what feeds it: the program's next write fails.
 TEST(ProcSpawn, ClosingItsStdoutEarlyEndsThePipe) {
   Doc d;
@@ -633,6 +739,31 @@ TEST(ProcSpawn, ItsOutputAndItsExitCannotBeForged) {
         has(d.run("(raised (lambda () (msg-send \"proc.1." + std::string(ch) + "\" \"forged\")))"),
             "PermissionError: "))
         << ch;
+}
+
+// Nor by another program: its streams go to no channel that only the host writes. One may read
+// another's output as its stdin, as a shell's pipe does.
+TEST(ProcSpawn, NoProgramWritesAnothersOutput) {
+  Doc d;
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:1");
+  for (const std::string name : {"stdout", "stderr"})
+    for (const std::string ch : {"proc.1.stdout", "proc.1.stderr", "proc.1.exit"}) {
+      const std::string said =
+          d.run("(raised (lambda () (proc-spawn (echo) (list \"print\" \"forged\" \"err\" "
+                "\"5\") (dict \"stdio\" (dict \"" +
+                name + "\" (dict \"to\" \"" + ch + "\"))))))");
+      EXPECT_TRUE(has(said, "PermissionError: proc-spawn: " + name + ": '" + ch +
+                                "' is written by the host alone"))
+          << name << " to " << ch << ": " << said;
+    }
+  EXPECT_EQ(d.run("(str (+ (stat \"proc.1.stdout\" \"queued\") (stat \"proc.1.stderr\" "
+                  "\"queued\") (stat \"proc.1.exit\" \"queued\")))"),
+            "0");
+  EXPECT_EQ(d.run("(let ((a (proc-spawn (echo) (list \"print\" \"piped\"))))"
+                  " (read-all (get-attr (proc-spawn (echo) (list \"count\") (dict \"stdio\" (dict "
+                  "\"stdin\" (dict \"to\" (get-attr a \"stdout\"))))) \"stdout\")))"),
+            "6\n");
 }
 
 // What fails to start, or is refused, leaves nothing: no place taken, no channel.
@@ -820,6 +951,241 @@ TEST(ProcSpawn, AReloadedDocumentStartsClean) {
             " (str-concat (get-attr p \"handle\") \" \" (read-all (get-attr p \"stdout\"))))"),
       "proc:2 new\n")
       << "a number is given once in an app";
+}
+
+// Loading a document again, its text changed, stops the programs the old text started, whatever
+// they do; the new one starts with none of them, and with every place.
+TEST(ProcSpawn, LoadingADocumentAgainStopsItsPrograms) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 8192;
+  c.limits.max_live = 2;
+  Doc d(c);
+  const fs::path doc = write_doc("reload.ari", plain_doc("one"));
+  d.art->load(doc.string());
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"out\" \"4000000\")) \"handle\")"),
+            "proc:1");
+  ASSERT_EQ(d.wait_for("(str (stat \"proc.1.stdout\" \"senders\"))", "1"), "1");
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:2");
+  rewrite(doc, plain_doc("two"));
+  ASSERT_TRUE(d.art->reload_if_changed());
+  EXPECT_TRUE(ari::scope_programs(&d.art->runtime().document_scope(), "").empty());
+  ASSERT_TRUE(
+      d.until([&] { return d.logged_line("proc:1 exit ") && d.logged_line("proc:2 exit "); }, 20s));
+  EXPECT_EQ(d.run("(str (proc-kill \"proc:2\"))"), d.run("(str #f)"));
+  const std::string late = d.start("(str (msg-recv \"proc.1.stdout\"))");
+  EXPECT_TRUE(d.until([&] { return !d.at(late).value().empty(); }, 10s))
+      << "a handle kept in the state has ended";
+  // Another document in the same runtime: the same.
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"sleep\" \"60000\")) \"handle\")"),
+            "proc:3");
+  d.art->load(write_doc("reload_other.ari", plain_doc("other")).string());
+  ASSERT_TRUE(d.until([&] { return d.logged_line("proc:3 exit "); }, 20s));
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"print\" \"new\")))"), "0 - ended");
+}
+
+// A load that places the document in another execution group: the old group goes, and no program is
+// left that writes to it.
+TEST(ProcSpawn, ALoadThatMovesTheDocumentLeavesNoProgramBehind) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const std::string line = echo() + " sleep {int}";
+  ari::ProcHostConfig c = any_echo();
+  c.allow.push_back(line);
+  Doc d(c);
+  cvc::state &isolate = cvc::state::instance(d.app)("ariadne.exec.isolate_documents");
+  isolate.value(std::string("true"));
+  write_doc("move_sub.ari", worker_doc("sub"));
+  const std::string parent = plain_doc("one") + "  - load: move_sub.ari\n    as: sub\n    ";
+  const fs::path doc = write_doc("move.ari", parent + worker_grant());
+  d.art->load(doc.string());
+  const std::string h = "ui.s.includes.sub.h";
+  ASSERT_TRUE(d.until([&] {
+    d.art->runtime().render();
+    return cvc::state::instance(d.app)(h).value() == "proc:1";
+  }));
+  ASSERT_NE(d.art->runtime().isolated_group(), nullptr) << d.art->runtime().isolation_reason();
+  // One that writes all the while, from its own threads.
+  ASSERT_EQ(d.run("(get-attr (proc-spawn (echo) (list \"trickle\" \"100000\" \"1\")) "
+                  "\"handle\")"),
+            "proc:2");
+  d.start("(read-all \"proc.2.stdout\")");
+  isolate.value(std::string("false"));
+  // Its pids start again there, so the first program's would be found again.
+  cvc::state::instance(d.app)("ui.s.includes.sub.by").value(std::string());
+  rewrite(doc, parent + worker_grant() + "  - text: two\n");
+  ASSERT_TRUE(d.art->reload_if_changed());
+  EXPECT_EQ(d.art->runtime().isolated_group(), nullptr);
+  ASSERT_TRUE(
+      d.until([&] { return d.logged_line("proc:1 exit ") && d.logged_line("proc:2 exit "); }, 20s));
+  // Its load:'s on_tick: starts again, and starts another: where the document went, and once more
+  // as the new tree takes its place, if it had before.
+  ASSERT_TRUE(d.until([&] {
+    d.art->runtime().render();
+    const std::string now = cvc::state::instance(d.app)(h).value();
+    return now != "proc:1" &&
+           ari::scope_programs(&d.art->runtime().document_scope(), "ui.s.includes.sub") ==
+               std::vector<std::string>{now};
+  })) << cvc::state::instance(d.app)(h).value();
+  EXPECT_EQ(d.run("(read-all (get-attr (proc-spawn (echo) (list \"print\" \"on\")) \"stdout\"))"),
+            "on\n");
+}
+
+// A document's load:s are part of it: loading it again stops their programs too, and an on_tick:
+// that would go on as it was starts again, since the program it holds is gone.
+TEST(ProcSpawn, LoadingADocumentAgainStopsItsLoadsPrograms) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ari::ProcHostConfig c;
+  c.allow = {echo() + " sleep {int}"};
+  Doc d(c);
+  write_doc("load_sub.ari", worker_doc("sub"));
+  const std::string load = "  - load: load_sub.ari\n    as: sub\n    " + worker_grant();
+  const fs::path doc = write_doc("load_parent.ari", plain_doc("one") + load);
+  d.art->load(doc.string());
+  const auto handle = [&](const std::string &want) {
+    return d.until([&] {
+      d.art->runtime().render();
+      return cvc::state::instance(d.app)("ui.s.includes.sub.h").value() == want;
+    });
+  };
+  ASSERT_TRUE(handle("proc:1"));
+  rewrite(doc, plain_doc("two") + load);
+  ASSERT_TRUE(d.art->reload_if_changed());
+  ASSERT_TRUE(handle("proc:2")) << "its on_tick: starts again";
+  ASSERT_TRUE(d.until([&] { return d.logged_line("proc:1 exit "); }, 20s));
+  // And one the new text has no more.
+  rewrite(doc, plain_doc("three"));
+  ASSERT_TRUE(d.art->reload_if_changed());
+  ASSERT_TRUE(d.until(
+      [&] {
+        d.art->runtime().render();
+        return d.logged_line("proc:2 exit ");
+      },
+      20s));
+  EXPECT_TRUE(ari::scope_programs(&d.art->runtime().document_scope(), "").empty());
+}
+
+// An application in a mounts: slot is a document of its own. Loading the document around it leaves
+// its programs alone; its own text, changed, stops them, and its on_tick: starts again.
+TEST(ProcSpawn, AMountedApplicationsReloadStopsItsPrograms) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ari::ProcHostConfig c;
+  c.allow = {echo() + " sleep {int}"};
+  Doc d(c);
+  const fs::path worker = write_doc("slot_worker.ari", worker_doc("one"));
+  const std::string slot = "  - mounts: apps\n    " + worker_grant();
+  const fs::path shell = write_doc("slot_shell.ari", plain_doc("one") + slot);
+  d.art->load(shell.string());
+  d.at("apps.w.catalog").value(std::string("1")); // a file's is sandboxed, and runs no program
+  d.at("apps.w.uri").value(worker.generic_string());
+  const auto handle = [&](const std::string &want) {
+    return d.until([&] {
+      d.art->runtime().render();
+      return cvc::state::instance(d.app)("ui.s.includes.w.h").value() == want;
+    });
+  };
+  ASSERT_TRUE(handle("proc:1")) << d.at("apps.w.status").value() << d.at("apps.w.error").value();
+  rewrite(shell, plain_doc("two") + slot);
+  ASSERT_TRUE(d.art->reload_if_changed());
+  for (int i = 0; i < 20; ++i) {
+    d.art->runtime().render();
+    d.art->drain();
+    std::this_thread::sleep_for(5ms);
+  }
+  EXPECT_FALSE(d.logged_line("proc:1 exit ")) << "the shell's text changed, not its own";
+  EXPECT_EQ(ari::scope_programs(&d.art->runtime().document_scope(), "ui.s.includes.w"),
+            (std::vector<std::string>{"proc:1"}));
+  rewrite(worker, worker_doc("two"));
+  ASSERT_TRUE(d.art->reload_if_changed());
+  ASSERT_TRUE(handle("proc:2")) << "its on_tick: starts again";
+  ASSERT_TRUE(d.until([&] { return d.logged_line("proc:1 exit "); }, 20s));
+  EXPECT_EQ(ari::scope_programs(&d.art->runtime().document_scope(), "ui.s.includes.w"),
+            (std::vector<std::string>{"proc:2"}));
+}
+
+// ── what ended programs left ──────────────────────────────────────────────────────────────────
+
+// How much is queued on the document's channel `name`, in its scheduler.
+std::size_t unread(Doc &d, const std::string &name, const std::string &scope = "ui.s") {
+  return d.app.exec_scheduler().pending_message_count(scope + ".channels." + name);
+}
+
+// What an ended program left unread waits for a late reader, and not for ever: past 16 MiB of it,
+// the oldest program's goes. The last program's is always there.
+TEST(ProcSpawn, WhatEndedProgramsLeftUnreadIsBoundedInBytes) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.channel_capacity = 16 * 1024 * 1024;
+  Doc d(c);
+  for (int n = 1; n <= 4; ++n) // 6 MiB each
+    ASSERT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"err\" \"6291456\")))"), "0 - ended") << n;
+  EXPECT_EQ(unread(d, "proc.1.stderr"), 0u);
+  EXPECT_EQ(unread(d, "proc.2.stderr"), 0u);
+  EXPECT_GT(unread(d, "proc.3.stderr"), 0u);
+  EXPECT_EQ(d.run("(str (read-size \"proc.4.stderr\"))"), "6291456");
+  EXPECT_EQ(d.run("(str (msg-recv \"proc.1.stderr\"))"), "nil") << "it reads as ended";
+  EXPECT_EQ(d.run("(exit-of (proc-spawn (echo) (list \"err\" \"16777216\")))"), "0 - ended");
+  EXPECT_EQ(unread(d, "proc.3.stderr"), 0u);
+  EXPECT_EQ(d.run("(str (read-size \"proc.5.stderr\"))"), "16777216");
+}
+
+// Nor past 256 programs, however little each left.
+TEST(ProcSpawn, WhatEndedProgramsLeftUnreadIsBoundedInNumber) {
+  ari::ProcHostConfig c = any_echo();
+  c.limits.max_live = 16;
+  c.limits.rate = 100000;
+  Doc d(c);
+  constexpr int kAll = 260;
+  for (int n = 1; n <= kAll; n += 10) { // ten at a time
+    ASSERT_EQ(d.run("(begin (for i (range 10) (begin (set p (proc-spawn (echo) (list \"exit\" "
+                    "\"5\"))))) \"ten\")"),
+              "ten")
+        << n;
+    ASSERT_TRUE(d.until(
+        [&] { return ari::scope_programs(&d.art->runtime().document_scope(), "").empty(); }));
+  }
+  std::size_t kept = 0;
+  for (int n = 1; n <= kAll; ++n)
+    kept += unread(d, "proc." + std::to_string(n) + ".exit");
+  EXPECT_EQ(kept, 256u);
+}
+
+// A scope that ends takes with it what its ended programs left: an application that is quit, and a
+// document that closes.
+TEST(ProcSpawn, AScopeThatEndsTakesWhatItsProgramsLeft) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ari::ProcHostConfig c = any_echo();
+  c.allow.push_back(echo() + " sleep {int}");
+  Doc d(c);
+  write_doc("left_sub.ari", worker_doc("sub"));
+  d.art->load(
+      write_doc("left_parent.ari",
+                plain_doc("one") + "  - load: left_sub.ari\n    as: sub\n    " + worker_grant())
+          .string());
+  const std::string sub = "ui.s.includes.sub";
+  ASSERT_TRUE(d.until([&] {
+    d.art->runtime().render();
+    return cvc::state::instance(d.app)(sub + ".h").value() == "proc:1";
+  }));
+  ari::disable_proc(d.app); // the sub's program ends, and nobody reads its exit
+  ASSERT_TRUE(d.until([&] { return unread(d, "proc.1.exit", sub) == 1; }));
+  ASSERT_TRUE(d.art->runtime().quit_mounted(sub));
+  EXPECT_TRUE(d.until(
+      [&] {
+        d.art->runtime().render();
+        return unread(d, "proc.1.exit", sub) == 0;
+      },
+      10s));
+
+  Doc e;
+  ASSERT_EQ(e.run("(get-attr (proc-spawn (echo) (list \"err\" \"10\")) \"handle\")"), "proc:1");
+  ASSERT_TRUE(e.until([&] { return unread(e, "proc.1.exit") == 1; }));
+  e.art.reset();
+  EXPECT_EQ(unread(e, "proc.1.exit") + unread(e, "proc.1.stderr"), 0u);
 }
 
 TEST(ProcSpawn, TurningProgramsOffStopsThem) {

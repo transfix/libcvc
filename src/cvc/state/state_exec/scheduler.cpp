@@ -1770,16 +1770,20 @@ bool scheduler::release_channel(const std::string &key) {
 
 int scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
   check_not_in_kernel("scheduler::deliver_past_capacity");
+  return deliver_uncapped(key, msg, /*tee=*/true);
+}
+
+int scheduler::deliver_uncapped(const std::string &key, const value_t &msg, bool tee) {
   detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(key);
   if (!flow || !flow->policy || flow->closed || taker_waits(key))
-    return deliver_to_receivers(key, msg);
-  // No receiver waits (deliver_to_receivers would queue it, or drop it for want of room): queue
+    return deliver_local(key, msg, tee);
+  // No receiver waits (deliver_local would queue it, or drop it for want of room): queue
   // it whatever the room, counted as sent (IO-Q3 (a)).
   const std::size_t bytes = detail::message_bytes(msg);
   pending_messages_[key].push(msg);
   flow->bytes += bytes;
   ++flow->sent;
-  if (!flow->policy->copies.empty())
+  if (tee && !flow->policy->copies.empty())
     tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   return 0;
 }
@@ -2026,6 +2030,17 @@ bool scheduler::cancel_host_send(const std::string &key, std::uint64_t ticket) {
     return false;
   // A sender behind it may fit where it did not.
   channel_popped(key, 0);
+  return true;
+}
+
+bool scheduler::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  verify_pump_owner(*this, "scheduler::admit_host_send");
+  const std::optional<detail::channel_table::parked> next = channels_.take_host(key, ticket);
+  if (!next)
+    return false;
+  deliver_uncapped(key, next->msg, /*tee=*/!next->copy);
+  if (next->done)
+    next->done(true);
   return true;
 }
 

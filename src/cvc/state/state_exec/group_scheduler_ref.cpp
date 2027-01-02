@@ -84,6 +84,9 @@ host_send_result group_scheduler_ref::host_send_copy(const std::string &key, val
 bool group_scheduler_ref::cancel_host_send(const std::string &key, std::uint64_t ticket) {
   return bound(group_).cancel_host_send(key, ticket);
 }
+bool group_scheduler_ref::admit_host_send(const std::string &key, std::uint64_t ticket) {
+  return bound(group_).admit_host_send(key, ticket);
+}
 host_receive_result group_scheduler_ref::host_receive(const std::string &key, host_take_fn take) {
   return bound(group_).host_receive(key, std::move(take));
 }

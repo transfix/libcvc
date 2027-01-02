@@ -222,6 +222,9 @@ struct StreamHandlers {
   // Nothing more reaches the program's stdin: it closed it, or it ended, before close_input() did.
   // What was not written is dropped. Once at most.
   std::function<void()> input_end;
+  // The program has ended, and what it left in its group: nothing of it runs any more. What it
+  // wrote may still be unread, so its outputs and `exit` may come much later. Once, before `exit`.
+  std::function<void()> gone;
   // It has ended, and so have both of its outputs. The last call of all, and once.
   std::function<void(const StreamExit &)> exit;
 };
@@ -241,8 +244,9 @@ struct StreamHandlers {
 //
 // **What it wrote before it ended is never lost for want of credit:** its outputs end once they
 // are read to their end, however long after its exit the credit comes, and `exit` follows them.
-// Only a descriptor that still has credit, and brings nothing for 2 s after the program and its
-// group have ended (something that left the group holds it), is given up.
+// Something that left its group may hold an output open after the program and its group have ended.
+// One that still has credit and brings nothing for 2 s is given up; after a stop() (POSIX), each
+// ends once what it held then is read, whatever still comes.
 //
 // Threads: on POSIX one for each program, which forks it, waits for it and moves its bytes (Linux
 // ends the program with the thread that forked it, PR_SET_PDEATHSIG, so the caller's thread must
@@ -280,8 +284,10 @@ public:
   void close_input();
 
   // Stop it, without waiting: SIGTERM to its group and SIGKILL kill_grace seconds later on POSIX;
-  // on Windows its job is terminated at once. Its outputs still end as they would (above). Once;
-  // nothing when it has ended.
+  // on Windows its job is terminated at once. On POSIX, what it started has that grace too when
+  // the program itself ends sooner, for as long as one of them holds one of its outputs: with none
+  // held the group gets its SIGKILL at the program's end. Its outputs still end as they would
+  // (above), and a stop after its end bounds them too. Once: a second does nothing.
   void stop();
   // Whether `exit` has been called and returned: its destructor then has nothing to wait for.
   bool ended() const;

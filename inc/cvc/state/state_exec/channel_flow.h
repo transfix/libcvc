@@ -314,19 +314,30 @@ public:
                           bool copy = false);
   /// Take a host's parked send out of `key`'s FIFO: false when it is not there (it was told, or
   /// cancelled, already).
-  bool cancel_host(const std::string &key, std::uint64_t ticket);
+  bool cancel_host(const std::string &key, std::uint64_t ticket) {
+    return take_host(key, ticket).has_value();
+  }
+  /// The same, with what was parked.
+  std::optional<parked> take_host(const std::string &key, std::uint64_t ticket);
   /// Record in `e` that a host waits to receive: its ticket.
   std::uint64_t wait_host(entry &e, host_take_fn take);
   /// Take that back: false when `ticket` waits on `key` no more. Its bare entry goes too.
   bool cancel_taker(const std::string &key, std::uint64_t ticket);
   /// Give every host waiting on `e` `msg`, or `end` (the other null): how many there were.
   static std::size_t give(entry &e, const value_t *msg, const channel_end *end);
+  /// Give `msg` to the host that has waited longest on `key`, and to no other (a requeue's rule):
+  /// false when none waits. Its bare entry goes too.
+  bool give_one(const std::string &key, const value_t &msg);
   /// Forget `key`'s entry when nothing is left that made it: no policy, end, sender, waiting host
   /// or primary that copies into it. An undeclared key a host received on is undeclared again.
   void drop_bare(const std::string &key);
   /// IO-9b: keep the keys that start with `prefix` for the host: one with no entry has ended.
-  void reserve(std::string prefix);
-  bool reserved(std::string_view key) const noexcept;
+  /// False when it is kept already.
+  bool reserve(std::string prefix);
+  bool reserved(std::string_view key) const noexcept { return reserved_by(reserved_, key); }
+  /// The prefixes kept, and whether `key` is a name one of `prefixes` keeps: a digit follows it.
+  const std::vector<std::string> &reservations() const noexcept { return reserved_; }
+  static bool reserved_by(std::span<const std::string> prefixes, std::string_view key) noexcept;
   /// How `key` ended, or null while it is open.
   const channel_end *end_of(const std::string &key) const noexcept;
   /// Whether only the host sends on `key` (channel_flow_policy::host_sends).

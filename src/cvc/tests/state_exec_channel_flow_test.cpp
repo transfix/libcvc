@@ -1458,6 +1458,38 @@ TYPED_TEST(ChannelFlow, ACancelledHostSendIsForgottenAndTheNextGoesOn) {
   EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).bytes, 7u);
 }
 
+// A host lets its own parked send go whatever the room, as when the program it speaks for has ended
+// and its reader may never come. It is queued past the capacity, in its turn among what is queued,
+// counted and copied as any other; what is parked behind it waits on.
+TYPED_TEST(ChannelFlow, AHostsParkedSendMayGoPastTheCapacity) {
+  channel_flow_policy copied{5, true, channel_full::wait};
+  copied.copies = {this->key("log")};
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), copied));
+  HostEnd host;
+  this->sched.host_send(this->key("p"), host_text("12345"), nullptr);
+  const host_send_result last =
+      this->sched.host_send(this->key("p"), host_text("the rest"), host.sent("last"));
+  const host_send_result behind =
+      this->sched.host_send(this->key("p"), host_text("ab"), host.sent("behind"));
+  ASSERT_EQ(last.what, sent_kind::parked);
+  ASSERT_EQ(behind.what, sent_kind::parked);
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("other"), last.ticket));
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("p"), 0));
+  EXPECT_TRUE(this->sched.admit_host_send(this->key("p"), last.ticket));
+  EXPECT_FALSE(this->sched.admit_host_send(this->key("p"), last.ticket)) << "once";
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:last"}));
+  const channel_stats s = this->sched.get_channel_stats(this->key("p"));
+  EXPECT_EQ(s.bytes, 13u);
+  EXPECT_EQ(s.sent, 2u);
+  EXPECT_EQ(s.senders, 1u);
+  EXPECT_EQ(this->sched.pending_message_count(this->key("log")), 2u);
+  const int r =
+      this->start(R"S((json-encode (list (msg-recv "p") (msg-recv "p") (msg-recv "p"))))S");
+  this->run();
+  EXPECT_EQ(this->text(r), R"(["12345","the rest","ab"])");
+  EXPECT_EQ(host.told, (std::vector<std::string>{"taken:last", "taken:behind"}));
+}
+
 // A host's send on a key with no policy keeps today's cap and makes no state (R8); on a `drop` one
 // it is dropped and counted, on a `refuse` one refused and counted. None of them waits.
 // A host's tee makes its copies itself: each is one hop, whatever the channel it goes to copies.

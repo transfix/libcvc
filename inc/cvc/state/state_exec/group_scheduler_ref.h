@@ -75,6 +75,7 @@ public:
   host_send_result host_send(const std::string &key, value_t msg, host_sent_fn done) override;
   host_send_result host_send_copy(const std::string &key, value_t msg, host_sent_fn done) override;
   bool cancel_host_send(const std::string &key, std::uint64_t ticket) override;
+  bool admit_host_send(const std::string &key, std::uint64_t ticket) override;
   host_receive_result host_receive(const std::string &key, host_take_fn take) override;
   bool cancel_host_receive(const std::string &key, std::uint64_t ticket) override;
   bool post_call(std::function<void(scheduler_base &)> fn) override;
