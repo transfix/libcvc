@@ -159,8 +159,12 @@ imports phast and copies none of it.
    - Measured on the four-DGU chain: the fit's forecasts are 0.29 mV / 26 mA / 22 mA at 0.5 s
      (Table 8: 0.36 mV / 26 mA / 25 mA), and a symmetric cycle loses one rank. No certificate is
      wrong; voltage-only queries are mostly inconclusive, full-state ones certify.
-   - pycvc: `fit_history`, `card`, `ph_rank`. Still to do: a `cvc ph query` subcommand (it needs
-     a query file format); the paper's analytic bounds (Prop. F.7/F.8) in place of sampled ones.
+   - pycvc: `fit_history`, `card`, `ph_rank`. Done: the query file format
+     "cvc-ph-query/1" (`parse_query`, `query_json`, `run_query`, query_io.h). Still to do: the
+     `cvc ph query` subcommand over it; the analytic bounds' remaining terms (the transition's error against the continuous
+     flow and law mismatch, outward-rounded). Done: `analytic_bounds`, `analytic_score_differences`
+     and `certify_differences` (Prop. F.8, query_bounds.h) and `blockwise_bounds` (Prop. F.7) for
+     affine systems.
 4. **Training (merged, #1560): native, Joe's choice (2026-11-26).**
    - `cvc/ph/ad.h`: a reverse-mode tape owned by the caller.
    - `cvc/ph/train.h`:
@@ -305,7 +309,17 @@ for the lab, ahead of C-PHAST's half of it:
 - pycvc `legged_robot` and `legged_plant`, and `examples/legged/go2_lab.py` (walk, push,
   the push-limit table).
 
-Still to come: the decision points, candidate rollouts and action cards; the composition
+**Built so far: the microgrid lab** (`docs/PH_COMPOSE.md`, "The microgrid lab";
+`cvc/ph/microgrid_lab.h`). The lab loop on the physics-free scene, with the finely integrated
+reference network as the truth: the state estimated from noisy bus voltages, the candidates
+(a DGU added at bus 0 or bus 2) rolled out, carded and ranked with sampled bounds, the choice
+executed in the truth and every candidate run there for evaluation, then predicted against
+actual per channel, every certificate checked against the truth, and the model's per-step
+books against the truth's. `cvc ph lab microgrid [--seed N] [--json]`; `ph_lab_test`.
+Not yet: an Ariadne scene drawing the predicted future over the actual one, and candidates
+beyond the added DGU (input steps, removed lines).
+
+Still to come: the Go2's decision points, candidate rollouts and action cards; the composition
 demos; the gym's scenario registry; the Jolt world around the robot.
 
 **What it depends on**

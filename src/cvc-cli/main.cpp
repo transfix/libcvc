@@ -86,6 +86,7 @@
 #include <cvc/ph/go2_push.h>
 #include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
+#include <cvc/ph/microgrid_lab.h>
 #include <cvc/ph/se2_train.h>
 #include <cvc/ph/train.h>
 #include <cvc/physics/g1_walker.h>
@@ -5013,7 +5014,11 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "  go2-push <model>    the Go2 push study (C-PHAST Fig. 6, native; needs MuJoCo): MuJoCo's\n"
       "                      Go2 pushed under its stance servos, and the floating Go2's forecast\n"
       "                      from the measured state, joint by joint, with both energy books;\n"
-      "                      one JSON line per --pushes value, a summary on stderr\n\n"
+      "                      one JSON line per --pushes value, a summary on stderr\n"
+      "  lab microgrid       the C-PHAST lab loop on the four-DGU chain: estimate its state from\n"
+      "                      noisy bus voltages, card and rank adding a DGU at bus 0 or bus 2,\n"
+      "                      execute the choice in the truth (RK4 at dt / 16) and compare the\n"
+      "                      predicted future with the actual one (--seed, --noise, --json)\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
@@ -5034,7 +5039,7 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg or go2-push")
+    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg, go2-push or lab")
     ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write; go2-push: the Go2's scene.xml)")
     ("x0", po::value<std::string>(&x0s), "simulate: the start state, comma separated (default zeros)")
     ("physical", po::value<std::string>(&physical), "simulate: the start as every block's efforts instead (a DGU's v and i, a line's i), mapped to its state")
@@ -5050,7 +5055,9 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("tol", po::value<double>(&tol)->default_value(1e-6), "simulate: Picard tolerance")
     ("csv", po::value<std::string>(&csv), "simulate: write t, the state, H and the books per step")
     ("samples", po::value<int>(&samples)->default_value(100), "check: random states")
-    ("seed", po::value<unsigned>(&seed)->default_value(1), "check: their seed")
+    ("seed", po::value<unsigned>(&seed)->default_value(1), "check: their seed; lab: the scenario's")
+    ("noise", po::value<double>()->default_value(0.005), "lab: the measured voltages' noise (V)")
+    ("json", po::bool_switch(), "lab: print one JSON object instead of the report")
     ("scale", po::value<double>(&scale)->default_value(1.0), "check: their standard deviation")
     ("updates", po::value<int>(&updates)->default_value(2000), "train-dgu: combined-loss updates (the paper: 100000, or 75000 after the constraint-first ones)")
     ("constraint-first", po::value<int>(&constraint_first)->default_value(0), "train-dgu: constraint-only updates before them (the paper's staged schedule: 25000)")
@@ -5202,6 +5209,19 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     out << cvc::ph::system_json(g.system) << "\n";
     std::cout << cvc::ph::describe(g.system) << "  wrote " << file << "\n";
     return 0;
+  }
+  if (op == "lab") {
+    if (file != "microgrid")
+      throw std::invalid_argument("lab: '" + file + "' (the lab scene is microgrid)");
+    cvc::ph::microgrid_lab_scenario sc;
+    sc.seed = seed;
+    sc.noise = vm["noise"].as<double>();
+    const cvc::ph::microgrid_lab_result r = cvc::ph::run_microgrid_lab(sc);
+    if (vm["json"].as<bool>())
+      std::cout << cvc::ph::lab_json(r) << "\n";
+    else
+      std::cout << cvc::ph::lab_report(r);
+    return r.wrong_orders == 0 && r.wrong_feasibility == 0 ? 0 : 1;
   }
   if (op == "arm") {
     const cvc::ph::arm_params p;

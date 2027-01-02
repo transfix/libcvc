@@ -220,6 +220,76 @@ match is in magnitude, not to the digit. Further results:
 - Measuring the full state, it picked the best in 4 of 4 and certified 1.
 - No certificate was wrong.
 
+### Query files
+
+A whole query can be one JSON file, format `cvc-ph-query/1` (query_io.h): the actual `system` (a
+`cvc-ph-system/1` path, relative to the file, or inline), the frozen `step` (`dt`, `substeps`,
+`scheme`), the measured `history` (`inputs` per step, or one `input` held for `steps`; the
+`sample_steps`, the readout `channels` and one row of `samples` per sample step), the `fit`
+(`space`, `prior_mean`, `prior_scale`, `noise`, `noise_floor`, `max_evals`, `max_optimality`), the
+`candidates` (each a `name`, an optional `system`, the `added` blocks' states by name, and its
+`inputs`, one row held or one per step), the horizon `steps`, the `card` entries (`name`, `kind`,
+`channels`), the `limits` (`entry`, `bound`, `upper`), the `objective` (`entries`, `weights`,
+`scales`) and the `bounds` (`kind` sampled or none, `draws`, `seed`, `sigmas`, `refine`).
+`run_query` runs the four steps on it exactly as calling them directly does (ph_query_io_test
+checks the ranking on the four-DGU chain), and `query_report` / `query_report_json` print the fit,
+each card with its bounds and the ranking pair by pair. `run_query` abstains (no best, no order,
+and `abstained` says why) when the fit's estimate is not admitted, or when sampled bounds hold no
+posterior draw, since such bounds leave out the estimate's error. With `bounds` kind none every
+bound is zero, and the reports call an order "nominal", not certified. The reader rejects unknown
+and repeated keys, wrong types, non-finite numbers, out-of-range counts, sampled bounds with no
+draws and wrong lengths, naming the key. A `cvc ph query` subcommand over it is still to do.
+
+### Analytic bounds
+
+`query_bounds.h` gives bounds that hold over a whole start box, not only for the draws, when the
+system is affine (linear laws through the frozen transition). The start is
+`x0(v) = center + D v`, `v` in `[-1, 1]^m` (`box_from_radii`, or `box_from_fit` from the fit's
+Laplace posterior). Then:
+
+- `analytic_bounds` returns the same `card_bounds` as `sampled_bounds`: each readout channel is
+  affine in `v`, so it lies in its nominal value plus or minus the sum of `|T_ij|`; the loss, work
+  and residual are quadratic, enclosed by the monomial enclosure (Eq. 198).
+- `analytic_score_differences` is Proposition F.8: with a quadratic score (energy totals only),
+  `J_a - J_b` is enclosed from the subtracted coefficients over the shared box, keeping the
+  rewiring term. `certify_differences` orders a ranking's pairs with them (Eq. 200, 201). The
+  differences cover the model only: when the ranking's bounds include mismatch or refine terms,
+  pass each candidate's `model_error` so both intervals enclose the same quantity; without it the
+  certificate holds for the model alone. On the linear four-DGU chain with a 0.02 box, 7 candidates (one rewired): the separate intervals order
+  0 of 21 pairs, the paired differences 16.
+- `blockwise_bounds` is Proposition F.7: `b_{k+1} = P b_k + d` per block, with the caller's model
+  defect `d`, for readout entries.
+
+A nonlinear law, a non-quadratic score or a misshaped box throws. Not covered: the transition's
+error against the continuous flow and law mismatch (add `sampled_bounds`' terms, or `d`), outward
+rounding, and intersample values.
+
+## The microgrid lab
+
+`cvc/ph/microgrid_lab.h` runs the C-PHAST lab loop (roadmap Phase 6) on the DC microgrid, the
+physics-free scene. The truth is the four-DGU chain with the reference DGU law, integrated
+finely (RK4 at `dt / 16`); the model is the split step at `dt` with the same laws. A run
+(`run_microgrid_lab`, a `microgrid_lab_scenario`: seed, voltage noise, window, horizon,
+candidate buses, the peak line-current limit):
+
+1. measures the truth's bus voltages over one second, with seeded Gaussian noise, and
+   estimates the present state with `fit_history`;
+2. rolls out each candidate (the same DGU and a 0.4 ohm line added at bus 0 or bus 2) in the
+   model, cards it (peak line current, voltage range, loss, work), bounds the card with
+   `sampled_bounds` (starts from the fit's posterior at 2 sigma, plus the transition's error
+   against RK4 at `dt / 8`), and ranks the candidates: the peak line current under the limit,
+   then the lowest loss;
+3. executes the ranking's best in the truth, from the true state, and runs every other
+   candidate there too, for evaluation;
+4. reports predicted against actual per channel group (RMSE and peak error of the bus
+   voltages, DGU currents and line currents), whether each certified pairwise order and each
+   certified feasibility verdict holds in the truth, the choice's true regret, and the model's
+   per-step books (loss, work, residual) against the truth's summed over its substeps.
+
+`lab_report` prints it; `lab_json` gives one JSON object. A certificate that the truth
+contradicts is a failure: `cvc ph lab microgrid` exits 1, and `ph_lab_test` checks that none
+occurs over several seeds.
+
 ## Training
 
 `cvc/ph/train.h` fits a component law's parameters natively, with gradients from the tape in
@@ -697,6 +767,7 @@ cvc ph arm arm.json [--train-n 4] [--test-n 2,3,4,5,6,8] [--arm-train 200] [--ar
     [--arm-steps 200] [--context 5] [--horizon 50] [--observer fit|fd] [--data-seed 1]
 cvc ph leg leg.json [--leg FL|FR|RL|RR] [--load 20] [--stiffness 2e4] [--contact-damping 2e5] \
     [--clearance 0.02] [--dt 5e-4] [--order inputs_with_coupling]
+cvc ph lab microgrid [--seed 1] [--noise 0.005] [--json]
 cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.5,1,1.5,2.25,3] \
     [--axis y|x] [--forecast 0.48] [--substeps 4] [--no-dry-friction] [--no-body-contacts]
 ```
@@ -712,6 +783,9 @@ cvc ph go2-push <deps>/share/mujoco-menagerie/unitree_go2/scene.xml [--pushes 0.
 - `arm` runs the count-transfer study ("Mechanics") and writes the fitted arm at `--train-n`.
 - `leg` drops a Go2 leg on a test rig onto compliant ground under a foot load, prints the books
   and the ground's force, and writes the system.
+- `lab microgrid` runs the microgrid lab ("The microgrid lab"): `--seed` picks the scenario,
+  `--noise` the voltage noise (V, default 0.005), `--json` prints one JSON object. It exits 1
+  when the truth contradicts a certificate.
 - `go2-push` runs the Go2 push study ("The Go2 push study") for each push: one JSON line each on
   stdout, a line of summary each on stderr. It needs a libcvc built with MuJoCo.
 
