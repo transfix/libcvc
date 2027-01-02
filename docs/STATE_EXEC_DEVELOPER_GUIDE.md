@@ -2965,10 +2965,10 @@ cvc::state_exec::run_with_stdio(sched, pump, edge, nullptr, [&] {
 `cvc exec` runs its script this way. The script's `print`, `eprint`, `read-line` and `msg-*` on
 the three names are the command's fds 0, 1 and 2, its children's too. `--stdin bytes` gives
 bytes chunks instead of lines, and `--stdio-raw` writes controls to a terminal unescaped. Its
-result line, and what it says on stderr (the proc-run summary, the reports of
-[Gotcha 12.7](#127-msg-recv-suspends-the-process)), go through the edge after what the
-script wrote. A stdout whose reader has gone makes the exit status 1: a `print` raises, and a
-result line that finds the reader gone is said on stderr.
+result line, the usage `parse-args` ends a run with, and what it says on stderr (the proc-run
+summary, the reports of [Gotcha 12.7](#127-msg-recv-suspends-the-process)), go through the edge
+after what the script wrote. A stdout whose reader has gone makes the exit status 1: a `print`
+raises, and a result line or a `--help` usage that finds the reader gone is said on stderr.
 
 A process with a binding can't be migrated, or snapshotted by its host (`scheduler::snapshot`,
 `async_scheduler::snapshot` and `snapshot_family`), yet (`move_refusal::channel_flow`): a
