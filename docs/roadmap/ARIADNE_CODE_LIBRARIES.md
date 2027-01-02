@@ -10,8 +10,9 @@ documentation, it says so, and section 14 lists what is unverified.*
 *Revised 2027-01-01 after Joe's first review. He asked for imports by name, with no file
 extension, from a library path of several directories that flags, the environment and a live
 state setting give. A library kept elsewhere is still imported by a path relative to the importer.
-Sections 6.2 and 6.3 now say so, and LIB-Q17 to LIB-Q19 ask about the details. None of section 12's
-questions is answered yet.*
+Sections 6.2 and 6.3 now say so, and LIB-Q17 to LIB-Q19 asked about the details. The same day he
+answered LIB-Q19: a document names its own directories with `library_path:`, and the working
+directory is never searched. Section 12's other questions are open.*
 
 ## 0. What is asked
 
@@ -91,7 +92,8 @@ The project's rules hold throughout:
     `lib/` directory under each component directory, where installed packages go.
   - Each import by name reads it when it runs, so a change takes effect at the next import.
   - No document can write it (§7.3); the host, an operator and a `cvc exec` program can.
-  - A document may put directories of its own first, with `library_path: [lib]` (LIB-Q19).
+  - A document may put directories of its own first, with `library_path: [lib]`. The working
+    directory is never searched (LIB-Q19, decided).
 
 - **One instance per app.** The app's library table reads each library once and runs its
   definitions once, in a scope of its own, then freezes that scope as the standard library's is.
@@ -579,9 +581,12 @@ import units "cvcpkg://cvc/units@2.1.0+cvc.1/units.clew"
      data directory's. Installed code packages are there (6.8). The browser build's is its
      embedded component library's `lib/`.
 
-  The host writes each directory as an absolute path. One that does not exist is kept, and
-  skipped when searched. An entry written later as a relative path is searched against the
-  working directory, as `cvc://`'s `.` is.
+  The host writes each directory as an absolute path. A relative `--lib-path` or
+  `CVC_ARIADNE_LIB_PATH` entry is made absolute once, at start, against the working directory, as
+  any command-line path is: whoever started the host named it. One that does not exist is kept,
+  and skipped when searched. An entry written later must be absolute too. A relative one is
+  skipped when searched, and `ari lib path` flags it, so no lookup depends on the directory a host
+  was started in (LIB-Q19).
 - **Read at each lookup, so it is live.** The resolver reads the node each time it looks a name
   up: at load for a document's `import:` and a script's head, and when a run-time import runs.
   A change takes effect at the next import, as a change to `sys.data.cvcpkg.registry` does at the
@@ -596,7 +601,7 @@ import units "cvcpkg://cvc/units@2.1.0+cvc.1/units.clew"
   lets clients write its state tree refuses their writes under `sys.ariadne.libraries` (LIB-S8).
   Whoever writes the path chooses the code behind every import by name, which is why it is the
   host's.
-- **A document's own directories** (LIB-Q19).
+- **A document's own directories** (LIB-Q19, decided 2027-01-01).
   - A document may list directories of its own, relative to itself, in `library_path:`. They are
     searched before the app's path, for the document's import graph (its imports, and theirs), and
     for no other document.
@@ -604,9 +609,11 @@ import units "cvcpkg://cvc/units@2.1.0+cvc.1/units.clew"
     absolute), and the files found pass `sandbox_uri_refusal` as a relative import does.
   - A mount's graph uses its own document's `library_path:`.
   - A script has no such key. It uses `--lib-path`, the environment, or a path.
-- **The working directory is not on the path.** Python put the script's directory first, then
-  added `-P` and `PYTHONSAFEPATH` (3.11) to leave it out. A name should not find other code
-  because a host was started somewhere else.
+- **The working directory is never on the path** (LIB-Q19). Python put the script's directory
+  first, then added `-P` and `PYTHONSAFEPATH` (3.11) to leave it out. A name should not find other
+  code because a host was started somewhere else.
+  - Nor is the document's own directory, or the script's. A document that wants its directory
+    searched says so, with `library_path: [.]`; a script passes `--lib-path`.
 - **Finding a name.** A name is a dotted symbol, `geo` or `cvc.geo.rings`. Each segment is a
   letter, then letters, digits, `_` and `-`; any other segment refuses the import, naming it. For
   `a.b.c`, each directory `D` of the path is searched in order, for:
@@ -1045,7 +1052,7 @@ LIB-1 fixes the two new values.
   - no document can write it (§7.3);
   - a host that lets clients write its state tree refuses their writes under
     `sys.ariadne.libraries`, and LIB-1 checks each host that does;
-  - the working directory is not on it;
+  - the working directory is never on it, and later relative entries are skipped (LIB-Q19);
   - a document's `library_path:` changes its own graph only;
   - `ari lib which` shows what a name finds and what it hides.
 
@@ -1074,7 +1081,7 @@ LIB-1 fixes the two new values.
 | **LIB-Q16** | Where this is tracked | (a) state-exec-lang, where this design is recorded; (b) the same, with LIB-7's and LIB-8's cvcpkg parts also in the cvcpkg workstream | **(b)** |
 | **LIB-Q17** | A name, or a path without its extension, that more than one file could answer | (a) the path as written and with `.clew`, `.sx` and `.ari`: within one directory exactly one may exist, or the import refuses, and the first directory of the path that has one wins; (b) a fixed order, `.clew` first, the first found wins; (c) `.clew` only | **(a)**: a name then means one file, and a second dialect's copy beside it is an error, not a silent choice (6.3) |
 | **LIB-Q18** | Which file a directory's name finds | (a) `cvc/geo/geo.clew`, named as its directory is; (b) `cvc/geo/main.clew` (Racket's `main.rkt`; Python's `__init__.py` and Node's `index.js` are the same idea); (c) no directory form: `cvc.geo` is `cvc/geo.clew` only | **(a)**: a package's libraries stay in its own directory (6.8), and every file is named for its library |
-| **LIB-Q19** | What adds directories to the path besides flags, the environment and the state tree | (a) a document's `library_path:`, relative to it and searched first for its own import graph, and never the working directory; (b) the working directory's `lib/`, last, as `cvc://` searches `.` last; (c) the outermost document's or script's own directory, first (Python's script directory) | **(a)**: a project names its directories once, in the document, and no import changes with the directory a host starts in; Python added `-P` to undo (c) (6.3) |
+| **LIB-Q19** | What adds directories to the path besides flags, the environment and the state tree | (a) a document's `library_path:`, relative to it and searched first for its own import graph, and never the working directory; (b) the working directory's `lib/`, last, as `cvc://` searches `.` last; (c) the outermost document's or script's own directory, first (Python's script directory) | **Decided 2027-01-01: (a).** Joe: "use the document library_path key, not the working directory". A project names its directories once, in the document, and no import changes with the directory a host starts in; Python added `-P` to undo (c) (6.3) |
 
 ## 13. Phases
 
@@ -1083,7 +1090,7 @@ Sizes are engineer-days, for ordering and comparing, as in ARIADNE_STDIO.md sect
 | Phase | Content | Needs | Size |
 |---|---|---|---|
 | **LIB-0** | This document | — | 1 |
-| **LIB-1** | Instances in documents. The app's library table on `cvc::app`; the definitions-only check; making an instance and freezing it; `.clew` and `.sx` library files; `import:`'s `lib:`, `as:`, `only:`, `rename:` and `optional:`; the import scope and qualified bindings in every program's scope; the alias and clash rules; cycles refused. The library path: `sys.ariadne.libraries.path`, filled from `--lib-path`, `CVC_ARIADNE_LIB_PATH` and the component directories' `lib/`, read at each lookup; a document's `library_path:`; extensions found; the exact-case match; the refusal of writes from clients. The schema, ARIADNE_SPEC.md §2.3, §4.4 and §8.2, the guide. Loader and runtime tests, a multi-app test with two paths, a test that changes the path live, and TSan on shared instances | LIB-Q1, Q2, Q5, Q6, Q15, Q17-Q19 | 8-12 |
+| **LIB-1** | Instances in documents. The app's library table on `cvc::app`; the definitions-only check; making an instance and freezing it; `.clew` and `.sx` library files; `import:`'s `lib:`, `as:`, `only:`, `rename:` and `optional:`; the import scope and qualified bindings in every program's scope; the alias and clash rules; cycles refused. The library path: `sys.ariadne.libraries.path`, filled from `--lib-path`, `CVC_ARIADNE_LIB_PATH` and the component directories' `lib/`, read at each lookup; a document's `library_path:`; extensions found; the exact-case match; the refusal of writes from clients. The schema, ARIADNE_SPEC.md §2.3, §4.4 and §8.2, the guide. Loader and runtime tests, a multi-app test with two paths, a test that changes the path live, and TSan on shared instances | LIB-Q1, Q2, Q5, Q6, Q15, Q17, Q18 (Q19 is decided) | 8-12 |
 | **LIB-2** | Scripts. Static `import` forms at the head of a `cvc exec` script, by name and by path; `cvc exec --lib-path`; paths relative to the script's file; `cvc exec`'s errors and exit status; pycvc's `Exec.run` with a base directory and a `lib_path`. CLEW.md's and the corpus's paired examples | LIB-1; LIB-Q7 | 3-5 |
 | **LIB-3** | Grants. A library's `requires`; an import's `grants:` and `deny:`; the gate, with its forwarders and refusals; `has?` in a library; the load-time scan of library calls; the §11.7 family names; the escape tests of LIB-S3; a sandboxed importer | LIB-1; LIB-Q3 | 6-9 |
 | **LIB-4** | The lint. Library summaries; qualified names in `static_channel_refs`' table; literal channels named with their library; the `requires:` scan skipping imported names; the isolation check | #2202 merged; LIB-1 | 3-4 |
