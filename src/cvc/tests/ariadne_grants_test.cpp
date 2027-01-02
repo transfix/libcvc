@@ -27,6 +27,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h> // a channel's queue
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1924,4 +1925,276 @@ TEST(AriadneGrantsRuntime, TwoAppsKeepTheirOwnFocus) {
     EXPECT_EQ(oa, "") << a_first;
     EXPECT_EQ(ob, "") << a_first;
   }
+}
+
+// ── what an application gives its modules, when its text changes (docs/ARIADNE.md §6.8, §7.4) ────
+
+namespace {
+// A module that draws what it was granted as `shared`, under its own label. Its init: counts its
+// runs, so a test sees that it ran once.
+std::string module_doc(const std::string &label, const std::string &more = std::string()) {
+  return "meta: { name: " + label +
+         ", min_libcvc: \"0.0.0\" }\n"
+         "init: (state-set \"inits\" (str-concat (if (is-null (state-get \"inits\")) \"\" "
+         "(state-get \"inits\")) \"x\"))\n"
+         "root:\n  - text: " +
+         label + "\n    bind: shared\n" + more;
+}
+
+// An application with two keys and a module, loaded with `grants` (its link: or channels:).
+std::string giving(const std::string &module, const std::string &grants) {
+  return "meta: { name: Giver, min_libcvc: \"0.0.0\" }\n"
+         "state: { a: first, b: second }\n"
+         "root:\n  - load: " +
+         module + "\n    as: kid\n" + grants;
+}
+
+const char *const kToA = "    link: {shared: {to: a, mode: ro}}\n";
+const char *const kToB = "    link: {shared: {to: b, mode: ro}}\n";
+
+struct GivingShell {
+  const TempPath dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  FocusBackend be;
+  explicit GivingShell(const std::string &name) : dir(name) {
+    const fs::path shell =
+        write_doc(dir, "shell.ari",
+                  "meta: { name: Shell, min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: apps\n");
+    art.set_backend(be);
+    art.load(shell.string());
+  }
+  ~GivingShell() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  Runtime &rt() { return art.runtime(); }
+  static std::string at(const std::string &in) { return "ui.shell.includes." + in; }
+  // The entry `as` shows `file`, once it is open.
+  bool open(const std::string &as, const std::string &file) {
+    const fs::path dir_path = dir;
+    put(app, "ui.shell.apps." + as + ".uri", (dir_path / file).generic_string());
+    return pump_until(rt(), [&] { return peek(app, "ui.shell.apps." + as + ".status") == "open"; });
+  }
+  bool close(const std::string &as) {
+    put(app, "ui.shell.apps." + as + ".uri", "");
+    return pump_until(rt(),
+                      [&] { return peek(app, "ui.shell.apps." + as + ".status") == "closed"; });
+  }
+  // `file` changed on disk, as the host's watch sees it. Nothing is drawn yet.
+  void rewrite(const std::string &file, const std::string &text) {
+    const fs::path p = static_cast<fs::path>(dir) / file;
+    const auto was = fs::last_write_time(p);
+    std::ofstream(p, std::ios::binary | std::ios::trunc) << text;
+    fs::last_write_time(p, was + std::chrono::seconds(5));
+  }
+  // ... and the one frame that reads it again: what is drawn in it is what its grants gave it.
+  void reload_in_one_frame() {
+    EXPECT_TRUE(art.reload_if_changed());
+    be.texts.clear();
+    pump(rt(), 1);
+  }
+  // Where the node at `path` links to, under the shell's includes, or "" when it is no link.
+  std::string link_of(const std::string &in) {
+    const cvc::state *n = cvc::state::instance(app).findDescendant(at(in));
+    return n && n->isLink() ? n->linkTarget() : std::string();
+  }
+  // What a program of the module at `in` reads at `key`.
+  std::string reads(const std::string &in, const std::string &key = "shared") {
+    EXPECT_EQ(run_in(rt(), in,
+                     "(state-set \"saw\" (if (is-null (state-get \"" + key +
+                         "\")) \"\" (state-get \"" + key + "\")))"),
+              "");
+    return peek(app, at(in) + ".saw");
+  }
+  std::size_t queued(const std::string &channel) {
+    return app.exec_scheduler().get_channel_stats(at(channel)).queued;
+  }
+};
+} // namespace
+
+// An application's file changes: its module holds what the new text grants it from the frame that
+// reads it, a target that moved and a grant that went. Its state stays and its init: ran once.
+TEST(AriadneAppGrants, AReloadedApplicationsModuleHoldsTheNewTextsGrants) {
+  GivingShell s("ariadne_app_grants_reload");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", kToA));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  pump(s.rt());
+  ASSERT_TRUE(s.be.drew("Kid: first"));
+  ASSERT_EQ(run_in(s.rt(), "a.includes.kid", "(state-set \"kept\" \"mine\")"), "");
+
+  s.rewrite("a.ari", giving("kid.ari", kToB));
+  s.reload_in_one_frame();
+  EXPECT_TRUE(s.be.drew("Kid: second"));
+  EXPECT_FALSE(s.be.drew("Kid: first")) << "the old grant was drawn after the reload";
+  EXPECT_EQ(s.reads("a.includes.kid"), "second");
+
+  s.rewrite("a.ari", giving("kid.ari", ""));
+  s.reload_in_one_frame();
+  EXPECT_FALSE(s.be.drew("Kid: first"));
+  EXPECT_FALSE(s.be.drew("Kid: second")) << "a grant the new text has not is still live";
+  EXPECT_EQ(s.link_of("a.includes.kid.shared"), "");
+  EXPECT_EQ(s.reads("a.includes.kid"), "");
+
+  s.rewrite("a.ari", giving("kid.ari", kToA)); // and given again
+  s.reload_in_one_frame();
+  EXPECT_TRUE(s.be.drew("Kid: first"));
+  EXPECT_EQ(peek(s.app, s.at("a.includes.kid.kept")), "mine");
+  EXPECT_EQ(peek(s.app, s.at("a.includes.kid.inits")), "x") << "a reload is no reopen";
+}
+
+// A grant made read-only by the new text takes no more writes.
+TEST(AriadneAppGrants, AReloadThatMakesAGrantReadOnlyEndsItsWrites) {
+  GivingShell s("ariadne_app_grants_mode");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", "    link: {shared: {to: a, mode: rw}}\n"));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  ASSERT_EQ(run_in(s.rt(), "a.includes.kid", "(state-set \"shared\" \"written\")"), "");
+  ASSERT_EQ(peek(s.app, s.at("a.a")), "written");
+  s.rewrite("a.ari", giving("kid.ari", kToA));
+  s.reload_in_one_frame();
+  EXPECT_EQ(s.link_of("a.includes.kid.shared"), s.at("a.a"));
+  run_in(s.rt(), "a.includes.kid", "(state-set \"shared\" \"again\")");
+  EXPECT_EQ(peek(s.app, s.at("a.a")), "written") << "written through a read-only grant";
+}
+
+// A module's own modules: what its text grants them, when that text or the application's changes.
+TEST(AriadneAppGrants, AReloadReachesAModuleInsideAModule) {
+  GivingShell s("ariadne_app_grants_nested");
+  const auto mid = [](const std::string &link) {
+    return module_doc("Mid", "  - load: leaf.ari\n    as: leaf\n" + link);
+  };
+  const std::string passed = "    link: {shared: {to: shared, mode: ro}}\n";
+  write_doc(s.dir, "leaf.ari", module_doc("Leaf"));
+  write_doc(s.dir, "mid.ari", mid(passed));
+  write_doc(s.dir, "a.ari", giving("mid.ari", kToA));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  pump(s.rt());
+  ASSERT_TRUE(s.be.drew("Mid: first"));
+  ASSERT_TRUE(s.be.drew("Leaf: first"));
+
+  s.rewrite("a.ari", giving("mid.ari", kToB)); // the outer grant moves: the inner one follows
+  s.reload_in_one_frame();
+  EXPECT_TRUE(s.be.drew("Mid: second"));
+  EXPECT_TRUE(s.be.drew("Leaf: second"));
+  EXPECT_FALSE(s.be.drew("Leaf: first"));
+
+  s.rewrite("mid.ari", mid("")); // the module's own file: only what it gave goes
+  s.reload_in_one_frame();
+  EXPECT_TRUE(s.be.drew("Mid: second"));
+  EXPECT_FALSE(s.be.drew("Leaf: second"));
+  EXPECT_EQ(s.link_of("a.includes.kid.includes.leaf.shared"), "");
+  EXPECT_EQ(s.reads("a.includes.kid.includes.leaf"), "");
+  EXPECT_EQ(peek(s.app, s.at("a.includes.kid.includes.leaf.inits")), "x");
+}
+
+// Another application's grants stay, one whose id begins with the reloaded one's too.
+TEST(AriadneAppGrants, AReloadLeavesAnotherApplicationsGrants) {
+  GivingShell s("ariadne_app_grants_sibling");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "other.ari", module_doc("Other"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", kToA));
+  write_doc(s.dir, "b.ari", giving("other.ari", "    link: {shared: {to: a, mode: rw}}\n"));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  ASSERT_TRUE(s.open("ab", "b.ari")) << peek(s.app, "ui.shell.apps.ab.error");
+  pump(s.rt());
+  ASSERT_TRUE(s.be.drew("Other: first"));
+  s.rewrite("a.ari", giving("kid.ari", ""));
+  s.reload_in_one_frame();
+  EXPECT_FALSE(s.be.drew("Kid: first"));
+  EXPECT_TRUE(s.be.drew("Other: first"));
+  EXPECT_EQ(s.link_of("ab.includes.kid.shared"), s.at("ab.a"));
+  EXPECT_EQ(run_in(s.rt(), "ab.includes.kid", "(state-set \"shared\" \"still\")"), "");
+  EXPECT_EQ(peek(s.app, s.at("ab.a")), "still");
+}
+
+// A channels: grant likewise: the module's sends go where the new text says, and to its own
+// channel once it grants none.
+TEST(AriadneAppGrants, AReloadChangesAChannelGrant) {
+  GivingShell s("ariadne_app_grants_channels");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", "    channels: {out: {to: jobs, mode: rw}}\n"));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  const auto send = [&] { return run_in(s.rt(), "a.includes.kid", "(msg-send \"out\" \"x\")"); };
+  ASSERT_EQ(send(), "");
+  ASSERT_EQ(s.queued("a.channels.jobs"), 1u);
+
+  s.rewrite("a.ari", giving("kid.ari", "    channels: {out: {to: other, mode: rw}}\n"));
+  s.reload_in_one_frame();
+  EXPECT_EQ(send(), "");
+  EXPECT_EQ(s.queued("a.channels.jobs"), 1u) << "sent on the channel the old text granted";
+  EXPECT_EQ(s.queued("a.channels.other"), 1u);
+
+  s.rewrite("a.ari", giving("kid.ari", ""));
+  s.reload_in_one_frame();
+  EXPECT_EQ(s.link_of("a.includes.kid.channels.out"), "");
+  EXPECT_EQ(send(), "");
+  EXPECT_EQ(s.queued("a.channels.jobs"), 1u);
+  EXPECT_EQ(s.queued("a.channels.other"), 1u) << "sent on a channel no longer granted";
+}
+
+// Closed, its modules hold nothing. Opened again it resumes, with what its text grants by then.
+TEST(AriadneAppGrants, AnApplicationOpenedAgainGrantsWhatItsTextSaysThen) {
+  GivingShell s("ariadne_app_grants_reopen");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", kToA));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  pump(s.rt());
+  ASSERT_TRUE(s.be.drew("Kid: first"));
+  ASSERT_TRUE(s.close("a"));
+  EXPECT_EQ(s.link_of("a.includes.kid.shared"), "") << "a closed application's grant is live";
+  s.rewrite("a.ari", giving("kid.ari", ""));
+  s.be.texts.clear();
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  pump(s.rt());
+  EXPECT_FALSE(s.be.drew("Kid: first"));
+  EXPECT_EQ(s.reads("a.includes.kid"), "");
+  EXPECT_EQ(peek(s.app, s.at("a.includes.kid.inits")), "x") << "it resumes";
+}
+
+// Another document opened in the same entry: its module has the same id, and none of the grants the
+// first one's had.
+TEST(AriadneAppGrants, AnotherApplicationInTheEntryInheritsNoGrant) {
+  GivingShell s("ariadne_app_grants_entry");
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  write_doc(s.dir, "stranger.ari", module_doc("Stranger"));
+  write_doc(s.dir, "a.ari", giving("kid.ari", kToA));
+  write_doc(s.dir, "c.ari", giving("stranger.ari", ""));
+  ASSERT_TRUE(s.open("a", "a.ari")) << peek(s.app, "ui.shell.apps.a.error");
+  pump(s.rt());
+  ASSERT_TRUE(s.be.drew("Kid: first"));
+  s.be.texts.clear();
+  const fs::path c = static_cast<fs::path>(s.dir) / "c.ari";
+  put(s.app, "ui.shell.apps.a.uri", c.generic_string());
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return std::any_of(s.be.texts.begin(), s.be.texts.end(),
+                       [](const std::string &t) { return t.rfind("Stranger:", 0) == 0; });
+  }));
+  EXPECT_FALSE(s.be.drew("Stranger: first")) << "it read through the first document's grant";
+  EXPECT_EQ(s.link_of("a.includes.kid.shared"), "");
+  EXPECT_EQ(s.reads("a.includes.kid"), "");
+}
+
+// An application inside the reloaded one closes and opens again with it (4.2): its modules hold
+// what its own text grants by then.
+TEST(AriadneAppGrants, AnApplicationInsideTheReloadedOneGrantsAfresh) {
+  GivingShell s("ariadne_app_grants_inside");
+  const auto outer = [](const std::string &title) {
+    return "meta: { name: Outer, min_libcvc: \"0.0.0\" }\nroot:\n  - text: " + title +
+           "\n  - mounts: sub\n";
+  };
+  write_doc(s.dir, "kid.ari", module_doc("Kid"));
+  const fs::path inner = write_doc(s.dir, "inner.ari", giving("kid.ari", kToA));
+  write_doc(s.dir, "outer.ari", outer("one"));
+  ASSERT_TRUE(s.open("o", "outer.ari")) << peek(s.app, "ui.shell.apps.o.error");
+  put(s.app, s.at("o.sub.i.uri"), inner.generic_string());
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.drew("Kid: first"); }));
+  s.rewrite("outer.ari", outer("two"));
+  s.rewrite("inner.ari", giving("kid.ari", ""));
+  s.reload_in_one_frame();
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.drew("two"); }));
+  EXPECT_FALSE(s.be.drew("Kid: first")) << "the grant the inner text no longer has is still live";
+  EXPECT_EQ(s.link_of("o.includes.i.includes.kid.shared"), "");
+  EXPECT_EQ(s.reads("o.includes.i.includes.kid"), "");
 }

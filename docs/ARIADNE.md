@@ -9268,7 +9268,10 @@ value split at spaces (and, for
 - **Caching and hot reload.** A mount is parsed when it opens and again only when its `uri`, its
   `args` or one of its files changes: `AppRuntime::reload_if_changed` watches the mounts' files
   (`Runtime::mount_sources`) beside the document's. A mount parsed again keeps its `on_tick:`
-  resident when the program is the same, as a static `load:` does on a reload.
+  resident when the program is the same, as a static `load:` does on a reload. What it grants the
+  modules it loads (`link:`, `channels:`, §7.4) is what its new text says, from the frame that
+  draws it: a grant the text no longer has goes. A mount that closes takes those grants with it, so
+  what opens in its entry next inherits none.
 - **What may be mounted.** Any local file or URL, unless `allow:` lists URI prefixes (literally,
   or `{ bind: <key> }`: the key's children's values, or its own). A local prefix is relative to
   the slot's document. Local paths are compared in canonical form, the form the document's own
@@ -9896,7 +9899,8 @@ At reconcile, `wire_holes` ([`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)) pla
 transparent link at `resolve_bind(sub_prefix, name)` pointing to
 `resolve_bind(parent_prefix, target)`, with writability set from the mode. Reads see
 through the link; a read-only hole keeps writes local to the module. Holes are torn down
-(`clearLink`) and re-planted every reconcile, so a re-mount can never inherit a stale grant.
+(`clear_holes`) and re-planted every reconcile, and those under a `mounts:` entry when its
+document is parsed again or closes (§6.8), so a re-mount can never inherit a stale grant.
 
 A hole grants the target's whole subtree, not only the node it names. With
 `link: {tree: search.res}`, the module's `bind: tree.packages.0.name`,

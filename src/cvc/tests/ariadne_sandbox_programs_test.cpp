@@ -1385,6 +1385,62 @@ root:
   EXPECT_EQ(in[9], ".counter");
 }
 
+// ... and when its text changes: what it grants its module by then reaches its process, a target
+// that moved and a grant that went, its resident running on.
+TEST_F(Programs, AReloadChangesItsModulesGrantsInItsProcess) {
+  const auto doc = [](const std::string &link) {
+    return std::string(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { a: first, b: second }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+  - load: ./inner.ari
+    as: inner
+)") + link;
+  };
+  write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+on_tick: |
+  (state-set "rpid" (self-pid))
+  (state-set "seen" (str-concat "[" (if (is-null (state-get "shared")) "" (state-get "shared")) "]"))
+root:
+  - text: inner
+)");
+  for (const bool own : {false, true}) {
+    Shell s(dir, own);
+    s.load();
+    ASSERT_TRUE(s.open(doc("    link: {shared: {to: a, mode: ro}}\n")))
+        << s.status() << ": " << s.error();
+    ASSERT_EQ(bool(s.process()), own);
+    const std::string in = s.sub + ".includes.inner";
+    const auto seen = [&](const std::string &v) {
+      return s.pump_until([&] { return val(s.app, in + ".seen") == v; }, 15000);
+    };
+    ASSERT_TRUE(seen("[first]")) << val(s.app, in + ".seen");
+    const std::string rpid = val(s.app, in + ".rpid");
+    const auto p = s.process();
+    const fs::path file = dir / "apps" / "boxed.ari";
+    const auto rewrite = [&](const std::string &text) {
+      const auto was = fs::last_write_time(file);
+      std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+      fs::last_write_time(file, was + 5s); // seen as changed
+      return s.rt().reload_mounts_if_changed();
+    };
+    ASSERT_TRUE(rewrite(doc("    link: {shared: {to: b, mode: ro}}\n")));
+    EXPECT_TRUE(seen("[second]")) << own << ": " << val(s.app, in + ".seen");
+    ASSERT_TRUE(rewrite(doc("")));
+    EXPECT_TRUE(seen("[]")) << own << ": " << val(s.app, in + ".seen");
+    EXPECT_EQ(val(s.app, in + ".rpid"), rpid) << own << ": its resident runs on";
+    EXPECT_EQ(s.process(), p) << "in the same process";
+    if (own) {
+      const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+      ASSERT_TRUE(r);
+      EXPECT_TRUE(r->links().empty()) << "its process still has the link";
+    }
+  }
+}
+
 // ── SH17d-7c its streams ─────────────────────────────────────────────────────────────────────────
 
 // A stream it opens is the shell's, opened at its call: a producer here feeds it (as a camera's
