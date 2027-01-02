@@ -1171,6 +1171,21 @@ TEST(StdioFamily, AHostsOwnBindingIsLeftBehindWhenItAsks) {
   }
 }
 
+// ... but not a program that waits for a line of its host's stdin: nothing would feed, or end, that
+// read in the new home.
+using StdioFamilyReads = StdioBinding<async_scheduler>;
+TEST_F(StdioFamilyReads, AWaitOnTheHostsStdinIsNotLeftBehind) {
+  const int pid = start("(read-line)", edge_binding());
+  run();
+  ASSERT_EQ(status(pid), process_status::waiting);
+  family_options asks;
+  asks.host_stdio = true;
+  const family_check c = sched.can_snapshot(std::span<const int>(&pid, 1), asks);
+  EXPECT_EQ(c.what, move_refusal::channel_flow);
+  EXPECT_NE(c.message.find(std::string("waits on its host's ") + kIn), std::string::npos)
+      << c.message;
+}
+
 // --- the scheduler-thread core an edge drives (stdio_pump) ---
 
 template <class S> class StdioPump : public StdioBinding<S> {};

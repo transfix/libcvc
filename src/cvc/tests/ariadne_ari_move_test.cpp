@@ -33,12 +33,14 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/conference/relay_session.h>
+#include <cvc/ariadne/document_stdio.h>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/snapshot_digest.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
@@ -557,6 +559,119 @@ TEST_F(AriMove, TheWholeDocumentMovesIntoAShellThere) {
       {&dst}, [&] { return std::atoi(dst.get("includes.ticker.ticks").c_str()) >= there + 5; }));
   EXPECT_EQ(dst.get("includes.ticker.inits"), "1");
   EXPECT_NE(posted(src.app, "runs in ari at " + dst.accepting()), "");
+}
+
+namespace {
+
+// ariadne-stdio IO-3: hosts that take their documents' output, each at ends of its own.
+struct Heard {
+  std::string text; // "[mount] line", a line each
+  explicit Heard(Ari &a) {
+    a.art->set_stdio(
+        ca::line_stdio([this](se::stdio_name, const std::string &mount, std::string_view line) {
+          text += "[" + mount + "] " + std::string(line) + "\n";
+        }));
+  }
+  std::size_t lines() const {
+    return static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+  }
+};
+
+// kTicking, printing 7 each tick.
+std::string printing() {
+  std::string doc = kTicking;
+  const std::string tick = "(begin (state-set \"ticks\"";
+  doc.replace(doc.find(tick), tick.size(), "(begin (print 7) (state-set \"ticks\"");
+  return doc;
+}
+
+} // namespace
+
+// No snapshot carries a host's ends. An application whose resident prints moves all the same: what
+// it prints is heard where it runs, and under its name there.
+TEST_F(AriMove, AnApplicationWhoseOutputItsHostTakesMovesAndIsHeardThere) {
+  Ari src(dir / "src"), dst(dir / "dst");
+  ASSERT_EQ(dst.host(accepting_opts()), "");
+  ASSERT_EQ(src.host(sending_opts(dst.accepting())), "");
+  Heard here(src), there(dst);
+  src.load();
+  dst.load();
+  ASSERT_TRUE(src.open(printing())) << src.status();
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return here.lines() > 3; }));
+  src.run_own("(app-move \"boxed\")");
+  ASSERT_TRUE(pump_until(
+      {&src, &dst}, [&] { return there.lines() > 3; }, 30000))
+      << posted(src.app, "was not moved");
+  EXPECT_EQ(there.text.rfind("[includes.boxed] 7\n[includes.boxed] 7\n", 0), 0u) << there.text;
+  const std::size_t left = here.lines();
+  pump_for({&src, &dst}, 100ms);
+  EXPECT_EQ(here.lines(), left) << "nothing of it prints here";
+  EXPECT_FALSE(src.rt().stdio_waits());
+}
+
+// ... and when the move fails it is heard here, where it runs on.
+TEST_F(AriMove, AMoveThatFailsLeavesItsOutputHere) {
+  Ari src(dir / "src"), dst(dir / "dst");
+  ASSERT_EQ(dst.host(accepting_opts()), "");
+  ca::MoveHost::Options o = sending_opts(dst.accepting());
+  o.test = "corrupt";
+  ASSERT_EQ(src.host(std::move(o)), "");
+  Heard here(src);
+  src.load();
+  dst.load();
+  ASSERT_TRUE(src.open(printing())) << src.status();
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return here.lines() > 3; }));
+  src.run_own("(app-move \"boxed\")");
+  ASSERT_TRUE(pump_until({&src, &dst}, [&] { return posted(src.app, "was not moved") != ""; }));
+  EXPECT_TRUE(contains(posted(src.app, "was not moved"), "checksum mismatch"))
+      << posted(src.app, "was not moved");
+  const std::size_t before = here.lines();
+  EXPECT_TRUE(pump_until(
+      {&src, &dst}, [&] { return here.lines() > before + 3; }, 30000))
+      << "its prints went nowhere";
+}
+
+// The whole document: heard there as the mount it is there. One that failed to move keeps what its
+// channels: says of its stdout.
+TEST_F(AriMove, TheWholeDocumentsOutputMovesWithIt) {
+  const std::string flows = "channels:\n  - {channel: stdout, capacity: 8KiB, full: drop}\n";
+  for (const bool fails : {true, false}) {
+    SCOPED_TRACE(fails ? "a move that fails" : "a move");
+    const fs::path at = dir / (fails ? "fails" : "moves");
+    Ari dst(at / "dst");
+    ASSERT_EQ(dst.host(accepting_opts()), "");
+    Heard there(dst);
+    dst.load();
+    Ari src(at / "src", "ui.docs.ari");
+    ca::MoveHost::Options o = sending_opts(dst.accepting());
+    if (fails)
+      o.test = "corrupt";
+    ASSERT_EQ(src.host(std::move(o)), "");
+    Heard here(src);
+    src.load((printing() + flows).c_str(), "ticker.ari");
+    ASSERT_TRUE(pump_until({&src, &dst}, [&] { return here.lines() > 3; }));
+    EXPECT_EQ(here.text.rfind("[] 7\n", 0), 0u) << here.text;
+    src.run_own("(document-move)");
+    if (!fails) {
+      ASSERT_TRUE(pump_until(
+          {&src, &dst}, [&] { return src.quit; }, 30000))
+          << posted(src.app, "was not moved");
+      ASSERT_TRUE(pump_until({&dst}, [&] { return there.lines() > 3; }, 30000));
+      EXPECT_EQ(there.text.rfind("[includes.ticker] 7\n", 0), 0u) << there.text;
+      continue;
+    }
+    ASSERT_TRUE(pump_until({&src, &dst}, [&] { return posted(src.app, "was not moved") != ""; }));
+    EXPECT_TRUE(contains(posted(src.app, "was not moved"), "checksum mismatch"))
+        << posted(src.app, "was not moved");
+    const std::size_t before = here.lines();
+    EXPECT_TRUE(pump_until(
+        {&src, &dst}, [&] { return here.lines() > before + 3; }, 30000))
+        << "its prints went nowhere";
+    const se::channel_stats out = src.app.exec_scheduler().get_channel_stats(
+        se::resolve_channel_key("ui.docs.ari", "stdout"));
+    EXPECT_TRUE(out.declared);
+    EXPECT_EQ(out.policy.capacity, 8192u);
+  }
 }
 
 // Off by default: with no move host there is no Move to ari at, and (app-move) says why.
