@@ -47,6 +47,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -1127,6 +1128,45 @@ TEST(ProcStream, AStopAfterItsEndKeepsWhatItWrote) {
   EXPECT_EQ(r.broken(), "");
 }
 
+// Where its exit status is lost (this process ignores SIGCHLD, or another thread reaps it), its
+// number, and so its group's, may soon be another program's: a stop then waits for no grace before
+// it ends the group, though something outside it still holds an output.
+TEST(ProcStream, AStopWithALostExitStatusWaitsForNoGrace) {
+  for (const bool ignored : {true, false}) {
+    SCOPED_TRACE(ignored);
+    struct Ignore {
+      struct sigaction old = {};
+      bool on;
+      explicit Ignore(bool on_) : on(on_) {
+        struct sigaction ign = {};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        if (on)
+          sigaction(SIGCHLD, &ign, &old);
+      }
+      ~Ignore() {
+        if (on)
+          sigaction(SIGCHLD, &old, nullptr);
+      }
+    } const ignore(ignored);
+    Recorder r;
+    pr::StreamRequest req = stream_request({"hand-over", "leave", "trickle", "400", "100"});
+    req.kill_grace = 30;
+    ASSERT_TRUE(r.start(req)) << r.error;
+    const pid_t pid = static_cast<pid_t>(r.stream()->pid());
+    ASSERT_TRUE(r.wait_out("3\n"));
+    const auto t0 = std::chrono::steady_clock::now();
+    r.stream()->stop();
+    if (!ignored)
+      (void)::waitpid(pid, nullptr, 0);
+    ASSERT_TRUE(r.wait_exit());
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 15s);
+    EXPECT_NE(r.exit().error.find("exit status was lost"), std::string::npos) << r.exit().error;
+    EXPECT_TRUE(r.exit().stopped);
+    EXPECT_EQ(r.broken(), "");
+  }
+}
+
 TEST(ProcStream, ASignalThatEndsItIsNamed) {
   Recorder r;
   ASSERT_TRUE(r.start(stream_request({"crash"}))) << r.error;
@@ -1149,12 +1189,17 @@ TEST(ProcStream, ItInheritsNoDescriptorButItsThree) {
 // a recording) must not get our end of a Stream's stdin: the Stream's program would then wait for
 // an end that comes when the other one exits. So no such end is inheritable, even for a moment.
 TEST(ProcStream, OurEndOfItsStdinIsNeverInheritable) {
-  // The write end of a pipe CreatePipe made is its client end.
+  // The write end of a pipe CreatePipe made is its client end. Inheritable is asked again at the
+  // end: the handle may have closed meanwhile, and its value be another's.
   const auto inheritable_write_end = [](HANDLE h) {
-    DWORD flags = 0, pipe = 0;
-    return GetHandleInformation(h, &flags) && (flags & HANDLE_FLAG_INHERIT) &&
-           GetFileType(h) == FILE_TYPE_PIPE &&
-           GetNamedPipeInfo(h, &pipe, nullptr, nullptr, nullptr) && !(pipe & PIPE_SERVER_END);
+    const auto inheritable = [h] {
+      DWORD flags = 0;
+      return GetHandleInformation(h, &flags) && (flags & HANDLE_FLAG_INHERIT);
+    };
+    DWORD pipe = 0;
+    return inheritable() && GetFileType(h) == FILE_TYPE_PIPE &&
+           GetNamedPipeInfo(h, &pipe, nullptr, nullptr, nullptr) && !(pipe & PIPE_SERVER_END) &&
+           inheritable();
   };
   const auto handle = [](std::uintptr_t v) { return reinterpret_cast<HANDLE>(v); };
   DWORD count = 0;
@@ -1202,9 +1247,9 @@ TEST(ProcStream, StoppingManyDoesNotWaitForEach) {
     ASSERT_TRUE(r->wait_out("up\n"));
   const auto t0 = std::chrono::steady_clock::now();
   for (auto &r : all) {
+    r->stream()->stop(); // first, as process.h has it
     r->stream()->close_output(1);
     r->stream()->close_output(2);
-    r->stream()->stop();
   }
   EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s); // less than one grace
   for (auto &r : all)

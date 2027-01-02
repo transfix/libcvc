@@ -33,7 +33,9 @@
 //   on-term MS      POSIX: from here on SIGTERM makes it clean up: MS ms later it writes "saved"
 //                   and a newline to stdout, and exits 0
 //   count-term MS   POSIX: wait for a SIGTERM, without sleeping, then MS ms more, and write how
-//                   many came and a newline to stdout
+//                   many came and a newline to stdout. It asks for the time all the while: under
+//                   ThreadSanitizer a handler runs at the program's next call, never in a loop
+//                   without one
 //   hand-over       POSIX: start a copy of itself that does the arguments after this one; this one
 //                   only waits, and SIGTERM ends it at once, as a shell that runs a program
 //   leave           POSIX: start a copy of itself that leaves the group (setsid) and does the
@@ -302,8 +304,8 @@ int main(int argc, char **argv) {
       std::signal(SIGTERM, count_term);
       std::printf("counting\n");
       std::fflush(stdout);
-      while (terms == 0) {
-      }
+      while (terms == 0)
+        (void)std::chrono::steady_clock::now();
       const auto first = std::chrono::steady_clock::now();
       while (std::chrono::steady_clock::now() - first < std::chrono::milliseconds(ms)) {
       }
