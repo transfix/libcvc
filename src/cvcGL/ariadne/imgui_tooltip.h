@@ -39,11 +39,12 @@ bool begin_at(const ImVec2 &at, const char *text);
 void end();
 
 // §10.2 a tooltip with a document's options, in ImGui's terms: every size in screen px (already
-// scaled to the UI's size), and a field left at its default the current style's.
+// scaled to the UI's size) but the font's, and a field left at its default the current style's.
 struct Style {
   float width = 0.0f, height = 0.0f;         // that wide / tall (0: as its content)
   float max_width = 0.0f, max_height = 0.0f; // no wider / taller (0: the viewport's)
-  float font_size = 0.0f;                    // 0: the current font's
+  ImFont *font = nullptr;                    // the face (null: the current font)
+  float font_size = 0.0f; // px before the UI's scale, as PushFont takes it (0: the current size)
   bool has_text = false, has_fill = false, has_border = false, no_border = false;
   ImVec4 text, fill, border; // ImGuiCol_Text, PopupBg, Border
   bool has_padding = false;

@@ -277,12 +277,19 @@ std::filesystem::path sandbox_binary(std::string_view variant) {
       lib.clear();
   }
 #endif
+  const std::filesystem::path self = cvc::process::self_path();
   if (lib.empty())
-    lib = cvc::process::self_path(); // libcvc linked into the program
+    lib = self; // libcvc linked into the program
   if (lib.empty())
     return {};
   const std::filesystem::path dir = lib.parent_path();
-  for (const std::filesystem::path &c : {dir / name, dir.parent_path() / "bin" / name}) {
+  // Then beside the program, where its package installed it: macOS's dyld names each library by
+  // its real path, so a libcvc reached through a link (a prefix whose lib/ is one) names a
+  // directory the variant need not be beside (SH17d-7b; Linux and the BSDs name it as found).
+  std::vector<std::filesystem::path> where = {dir / name, dir.parent_path() / "bin" / name};
+  if (!self.empty())
+    where.push_back(self.parent_path() / name);
+  for (const std::filesystem::path &c : where) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(c, ec))
       return std::filesystem::weakly_canonical(c, ec);

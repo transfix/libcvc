@@ -54,6 +54,7 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.floor_height = o.floor_height;
   r.timestep = g1_walk_policy::physics_step;
   r.energy = o.energy;
+  r.contact_slots = o.contact_slots;
   r.keyframe = ""; // the model's qpos0, with every joint at the stand pose below
   r.x = o.x;
   r.y = o.y;
@@ -340,6 +341,38 @@ g1_joints g1_walker::joint_angles() const {
   for (int i = 0; i < g1_joint_count; ++i)
     a[i] = q[static_cast<std::size_t>(_qpos[i])];
   return a;
+}
+
+void g1_walker::pose(const vec3 &pelvis, const quat &rotation, const g1_joints &q,
+                     const vec3 &velocity, const vec3 &spin, const g1_joints *rates) {
+  std::vector<double> x = _robot.qpos(); // the robot's, then the slots'
+  x.resize(static_cast<std::size_t>(_robot.nq()));
+  std::vector<double> v(static_cast<std::size_t>(_robot.nv()), 0.0);
+  const std::size_t b = static_cast<std::size_t>(_robot.base_qpos()); // the pelvis's free joint
+  const std::size_t bv = static_cast<std::size_t>(_robot.base_qvel());
+  x[b] = pelvis.x, x[b + 1] = pelvis.y, x[b + 2] = pelvis.z;
+  x[b + 3] = rotation.w, x[b + 4] = rotation.x, x[b + 5] = rotation.y, x[b + 6] = rotation.z;
+  for (int i = 0; i < g1_joint_count; ++i)
+    x[static_cast<std::size_t>(_qpos[i])] = q[i];
+  v[bv] = velocity.x, v[bv + 1] = velocity.y, v[bv + 2] = velocity.z;
+  // A free joint's angular velocity is in its body's frame: the world's SPIN turned by ROTATION's
+  // conjugate (w, r): v + 2 r x (r x v + w v).
+  const double n = std::sqrt(rotation.w * rotation.w + rotation.x * rotation.x +
+                             rotation.y * rotation.y + rotation.z * rotation.z);
+  if (n > 0.0) {
+    const double w = rotation.w / n, rx = -rotation.x / n, ry = -rotation.y / n,
+                 rz = -rotation.z / n;
+    const double cx = ry * spin.z - rz * spin.y + w * spin.x,
+                 cy = rz * spin.x - rx * spin.z + w * spin.y,
+                 cz = rx * spin.y - ry * spin.x + w * spin.z;
+    v[bv + 3] = spin.x + 2.0 * (ry * cz - rz * cy);
+    v[bv + 4] = spin.y + 2.0 * (rz * cx - rx * cz);
+    v[bv + 5] = spin.z + 2.0 * (rx * cy - ry * cx);
+  }
+  if (rates)
+    for (int i = 0; i < g1_joint_count; ++i)
+      v[static_cast<std::size_t>(_qvel[i])] = (*rates)[i];
+  _robot.set_state(x, v);
 }
 
 vec3 g1_walker::pelvis_position() const { return _robot.base_position(); }

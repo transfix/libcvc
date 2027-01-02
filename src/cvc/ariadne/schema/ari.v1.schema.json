@@ -835,16 +835,7 @@
             "height": {"$ref": "#/$defs/tooltip_extent"},
             "max_width": {"$ref": "#/$defs/tooltip_extent"},
             "max_height": {"$ref": "#/$defs/tooltip_extent"},
-            "font": {
-              "type": "object",
-              "properties": {
-                "family": {"$ref": "#/$defs/string"},
-                "size": {"type": "number", "minimum": 6, "maximum": 96},
-                "weight": {"type": "number", "minimum": 100, "maximum": 900}
-              },
-              "patternProperties": {"^x-": true},
-              "additionalProperties": false
-            },
+            "font": {"$ref": "#/$defs/font"},
             "color": {"$ref": "#/$defs/color"},
             "background": {"$ref": "#/$defs/color"},
             "border": {"$ref": "#/$defs/color"},
@@ -912,7 +903,7 @@
       ]
     },
     "font": {
-      "description": "The font the widget and its subtree are drawn in (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
+      "description": "The font the widget and its subtree are drawn in, or a tooltip's (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
       "anyOf": [
         {"$ref": "#/$defs/string"},
         {
@@ -1383,7 +1374,7 @@
       "description": "A read-only line graph of bind's comma-separated numbers.",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
-        "plot": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "plot": {"$ref": "#/$defs/label", "description": "The title: plain text, or an expression (text that starts with '(') computed each frame, its {i} filled in under repeat:."},
         "bind": {
           "$ref": "#/$defs/string",
           "description": "The state key the widget reads and writes (relative to the document's prefix; a leading / is app-root-absolute), or for a read-only widget an expression."
@@ -1404,7 +1395,7 @@
       "description": "Read-only curves: a plot subtree and/or series:.",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
-        "chart": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "chart": {"$ref": "#/$defs/label", "description": "The title: plain text, or an expression (text that starts with '(') computed each frame, its {i} filled in under repeat:."},
         "bind": {
           "$ref": "#/$defs/string",
           "description": "The state key the widget reads and writes (relative to the document's prefix; a leading / is app-root-absolute), or for a read-only widget an expression."
@@ -1434,6 +1425,22 @@
         "x_time": {
           "anyOf": [{"enum": ["utc", "local", "none"]}, {"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
           "description": "x is Unix seconds, shown as times in UTC or the local zone; or a key or expression read each frame."
+        },
+        "x_span": {
+          "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"$ref": "#/$defs/string"}],
+          "description": "An x window this wide, ending at the newest x (seconds on a time axis): a number, or a key or expression read each frame."
+        },
+        "x_view": {
+          "$ref": "#/$defs/string",
+          "description": "A key holding the chart's view: <x_view>.span (over x_span) and <x_view>.hi, a right edge that holds the window still (empty: it follows the newest x)."
+        },
+        "overview": {
+          "$ref": "#/$defs/flag",
+          "description": "A range selector: the whole x extent under a brush over the x_view's window. Dragging the brush moves it, an edge resizes it, a press outside centres it there and a double-click follows the newest x again; height 48 by default."
+        },
+        "x_zoom": {
+          "$ref": "#/$defs/flag",
+          "description": "The wheel over the plot zooms the x window, a drag pans it (holding it still) and a double-click follows the newest x again, written to the x_view."
         },
         "cursor": {"$ref": "#/$defs/string"},
         "pick": {"$ref": "#/$defs/string"},

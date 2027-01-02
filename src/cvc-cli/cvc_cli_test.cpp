@@ -1415,7 +1415,7 @@ TEST_F(CvcCliTest, Integration_ExecScriptPipeline) {
 
 TEST_F(CvcCliTest, Integration_ExecWithResourceLimits) {
   // Test max-steps enforcement — a long-running computation should be stopped
-  auto r = cvc("exec -e " + sq("(begin 1 2 3 4 5 6 7 8 9 10)") + " --max-steps 100");
+  auto r = cvc("exec --max-steps 100 -e " + sq("(begin 1 2 3 4 5 6 7 8 9 10)"));
   // Should complete fine with the step limit
   EXPECT_EQ(0, r.exit_code);
 }
@@ -2228,7 +2228,7 @@ TEST_F(CvcCliTest, StateListFreshPathShowsNoChildren) {
 TEST_F(CvcCliTest, ExecStepLimitKillsProcess) {
   // One step is not enough for a nested arithmetic expression; the
   // scheduler kills the process and the CLI exits nonzero, saying why.
-  auto r = cvc("exec -e " + sq("(+ 1 (+ 2 (+ 3 (+ 4 (+ 5 6)))))") + " --max-steps 1");
+  auto r = cvc("exec --max-steps 1 -e " + sq("(+ 1 (+ 2 (+ 3 (+ 4 (+ 5 6)))))"));
   EXPECT_EQ(1, r.exit_code);
   EXPECT_NE(std::string::npos, r.output.find("cvc exec: ")) << r.output;
 }
@@ -2245,7 +2245,7 @@ TEST_F(CvcCliTest, ExecASpawnedChildKeepsTheStepLimit) {
          "  (begin (sleep 0.01) (set st (get-attr (inspect c) \"status\"))))\n"
          "(print (str-concat \"child: \" st \" \" (str (get-attr (inspect c) \"steps\"))))\n";
   }
-  auto r = cvc("exec -f " + file + " --max-steps 5000");
+  auto r = cvc("exec --max-steps 5000 -f " + file);
   EXPECT_EQ(0, r.exit_code) << r.output;
   EXPECT_NE(std::string::npos, r.output.find("child: killed 5000")) << r.output;
 }
@@ -2380,6 +2380,128 @@ TEST_F(CvcCliTest, ExecReadsAndWritesTheStateTree) {
   auto c = cvc("exec -f " + file);
   EXPECT_EQ(0, c.exit_code) << c.output;
   EXPECT_NE(std::string::npos, c.output.find("42")) << c.output;
+}
+
+// ===========================================================================
+// A script as a command: its arguments and parse-args
+// ===========================================================================
+
+// The clew script the parse-args tests run: a positional name and an int option with a default.
+static const char *const kGreetClew =
+    "; greet.clew: say hello to someone, a few times\n"
+    "args <- parse-args \"Say hello to someone.\"\n"
+    "  '(name string positional #t required #t help \"who to greet\")\n"
+    "  '(times int default 1 help \"how many times\")\n"
+    "for i (range args[\"times\"])\n"
+    "  print (str-concat \"hello, \" args[\"name\"])\n";
+
+// Everything after -f FILE or -e TEXT is the script's argv: a list on the tree's argv node, whose
+// value is the same strings joined. The script once got nothing, and the words were dropped.
+TEST_F(CvcCliTest, ExecGivesTheScriptItsArguments) {
+  const std::string file = path("argv.sx");
+  {
+    std::ofstream f(file);
+    f << "(list (state-data-get \"argv\") (length (state-data-get \"argv\")))\n";
+  }
+  auto r = cvc("exec -f " + file + " one --two 3");
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("((\"one\" \"--two\" \"3\") 3)")) << r.output;
+
+  auto e = cvc("exec -e @argv one two");
+  EXPECT_EQ(0, e.exit_code) << e.output;
+  EXPECT_NE(std::string::npos, e.output.find("\"one two\"")) << e.output;
+
+  // None: an empty list, not nil.
+  auto none = cvc("exec -f " + file);
+  EXPECT_EQ(0, none.exit_code) << none.output;
+  EXPECT_NE(std::string::npos, none.output.find("(() 0)")) << none.output;
+
+  // cvc exec's own options go before the script, and are its own: one step stops the run. After
+  // it, they are the script's, and the step limit is not set.
+  auto before = cvc("exec --max-steps 1 -f " + file + " x");
+  EXPECT_EQ(1, before.exit_code) << before.output;
+  EXPECT_NE(std::string::npos, before.output.find("max_steps_exceeded")) << before.output;
+  auto after = cvc("exec -f " + file + " --max-steps 1");
+  EXPECT_EQ(0, after.exit_code) << after.output;
+  EXPECT_NE(std::string::npos, after.output.find("((\"--max-steps\" \"1\") 2)")) << after.output;
+  // A --proc-* flag after the script is the script's word too: it lets no program run. It once
+  // turned on proc-run (the host's warning on stderr).
+  auto proc = cvc("exec -f " + file + " --proc-allow-any");
+  EXPECT_EQ(0, proc.exit_code) << proc.output;
+  EXPECT_NE(std::string::npos, proc.output.find("((\"--proc-allow-any\") 1)")) << proc.output;
+  EXPECT_EQ(std::string::npos, proc.output.find("may run any program")) << proc.output;
+}
+
+// parse-args: the arguments the script declares, typed, with a default.
+TEST_F(CvcCliTest, ExecParseArgsGivesTheScriptItsTypedArguments) {
+  const std::string file = path("greet.clew");
+  std::ofstream(file, std::ios::binary) << kGreetClew;
+  auto r = cvc("exec -f " + file + " Ada --times 2");
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_EQ(r.output, "\"hello, Ada\"\n\"hello, Ada\"\n");
+  auto once = cvc("exec -f " + file + " Grace");
+  EXPECT_EQ(0, once.exit_code) << once.output;
+  EXPECT_EQ(once.output, "\"hello, Grace\"\n");
+  // The same arguments are on the tree, as a document's are.
+  const std::string tree = path("tree.sx");
+  std::ofstream(tree) << "(parse-args '(name string positional #t) '(times int default 1))\n"
+                         "(list (state-get \"args.times\") (state-data-get \"args.times\")"
+                         " (get-attr (state-data-get \"args\") \"name\"))\n";
+  auto t = cvc("exec -f " + tree + " Ada --times=3");
+  EXPECT_EQ(0, t.exit_code) << t.output;
+  EXPECT_NE(std::string::npos, t.output.find("(\"3\" 3 \"Ada\")")) << t.output;
+}
+
+// --help prints the usage and ends the run with exit status 0: nothing after parse-args runs.
+TEST_F(CvcCliTest, ExecParseArgsHelpPrintsTheUsage) {
+  const std::string file = path("greet.clew");
+  std::ofstream(file, std::ios::binary) << kGreetClew;
+  for (const char *flag : {"--help", "-h"}) {
+    auto r = cvc("exec -f " + file + " " + flag);
+    EXPECT_EQ(0, r.exit_code) << r.output;
+    EXPECT_NE(std::string::npos, r.output.find("usage: cvc exec -f " + file +
+                                               " [options] <name>\n\nSay hello to "
+                                               "someone.\n"))
+        << r.output;
+    EXPECT_NE(std::string::npos, r.output.find("--times <int>  how many times (default: 1)"))
+        << r.output;
+    EXPECT_EQ(std::string::npos, r.output.find("hello,")) << r.output;
+  }
+}
+
+// An argument that doesn't match is an error: the errors and the usage on stderr, exit status 2,
+// and nothing after parse-args runs. An option of cvc exec's own after the script gets a note.
+TEST_F(CvcCliTest, ExecParseArgsBadArgumentExitsTwo) {
+  const std::string file = path("greet.clew");
+  std::ofstream(file, std::ios::binary) << kGreetClew;
+  auto r = cvc("exec -f " + file + " Ada --times many");
+  EXPECT_EQ(2, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos,
+            r.output.find("cvc exec: " + file + ": --times: 'many' is not an int\n"))
+      << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("usage: cvc exec -f " + file)) << r.output;
+  EXPECT_EQ(std::string::npos, r.output.find("hello,")) << r.output;
+  EXPECT_EQ(std::string::npos, r.output.find("note:")) << r.output;
+
+  auto missing = cvc("exec -f " + file);
+  EXPECT_EQ(2, missing.exit_code) << missing.output;
+  EXPECT_NE(std::string::npos, missing.output.find("missing <name>")) << missing.output;
+
+  auto misplaced = cvc("exec -f " + file + " Ada --max-steps 10");
+  EXPECT_EQ(2, misplaced.exit_code) << misplaced.output;
+  EXPECT_NE(std::string::npos, misplaced.output.find("unknown option '--max-steps'"))
+      << misplaced.output;
+  EXPECT_NE(std::string::npos,
+            misplaced.output.find("cvc exec: note: '--max-steps' comes after the script"))
+      << misplaced.output;
+
+  // A mistake in the entries is the script's: an error, exit status 1, not 2.
+  const std::string bad = path("bad.sx");
+  std::ofstream(bad) << "(parse-args '(n integer))\n";
+  auto b = cvc("exec -f " + bad + " x");
+  EXPECT_EQ(1, b.exit_code) << b.output;
+  EXPECT_NE(std::string::npos, b.output.find("parse-args: args.n: unknown type 'integer'"))
+      << b.output;
 }
 
 // ===========================================================================
