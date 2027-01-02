@@ -595,7 +595,11 @@ size cap, `async_options::timeout`) limit it instead. Off by default.
     wall time today (section 5).
 - **Python kernels:** the time a Python kernel waits to take the GIL isn't charged as run time.
   - It's the host's congestion, like time in the queue.
-  - The host times the acquire and takes the wait off the call's run time.
+  - The host marks when the acquire begins and ends (`begin_wait`, `end_wait`) and takes the wait
+    off the call's run time. That holds while it waits too: a charge made in the middle of a wait
+    leaves it out, since a charge is never taken back.
+  - Two waits are still charged. An inline call's is part of its step's time. A verb given to
+    `AriRuntime.register_async_verb` takes the GIL in a kernel that can't mark it.
   - CPU time needs no adjustment: a thread waiting for the GIL uses none.
 
 **How it meets each budget.**
@@ -686,7 +690,8 @@ from Python, with AS-4, AS-16 and AS-32), and `AriadneAsyncFn` in `ariadne_runti
 
 **The names (3.2).**
 - `cvc/state/state_exec/async_call.h`: `async_kernel`, `async_marshal`, `async_call` (for kernels:
-  `cancelled()`, `post(value)`, `add_wait(seconds)`), `executor` (`background()`,
+  `cancelled()`, `post(value)`, `add_wait(seconds)`, `begin_wait()`, `end_wait()`), `executor`
+  (`background()`,
   `on_lane(name)`, `inline_call()`), `async_options` (`where`, `priority`, `timeout`,
   `future_variant`).
 - `cvc/state/state_exec/async_host.h`: `async_host` (`async_host(scheduler_base *)` runs kernels
@@ -702,7 +707,7 @@ from Python, with AS-4, AS-16 and AS-32), and `AriadneAsyncFn` in `ariadne_runti
   `"inline"` or `"lane:<name>"`, a `pycvc.async_lane` given to `host.add_lane(name, lane)`.
   With `with_call` (also `Exec.register_async_fn(name, fn, with_call)`), `fn` gets the call's
   `pycvc.async_call` (`function_name()`, `cancelled()`, `post(value)`, `add_wait(seconds)`,
-  `finished()`) before the arguments. `pycvc.is_async_future(v)` too. `begin_external`/`finish`
+  `begin_wait()`, `end_wait()`, `finished()`) before the arguments. `pycvc.is_async_future(v)` too. `begin_external`/`finish`
   and `make_async_future` aren't bound: an external call's outcome comes from C++ host code
   (`register_async_coro` is pycvc's), and a future is made by `(name-async ...)`.
 
@@ -997,7 +1002,7 @@ them into gtest and pytest cases with these IDs.
 | AS-29 | AS-21's sleeping kernel, on Windows | `async_cpu_time` near 0 and a step or a few, as on Linux and macOS (the thread CPU clock) |
 | AS-30 | `max_memory` 1 MiB, a kernel that reports allocating 4 MiB through `eval_alloc_check`, the call inside a `try` | `MemoryError` at the call site, caught; `heap_alloc_bytes` grew by what the kernel reported before the refusal |
 | AS-31 | a kernel fanning out whose chunk reports an allocation past the limit | the same `MemoryError` (the guard reaches the chunks) |
-| AS-32 | a Python kernel that waits 200 ms for the GIL, held by another thread, then runs 50 ms | `async_time` about 0.05 s; the wait isn't charged |
+| AS-32 | a Python kernel that waits 200 ms for the GIL, held by another thread, then runs 50 ms | `async_time` about 0.05 s; the wait isn't charged, nor in C++ when the scheduler charges the call while it waits |
 | AS-33 | a process snapshotted after a 100 ms call, then restored | `async_calls`, `async_time`, `async_cpu_time` and `async_steps` are as before the snapshot |
 
 ## 7. Settled questions

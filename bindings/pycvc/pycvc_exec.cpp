@@ -159,11 +159,13 @@ value_t call_python(const std::shared_ptr<PyObject> &holder, std::span<const val
                     const std::string &what, bool want_result = true, async_call *call = nullptr,
                     bool with_call = false, exec_context *ctx = nullptr,
                     bool with_context = false) {
-  const auto wait_start = std::chrono::steady_clock::now();
+  // A wait under way, not one reported when it is over: the scheduler can charge the call while it
+  // waits, and a charge isn't taken back.
+  if (call != nullptr)
+    call->begin_wait();
   PyGILState_STATE gil = PyGILState_Ensure();
   if (call != nullptr)
-    call->add_wait(
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count());
+    call->end_wait();
   PyObject *pyargs = values_to_py_tuple(args); // nullptr (error set) if an arg can't convert
   // The context handle given to a with_context callable: it holds `ctx` until the call returns.
   std::shared_ptr<call_context> context;

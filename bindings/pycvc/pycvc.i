@@ -3594,7 +3594,8 @@ bool set_current_thread_class(thread_class cls);
 // ── async_call: a Python kernel's handle (register_async_fn(..., with_call=True)) ──
 // Shared: the handle keeps the call's record alive. cancelled() says whether to stop (and records
 // the CPU time used so far, for the process's budget); post(value) sends progress to
-// "<name>.progress"; add_wait(seconds) is time spent waiting on the host, not charged.
+// "<name>.progress"; add_wait(seconds) is time spent waiting on the host, not charged, and
+// begin_wait()/end_wait() say so of a wait while it lasts.
 %shared_ptr(cvc::state_exec::async_call)
 %nodefaultctor cvc::state_exec::async_call;
 %{
@@ -4395,6 +4396,8 @@ public:
   bool cancelled();
   void post(const value_t &progress);
   void add_wait(double seconds);
+  void begin_wait();
+  void end_wait();
   bool finished() const;
 };
 // Whether `v` is a future that held an async call ((name-async ...)'s value).
